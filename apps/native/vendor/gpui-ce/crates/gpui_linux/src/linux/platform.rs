@@ -360,6 +360,13 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
         self.inner.displays()
     }
 
+    /// The ScreenCast portal is the only route to a screen on Wayland, so the
+    /// answer is the portal's: absent, unreachable or older than the persist
+    /// mode a restore token rides on is the clean unsupported result.
+    fn is_screen_capture_supported(&self) -> bool {
+        super::screen_cast::supported()
+    }
+
     fn active_window(&self) -> Option<AnyWindowHandle> {
         self.inner.active_window()
     }

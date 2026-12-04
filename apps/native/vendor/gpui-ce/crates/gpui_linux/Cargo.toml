@@ -86,6 +86,11 @@ filedescriptor = { version = "0.8.2", optional = true }
 open = { version = "5.2.0", optional = true }
 xkbcommon = { version = "0.8.0", default-features = false, optional = true }
 
+# Screen capture: the ScreenCast portal hands back a node id and an fd, and
+# PipeWire is what pulls frames off it. libpipewire-0.3 headers are the same
+# kind of pkg-config dev package FFmpeg and ALSA already are here.
+pipewire = "0.10.1"
+
 # Screen capture
 
 # Wayland

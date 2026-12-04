@@ -4,6 +4,7 @@ mod dispatcher;
 mod headless;
 mod keyboard;
 mod platform;
+mod screen_cast;
 mod system_notifications;
 #[cfg(feature = "wayland")]
 mod wayland;
