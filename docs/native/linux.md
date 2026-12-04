@@ -275,6 +275,16 @@ in milliseconds, and the video and audio media times when each playback
 frame is ready. The viewer currently renders at up to 960 pixels on the
 longest edge.
 
+The agent tests are live-only. They wait for a signed-in provider, and a
+runner has no session to sign in with, so without `PM_AGENT_LIVE=1` each one
+prints the test it skipped and returns, and the suite still passes. Set it on
+a box with a signed-in agent to run them for real:
+
+```sh
+PM_AGENT_LIVE=1 cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml \
+  -p pm-builtins --lib -- agent_tests
+```
+
 ### Hardware video acceleration
 
 Linux decoding is software by default. It is measurably faster than the

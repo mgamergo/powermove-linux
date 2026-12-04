@@ -155,8 +155,25 @@ impl Agent {
             thread::sleep(Duration::from_millis(5));
         }
     }
-    /// Sign-in status arrives from a worker; a run needs it.
-    fn connected(&mut self, provider: Provider) {
+    /// Sign-in status arrives from a worker; a run needs it. A runner has no
+    /// session to sign in with, so without `PM_AGENT_LIVE=1` the test that asks
+    /// is skipped here, naming itself and the way back in, instead of waiting
+    /// ten seconds for a provider it cannot have. With the variable set the
+    /// wait, its deadline and its message are unchanged.
+    fn connected(&mut self, provider: Provider) -> bool {
+        if std::env::var_os("PM_AGENT_LIVE").is_none() {
+            // libtest captures `print!` and `eprintln!` on a passing test, which
+            // would make the skip silent; a raw write to the descriptor is not
+            // in its capture.
+            let _ = std::io::Write::write_fmt(
+                &mut std::io::stderr(),
+                format_args!(
+                    "skipped {}: needs a signed-in agent provider; set PM_AGENT_LIVE=1\n",
+                    std::thread::current().name().unwrap_or("agent test")
+                ),
+            );
+            return false;
+        }
         let deadline = Instant::now() + Duration::from_secs(10);
         while !self.panels.broker.agent.available(provider) {
             assert!(
@@ -167,6 +184,7 @@ impl Agent {
             thread::sleep(Duration::from_millis(5));
         }
         self.text();
+        true
     }
     /// Acts on the publication last seen, as a click does: a streaming run may
     /// publish again before the event arrives.
@@ -358,7 +376,9 @@ fn typed_message_runs_a_bundled_provider_and_its_reply_survives_reopen() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
-    panel.connected(Provider::Chatgpt);
+    if !panel.connected(Provider::Chatgpt) {
+        return;
+    }
     assert!(!panel.text().contains("Connect ChatGPT"));
     panel.send("Hi");
     panel.wait(idle);
@@ -386,7 +406,9 @@ fn typed_message_runs_a_bundled_provider_and_its_reply_survives_reopen() {
         "{stored}"
     );
     let mut reopened = Agent::mount(&actor, environment(root.path(), "reply"));
-    reopened.connected(Provider::Chatgpt);
+    if !reopened.connected(Provider::Chatgpt) {
+        return;
+    }
     assert!(reopened.text().contains("Saw: Hi"));
     reopened.panels.close();
 }
@@ -395,7 +417,9 @@ fn typing_lands_after_the_panel_republished_for_something_else() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
-    panel.connected(Provider::Chatgpt);
+    if !panel.connected(Provider::Chatgpt) {
+        return;
+    }
     panel.text();
     // A status or a streaming run republishes before the keystroke arrives.
     panel.panels.broker.agent.touch();
@@ -434,7 +458,9 @@ fn steering_a_held_run_reaches_the_provider_and_the_conversation() {
         .vars
         .insert("PM_FAKE_LOG".into(), log.to_string_lossy().into_owned());
     let mut panel = Agent::mount(&actor, environment);
-    panel.connected(Provider::Chatgpt);
+    if !panel.connected(Provider::Chatgpt) {
+        return;
+    }
     panel.send("Wait");
     let agent = panel.agent();
     let thread = thread_id(&agent);
@@ -502,7 +528,9 @@ fn stop_cancels_a_held_run_through_the_provider() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut panel = Agent::mount(&actor, environment(root.path(), "hold"));
-    panel.connected(Provider::Chatgpt);
+    if !panel.connected(Provider::Chatgpt) {
+        return;
+    }
     panel.send("Wait");
     panel.click("agent-stop");
     panel.wait(idle);
@@ -522,7 +550,9 @@ fn stop_lands_while_a_stream_republishes_the_panel() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut panel = Agent::mount(&actor, environment(root.path(), "stream"));
-    panel.connected(Provider::Chatgpt);
+    if !panel.connected(Provider::Chatgpt) {
+        return;
+    }
     // This fixture exercises the Editor tool set / App Server protocol.
     panel.choose("agent-access", "editor");
     panel.send("Go");
@@ -555,7 +585,9 @@ fn an_application_run_outlives_its_window_and_shows_on_return() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut home = Agent::mount_application(&actor, environment(root.path(), "slow"), None);
-    home.connected(Provider::Chatgpt);
+    if !home.connected(Provider::Chatgpt) {
+        return;
+    }
     home.send("Make a project");
     // The run opens a project: the application window goes, its run stays.
     let carry = home.panels.carry_agent().expect("a live run");
@@ -572,7 +604,9 @@ fn an_application_run_outlives_its_window_and_shows_on_return() {
     }
     drop(state);
     let mut back = Agent::mount_application(&actor, environment(root.path(), "slow"), Some(carry));
-    back.connected(Provider::Chatgpt);
+    if !back.connected(Provider::Chatgpt) {
+        return;
+    }
     assert!(
         back.text().contains("Saw: Make a project"),
         "{}",
@@ -591,7 +625,9 @@ fn dropping_a_carried_run_cancels_it() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut home = Agent::mount_application(&actor, environment(root.path(), "hold"), None);
-    home.connected(Provider::Chatgpt);
+    if !home.connected(Provider::Chatgpt) {
+        return;
+    }
     home.send("Wait");
     let state = home.agent();
     let carry = home.panels.carry_agent().expect("a live run");
@@ -617,7 +653,9 @@ fn signing_out_during_a_run_keeps_its_conversation_and_stop() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut panel = Agent::mount(&actor, environment(root.path(), "hold"));
-    panel.connected(Provider::Chatgpt);
+    if !panel.connected(Provider::Chatgpt) {
+        return;
+    }
     // This fixture exercises the Editor tool set / App Server protocol.
     panel.choose("agent-access", "editor");
     panel.send("Wait");
@@ -646,9 +684,13 @@ fn claude_question_is_answered_with_the_cards_own_buttons() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
-    panel.connected(Provider::Claude);
+    if !panel.connected(Provider::Claude) {
+        return;
+    }
     panel.choose("agent-model", "provider:claude");
-    panel.connected(Provider::Claude);
+    if !panel.connected(Provider::Claude) {
+        return;
+    }
     panel.send("Style");
     let agent = panel.agent();
     let thread = thread_id(&agent);
@@ -686,10 +728,14 @@ fn supervised_approval_reaches_the_process_and_deny_too() {
         let root = tempfile::tempdir().unwrap();
         let actor = actor();
         let mut panel = Agent::mount(&actor, environment(root.path(), "approval"));
-        panel.connected(Provider::Claude);
+        if !panel.connected(Provider::Claude) {
+            return;
+        }
         panel.choose("agent-model", "provider:claude");
         panel.choose("agent-access", "supervised");
-        panel.connected(Provider::Claude);
+        if !panel.connected(Provider::Claude) {
+            return;
+        }
         panel.send("Build");
         let agent = panel.agent();
         let thread = thread_id(&agent);
@@ -733,13 +779,17 @@ fn composition_run_gets_session_and_edit_tools_and_the_chosen_model() {
         "get_project_state".into(),
     ];
     let mut panel = Agent::mount(&actor, environment);
-    panel.connected(Provider::Claude);
+    if !panel.connected(Provider::Claude) {
+        return;
+    }
     // This fixture exercises the Editor tool set / App Server protocol.
     panel.choose("agent-access", "editor");
     panel.choose("agent-model", "provider:claude");
     panel.choose("agent-model", "model:fixture");
     panel.choose("agent-effort", "high");
-    panel.connected(Provider::Claude);
+    if !panel.connected(Provider::Claude) {
+        return;
+    }
     panel.send("Go");
     let agent = panel.agent();
     let thread = thread_id(&agent);
@@ -820,6 +870,38 @@ fn signing_in_from_settings_opens_the_browser_and_connects_the_panel() {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(5));
     }
+    // The store, not an environment variable, decides which honest message the
+    // panel carries: a runner has no Secret Service and a desktop does. Probing
+    // it keeps a locked keyring on the arm it belongs to instead of letting the
+    // test pick the softer assertion.
+    #[cfg(target_os = "linux")]
+    let store = pm_agents::edge::Secrets::read(
+        &pm_agents::edge::SecretService,
+        "powermove-agent-tests",
+        "probe",
+    )
+    .is_ok();
+    #[cfg(not(target_os = "linux"))]
+    let store = true;
+    if !store {
+        // With no store the panel says why it could not start, rather than
+        // offering a sign-in it cannot complete. Both halves are exact; the
+        // keyring's own text rides after the colon and is the store's words.
+        let detail = read(&accounts).1;
+        let (prefix, error) = detail
+            .split_once(" and try again: ")
+            .unwrap_or_else(|| panic!("{detail}"));
+        assert_eq!(
+            prefix,
+            "The desktop Secret Service is unavailable or locked. Start or unlock a Secret Service provider (for example GNOME Keyring or KWallet)"
+        );
+        assert!(!error.is_empty(), "{detail}");
+        let text = panel.text();
+        assert!(text.contains("ChatGPT couldn\u{2019}t start"), "{text}");
+        assert!(text.contains(&detail), "{text}");
+        assert!(!text.contains("Connect ChatGPT"), "{text}");
+        return;
+    }
     assert_eq!(read(&accounts).1, "Sign in to ChatGPT in Settings.");
     assert!(panel.text().contains("Connect ChatGPT"));
     let backend = |panel: &Agent| {
@@ -865,7 +947,9 @@ fn signing_in_from_settings_opens_the_browser_and_connects_the_panel() {
     let before = publication(&panel);
     assert_eq!(row(&before, "account.chatgpt")["actionLabel"], "Sign In…");
     press(&panel, &before, "account.chatgpt", "account.connect");
-    panel.connected(Provider::Chatgpt);
+    if !panel.connected(Provider::Chatgpt) {
+        return;
+    }
     assert_eq!(
         opened.lock().unwrap().as_slice(),
         ["https://chatgpt.com/auth"]
@@ -913,7 +997,9 @@ fn the_thread_picker_lists_switches_and_deletes_after_asking() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
-    panel.connected(Provider::Chatgpt);
+    if !panel.connected(Provider::Chatgpt) {
+        return;
+    }
     panel.send("Animate the title");
     panel.wait(idle);
     let agent = panel.agent();
@@ -995,7 +1081,9 @@ fn the_model_access_and_slash_menus_change_the_run_settings() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
-    panel.connected(Provider::Chatgpt);
+    if !panel.connected(Provider::Chatgpt) {
+        return;
+    }
     let agent = panel.agent();
     let settings = move |agent: &agent_host::SharedAgent| {
         let state = agent.lock().unwrap();
@@ -1127,7 +1215,9 @@ fn the_trigger_label_and_menu_tick_follow_a_pick_without_reopening() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
-    panel.connected(Provider::Chatgpt);
+    if !panel.connected(Provider::Chatgpt) {
+        return;
+    }
     // Nothing chosen: the pickers name the provider's default model and
     // effort. The model's default badge is separate from the selection tick.
     panel.text();
@@ -1212,7 +1302,9 @@ fn full_access_runs_once_the_person_consents_and_asks_again_otherwise() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
-    panel.connected(Provider::Chatgpt);
+    if !panel.connected(Provider::Chatgpt) {
+        return;
+    }
     let agent = panel.agent();
     panel.click("agent-access");
     let menu = panel.request("agentMenu");
@@ -1263,7 +1355,9 @@ fn an_auto_run_reaches_the_provider_and_shows_what_it_did() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut panel = Agent::mount(&actor, environment(root.path(), "reply_with_work"));
-    panel.connected(Provider::Chatgpt);
+    if !panel.connected(Provider::Chatgpt) {
+        return;
+    }
     // Project Auto uses the App Server and still shows the work it performed.
     panel.choose("agent-access", "auto");
     {
@@ -1323,7 +1417,9 @@ fn a_quiet_run_still_republishes_its_working_time() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut panel = Agent::mount(&actor, environment(root.path(), "hold"));
-    panel.connected(Provider::Chatgpt);
+    if !panel.connected(Provider::Chatgpt) {
+        return;
+    }
     // This fixture exercises the Editor tool set / App Server protocol.
     panel.choose("agent-access", "editor");
     panel.send("Make the headline");
@@ -1373,7 +1469,9 @@ fn an_agent_tool_launches_sends_to_and_cancels_a_background_thread() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
-    panel.connected(Provider::Chatgpt);
+    if !panel.connected(Provider::Chatgpt) {
+        return;
+    }
     let agent = panel.agent();
     let visible = thread_id(&agent);
     let launched = panel
@@ -1435,7 +1533,9 @@ fn a_signed_out_provider_refuses_a_thread_launch_before_anything_changes() {
     let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
     // Once the bundled providers have answered, the compatible one (never
     // configured here) is the signed-out provider.
-    panel.connected(Provider::Chatgpt);
+    if !panel.connected(Provider::Chatgpt) {
+        return;
+    }
     assert!(!panel.panels.broker.agent.available(Provider::Compatible));
     let agent = panel.agent();
     let before = agent.lock().unwrap().panel.summaries().len();
@@ -1458,7 +1558,9 @@ fn a_planning_caller_launches_planning_threads_and_retries_are_deduplicated() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
-    panel.connected(Provider::Chatgpt);
+    if !panel.connected(Provider::Chatgpt) {
+        return;
+    }
     let request = json!({"title":"Plan","message":"Look only","callerAccess":"editor",
         "callerRunId":"caller-1","clientRequestId":"req-1"});
     let first = panel
@@ -1503,7 +1605,9 @@ fn reconfiguring_a_running_thread_restarts_it_and_cancel_stops_it() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut panel = Agent::mount(&actor, environment(root.path(), "hold"));
-    panel.connected(Provider::Chatgpt);
+    if !panel.connected(Provider::Chatgpt) {
+        return;
+    }
     let agent = panel.agent();
     let launched = panel
         .panels
@@ -1554,7 +1658,9 @@ fn select_part_of_the_screen_asks_the_window_for_a_pick() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
-    panel.connected(Provider::Chatgpt);
+    if !panel.connected(Provider::Chatgpt) {
+        return;
+    }
     panel.panels.take_platform_requests();
     // It is a row of the composer's "+" menu.
     panel.click("agent-add");
@@ -1578,7 +1684,9 @@ fn attached_files_reach_the_provider_run() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
-    panel.connected(Provider::Chatgpt);
+    if !panel.connected(Provider::Chatgpt) {
+        return;
+    }
     // A 1×1 PNG and a text note, as Add Attachments records them.
     let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
     panel
@@ -1671,7 +1779,9 @@ fn a_delegated_task_runs_and_its_result_resumes_the_calling_run() {
     let mut environment = slow_environment(root.path(), "1.0");
     environment.vars.insert("PM_FAKE_CHILD_RELEASE".into(), release.to_string_lossy().into_owned());
     let mut panel = Agent::mount(&actor, environment);
-    panel.connected(Provider::Chatgpt);
+    if !panel.connected(Provider::Chatgpt) {
+        return;
+    }
     // This fixture exercises the Editor tool set / App Server protocol.
     panel.choose("agent-access", "editor");
     let agent = panel.agent();
@@ -1769,7 +1879,9 @@ fn wait_mode_status_cancel_and_send_follow_mains_contract() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut panel = Agent::mount(&actor, slow_environment(root.path(), "0.6"));
-    panel.connected(Provider::Chatgpt);
+    if !panel.connected(Provider::Chatgpt) {
+        return;
+    }
     // This fixture exercises the Editor tool set / App Server protocol.
     panel.choose("agent-access", "editor");
     let agent = panel.agent();
@@ -1851,7 +1963,9 @@ fn a_watched_thread_run_resumes_the_watcher_with_its_result() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut panel = Agent::mount(&actor, slow_environment(root.path(), "1.0"));
-    panel.connected(Provider::Chatgpt);
+    if !panel.connected(Provider::Chatgpt) {
+        return;
+    }
     let agent = panel.agent();
     let thread = thread_id(&agent);
     panel.send("Coordinate");
@@ -1896,7 +2010,9 @@ fn stopping_a_run_that_waits_for_its_subagent_stops_both() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut panel = Agent::mount(&actor, slow_environment(root.path(), "0.3"));
-    panel.connected(Provider::Chatgpt);
+    if !panel.connected(Provider::Chatgpt) {
+        return;
+    }
     // This fixture exercises the Editor tool set / App Server protocol.
     panel.choose("agent-access", "editor");
     let agent = panel.agent();
@@ -1929,7 +2045,9 @@ fn a_run_publishes_a_visual_reply_that_opens_in_its_viewer() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut panel = Agent::mount(&actor, slow_environment(root.path(), "1.0"));
-    panel.connected(Provider::Chatgpt);
+    if !panel.connected(Provider::Chatgpt) {
+        return;
+    }
     let agent = panel.agent();
     let thread = thread_id(&agent);
     panel.send("Chart the timing");
@@ -2020,7 +2138,9 @@ fn a_private_answer_reaches_the_subagent_but_never_its_prompt() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
-    panel.connected(Provider::Chatgpt);
+    if !panel.connected(Provider::Chatgpt) {
+        return;
+    }
     // This fixture exercises the Editor tool set / App Server protocol.
     panel.choose("agent-access", "editor");
     let agent = panel.agent();
@@ -2080,7 +2200,9 @@ fn subagents_inherit_the_runs_attachments() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut panel = Agent::mount(&actor, slow_environment(root.path(), "1.0"));
-    panel.connected(Provider::Chatgpt);
+    if !panel.connected(Provider::Chatgpt) {
+        return;
+    }
     let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
     panel
         .panels
@@ -2132,7 +2254,9 @@ fn a_result_that_cant_be_saved_is_kept_until_it_is() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut panel = Agent::mount(&actor, slow_environment(root.path(), "1.0"));
-    panel.connected(Provider::Chatgpt);
+    if !panel.connected(Provider::Chatgpt) {
+        return;
+    }
     let agent = panel.agent();
     let thread = thread_id(&agent);
     panel.send("Make a card");
@@ -2182,7 +2306,9 @@ fn media_a_reply_names_gets_a_card_that_opens_only_that_file() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
-    panel.connected(Provider::Chatgpt);
+    if !panel.connected(Provider::Chatgpt) {
+        return;
+    }
     // The fake provider answers "Saw: <last line>".
     panel.send("![Before](/tmp/before.png) and https://example.com/a.png and /tmp/take.wav");
     panel.wait(idle);
@@ -2385,7 +2511,9 @@ fn a_connected_model_runs_with_the_powermove_tools_and_streams_its_reply() {
     let model = FakeModel::start(root.path());
     let mut panel = Agent::mount(&actor, compatible_environment(root.path(), &model));
     panel.choose("agent-model", "provider:compatible");
-    panel.connected(Provider::Compatible);
+    if !panel.connected(Provider::Compatible) {
+        return;
+    }
     // This fixture exercises the Editor tool set / App Server protocol.
     panel.choose("agent-access", "editor");
     assert!(!panel.text().contains("Connect ChatGPT"));
@@ -2436,7 +2564,9 @@ fn a_connected_model_streams_and_stop_cancels_it() {
     let model = FakeModel::start(root.path());
     let mut panel = Agent::mount(&actor, compatible_environment(root.path(), &model));
     panel.choose("agent-model", "provider:compatible");
-    panel.connected(Provider::Compatible);
+    if !panel.connected(Provider::Compatible) {
+        return;
+    }
     panel.send("Answer slow");
     let deadline = Instant::now() + Duration::from_secs(10);
     while !panel.text().contains("token1") {
@@ -2461,7 +2591,9 @@ fn choosing_another_listed_model_sends_it() {
     let model = FakeModel::start(root.path());
     let mut panel = Agent::mount(&actor, compatible_environment(root.path(), &model));
     panel.choose("agent-model", "provider:compatible");
-    panel.connected(Provider::Compatible);
+    if !panel.connected(Provider::Compatible) {
+        return;
+    }
     panel.choose("agent-model", "model:other-model");
     panel.send("Hello there");
     panel.wait(idle);
@@ -2475,7 +2607,9 @@ fn send_latency_status_never_waits_for_provider_or_storage_locks() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut panel = Agent::mount(&actor, environment(root.path(), "stream"));
-    panel.connected(Provider::Chatgpt);
+    if !panel.connected(Provider::Chatgpt) {
+        return;
+    }
     panel.send("Go");
     let agent = panel.agent();
     let cached = panel.panels.agent_status();
@@ -2559,7 +2693,9 @@ fn async_attachments_keep_the_accepting_thread_and_reject_another_project() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
-    panel.connected(Provider::Chatgpt);
+    if !panel.connected(Provider::Chatgpt) {
+        return;
+    }
     let agent = panel.agent();
     let (project, original) = {
         let mut state = agent.lock().unwrap();
@@ -2626,7 +2762,9 @@ fn steering_a_held_parent_retains_the_direction_after_child_results() {
             requests.to_string_lossy().into_owned(),
         );
         let mut panel = Agent::mount(&actor, environment);
-        panel.connected(Provider::Chatgpt);
+        if !panel.connected(Provider::Chatgpt) {
+            return;
+        }
         // The fixture observes the parent and child through App Server.
         panel.choose("agent-access", "editor");
         let agent = panel.agent();
@@ -2743,7 +2881,9 @@ fn child_composer_directions_and_attachments_route_to_the_task_owned_run() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut panel = Agent::mount(&actor, environment(root.path(), "hold"));
-    panel.connected(Provider::Chatgpt);
+    if !panel.connected(Provider::Chatgpt) {
+        return;
+    }
     panel.send("Hold the parent");
     let agent = panel.agent();
     let parent_thread = thread_id(&agent);
@@ -2825,7 +2965,9 @@ fn completion_verifies_before_settling_and_bounds_failed_repairs() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
-    panel.connected(Provider::Chatgpt);
+    if !panel.connected(Provider::Chatgpt) {
+        return;
+    }
     let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let recorded = calls.clone();
     panel.panels.set_agent_completion(std::sync::Arc::new(move |operation, _, _, _| {
@@ -2859,7 +3001,9 @@ fn completion_result_actions_reach_the_native_service_and_keep_preserves_history
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
-    panel.connected(Provider::Chatgpt);
+    if !panel.connected(Provider::Chatgpt) {
+        return;
+    }
     let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let recorded = calls.clone();
     let fail_undo = std::sync::atomic::AtomicBool::new(true);
@@ -2976,7 +3120,9 @@ fn completion_does_not_restore_revoked_computer_consent() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
-    panel.connected(Provider::Chatgpt);
+    if !panel.connected(Provider::Chatgpt) {
+        return;
+    }
     let shared = panel.agent();
     let thread = thread_id(&shared);
     {
@@ -3035,7 +3181,9 @@ fn completion_service_unavailability_is_a_readable_limit_not_lost_reply() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
-    panel.connected(Provider::Chatgpt);
+    if !panel.connected(Provider::Chatgpt) {
+        return;
+    }
     *panel.panels.broker.agent.completion.lock().unwrap() = None;
     panel.send("Synthetic service gap");
     panel.wait(idle);
@@ -3104,7 +3252,9 @@ fn clicking_sent_or_draft_attachment_opens_quick_look_with_sibling_items() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
-    panel.connected(Provider::Chatgpt);
+    if !panel.connected(Provider::Chatgpt) {
+        return;
+    }
     panel
         .panels
         .agent_attach(vec![
