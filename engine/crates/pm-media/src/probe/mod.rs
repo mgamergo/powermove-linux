@@ -80,7 +80,9 @@ pub enum AlphaSource {
 #[serde(rename_all = "camelCase")]
 pub struct DecodeCost {
     pub backend: Backend,
-    /// The preferred backend decodes in hardware on this machine.
+    /// The preferred backend decodes this codec in hardware on this machine,
+    /// and for `FfmpegHw` that a device it can open exists. It is what the
+    /// decoder will try first, not a frame that already came out of it.
     pub hardware: bool,
     pub intra_only: bool,
     /// Decode-order samples between sync samples: the longest and the mean.
@@ -835,17 +837,22 @@ fn decode_cost(info: &CodecInfo, idx: &FrameIndex, intra_only: bool) -> DecodeCo
             });
         f != 0 && unsafe { crate::apple::cf::VTIsHardwareDecodeSupported(f) } != 0
     };
-    #[cfg(not(target_os = "macos"))]
-    // The backend's own answer, so a Linux host that picked `FfmpegHw` (VA-API
-    // or NVDEC in `decode::backends`) reports a hardware decode instead of the
-    // `false` this used to hardcode for every non-Apple target — and only when
-    // the API it named found a device: `PM_HWACCEL=vaapi` with no render node
-    // still lists the hardware arm first, decodes in software, and is reported
-    // as software.
+    #[cfg(target_os = "linux")]
+    // `FfmpegHw` means the decoder will try a hardware device first, so the
+    // answer here is "this host offered one": `hw::candidates` is that list,
+    // and an empty one (`PM_HWACCEL=vaapi` with no render node, or `nvdec`
+    // with no NVIDIA node) decodes in software and is reported as software.
+    // It is a device that exists, not proof a frame came out of it — the
+    // decode can still fail over — which is what this field has always
+    // promised.
     let hardware = match backend {
         Backend::FfmpegHw => !crate::ff::hw::candidates().is_empty(),
         other => crate::decode::uses_hardware_decode(other),
     };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    // `FfmpegHw` and `ff::hw` exist only on Linux; elsewhere the only hardware
+    // backend is VideoToolbox.
+    let hardware = crate::decode::uses_hardware_decode(backend);
     let syncs: Vec<usize> = (0..idx.samples.len())
         .filter(|&k| idx.samples[k].key)
         .collect();

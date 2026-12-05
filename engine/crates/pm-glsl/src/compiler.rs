@@ -40,7 +40,18 @@ pub fn background_worker() {
 
 pub const PROCESS_SLOTS: usize = 2;
 pub const MAX_FRAME: usize = 64 << 20;
-pub const MAX_RESIDENT_BYTES: u64 = 1 << 30;
+/// Resident bytes a worker may hold before the monitor reads it as runaway.
+/// The reading is VmRSS, and a worker's own translation thread is spawned with
+/// `TRANSLATION_STACK` of stack, so touched stack pages are already part of it:
+/// a budget equal to the stack leaves the compile no heap at all. It was
+/// exactly that, 1 GiB, and the builtins effect suite's
+/// `pm.history.v120.gradient.1` crossed it on the ubuntu-26.04 runner while
+/// the same compile peaks at 82 MiB resident here (VmHWM 84,592 kB, then
+/// 84,000 kB; linux x86_64, Rust 1.96.1, debug, FFmpeg 9.0.2).
+/// The budget is now the stack plus a heap allowance of three times that peak:
+/// the stack stays the fixed ceiling it always was, so a worker that compiles
+/// without end still trips the guard, and the message reports what it held.
+pub const MAX_RESIDENT_BYTES: u64 = crate::cache::TRANSLATION_STACK as u64 + (256 << 20);
 const WATCH_INTERVAL: Duration = Duration::from_millis(50);
 #[cfg(test)]
 pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -151,7 +162,8 @@ fn budget(pid: u32, deadline: Instant, resident_limit: u64) -> Result<Duration, 
             return Err(Failure::new(
                 FailureStage::CompilerResources,
                 format!(
-                    "GLSL compiler exceeded {resident_limit} resident bytes; worker killed and reaped"
+                    "GLSL compiler exceeded {resident_limit} resident bytes (holding {}); worker killed and reaped",
+                    info[1]
                 ),
             ));
         }
@@ -195,7 +207,7 @@ fn budget(pid: u32, deadline: Instant, resident_limit: u64) -> Result<Duration, 
             return Err(Failure::new(
                 FailureStage::CompilerResources,
                 format!(
-                    "GLSL compiler exceeded {resident_limit} resident bytes; worker killed and reaped"
+                    "GLSL compiler exceeded {resident_limit} resident bytes (holding {resident}); worker killed and reaped"
                 ),
             ));
         }

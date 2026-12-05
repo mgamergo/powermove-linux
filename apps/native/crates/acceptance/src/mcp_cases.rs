@@ -198,27 +198,45 @@ pub fn glsl_compiler_ready() -> bool {
     glsl_compiler().is_some()
 }
 
-/// Effect admission compiles the shader without registering it or editing the project.
-pub fn validate_effect() -> Check {
-    if !glsl_compiler_ready() {
-        // The scenario is a required inventory case: a missing prerequisite is
-        // a failed case, never a pass. The test wrapper in `tests/headless.rs`
-        // is the one place that may skip, and it prints this reason.
-        return Err("blocked: pm-glsl-compiler is not built; build it with \
-             `cargo build -p pm-glsl --bin pm-glsl-compiler` or set POWERMOVE_GLSL_COMPILER"
-            .into());
+/// Prints why A532's compiling half cannot run here and returns true when a
+/// test wrapper should skip it. Scenario A532 itself still reports the missing
+/// prerequisite as an error, so no inventory run counts the gap as a pass; this
+/// only keeps the wrappers that own a skip message out of that error, and names
+/// the build that puts a helper where `glsl_compiler()` looks.
+pub fn skip_without_compiler() -> bool {
+    if glsl_compiler_ready() {
+        return false;
     }
-    static COMPILER_POOL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _compiler_pool = COMPILER_POOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = std::io::Write::write_fmt(
+        &mut std::io::stderr(),
+        format_args!(
+            "skipped validate_effect: pm-glsl-compiler is not built; from engine/ run \
+             `CARGO_TARGET_DIR=\"$PWD/../apps/native/target\" cargo build --locked \
+             -p pm-glsl --bin pm-glsl-compiler`, or set POWERMOVE_GLSL_COMPILER. The \
+             target dir must be the one the acceptance tests were built into, whose \
+             debug/ directory the scenario reads.\n"
+        ),
+    );
+    true
+}
+
+fn synthetic_effect() -> serde_json::Value {
+    json!({"id":"Synthetic.effect","label":"Synthetic","group":"Synthetic","params":[{"k":"amount","def":1}],"frag":"o=vec4(1.);"})
+}
+
+/// The half of A532 that rejects malformed definitions before any shader is
+/// handed to the compiler, so it holds on a machine with no helper at all.
+pub fn validate_effect_refusals() -> Check {
     let mut f = Fixture::new()?;
     let before = f.document()?;
     let revision = f.revision();
-    let definition = json!({"id":"Synthetic.effect","label":"Synthetic","group":"Synthetic","params":[{"k":"amount","def":1}],"frag":"o=vec4(1.);"});
-    let expected = json!({"valid":true,"id":"Synthetic.effect","parameterCount":1,"compiledPasses":1});
-    assert_eq!(
-        f.call("validate_effect", json!({"definition":definition}))?,
-        expected
-    );
+    definition_refusals(&mut f, &synthetic_effect())?;
+    assert_eq!(f.document()?, before);
+    assert_eq!(f.revision(), revision);
+    Ok(())
+}
+
+fn definition_refusals(f: &mut Fixture, definition: &serde_json::Value) -> Check {
     for (key, value, diagnostic) in [
         ("id", json!(""), "effect: invalid id \"\""),
         (
@@ -272,6 +290,32 @@ pub fn validate_effect() -> Check {
             json!({"definition":invalid})
         )?["message"],
         "effect \"Synthetic.effect\": \"label\" is required"
+    );
+    Ok(())
+}
+
+/// Effect admission compiles the shader without registering it or editing the project.
+pub fn validate_effect() -> Check {
+    let mut f = Fixture::new()?;
+    let before = f.document()?;
+    let revision = f.revision();
+    let definition = synthetic_effect();
+    definition_refusals(&mut f, &definition)?;
+    if !glsl_compiler_ready() {
+        // A required inventory case with a missing prerequisite is a failed
+        // case, never a pass; the test wrappers are what may skip, and they
+        // print this reason.
+        return Err("blocked: pm-glsl-compiler is not built; from engine/ run \
+             `CARGO_TARGET_DIR=\"$PWD/../apps/native/target\" cargo build --locked \
+             -p pm-glsl --bin pm-glsl-compiler`, or set POWERMOVE_GLSL_COMPILER"
+            .into());
+    }
+    static COMPILER_POOL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _compiler_pool = COMPILER_POOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let expected = json!({"valid":true,"id":"Synthetic.effect","parameterCount":1,"compiledPasses":1});
+    assert_eq!(
+        f.call("validate_effect", json!({"definition":definition}))?,
+        expected
     );
     let mut invalid_shader = definition.clone();
     invalid_shader["frag"] = json!("outColor=vec4(1.);");
