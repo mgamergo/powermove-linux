@@ -176,8 +176,38 @@ pub fn manage() -> Check {
     Ok(())
 }
 
+/// The `pm-glsl-compiler` helper `validate_effect` spawns, when the machine
+/// has one: `POWERMOVE_GLSL_COMPILER`, else the copy beside the test binary.
+fn glsl_compiler() -> Option<std::path::PathBuf> {
+    if let Some(path) = std::env::var_os("POWERMOVE_GLSL_COMPILER") {
+        return Some(path.into());
+    }
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let dir = if dir.file_name().is_some_and(|name| name == "deps") {
+        dir.parent()?
+    } else {
+        dir
+    };
+    let path = dir.join("pm-glsl-compiler");
+    path.is_file().then_some(path)
+}
+
+/// Whether scenario A532's shader helper is built on this machine.
+pub fn glsl_compiler_ready() -> bool {
+    glsl_compiler().is_some()
+}
+
 /// Effect admission compiles the shader without registering it or editing the project.
 pub fn validate_effect() -> Check {
+    if !glsl_compiler_ready() {
+        // The scenario is a required inventory case: a missing prerequisite is
+        // a failed case, never a pass. The test wrapper in `tests/headless.rs`
+        // is the one place that may skip, and it prints this reason.
+        return Err("blocked: pm-glsl-compiler is not built; build it with \
+             `cargo build -p pm-glsl --bin pm-glsl-compiler` or set POWERMOVE_GLSL_COMPILER"
+            .into());
+    }
     static COMPILER_POOL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _compiler_pool = COMPILER_POOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut f = Fixture::new()?;

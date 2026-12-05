@@ -396,6 +396,26 @@ fn packed_and_paletted_rgb_video_reads_as_rgb() {
     }
 }
 
+/// The AAC encoder `gen.sh` used for the platform-role files, recorded beside
+/// the corpus in `CORPUS.txt`. The priming is the encoder's, and a macOS FFmpeg
+/// built without AudioToolbox writes FFmpeg's AAC exactly like a Linux host
+/// does, which no `cfg!(target_os)` test can see.
+fn corpus_aac_encoder(dir: &Path) -> &'static str {
+    let manifest = dir.join("CORPUS.txt");
+    let text = std::fs::read_to_string(&manifest).unwrap_or_else(|e| {
+        panic!(
+            "{}: {e}; regenerate the corpus with tests/corpus/gen.sh so it records \
+             which AAC encoder it used",
+            manifest.display()
+        )
+    });
+    match text.lines().find_map(|line| line.strip_prefix("aac_encoder=")) {
+        Some("aac_at") => "aac_at",
+        Some("aac") => "aac",
+        other => panic!("{}: unknown aac_encoder {other:?}", manifest.display()),
+    }
+}
+
 #[test]
 #[ignore]
 fn corpus_probe_facts() {
@@ -405,10 +425,33 @@ fn corpus_probe_facts() {
             .unwrap_or_else(|e| panic!("{name}: {e}"))
             .probe
     };
+    // Apple's encoder declares 2,112 samples of priming in the edit list;
+    // FFmpeg's own AAC declares 1,024. The probe reads whichever the file
+    // carries — the value is the encoder's, not a number the fixture is made to
+    // claim — so the expectation comes from the encoder `gen.sh` recorded, not
+    // from the platform the test happens to run on.
+    let aac = corpus_aac_encoder(&c);
+    let apple_priming = if aac == "aac_at" { 2112 } else { 1024 };
     assert_eq!(
         audio_priming(&c.join("sine-aac-at.m4a")),
-        Some((2112, PrimingSource::EditList))
+        Some((apple_priming, PrimingSource::EditList))
     );
+    if aac == "aac" {
+        // A host without AudioToolbox gets FFmpeg's encoder for both AAC roles,
+        // so the Apple edit-list case has no distinct fixture here: assert that
+        // sameness instead of letting the name imply coverage it has not got.
+        assert_eq!(
+            audio_priming(&c.join("sine-aac-at.m4a")),
+            audio_priming(&c.join("sine-aac-ff.m4a"))
+        );
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!(
+                "sine-aac-at.m4a: no AudioToolbox AAC on this host; both AAC roles carry \
+                 FFmpeg's {apple_priming} samples of priming\n"
+            ),
+        );
+    }
     assert_eq!(
         audio_priming(&c.join("sine-lame.mp3")),
         Some((1105, PrimingSource::LameHeader))
@@ -466,9 +509,56 @@ fn corpus_probe_facts() {
     assert!(vfr.variable_rate);
     assert!(vfr.max_frame_duration > vfr.min_frame_duration);
     assert!(!v("h264-bpyramid.mp4").video.unwrap().variable_rate);
-    // Decode cost, poster, filmstrip.
+    // Decode cost, poster, filmstrip. `DecodeCost::hardware` is "the preferred
+    // backend decodes this codec in hardware on this machine" (`probe/mod.rs`),
+    // a property of the host rather than of the fixture, so the class asserted
+    // here is what the cost model must say for that capability: S6's Medium
+    // decode for 4K long-GOP HEVC where it is hardware-decoded, and Heavy where
+    // 4K long-GOP HEVC falls to software.
     let u = v("uhd-hevc-main10.mov").video.unwrap();
-    assert!(u.decode.hardware);
+    assert!(!u.decode.intra_only);
+    assert!(u.decode.pixels_per_frame > 1920 * 1080);
+    #[cfg(target_os = "macos")]
+    assert_eq!(u.decode.backend, pm_media::decode::Backend::VideoToolbox);
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        u.decode.backend,
+        pm_media::decode::Backend::Ffmpeg,
+        "10-bit HEVC is the software path here: the hardware arm takes 8-bit 4:2:0 only"
+    );
+    assert_eq!(
+        u.decode.class,
+        if u.decode.hardware {
+            CostClass::Medium
+        } else {
+            CostClass::Heavy
+        }
+    );
+    if !u.decode.hardware {
+        // libtest captures `eprintln!` on a passing test; the descriptor keeps
+        // the missing capability visible in the suite's output.
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!(
+                "uhd-hevc-main10.mov: no hardware decode for hevc 10-bit on {:?}; \
+                 the cost class is Heavy (Medium applies where the backend decodes it)\n",
+                u.decode.backend
+            ),
+        );
+    }
+    // The other side of the boundary: the same codec at 320x180, where
+    // `decode_cost` takes the hardware arm, so the class is Light on a host
+    // that decodes HEVC in hardware and Medium where it falls to software. The
+    // pair fails if the class stops following the size and the hardware rules.
+    let hd = v("hevc-main10.mov").video.unwrap();
+    assert_eq!(
+        hd.decode.class,
+        if hd.decode.hardware {
+            CostClass::Light
+        } else {
+            CostClass::Medium
+        }
+    );
     assert_eq!(
         v("prores422hq-vt.mov").video.unwrap().decode.class,
         CostClass::Light

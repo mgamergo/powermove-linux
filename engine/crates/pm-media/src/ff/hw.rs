@@ -102,25 +102,51 @@ fn vaapi_nodes(prefer: Option<u32>) -> Vec<Candidate> {
         .collect()
 }
 
+/// A CUDA candidate only where the driver exposes a node: `PM_HWACCEL=nvdec`
+/// on a host with no NVIDIA device asks for a decoder that cannot open, and
+/// reporting it as available would claim a hardware decode that falls back to
+/// software.
+fn cuda_nodes() -> Vec<Candidate> {
+    let present = std::fs::read_dir("/dev")
+        .map(|entries| {
+            entries.flatten().any(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                match name.strip_prefix("nvidia") {
+                    Some(rest) => {
+                        name == "nvidiactl"
+                            || (!rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+                    }
+                    None => false,
+                }
+            })
+        })
+        .unwrap_or(false);
+    let mut nodes = Vec::new();
+    if present {
+        nodes.push(Candidate {
+            api: HwApi::Cuda,
+            device: None,
+        });
+    }
+    nodes
+}
+
 pub(crate) fn candidates() -> Vec<Candidate> {
     let mode = mode();
     if mode == Mode::Off {
         return vec![];
     }
     let prefer = selected_vendor();
-    let cuda = || Candidate {
-        api: HwApi::Cuda,
-        device: None,
-    };
     let vaapi = vaapi_nodes(prefer);
     match mode {
         Mode::Off => vec![],
-        Mode::Nvdec => vec![cuda()],
+        Mode::Nvdec => cuda_nodes(),
         Mode::Vaapi => vaapi,
         Mode::Auto => match prefer {
-            Some(0x1002) | Some(0x8086) => vaapi.into_iter().chain([cuda()]).collect(),
-            Some(0x10de) => [cuda()].into_iter().chain(vaapi).collect(),
-            _ => vaapi.into_iter().chain([cuda()]).collect(),
+            Some(0x1002) | Some(0x8086) => vaapi.into_iter().chain(cuda_nodes()).collect(),
+            Some(0x10de) => cuda_nodes().into_iter().chain(vaapi).collect(),
+            _ => vaapi.into_iter().chain(cuda_nodes()).collect(),
         },
     }
 }

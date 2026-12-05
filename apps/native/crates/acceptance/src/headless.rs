@@ -35,7 +35,15 @@ fn scenario(id: &str) -> Check {
     (case.run)()
 }
 pub fn check(name: &str) -> Check {
-    let (_, ids) = TOOLS.iter().find(|t| t.0 == name).ok_or("unprobed tool")?;
+    contract(name)?;
+    scenarios(name)
+}
+
+/// The half of [`check`] that needs no shader compiler: the frozen catalog's
+/// spec, the session lifecycle and the refreshed baselines. Kept separate so a
+/// scenario whose tool cannot run here still has its contract verified.
+pub fn contract(name: &str) -> Check {
+    TOOLS.iter().find(|t| t.0 == name).ok_or("unprobed tool")?;
     // These are the actual public name/description/input schemas, including the
     // Studio overlays (get_3d_scene, edit_3d, export_video); source snapshots stay frozen.
     let expected = crate::main_reference::expected_catalog();
@@ -51,6 +59,12 @@ pub fn check(name: &str) -> Check {
     if ["get_timeline", "get_3d_scene"].contains(&name) {
         refreshed_baseline(name)?;
     }
+    Ok(())
+}
+
+/// The scenario arms of [`check`]: one real assertion per bound case id.
+pub fn scenarios(name: &str) -> Check {
+    let (_, ids) = TOOLS.iter().find(|t| t.0 == name).ok_or("unprobed tool")?;
     for id in *ids {
         scenario(id)?;
     }

@@ -1809,10 +1809,17 @@ fn split_and_trim_render_identical_frames_around_cut_headlessly() {
             ],
         ),
     ] {
+        // `taskpolicy -b` is macOS's background QoS for the child; Linux has
+        // no such wrapper, and the frames are the same without it.
+        let mut command = if cfg!(target_os = "macos") {
+            let mut command = std::process::Command::new("taskpolicy");
+            command.arg("-b").arg(&ffmpeg);
+            command
+        } else {
+            std::process::Command::new(&ffmpeg)
+        };
         assert!(
-            std::process::Command::new("taskpolicy")
-                .arg("-b")
-                .arg(&ffmpeg)
+            command
                 .args(["-v", "error", "-y"])
                 .args(args)
                 .arg(path)
@@ -2338,8 +2345,185 @@ fn group_3d_layers_auto_enables_3d_and_centers_depth_pivot() {
     );
     let g = layer(&s, "g3d");
     assert_eq!(get(&g, &["threeD"]).as_bool(), Some(true));
-    assert!((num(&g, &["p", "anchor.z", "v"]) - 200.0).abs() < 1e-4);
-    assert!((num(&g, &["p", "position.z", "v"]) - 200.0).abs() < 1e-4);
+    let anchor_z = num(&g, &["p", "anchor.z", "v"]);
+    assert!(
+        (anchor_z - 200.0).abs() < 1e-4,
+        "anchor.z is {anchor_z}, want 200.0"
+    );
+    let position_z = num(&g, &["p", "position.z", "v"]);
+    assert!(
+        (position_z - 200.0).abs() < 1e-4,
+        "position.z is {position_z}, want 200.0"
+    );
+}
+
+/// A 2D group inside a 3D parent is not itself 3D, and it still gets a pivot.
+/// The hand-built fixture omits `p.scale.x`/`p.scale.y`, which read as zero, so
+/// the affine union inverts nowhere and the projective fallback supplies x and
+/// y — delete that fallback and the pivot is 0. Depth is a separate assertion:
+/// both channels stay 0 while a member sits at `z` 300.
+#[test]
+fn group_inside_a_3d_parent_gets_a_pivot_and_no_depth() {
+    let mut s = store_with(|p| {
+        p.as_object_mut().unwrap().insert(
+            "layers",
+            parse(
+                r#"[
+                    {"id":"g3d","type":"group","name":"Stack","threeD":true,
+                     "from":0,"dur":4,"on":true,
+                     "p":{"position.x":{"v":0,"kf":[]},"position.y":{"v":0,"kf":[]},
+                          "position.z":{"v":0,"kf":[]},"anchor.x":{"v":0,"kf":[]},
+                          "anchor.y":{"v":0,"kf":[]},"anchor.z":{"v":0,"kf":[]},
+                          "rotation":{"v":0,"kf":[]},"rotation.x":{"v":0,"kf":[]},
+                          "rotation.y":{"v":0,"kf":[]},"perspective":{"v":50,"kf":[]}},
+                     "d":{},"fx":[]},
+                    {"id":"a","type":"shape","name":"A","group":"g3d","from":0,"dur":4,"on":true,
+                     "p":{"position.x":{"v":400,"kf":[]},"position.y":{"v":300,"kf":[]},
+                          "position.z":{"v":100,"kf":[]},"anchor.z":{"v":0,"kf":[]}},
+                     "d":{"w":100,"h":100},"fx":[]},
+                    {"id":"b","type":"shape","name":"B","group":"g3d","from":0,"dur":4,"on":true,
+                     "p":{"position.x":{"v":600,"kf":[]},"position.y":{"v":300,"kf":[]},
+                          "position.z":{"v":300,"kf":[]},"anchor.z":{"v":0,"kf":[]}},
+                     "d":{"w":100,"h":100},"fx":[]}
+                ]"#,
+            )
+            .unwrap(),
+        );
+    });
+    run(
+        &mut s,
+        GroupCommand::Group {
+            layer_ids: vec!["a".into(), "b".into()],
+            group_id: "inner".into(),
+            name: Some("Inner".into()),
+            time: 0.0,
+        },
+    );
+    let g = layer(&s, "inner");
+    assert_eq!(
+        g.get("threeD").and_then(Value::as_bool),
+        None,
+        "the inner group is not 3D, whatever its parent is"
+    );
+    assert_eq!(num(&g, &["p", "anchor.z", "v"]), 0.0);
+    assert_eq!(num(&g, &["p", "position.z", "v"]), 0.0);
+    // The group still gets a pivot from its members' x: 100 wide at 400 and at
+    // 600 spans 350..650 and centres at 500. This fixture pins the pivot and
+    // the depth channels, not the choice between the two unions — its members
+    // carry no scale, so the affine union cannot invert and both readings land
+    // on the projective one; `group_inside_a_3d_parent_takes_the_affine_union`
+    // is the test for that choice.
+    let anchor_x = num(&g, &["p", "anchor.x", "v"]);
+    assert!(
+        (anchor_x - 500.0).abs() < 1e-6,
+        "anchor.x is {anchor_x}, want the union centre 500.0"
+    );
+    assert_eq!(anchor_x, num(&g, &["p", "position.x", "v"]));
+}
+
+/// The choice between the two unions, which needs a tilted 3D member: every
+/// scale channel is present so the affine matrix inverts, and the 3D member's
+/// `rotation.y` is a transform only the projective union sees in x. The affine
+/// union spans 350..650 and centres at 500; the projective one takes the tilted
+/// member's depth extent into x and centres at 507.32 on this fixture, so
+/// reading `is_3d_layer(g)` instead of the group's own flag moves `anchor.x`
+/// and this assertion fails.
+#[test]
+fn group_inside_a_3d_parent_takes_the_affine_union() {
+    let mut s = store_with(|p| {
+        p.as_object_mut().unwrap().insert(
+            "layers",
+            parse(
+                r#"[
+                    {"id":"g3d","type":"group","name":"Stack","threeD":true,
+                     "from":0,"dur":4,"on":true,
+                     "p":{"position.x":{"v":0,"kf":[]},"position.y":{"v":0,"kf":[]},
+                          "position.z":{"v":0,"kf":[]},"anchor.x":{"v":0,"kf":[]},
+                          "anchor.y":{"v":0,"kf":[]},"anchor.z":{"v":0,"kf":[]},
+                          "scale.x":{"v":100,"kf":[]},"scale.y":{"v":100,"kf":[]},
+                          "scale.z":{"v":100,"kf":[]},"rotation":{"v":0,"kf":[]},
+                          "rotation.x":{"v":0,"kf":[]},"rotation.y":{"v":0,"kf":[]},
+                          "perspective":{"v":50,"kf":[]}},
+                     "d":{},"fx":[]},
+                    {"id":"a","type":"shape","name":"Tilted","threeD":true,"group":"g3d",
+                     "from":0,"dur":4,"on":true,
+                     "p":{"position.x":{"v":400,"kf":[]},"position.y":{"v":300,"kf":[]},
+                          "position.z":{"v":0,"kf":[]},"anchor.x":{"v":0,"kf":[]},
+                          "anchor.y":{"v":0,"kf":[]},"anchor.z":{"v":0,"kf":[]},
+                          "scale.x":{"v":100,"kf":[]},"scale.y":{"v":100,"kf":[]},
+                          "scale.z":{"v":100,"kf":[]},"rotation":{"v":0,"kf":[]},
+                          "rotation.x":{"v":0,"kf":[]},"rotation.y":{"v":45,"kf":[]},
+                          "perspective":{"v":50,"kf":[]}},
+                     "d":{"w":100,"h":100},"fx":[]},
+                    {"id":"b","type":"shape","name":"Flat","group":"g3d","from":0,"dur":4,
+                     "on":true,
+                     "p":{"position.x":{"v":600,"kf":[]},"position.y":{"v":300,"kf":[]},
+                          "anchor.x":{"v":0,"kf":[]},"anchor.y":{"v":0,"kf":[]},
+                          "scale.x":{"v":100,"kf":[]},"scale.y":{"v":100,"kf":[]},
+                          "rotation":{"v":0,"kf":[]}},
+                     "d":{"w":100,"h":100},"fx":[]}
+                ]"#,
+            )
+            .unwrap(),
+        );
+    });
+    run(
+        &mut s,
+        GroupCommand::Group {
+            layer_ids: vec!["a".into(), "b".into()],
+            group_id: "inner".into(),
+            name: Some("Inner".into()),
+            time: 0.0,
+        },
+    );
+    let g = layer(&s, "inner");
+    assert_eq!(g.get("threeD").and_then(Value::as_bool), None);
+    let anchor_x = num(&g, &["p", "anchor.x", "v"]);
+    assert!(
+        (anchor_x - 500.0).abs() < 1e-6,
+        "anchor.x is {anchor_x}, want the affine centre 500.0, not the projective 507.32"
+    );
+    assert_eq!(anchor_x, num(&g, &["p", "position.x", "v"]));
+    assert_eq!(num(&g, &["p", "anchor.z", "v"]), 0.0);
+}
+
+/// One 3D layer among 2D ones keeps the group 2D, so the placement leaves the
+/// depth pivot alone instead of inventing a z the artwork does not have.
+#[test]
+fn mixed_depth_group_stays_2d_and_leaves_the_depth_pivot_at_zero() {
+    let mut s = store_with(|p| {
+        p.as_object_mut().unwrap().insert(
+            "layers",
+            parse(
+                r#"[
+                    {"id":"a","type":"shape","name":"Front","threeD":true,"from":0,"dur":4,"on":true,
+                     "p":{"position.x":{"v":400,"kf":[]},"position.y":{"v":300,"kf":[]},"position.z":{"v":100,"kf":[]},"anchor.x":{"v":0,"kf":[]},"anchor.y":{"v":0,"kf":[]},"anchor.z":{"v":0,"kf":[]},"scale.x":{"v":100,"kf":[]},"scale.y":{"v":100,"kf":[]},"scale.z":{"v":100,"kf":[]},"rotation":{"v":0,"kf":[]},"opacity":{"v":100,"kf":[]}},
+                     "d":{"w":100,"h":100},"fx":[]},
+                    {"id":"b","type":"shape","name":"Flat","from":0,"dur":4,"on":true,
+                     "p":{"position.x":{"v":600,"kf":[]},"position.y":{"v":300,"kf":[]},"anchor.x":{"v":0,"kf":[]},"anchor.y":{"v":0,"kf":[]},"anchor.z":{"v":0,"kf":[]},"scale.x":{"v":100,"kf":[]},"scale.y":{"v":100,"kf":[]},"rotation":{"v":0,"kf":[]},"opacity":{"v":100,"kf":[]}},
+                     "d":{"w":100,"h":100},"fx":[]}
+                ]"#,
+            )
+            .unwrap(),
+        );
+    });
+    run(
+        &mut s,
+        GroupCommand::Group {
+            layer_ids: vec!["a".into(), "b".into()],
+            group_id: "gmixed".into(),
+            name: Some("Mixed".into()),
+            time: 0.0,
+        },
+    );
+    let g = layer(&s, "gmixed");
+    assert_eq!(
+        g.get("threeD").and_then(Value::as_bool),
+        None,
+        "a group with a 2D member stays 2D"
+    );
+    assert_eq!(num(&g, &["p", "anchor.z", "v"]), 0.0);
+    assert_eq!(num(&g, &["p", "position.z", "v"]), 0.0);
 }
 
 #[test]

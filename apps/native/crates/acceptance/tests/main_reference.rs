@@ -213,6 +213,43 @@ fn main_filtered_pass_blocker_and_invalid_filters_are_distinct() {
     assert!(one("A517").is_err());
     assert!(one("MAIN.nonexistent").is_err());
 }
+
+/// The region-pan camera captions declare three parameter variants
+/// (`timeline`, `top-edge outward`, `media and shadow`) and no native check
+/// runs any of them: the pan/zoom controller is a named backing, not a test
+/// that quietly vanished. A lane reading "0 of 3" here gets the missing
+/// capability and the reason with it.
+#[test]
+fn camera_region_variants_stay_blocked_by_the_viewer_navigation_backing() {
+    let c = Catalog::embedded().unwrap();
+    let report = main_reference::run(
+        &c,
+        &Filter {
+            workflow: None,
+            case: Some("MAIN.E2E.apps/desktop/e2e/region-pan-performance.spec.ts#L9".into()),
+        },
+        &[],
+        None,
+    )
+    .unwrap();
+    assert_eq!(report.counts(), (0, 0, 1));
+    assert_eq!(report.exit_code(true), 2);
+    let case = &report.cases[0];
+    assert_eq!(case.status, Status::BlockedBy);
+    assert_eq!(
+        case.blocked_by.as_deref(),
+        Some("native-app:native-viewer-navigation")
+    );
+    assert!(case.needs_macos);
+    assert!(
+        case.reason.contains("timeline")
+            && case.reason.contains("top-edge outward")
+            && case.reason.contains("media and shadow"),
+        "all three camera variants are named: {}",
+        case.reason
+    );
+    assert!(case.reason.contains("wheel/trackpad/pinch/pan/fit"));
+}
 #[test]
 fn cli_defaults_to_main_and_requires_explicit_legacy_selection() {
     let binary = env!("CARGO_BIN_EXE_pm-acceptance");

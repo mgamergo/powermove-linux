@@ -906,12 +906,28 @@ pub fn group_placement(
     measure: &mut dyn TextMeasure,
     host: &mut dyn LayerHost,
 ) -> JsResult<Option<Bounds>> {
+    // The group's own flag, the same value the depth write below reads: a 2D
+    // group inside a 3D parent is not itself 3D (`is_3d_layer` would say it is,
+    // through its ancestor) and keeps the affine union its rotation expects.
+    let own_three_d = node::truthy(node::member(edit.layer(group), "threeD"));
     let bounds = edit.read(|s| {
         let g = s
             .layers()
             .get(group)
             .ok_or_else(|| JsThrow::type_error("Group not found"))?;
-        s.editor_bounds(g, time, measure, host)
+        // A 3D group centers its pivot in depth too, and only the projective
+        // union (`PM.groupBounds`) carries `z`; the affine tools' 2D union
+        // would leave `anchor.z` at zero. A 2D group keeps the affine union it
+        // had, and takes the projective one only when the affine matrix under
+        // a 3D ancestor does not invert (it does not: the placement then still
+        // gets a pivot in x and y, and the depth write below stays off).
+        if own_three_d {
+            s.group_bounds(g, time, measure, host)
+        } else if let Some(b) = s.editor_bounds(g, time, measure, host)? {
+            Ok(Some(b))
+        } else {
+            s.group_bounds(g, time, measure, host)
+        }
     })?;
     let Some(b) = bounds else {
         return Ok(None);
@@ -920,7 +936,7 @@ pub fn group_placement(
     let p = channel::read(edit.layer(group), "p")?;
     let mut patches = Vec::new();
     // `if (group.threeD && bounds.z0 !== undefined)`: a model group's depth.
-    let three_d = node::truthy(node::member(edit.layer(group), "threeD"));
+    let three_d = own_three_d;
     let mut axes = vec![("x", (b.x0 + b.x1) / 2.0), ("y", (b.y0 + b.y1) / 2.0)];
     if let (true, Some((z0, z1))) = (three_d, b.z) {
         axes.push(("z", (z0 + z1) / 2.0));

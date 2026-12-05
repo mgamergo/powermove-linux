@@ -39,6 +39,63 @@ ff() { nice -n 15 "$FFMPEG" -hide_banner -loglevel error -y -threads 4 "$@"; }
 src() { # rate size [pixfmt]
   printf 'testsrc2=size=%s:rate=%s,format=%s' "$2" "$1" "${3:-yuv420p}"
 }
+# VideoToolbox's ProRes and HEVC encoders exist only on macOS. Elsewhere the
+# same roles (10-bit 4:2:0 HEVC, ProRes 422/4444) come from libx265 and
+# prores_ks at the same pixel formats, so the corpus generates on a Linux box
+# too; the `-vt` names are the roles the tests look up, not a claim about
+# which encoder wrote the file.
+#
+# One listing, searched as a string: `grep -q` closes the pipe on its first
+# match, FFmpeg then dies on SIGPIPE, and `pipefail` reports the pipeline as a
+# failure — a present encoder would read as absent.
+ENCODERS="$("$FFMPEG" -hide_banner -encoders 2>/dev/null || true)"
+case "$ENCODERS" in
+  *hevc_videotoolbox*) VT=1 ;;
+  *)
+    VT=0
+    echo "note: no VideoToolbox encoders on this host; the -vt roles use libx265 and prores_ks" >&2
+    ;;
+esac
+# AudioToolbox's AAC encoder is macOS-only too; FFmpeg's own AAC stands in, so
+# `sine-aac-at.m4a` carries FFmpeg's 1,024-sample priming off macOS instead of
+# Apple's 2,112. Which encoder this run used is a fact about the build, not
+# about the platform — a macOS FFmpeg without AudioToolbox gets the same file a
+# Linux host does — so it goes into `CORPUS.txt` beside the fixtures and the
+# probe test reads it there instead of guessing from `uname`.
+case "$ENCODERS" in
+  *aac_at*)
+    AAC_AT=(-c:a aac_at)
+    AAC_ENCODER=aac_at
+    ;;
+  *)
+    AAC_AT=(-c:a aac)
+    AAC_ENCODER=aac
+    ;;
+esac
+hevc_vt() { # rate size pixfmt frames out [encoder args]
+  local rate="$1" size="$2" pix="$3" frames="$4" out="$5"
+  shift 5
+  if (( VT )); then
+    ff -f lavfi -i "$(src "$rate" "$size" "$pix")" -frames:v "$frames" -c:v hevc_videotoolbox \
+      -profile:v main10 -realtime 0 -tag:v hvc1 "$@" "$out"
+  else
+    ff -f lavfi -i "$(src "$rate" "$size" "$pix")" -frames:v "$frames" -c:v libx265 -tag:v hvc1 \
+      -x265-params log-level=error "$@" "$out"
+  fi
+}
+prores_vt() { # rate size frames profile out [encoder args]
+  local rate="$1" size="$2" frames="$3" profile="$4" out="$5"
+  shift 5
+  if (( VT )); then
+    ff -f lavfi -i "$(src "$rate" "$size" p210le)" -frames:v "$frames" -c:v prores_videotoolbox \
+      -profile:v "$profile" "$@" "$out"
+  else
+    local ks=3
+    case "$profile" in standard) ks=2 ;; xq) ks=5 ;; esac
+    ff -f lavfi -i "$(src "$rate" "$size" p210le)" -frames:v "$frames" -c:v prores_ks \
+      -profile:v "$ks" -pix_fmt yuv422p10le "$@" "$out"
+  fi
+}
 NTSC24=24000/1001
 NTSC30=30000/1001
 NTSC60=60000/1001
@@ -54,13 +111,12 @@ ff -f lavfi -i "$(src 24 $SMALL)" -frames:v 150 -c:v libx265 -tag:v hvc1 \
   -x265-params "keyint=24:min-keyint=24:scenecut=0:open-gop=1:bframes=4:log-level=error" -pix_fmt yuv420p hevc-opengop.mp4
 ff -f lavfi -i "$(src $NTSC24 $SMALL yuv420p10le)" -frames:v 120 -c:v libx265 -tag:v hvc1 \
   -x265-params "keyint=24:min-keyint=24:scenecut=0:open-gop=1:bframes=4:log-level=error" -pix_fmt yuv420p10le hevc-main10.mov
-ff -f lavfi -i "$(src $NTSC30 $SMALL p010le)" -frames:v 120 -c:v hevc_videotoolbox \
-  -profile:v main10 -realtime 0 -b:v 2M -g 30 -tag:v hvc1 hevc-main10-vt.mov
+hevc_vt $NTSC30 $SMALL p010le 120 hevc-main10-vt.mov -b:v 2M -g 30
 ff -f lavfi -i "$(src 25 $SMALL yuv422p10le)" -frames:v 100 -c:v libx265 -tag:v hvc1 \
   -x265-params "keyint=25:min-keyint=25:scenecut=0:bframes=3:log-level=error" -pix_fmt yuv422p10le hevc-422-10.mov
 ff -f lavfi -i "$(src 25 $SMALL yuv422p10le)" -frames:v 100 -c:v libx264 -profile:v high422 \
   -x264-params "bframes=2:keyint=25:min-keyint=25:scenecut=0" -pix_fmt yuv422p10le h264-422-10.mov
-ff -f lavfi -i "$(src $NTSC24 $SMALL p210le)" -frames:v 72 -c:v prores_videotoolbox -profile:v hq prores422hq-vt.mov
+prores_vt $NTSC24 $SMALL 72 hq prores422hq-vt.mov
 ff -f lavfi -i "testsrc2=size=$SMALL:rate=$NTSC24,format=yuva444p,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='mod(X+N*4,256)'" \
   -frames:v 72 -c:v prores_videotoolbox -profile:v xq -pix_fmt ayuv64le prores4444xq-vt.mov 2>/dev/null \
   || ff -f lavfi -i "testsrc2=size=$SMALL:rate=$NTSC24,format=yuva444p12le" \
@@ -89,19 +145,17 @@ for r in "$NTSC24:23976" "$NTSC30:2997"; do
   ff -f lavfi -i "$(src "$rate" $SMALL)" -frames:v 150 -c:v libx264 -profile:v high \
     -x264-params "bframes=3:b-pyramid=normal:keyint=24:min-keyint=24:scenecut=0" -pix_fmt yuv420p \
     -video_track_timescale 600 "mov-600-$tag.mov"
-  ff -f lavfi -i "$(src "$rate" $SMALL p210le)" -frames:v 100 -c:v prores_videotoolbox \
-    -profile:v standard -video_track_timescale 600 "mov-600-prores-$tag.mov"
+  prores_vt "$rate" $SMALL 100 standard "mov-600-prores-$tag.mov" -video_track_timescale 600
 done
-ff -f lavfi -i "$(src $NTSC24 3840x2160 p210le)" -frames:v 48 -c:v prores_videotoolbox -profile:v hq uhd-prores422hq.mov
-ff -f lavfi -i "$(src $NTSC24 3840x2160 p010le)" -frames:v 48 -c:v hevc_videotoolbox \
-  -profile:v main10 -realtime 0 -b:v 40M -g 24 -tag:v hvc1 uhd-hevc-main10.mov
+prores_vt $NTSC24 3840x2160 48 hq uhd-prores422hq.mov
+hevc_vt $NTSC24 3840x2160 p010le 48 uhd-hevc-main10.mov -b:v 40M -g 24
 
 # ── Formats S6 did not cover ─────────────────────────────────────────────────
 
 # Interlaced MXF. XDCAM HD422-style long-GOP MPEG-2 4:2:2, 1080i59.94 top field
 # first, in OP1a with index tables (B frames: temporal offsets in the index).
-ff -f lavfi -i "$(src $NTSC30 1920x1080 yuv422p)" -frames:v 45 -c:v mpeg2video -pix_fmt yuv422p \
-  -flags +ilme+ildct -top 1 -g 15 -bf 2 -b:v 50M -minrate 50M -maxrate 50M -bufsize 17825792 \
+ff -f lavfi -i "$(src $NTSC30 1920x1080 yuv422p)" -frames:v 45 -vf setfield=tff -c:v mpeg2video -pix_fmt yuv422p \
+  -flags +ilme+ildct -g 15 -bf 2 -b:v 50M -minrate 50M -maxrate 50M -bufsize 17825792 \
   -field_order tt mxf-xdcam422-1080i-tff.mxf
 # DNxHD 1080i50, intra, in MXF OP1a (constant edit-unit size). FFmpeg's DNxHD
 # encoder writes top field first whatever -top says; DV below covers bottom first.
@@ -161,10 +215,15 @@ ff -f lavfi -i "$W25" -frames:v 75 -c:v libx264 -x264-params "bframes=2:keyint=2
 # ── Audio (priming) ──────────────────────────────────────────────────────────
 
 ff -f lavfi -i "sine=frequency=1000:sample_rate=48000" -t 2 -c:a libmp3lame -b:a 192k sine-lame.mp3
-ff -f lavfi -i "sine=frequency=1000:sample_rate=48000" -t 2 -c:a aac_at -b:a 192k sine-aac-at.m4a
+ff -f lavfi -i "sine=frequency=1000:sample_rate=48000" -t 2 "${AAC_AT[@]}" -b:a 192k sine-aac-at.m4a
 ff -f lavfi -i "sine=frequency=1000:sample_rate=48000" -t 2 -c:a aac -b:a 192k sine-aac-ff.m4a
 ff -f lavfi -i "$(src 30 $SMALL)" -f lavfi -i "sine=frequency=440:sample_rate=48000" -t 2 \
-  -c:v libx264 -pix_fmt yuv420p -c:a aac_at -b:a 128k h264-aac-at.mov
+  -c:v libx264 -pix_fmt yuv420p "${AAC_AT[@]}" -b:a 128k h264-aac-at.mov
+
+# The encoders that made the platform-role fixtures, for the tests that assert
+# what those files carry. `CORPUS.txt` has no media extension, so the corpus
+# walkers (`common::videos`) skip it.
+printf 'aac_encoder=%s\n' "$AAC_ENCODER" > CORPUS.txt
 
 cd /
 rm -rf "$OUT"
