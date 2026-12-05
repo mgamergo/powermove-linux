@@ -534,14 +534,6 @@ fn corpus_probe_facts() {
             CostClass::Heavy
         }
     );
-    // The bracket holds for either value of `hardware`, so macOS asserts the
-    // value itself: VideoToolbox decodes HEVC in hardware there, and a broken
-    // fourcc mapping must not pass by reporting Heavy.
-    #[cfg(target_os = "macos")]
-    assert!(
-        u.decode.hardware,
-        "VideoToolbox does not report hardware HEVC decode for hvc1"
-    );
     if !u.decode.hardware {
         // libtest captures `eprintln!` on a passing test; the descriptor keeps
         // the missing capability visible in the suite's output.

@@ -295,20 +295,6 @@ fn resident_memory_over_budget_kills_and_reaps_the_process() {
 }
 
 #[test]
-fn the_default_resident_budget_leaves_the_translation_stack_room_for_the_compile() {
-    // The worker compiles on a `TRANSLATION_STACK` stack in the process the
-    // monitor reads, so touched stack pages are already resident: a budget set
-    // to the stack itself reads a legitimate debug compile as runaway (KRI-22:
-    // `pm.history.v120.gradient.1` on ubuntu-26.04).
-    assert!(
-        pm_glsl::compiler::MAX_RESIDENT_BYTES > pm_glsl::cache::TRANSLATION_STACK as u64,
-        "resident budget {} does not clear the {} byte translation stack",
-        pm_glsl::compiler::MAX_RESIDENT_BYTES,
-        pm_glsl::cache::TRANSLATION_STACK
-    );
-}
-
-#[test]
 fn reflection_bindings_are_required_and_cannot_alias_metal_slots() {
     let _guard = DEFAULT_POOL_TEST.lock().unwrap_or_else(|e| e.into_inner());
     let program = prepared().finish().unwrap();

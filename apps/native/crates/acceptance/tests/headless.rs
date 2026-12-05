@@ -12,15 +12,22 @@ get_panel_layout, get_3d_scene }
 /// `validate_effect` compiles a real shader through `pm-glsl-compiler`, which
 /// `cargo test` does not build (the workflow builds it as its own step). The
 /// scenario reports the missing prerequisite as a failure, so an inventory run
-/// never counts it as a pass; the test wrappers are what skip, and they print
-/// the reason because libtest captures `eprintln!` on a passing test.
+/// never counts it as a pass; this wrapper is the one place the gap may skip,
+/// and it names the variable because libtest captures `eprintln!` on a
+/// passing test.
 #[test]
 fn validate_effect() {
-    // Only scenario A532 needs the helper; the catalog spec, the session
-    // lifecycle and the definition refusals are checked on every machine.
+    // Only scenario A532 needs the helper; the catalog spec and the session
+    // lifecycle are checked on every machine.
     headless::contract("validate_effect").unwrap();
-    pm_acceptance::mcp_cases::validate_effect_refusals().unwrap();
-    if pm_acceptance::mcp_cases::skip_without_compiler() {
+    if !pm_acceptance::mcp_cases::glsl_compiler_ready() {
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!(
+                "skipped validate_effect: pm-glsl-compiler is not built; build it with \
+                 `cargo build -p pm-glsl --bin pm-glsl-compiler` or set POWERMOVE_GLSL_COMPILER\n"
+            ),
+        );
         return;
     }
     headless::scenarios("validate_effect").unwrap();

@@ -12,10 +12,8 @@
 # to the platform media-corpus cache; tests read it from
 # PM_MEDIA_CORPUS or that default.
 #
-# Encoders: FFmpeg with libx264, libx265, libvpx, SVT-AV1, prores_ks, dnxhd,
-# cfhd, dvvideo, mjpeg, mpeg2video, mpeg4, h263, wmv2 and flv, plus the
-# VideoToolbox encoders where the build has them. `$FFMPEG` wins; elsewhere
-# ffmpeg on the PATH is used off macOS and the Homebrew path on macOS.
+# Encoders: Homebrew FFmpeg (libx264, libx265, libvpx, SVT-AV1, VideoToolbox,
+# prores_ks, dnxhd, cfhd, dvvideo, mjpeg, mpeg2video, mpeg4, h263, wmv2, flv).
 # They only make test media; nothing here ships. Takes about three minutes at
 # -threads 4.
 set -euo pipefail
@@ -33,7 +31,7 @@ if [[ -z "${FFMPEG:-}" && "$(uname -s)" != "Darwin" ]] && command -v ffmpeg >/de
 else
   FFMPEG="${FFMPEG:-/opt/homebrew/bin/ffmpeg}"
 fi
-[[ -x "$FFMPEG" ]] || { echo "error: needs an FFmpeg binary at $FFMPEG (set FFMPEG=/path/to/ffmpeg)" >&2; exit 1; }
+[[ -x "$FFMPEG" ]] || { echo "error: needs Homebrew FFmpeg at $FFMPEG (brew install ffmpeg)" >&2; exit 1; }
 mkdir -p "$OUT.partial"
 cd "$OUT.partial"
 
@@ -92,15 +90,8 @@ prores_vt() { # rate size frames profile out [encoder args]
     ff -f lavfi -i "$(src "$rate" "$size" p210le)" -frames:v "$frames" -c:v prores_videotoolbox \
       -profile:v "$profile" "$@" "$out"
   else
-    local ks
-    case "$profile" in
-      standard) ks=2 ;;
-      hq) ks=3 ;;
-      *)
-        echo "error: prores_vt has no prores_ks mapping for profile '$profile'" >&2
-        return 1
-        ;;
-    esac
+    local ks=3
+    case "$profile" in standard) ks=2 ;; xq) ks=5 ;; esac
     ff -f lavfi -i "$(src "$rate" "$size" p210le)" -frames:v "$frames" -c:v prores_ks \
       -profile:v "$ks" -pix_fmt yuv422p10le "$@" "$out"
   fi

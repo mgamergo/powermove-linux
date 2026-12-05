@@ -5,6 +5,7 @@ macro_rules! checks {
     )*}
 }
 checks! {
+    effect_validator => "A532",
     wave5_lint => "A539", wave5_simplify => "A529",
     wave5_slip => "B258",
     wave5_strips => "A504", wave5_scene => "A508", wave5_list_media => "A513", wave5_manage_media => "A516", wave5_video => "A530", wave5_captions => "A550", wave5_video_refusals => "W057.mcp-refusals",
@@ -24,24 +25,6 @@ checks! {
     authored_f64 => "W063.properties", actor_history => "W075.history",
     engine_double => "W076.engine-hook", surface_double => "W032.surface-hook",
 }
-/// A532 needs `pm-glsl-compiler` for its compiling half, and this file's
-/// `checks!` wrapper unwraps every scenario body. The refusals run everywhere;
-/// the compiling half skips with a printed reason instead of failing a host
-/// that has no helper, while the scenario body itself keeps returning the
-/// `blocked:` error so no inventory run counts the gap as a pass.
-#[test]
-fn effect_validator() {
-    pm_acceptance::mcp_cases::validate_effect_refusals().unwrap();
-    if pm_acceptance::mcp_cases::skip_without_compiler() {
-        return;
-    }
-    let s = scenarios::all()
-        .into_iter()
-        .find(|s| s.id == "A532")
-        .unwrap();
-    (s.run)().unwrap();
-}
-
 #[test]
 fn corpus_json() {
     fixture::corpus_fixture("json").unwrap();

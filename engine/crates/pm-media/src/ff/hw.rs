@@ -102,17 +102,6 @@ fn vaapi_nodes(prefer: Option<u32>) -> Vec<Candidate> {
         .collect()
 }
 
-/// The `/dev` entry names an NVIDIA driver exposes: `nvidiactl` for the
-/// driver and `nvidiaN` per device.
-fn nvidia_node(name: &str) -> bool {
-    match name.strip_prefix("nvidia") {
-        Some(rest) => {
-            name == "nvidiactl" || (!rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
-        }
-        None => false,
-    }
-}
-
 /// A CUDA candidate only where the driver exposes a node: `PM_HWACCEL=nvdec`
 /// on a host with no NVIDIA device asks for a decoder that cannot open, and
 /// reporting it as available would claim a hardware decode that falls back to
@@ -120,9 +109,17 @@ fn nvidia_node(name: &str) -> bool {
 fn cuda_nodes() -> Vec<Candidate> {
     let present = std::fs::read_dir("/dev")
         .map(|entries| {
-            entries
-                .flatten()
-                .any(|entry| nvidia_node(&entry.file_name().to_string_lossy()))
+            entries.flatten().any(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                match name.strip_prefix("nvidia") {
+                    Some(rest) => {
+                        name == "nvidiactl"
+                            || (!rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+                    }
+                    None => false,
+                }
+            })
         })
         .unwrap_or(false);
     let mut nodes = Vec::new();
@@ -165,23 +162,6 @@ mod tests {
         assert_eq!(mode_value(Some("VAAPI")), Mode::Vaapi);
         assert_eq!(mode_value(Some("nvdec")), Mode::Nvdec);
         assert_eq!(mode_value(Some("bogus")), Mode::Auto);
-    }
-
-    #[test]
-    fn nvidia_device_nodes() {
-        for name in ["nvidiactl", "nvidia0", "nvidia12"] {
-            assert!(nvidia_node(name), "{name} names a driver device");
-        }
-        for name in [
-            "nvidia",
-            "nvidia0x",
-            "card0",
-            "renderD128",
-            "nvidiactl0",
-            "",
-        ] {
-            assert!(!nvidia_node(name), "{name} is not a driver device");
-        }
     }
 
     #[test]

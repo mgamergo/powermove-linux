@@ -49,16 +49,7 @@ fn active_reference_reports_actual_main_failures_and_keeps_compatibility_separat
         .filter(|c| c.status == Status::Fail)
         .map(|c| (&c.id, &c.reason))
         .collect();
-    // A532's compiling half needs `pm-glsl-compiler`. With the helper the run
-    // has no failing case and the blocked inventory makes the strict exit 2;
-    // without it the case fails with the reason naming the missing helper,
-    // which is exit 1 — a visible failure, never a silent pass.
-    let helper = pm_acceptance::mcp_cases::glsl_compiler_ready();
-    assert_eq!(
-        r.exit_code(true),
-        if helper { 2 } else { 1 },
-        "failing cases: {failing:?}"
-    );
+    assert_eq!(r.exit_code(true), 2, "failing cases: {failing:?}");
     let retired = r
         .cases
         .iter()
@@ -69,25 +60,7 @@ fn active_reference_reports_actual_main_failures_and_keeps_compatibility_separat
         retired.blocked_by.as_deref(),
         Some("delta-data:archived-web-export-preferences")
     );
-    assert_eq!(
-        r.counts(),
-        if helper { (1701, 0, 2644) } else { (1700, 1, 2644) },
-        "A532 is one pass with the helper and one named failure without it"
-    );
-    if !helper {
-        let only = r
-            .cases
-            .iter()
-            .filter(|c| c.status == Status::Fail)
-            .collect::<Vec<_>>();
-        assert_eq!(only.len(), 1, "only A532 fails here");
-        assert_eq!(only[0].id, "MAIN.MCP.validate_effect.behavior");
-        assert!(
-            only[0].reason.contains("blocked: pm-glsl-compiler is not built"),
-            "{}",
-            only[0].reason
-        );
-    }
+    assert_eq!(r.counts(), (1701, 0, 2644));
     assert_eq!(r.specs.len(), 397);
     assert_eq!(r.specs.iter().filter(|s| s.in_legacy_396).count(), 396);
     assert_eq!(r.specs.iter().filter(|s| s.in_370_roster).count(), 370);
@@ -137,31 +110,7 @@ fn active_reference_reports_actual_main_failures_and_keeps_compatibility_separat
             "{id}"
         );
     }
-    // The legacy run keeps its size either way; the helper decides whether
-    // A532 joins the pre-existing catalog-contract failure or stands alone.
-    let compat = r.compatibility.as_ref().unwrap();
-    let (cpass, cfail, cblocked) = compat.counts();
-    assert_eq!(
-        (cpass + cfail, cblocked),
-        (1426, 3178),
-        "the legacy run keeps its size"
-    );
-    assert_eq!(
-        (cpass, cfail),
-        if helper { (1425, 1) } else { (1424, 2) },
-        "A532 fails only without the helper; the other failure is the catalog contract"
-    );
-    // Name the cell that moves, so a same-count substitution cannot pass.
-    let compiler_failures = compat
-        .cases
-        .iter()
-        .filter(|c| c.status == Status::Fail && c.reason.contains("pm-glsl-compiler"))
-        .count();
-    assert_eq!(
-        compiler_failures,
-        if helper { 0 } else { 1 },
-        "exactly one legacy failure names the missing helper"
-    );
+    assert_eq!(r.compatibility.as_ref().unwrap().counts(), (1426, 0, 3178));
     for id in ["A506", "W007.mcp-utf16-ingress"] {
         assert!(
             r.compatibility_required_ids
@@ -226,14 +175,8 @@ fn active_reference_reports_actual_main_failures_and_keeps_compatibility_separat
         .skip(1)
         .map(|row| row[0].as_str())
         .collect::<BTreeSet<_>>();
-    let mut want_failures = failure_ids.clone();
-    if !helper {
-        // A532's compiling half has no helper on this host, and the case says
-        // so by failing with the reason that names it.
-        want_failures.insert("MAIN.MCP.validate_effect.behavior");
-    }
     assert_eq!(
-        want_failures,
+        failure_ids,
         r.cases
             .iter()
             .filter(|c| c.status == Status::Fail)
