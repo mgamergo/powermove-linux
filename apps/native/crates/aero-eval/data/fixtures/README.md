@@ -39,7 +39,11 @@ Broken extensions (written by the script, installed into the run's clean profile
 | `shot-notes` | runtime: building the panel reads `project.comp.layers`; a project has no `comp`, so it throws |
 | `mono` | wrong output: luma is subtracted from alpha, so the picture comes out as a negative |
 
-Layer fields beyond id, type, name, timing and content are left for the
-kernel to fill in, as the container fixtures in `engine/crates/pm-model`
-do. Whether the real host opens each fixture as intended is checked by the
-`none` harness on the first heavy slot (docs/native/aero-eval.md).
+Every layer carries its whole transform block: `p` with the planar channels at
+their `baseLayer` defaults (position centred in the 1280 × 720 composition) plus
+`CHANNELS_3D`, its `fx` and `masks` lists, its blend mode and its timing. Nothing
+hydrates a loaded document — a channel is read as `L.p[key]` (`PM.ev`), so a
+layer without `p` throws on its first channel and never draws. `pm-render`'s
+`src/fixture_failures_tests.rs` pins the data and plans every fixture to prove no
+layer failure. Whether the real host opens each fixture as intended is checked by
+the `none` harness on the first heavy slot (docs/native/aero-eval.md).

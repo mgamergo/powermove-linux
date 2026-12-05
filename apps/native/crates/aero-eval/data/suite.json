@@ -1,6 +1,6 @@
 {
  "format": "aero-eval-suite",
- "version": 3,
+ "version": 4,
  "tasks": [
   {
    "id": "cut-drop-flubbed-take",

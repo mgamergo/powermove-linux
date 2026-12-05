@@ -78,3 +78,6 @@ pub use shader_layers::all_builtin_definitions;
 
 mod parallel;
 mod pass_facts;
+
+#[cfg(test)]
+mod fixture_failures_tests;
