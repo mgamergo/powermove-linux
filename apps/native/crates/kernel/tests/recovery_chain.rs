@@ -177,6 +177,20 @@ fn saved_file(root: &TempDir, project: Value) -> std::path::PathBuf {
     path
 }
 
+/// Saves `project` as the app's older container holds it: the value is written
+/// as it is, so old 3D objects are still in the file for an open to upgrade.
+fn saved_legacy_file(root: &TempDir, project: Value) -> std::path::PathBuf {
+    let path = root.path("project.pmv");
+    let mut container = pm_model::json::Map::new();
+    container.insert("proj", project);
+    std::fs::write(
+        &path,
+        pm_model::json::to_canonical_string(&Value::Object(container)),
+    )
+    .unwrap();
+    path
+}
+
 /// The newest journal session in `folder` with its checkpoints removed: the
 /// app was killed before the session's first checkpoint landed (a large
 /// project takes seconds to write one).
@@ -348,7 +362,7 @@ fn an_upgraded_open_killed_before_its_first_checkpoint_recovers() {
         "layers",
         pm_model::json::parse(r#"[{"id":"M","type":"shape","name":"Model","from":0,"dur":1,"on":true,"p":{},"d":{"definition":"powermove.3d.obj-model"},"fx":[]}]"#).unwrap(),
     );
-    let path = saved_file(&root, p);
+    let path = saved_legacy_file(&root, p);
     {
         let mut k = kernel(&root.0);
         let (id, offered) = launch(&mut k, &path, RecoveryDecision::Recover);

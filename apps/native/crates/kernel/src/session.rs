@@ -863,6 +863,38 @@ fn saved_state(source: &OpenSource) -> Option<(crate::History, Value)> {
     }
 }
 
+/// The document and history a session holds once a file is open: an open that
+/// upgrades old 3D objects does so before the journal base is written, so the
+/// upgraded state is what the session journals and what recovery must compare.
+fn opened_state(
+    opened: &project_io::OpenedProject,
+) -> (pm_model::Document, Option<crate::History>) {
+    let history = opened.history.clone().unwrap_or_default();
+    if !crate::commands::scene3d::needs_upgrade(&opened.document, &history) {
+        return (opened.document.clone(), opened.history.clone());
+    }
+    let (document, history) =
+        crate::commands::scene3d::upgrade_document_history(opened.document.clone(), history);
+    (document, Some(history))
+}
+
+/// What recovery compares `source` against: the state above for a file an open
+/// upgraded, the saved history and workspace from the open source otherwise.
+fn recovery_inputs(
+    source: &OpenSource,
+    upgraded: Option<&(pm_model::Document, Option<crate::History>)>,
+) -> (pm_model::Document, Option<(crate::History, Value)>) {
+    match upgraded {
+        Some((document, history)) => (
+            document.clone(),
+            saved_state(source).map(|(saved, workspace)| {
+                (history.clone().unwrap_or(saved), workspace)
+            }),
+        ),
+        None => (source_document(source), saved_state(source)),
+    }
+}
+
 impl Kernel {
     pub fn shell(&mut self, call: ShellCall) -> Result<ShellReply, KernelFailure> {
         let reply = self.shell_call(call);
@@ -1912,6 +1944,9 @@ impl Kernel {
         // A file entry whose unsaved work may be this file's (id, file name).
         let mut maybe_left: Option<(String, String)> = None;
         let mut pre_recovered = None;
+        // A file an open upgrades is held, journaled and recovered as the
+        // upgrade leaves it: its journal base is written from that state.
+        let mut upgraded_state: Option<(pm_model::Document, Option<crate::History>)> = None;
         let (source, destination, base) = match source {
             SessionSource::New(value) => {
                 let w = self
@@ -2287,11 +2322,15 @@ impl Kernel {
                     opened.file.envelope.workspace = Some(ws.clone());
                 }
                 // The opened tree is canonical already: hash it in place
-                // (memoized on the document, which recovery reuses).
-                let hash = opened
-                    .document
+                // (memoized on the document, which recovery reuses). An open
+                // that upgrades it holds the upgraded tree, so that is the
+                // base its journal is written from and what recovery compares.
+                let state = opened_state(&opened);
+                let hash = state
+                    .0
                     .canonical_hash()
                     .unwrap_or_else(|| crate::kernel::base_hash_of(&Value::Null));
+                upgraded_state = Some(state);
                 (OpenSource::File(opened), Destination::File(path), hash)
             }
         };
@@ -2317,8 +2356,7 @@ impl Kernel {
             .is_some_and(|dir| !crate::journal::sessions(dir).is_empty());
         let mut recovered = Recovery::Nothing;
         if journaled {
-            let document = source_document(&source);
-            let saved = saved_state(&source);
+            let (document, saved) = recovery_inputs(&source, upgraded_state.as_ref());
             let cached = pre_recovered.filter(|pre| {
                 journals.as_ref() == Some(&pre.dir)
                     && saved
@@ -2365,8 +2403,7 @@ impl Kernel {
             && !matches!(mode, RecoveryMode::Legacy)
             && let Some((entry, name)) = maybe_left
         {
-            let document = source_document(&source);
-            let saved = saved_state(&source);
+            let (document, saved) = recovery_inputs(&source, upgraded_state.as_ref());
             let found = self.recover_from(
                 &entry,
                 Some(&base),
