@@ -210,9 +210,9 @@ impl AlertRegistry {
                 .is_some_and(|pending| !pending.is_empty())
     }
 
-    fn insert(&mut self, id: ModalId, state: Rc<dyn AlertState>) -> bool {
+    fn insert(&mut self, id: ModalId, state: Rc<dyn AlertState>, slot_busy: bool) -> bool {
         let owner = state.owner_key();
-        let queued = self.owners.contains_key(&owner);
+        let queued = slot_busy || self.owners.contains_key(&owner);
         if queued {
             self.pending.entry(owner).or_default().push_back(id);
         } else {
@@ -261,12 +261,79 @@ fn presenter_content(presenter: &Entity<AlertPresenter>) -> ModalContentFactory 
     })
 }
 
+fn owner_window(owner: u64, cx: &App) -> Option<AnyWindowHandle> {
+    cx.windows()
+        .into_iter()
+        .find(|handle| handle.window_id().as_u64() == owner)
+}
+
+fn owner_is_front(owner: &WindowRef, cx: &App) -> bool {
+    owner_window(owner.key(), cx).is_some_and(|handle| cx.active_window() == Some(handle))
+}
+
+fn lane_escape<A: Clone>(alert: &Alert<A>) -> Option<AlertOutcome<A>> {
+    let escape = keyed(&alert.buttons)
+        .into_iter()
+        .find(|button| button.key == Key::Escape);
+    escape.map(|button| AlertOutcome {
+        action: button.action.clone(),
+        suppressed: alert.suppression.as_ref().map(|s| s.checked),
+    })
+}
+
+fn refresh_owner(owner: u64, cx: &mut App) {
+    let Some(target) = owner_window(owner, cx) else {
+        return;
+    };
+    cx.defer(move |cx| {
+        let _ = target.update(cx, |_, window, _| window.refresh());
+    });
+}
+
+fn restore_focus(owner: u64, focus: Option<FocusHandle>, cx: &mut App) {
+    let Some(focus) = focus else { return };
+    let Some(target) = owner_window(owner, cx) else {
+        return;
+    };
+    cx.defer(move |cx| {
+        let _ = target.update(cx, |_, window, cx| focus.focus(window, cx));
+    });
+}
+
+fn restore_present_refresh_detached(
+    app: AsyncApp,
+    owner: u64,
+    focus: Option<FocusHandle>,
+    mut modal: EmbeddedModalHost,
+    registry: Rc<RefCell<AlertRegistry>>,
+    presenter: WeakEntity<AlertPresenter>,
+) {
+    let executor = app.foreground_executor().clone();
+    executor
+        .spawn(async move {
+            app.update(move |cx| {
+                restore_focus(owner, focus, cx);
+                if let Some(presenter) = presenter.upgrade() {
+                    let next = registry.borrow_mut().pop_pending(owner);
+                    if let Some(next) = next {
+                        let content = presenter_content(&presenter);
+                        modal.present(next, content, cx);
+                        presenter.update(cx, |_, cx| cx.notify());
+                    }
+                }
+                refresh_owner(owner, cx);
+            });
+        })
+        .detach();
+}
+
 /// Linux implementation of the portable alert seam over the embedded modal
 /// slot introduced for GPUI sheets.
 pub(crate) struct LinuxAlertHost {
     modal: EmbeddedModalHost,
     registry: Rc<RefCell<AlertRegistry>>,
     presenter: Entity<AlertPresenter>,
+    app: AsyncApp,
 }
 
 impl LinuxAlertHost {
@@ -274,42 +341,49 @@ impl LinuxAlertHost {
         let registry = Rc::new(RefCell::new(AlertRegistry::default()));
         let presenter =
             cx.new(|cx| AlertPresenter::new(registry.clone(), modal.clone(), tokens, cx));
+        let cleared = modal.cleared_events();
+        let mut listener_modal = modal.clone();
+        let listener_registry = registry.clone();
+        let listener_presenter = presenter.downgrade();
+        cx.spawn(async move |cx| {
+            while let Ok(owner) = cleared.recv().await {
+                if listener_modal.active(&owner).is_some() {
+                    continue;
+                }
+                let next = listener_registry.borrow_mut().pop_pending(owner.key());
+                let Some(next) = next else { continue };
+                let Some(presenter) = listener_presenter.upgrade() else {
+                    break;
+                };
+                cx.update(|cx| {
+                    let content = presenter_content(&presenter);
+                    listener_modal.present(next, content, cx);
+                    presenter.update(cx, |_, cx| cx.notify());
+                    refresh_owner(owner.key(), cx);
+                });
+            }
+        })
+        .detach();
         Self {
             modal,
             registry,
             presenter,
-        }
-    }
-
-    fn restore_focus(owner: u64, focus: Option<FocusHandle>, cx: &mut App) {
-        let Some(focus) = focus else { return };
-        let target = cx
-            .windows()
-            .into_iter()
-            .find(|handle| {
-                handle
-                    .update(cx, |_, window, _| {
-                        window.window_handle().window_id().as_u64() == owner
-                    })
-                    .unwrap_or(false)
-            })
-            .or_else(|| cx.windows().into_iter().next());
-        if let Some(target) = target {
-            cx.defer(move |cx| {
-                let _ = target.update(cx, |_, window, cx| focus.focus(window, cx));
-            });
+            app: cx.to_async(),
         }
     }
 
     fn present(&mut self, id: ModalId, cx: &mut App) {
+        let owner = self
+            .registry
+            .borrow()
+            .state(id)
+            .map(|state| state.owner_key());
         let content = presenter_content(&self.presenter);
         self.modal.present(id, content, cx);
         self.presenter.update(cx, |_, cx| cx.notify());
-    }
-
-    fn present_now(&mut self, id: ModalId) {
-        let content = presenter_content(&self.presenter);
-        self.modal.present_now(id, content);
+        if let Some(owner) = owner {
+            refresh_owner(owner, cx);
+        }
     }
 
     fn present_next(&mut self, owner: u64, cx: &mut App) {
@@ -319,21 +393,15 @@ impl LinuxAlertHost {
         }
     }
 
-    fn present_next_now(&mut self, owner: u64) {
-        let next = self.registry.borrow_mut().pop_pending(owner);
-        if let Some(next) = next {
-            self.present_now(next);
-        }
-    }
-
     fn remove_and_present(&mut self, id: ModalId, cx: &mut App) {
         let Some((owner, state)) = self.registry.borrow_mut().remove(id) else {
             return;
         };
-        self.modal.dismiss(id, cx);
-        Self::restore_focus(owner, state.return_focus(), cx);
+        self.modal.dismiss_alert_now(id);
+        restore_focus(owner, state.return_focus(), cx);
         self.present_next(owner, cx);
         self.presenter.update(cx, |_, cx| cx.notify());
+        refresh_owner(owner, cx);
     }
 
     fn finish(
@@ -419,7 +487,8 @@ impl AlertHost for LinuxAlertHost {
         let modal = self.modal.reserve(ModalPlacement::Sheet(owner.clone()));
         let (tx, rx) = async_channel::bounded(1);
         let state = Rc::new(AlertStateImpl::new(owner.clone(), alert, tx));
-        let queued = self.registry.borrow_mut().insert(modal, state);
+        let slot_busy = self.modal.active(owner).is_some();
+        let queued = self.registry.borrow_mut().insert(modal, state, slot_busy);
         if !queued {
             self.present(modal, cx);
         }
@@ -432,9 +501,69 @@ impl AlertHost for LinuxAlertHost {
         alert: Alert<A>,
         cx: &mut gpui::App,
     ) -> AlertHandle<A> {
-        // Linux alerts are embedded in their owning window rather than attached
-        // by the window server, so there is no separate frontmost-window jump.
-        self.show(owner, alert, cx)
+        if crate::platform::lane_launch() && cx.active_window().is_none() {
+            let modal = self.modal.reserve(ModalPlacement::Sheet(owner.clone()));
+            let (tx, rx) = async_channel::bounded(1);
+            let _ = tx.try_send(lane_escape(&alert));
+            self.modal.dismiss_alert_now(modal);
+            eprintln!("powermove: a question in the background answered itself (lane launch)");
+            return AlertHandle { modal, answer: rx };
+        }
+        if owner_is_front(owner, cx)
+            && self.modal.active(owner).is_none()
+            && self.registry.borrow().active(owner).is_none()
+        {
+            return self.show(owner, alert, cx);
+        }
+
+        let modal = self.modal.reserve(ModalPlacement::Sheet(owner.clone()));
+        let (tx, rx) = async_channel::bounded(1);
+        let cancel = tx.clone();
+        let state = Rc::new(AlertStateImpl::new(owner.clone(), alert, tx));
+        let owner = owner.clone();
+        let mut modal_host = self.modal.clone();
+        let registry = self.registry.clone();
+        let presenter = self.presenter.downgrade();
+        cx.spawn(async move |cx| {
+            let mut presented = false;
+            while !cancel.is_closed() {
+                let (exists, front) = cx.update(|cx| {
+                    (
+                        owner_window(owner.key(), cx).is_some(),
+                        owner_is_front(&owner, cx),
+                    )
+                });
+                if !exists {
+                    break;
+                }
+                if front && modal_host.active(&owner).is_none() {
+                    let Some(presenter) = presenter.upgrade() else {
+                        break;
+                    };
+                    cx.update(|cx| {
+                        let slot_busy = modal_host.active(&owner).is_some();
+                        let alert_state: Rc<dyn AlertState> = state.clone();
+                        let queued = registry.borrow_mut().insert(modal, alert_state, slot_busy);
+                        if !queued {
+                            let content = presenter_content(&presenter);
+                            modal_host.present(modal, content, cx);
+                            presenter.update(cx, |_, cx| cx.notify());
+                            refresh_owner(owner.key(), cx);
+                        }
+                    });
+                    presented = true;
+                    break;
+                }
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(250))
+                    .await;
+            }
+            if !presented {
+                cx.update(|_cx| modal_host.dismiss_alert_now(modal));
+            }
+        })
+        .detach();
+        AlertHandle { modal, answer: rx }
     }
 
     fn dismiss_notices(&mut self, owner: &WindowRef) -> bool {
@@ -472,9 +601,16 @@ impl AlertHost for LinuxAlertHost {
             if let Some((id, state)) = active_notice {
                 state.dismiss();
                 let removed = self.registry.borrow_mut().remove(id);
-                self.modal.dismiss_now(id);
-                if let Some((owner, _)) = removed {
-                    self.present_next_now(owner);
+                self.modal.dismiss_alert_now(id);
+                if let Some((owner, state)) = removed {
+                    restore_present_refresh_detached(
+                        self.app.clone(),
+                        owner,
+                        state.return_focus(),
+                        self.modal.clone(),
+                        self.registry.clone(),
+                        self.presenter.downgrade(),
+                    );
                 }
             }
         }
@@ -556,7 +692,7 @@ impl AlertPresenter {
         let Some((owner, state)) = self.registry.borrow_mut().remove(id) else {
             return;
         };
-        self.modal.dismiss(id, cx);
+        self.modal.dismiss_alert_now(id);
         if let Some(focus) = state.return_focus() {
             window.focus(&focus, cx);
         }
@@ -640,7 +776,15 @@ impl Render for AlertPresenter {
             return div().into_any_element();
         };
         if !state.focus_captured() {
-            state.capture_focus(window.focused(cx));
+            let alert_has_focus = self
+                .focus_handles
+                .values()
+                .any(|focus| focus.contains_focused(window, cx));
+            state.capture_focus(if alert_has_focus {
+                None
+            } else {
+                window.focused(cx)
+            });
         }
         let visual = state.visual();
         self.focus_order.clear();
@@ -835,7 +979,10 @@ mod tests {
     use crate::linux::sheet::LinuxSheetHost;
     use crate::seams::alert::{Alert, AlertHost, Button};
     use crate::seams::modal::{ModalHost, ModalPlacement};
+    use crate::seams::sheet::SheetHost;
     use crate::seams::window::WindowRef;
+    use crate::surfaces::new_project;
+    use gpui::prelude::FluentBuilder;
     use gpui::{
         App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
         ParentElement, Render, Styled, TestAppContext, VisualTestContext, Window, div, px, size,
@@ -1007,6 +1154,24 @@ mod tests {
         );
     }
 
+    struct SlotRoot {
+        sheets: LinuxSheetHost,
+        frames: std::rc::Rc<std::cell::Cell<usize>>,
+        modal_seen: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+
+    impl Render for SlotRoot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let modal = self.sheets.modal_element();
+            self.frames.set(self.frames.get() + 1);
+            self.modal_seen.set(modal.is_some());
+            div()
+                .size_full()
+                .relative()
+                .when_some(modal, |root, modal| root.child(modal))
+        }
+    }
+
     struct PriorFocus {
         focus: FocusHandle,
     }
@@ -1037,9 +1202,11 @@ mod tests {
         vcx.run_until_parked();
     }
 
-    fn answering_restores_the_owner_focus_the_alert_captured_impl(cx: &mut TestAppContext) {
+    fn focus_fixture(
+        cx: &mut TestAppContext,
+    ) -> (LinuxAlertHost, FocusHandle, VisualTestContext, WindowRef) {
         cx.executor().allow_parking();
-        let mut host = cx.update(|cx| {
+        let host = cx.update(|cx| {
             let sheets = LinuxSheetHost::new(pm_shell::scale().clone(), cx);
             LinuxAlertHost::new(sheets.modal(), pm_shell::scale().clone(), cx)
         });
@@ -1060,7 +1227,11 @@ mod tests {
         vcx.update(|window, cx| window.focus(&prior_focus, cx));
         let owner =
             vcx.update(|window, _| WindowRef::new(window.window_handle().window_id().as_u64()));
+        (host, prior_focus, vcx, owner)
+    }
 
+    fn answering_restores_the_owner_focus_the_alert_captured_impl(cx: &mut TestAppContext) {
+        let (mut host, prior_focus, mut vcx, owner) = focus_fixture(cx);
         let answer = cx.update(|cx| host.show(&owner, alert(), cx));
         repaint(&mut vcx);
         vcx.update(|window, _| {
@@ -1094,5 +1265,196 @@ mod tests {
             "answering_restores_the_owner_focus_the_alert_captured",
             answering_restores_the_owner_focus_the_alert_captured_impl,
         );
+    }
+
+    fn first_presentation_invalidates_the_owner_and_uses_the_modal_slot_impl(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let (sheets, mut host) = cx.update(|cx| host(cx));
+        let frames = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let modal_seen = std::rc::Rc::new(std::cell::Cell::new(false));
+        let root_frames = frames.clone();
+        let root_modal_seen = modal_seen.clone();
+        let (_root, vcx) = cx.add_window_view(move |_, _| SlotRoot {
+            sheets,
+            frames: root_frames,
+            modal_seen: root_modal_seen,
+        });
+        let mut vcx = vcx.clone();
+        vcx.simulate_resize(size(px(800.), px(640.)));
+        repaint(&mut vcx);
+        let owner =
+            vcx.update(|window, _| WindowRef::new(window.window_handle().window_id().as_u64()));
+        let before = frames.get();
+        assert!(!modal_seen.get());
+
+        let answer = cx.update(|cx| host.show(&owner, alert(), cx));
+        vcx.run_until_parked();
+
+        assert!(
+            frames.get() > before,
+            "showing the first alert invalidates its owner window"
+        );
+        assert!(
+            modal_seen.get(),
+            "the invalidated frame reaches the C03 modal slot"
+        );
+        assert!(cx.update(|cx| host.press_escape(&owner, cx)));
+        assert_eq!(
+            answer
+                .answer
+                .try_recv()
+                .unwrap()
+                .map(|outcome| outcome.action),
+            Some("cancel")
+        );
+    }
+
+    #[test]
+    fn first_presentation_invalidates_the_owner_and_uses_the_modal_slot() {
+        run_alert_test(
+            "first_presentation_invalidates_the_owner_and_uses_the_modal_slot",
+            first_presentation_invalidates_the_owner_and_uses_the_modal_slot_impl,
+        );
+    }
+
+    fn alerts_queue_behind_an_open_sheet_until_it_closes_impl(cx: &mut TestAppContext) {
+        let (mut sheets, mut host) = cx.update(|cx| host(cx));
+        let owner = WindowRef::new(35);
+        let form = new_project::NewProjectForm::new(
+            "owner".into(),
+            None,
+            &new_project::default_format(),
+            &[],
+        );
+        let open = sheets
+            .open_blueprint(&owner, new_project::blueprint(&form), Some("name"))
+            .unwrap();
+        let answer = cx.update(|cx| host.show(&owner, alert(), cx));
+
+        assert_eq!(host.registry.borrow().active(&owner), None);
+        let occupied = sheets.modal().active(&owner);
+        assert!(occupied.is_some());
+        assert_ne!(occupied, Some(answer.modal));
+
+        sheets.close(open.id);
+        cx.run_until_parked();
+
+        assert_eq!(sheets.modal().active(&owner), Some(answer.modal));
+        assert_eq!(host.registry.borrow().active(&owner), Some(answer.modal));
+        assert!(cx.update(|cx| host.press_default(&owner, cx)));
+        assert_eq!(
+            answer
+                .answer
+                .try_recv()
+                .unwrap()
+                .map(|outcome| outcome.action),
+            Some("trash")
+        );
+    }
+
+    #[test]
+    fn alerts_queue_behind_an_open_sheet_until_it_closes() {
+        run_alert_test(
+            "alerts_queue_behind_an_open_sheet_until_it_closes",
+            alerts_queue_behind_an_open_sheet_until_it_closes_impl,
+        );
+    }
+
+    fn notice_dismissal_does_not_pass_stale_focus_to_the_next_alert_impl(cx: &mut TestAppContext) {
+        let (mut host, prior_focus, mut vcx, owner) = focus_fixture(cx);
+        let notice = cx.update(|cx| host.show(&owner, alert().notice(), cx));
+        let question = cx.update(|cx| host.show(&owner, alert(), cx));
+        repaint(&mut vcx);
+
+        assert!(!host.dismiss_notices(&owner));
+        assert_eq!(notice.answer.try_recv().unwrap(), None);
+        cx.run_until_parked();
+        repaint(&mut vcx);
+        vcx.update(|window, _| {
+            assert!(
+                !prior_focus.is_focused(window),
+                "the queued question takes focus after the notice is dismissed"
+            );
+        });
+
+        assert!(cx.update(|cx| host.press_default(&owner, cx)));
+        assert_eq!(
+            question
+                .answer
+                .try_recv()
+                .unwrap()
+                .map(|outcome| outcome.action),
+            Some("trash")
+        );
+        repaint(&mut vcx);
+        vcx.update(|window, _| {
+            assert!(
+                prior_focus.is_focused(window),
+                "the queued question restores the owner's original focus, not the removed notice"
+            );
+        });
+    }
+
+    #[test]
+    fn notice_dismissal_does_not_pass_stale_focus_to_the_next_alert() {
+        run_alert_test(
+            "notice_dismissal_does_not_pass_stale_focus_to_the_next_alert",
+            notice_dismissal_does_not_pass_stale_focus_to_the_next_alert_impl,
+        );
+    }
+
+    fn show_when_front_waits_for_the_owner_to_be_active_impl(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let mut host = cx.update(|cx| {
+            let sheets = LinuxSheetHost::new(pm_shell::scale().clone(), cx);
+            LinuxAlertHost::new(sheets.modal(), pm_shell::scale().clone(), cx)
+        });
+        let (_root, vcx) = cx.add_window_view(|_, cx| PriorFocus {
+            focus: cx.focus_handle().tab_stop(true),
+        });
+        let mut vcx = vcx.clone();
+        let owner =
+            vcx.update(|window, _| WindowRef::new(window.window_handle().window_id().as_u64()));
+        vcx.deactivate_window();
+
+        let answer = cx.update(|cx| host.show_when_front(&owner, alert(), cx));
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(300));
+        cx.run_until_parked();
+        assert_eq!(host.registry.borrow().active(&owner), None);
+
+        vcx.update(|window, _| window.activate());
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(300));
+        cx.run_until_parked();
+
+        assert_eq!(host.registry.borrow().active(&owner), Some(answer.modal));
+        assert!(cx.update(|cx| host.press_escape(&owner, cx)));
+        assert_eq!(
+            answer
+                .answer
+                .try_recv()
+                .unwrap()
+                .map(|outcome| outcome.action),
+            Some("cancel")
+        );
+    }
+
+    #[test]
+    fn show_when_front_waits_for_the_owner_to_be_active() {
+        run_alert_test(
+            "show_when_front_waits_for_the_owner_to_be_active",
+            show_when_front_waits_for_the_owner_to_be_active_impl,
+        );
+    }
+
+    #[test]
+    fn a_background_lane_question_takes_its_escape_answer() {
+        let outcome = super::lane_escape(&alert()).unwrap();
+        assert_eq!(outcome.action, "cancel");
+        assert_eq!(outcome.suppressed, None);
     }
 }

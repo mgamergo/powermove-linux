@@ -153,23 +153,53 @@ fn present_modal_content(registry: &mut SheetRegistry, id: ModalId, content: Mod
 }
 
 fn dismiss_modal(registry: &mut SheetRegistry, id: ModalId) {
+    dismiss_modal_inner(registry, id, true);
+}
+
+fn dismiss_modal_inner(registry: &mut SheetRegistry, id: ModalId, notify_cleared: bool) {
     registry.modal_content.remove(&id);
     if let Some(placement) = registry.modal_placements.remove(&id) {
-        let owner = placement.owner().key();
+        let owner_ref = placement.owner().clone();
+        let owner = owner_ref.key();
         if registry.modal_active.get(&owner) == Some(&id) {
             registry.modal_active.remove(&owner);
+        }
+        if notify_cleared && !registry.modal_active.contains_key(&owner) {
+            let listeners = registry.modal_cleared.clone();
+            for listener in listeners {
+                let _ = listener.try_send(owner_ref.clone());
+            }
+            registry
+                .modal_cleared
+                .retain(|listener| !listener.is_closed());
         }
     }
 }
 
-#[derive(Default)]
 struct SheetRegistry {
     sheets: BTreeMap<SheetId, Rc<RefCell<SheetState>>>,
     owners: BTreeMap<u64, SheetId>,
+    sheet_modals: BTreeMap<SheetId, ModalId>,
     modal_placements: BTreeMap<ModalId, ModalPlacement>,
     modal_active: BTreeMap<u64, ModalId>,
     modal_content: BTreeMap<ModalId, ModalContentFactory>,
+    modal_cleared: Vec<async_channel::Sender<WindowRef>>,
     next_modal: u64,
+}
+
+impl Default for SheetRegistry {
+    fn default() -> Self {
+        Self {
+            sheets: BTreeMap::new(),
+            owners: BTreeMap::new(),
+            sheet_modals: BTreeMap::new(),
+            modal_placements: BTreeMap::new(),
+            modal_active: BTreeMap::new(),
+            modal_content: BTreeMap::new(),
+            modal_cleared: Vec::new(),
+            next_modal: 0,
+        }
+    }
 }
 
 /// The embedded Linux modal owner. GPUI is immediate-mode: content is handed
@@ -196,6 +226,20 @@ impl EmbeddedModalHost {
     /// Dismiss without an app-context renewal; see [`Self::present_now`].
     pub(crate) fn dismiss_now(&mut self, id: ModalId) {
         dismiss_modal(&mut self.registry.borrow_mut(), id);
+    }
+
+    /// Dismiss an alert-owned modal. Alert presentation is already promoted
+    /// by the alert host, so the sheet-slot listeners must not race it.
+    pub(crate) fn dismiss_alert_now(&mut self, id: ModalId) {
+        dismiss_modal_inner(&mut self.registry.borrow_mut(), id, false);
+    }
+
+    /// Listen for an owner's modal slot becoming empty. Alert queuing uses
+    /// this rather than overwriting a sheet that is still on the slot.
+    pub(crate) fn cleared_events(&self) -> async_channel::Receiver<WindowRef> {
+        let (tx, rx) = async_channel::unbounded();
+        self.registry.borrow_mut().modal_cleared.push(tx);
+        rx
     }
 }
 
@@ -386,6 +430,7 @@ impl SheetHost for LinuxSheetHost {
         });
         present_modal_content(&mut registry, modal, content);
         registry.sheets.insert(id, state);
+        registry.sheet_modals.insert(id, modal);
         registry.owners.insert(owner_key, id);
         Ok(OpenSheetHandle { id, events: rx })
     }
@@ -453,7 +498,7 @@ impl SheetHost for LinuxSheetHost {
             if registry.owners.get(&owner) == Some(&sheet) {
                 registry.owners.remove(&owner);
             }
-            if let Some(modal) = registry.modal_active.get(&owner).copied() {
+            if let Some(modal) = registry.sheet_modals.remove(&sheet) {
                 dismiss_modal(&mut registry, modal);
             }
         }
@@ -1544,6 +1589,36 @@ mod tests {
         cx.update(|cx| host.dismiss(modal, cx));
         assert_eq!(host.active(&owner), None);
         assert!(!registry.borrow().modal_content.contains_key(&modal));
+    }
+
+    #[gpui::test]
+    fn closing_a_sheet_dismisses_its_own_modal_not_the_visible_one(cx: &mut gpui::TestAppContext) {
+        let form = new_project::NewProjectForm::new("owner".into(), None, &default_format(), &[]);
+        let blueprint = new_project::blueprint(&form);
+        cx.update(|cx| {
+            let mut host = LinuxSheetHost::new(pm_shell::scale().clone(), cx);
+            let owner = WindowRef::new(18);
+            let open = host
+                .open_blueprint(&owner, blueprint, Some("name"))
+                .unwrap();
+            let sheet_modal = host.registry.borrow().sheet_modals[&open.id];
+            let mut modal = host.modal();
+            let foreign = modal.reserve(ModalPlacement::Sheet(owner.clone()));
+            modal.present(foreign, std::rc::Rc::new(|| div().into_any_element()), cx);
+            assert_eq!(modal.active(&owner), Some(foreign));
+
+            host.close(open.id);
+
+            assert_eq!(modal.active(&owner), Some(foreign));
+            assert!(
+                !host
+                    .registry
+                    .borrow()
+                    .modal_content
+                    .contains_key(&sheet_modal)
+            );
+            assert!(host.registry.borrow().modal_content.contains_key(&foreign));
+        });
     }
 
     #[gpui::test]
