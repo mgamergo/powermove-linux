@@ -438,6 +438,31 @@ impl Bundle {
         })
     }
 
+    /// Whether the bundle carries this entry's verified package bytes. This
+    /// exposes metadata only, so capability inspection may use it before consent.
+    pub fn carries_package(&self, id: &str) -> bool {
+        self.packages.contains_key(id)
+    }
+
+    /// Dependency ids declared by the verified package manifest. This exposes
+    /// metadata only; package bytes remain behind `files` and consent.
+    pub fn dependency_ids(&self, id: &str) -> Option<Vec<String>> {
+        let manifest = self
+            .packages
+            .get(id)?
+            .get("manifest.json")
+            .and_then(|raw| serde_json::from_slice::<Value>(raw).ok())?;
+        Some(
+            manifest["dependsOn"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+        )
+    }
+
     /// Call only after the person accepts. Re-exposes only verified bytes.
     pub fn files(&self, id: &str) -> Option<&BTreeMap<String, Vec<u8>>> {
         self.packages.get(id)

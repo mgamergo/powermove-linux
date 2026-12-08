@@ -231,6 +231,10 @@ impl Integration for Bridge {
                 );
                 return true;
             }
+            if let Some(refusal) = crate::seams::extensions::visible_refusal(&command.name) {
+                editor.message(refusal, cx);
+                return true;
+            }
             if editor.panel_menu_command(&command.name, cx)
                 || editor.vector_command(&command.name, &command.args, cx)
                 || editor.viewer_command(&command.name, &command.args, command.token.is_some(), cx)
@@ -505,6 +509,29 @@ mod tests {
             )
         });
         (Bridge(editor, welcome), actor, temporary)
+    }
+
+    #[gpui::test]
+    fn extension_commands_refuse_visibly(cx: &mut TestAppContext) {
+        let (bridge, actor, _temporary) = bridge_fixture(cx);
+        let window = cx.add_window(|_, _| EmptyView);
+        let accepted = window
+            .update(cx, |_, window, cx| {
+                bridge.command(
+                    &pm_shell::Command {
+                        name: "extension.v4:toy:run".into(),
+                        args: vec![],
+                        token: None,
+                    },
+                    window,
+                    cx,
+                )
+            })
+            .unwrap();
+        assert!(accepted);
+        let status = cx.update(|cx| bridge.status(cx));
+        assert_eq!(status, crate::seams::extensions::LINUX_UNAVAILABLE);
+        actor.shutdown();
     }
 
     #[gpui::test]

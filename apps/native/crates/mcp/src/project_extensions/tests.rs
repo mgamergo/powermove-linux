@@ -74,3 +74,46 @@ fn package_verification_covers_every_file() {
     assert_eq!(bad.entries[0].status, Status::Invalid);
     assert!(bad.files("toy").is_none());
 }
+
+#[test]
+fn dependency_metadata_is_available_without_exposing_package_bytes() {
+    let files = Files::from([
+        (
+            "manifest.json".into(),
+            br#"{"id":"toy","version":"1.0.0","dependsOn":["base.effect"]}"#.to_vec(),
+        ),
+        ("index.ts".into(), b"export default function () {}".to_vec()),
+    ]);
+    let hash = package_hash(&files);
+    let bytes: usize = files.values().map(Vec::len).sum();
+    let entry = Entry {
+        id: "toy".into(),
+        name: "Toy".into(),
+        version: "1.0.0".into(),
+        author: "user".into(),
+        source: "local".into(),
+        store_id: None,
+        hash: Some(hash),
+        bytes,
+        items: vec![],
+        status: Status::Included,
+    };
+    let encoded: BTreeMap<_, _> = files
+        .iter()
+        .map(|(path, data)| (path, STANDARD.encode(data)))
+        .collect();
+    let mut extra = pm_model::json::Map::new();
+    extra.insert(
+        MANIFEST,
+        model_value(json!({"version":1,"entries":[entry]})).unwrap(),
+    );
+    extra.insert(FILES, model_value(json!({"toy":encoded})).unwrap());
+    let bundle = Bundle::read(&extra).unwrap();
+    assert!(bundle.carries_package("toy"));
+    assert_eq!(
+        bundle.dependency_ids("toy"),
+        Some(vec!["base.effect".to_owned()])
+    );
+    assert!(!bundle.carries_package("missing"));
+    assert_eq!(bundle.dependency_ids("missing"), None);
+}

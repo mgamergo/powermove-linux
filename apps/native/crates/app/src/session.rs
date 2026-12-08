@@ -5076,7 +5076,7 @@ impl Controller {
             self.after_open.defer(cmd.name.clone(), cmd.args.clone());
             return true;
         }
-        if self.extension_command(cmd, cx) {
+        if crate::seams::extensions::dispatch_host_command(self, cmd, cx) {
             return true;
         }
         // Edit menu items reach a focused text field before the document.
