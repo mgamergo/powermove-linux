@@ -11,6 +11,7 @@ use crate::cloud_human::{self, HumanGate};
 use gpui::{App, AsyncApp, Global};
 use objc2::rc::Retained;
 use objc2_app_kit::NSWindow;
+use pm_agents::edge::SecretStore;
 use pm_agents::inference::{Billing, BillingAnswer};
 use pm_compat_runner::store_install;
 use pm_services::{
@@ -35,13 +36,6 @@ pub trait Vault: Send {
     fn write(&mut self, bytes: &[u8]) -> Result<(), String>;
     fn delete(&mut self) -> Result<(), String>;
 }
-/// Generic-password items by service and account (the macOS Keychain; a
-/// memory map in tests).
-pub trait Items: Send {
-    fn read(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, String>;
-    fn write(&mut self, service: &str, account: &str, bytes: &[u8]) -> Result<(), String>;
-    fn delete(&mut self, service: &str, account: &str) -> Result<(), String>;
-}
 /// A generic password named after this app's bundle id, so a beta, a
 /// release and each development bundle keep their own session. A release
 /// build's session also reads the items the first launch migrated from the
@@ -53,7 +47,7 @@ pub struct Keychain {
     account: String,
     /// The profile whose registered migrated sessions are read and deleted.
     migrated: Option<PathBuf>,
-    items: Box<dyn Items>,
+    items: Box<dyn SecretStore>,
 }
 impl Keychain {
     #[cfg(target_os = "macos")]
@@ -95,7 +89,7 @@ impl Keychain {
         service: String,
         account: String,
         migrated: Option<PathBuf>,
-        items: Box<dyn Items>,
+        items: Box<dyn SecretStore>,
     ) -> Self {
         Self {
             service,
@@ -156,6 +150,7 @@ impl Vault for Keychain {
 /// owner-only (0600) file per service and account in an owner-only folder,
 /// written whole and renamed into place. For builds whose signature changes
 /// on every build (`profile-session`), where the Keychain would prompt.
+#[derive(Debug)]
 pub struct ProfileItems {
     dir: PathBuf,
 }
@@ -170,7 +165,7 @@ impl ProfileItems {
         self.dir.join(key.to_hex().as_str())
     }
 }
-impl Items for ProfileItems {
+impl SecretStore for ProfileItems {
     fn read(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
         match std::fs::read(self.file(service, account)) {
             Ok(bytes) => Ok(Some(bytes)),
@@ -178,7 +173,7 @@ impl Items for ProfileItems {
             Err(e) => Err(format!("Couldn’t read the saved session ({})", e.kind())),
         }
     }
-    fn write(&mut self, service: &str, account: &str, bytes: &[u8]) -> Result<(), String> {
+    fn write(&self, service: &str, account: &str, bytes: &[u8]) -> Result<(), String> {
         use std::io::Write as _;
         use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
         let failed = |e: std::io::Error| format!("Couldn’t save the session ({})", e.kind());
@@ -208,7 +203,7 @@ impl Items for ProfileItems {
         }
         Ok(())
     }
-    fn delete(&mut self, service: &str, account: &str) -> Result<(), String> {
+    fn delete(&self, service: &str, account: &str) -> Result<(), String> {
         match std::fs::remove_file(self.file(service, account)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 Err(format!("Couldn’t remove the saved session ({})", e.kind()))
@@ -339,15 +334,16 @@ pub(crate) mod keychain {
         }
         Ok(())
     }
+    #[derive(Debug)]
     pub struct Mac;
-    impl super::Items for Mac {
+    impl pm_agents::edge::SecretStore for Mac {
         fn read(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
             read(service, account)
         }
-        fn write(&mut self, service: &str, account: &str, bytes: &[u8]) -> Result<(), String> {
+        fn write(&self, service: &str, account: &str, bytes: &[u8]) -> Result<(), String> {
             write(service, account, bytes)
         }
-        fn delete(&mut self, service: &str, account: &str) -> Result<(), String> {
+        fn delete(&self, service: &str, account: &str) -> Result<(), String> {
             delete(service, account)
         }
     }

@@ -4,12 +4,11 @@
 //! or Anthropic API key in a secure field. The key goes from the field to
 //! the Keychain (Anthropic) or to Codex, which saves it in the shared item
 //! (OpenAI); it is never published, logged or written to the profile.
-use crate::cloud::Items as _;
 use crate::sheets::{OpenSheet, from_surface};
 use gpui::{App, AsyncApp, Global};
 use objc2::rc::Retained;
 use objc2_app_kit::NSWindow;
-use pm_agents::edge::{Chunk, Net, NetRequest, Secrets};
+use pm_agents::edge::{Chunk, Net, NetRequest, SecretStore, Secrets};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -18,13 +17,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub struct Keychain;
 impl Secrets for Keychain {
     fn read(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
-        crate::cloud::keychain::Mac.read(service, account)
+        SecretStore::read(&crate::cloud::keychain::Mac, service, account)
     }
     fn write(&self, service: &str, account: &str, bytes: &[u8]) -> Result<(), String> {
-        crate::cloud::keychain::Mac.write(service, account, bytes)
+        SecretStore::write(&crate::cloud::keychain::Mac, service, account, bytes)
     }
     fn delete(&self, service: &str, account: &str) -> Result<(), String> {
-        crate::cloud::keychain::Mac.delete(service, account)
+        SecretStore::delete(&crate::cloud::keychain::Mac, service, account)
     }
 }
 

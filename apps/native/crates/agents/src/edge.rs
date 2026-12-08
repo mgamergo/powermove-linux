@@ -9,13 +9,17 @@ use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Generic-password items by service and account (the macOS Keychain; a
-/// memory map in tests).
-pub trait Secrets: Send + Sync + std::fmt::Debug {
+/// Generic-password items by service and account. This is Powermove's shared
+/// `SecretStore` contract: the macOS Keychain and Linux Secret Service both
+/// implement it, while tests use memory or explicitly fake stores.
+pub trait SecretStore: Send + Sync + std::fmt::Debug {
     fn read(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, String>;
     fn write(&self, service: &str, account: &str, bytes: &[u8]) -> Result<(), String>;
     fn delete(&self, service: &str, account: &str) -> Result<(), String>;
 }
+
+/// Existing provider/account code's name for the same shared contract.
+pub use SecretStore as Secrets;
 
 #[derive(Debug, Default)]
 pub struct MemorySecrets(pub Mutex<BTreeMap<(String, String), Vec<u8>>>);
@@ -270,6 +274,50 @@ impl Net for ReqwestNet {
             }
             on(Chunk::Data(&bytes[..read]))?;
         }
+    }
+}
+
+#[cfg(test)]
+mod secret_store_contract_tests {
+    use super::{MemorySecrets, SecretStore};
+    use std::sync::Arc;
+
+    #[test]
+    fn the_shared_contract_round_trips_through_a_fake_store() {
+        let store: Arc<dyn SecretStore> = Arc::new(MemorySecrets::default());
+        let service = "powermove-contract-test";
+        let account = "obviously-fake-account";
+        assert_eq!(store.read(service, account), Ok(None));
+        store
+            .write(service, account, b"obviously-fake-secret")
+            .unwrap();
+        assert_eq!(
+            store.read(service, account),
+            Ok(Some(b"obviously-fake-secret".to_vec()))
+        );
+        store.delete(service, account).unwrap();
+        assert_eq!(store.read(service, account), Ok(None));
+    }
+
+    #[test]
+    fn entries_are_scoped_by_service_and_account() {
+        let store = MemorySecrets::default();
+        store.write("service-a", "account", b"fake-a").unwrap();
+        store.write("service-b", "account", b"fake-b").unwrap();
+        store.write("service-a", "other", b"fake-other").unwrap();
+        assert_eq!(
+            store.read("service-a", "account").unwrap(),
+            Some(b"fake-a".to_vec())
+        );
+        store.delete("service-a", "account").unwrap();
+        assert_eq!(
+            store.read("service-b", "account").unwrap(),
+            Some(b"fake-b".to_vec())
+        );
+        assert_eq!(
+            store.read("service-a", "other").unwrap(),
+            Some(b"fake-other".to_vec())
+        );
     }
 }
 

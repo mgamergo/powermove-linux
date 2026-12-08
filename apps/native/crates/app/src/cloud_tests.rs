@@ -205,22 +205,22 @@ fn an_ended_session_reads_as_signed_out_and_is_forgotten() {
 /// Keychain items in memory; `refuse` makes deletes fail as a locked or
 /// denied Keychain does.
 type ItemMap = std::collections::BTreeMap<(String, String), Vec<u8>>;
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 struct Items {
     map: Arc<Mutex<ItemMap>>,
     refuse: Arc<Mutex<bool>>,
 }
-impl crate::cloud::Items for Items {
+impl pm_agents::edge::SecretStore for Items {
     fn read(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
         let key = (service.to_owned(), account.to_owned());
         Ok(self.map.lock().unwrap().get(&key).cloned())
     }
-    fn write(&mut self, service: &str, account: &str, bytes: &[u8]) -> Result<(), String> {
+    fn write(&self, service: &str, account: &str, bytes: &[u8]) -> Result<(), String> {
         let key = (service.to_owned(), account.to_owned());
         self.map.lock().unwrap().insert(key, bytes.to_vec());
         Ok(())
     }
-    fn delete(&mut self, service: &str, account: &str) -> Result<(), String> {
+    fn delete(&self, service: &str, account: &str) -> Result<(), String> {
         if *self.refuse.lock().unwrap() {
             return Err("Keychain delete failed (-25293)".into());
         }
