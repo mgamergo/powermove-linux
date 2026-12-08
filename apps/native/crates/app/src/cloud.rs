@@ -2141,7 +2141,8 @@ mod billing_tests {
 
 #[cfg(test)]
 mod profile_session_tests {
-    use super::{Items as _, Keychain, ProfileItems, Vault as _};
+    use super::{Keychain, ProfileItems, Vault as _};
+    use pm_agents::edge::SecretStore as _;
     use std::os::unix::fs::PermissionsExt as _;
 
     /// The profile store keeps the session owner-only, reads back what it
