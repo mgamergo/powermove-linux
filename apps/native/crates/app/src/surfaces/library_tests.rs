@@ -1,6 +1,6 @@
 use super::{controller::*, kernel, model::*};
 use crate::surfaces::new_project::*;
-use crate::alert::{Alert, Key};
+use crate::seams::alert::{Alert, Key};
 use pm_services::ServiceErrorCode;
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -232,6 +232,19 @@ fn context_menus_match_spec_and_file_backing_controls_reveal() {
 }
 
 #[test]
+fn reveal_directly_dispatches_the_file_backing_host_effect() {
+    let mut c = ready();
+    let file = std::env::temp_dir().join("Film.pmv");
+    c.rows[0].file = Some(file.clone());
+    c.snapshot.rows[0].file = Some(file.clone());
+    c.menu("a", MenuAction::Reveal).unwrap();
+    assert!(matches!(
+        effects(&mut c).as_slice(),
+        [HostEffect::Reveal(revealed)] if revealed == &file
+    ));
+}
+
+#[test]
 fn vanished_rename_target_cannot_receive_a_commit() {
     let mut c = ready();
     c.menu("a", MenuAction::Rename).unwrap();
@@ -292,7 +305,7 @@ fn delete_is_critical_archival_copy_and_cancel_is_default() {
     assert!(prompt.buttons[0].default);
     assert_eq!(prompt.buttons[0].key, Key::Escape);
     assert!(prompt.buttons[1].destructive && !prompt.buttons[0].destructive);
-    assert!(prompt.critical);
+    assert!(prompt.critical_style());
     let count = c.port.sent.len();
     c.answer(serial, None).unwrap();
     assert_eq!(c.port.sent.len(), count);
@@ -445,7 +458,7 @@ fn service_errors_use_spec_sentences_and_never_show_diagnostics() {
         assert_eq!(alert.message, message);
         assert_eq!(alert.informative, detail);
         assert_eq!(alert.labels(), ["OK"]);
-        assert!(!alert.critical);
+        assert!(!alert.critical_style());
     }
 }
 
@@ -517,10 +530,7 @@ fn service() -> (
         reply,
         pm_kernel::session::ShellReply::Library(pm_kernel::locks::OpenDecision::Writable)
     ));
-    let service = kernel::KernelLibrary {
-        kernel: actor.handle(),
-        profile,
-    };
+    let service = kernel::KernelLibrary::new(actor.handle(), profile, kernel::noop_telemetry());
     (dir, actor, service)
 }
 fn create_real(service: &mut kernel::KernelLibrary) -> pm_kernel::session::SessionHandle {
@@ -905,7 +915,7 @@ fn trash_requires_confirmation() {
     assert_eq!(prompt.labels(), ["Move to Trash", "Cancel"]);
     assert!(prompt.buttons[0].default);
     assert_eq!(prompt.buttons[1].key, Key::Escape);
-    assert!(!prompt.critical);
+    assert!(!prompt.critical_style());
     assert_eq!(c.port.sent.len(), count);
     c.answer(serial, Some(true)).unwrap();
     assert_eq!(

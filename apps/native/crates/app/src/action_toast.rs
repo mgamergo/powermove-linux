@@ -124,7 +124,10 @@ impl Render for ToastView {
             return div().into_any_element();
         };
         let message = toast.message.clone();
+        #[cfg(target_os = "macos")]
         let tokens = pm_shell::tokens();
+        #[cfg(not(target_os = "macos"))]
+        let tokens = pm_shell::scale().clone();
         let kit = Kit::new(&tokens, &self.motion, |v| &mut v.motion, window, cx);
         let action_btn = self.action.is_some().then(|| {
             kit.button(

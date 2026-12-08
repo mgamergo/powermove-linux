@@ -2279,10 +2279,11 @@ fn a_new_project_never_lists_another_open_projects_media() {
         &crate::project_library::default_format(),
         &["Synthetic".into(), "By MCP".into()],
     );
-    let mut library = KernelLibrary {
-        kernel: f.host.kernel.clone(),
-        profile: f.host.profile.clone(),
-    };
+    let mut library = KernelLibrary::new(
+        f.host.kernel.clone(),
+        f.host.profile.clone(),
+        crate::library_surface::kernel::noop_telemetry(),
+    );
     let Outcome::Opened(ShellReply::Opened { session, .. }) = library
         .execute(Command::Create(form.values().unwrap()))
         .unwrap()

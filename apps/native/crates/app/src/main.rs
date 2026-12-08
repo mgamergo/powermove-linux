@@ -38,11 +38,15 @@ fn node_string(node: &pm_model::Node) -> Option<&str> {
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
 mod compile_shell;
 #[cfg(target_os = "linux")]
+mod action_toast;
+#[cfg(target_os = "linux")]
 mod diag;
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
 mod frame_facts;
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
 mod ghost;
+#[cfg(target_os = "linux")]
+mod document_paths;
 #[cfg(target_os = "linux")]
 mod infinite_drag;
 #[cfg(target_os = "linux")]
@@ -51,6 +55,9 @@ mod interaction_work;
 mod media_thumbs;
 #[cfg(target_os = "linux")]
 mod play_range;
+mod project_library_shared;
+#[cfg(target_os = "linux")]
+mod recent_work;
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
 mod rows;
 #[cfg(target_os = "linux")]

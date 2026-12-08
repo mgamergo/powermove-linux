@@ -1,5 +1,5 @@
 //! Immutable presentation; values come from the kernel, dates from the host.
-use crate::alert::{Alert, Button};
+use crate::seams::alert::{Alert, Button};
 use pm_services::ServiceErrorCode;
 use std::{collections::BTreeSet, path::PathBuf};
 
@@ -387,7 +387,7 @@ pub fn error_alert(code: ServiceErrorCode, name: &str) -> Alert<bool> {
     } else {
         code
     };
-    let (message, detail) = crate::surfaces::documents::service_copy(code, name);
+    let (message, detail) = crate::surfaces::library_failure::service_copy(code, name);
     Alert::new(message, detail, vec![Button::new("OK", false).default()])
 }
 

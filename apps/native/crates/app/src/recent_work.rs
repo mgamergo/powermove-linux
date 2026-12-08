@@ -48,6 +48,7 @@ pub fn check(config: Config, cx: &mut gpui::App) {
     })
     .detach();
 }
+#[cfg(target_os = "macos")]
 fn redraw_home(cx: &mut gpui::App) {
     for editor in crate::entry::editors(cx) {
         if let Some(library) = editor.read(cx).library.clone() {
@@ -55,9 +56,13 @@ fn redraw_home(cx: &mut gpui::App) {
         }
     }
 }
+
+/// Home is not wired into the legacy Linux editor in this slice.
+#[cfg(not(target_os = "macos"))]
+fn redraw_home(_cx: &mut gpui::App) {}
 /// The question before the restart. True: Restart and Bring In.
-fn confirm_alert(original_running: bool) -> crate::alert::Alert<bool> {
-    use crate::alert::{Alert, Button};
+fn confirm_alert(original_running: bool) -> crate::seams::alert::Alert<bool> {
+    use crate::seams::alert::{Alert, Button};
     let mut informative = "Powermove quits, brings in what changed in the original app since it last came in, and opens again. The original app stays unchanged.".to_owned();
     if original_running {
         informative.push_str(" Quit the original app first; Powermove waits for it.");
@@ -105,6 +110,7 @@ pub fn quit_cancelled() {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl crate::session::Controller {
     /// Bring In Recent Work…, from Home's line or Settings › Storage.
     pub(crate) fn bring_in_recent_work(

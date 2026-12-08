@@ -694,6 +694,8 @@ Common verification gates replace two entries that do not prove this contract on
 **Seams introduced/used.** `AlertHost`; SheetHost, PlatformIo, TextInput, NativeMenu, AccessibilityAnnouncer. **PLAN mapping.** M1.
 **Tests.** Library reducer/kernel tests on Linux; direct command dispatch for rename/trash/reveal/new; fake kernel completions by serial; alert result/dismissal tests including the free-of-sheets boolean; poster loading offscreen when available. **GPU.** Posters only. **macOS risk.** Low-medium. Preserve sheet accessory/quit semantics and macOS presentation adapters.
 
+**C10a status.** The portable alert blueprint/`AlertHost` seam, macOS move-only presenter adapter, Linux GPUI alert presenter, date-format seam, injected library telemetry and truthful poster capability are in place, and the library controller/model tests run on Linux. The Home surface is still not wired into the legacy Linux editor; owner/Home routing remains for a later C10 slice.
+
 ### C11 — Project panel actions and media import parity (S1)
 
 **Goal.** Compile shared project/media actions on Linux: reveal, replace, delete with undo toast, add/nest/new composition from asset, import sequences/folders, in-app preview substitute for Quick Look. Extension-only import/download/file-token paths stay out of scope with M7.

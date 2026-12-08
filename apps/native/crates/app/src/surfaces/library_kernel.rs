@@ -1,6 +1,6 @@
 //! Worker adapter. The kernel remains the only writer; LibraryStore is read-only.
 use super::{controller::*, model::*};
-use crate::surfaces::new_project::{NewProject, project_value};
+use crate::surfaces::new_project::project_value;
 use pm_kernel::{
     KernelFailure, KernelHandle,
     library::{LibraryError, LibraryStore},
@@ -15,6 +15,30 @@ use std::{
     thread,
 };
 
+/// Telemetry emitted by the library kernel. The sink is injected so this
+/// portable model does not depend on application telemetry directly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KernelTelemetry {
+    ProjectCreated,
+}
+
+pub type TelemetrySink = Arc<dyn Fn(KernelTelemetry) + Send + Sync>;
+
+/// A sink for hosts/tests that do not record telemetry.
+pub fn noop_telemetry() -> TelemetrySink {
+    Arc::new(|_| {})
+}
+
+/// The production application's telemetry sink.
+pub fn production_telemetry() -> TelemetrySink {
+    Arc::new(|event| match event {
+        KernelTelemetry::ProjectCreated => {
+            #[cfg(target_os = "macos")]
+            crate::telemetry::project_created();
+        }
+    })
+}
+
 pub struct KernelLibraryPort {
     tx: mpsc::SyncSender<Request>,
     rx: mpsc::Receiver<Completion>,
@@ -27,12 +51,23 @@ impl KernelLibraryPort {
         profile: PathBuf,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> std::io::Result<Self> {
+        Self::start_with_telemetry(kernel, profile, wake, production_telemetry())
+    }
+
+    /// Start with an explicit telemetry sink. Tests and non-application hosts
+    /// inject their own sink rather than depending on app telemetry.
+    pub fn start_with_telemetry(
+        kernel: KernelHandle,
+        profile: PathBuf,
+        wake: Arc<dyn Fn() + Send + Sync>,
+        telemetry: TelemetrySink,
+    ) -> std::io::Result<Self> {
         let (tx, requests) = mpsc::sync_channel::<Request>(16);
         let (responses, rx) = mpsc::channel();
         thread::Builder::new()
             .name("pm-library".into())
             .spawn(move || {
-                let mut service = KernelLibrary { kernel, profile };
+                let mut service = KernelLibrary::new(kernel, profile, telemetry);
                 while let Ok(request) = requests.recv() {
                     let completion = Completion {
                         serial: request.serial,
@@ -59,13 +94,36 @@ impl LibraryPort for KernelLibraryPort {
     }
 }
 
+/// Poster cache invalidation is part of the poster-rendering capability. The
+/// macOS renderer owns those caches; Linux has no poster renderer in this
+/// slice, so there is no renderer-owned cache to invalidate.
+fn forget_posters(profile: &std::path::Path, id: &str) {
+    #[cfg(target_os = "macos")]
+    crate::poster::forget_all(profile, id);
+    #[cfg(not(target_os = "macos"))]
+    let _ = (profile, id);
+}
+
 /// Worker-only implementation, also usable by headless agents/tests. No
 /// DocumentStore, LibraryWriter, direct disk mutation or second writer lease.
 pub struct KernelLibrary {
     pub kernel: KernelHandle,
     pub profile: PathBuf,
+    telemetry: TelemetrySink,
 }
 impl KernelLibrary {
+    pub fn new(kernel: KernelHandle, profile: PathBuf, telemetry: TelemetrySink) -> Self {
+        Self {
+            kernel,
+            profile,
+            telemetry,
+        }
+    }
+
+    fn emit(&self, event: KernelTelemetry) {
+        (self.telemetry)(event);
+    }
+
     fn save(&self, session: pm_kernel::session::SessionHandle) -> Result<(), Failure> {
         let file_backed = self
             .kernel
@@ -153,7 +211,7 @@ impl KernelLibrary {
                 }
             }
             Command::Create(values) => {
-                crate::telemetry::project_created();
+                self.emit(KernelTelemetry::ProjectCreated);
                 let id = pm_kernel::new_id("P");
                 let project = project_value(&id, &values)?;
                 let reply = self.shell(ShellCall::Open {
@@ -238,7 +296,7 @@ impl KernelLibrary {
                 changed(self.shell(ShellCall::Trash(id.clone()))?)?;
                 // Its Home poster and last frame go with it; Put Back renders a
                 // new one at the project's next save or close.
-                crate::poster::forget_all(&self.profile, &id);
+                forget_posters(&self.profile, &id);
                 Ok(Outcome::Changed)
             }
             Command::PutBack(id) => {
@@ -270,7 +328,7 @@ impl KernelLibrary {
         for entry in trash {
             let row = self.row(&store, entry.raw, true)?;
             // Trashed by any route (Home, an agent): its poster and last frame go too.
-            crate::poster::forget_all(&self.profile, &row.id);
+            forget_posters(&self.profile, &row.id);
             rows.push(row);
         }
         Ok(Snapshot { rows, recents })

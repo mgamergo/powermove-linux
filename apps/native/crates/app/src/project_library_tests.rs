@@ -346,10 +346,11 @@ fn create_opens_a_library_project_with_the_forms_format_and_saves_it() {
     );
     assert_eq!(form.name, "Untitled 2", "names stay unique");
     form.choose_preset(Some(1)).unwrap();
-    let mut service = KernelLibrary {
-        kernel: actor.handle(),
-        profile: profile.clone(),
-    };
+    let mut service = KernelLibrary::new(
+        actor.handle(),
+        profile.clone(),
+        crate::library_surface::kernel::noop_telemetry(),
+    );
     let Outcome::Opened(ShellReply::Opened { session, .. }) = service
         .execute(Command::Create(form.values().unwrap()))
         .unwrap()

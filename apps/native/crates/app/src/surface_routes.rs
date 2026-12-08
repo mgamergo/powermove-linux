@@ -740,21 +740,24 @@ impl Controller {
                 .ok()
             })
         };
+        let renderer = active.clone().and_then(|project| {
+            crate::mcp_services::frame_renderer(
+                self.kernel.clone(),
+                project,
+                self.profile.clone(),
+                self.job_overrides.clone(),
+                crate::mcp_services::Capture::Poster,
+            )
+            .ok()
+        });
         let thumbnails = appeared.then(|| crate::project_library::ThumbnailSource {
             dir: self.profile.join("caches").join("thumbnails"),
             profile: self.profile.clone(),
-            factory: Some(factory),
+            capability: crate::project_library_shared::PosterCapability::available(
+                renderer,
+                Some(factory),
+            ),
             published: self.published.clone(),
-            renderer: active.clone().and_then(|project| {
-                crate::mcp_services::frame_renderer(
-                    self.kernel.clone(),
-                    project,
-                    self.profile.clone(),
-                    self.job_overrides.clone(),
-                    crate::mcp_services::Capture::Poster,
-                )
-                .ok()
-            }),
         });
         let tokens = self.host.borrow().tokens.clone();
         library.update(cx, |v, cx| {

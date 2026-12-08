@@ -1,7 +1,7 @@
 //! ID-driven reducer and nonblocking host/service seams.
 use super::model::*;
 use crate::surfaces::new_project::*;
-use crate::alert::Alert;
+use crate::seams::alert::Alert;
 use pm_services::ServiceErrorCode;
 use std::collections::VecDeque;
 
