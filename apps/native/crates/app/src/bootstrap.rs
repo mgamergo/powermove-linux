@@ -119,8 +119,14 @@ mod tests {
                 pm_kernel::locks::OpenDecision::Writable
             )))
         ));
-        let connection = bootstrap.tools.connect();
-        drop(connection);
+        let mut connection = bootstrap.tools.connect();
+        let listed = connection
+            .dispatch("list_projects", &serde_json::json!({}))
+            .unwrap();
+        assert!(
+            listed["projects"].as_array().is_some(),
+            "the bootstrap MCP connection reaches the attached library: {listed}"
+        );
         bootstrap.actor.shutdown();
     }
 }
