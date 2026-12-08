@@ -402,17 +402,16 @@ fn main() -> Result<()> {
     let agent_overrides = job_overrides.clone();
     let jobs_broker = broker.clone();
     let (actor, engine, mcp_host, tools) = std::thread::spawn(move || -> Result<_> {
-        let actor = pm_kernel::KernelActor::spawn(pm_kernel::KernelConfig {
-            journal_root: Some(worker_profile.join("journals")),
-            text: Some(text_host::text_host(&text_fonts)),
-            backup_root: Some(worker_profile.join("backups")),
-            defer_backup_retention: true,
-            write_coordinator: Some(file_coordination::system()),
-            trash: Some(file_coordination::trash()),
-            idle_memory_relief: Some(pm_engine_service::memory::pressure_relief),
-            ..Default::default()
-        });
-        let mcp_host = mcp::Host::new(actor.handle(), worker_profile.clone());
+        let kernel = bootstrap::start_kernel(
+            &worker_profile,
+            Some(text_host::text_host(&text_fonts)),
+            |config| {
+                config.defer_backup_retention = true;
+                config.write_coordinator = Some(file_coordination::system());
+                config.trash = Some(file_coordination::trash());
+                config.idle_memory_relief = Some(pm_engine_service::memory::pressure_relief);
+            },
+        );
         // Export files an earlier session ended by force left (only those
         // its ledger names), before any export runs (PM-478).
         let removed =
@@ -426,33 +425,30 @@ fn main() -> Result<()> {
             fonts,
             Some(worker_profile.join("shader-cache")),
         )?);
-        let tools = mcp::Tools::new(mcp_host.clone(), exports);
-        // A project no window has open draws with the windows' own worker and fonts.
-        agent_overrides.set_painters(raster_overrides::Painters {
-            layers: engine.layer_rasters(),
-            fonts: jobs_broker,
-        });
-        mcp_services::connect_engine(&tools, engine.export_activity(), agent_overrides)?;
-        tools.keep_for_stills();
-        {
-            let mut automation = tools.automation.lock().unwrap();
-            automation.surfaces = Some(Arc::new(bridge));
-            // Only tokens this process issued to its provider runs resolve.
-            automation.agent_workspace = Some(Arc::new(pm_agents::launch::grants::workspace));
-            automation.agent_grants = Some(Arc::new(|token: &str| {
-                pm_agents::launch::grants::resolve(token).map(|(run, access)| {
-                    let access = if access == pm_agents::Access::Editor {
-                        "editor"
-                    } else {
-                        "project"
-                    };
-                    (run, access.to_owned())
-                })
-            }));
-            automation.agent_projects = Some(Arc::new(pm_agents::launch::grants::project));
-        }
+        let bootstrap = bootstrap::finish(
+            kernel,
+            exports,
+            engine,
+            |engine, tools| {
+                // A project no window has open draws with the windows' own worker and fonts.
+                agent_overrides.set_painters(raster_overrides::Painters {
+                    layers: engine.layer_rasters(),
+                    fonts: jobs_broker,
+                });
+                mcp_services::connect_engine(tools, engine.export_activity(), agent_overrides)
+                    .map(|_| ())
+            },
+            |automation| {
+                automation.surfaces = Some(Arc::new(bridge));
+            },
+        )?;
         // The server itself starts once the library is attached (first_run).
-        Ok((actor, engine, mcp_host, tools))
+        Ok((
+            bootstrap.actor,
+            bootstrap.engine,
+            bootstrap.mcp_host,
+            bootstrap.tools,
+        ))
     })
     .join()
     .map_err(|_| anyhow::anyhow!("Engine initialization panicked"))??;

@@ -1,5 +1,6 @@
 #![cfg_attr(test, recursion_limit = "256")]
 
+mod bootstrap;
 #[cfg(target_os = "linux")]
 mod colour_model;
 #[cfg(target_os = "linux")]
@@ -34,8 +35,14 @@ fn node_string(node: &pm_model::Node) -> Option<&str> {
     }
 }
 
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+mod compile_shell;
 #[cfg(target_os = "linux")]
 mod diag;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+mod frame_facts;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+mod ghost;
 #[cfg(target_os = "linux")]
 mod infinite_drag;
 #[cfg(target_os = "linux")]
@@ -44,6 +51,8 @@ mod interaction_work;
 mod media_thumbs;
 #[cfg(target_os = "linux")]
 mod play_range;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+mod rows;
 #[cfg(target_os = "linux")]
 mod shuttle;
 #[cfg(target_os = "linux")]

@@ -159,32 +159,18 @@ pub fn run() -> Result<()> {
     };
     start_backup_maintenance(&profile);
     let fonts = engine::Fonts::start()?;
-    let actor = KernelActor::spawn(KernelConfig {
-        journal_root: Some(profile.join("journals")),
-        backup_root: Some(profile.join("backups")),
-        text: Some(fonts.kernel()),
-        ..Default::default()
-    });
+    let kernel_startup = crate::bootstrap::start_kernel(&profile, Some(fonts.kernel()), |_| {});
+    let bootstrap = crate::bootstrap::finish(
+        kernel_startup,
+        profile.join("exports"),
+        (),
+        |_, _| Ok(()),
+        |_| {},
+    )?;
+    let actor = bootstrap.actor;
     let kernel = actor.handle();
-    let mcp_host = crate::mcp::Host::new(kernel.clone(), profile.clone());
-    let mcp_tools = crate::mcp::Tools::new(mcp_host.clone(), profile.join("exports"));
-    mcp_tools.keep_for_stills();
-    {
-        let mut automation = mcp_tools.automation.lock().unwrap();
-        automation.agent_workspace =
-            Some(std::sync::Arc::new(pm_agents::launch::grants::workspace));
-        automation.agent_grants = Some(std::sync::Arc::new(|token: &str| {
-            pm_agents::launch::grants::resolve(token).map(|(run, access)| {
-                let access = if access == pm_agents::Access::Editor {
-                    "editor"
-                } else {
-                    "project"
-                };
-                (run, access.to_owned())
-            })
-        }));
-        automation.agent_projects = Some(std::sync::Arc::new(pm_agents::launch::grants::project));
-    }
+    let mcp_host = bootstrap.mcp_host;
+    let mcp_tools = bootstrap.tools;
     // The descriptor appears only after the library is attached, as on macOS;
     // provider stdio processes proxy to this loopback host once it exists.
     let mcp_server = std::sync::Arc::new(std::sync::Mutex::new(None));

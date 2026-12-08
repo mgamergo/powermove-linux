@@ -95,7 +95,7 @@ impl FrameFacts {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
     use pm_kernel::model::layer_walks;

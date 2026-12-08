@@ -8,6 +8,8 @@ publish = false
 name = "powermove-native"
 path = "src/main.rs"
 [features]
+# Internal convergence compile closure only. Never enable for shipping builds.
+linux-compile-shell = []
 # Product telemetry (PostHog); the release/dist build turns it on.
 telemetry = ["pm-telemetry/telemetry"]
 # The owner's Aero trial (Sandbox builds only; shipping builds never set it): turns on the
