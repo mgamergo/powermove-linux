@@ -893,6 +893,9 @@ impl Editor {
                 return;
             }
         };
+        if !project {
+            runtime.refuse_extension_hosting(crate::seams::extensions::LINUX_UNAVAILABLE);
+        }
         let (environment, open) = super::agents::environment(self.profile.clone());
         runtime.set_agent_environment(environment, open);
         for &id in ids {

@@ -124,6 +124,7 @@ export interface Publication {
   rows?: Row[];
   extensions: readonly Extension[];
   extensionsState: "ready" | "loading" | "error" | "unavailable";
+  extensionsUnavailableReason?: string;
   speech: readonly SpeechModel[];
 }
 export type Action =

@@ -1329,6 +1329,9 @@ impl Backend {
             }
             // The window's extension host follows this state and activates or unloads.
             Some("extension.enabled") => {
+                if let Some(reason) = &self.native.extensions_unavailable {
+                    return Err(reason.clone());
+                }
                 let id = action["id"].as_str().ok_or("Extension id")?;
                 let enabled = action["enabled"] == true;
                 pm_kernel::state::switch_extension(&self.kernel.state(), id, enabled)
@@ -1336,6 +1339,9 @@ impl Backend {
                     .ok_or_else(|| "Unknown extension".into())
             }
             Some("extension.reload") => {
+                if let Some(reason) = &self.native.extensions_unavailable {
+                    return Err(reason.clone());
+                }
                 let id = action["id"].as_str().ok_or("Extension id")?;
                 let state = self.kernel.state();
                 let entry = state.extensions.get(id).ok_or("Unknown extension")?;

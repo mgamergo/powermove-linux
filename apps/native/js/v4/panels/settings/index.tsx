@@ -851,7 +851,11 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
           }
         />
       ) : state === "unavailable" ? (
-        <UI.EmptyState label="Extensions are unavailable in this session." explanation="" action={null} />
+        <UI.EmptyState
+          label="Extensions are unavailable in this session."
+          explanation={model.publication.extensionsUnavailableReason ?? ""}
+          action={null}
+        />
       ) : (
         <>
           {model.categories.length > 0 ? (

@@ -56,6 +56,9 @@ pub(crate) struct Models {
     transition_registry:
         Option<std::sync::Arc<BTreeMap<String, Vec<pm_kernel::state::Registration>>>>,
     pub facts: Value,
+    /// Why this platform cannot host extensions, when it cannot. Settings
+    /// publishes the reason and refuses hosting actions before state writes.
+    pub extensions_unavailable: Option<String>,
     pub fields: BTreeMap<String, String>,
     pub platform: Vec<(String, Value)>,
     /// The export the viewer last measured a 3D estimate for (size, length,
@@ -202,6 +205,7 @@ impl Models {
             project_catalog: None,
             transition_registry: None,
             facts: json!({"time":0.,"playing":false,"stage":[640.,360.],"light":false}),
+            extensions_unavailable: None,
             fields: BTreeMap::new(),
             platform: vec![],
             export_estimate_key: None,
@@ -1085,7 +1089,12 @@ impl Backend {
             let fields = self.fields(&json!(["speech.language"]))?;
             language["binding"] = fields["speech.language"].clone();
         }
-        let mut publication = json!({"revision":self.native.settings_sequence,"multiWindow":true,"rows":accounts,"extensions":extensions,"extensionsState":"ready",
+        let extensions_state = if self.native.extensions_unavailable.is_some() {
+            "unavailable"
+        } else {
+            "ready"
+        };
+        let mut publication = json!({"revision":self.native.settings_sequence,"multiWindow":true,"rows":accounts,"extensions":extensions,"extensionsState":extensions_state,
             "accountName":self.native.facts["cloud"]["identity"],
             "accountEmail":self.native.facts["cloud"]["email"],
             "speech":speech.as_ref().map(crate::speech::models).unwrap_or_default(),
@@ -1093,6 +1102,9 @@ impl Backend {
             "shortcuts":self.native.facts["shortcuts"],
             // Settings › Project's header (poster, path, the projects open).
             "header":self.native.facts["settingsHeader"]});
+        if let Some(reason) = &self.native.extensions_unavailable {
+            publication["extensionsUnavailableReason"] = json!(reason);
+        }
         let shortcut_rows = self.shortcut_rows()?;
         if let Some(rows) = publication["rows"].as_array_mut() {
             rows.extend(speech_rows.iter().cloned());

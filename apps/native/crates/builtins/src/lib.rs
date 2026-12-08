@@ -343,6 +343,8 @@ struct Broker {
     drop_lookup: Mutex<Option<DropLookup>>,
     errors: Mutex<Vec<String>>,
     facts: Mutex<Value>,
+    /// Why this platform cannot host extensions (`None`: hosting is available).
+    extension_hosting_refusal: Mutex<Option<String>>,
     timeline_view: Arc<Mutex<Option<Arc<pm_panel_timeline::TimelineModel>>>>,
     timeline_outline: Arc<Mutex<Option<Arc<pm_panel_timeline::TimelineModel>>>>,
     platform_replies: Mutex<BTreeMap<u64, Value>>,
@@ -1579,6 +1581,7 @@ impl Builtins {
             drop_lookup: Default::default(),
             errors: Default::default(),
             facts: Mutex::new(json!({})),
+            extension_hosting_refusal: Default::default(),
             timeline_view: Default::default(),
             timeline_outline: Default::default(),
             platform_replies: Default::default(),
@@ -2342,6 +2345,19 @@ impl Builtins {
         let view = self.broker.timeline_view.shared().clone();
         models::pin_speed_request(view, &published, &mut request)?;
         Ok(request)
+    }
+    /// Marks extension hosting unavailable on this platform. Settings shows
+    /// the reason and refuses extension activation before any state write.
+    pub fn refuse_extension_hosting(&self, reason: &str) {
+        *self.broker.extension_hosting_refusal.shared() = Some(reason.to_owned());
+        for entry in self.broker.all_entries() {
+            entry
+                .shared()
+                .backend
+                .shared()
+                .native
+                .extensions_unavailable = Some(reason.to_owned());
+        }
     }
     pub fn update_facts(&self, facts: Value) {
         *self.broker.facts.shared() = facts.clone();
@@ -3296,6 +3312,8 @@ impl EngineProxy for Broker {
                 }
             };
             backend_value.native.agent_link = self.agent.clone();
+            backend_value.native.extensions_unavailable =
+                self.extension_hosting_refusal.shared().clone();
             backend_value.native.timeline_view = self.timeline_view.clone();
             backend_value.native.timeline_outline = self.timeline_outline.clone();
             if let Some(model) = backend_value.model.as_mut() {

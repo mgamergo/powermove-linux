@@ -577,6 +577,21 @@ fn application_agent_and_settings_mount_without_creating_a_project() {
 }
 
 #[test]
+fn application_extension_hosting_refusal_reaches_the_settings_backend() {
+    let actor = KernelActor::spawn(KernelConfig::default());
+    let mut panels = Builtins::application(actor.handle(), || {}, None).unwrap();
+    panels.refuse_extension_hosting("test hosting unavailable");
+    finish(panels.mount("settings").unwrap());
+    let backend = panels.backend("settings").unwrap();
+    assert_eq!(
+        backend.shared().native.extensions_unavailable.as_deref(),
+        Some("test hosting unavailable")
+    );
+    panels.close();
+    actor.shutdown();
+}
+
+#[test]
 fn bring_my_workspace_opens_a_thread_with_the_request_and_sends_the_agent_its_steps() {
     let actor = KernelActor::spawn(KernelConfig::default());
     let mut panels = Builtins::application(actor.handle(), || {}, None).unwrap();
@@ -5856,6 +5871,56 @@ fn settings_turn_an_extension_off_and_on_again() {
     let gone = json!({"revision":stale,"action":{"type":"extension.enabled","id":"com.example.none","enabled":false}});
     assert!(backend.native_command("panel.settings", &gone).is_err());
 }
+#[test]
+fn unavailable_extension_hosting_is_visible_and_never_writes_state() {
+    let actor = actor();
+    actor
+        .handle()
+        .state_transaction(pm_kernel::state::StateTransaction {
+            expected_revision: None,
+            ops: vec![pm_kernel::state::StateOp::Extension(
+                pm_kernel::state::ExtensionEntry {
+                    id: "com.example.glow".into(),
+                    installed: true,
+                    enabled: true,
+                    version: "1.0.0".into(),
+                    source: pm_model::json::parse(
+                        r#"{"hostRecord":{"name":"Glow","trust":"local","health":{"state":"ok"}}}"#,
+                    )
+                    .unwrap(),
+                },
+            )],
+        })
+        .wait()
+        .unwrap()
+        .unwrap();
+    let identity = pm_surface::host_api::Identity {
+        realm: "settings".into(),
+        generation: 1,
+        project: "builtin-application".into(),
+    };
+    let mut backend = data::Backend::new(actor.handle(), identity, "settings", true).unwrap();
+    backend.native.extensions_unavailable = Some("test hosting unavailable".into());
+    let snapshot = backend.settings_snapshot().unwrap();
+    assert_eq!(snapshot["extensionsState"], "unavailable");
+    assert_eq!(
+        snapshot["extensionsUnavailableReason"],
+        "test hosting unavailable"
+    );
+    assert_eq!(snapshot["extensions"][0]["id"], "com.example.glow");
+
+    let revision = snapshot["revision"].clone();
+    let args = json!({"revision":revision,"action":{"type":"extension.enabled","id":"com.example.glow","enabled":false}});
+    let Err(error) = backend.native_command("panel.settings", &args) else {
+        panic!("hosting-unavailable extension toggle must not produce a command")
+    };
+    assert_eq!(error, "test hosting unavailable");
+    assert!(
+        actor.handle().state().extensions["com.example.glow"].enabled,
+        "the refused toggle still created a state write"
+    );
+}
+
 #[test]
 fn mods_show_in_finder_and_delete_reach_the_app_only_for_what_this_mac_installed() {
     let actor = actor();
