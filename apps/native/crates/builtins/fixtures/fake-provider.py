@@ -195,6 +195,8 @@ def codex_exec():
 if os.environ.get('PM_FAKE_RECORD') and '--allowedTools' in sys.argv:
     with open(os.environ['PM_FAKE_RECORD'], 'w') as record:
         json.dump(sys.argv, record)
+    with open(os.environ['PM_FAKE_RECORD'] + '.grant', 'w') as record:
+        record.write(os.environ.get('POWERMOVE_MCP_GRANT', ''))
 if sys.argv[1:2] == ['auth']:
     claude_auth(sys.argv[2])
 elif '--setting-sources' in sys.argv:

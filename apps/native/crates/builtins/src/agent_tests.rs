@@ -808,8 +808,8 @@ fn composition_run_gets_session_and_edit_tools_and_the_chosen_model() {
         !allowed.contains("mcp__powermove__export_video"),
         "{allowed}"
     );
-    // The tool server gets the run's grant token, never its id; the token
-    // names this run while it lives.
+    // The tool server gets the run's grant token through the environment,
+    // never on argv and never the run id; the token names this run while it lives.
     let config: Value = serde_json::from_str(&value("--mcp-config")).unwrap();
     let server = config["mcpServers"]["powermove"]["args"]
         .as_array()
@@ -817,7 +817,12 @@ fn composition_run_gets_session_and_edit_tools_and_the_chosen_model() {
         .iter()
         .filter_map(Value::as_str)
         .collect::<Vec<_>>();
-    let token = server[server.iter().position(|a| *a == "--agent-run").unwrap() + 1];
+    assert!(!server.contains(&"--agent-run"), "{server:?}");
+    let mut grant = record.clone().into_os_string();
+    grant.push(".grant");
+    let token = std::fs::read_to_string(grant).unwrap();
+    let token = token.as_str();
+    assert!(!token.is_empty());
     let run = agent
         .lock()
         .unwrap()
