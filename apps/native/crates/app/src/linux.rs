@@ -2,6 +2,7 @@
 mod acceptance;
 mod agent_clients;
 mod agents;
+mod alert;
 mod canvas_text;
 mod engine;
 pub(crate) mod entry;

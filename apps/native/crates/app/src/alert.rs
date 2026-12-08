@@ -1,94 +1,16 @@
-//! Every NSAlert the app shows: its copy, its buttons and their keys, and the
-//! sheet that answers with the chosen button's action. Closing or aborting a
-//! sheet answers `None`, so a dismissed alert never chooses anything.
+//! macOS alert presentation behind the portable `AlertHost` seam. Closing or
+//! aborting a sheet answers `None`, so a dismissed alert never chooses anything.
+pub use crate::seams::alert::{Alert, Button, Key};
+use crate::seams::alert::{AlertHandle, AlertHost, AlertOutcome, AlertStyle, keyed};
+use crate::seams::window::WindowRef;
 use objc2::{MainThreadMarker, rc::Retained};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSButtonCell, NSEventModifierFlags,
-    NSModalResponse, NSWindow,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSButtonCell, NSControlStateValueOff,
+    NSControlStateValueOn, NSEventModifierFlags, NSModalResponse, NSWindow,
 };
 use objc2_foundation::NSString;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-/// The key that presses a button, besides Return on the default one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Key {
-    None,
-    Escape,
-    CommandD,
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Button<A> {
-    pub label: std::borrow::Cow<'static, str>,
-    pub action: A,
-    /// Return presses it.
-    pub default: bool,
-    pub key: Key,
-    pub destructive: bool,
-}
-impl<A> Button<A> {
-    pub fn new(label: impl Into<std::borrow::Cow<'static, str>>, action: A) -> Self {
-        Self {
-            label: label.into(),
-            action,
-            default: false,
-            key: Key::None,
-            destructive: false,
-        }
-    }
-    pub fn default(mut self) -> Self {
-        self.default = true;
-        self
-    }
-    pub fn cancel(mut self) -> Self {
-        self.key = Key::Escape;
-        self
-    }
-    pub fn key(mut self, key: Key) -> Self {
-        self.key = key;
-        self
-    }
-    pub fn destructive(mut self) -> Self {
-        self.destructive = true;
-        self
-    }
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Alert<A> {
-    pub message: String,
-    pub informative: String,
-    /// NSAlert order: the first is rightmost.
-    pub buttons: Vec<Button<A>>,
-    pub critical: bool,
-    /// Asks nothing (OK, Show in Finder): closing its window or quitting
-    /// dismisses it instead of being refused (`dismiss_notice`).
-    pub notice: bool,
-}
-impl<A> Alert<A> {
-    pub fn new(
-        message: impl Into<String>,
-        informative: impl Into<String>,
-        buttons: Vec<Button<A>>,
-    ) -> Self {
-        Self {
-            message: message.into(),
-            informative: informative.into(),
-            buttons,
-            critical: false,
-            notice: false,
-        }
-    }
-    pub fn notice(mut self) -> Self {
-        self.notice = true;
-        self
-    }
-    pub fn critical(mut self) -> Self {
-        self.critical = true;
-        self
-    }
-    #[cfg(test)]
-    pub fn labels(&self) -> Vec<&str> {
-        self.buttons.iter().map(|b| b.label.as_ref()).collect()
-    }
-}
 impl<A: Clone + 'static> Alert<A> {
     /// Shows the alert as a sheet on `window`. Main thread only.
     pub fn sheet(&self, window: &NSWindow) -> async_channel::Receiver<Option<A>> {
@@ -116,9 +38,12 @@ impl<A: Clone + 'static> Alert<A> {
                     break;
                 }
                 drop(window);
-                cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(250))
+                    .await;
             }
-        }).detach();
+        })
+        .detach();
         rx
     }
     /// As `sheet`, after `configure` adds to the alert (an accessory view).
@@ -127,74 +52,182 @@ impl<A: Clone + 'static> Alert<A> {
         window: &NSWindow,
         configure: impl FnOnce(&NSAlert),
     ) -> async_channel::Receiver<Option<A>> {
-        // A development lane launch in the background: a question nobody can
-        // see takes its Escape choice at once (none: dismissed), so nothing,
-        // a quit least of all, waits on it. A normal launch always asks.
-        let buttons = keyed(&self.buttons);
-        if gpui_macos::child_window::would_hold() {
-            let (tx, rx) = async_channel::bounded(1);
-            let escape = buttons.iter().find(|b| b.key == Key::Escape);
-            let _ = tx.try_send(escape.map(|b| b.action.clone()));
-            eprintln!("powermove: a question in the background answered itself (lane launch)");
-            return rx;
-        }
-        let mtm = MainThreadMarker::new().expect("NSAlert must be presented on main");
-        let native = NSAlert::new(mtm);
-        native.setMessageText(&NSString::from_str(&self.message));
-        native.setInformativeText(&NSString::from_str(&self.informative));
-        if self.critical {
-            native.setAlertStyle(NSAlertStyle::Critical);
-        }
-        let mut default_cell = None;
-        for b in &buttons {
-            let button = native.addButtonWithTitle(&NSString::from_str(&b.label));
-            // Explicit for every button: NSAlert gives the first one Return.
-            let (key, modifiers) = match b.key {
-                Key::Escape => ("\u{1b}", NSEventModifierFlags::empty()),
-                Key::CommandD => ("d", NSEventModifierFlags::Command),
-                Key::None if b.default => ("\r", NSEventModifierFlags::empty()),
-                Key::None => ("", NSEventModifierFlags::empty()),
-            };
-            button.setKeyEquivalent(&NSString::from_str(key));
-            button.setKeyEquivalentModifierMask(modifiers);
-            button.setHasDestructiveAction(b.destructive);
-            // A default with its own key (a Cancel that is the default) takes
-            // Return as the window's default cell.
-            if b.default && b.key != Key::None {
-                default_cell = button
-                    .cell()
-                    .and_then(|cell| cell.downcast::<NSButtonCell>().ok());
-            }
-        }
-        if default_cell.is_some() {
-            native
-                .window()
-                .setDefaultButtonCell(default_cell.as_deref());
-        }
-        configure(&native);
-        let (tx, rx) = async_channel::bounded(1);
-        let actions: Vec<A> = buttons.iter().map(|b| b.action.clone()).collect();
-        let retained: Retained<NSAlert> = native.clone();
-        let sheet = native.window();
-        if self.notice {
-            NOTICES.with(|n| n.borrow_mut().push(sheet.clone()));
-        }
-        let done = block2::RcBlock::new(move |response: NSModalResponse| {
-            let _keep_alive = &retained;
-            NOTICES.with(|n| n.borrow_mut().retain(|w| !std::ptr::eq(&**w, &*sheet)));
-            let _ = tx.try_send(chosen(&actions, response));
-        });
-        native.beginSheetModalForWindow_completionHandler(window, Some(&done));
-        rx
+        begin_sheet(self, window, configure, |outcome| {
+            outcome.map(|outcome| outcome.action)
+        })
     }
+}
+
+/// The portable macOS presenter. The AppKit presentation below is the moved
+/// implementation of the legacy sheet methods; those methods now delegate to
+/// the same `begin_sheet` path rather than owning a second copy.
+#[derive(Default)]
+pub struct MacAlertHost;
+
+static NEXT_MODAL: AtomicU64 = AtomicU64::new(1);
+
+fn next_modal() -> crate::seams::modal::ModalId {
+    crate::seams::modal::ModalId(NEXT_MODAL.fetch_add(1, Ordering::Relaxed))
+}
+
+impl AlertHost for MacAlertHost {
+    fn show<A2: Clone + 'static>(
+        &mut self,
+        owner: &WindowRef,
+        alert: Alert<A2>,
+        _cx: &mut gpui::App,
+    ) -> AlertHandle<A2> {
+        let answer = begin_sheet(&alert, owner.ns_window(), |_| {}, |outcome| outcome);
+        AlertHandle {
+            modal: next_modal(),
+            answer,
+        }
+    }
+
+    fn show_when_front<A2: Clone + 'static>(
+        &mut self,
+        owner: &WindowRef,
+        alert: Alert<A2>,
+        cx: &mut gpui::App,
+    ) -> AlertHandle<A2> {
+        let modal = next_modal();
+        let window = owner.ns_window();
+        if can_attach_background_sheet(window) || gpui_macos::child_window::would_hold() {
+            let answer = begin_sheet(&alert, window, |_| {}, |outcome| outcome);
+            return AlertHandle { modal, answer };
+        }
+        let window = objc2::rc::Weak::from(window);
+        let (tx, rx) = async_channel::bounded(1);
+        cx.spawn(async move |cx| {
+            while !tx.is_closed() {
+                let Some(window) = window.load() else { break };
+                if can_attach_background_sheet(&window) {
+                    let answer = begin_sheet(&alert, &window, |_| {}, |outcome| outcome);
+                    drop(window);
+                    let answer = answer.recv().await.ok().flatten();
+                    let _ = tx.try_send(answer);
+                    break;
+                }
+                drop(window);
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(250))
+                    .await;
+            }
+        })
+        .detach();
+        AlertHandle { modal, answer: rx }
+    }
+
+    fn dismiss_notices(&mut self, owner: &WindowRef) -> bool {
+        dismiss_notice(owner.ns_window())
+    }
+
+    fn free_of_sheets(&self, owner: &WindowRef) -> bool {
+        owner.ns_window().attachedSheet().is_none()
+    }
+}
+
+/// Presents `alert` and maps its outcome before sending it. This is the
+/// move-only NSAlert implementation shared by the compatibility methods and
+/// the seam adapter.
+fn begin_sheet<A: Clone + 'static, T: 'static>(
+    alert: &Alert<A>,
+    window: &NSWindow,
+    configure: impl FnOnce(&NSAlert),
+    map: impl FnOnce(Option<AlertOutcome<A>>) -> Option<T> + 'static,
+) -> async_channel::Receiver<Option<T>> {
+    // A development lane launch in the background: a question nobody can
+    // see takes its Escape choice at once (none: dismissed), so nothing,
+    // a quit least of all, waits on it. A normal launch always asks.
+    let buttons = keyed(&alert.buttons);
+    if gpui_macos::child_window::would_hold() {
+        let (tx, rx) = async_channel::bounded(1);
+        let escape = buttons.iter().find(|b| b.key == Key::Escape);
+        let suppressed = alert.suppression.as_ref().map(|s| s.checked);
+        let outcome = escape.map(|button| AlertOutcome {
+            action: button.action.clone(),
+            suppressed,
+        });
+        let _ = tx.try_send(map(outcome));
+        eprintln!("powermove: a question in the background answered itself (lane launch)");
+        return rx;
+    }
+    let mtm = MainThreadMarker::new().expect("NSAlert must be presented on main");
+    let native = NSAlert::new(mtm);
+    native.setMessageText(&NSString::from_str(&alert.message));
+    native.setInformativeText(&NSString::from_str(&alert.informative));
+    if alert.style == AlertStyle::Critical {
+        native.setAlertStyle(NSAlertStyle::Critical);
+    }
+    let mut default_cell = None;
+    for b in &buttons {
+        let button = native.addButtonWithTitle(&NSString::from_str(&b.label));
+        // Explicit for every button: NSAlert gives the first one Return.
+        let (key, modifiers) = match b.key {
+            Key::Escape => ("\u{1b}", NSEventModifierFlags::empty()),
+            Key::CommandD => ("d", NSEventModifierFlags::Command),
+            Key::None if b.default => ("\r", NSEventModifierFlags::empty()),
+            Key::None => ("", NSEventModifierFlags::empty()),
+        };
+        button.setKeyEquivalent(&NSString::from_str(key));
+        button.setKeyEquivalentModifierMask(modifiers);
+        button.setHasDestructiveAction(b.destructive);
+        // A default with its own key (a Cancel that is the default) takes
+        // Return as the window's default cell.
+        if b.default && b.key != Key::None {
+            default_cell = button
+                .cell()
+                .and_then(|cell| cell.downcast::<NSButtonCell>().ok());
+        }
+    }
+    if default_cell.is_some() {
+        native
+            .window()
+            .setDefaultButtonCell(default_cell.as_deref());
+    }
+    if let Some(suppression) = &alert.suppression {
+        native.setShowsSuppressionButton(true);
+        if let Some(button) = native.suppressionButton() {
+            button.setTitle(&NSString::from_str(&suppression.label));
+            button.setState(if suppression.checked {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
+        }
+    }
+    configure(&native);
+    let suppression = native.suppressionButton();
+    let (tx, rx) = async_channel::bounded(1);
+    let actions: Vec<A> = buttons.iter().map(|b| b.action.clone()).collect();
+    let retained: Retained<NSAlert> = native.clone();
+    let sheet = native.window();
+    if alert.notice {
+        NOTICES.with(|n| n.borrow_mut().push(sheet.clone()));
+    }
+    let map = std::cell::RefCell::new(Some(map));
+    let done = block2::RcBlock::new(move |response: NSModalResponse| {
+        let _keep_alive = &retained;
+        NOTICES.with(|n| n.borrow_mut().retain(|w| !std::ptr::eq(&**w, &*sheet)));
+        let outcome = chosen(&actions, response).map(|action| AlertOutcome {
+            action,
+            suppressed: suppression
+                .as_ref()
+                .map(|button| button.state() == NSControlStateValueOn),
+        });
+        if let Some(map) = map.borrow_mut().take() {
+            let _ = tx.try_send(map(outcome));
+        }
+    });
+    native.beginSheetModalForWindow_completionHandler(window, Some(&done));
+    rx
 }
 
 /// AppKit orders the sheet's parent forward. The editor must already be
 /// key, visible and the selected project tab before a background sheet starts.
 pub fn can_attach_background_sheet(window: &NSWindow) -> bool {
-    let app_active = MainThreadMarker::new().is_some_and(|mtm| {
-        objc2_app_kit::NSApplication::sharedApplication(mtm).isActive()
-    });
+    let app_active = MainThreadMarker::new()
+        .is_some_and(|mtm| objc2_app_kit::NSApplication::sharedApplication(mtm).isActive());
     background_sheet_allowed(
         app_active,
         window.isKeyWindow(),
@@ -247,29 +280,6 @@ pub fn note(message: &str, informative: &str) {
         .sheet(&window);
 }
 
-/// The buttons with their keys as every alert answers them (HIG): Return
-/// presses the default (the first when none is marked), and Escape the choice
-/// that changes nothing: the button marked so, else a lone button, else one
-/// titled Cancel (NSAlert's own rule, which setting every key would lose).
-fn keyed<A: Clone>(buttons: &[Button<A>]) -> Vec<Button<A>> {
-    let mut out = buttons.to_vec();
-    if !out.iter().any(|b| b.default)
-        && let Some(first) = out.first_mut()
-    {
-        first.default = true;
-    }
-    if !out.iter().any(|b| b.key == Key::Escape) {
-        let lone = out.len() == 1;
-        if let Some(b) = out
-            .iter_mut()
-            .find(|b| b.key == Key::None && (lone || b.label == "Cancel"))
-        {
-            b.key = Key::Escape;
-        }
-    }
-    out
-}
-
 fn chosen<A: Clone>(actions: &[A], response: NSModalResponse) -> Option<A> {
     let index = usize::try_from(response - NSAlertFirstButtonReturn).ok()?;
     actions.get(index).cloned()
@@ -282,39 +292,6 @@ mod tests {
         NSAlertSecondButtonReturn, NSAlertThirdButtonReturn, NSModalResponseAbort,
         NSModalResponseCancel,
     };
-    /// E3: every alert answers Return and Escape.
-    #[test]
-    fn every_alert_answers_return_and_escape() {
-        fn escape(b: &[Button<&'static str>]) -> Vec<&'static str> {
-            keyed(b)
-                .iter()
-                .filter(|b| b.key == Key::Escape)
-                .map(|b| b.action)
-                .collect()
-        }
-        fn default(b: &[Button<&'static str>]) -> Vec<&'static str> {
-            keyed(b)
-                .iter()
-                .filter(|b| b.default)
-                .map(|b| b.action)
-                .collect()
-        }
-        // A lone OK answers both.
-        let ok = [Button::new("OK", "ok")];
-        assert_eq!((default(&ok), escape(&ok)), (vec!["ok"], vec!["ok"]));
-        // A Cancel nobody marked still answers Escape, as NSAlert's would.
-        let pair = [Button::new("Quit Anyway", "quit"), Button::new("Cancel", "cancel")];
-        assert_eq!((default(&pair), escape(&pair)), (vec!["quit"], vec!["cancel"]));
-        // What an alert marks wins; a Cancel that is the default keeps both.
-        let marked = [
-            Button::new("Cancel", "cancel").default().cancel(),
-            Button::new("Delete", "delete").destructive(),
-        ];
-        assert_eq!((default(&marked), escape(&marked)), (vec!["cancel"], vec!["cancel"]));
-        // Never two Escapes or two defaults.
-        let both = [Button::new("Later", "later").cancel(), Button::new("Cancel", "c")];
-        assert_eq!(escape(&both), vec!["later"]);
-    }
 
     #[test]
     fn buttons_keep_their_order_and_dismissed_sheets_choose_nothing() {

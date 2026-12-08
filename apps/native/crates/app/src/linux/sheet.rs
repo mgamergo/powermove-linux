@@ -175,6 +175,7 @@ struct SheetRegistry {
 /// The embedded Linux modal owner. GPUI is immediate-mode: content is handed
 /// to the shell for the frame in which it is presented, while this registry
 /// retains ownership, placement and dismissal state across frames.
+#[derive(Clone)]
 pub struct EmbeddedModalHost {
     registry: Rc<RefCell<SheetRegistry>>,
 }
@@ -182,6 +183,19 @@ pub struct EmbeddedModalHost {
 impl EmbeddedModalHost {
     fn new(registry: Rc<RefCell<SheetRegistry>>) -> Self {
         Self { registry }
+    }
+
+    /// Present without an app-context renewal. The GPUI implementation only
+    /// records ownership here; the next frame reads the registry. Alert
+    /// dismissal paths need this form because the portable seam's dismissal
+    /// query is synchronous and carries no `App`.
+    pub(crate) fn present_now(&mut self, id: ModalId, content: ModalContentFactory) {
+        present_modal_content(&mut self.registry.borrow_mut(), id, content);
+    }
+
+    /// Dismiss without an app-context renewal; see [`Self::present_now`].
+    pub(crate) fn dismiss_now(&mut self, id: ModalId) {
+        dismiss_modal(&mut self.registry.borrow_mut(), id);
     }
 }
 
@@ -195,7 +209,7 @@ impl ModalHost for EmbeddedModalHost {
     }
 
     fn present(&mut self, id: ModalId, content: ModalContentFactory, _cx: &mut App) {
-        present_modal_content(&mut self.registry.borrow_mut(), id, content);
+        self.present_now(id, content);
     }
 
     fn update(&mut self, id: ModalId, content: ModalContentFactory, cx: &mut App) {
@@ -203,7 +217,7 @@ impl ModalHost for EmbeddedModalHost {
     }
 
     fn dismiss(&mut self, id: ModalId, _cx: &mut App) {
-        dismiss_modal(&mut self.registry.borrow_mut(), id);
+        self.dismiss_now(id);
     }
 
     fn active(&self, owner: &WindowRef) -> Option<ModalId> {
