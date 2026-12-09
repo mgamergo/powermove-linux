@@ -52,6 +52,7 @@ pub fn inventory() -> &'static [&'static str] {
         "skimming",
         "store_window",
         "studio_panes",
+        "surface_routes",
         "surfaces/documents",
         "svg_source",
         "telemetry",
@@ -145,6 +146,18 @@ pub fn real_controller_linkage() -> bool {
         bridge as usize,
         Controller::checked_commands as usize,
         Controller::unavailable_commands as usize,
+        Controller::transport as usize,
+        Controller::running as usize,
+        Controller::seek as usize,
+        Controller::apply_viewer_options as usize,
+        Controller::rebuild_popout_viewer as usize,
+        Controller::viewer_action as usize,
+        Controller::request_close as usize,
+        Controller::shell_window_id as usize,
+        Controller::tick_builtins as usize,
+        Controller::update_builtins as usize,
+        Controller::drain_builtins as usize,
+        Controller::step_zoom as usize,
         workspace_panel as usize,
     ];
     std::hint::black_box(addresses)
@@ -157,13 +170,13 @@ pub fn real_controller_linkage() -> bool {
 /// either waits for its own convergence chunk or is capability-gated off here.
 pub fn remaining_prefix_boundaries() -> &'static [&'static str] {
     &[
-        "session macOS product impl blocks: the large impl at session.rs still calls missing Controller methods apply_viewer_options, rebuild_popout_viewer, request_close, running, tick_builtins, update_builtins, transport, step_zoom, viewer_action and shell_window_id",
+        "session macOS product impl blocks: the large impl at session.rs remains macOS-gated because it still calls product methods outside this closure (extension hosting, media workers, home/pages/store, pro-media, raster/gizmo layers and save/open dialogs)",
         "session cross-window waiting: tell_front_waiting stays macOS-only because linux_compile::entry has no Entries registry/editors() and Controller::note is still product-shell behavior",
         "session playback status: ViewerRuntime::ViewerStatus has no presented-frame counter, so Linux status_trailing reports format facts without measured preview fps",
-        "builtins runtime execution: linux_compile::builtins::Host lacks runtime/timeline/views/gizmos and Controller::tick_builtins/update_builtins/drain_builtins",
+        "builtins panel views: builtins_linux::Host now runs pm-builtins and drains publications/requests, but lacks timeline/views/gizmos/native panel mounting and defers zoom placement writes",
         "extensions execution: capability-gated refusal, inert project records preserved",
         "pro-media generation: state compiles, generation reports unimplemented until M3",
-        "viewer/popout presentation: Bridge::panel returns None and product binding is blocked on apply_viewer_options/rebuild_popout_viewer plus a Linux ViewerRequest surface owner",
+        "viewer/popout presentation: Bridge mounts main viewer/workspace surfaces, but popout window creation/retargeting is blocked on a controller-owned GPUI window rather than linux::popout's Editor owner",
         "generated panels/project library/store/pages: linux_compile state shells remain; real modules are blocked on store_window::Services, v4_native, generated_panel host functions and project-library windows",
         "first-run flow: planning types compile, platform drive/presentation joins later",
         "media refresh/render cache workers: state shells only, workers join with viewer/media chunks",
@@ -417,7 +430,136 @@ mod tests {
         assert!(session.contains("#[cfg(target_os = \"macos\")]"));
     }
 
-    struct CompileEngine;
+    #[derive(Default)]
+    struct CompileEngine {
+        next_viewer: std::sync::atomic::AtomicU64,
+    }
+
+    struct CompileViewer {
+        id: pm_engine_service::runtime::ViewerId,
+        status: std::sync::Mutex<pm_engine_service::runtime::ViewerStatus>,
+        commands: std::sync::Mutex<Vec<pm_protocol::clock::TransportCommand>>,
+        retired: std::sync::atomic::AtomicBool,
+    }
+
+    impl CompileViewer {
+        fn new(id: pm_engine_service::runtime::ViewerId) -> Self {
+            Self {
+                id,
+                status: Default::default(),
+                commands: Default::default(),
+                retired: false.into(),
+            }
+        }
+    }
+
+    impl pm_engine_service::runtime::ViewerRuntime for CompileViewer {
+        fn id(&self) -> pm_engine_service::runtime::ViewerId {
+            self.id
+        }
+
+        fn retire(&self) -> anyhow::Result<()> {
+            self.retired.store(true, std::sync::atomic::Ordering::Release);
+            Ok(())
+        }
+
+        fn publish(&self, _published: &pm_kernel::Published) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn snapshot(&self, _snapshot: pm_engine_service::Snapshot) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn media(&self, _media: pm_engine_service::MediaCatalog) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn command(&self, command: pm_protocol::clock::TransportCommand) -> anyhow::Result<()> {
+            self.commands.lock().unwrap().push(command);
+            let mut status = self.status.lock().unwrap();
+            status.command_sequence += 1;
+            status.applied_sequence = status.command_sequence;
+            match command {
+                pm_protocol::clock::TransportCommand::Play { rate } => {
+                    status.rate = rate;
+                    status.playing = true;
+                    status.starting = false;
+                }
+                pm_protocol::clock::TransportCommand::Pause => {
+                    status.rate = pm_protocol::common::PlaybackRate::STOPPED;
+                    status.playing = false;
+                    status.starting = false;
+                }
+                pm_protocol::clock::TransportCommand::Seek { time, .. } => {
+                    status.time = time;
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+
+        fn skim(
+            &self,
+            _time: Option<pm_protocol::common::Ticks>,
+            _input: f64,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn scrub(&self, time: pm_protocol::common::Ticks) -> anyhow::Result<()> {
+            self.status.lock().unwrap().time = time;
+            Ok(())
+        }
+
+        fn quality(&self, quality: pm_engine_service::policy::Quality) -> anyhow::Result<()> {
+            self.status.lock().unwrap().effective_quality = match quality {
+                pm_engine_service::policy::Quality::Full
+                | pm_engine_service::policy::Quality::Auto => 1.,
+                pm_engine_service::policy::Quality::Half => 0.5,
+                pm_engine_service::policy::Quality::Quarter => 0.25,
+            };
+            Ok(())
+        }
+
+        fn set_shown(&self, _shown: bool) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn overlays(
+            &self,
+            _stamp: pm_engine_service::policy::Stamp,
+            _time: pm_protocol::common::Ticks,
+            _geometry: pm_engine_service::OverlayGeometry,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn status(&self) -> pm_engine_service::runtime::ViewerStatus {
+            self.status.lock().unwrap().clone()
+        }
+
+        fn capabilities(&self) -> pm_engine_service::runtime::ViewerCapabilities {
+            pm_engine_service::runtime::ViewerCapabilities {
+                caller_driven_frames: true,
+                ..Default::default()
+            }
+        }
+    }
+
+    impl CompileEngine {
+        fn open_viewer(
+            &self,
+        ) -> (
+            pm_engine_service::runtime::ViewerId,
+            std::sync::Arc<dyn pm_engine_service::runtime::ViewerRuntime>,
+        ) {
+            let id = pm_engine_service::runtime::ViewerId(
+                self.next_viewer.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
+            );
+            (id, std::sync::Arc::new(CompileViewer::new(id)))
+        }
+    }
 
     impl pm_engine_service::runtime::EngineHost for CompileEngine {
         fn notifications(&self) -> async_channel::Receiver<()> {
@@ -433,7 +575,7 @@ mod tests {
             pm_engine_service::runtime::ViewerId,
             std::sync::Arc<dyn pm_engine_service::runtime::ViewerRuntime>,
         )> {
-            anyhow::bail!("compile-shell test engine has no viewer")
+            Ok(self.open_viewer())
         }
 
         fn replace_viewer_fed(
@@ -445,7 +587,7 @@ mod tests {
             pm_engine_service::runtime::ViewerId,
             std::sync::Arc<dyn pm_engine_service::runtime::ViewerRuntime>,
         )> {
-            anyhow::bail!("compile-shell test engine has no viewer")
+            Ok(self.open_viewer())
         }
 
         fn memory_usage(&self) -> pm_engine_service::memory::CacheUsage {
@@ -521,7 +663,7 @@ mod tests {
                     let entity = cx.new(|cx| {
                         crate::session::Controller::new(
                             kernel.clone(),
-                            std::sync::Arc::new(CompileEngine),
+                            std::sync::Arc::new(CompileEngine::default()),
                             profile.clone(),
                             None,
                             mcp.clone(),
@@ -871,6 +1013,165 @@ mod tests {
             Some("recovery requires a product shell decision")
         );
         assert!(cx.update(|cx| fixture.entity.read(cx).session.is_none()));
+    }
+
+
+
+    fn open_transport_fixture(cx: &mut TestAppContext, name: &str) -> RealControllerFixture {
+        let fixture = real_controller_fixture(cx);
+        let path = fixture.profile.join(format!("{name}.pmv"));
+        write_fixture_project(&path, None);
+        fixture.entity.update(cx, |controller, _| {
+            controller
+                .compile_open(
+                    name,
+                    pm_kernel::session::SessionSource::File(path.clone()),
+                )
+                .unwrap();
+        });
+        fixture
+    }
+
+    #[gpui::test]
+    fn transport_play_pause_and_seek_reach_the_real_viewer_runtime(cx: &mut TestAppContext) {
+        use pm_protocol::{clock::TransportCommand, common::PlaybackRate};
+        let fixture = open_transport_fixture(cx, "compile-shell-transport");
+        assert!(cx.update(|cx| fixture.entity.read(cx).viewer.is_some()));
+
+        fixture.entity.update(cx, |controller, _| {
+            controller.transport(TransportCommand::Play {
+                rate: PlaybackRate::NORMAL,
+            });
+        });
+        assert!(cx.update(|cx| fixture.entity.read(cx).running()));
+        assert!(cx.update(|cx| fixture.entity.read(cx).playing()));
+
+        fixture.entity.update(cx, |controller, _| controller.seek(1.25));
+        let time = cx.update(|cx| fixture.entity.read(cx).time());
+        assert!((time - 1.25).abs() < 0.002, "seek landed at {time}");
+
+        fixture.entity.update(cx, |controller, _| {
+            controller.transport(TransportCommand::Pause)
+        });
+        assert!(!cx.update(|cx| fixture.entity.read(cx).running()));
+        let project = cx.update(|cx| {
+            fixture.entity.read(cx).session.clone().unwrap().project
+        });
+        assert!(fixture.kernel.published(&project).is_some());
+    }
+
+    #[gpui::test]
+    fn viewer_options_reach_the_linux_surface_and_bridge_panels_mount(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "compile-shell-viewer-options");
+        fixture.entity.update(cx, |controller, cx| {
+            controller.viewer_action(crate::viewer2::Action::SafeAreas, cx);
+            controller.viewer_action(crate::viewer2::Action::Grid, cx);
+            controller.viewer_action(
+                crate::viewer2::Action::Channels(pm_engine_service::Channels::Red),
+                cx,
+            );
+            controller.quality = pm_engine_service::policy::Quality::Half;
+            controller.apply_viewer_options();
+        });
+        cx.update(|cx| {
+            let controller = fixture.entity.read(cx);
+            assert!(controller.safe_areas);
+            assert!(controller.grid);
+            assert_eq!(controller.channels, pm_engine_service::Channels::Red);
+            assert!(!controller.viewer_surface.static_lines().is_empty());
+            assert!(controller.viewer_surface.grid());
+            let status = controller.viewer.as_ref().unwrap().status();
+            assert_eq!(status.effective_quality, 0.5);
+        });
+        fixture.entity.update(cx, |controller, cx| {
+            controller.viewer_action(
+                crate::viewer2::Action::Output(crate::viewer2::OutputMode::Hlg),
+                cx,
+            );
+        });
+        cx.update(|cx| {
+            let controller = fixture.entity.read(cx);
+            assert_eq!(controller.output_mode, crate::viewer2::OutputMode::Sdr);
+            assert!(controller.message.contains("not available"));
+        });
+
+        let integration = fixture.integration.clone();
+        let bounds = pm_shell::layout::Rect {
+            x: 0.,
+            y: 0.,
+            w: 320.,
+            h: 180.,
+        };
+        fixture
+            .window
+            .update(cx, |_, window, cx| {
+                assert!(integration.panel("viewer", bounds, window, cx).is_some());
+                assert!(integration.panel("workspaces", bounds, window, cx).is_some());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_dirty_close_request_reaches_the_gpui_close_prompt(cx: &mut TestAppContext) {
+        use pm_kernel::{Call, Caller, CompCommand, Request};
+        let fixture = open_transport_fixture(cx, "compile-shell-close");
+        let session = cx.update(|cx| fixture.entity.read(cx).session.clone().unwrap());
+        let edit = Request::new(
+            Caller::native(),
+            Call::Transact {
+                label: Some("Width".into()),
+                body: vec![
+                    CompCommand::Set {
+                        patch: Box::new(pm_kernel::commands::comps::CompPatch {
+                            width: Some(640.),
+                            ..Default::default()
+                        }),
+                    }
+                    .into(),
+                ]
+                .into(),
+                expected_revision: None,
+            },
+        );
+        fixture
+            .kernel
+            .call_blocking(&session.project, edit)
+            .unwrap();
+        fixture.entity.update(cx, |controller, cx| {
+            controller.refresh_compile_publication();
+            controller.request_close(crate::lifecycle::Intent::Window, cx);
+        });
+        assert!(cx.has_pending_prompt());
+        assert!(cx.update(|cx| fixture.entity.read(cx).close_pending));
+
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let controller = fixture.entity.read(cx);
+            assert!(controller.session.is_some());
+            assert!(!controller.close_pending);
+        });
+        assert!(fixture.kernel.published(&session.project).is_some());
+    }
+
+    #[gpui::test]
+    fn one_builtins_tick_uses_the_real_panel_runtime(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "compile-shell-builtins");
+        fixture.entity.update(cx, |controller, cx| {
+            controller.tick_builtins(cx);
+            controller.update_builtins(cx);
+        });
+        cx.run_until_parked();
+        fixture.entity.update(cx, |controller, cx| controller.drain_builtins(cx));
+        cx.update(|cx| {
+            let controller = fixture.entity.read(cx);
+            assert!(controller.builtins.runtime.is_some());
+            assert!(controller.builtins.fact_updates >= 2);
+        });
+        let project = cx.update(|cx| {
+            fixture.entity.read(cx).session.clone().unwrap().project
+        });
+        assert!(fixture.kernel.published(&project).is_some());
     }
 
     #[gpui::test]
