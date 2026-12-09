@@ -69,12 +69,15 @@ mod compile_shell;
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
 mod session;
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[path = "surface_routes_linux.rs"]
+mod surface_routes;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
 #[path = "linux_compile/alert.rs"]
 mod alert;
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
 mod access;
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
-#[path = "linux_compile/builtins.rs"]
+#[path = "builtins_linux.rs"]
 mod builtins;
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
 #[path = "linux_compile/cloud_media.rs"]
@@ -97,7 +100,7 @@ mod first_run;
 #[path = "linux_compile/generated_panel.rs"]
 mod generated_panel;
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
-#[path = "linux_compile/lifecycle.rs"]
+#[path = "lifecycle_linux.rs"]
 mod lifecycle;
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
 #[path = "linux_compile/linked_sync.rs"]
@@ -141,7 +144,7 @@ mod svg_source;
 #[path = "linux_compile/telemetry.rs"]
 mod telemetry;
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
-#[path = "linux_compile/viewer2.rs"]
+#[path = "viewer2_linux.rs"]
 mod viewer2;
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
 mod workspaces;

@@ -2,9 +2,9 @@
 //! Playback is on (the shipped app always looped it), once to its end when
 //! off. The loop belongs to a run: a stopped playhead steps and seeks
 //! through the work area's ends like anywhere else.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "linux-compile-shell")))]
 use crate::session::Controller;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "linux-compile-shell")))]
 use gpui::Context;
 #[cfg(any(test, target_os = "macos", all(target_os = "linux", feature = "linux-compile-shell")))]
 use pm_protocol::clock::TransportCommand;
@@ -102,7 +102,7 @@ impl Default for Playback {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "linux-compile-shell")))]
 impl Controller {
     /// Reads the saved choice off the main thread and applies it.
     pub fn load_playback(&mut self, cx: &mut Context<Self>) {
@@ -137,7 +137,17 @@ impl Controller {
     /// A run is asked for or in progress. The clock reads stopped for a
     /// moment while a new run waits for the audio device; this does not.
     pub fn running(&self) -> bool {
-        self.viewer.as_ref().is_some_and(|v| v.running())
+        #[cfg(target_os = "macos")]
+        {
+            self.viewer.as_ref().is_some_and(|v| v.running())
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.viewer.as_ref().is_some_and(|v| {
+                let status = v.status();
+                status.playing || status.starting
+            })
+        }
     }
     /// The open composition's stored work area.
     pub(crate) fn work_area(&self) -> Option<[f64; 2]> {
@@ -181,7 +191,11 @@ impl Controller {
         }
         let Some(v) = &self.viewer else { return false };
         // Measured through the frame it presents.
-        let accepted = match v.command_at(command, Self::event_time()) {
+        #[cfg(target_os = "macos")]
+        let result = v.command_at(command, Self::event_time());
+        #[cfg(target_os = "linux")]
+        let result = v.command(command);
+        let accepted = match result {
             Ok(()) => true,
             Err(e) => {
                 self.message = e.to_string();
@@ -199,6 +213,7 @@ impl Controller {
         {
             self.end_run();
         }
+        #[cfg(target_os = "macos")]
         pm_telemetry::note_playing(self.running());
         accepted
     }
@@ -209,6 +224,7 @@ impl Controller {
             if self.playback.armed || self.playback.stop.is_some() {
                 self.end_run();
                 // A run that ended by itself (no Loop) is no longer playing.
+                #[cfg(target_os = "macos")]
                 pm_telemetry::note_playing(false);
             }
             return;

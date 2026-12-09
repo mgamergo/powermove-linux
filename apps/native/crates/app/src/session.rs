@@ -220,6 +220,15 @@ pub struct Controller {
     pub viewer: Option<Viewer>,
     #[cfg(target_os = "linux")]
     pub viewer: Option<Arc<dyn ViewerRuntime>>,
+    /// Linux presentation surface owned by this controller.
+    #[cfg(target_os = "linux")]
+    pub(crate) viewer_surface: crate::linux::viewer::LinuxViewerSurface,
+    /// Runtime output fanout shared by the main viewer and any popout surface.
+    #[cfg(target_os = "linux")]
+    pub(crate) viewer_surface_fanout: Arc<crate::linux::viewer::ViewerSurfaceFanout>,
+    /// One caller-driven frame request at a time for the compile-shell canvas.
+    #[cfg(target_os = "linux")]
+    pub(crate) viewer_draw_in_flight: Arc<std::sync::atomic::AtomicBool>,
     /// The viewer last told whether its window can be seen, and what.
     viewer_shown: Option<(u64, bool)>,
     /// The extension host last told whether the window can be seen, and what.
@@ -725,12 +734,15 @@ impl pm_shell::integration::Integration for Bridge {
     #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
     fn panel(
         &self,
-        _id: &str,
-        _bounds: pm_shell::layout::Rect,
+        id: &str,
+        bounds: pm_shell::layout::Rect,
         _window: &mut Window,
-        _cx: &mut App,
+        cx: &mut App,
     ) -> Option<AnyElement> {
-        None
+        self.0.update(cx, |v, cx| {
+            crate::viewer2::panel(v, id, bounds, cx)
+                .or_else(|| crate::workspaces::panel(v, id, bounds, cx))
+        })
     }
 
     #[cfg(target_os = "macos")]
@@ -6335,6 +6347,10 @@ impl Controller {
         let extensions = crate::extensions::Extensions::default();
         let resource_feed =
             pm_engine_service::resources::ResourceFeed::new(extensions.resources.clone());
+        let viewer_surface = crate::linux::viewer::LinuxViewerSurface::default();
+        let viewer_surface_fanout = Arc::new(crate::linux::viewer::ViewerSurfaceFanout::new(
+            viewer_surface.clone(),
+        ));
         Self {
             builtins,
             extensions,
@@ -6349,6 +6365,9 @@ impl Controller {
             session: None,
             published: None,
             viewer: None,
+            viewer_surface,
+            viewer_surface_fanout,
+            viewer_draw_in_flight: Arc::new(false.into()),
             viewer_shown: None,
             extensions_shown: None,
             media: MediaCatalog::default(),
@@ -6541,6 +6560,8 @@ impl Controller {
             ShellReply::Opened { session, .. } => {
                 self.session = Some(session);
                 self.refresh_compile_publication();
+                self.rebind_compile_viewer();
+                self.apply_viewer_options();
                 Ok(())
             }
             ShellReply::RecoveryRequired { ticket, .. } => {
@@ -6585,10 +6606,94 @@ impl Controller {
         match reply {
             ShellReply::Closed { .. } => {
                 self.session = None;
+                if let Some(viewer) = self.viewer.take() {
+                    let _ = viewer.retire();
+                }
                 self.refresh_compile_publication();
                 Ok(())
             }
             other => Err(format!("unexpected close reply: {other:?}")),
+        }
+    }
+
+    /// Opens or replaces the controller's viewer over the real Linux runtime
+    /// surface fanout. Failure is reported in controller state, as a product
+    /// viewer failure is, rather than making the project open fail.
+    pub(crate) fn rebind_compile_viewer(&mut self) {
+        let Some(published) = self.published.clone() else {
+            return;
+        };
+        let rate = self.rate;
+        let end = Ticks::new(
+            (composition_duration(&published) * TICKS_PER_SECOND as f64).round() as i64,
+        )
+        .unwrap_or(Ticks::ZERO)
+        .get();
+        let request = pm_engine_service::runtime::ViewerRequest {
+            snapshot: published.snapshot.clone(),
+            composition: published.snapshot.render_comp(),
+            media: self.media.clone(),
+            output: pm_engine_service::policy::Output {
+                width: 2,
+                height: 2,
+                display: 60,
+                headroom: 1.,
+                crop: None,
+            },
+            surface: Some(pm_engine_service::runtime::ViewerSurface::engine_handle(
+                self.viewer_surface_fanout.as_ref(),
+            )),
+            rate,
+            end: Some(end),
+            audio: false,
+        };
+        let result = match self.viewer.take() {
+            Some(old) => self.engine.replace_viewer_fed(
+                old.id(),
+                request,
+                self.resource_feed.clone(),
+            ),
+            None => self
+                .engine
+                .open_viewer_fed(request, self.resource_feed.clone()),
+        };
+        match result {
+            Ok((_id, runtime)) => {
+                let _ = runtime.set_shown(true);
+                let _ = runtime.quality(self.quality);
+                self.viewer = Some(runtime);
+            }
+            Err(error) => {
+                self.message = format!("Viewer: {error:#}");
+            }
+        }
+    }
+
+    /// Linux input ordering uses the process trace clock; the runtime command
+    /// queue is the ordering authority once a command is accepted.
+    pub(crate) fn event_time() -> f64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0., |duration| duration.as_secs_f64())
+    }
+
+    /// Seeks the real runtime on the composition frame grid.
+    pub fn seek(&mut self, seconds: f64) {
+        self.seek_at(seconds, Self::event_time());
+    }
+
+    pub fn seek_at(&mut self, seconds: f64, _input: f64) {
+        let Some(viewer) = &self.viewer else {
+            return;
+        };
+        let Some(time) = frame_start_at(self.rate, seconds.clamp(0., self.duration())) else {
+            return;
+        };
+        if let Err(error) = viewer.command(TransportCommand::Seek {
+            time: Ticks::new(time).unwrap_or(Ticks::ZERO),
+            mode: pm_protocol::clock::SeekMode::Exact,
+        }) {
+            self.message = error.to_string();
         }
     }
 
@@ -6663,6 +6768,32 @@ impl Controller {
             ),
             "redo" | "contextRedo" if self.history_allows(false) => {
                 self.compile_kernel_call(Call::History(HistoryCall::Redo), cx)
+            }
+            "play" => {
+                if self.running() {
+                    self.transport(TransportCommand::Pause);
+                } else {
+                    self.transport(TransportCommand::Play {
+                        rate: PlaybackRate::NORMAL,
+                    });
+                }
+                self.tick_builtins(cx);
+                true
+            }
+            "pause" | "stop" => {
+                self.transport(TransportCommand::Pause);
+                self.tick_builtins(cx);
+                true
+            }
+            "gotoStart" => {
+                self.seek(0.);
+                self.tick_builtins(cx);
+                true
+            }
+            "gotoEnd" => {
+                self.seek((self.duration() - 1. / self.rate.to_f64()).max(0.));
+                self.tick_builtins(cx);
+                true
             }
             _ => false,
         }

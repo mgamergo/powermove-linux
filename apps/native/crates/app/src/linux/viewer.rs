@@ -28,7 +28,7 @@ use std::{
 /// only the thread-safe sink handle; output policy, static overlays and the
 /// latest presented frame's metadata stay behind the surface contract.
 #[derive(Clone, Default)]
-pub(super) struct LinuxViewerSurface {
+pub(crate) struct LinuxViewerSurface {
     state: Arc<Mutex<LinuxSurfaceState>>,
 }
 
@@ -65,7 +65,7 @@ struct Presented {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct PresentedFrame {
+pub(crate) struct PresentedFrame {
     pub time: pm_protocol::common::Ticks,
     pub size: (u32, u32),
     pub mastering: pm_engine_service::color::Mastering,
@@ -107,21 +107,21 @@ impl pm_engine_service::runtime::ViewerSurface for LinuxViewerSurface {
 }
 
 impl LinuxViewerSurface {
-    pub(super) fn output_mode(&self) -> crate::viewer_model::OutputMode {
+    pub(crate) fn output_mode(&self) -> crate::viewer_model::OutputMode {
         self.state.lock().unwrap().output_mode
     }
 
-    pub(super) fn grid(&self) -> bool {
+    pub(crate) fn grid(&self) -> bool {
         self.state.lock().unwrap().grid
     }
 
-    pub(super) fn set_grid(&self, grid: bool) {
+    pub(crate) fn set_grid(&self, grid: bool) {
         self.state.lock().unwrap().grid = grid;
     }
 
     /// Returns whether the mode changed. HDR modes are explicit capability
     /// gaps on Linux's SDR wgpu presentation, never silent no-ops.
-    pub(super) fn set_output_mode(
+    pub(crate) fn set_output_mode(
         &self,
         mode: crate::viewer_model::OutputMode,
     ) -> Result<bool, crate::viewer_model::OutputUnsupported> {
@@ -136,18 +136,18 @@ impl LinuxViewerSurface {
         Ok(true)
     }
 
-    pub(super) fn set_static_overlay(&self, safe: bool, guides: bool) {
+    pub(crate) fn set_static_overlay(&self, safe: bool, guides: bool) {
         self.state.lock().unwrap().static_lines = crate::viewer_model::overlay_lines(safe, guides);
     }
 
-    pub(super) fn static_lines(&self) -> Vec<OverlayLine> {
+    pub(crate) fn static_lines(&self) -> Vec<OverlayLine> {
         self.state.lock().unwrap().static_lines.clone()
     }
 
     /// The texture and metadata the surface most recently accepted for this
     /// exact frame. Presentation reads the surface rather than trusting the
     /// compatibility draw return, so the engine-facing sink is a real path.
-    pub(super) fn presented_texture<T: std::any::Any + Send + Sync>(
+    pub(crate) fn presented_texture<T: std::any::Any + Send + Sync>(
         &self,
         time: pm_protocol::common::Ticks,
         size: (u32, u32),
@@ -165,7 +165,7 @@ impl LinuxViewerSurface {
     /// Latest accepted texture, regardless of the compatibility draw return's
     /// frame key. Popout windows have no independent frame clock; they mirror
     /// the runtime output the sink most recently accepted.
-    pub(super) fn latest_texture<T: std::any::Any + Send + Sync>(
+    pub(crate) fn latest_texture<T: std::any::Any + Send + Sync>(
         &self,
     ) -> Option<(Arc<T>, PresentedFrame)> {
         let presented = self.state.lock().unwrap().presented.clone()?;
@@ -175,21 +175,21 @@ impl LinuxViewerSurface {
             .map(|texture| (texture, presented.frame))
     }
 
-    pub(super) fn set_visible(&self, visible: bool) {
+    pub(crate) fn set_visible(&self, visible: bool) {
         self.state.lock().unwrap().visible = visible;
     }
 
-    pub(super) fn close_surface(&self) {
+    pub(crate) fn close_surface(&self) {
         let mut state = self.state.lock().unwrap();
         state.open = false;
         state.presented = None;
     }
 
-    pub(super) fn set_requested_size(&self, size: [u32; 2]) {
+    pub(crate) fn set_requested_size(&self, size: [u32; 2]) {
         self.state.lock().unwrap().requested_size = Some(size);
     }
 
-    pub(super) fn requested_size(&self) -> Option<[u32; 2]> {
+    pub(crate) fn requested_size(&self) -> Option<[u32; 2]> {
         self.state.lock().unwrap().requested_size
     }
 
@@ -213,7 +213,7 @@ impl LinuxViewerSurface {
 /// decodes and renders once; cloning the type-erased texture fans out the same
 /// frame without a second decode or render pass.
 #[derive(Clone)]
-pub(super) struct ViewerSurfaceFanout {
+pub(crate) struct ViewerSurfaceFanout {
     state: Arc<ViewerSurfaceFanoutState>,
 }
 
@@ -223,7 +223,7 @@ struct ViewerSurfaceFanoutState {
 }
 
 impl ViewerSurfaceFanout {
-    pub(super) fn new(main: LinuxViewerSurface) -> Self {
+    pub(crate) fn new(main: LinuxViewerSurface) -> Self {
         Self {
             state: Arc::new(ViewerSurfaceFanoutState {
                 main,
@@ -232,7 +232,7 @@ impl ViewerSurfaceFanout {
         }
     }
 
-    pub(super) fn set_popout(&self, surface: Option<LinuxViewerSurface>) {
+    pub(crate) fn set_popout(&self, surface: Option<LinuxViewerSurface>) {
         *self.state.popout.lock().unwrap() = surface;
     }
 

@@ -22,14 +22,14 @@ pub(crate) mod panel_input;
 pub(crate) mod panel_view;
 mod panels;
 mod popout;
-mod project;
+pub(crate) mod project;
 mod recovery_prompt;
 mod routing;
 mod session_store;
 mod settings;
 mod sheet;
 pub(crate) mod timeline;
-mod viewer;
+pub(crate) mod viewer;
 mod workspace;
 
 use crate::gizmo::text::TextEditTicket;
