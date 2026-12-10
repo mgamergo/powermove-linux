@@ -1290,8 +1290,9 @@ pub mod linux_library {
     /// the native workspace panels and the library itself. Everything else a
     /// workspace names is shown as unavailable, never silently missing.
     pub(crate) fn hostable(id: &str) -> bool {
-        const NATIVE: [&str; 8] = [
-            "captions", "notes", "perf", "takes", "mixer", "shader", "timeline", "panel-library",
+        const NATIVE: [&str; 9] = [
+            "captions", "notes", "perf", "takes", "mixer", "shader", "timeline", "scopes",
+            "panel-library",
         ];
         const BUILTINS: [&str; 10] = [
             "assets", "inspector", "layer-effects", "fxbrowser", "color", "easing", "viewer",
@@ -2637,7 +2638,7 @@ mod linux_library_tests {
 
     #[test]
     fn hostable_panels_carry_no_reason_while_foreign_panels_do() {
-        for id in ["timeline", "shader", "notes", "mixer", "panel-library"] {
+        for id in ["timeline", "shader", "notes", "mixer", "scopes", "panel-library"] {
             assert!(hostable(id), "{id}");
             assert!(unavailable_reason(id).is_none(), "{id}");
         }
@@ -2651,13 +2652,13 @@ mod linux_library_tests {
         // reducer must not discard the reason because of the built-in origin.
         let facts = facts(
             vec![],
-            &[("scopes", "This panel isn’t available in the Linux build yet.")],
+            &[("gradient-controls", "This panel isn’t available in the Linux build yet.")],
         );
         let (panels, _) = cards_for(&facts, None);
         let card = panels
             .iter()
-            .find(|card| card.id == "scopes")
-            .expect("scopes is a catalog built-in");
+            .find(|card| card.id == "gradient-controls")
+            .expect("gradient-controls is a catalog built-in");
         assert_eq!(card.origin, Origin::BuiltIn);
         assert_eq!(
             card.unavailable.as_deref(),

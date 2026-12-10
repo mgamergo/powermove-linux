@@ -5,6 +5,7 @@ use crate::{
     notes_panel::NotesPanelController,
     panel_library::{LibraryFacts, linux_library::PanelLibraryController},
     perf_panel::{PerfFacts, PerfPanelController},
+    scopes_panel::ScopesPanelController,
     shader_panel::ShaderPanelController,
     takes_panel::TakesPanelController,
 };
@@ -305,6 +306,62 @@ impl PanelLibraryController for Editor {
     }
 }
 
+impl ScopesPanelController for Editor {
+    fn scopes_tokens(&self) -> pm_design::Tokens {
+        pm_shell::scale().clone()
+    }
+
+    fn scopes_project_hdr(&self) -> bool {
+        self.published
+            .as_ref()
+            .and_then(|published| published.snapshot.root())
+            .is_some_and(|root| pm_kernel::model::project_output(root).hdr())
+    }
+
+    fn scopes_document(&self) -> Option<u64> {
+        self.published
+            .as_ref()
+            .map(|published| published.snapshot.doc_id)
+    }
+
+    fn scopes_depth8(&self) -> bool {
+        self.published
+            .as_ref()
+            .and_then(|published| published.snapshot.root())
+            .and_then(|root| root.get("colorDepth"))
+            .is_some_and(|depth| depth.to_value().as_f64() == Some(8.))
+    }
+
+    fn scopes_runtime(&self) -> Option<Arc<dyn pm_engine_service::runtime::ViewerRuntime>> {
+        self.viewer_runtime.clone()
+    }
+
+    fn scopes_state(&mut self) -> &mut crate::scopes_panel::State {
+        &mut self.scopes
+    }
+
+    fn scopes_message(&mut self, message: String, cx: &mut Context<Self>) {
+        self.message(message, cx);
+    }
+
+    fn scopes_context_menu(
+        &self,
+        entries: &[pm_shell::MenuEntry],
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(host) = &self.panels.host {
+            host.borrow().context_menu(entries, x, y);
+        }
+        cx.notify();
+    }
+
+    fn scopes_request_preview(&mut self, cx: &mut Context<Self>) {
+        self.request_preview(cx);
+    }
+}
+
 impl ShaderPanelController for Editor {
     fn shader_kernel(&self) -> KernelHandle {
         self.kernel.clone()
@@ -441,6 +498,18 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         crate::panel_library::linux_library::panel(self, id, bounds, window, cx)
+    }
+
+    pub(super) fn scopes_panel(&mut self, id: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
+        crate::scopes_panel::panel(self, id, cx)
+    }
+
+    pub(super) fn scopes_header(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        crate::scopes_panel::header(self, cx)
+    }
+
+    pub(super) fn scopes_command(&mut self, name: &str, cx: &mut Context<Self>) -> bool {
+        crate::scopes_panel::command(self, name, cx)
     }
 
     pub(super) fn mixer_toggle_mute(&mut self, id: &str, cx: &mut Context<Self>) {

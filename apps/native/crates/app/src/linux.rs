@@ -35,6 +35,7 @@ mod workspace;
 use crate::gizmo::text::TextEditTicket;
 use crate::notes_panel::{NotesFlushOutcome, NotesPanelController};
 use crate::platform::{PickKind, PlatformIo, WindowRef};
+use crate::scopes_panel::ScopesPanelController;
 use crate::seams::extensions::{ExtensionCapabilityGate, LinuxExtensionCapability};
 use crate::seams::modal::ModalHost;
 use crate::seams::sheet::{SheetEvent, SheetHost, SizeEditDecision, size_edit_decision};
@@ -395,6 +396,7 @@ struct Editor {
     takes: crate::takes_panel::State,
     mixer: crate::mixer_panel::State,
     shader: crate::shader_panel::State,
+    scopes: crate::scopes_panel::State,
     library: crate::panel_library::linux_library::State,
     alert_host: alert::LinuxAlertHost,
     action_toast: Option<Entity<crate::action_toast::ToastView>>,
@@ -1068,6 +1070,7 @@ impl Editor {
             takes: crate::takes_panel::State::default(),
             mixer: crate::mixer_panel::State::default(),
             shader: crate::shader_panel::State::default(),
+            scopes: crate::scopes_panel::State::default(),
             library: crate::panel_library::linux_library::State::default(),
             alert_host,
             action_toast: None,

@@ -9,6 +9,8 @@ mod perf_panel;
 #[cfg(target_os = "linux")]
 mod shader_panel;
 #[cfg(target_os = "linux")]
+mod scopes_panel;
+#[cfg(target_os = "linux")]
 mod panel_titles;
 #[cfg(target_os = "linux")]
 mod panel_library;

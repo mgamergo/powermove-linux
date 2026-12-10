@@ -238,6 +238,9 @@ impl Integration for Bridge {
                 editor.message(refusal, cx);
                 return true;
             }
+            if editor.scopes_command(&command.name, cx) {
+                return true;
+            }
             if editor.panel_menu_command(&command.name, cx)
                 || editor.vector_command(&command.name, &command.args, cx)
                 || editor.viewer_command(&command.name, &command.args, command.token.is_some(), cx)
@@ -467,6 +470,7 @@ impl Integration for Bridge {
             "takes" => editor.takes_panel(id, bounds, cx),
             "mixer" => editor.mixer_panel(id, bounds, cx),
             "shader" => editor.shader_panel(id, bounds, window, cx),
+            "scopes" => editor.scopes_panel(id, cx),
             "panel-library" => editor.panel_library_panel(id, bounds, window, cx),
             "timeline" => editor
                 .timeline_surface
@@ -484,6 +488,9 @@ impl Integration for Bridge {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
+        if id == "scopes" {
+            return Some(self.0.update(cx, |editor, cx| editor.scopes_header(cx)));
+        }
         let panel = self.0.read(cx).panel_view(id)?;
         panel.update(cx, |view, cx| view.header(tabbed, window, cx))
     }
@@ -545,6 +552,22 @@ impl Integration for Bridge {
     fn open_panels(&self, open: &[&str], cx: &mut App) {
         self.0
             .update(cx, |editor, cx| editor.sync_panel_parking(open, cx));
+    }
+
+    fn panel_closed(&self, id: &str, cx: &mut App) {
+        if id == "scopes" {
+            self.0.update(cx, |editor, _| {
+                crate::scopes_panel::hide_scopes(editor);
+            });
+        }
+    }
+
+    fn shown_panels(&self, shown: &[&str], cx: &mut App) {
+        if !shown.contains(&"scopes") {
+            self.0.update(cx, |editor, _| {
+                crate::scopes_panel::hide_scopes(editor);
+            });
+        }
     }
 
     fn project_id(&self, cx: &App) -> Option<String> {
@@ -731,6 +754,91 @@ mod tests {
         let (bridge, actor, _temporary) = bridge_fixture(cx);
         let window = cx.add_window(|_, _| EmptyView);
         for command in ["shader.compile", "shader.preset:0"] {
+            let accepted = window
+                .update(cx, |_, window, cx| {
+                    bridge.command(
+                        &pm_shell::Command {
+                            name: command.into(),
+                            args: vec![],
+                            token: None,
+                        },
+                        window,
+                        cx,
+                    )
+                })
+                .unwrap();
+            assert!(accepted, "{command} is routed");
+        }
+        actor.shutdown();
+    }
+
+    #[gpui::test]
+    fn the_scopes_panel_mounts_through_the_workspace_integration(cx: &mut TestAppContext) {
+        let (bridge, actor, _temporary) = bridge_fixture(cx);
+        let mounted = Rc::new(std::cell::Cell::new(false));
+        let root = NativePanelRoot {
+            editor: bridge.0.clone(),
+            welcome: bridge.1.clone(),
+            mounted: mounted.clone(),
+            id: "scopes",
+        };
+        let _window = cx.add_window(move |_, _| root);
+        cx.run_until_parked();
+        assert!(mounted.get(), "the workspace panel factory mounted Scopes");
+        actor.shutdown();
+    }
+
+    #[gpui::test]
+    fn activating_scopes_through_the_shell_mounts_the_native_panel(cx: &mut TestAppContext) {
+        let (bridge, actor, _temporary) = bridge_fixture(cx);
+        let kernel = actor.handle();
+        kernel
+            .open(
+                "scopes-workspace-test",
+                pm_kernel::OpenSource::Untitled(super::super::project::new_project()),
+            )
+            .wait()
+            .unwrap()
+            .unwrap();
+        let published = kernel.published("scopes-workspace-test").unwrap();
+        bridge
+            .0
+            .update(cx, |editor, _| editor.published = Some(published));
+        let editor = bridge.0.clone();
+        let integration: Rc<dyn Integration> = Rc::new(bridge);
+        let (shell, _shell_cx) = cx.add_window_view(|_, cx| {
+            let mut shell = pm_shell::view::Editor::new(
+                pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default()),
+                None,
+                cx,
+            );
+            shell.integration = Some(integration);
+            shell
+        });
+        let activated = shell.update(cx, |shell, cx| {
+            shell.run_shell_command("panel:activate:scopes", cx)
+        });
+        assert!(activated, "panel:activate:scopes is a shell command");
+        cx.run_until_parked();
+        shell.update(cx, |shell, _| {
+            assert!(
+                shell.layout.find("scopes").is_some(),
+                "activation put Scopes in the shared dock layout"
+            );
+        });
+        let mounted = editor.read_with(cx, |editor, _| editor.scopes.view.is_some());
+        assert!(
+            mounted,
+            "the activated panel mounted through the Linux integration"
+        );
+        actor.shutdown();
+    }
+
+    #[gpui::test]
+    fn scope_commands_dispatch_through_the_workspace_bridge(cx: &mut TestAppContext) {
+        let (bridge, actor, _temporary) = bridge_fixture(cx);
+        let window = cx.add_window(|_, _| EmptyView);
+        for command in ["scopes.kind:1", "scopes.more:1"] {
             let accepted = window
                 .update(cx, |_, window, cx| {
                     bridge.command(
