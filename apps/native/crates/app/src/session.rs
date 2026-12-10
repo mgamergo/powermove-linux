@@ -6714,8 +6714,13 @@ impl Controller {
         let pending = self
             .kernel
             .call(&session.project, Request::new(Caller::native(), call));
+        // Wait on the background executor, then await that task: the kernel
+        // thread must never register or wake a foreground GPUI task directly.
+        let answer = cx
+            .background_executor()
+            .spawn(async move { pending.wait() });
         cx.spawn(async move |this, cx| {
-            let result = pending.await;
+            let result = answer.await;
             let _ = this.update(cx, |controller, cx| {
                 controller.refresh_compile_publication();
                 match result {
