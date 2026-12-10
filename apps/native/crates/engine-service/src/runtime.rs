@@ -1951,11 +1951,18 @@ pub mod linux_adapter {
                     });
                 }
                 crate::audio::GainPreview::Finish { gesture, revision } => {
-                    let Some(gain) = state.gain.as_mut().filter(|gain| gain.gesture == gesture)
-                    else {
+                    if !state
+                        .gain
+                        .as_ref()
+                        .is_some_and(|gain| gain.gesture == gesture)
+                    {
                         return Ok(());
-                    };
-                    gain.commit = revision;
+                    }
+                    if revision.is_none() {
+                        state.gain = None;
+                    } else if let Some(gain) = state.gain.as_mut() {
+                        gain.commit = revision;
+                    }
                 }
             }
             Inner::finish_gain_if_committed(&mut state);
@@ -2320,6 +2327,7 @@ pub mod linux_adapter {
                 failure,
             };
             let mut state = self.inner.state.lock().unwrap();
+            ensure!(!state.retired, "viewer runtime is retired");
             if let Some(surface) = &state.surface {
                 surface.enqueue_present(frame.clone());
                 state.presented = state.presented.saturating_add(1);
@@ -2677,6 +2685,33 @@ pub mod linux_adapter {
         }
 
         #[test]
+        fn cancelling_a_gain_preview_clears_it_instead_of_reapplying_it() {
+            let host = host();
+            let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
+            let (_id, runtime) = host.open(request(snapshot()), &feed).unwrap();
+            let gesture = crate::audio::GainPreview::gesture();
+            runtime
+                .audio_gain_preview(crate::audio::GainPreview::Sample {
+                    gesture,
+                    base_revision: None,
+                    commands: Vec::new(),
+                })
+                .unwrap();
+            assert!(runtime.inner.state.lock().unwrap().gain.is_some());
+
+            runtime
+                .audio_gain_preview(crate::audio::GainPreview::Finish {
+                    gesture,
+                    revision: None,
+                })
+                .unwrap();
+            assert!(
+                runtime.inner.state.lock().unwrap().gain.is_none(),
+                "a cancelled gesture must not keep its sampled gain preview active"
+            );
+        }
+
+        #[test]
         fn hidden_linux_runtime_refuses_caller_driven_frames_until_shown() {
             let host = host();
             let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
@@ -2888,6 +2923,27 @@ pub mod linux_adapter {
                 std::thread::sleep(Duration::from_millis(10));
             }
             std::thread::sleep(Duration::from_secs(2));
+        }
+
+        #[test]
+        fn a_retired_linux_runtime_rejects_caller_driven_frames() {
+            let host = host();
+            let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
+            let (_id, runtime) = host.open(request(snapshot()), &feed).unwrap();
+            runtime.retire().unwrap();
+            let error = runtime
+                .draw(ViewerDrawRequest {
+                    snapshot: None,
+                    presentation_size: [16, 16],
+                    channels: crate::Channels::Rgb,
+                    scrubbing: false,
+                })
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("viewer runtime is retired"),
+                "unexpected error: {error}"
+            );
         }
 
         #[test]
