@@ -55,7 +55,6 @@ pub mod native_control;
 pub mod pill;
 #[cfg(target_os = "macos")]
 pub mod region_pick;
-#[cfg(target_os = "macos")]
 pub mod scopes;
 pub mod session;
 #[cfg(target_os = "macos")]

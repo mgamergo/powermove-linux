@@ -22,6 +22,7 @@ gpui_linux = { package = "gpui_ce_linux", path = "../../vendor/gpui-ce/crates/gp
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 gpui = { package = "gpui-ce", path = "../../vendor/gpui-ce/crates/gpui", default-features = false, features = ["test-support"] }
+gpui_parley = { package = "gpui_ce_parley", path = "../../vendor/gpui-ce/crates/gpui_ce_parley" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui = { package = "gpui-ce", path = "../../vendor/gpui-ce/crates/gpui", default-features = false, features = ["frame-capture"] }

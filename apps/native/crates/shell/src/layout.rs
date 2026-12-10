@@ -2665,13 +2665,6 @@ pub fn empty_state(
             "Select keyframes in the timeline to ease them.",
             None,
         ),
-        #[cfg(target_os = "linux")]
-        "scopes" => (
-            "Scopes Unavailable",
-            "Scopes are not available in the Linux workspace yet.",
-            None,
-        ),
-        #[cfg(not(target_os = "linux"))]
         "scopes" => ("No Picture", "Open a composition to see its scopes.", None),
         "mixer" => ("No Audio", "No audio in this composition.", None),
         "captions" => ("No Captions", "Open a project to see its captions.", None),
@@ -3209,17 +3202,6 @@ mod dock_tabs_tests {
         assert!(layout.show_panel("never-saved.panel", &panels).is_err());
         let saved = crate::workspace::write(&layout, &record);
         assert_eq!(crate::workspace::layout(&saved), layout);
-    }
-}
-
-#[cfg(test)]
-mod empty_state_tests {
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_scopes_say_they_are_unavailable() {
-        let (heading, reading, _) = super::empty_state("scopes");
-        assert_eq!(heading, "Scopes Unavailable");
-        assert!(reading.contains("not available in the Linux workspace"));
     }
 }
 
