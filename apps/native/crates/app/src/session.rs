@@ -207,6 +207,13 @@ pub struct Controller {
     pub kernel: KernelHandle,
     pub engine: Arc<dyn EngineHost>,
     pub host: Rc<RefCell<Host>>,
+    /// Linux compile-shell modal presenters shared by Home, generated panels
+    /// and product sheets. They are real GPUI SheetHost/AlertHost instances,
+    /// mounted by the shell through the Integration modal seam.
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    pub(crate) compile_sheet_host: Rc<RefCell<crate::linux::sheet::LinuxSheetHost>>,
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    pub(crate) compile_alert_host: Rc<RefCell<crate::linux::alert::LinuxAlertHost>>,
     pub profile: PathBuf,
     /// The original app's profile, when this Mac has one. A file it might hold
     /// opens as a copy while it runs. The native library is never affected.
@@ -342,7 +349,8 @@ pub struct Controller {
     pub(crate) generated_switches:
         std::collections::HashMap<String, Entity<pm_shell::native_control::NativeControl>>,
     #[cfg(target_os = "linux")]
-    pub(crate) generated_switches: std::collections::HashMap<String, ()>,
+    pub(crate) generated_switches:
+        std::collections::HashMap<String, Entity<pm_shell::native_control::NativeControl>>,
     /// This window's shell view (its live layout).
     pub(crate) shell: Option<gpui::WeakEntity<pm_shell::view::Editor>>,
     /// Cloud media offered and downloading in this window.
@@ -765,8 +773,15 @@ impl pm_shell::integration::Integration for Bridge {
                     (None, None) => None,
                 };
             }
-            v.builtin_panel(id, bounds, window, cx)
-                .or_else(|| crate::workspaces::panel(v, id, bounds, cx))
+            if let Some(slot) = crate::generated_panel::agent_slot(v, id, bounds, window, cx) {
+                return Some(slot);
+            }
+            let content = crate::workspaces::panel(v, id, bounds, cx)
+                .or_else(|| crate::generated_panel::panel(v, id, bounds, window, cx))
+                .or_else(|| v.builtin_panel(id, bounds, window, cx))?;
+            Some(crate::generated_panel::extension_build(
+                v, id, content, bounds, window, cx,
+            ))
         })
     }
 
@@ -836,6 +851,37 @@ impl pm_shell::integration::Integration for Bridge {
         self.0.update(cx, |v, cx| {
             v.page_element(w, cx).or_else(|| v.home_element(w, cx))
         })
+    }
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    fn modal(&self, _window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+        let controller = self.0.read(cx);
+        let owner = crate::seams::window::WindowRef::new(self.0.entity_id().as_u64());
+        controller
+            .compile_sheet_host
+            .borrow()
+            .modal_element_for(&owner)
+    }
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    fn modal_active(&self, cx: &App) -> bool {
+        let controller = self.0.read(cx);
+        let owner = crate::seams::window::WindowRef::new(self.0.entity_id().as_u64());
+        controller
+            .compile_sheet_host
+            .borrow()
+            .has_active_modal_for(&owner)
+    }
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    fn home(&self, w: &mut Window, cx: &mut App) -> Option<AnyElement> {
+        self.0
+            .update(cx, |v, cx| v.page_element(w, cx).or_else(|| v.home_element(w, cx)))
+    }
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    fn action_toast(&self, cx: &mut App) -> Option<AnyElement> {
+        self.0
+            .read(cx)
+            .action_toast
+            .clone()
+            .map(|v| v.into_any_element())
     }
     #[cfg(target_os = "macos")]
     fn action_toast(&self, cx: &mut App) -> Option<AnyElement> {
@@ -1854,6 +1900,22 @@ impl Controller {
         let viewer_surface_fanout = Arc::new(crate::linux::viewer::ViewerSurfaceFanout::new(
             viewer_surface.clone(),
         ));
+        #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+        let compile_sheet_host = {
+            let tokens = host.borrow().tokens.clone();
+            Rc::new(RefCell::new(crate::linux::sheet::LinuxSheetHost::new(
+                tokens, cx,
+            )))
+        };
+        #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+        let compile_alert_host = {
+            let tokens = host.borrow().tokens.clone();
+            Rc::new(RefCell::new(crate::linux::alert::LinuxAlertHost::new(
+                compile_sheet_host.borrow().modal(),
+                tokens,
+                cx,
+            )))
+        };
         let mut builtins = crate::builtins::Host::default();
         builtins.export_tasks = crate::export_coordinator::tasks();
         // A viewer made before the window's extensions start draws their
@@ -1873,6 +1935,10 @@ impl Controller {
             profile,
             electron,
             waiting_folders: vec![],
+            #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+            compile_sheet_host,
+            #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+            compile_alert_host,
             host,
             session: None,
             published: None,
@@ -5580,6 +5646,18 @@ impl Controller {
         // Escape on Home clears its search, then returns to the project (v1).
         if matches!(cmd.name.as_str(), "deselect" | "cancel") && self.home_visible {
             match self.library.clone() {
+                #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+                Some(library)
+                    if !library
+                        .read(cx)
+                        .library_controller()
+                        .query
+                        .text
+                        .is_empty() =>
+                {
+                    library.update(cx, |v, cx| v.clear_search(cx));
+                }
+                #[cfg(not(all(target_os = "linux", feature = "linux-compile-shell")))]
                 Some(library) if !library.read(cx).controller.query.text.is_empty() => {
                     library.update(cx, |v, cx| v.clear_search(cx));
                 }
@@ -6412,13 +6490,26 @@ impl Controller {
                 } else if let Some(library) = self.library(cx) {
                     self.workspace_after_open = true;
                     library.update(cx, |v, cx| {
-                        let _ = v.controller.refresh();
-                        let _ = v.controller.begin_new(
-                            String::new(),
-                            None,
-                            &crate::project_library::default_format(),
-                        );
-                        let _ = v.controller.create();
+                        #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+                        {
+                            let _ = v.library_controller_mut().refresh();
+                            let _ = v.library_controller_mut().begin_new(
+                                String::new(),
+                                None,
+                                &crate::project_library::default_format(),
+                            );
+                            let _ = v.library_controller_mut().create();
+                        }
+                        #[cfg(not(all(target_os = "linux", feature = "linux-compile-shell")))]
+                        {
+                            let _ = v.controller.refresh();
+                            let _ = v.controller.begin_new(
+                                String::new(),
+                                None,
+                                &crate::project_library::default_format(),
+                            );
+                            let _ = v.controller.create();
+                        }
                         v.pump(cx);
                     });
                 }
@@ -6734,6 +6825,74 @@ impl Controller {
         cx.notify();
     }
 
+    /// Adopts a project the project-library worker has already prepared. Home
+    /// never re-prepares it here; the reply is either bound to this empty
+    /// window or explicitly abandoned so no kernel session or file lock leaks.
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    pub(crate) fn adopt_compile_prepared(
+        &mut self,
+        open: crate::linux::home::PreparedOpen,
+        cx: &mut Context<Self>,
+    ) {
+        let crate::linux::home::PreparedOpen {
+            reply,
+            name,
+            file: _,
+            new_window,
+            created,
+        } = open;
+        let replace_elsewhere = new_window || self.session.is_some() || self.opening;
+        if replace_elsewhere {
+            let kernel = self.kernel.clone();
+            let profile = self.profile.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    if let ShellReply::Opened { session, .. } = reply {
+                        let project = session.project.clone();
+                        drop(kernel.shell(ShellCall::Close(session)).wait());
+                        if created {
+                            crate::poster::forget_all(&profile, &project);
+                            drop(kernel.shell(ShellCall::Trash(project)).wait());
+                        }
+                    } else if let ShellReply::RecoveryRequired { ticket, .. } = reply {
+                        drop(kernel.shell(ShellCall::CancelRecovery { ticket }).wait());
+                    }
+                })
+                .detach();
+            self.message = if new_window {
+                "Opening another editor window is outside the Linux compile closure".into()
+            } else {
+                "Finish the project in this window before opening another".into()
+            };
+            cx.notify();
+            return;
+        }
+        match reply {
+            ShellReply::Opened { session, .. } => {
+                self.session = Some(session);
+                self.home = false;
+                self.refresh_compile_publication();
+                self.bind_composition();
+                self.apply_viewer_options();
+                self.mcp.bind_window(self.window_key, self.session.clone());
+                self.message = format!("Opened “{name}”");
+            }
+            ShellReply::RecoveryRequired { ticket, .. } => {
+                let kernel = self.kernel.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        drop(kernel.shell(ShellCall::CancelRecovery { ticket }).wait());
+                    })
+                    .detach();
+                self.message = "recovery requires a product shell decision".into();
+            }
+            other => {
+                self.message = format!("unexpected open reply: {other:?}");
+            }
+        }
+        cx.notify();
+    }
+
     /// Opens a kernel session through the controller path used by the compile
     /// shell's fixture tests. Recovery questions remain unhandled in this
     /// internal target and are reported as unavailable rather than silently
@@ -6871,6 +7030,9 @@ impl Controller {
             self.message = "compile shell ping".into();
             return true;
         }
+        if self.page_command(name, cx) {
+            return true;
+        }
         if name == "v4.platform" {
             self.builtin_platform(cx);
             return true;
@@ -6894,6 +7056,28 @@ impl Controller {
             return true;
         }
         match name {
+            "home" | "projects" if self.home_shown() && self.session.is_some() => {
+                self.hide_home(cx);
+                return true;
+            }
+            "home" | "projects" | "openRecent" => {
+                self.show_home(cx);
+                return true;
+            }
+            "leaveHome" => {
+                if self.home_shown() && self.session.is_some() {
+                    self.hide_home(cx);
+                }
+                return true;
+            }
+            "store" if self.pages.toggle_closes("store") => {
+                self.close_tab_page("store", cx);
+                return true;
+            }
+            "store" => {
+                self.open_tab_page("store", cx);
+                return true;
+            }
             "actualSize" => {
                 self.step_zoom(1., Some(1.), window, cx);
                 return true;

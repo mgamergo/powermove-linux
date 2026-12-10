@@ -722,6 +722,62 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_store_page_presents_a_truthful_unavailable_state(cx: &mut TestAppContext) {
+        let fixture = real_controller_fixture(cx);
+        let integration = fixture.integration.clone();
+        let accepted = fixture
+            .window
+            .update(cx, |_, window, cx| {
+                integration.command(
+                    &Command {
+                        name: "store".into(),
+                        args: vec![],
+                        token: None,
+                    },
+                    window,
+                    cx,
+                )
+            })
+            .unwrap();
+        assert!(accepted);
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let controller = fixture.entity.read(cx);
+            assert_eq!(controller.pages.shown.as_deref(), Some("store"));
+            assert!(controller.store.is_some());
+        });
+        let mut visual = gpui::VisualTestContext::from_window(fixture.window.into(), cx);
+        visual.simulate_frame();
+        cx.update(|cx| {
+            let store = fixture.entity.read(cx).store.clone().unwrap();
+            assert_eq!(
+                store.read(cx).unavailable_reason(),
+                crate::store_window::UNAVAILABLE
+            );
+        });
+        let closed = fixture
+            .window
+            .update(cx, |_, window, cx| {
+                integration.command(
+                    &Command {
+                        name: "store".into(),
+                        args: vec![],
+                        token: None,
+                    },
+                    window,
+                    cx,
+                )
+            })
+            .unwrap();
+        assert!(closed);
+        fixture.window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        let mut visual = gpui::VisualTestContext::from_window(fixture.window.into(), cx);
+        visual.simulate_frame();
+        cx.run_until_parked();
+        cx.update(|cx| assert!(fixture.entity.read(cx).store.is_none()));
+    }
+
+    #[gpui::test]
     fn bridge_undo_and_redo_reach_the_kernel_and_republication(cx: &mut TestAppContext) {
         use pm_kernel::{Call, Caller, CompCommand, Request};
         fn published_width(published: &pm_kernel::Published) -> f64 {

@@ -89,6 +89,8 @@ pub struct Host {
     pub canvas_focus: Cell<bool>,
     pub keyboard_control_focus: Cell<bool>,
     pub splitter_focus: bool,
+    pages: RefCell<(Vec<(String, String)>, Option<usize>)>,
+    home_title: RefCell<Option<String>>,
 }
 
 fn linux_keymap_bindings() -> Vec<crate::keyboard::Binding> {
@@ -184,6 +186,8 @@ impl Host {
             canvas_focus: Cell::new(false),
             keyboard_control_focus: Cell::new(false),
             splitter_focus: false,
+            pages: RefCell::new((Vec::new(), None)),
+            home_title: RefCell::new(None),
         }
     }
 
@@ -275,8 +279,20 @@ impl Host {
         self.active
     }
     pub fn page_ids(&self) -> Vec<String> {
-        Vec::new()
+        self.pages
+            .borrow()
+            .0
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect()
     }
+    pub fn set_pages(&self, pages: Vec<(String, String)>, shown: Option<usize>) {
+        self.pages.replace((pages, shown));
+    }
+    pub fn set_home_title(&self) {
+        self.home_title.replace(Some("Projects".into()));
+    }
+    pub fn set_home(&self, _home: bool) {}
     pub fn tab_index(&self) -> usize {
         0
     }

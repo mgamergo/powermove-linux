@@ -170,6 +170,10 @@ impl Controller {
                         let tokens = self.host.borrow().tokens.clone();
                         let owner = cx.entity();
                         let store = cx.new(|cx| {
+                            // On Linux the page is drawn directly by the shell
+                            // integration; observing its owner here would form
+                            // an entity cycle that keeps the closed page alive.
+                            #[cfg(target_os = "macos")]
                             cx.observe(&owner, |_, _, cx| cx.notify()).detach();
                             let mut store =
                                 crate::store_window::StoreWindow::new(services, tokens, cx);

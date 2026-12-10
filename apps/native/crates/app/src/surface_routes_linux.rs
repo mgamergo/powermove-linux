@@ -1,7 +1,7 @@
 //! Linux surface routing identity for the real controller. GPUI entity ids
 //! are stable for the lifetime of the controller and need no AppKit window.
 use crate::session::Controller;
-use gpui::Context;
+use gpui::{Context, prelude::*};
 
 impl Controller {
     pub fn shell_window_id(&self, cx: &Context<Self>) -> u64 {
@@ -10,12 +10,79 @@ impl Controller {
 }
 
 impl Controller {
-    /// Home/library mounting is outside the compile closure.
+    /// The real Linux Home surface, mounted lazily for this controller.
     pub(crate) fn library(
         &mut self,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<gpui::Entity<crate::project_library::ProjectLibrary>> {
-        None
+        if self.library.is_none() {
+            let owner = cx.entity();
+            let window_key = self.shell_window_id(cx);
+            self.library = Some(crate::project_library::mount(
+                &owner,
+                window_key,
+                self.kernel.clone(),
+                self.profile.clone(),
+                self.compile_sheet_host.clone(),
+                self.compile_alert_host.clone(),
+                cx,
+            ));
+        }
+        self.library.clone()
+    }
+
+    /// Home is asked for over this window's project (toolbar, File ▸ Projects…).
+    pub(crate) fn show_home(&mut self, cx: &mut Context<Self>) {
+        self.home = true;
+        if let Some(library) = self.library(cx) {
+            library.update(cx, |home, cx| {
+                let _ = home.library_controller_mut().refresh();
+                home.pump(cx);
+            });
+        }
+        cx.notify();
+    }
+
+    /// Home for the shell to draw in place of the docks, or `None`.
+    pub(crate) fn home_element(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let shown = self.home_shown();
+        let appeared = shown && !self.home_visible;
+        if shown != self.home_visible
+            && let Some(wake) = &self.playback_wake
+        {
+            let _ = wake.try_send(());
+        }
+        self.home_visible = shown;
+        self.host.borrow().set_home(shown);
+        if !shown {
+            if let Some(library) = self.library.clone() {
+                library.update(cx, |home, cx| home.set_visible(false, cx));
+            }
+            return None;
+        }
+        self.builtins.timeline_place = None;
+        self.builtins.viewer_place = None;
+        let library = self.library(cx)?;
+        library.update(cx, |home, cx| {
+            home.set_visible(true, cx);
+            if appeared {
+                home.activate_library(cx);
+                let _ = home.library_controller_mut().refresh();
+                home.pump(cx);
+            }
+        });
+        if appeared {
+            let focus = library.read(cx).focus_handle();
+            window.focus(&focus, cx);
+            if self.session.is_none() {
+                self.host.borrow().set_home_title();
+            }
+        }
+        Some(library.into_any_element())
     }
 
     /// Poster rendering requires the macOS render-cache worker, which is

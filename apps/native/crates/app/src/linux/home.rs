@@ -53,6 +53,13 @@ pub(crate) trait HomeOwner {
         cx: &mut App,
     ) -> Option<async_channel::Receiver<Option<AlertOutcome<bool>>>>;
     fn message(&self, message: String, cx: &mut App);
+
+    /// The sheet/alert modal belonging to this owner window, when the owner
+    /// presents modals itself. Test owners and surfaces without modal hosting
+    /// draw none.
+    fn modal_element(&self, _owner: &crate::seams::window::WindowRef) -> Option<AnyElement> {
+        None
+    }
 }
 
 #[derive(Clone)]
@@ -352,7 +359,7 @@ impl LinuxHome {
     /// Home's worker starts when Home is first drawn, not when its window is
     /// born: a project window that never returns to Home carries no library
     /// worker or duplicate startup load.
-    fn activate_library(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn activate_library(&mut self, cx: &mut Context<Self>) {
         if self.library_started {
             return;
         }
@@ -414,6 +421,23 @@ impl LinuxHome {
     #[cfg(test)]
     pub(crate) fn controller(&self) -> &LibraryController<KernelLibraryPort> {
         &self.controller
+    }
+
+    pub(crate) fn library_controller(&self) -> &LibraryController<KernelLibraryPort> {
+        &self.controller
+    }
+
+    pub(crate) fn library_controller_mut(&mut self) -> &mut LibraryController<KernelLibraryPort> {
+        &mut self.controller
+    }
+
+    pub(crate) fn focus_handle(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+
+    pub(crate) fn modal_element(&self, window_key: u64) -> Option<AnyElement> {
+        self.owner
+            .modal_element(&crate::seams::window::WindowRef::new(window_key))
     }
 
     fn save_preferences(&self) {
@@ -545,7 +569,7 @@ impl LinuxHome {
         self.owner.sheets_notify(cx);
     }
 
-    pub(super) fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+    pub(crate) fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         let reappeared = visible && !self.home_visible;
         self.home_visible = visible;
         if reappeared && self.library_started {
@@ -554,14 +578,14 @@ impl LinuxHome {
         }
     }
 
-    pub(super) fn refresh_if_visible(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_if_visible(&mut self, cx: &mut Context<Self>) {
         if self.home_visible && self.library_started {
             let _ = self.controller.refresh();
             self.pump(cx);
         }
     }
 
-    fn pump(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn pump(&mut self, cx: &mut Context<Self>) {
         for effect in self.controller.take_effects() {
             match effect {
                 HostEffect::Rename { id } => self.show_rename(id, cx),

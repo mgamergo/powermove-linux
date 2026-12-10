@@ -1,11 +1,15 @@
 //! Linux compile-closure extension state. Hosting is capability-gated off, so
 //! this type stores only the resource snapshot and inert project records.
 use pm_engine_service::resources::ResourceSnapshot;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub struct Extensions {
     pub resources: Arc<ResourceSnapshot>,
     pub host: Option<Host>,
+    pub contributed: Vec<(String, String)>,
+    pub(crate) surfaces: BTreeMap<String, (String, String)>,
+    known_panels: BTreeSet<String>,
 }
 
 /// Inert extension-host handle. It is never constructed by the compile
@@ -24,11 +28,20 @@ impl Host {
     pub fn shell_state(&self, _state: serde_json::Value) {}
 }
 
+impl Extensions {
+    pub fn owns_panel(&self, id: &str) -> bool {
+        self.known_panels.contains(id)
+    }
+}
+
 impl Default for Extensions {
     fn default() -> Self {
         Self {
             resources: Arc::new(ResourceSnapshot::default()),
             host: None,
+            contributed: Vec::new(),
+            surfaces: BTreeMap::new(),
+            known_panels: BTreeSet::new(),
         }
     }
 }
@@ -54,6 +67,19 @@ impl crate::session::Controller {
     }
 
     pub(crate) fn awaiting_extension_effects(&self) -> bool {
+        false
+    }
+
+    pub(crate) fn extension_panel(
+        &mut self,
+        _id: &str,
+        _rect: pm_shell::layout::Rect,
+        _cx: &mut gpui::Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        None
+    }
+
+    pub(crate) fn extension_build_rendered(&self, _id: &str) -> bool {
         false
     }
 }

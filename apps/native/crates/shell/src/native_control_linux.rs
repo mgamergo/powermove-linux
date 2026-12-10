@@ -6,7 +6,7 @@
 //! macOS. Menu rows, values, keyboard reachability and enabled state are real;
 //! AppKit-only snapshot/occlusion hooks are inert because no foreign control
 //! is staged.
-use crate::control::{ControlSpec, Kind};
+pub use crate::control::{ControlSpec, Kind};
 use crate::control_gpui::{ControlHandle, GpuiControl};
 use gpui::{prelude::*, *};
 use serde_json::Value;

@@ -121,7 +121,6 @@ mod first_run_plan;
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
 mod frame_facts;
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
-#[path = "linux_compile/generated_panel.rs"]
 mod generated_panel;
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
 mod ghost;
@@ -149,7 +148,6 @@ mod media_thumbs;
 #[cfg(target_os = "linux")]
 mod notifications;
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
-#[path = "linux_compile/pages.rs"]
 mod pages;
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
 mod panels;

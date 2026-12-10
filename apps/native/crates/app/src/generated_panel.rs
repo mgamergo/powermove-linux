@@ -16,6 +16,7 @@ pub(crate) mod panel_build;
 
 use crate::session::Controller;
 use gpui::{prelude::*, *};
+#[cfg(target_os = "macos")]
 use objc2_app_kit::NSAccessibility;
 use pm_kernel::{Call, Caller, HistoryCall, Request, WriteBody};
 use pm_shell::native_control::{ControlSpec, Kind, NativeControl};
@@ -99,11 +100,17 @@ mod build_repaint_tests {
         let now = state.changed;
         for stage in [Stage::Wake, Stage::Sketch, Stage::Rest] {
             state.stage = stage;
-            assert_eq!(build_repaint(&state, now, false), Some(BuildRepaint::Aurora));
+            assert_eq!(
+                build_repaint(&state, now, false),
+                Some(BuildRepaint::Aurora)
+            );
         }
         for stage in [Stage::Ink, Stage::Ready, Stage::Erase] {
             state.stage = stage;
-            assert_eq!(build_repaint(&state, now, false), Some(BuildRepaint::Reveal));
+            assert_eq!(
+                build_repaint(&state, now, false),
+                Some(BuildRepaint::Reveal)
+            );
             assert_eq!(build_repaint(&state, now, true), None);
         }
         for stage in [Stage::Ready, Stage::Erase] {
@@ -351,7 +358,8 @@ impl Render for BuildAuroraView {
             self.rect,
             &self.tokens,
             self.playing,
-            now.saturating_duration_since(self.state.started).as_secs_f32(),
+            now.saturating_duration_since(self.state.started)
+                .as_secs_f32(),
             now.saturating_duration_since(self.state.changed)
                 .as_secs_f32(),
         )
@@ -370,8 +378,11 @@ fn build_surface(
     window: &Window,
     cx: &mut Context<Controller>,
 ) -> AnyElement {
-    if build_repaint(&state, std::time::Instant::now(), t.accessibility.reduce_motion)
-        == Some(BuildRepaint::Reveal)
+    if build_repaint(
+        &state,
+        std::time::Instant::now(),
+        t.accessibility.reduce_motion,
+    ) == Some(BuildRepaint::Reveal)
     {
         window.request_animation_frame();
     }
@@ -396,11 +407,7 @@ fn build_surface(
         v.panel_build_views.insert(id.to_owned(), created.clone());
         created
     };
-    div()
-        .absolute()
-        .inset_0()
-        .child(view)
-        .into_any_element()
+    div().absolute().inset_0().child(view).into_any_element()
 }
 
 /// Fixed event-relative times let headless captures exercise the live painter.
@@ -422,11 +429,7 @@ fn build_frame(
     let dim = panel_build::playback(playing).0;
     let alpha = (fade * dim).clamp(0., 1.);
     if reduced || alpha <= 0. {
-        return div()
-            .absolute()
-            .inset_0()
-            .h(px(height))
-            .into_any_element();
+        return div().absolute().inset_0().h(px(height)).into_any_element();
     }
     let opening = panel_build::fade(age, 0.48);
     div()
@@ -439,7 +442,11 @@ fn build_frame(
             age,
             opening,
             fade: alpha,
-            palette: pm_design::dots::aurora_palette(t.colors.accent, t.colors.text, t.colors.muted),
+            palette: pm_design::dots::aurora_palette(
+                t.colors.accent,
+                t.colors.text,
+                t.colors.muted,
+            ),
         }])
         .into_any_element()
 }
@@ -1028,51 +1035,138 @@ impl Controller {
         use crate::alert::{Alert, Button};
         let alert = Alert::new(
             label.clone(),
-            range,
+            range.clone(),
             vec![
                 Button::new("Set", true).default(),
                 Button::new("Cancel", false).cancel(),
             ],
         );
-        let mtm = objc2::MainThreadMarker::new().expect("main thread");
-        let field = objc2_app_kit::NSTextField::textFieldWithString(
-            &objc2_foundation::NSString::from_str(&current),
-            mtm,
-        );
-        field.setFrame(objc2_foundation::NSRect::new(
-            objc2_foundation::NSPoint::new(0., 0.),
-            objc2_foundation::NSSize::new(220., 24.),
-        ));
-        field.setAccessibilityLabel(Some(&objc2_foundation::NSString::from_str(&label)));
-        let read = field.clone();
-        let answer = alert.sheet_with(&self.host.borrow().window.clone(), |a| {
-            a.setAccessoryView(Some(&field));
-            a.window().setInitialFirstResponder(Some(&field));
-        });
-        cx.spawn(async move |this, cx| {
-            if answer.recv().await != Ok(Some(true)) {
-                return;
-            }
-            // The field editor may still hold the typing: commit it first.
-            read.validateEditing();
-            let text = read.stringValue().to_string();
-            let next = if numeric {
-                match text.trim().parse::<f64>() {
-                    Ok(n) if n.is_finite() => json!(n),
-                    _ => {
-                        let _ =
-                            this.update(cx, |v, cx| v.note(format!("{label} needs a number."), cx));
-                        return;
-                    }
-                }
-            } else {
-                json!(text)
-            };
-            let _ = this.update(cx, |v, cx| {
-                v.generated_set_on(&panel, index, next, bound, cx)
+        #[cfg(target_os = "macos")]
+        {
+            let mtm = objc2::MainThreadMarker::new().expect("main thread");
+            let field = objc2_app_kit::NSTextField::textFieldWithString(
+                &objc2_foundation::NSString::from_str(&current),
+                mtm,
+            );
+            field.setFrame(objc2_foundation::NSRect::new(
+                objc2_foundation::NSPoint::new(0., 0.),
+                objc2_foundation::NSSize::new(220., 24.),
+            ));
+            field.setAccessibilityLabel(Some(&objc2_foundation::NSString::from_str(&label)));
+            let read = field.clone();
+            let answer = alert.sheet_with(&self.host.borrow().window.clone(), |a| {
+                a.setAccessoryView(Some(&field));
+                a.window().setInitialFirstResponder(Some(&field));
             });
-        })
-        .detach();
+            cx.spawn(async move |this, cx| {
+                if answer.recv().await != Ok(Some(true)) {
+                    return;
+                }
+                // The field editor may still hold the typing: commit it first.
+                read.validateEditing();
+                let text = read.stringValue().to_string();
+                let next = if numeric {
+                    match text.trim().parse::<f64>() {
+                        Ok(n) if n.is_finite() => json!(n),
+                        _ => {
+                            let _ = this
+                                .update(cx, |v, cx| v.note(format!("{label} needs a number."), cx));
+                            return;
+                        }
+                    }
+                } else {
+                    json!(text)
+                };
+                let _ = this.update(cx, |v, cx| {
+                    v.generated_set_on(&panel, index, next, bound, cx)
+                });
+            })
+            .detach();
+        }
+        #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+        {
+            use crate::seams::sheet::{
+                EditPolicy, SheetBlueprint, SheetButtonSpec, SheetEvent, SheetHost, SheetRowSpec,
+                SheetTextRow,
+            };
+            let owner = crate::seams::window::WindowRef::new(cx.entity_id().as_u64());
+            let blueprint = SheetBlueprint {
+                title: label.clone(),
+                line: (!range.is_empty()).then_some(range),
+                warning: None,
+                wide: false,
+                rows: vec![
+                    SheetRowSpec::Text(SheetTextRow {
+                        id: "value".into(),
+                        label: label.clone(),
+                        value: current,
+                        secure: false,
+                        enabled: true,
+                        edit: EditPolicy::CONTINUOUS,
+                        note: None,
+                    }),
+                    SheetRowSpec::Button(SheetButtonSpec::action("set", "Set", true, false)),
+                    SheetRowSpec::Button(SheetButtonSpec::action("cancel", "Cancel", false, true)),
+                ],
+                footer: vec!["set".into(), "cancel".into()],
+                footer_leading: None,
+                sheet_keys: true,
+            };
+            let opened = self.compile_sheet_host.borrow_mut().open_blueprint(
+                &owner,
+                blueprint,
+                Some("value"),
+            );
+            let sheet = match opened {
+                Ok(sheet) => sheet,
+                Err(_) => {
+                    self.note("Finish the sheet that is already open first.".into(), cx);
+                    return;
+                }
+            };
+            let events = sheet.events.clone();
+            let sheet_id = sheet.id;
+            cx.spawn(async move |this, cx| {
+                while let Ok(event) = events.recv().await {
+                    let apply = matches!(&event, SheetEvent::Action(action) if action == "set");
+                    let cancel = matches!(&event, SheetEvent::Cancelled)
+                        || matches!(&event, SheetEvent::Action(action) if action == "cancel");
+                    if !apply && !cancel {
+                        continue;
+                    }
+                    let text = this
+                        .update(cx, |v, _| {
+                            let text = v.compile_sheet_host.borrow().text(sheet_id, "value");
+                            v.compile_sheet_host.borrow_mut().close(sheet_id);
+                            text
+                        })
+                        .unwrap_or_default();
+                    if apply {
+                        let next = if numeric {
+                            match text.trim().parse::<f64>() {
+                                Ok(n) if n.is_finite() => Some(json!(n)),
+                                _ => {
+                                    let label = label.clone();
+                                    let _ = this.update(cx, |v, cx| {
+                                        v.note(format!("{label} needs a number."), cx)
+                                    });
+                                    None
+                                }
+                            }
+                        } else {
+                            Some(json!(text))
+                        };
+                        if let Some(next) = next {
+                            let _ = this.update(cx, |v, cx| {
+                                v.generated_set_on(&panel, index, next, bound.clone(), cx)
+                            });
+                        }
+                    }
+                    break;
+                }
+            })
+            .detach();
+        }
     }
 }
 
@@ -1593,10 +1687,25 @@ mod tests {
     }
 
     const PROJECT: &str = "generated";
+    fn project_json(layers: usize) -> String {
+        let rows = (0..layers)
+            .map(|i| {
+                format!(
+                    r##"{{"id":"l{i}","type":"shape","name":"Layer {i}","solo":{solo},"from":{from},"dur":2,"on":true,"p":{{"opacity":{{"v":100,"kf":[]}},"x":{{"v":10,"kf":[]}},"y":{{"v":20,"kf":[]}},"sx":{{"v":100,"kf":[]}},"sy":{{"v":100,"kf":[]}},"r":{{"v":0,"kf":[]}}}},"d":{{"w":100,"h":100}},"fx":[]}}"##,
+                    from = i as f64 * 0.5,
+                    solo = i == 0
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            r##"{{"id":"integration","name":"Synthetic Film","compId":"c","w":640,"h":360,"fps":30,"dur":10,"bg":"#000000","assets":{{}},"comps":{{}},"layers":[{rows}]}}"##
+        )
+    }
     fn open() -> (KernelActor, KernelHandle) {
         let actor = KernelActor::spawn(KernelConfig::default());
         let kernel = actor.handle();
-        let project = pm_model::json::parse(&crate::v4_view_tests::project_json(2)).unwrap();
+        let project = pm_model::json::parse(&project_json(2)).unwrap();
         kernel
             .open(PROJECT, OpenSource::Untitled(project))
             .wait()
@@ -1766,7 +1875,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod panel_build_capture {
     use super::{build_frame, control_opacity, panel_build, panel_title, slider_control};
     use gpui::{
@@ -2054,7 +2163,7 @@ pub(crate) fn agent_slot(
     let build = v.agent_panel_builds.get(id)?.clone();
     let mut content = None;
     let mut native_tree = false;
-    let mut web_capture = None;
+    let mut web_capture: Option<(pm_shell::layout::Rect, std::sync::Arc<RenderImage>)> = None;
     if let Some(target) = &build.target {
         content = v.extension_panel(target, rect, cx);
         if content.is_none() {
@@ -2071,6 +2180,7 @@ pub(crate) fn agent_slot(
         } else {
             section(v, target).is_some()
         };
+        #[cfg(target_os = "macos")]
         let rendered = if v.extensions.owns_panel(target) {
             if let Some(page) = v.extensions.page_of(target) {
                 let state = v.panel_builds.get(id).cloned().unwrap_or_default();
@@ -2117,14 +2227,7 @@ pub(crate) fn agent_slot(
                                 .relative()
                                 .size_full()
                                 .child(build_surface(
-                                    v,
-                                    id,
-                                    state,
-                                    rect,
-                                    &tokens,
-                                    running,
-                                    window,
-                                    cx,
+                                    v, id, state, rect, &tokens, running, window, cx,
                                 ))
                                 .into_any_element(),
                         );
@@ -2134,6 +2237,12 @@ pub(crate) fn agent_slot(
             } else {
                 rendered
             }
+        } else {
+            rendered
+        };
+        #[cfg(not(target_os = "macos"))]
+        let rendered = if v.extensions.owns_panel(target) {
+            false
         } else {
             rendered
         };
@@ -2267,6 +2376,7 @@ impl Controller {
     pub(crate) fn forget_agent_build(&mut self, id: &str) {
         if let Some(build) = self.agent_panel_builds.remove(id) {
             if let Some(target) = build.target {
+                #[cfg(target_os = "macos")]
                 if let Some(page) = self.extensions.page_of(&target) {
                     page.borrow_mut().finish_panel_build(&target);
                 }
