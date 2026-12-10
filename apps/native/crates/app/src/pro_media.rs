@@ -252,6 +252,7 @@ impl Preferences {
     }
 
     /// What the render cache's background rendering does.
+    #[cfg(target_os = "macos")]
     pub fn background(&self) -> pm_engine_service::render_cache::Background {
         pm_engine_service::render_cache::Background {
             enabled: self.background_render,
@@ -628,6 +629,41 @@ fn settings_path(profile: &Path) -> PathBuf {
     profile.join("Pro Media").join("settings.json")
 }
 
+/// The media cache's content-addressed objects, as the resolver names them.
+/// Linux uses the same layout so rendition identity survives the C27 cutover.
+pub(crate) fn media_objects_dir(profile: &Path) -> PathBuf {
+    profile.join("media-cache").join("objects")
+}
+
+/// Settings › Media facts for the Linux settings host. Only rows whose
+/// behavior exists on Linux are claimed here; playback/render-cache rows stay
+/// out until their workers are part of the Linux runtime.
+pub(crate) fn linux_settings_fact(media: &ProMedia) -> serde_json::Value {
+    const LINUX_ROWS: &[&str] = &["media.proxyCreate", "media.proxySize", "media.proxyFormat"];
+    let row = |(id, label, detail, value, options): Row| {
+        serde_json::json!({"id":id,"label":label,"detail":detail,"value":value,
+            "options":options.into_iter().map(|(v, label)| serde_json::json!({"v":v,"label":label})).collect::<Vec<_>>()})
+    };
+    let rows: Vec<_> = media
+        .preferences()
+        .rows()
+        .into_iter()
+        .filter(|row| LINUX_ROWS.contains(&row.0))
+        .map(row)
+        .collect();
+    let usage = media.cached_usage();
+    serde_json::json!({
+        "rows": rows,
+        "location": media.location().to_string_lossy(),
+        "folders": [],
+        "used": usage.map(|u| serde_json::json!({
+            "proxies": bytes(u.proxies),
+            "optimized": bytes(u.optimized),
+            "renders": bytes(u.renders),
+        })),
+    })
+}
+
 pub(crate) fn stored_cache_limit(profile: &Path) -> u64 {
     std::fs::read(settings_path(profile))
         .ok()
@@ -684,7 +720,10 @@ pub(crate) fn cleanable_proxies(
         .map(|entry| entry.path.clone())
         .collect();
     if include_orphans {
-        for store in ["Media Storage/Proxies/store", "Media Storage/Optimized/store"] {
+        for store in [
+            "Media Storage/Proxies/store",
+            "Media Storage/Optimized/store",
+        ] {
             let root = profile.join(store);
             let Ok(buckets) = std::fs::read_dir(&root) else {
                 continue;
@@ -843,7 +882,21 @@ pub(crate) fn ffmpeg() -> Option<(PathBuf, PathBuf)> {
     {
         dirs.push(dir.to_path_buf());
     }
-    dirs.iter().find_map(|d| pair(d))
+    if let Some(found) = dirs.iter().find_map(|d| pair(d)) {
+        return Some(found);
+    }
+    // Linux uses the platform FFmpeg pm-media decodes with when no pair is
+    // bundled beside the app: find it on PATH rather than failing every
+    // rendition task in a development build.
+    #[cfg(not(target_os = "macos"))]
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            if let Some(found) = pair(&dir) {
+                return Some(found);
+            }
+        }
+    }
+    None
 }
 
 fn failure(code: TaskFailureCode, diagnostic: impl Into<String>) -> TaskFailure {
@@ -2498,13 +2551,16 @@ fn preview_priorities(snapshot: &pm_kernel::Snapshot, time: f64) -> HashMap<Stri
     priorities
 }
 
+#[cfg(target_os = "macos")]
 #[path = "cold_playback_bench.rs"]
 mod cold_playback_bench;
 
+#[cfg(target_os = "macos")]
 pub(crate) fn cold_playback_bench() -> anyhow::Result<()> {
     cold_playback_bench::run()
 }
 
+#[cfg(target_os = "macos")]
 impl crate::session::Controller {
     /// Settings › Media, as this Mac keeps it.
     pub(crate) fn pro_media_preferences(&self) -> Preferences {
@@ -2946,11 +3002,32 @@ mod tests {
 
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    const PRORES_ENCODER: &str = "prores_videotoolbox";
+    #[cfg(not(target_os = "macos"))]
+    const PRORES_ENCODER: &str = "prores_ks";
+    #[cfg(target_os = "macos")]
+    const PRORES_ALPHA_PIXELS: &str = "ayuv64le";
+    #[cfg(not(target_os = "macos"))]
+    const PRORES_ALPHA_PIXELS: &str = "yuva444p10le";
+    #[cfg(target_os = "macos")]
+    const PRORES_DEEP_PIXELS: &str = "p216le";
+    #[cfg(not(target_os = "macos"))]
+    const PRORES_DEEP_PIXELS: &str = "yuv422p10le";
+    #[cfg(target_os = "macos")]
+    const H264_ENCODER: &str = "h264_videotoolbox";
+    #[cfg(not(target_os = "macos"))]
+    const H264_ENCODER: &str = "libx264";
+    #[cfg(target_os = "macos")]
+    const H264_PIXELS: &str = "nv12";
+    #[cfg(not(target_os = "macos"))]
+    const H264_PIXELS: &str = "yuv420p";
+
     fn service() -> (tempfile::TempDir, ProMedia) {
         let dir = tempfile::tempdir().unwrap();
         let profile = dir.path().join("profile");
         std::fs::create_dir_all(&profile).unwrap();
-        let objects = crate::media::objects_dir(&profile);
+        let objects = media_objects_dir(&profile);
         std::fs::create_dir_all(&objects).unwrap();
         let media = ProMedia::new(profile, objects, Arc::new(AtomicBool::new(false)));
         (dir, media)
@@ -3401,7 +3478,7 @@ mod tests {
         }
         pm_proxy::set_test_disk_reserve(Some(1 << 30));
         let (dir, media) = service();
-        let objects = crate::media::objects_dir(&dir.path().join("profile"));
+        let objects = media_objects_dir(&dir.path().join("profile"));
         let folder = dir.path().join("renders");
         let original = small_sequence(&objects, &folder);
         // What the app does when it resolves the project's media.
@@ -3498,7 +3575,7 @@ mod tests {
         pm_proxy::set_test_disk_reserve(Some(1 << 30));
         let (dir, media) = service();
         let profile = dir.path().join("profile");
-        let objects = crate::media::objects_dir(&profile);
+        let objects = media_objects_dir(&profile);
         let original = small_sequence(&objects, &dir.path().join("renders"));
         identify(&media, "p", &[("a", &original)]);
         let prefs = media.preferences();
@@ -3625,7 +3702,7 @@ mod tests {
         pm_proxy::set_test_disk_reserve(Some(1 << 30));
         let (dir, media) = service();
         let profile = dir.path().join("profile");
-        let objects = crate::media::objects_dir(&profile);
+        let objects = media_objects_dir(&profile);
         let clip = |name: &str, codec: &[&str], frames: &str| {
             let path = dir.path().join(name);
             let made = std::process::Command::new(&ffmpeg)
@@ -3798,7 +3875,7 @@ mod tests {
                     "-frames:v",
                     frames,
                     "-c:v",
-                    "prores_videotoolbox",
+                    PRORES_ENCODER,
                 ],
             )
         };
@@ -3834,11 +3911,11 @@ mod tests {
                 "-i",
                 "sine=frequency=440:sample_rate=48000:duration=1",
                 "-c:v",
-                "prores_videotoolbox",
+                PRORES_ENCODER,
                 "-profile:v",
                 "4444",
                 "-pix_fmt",
-                "ayuv64le",
+                PRORES_ALPHA_PIXELS,
                 "-c:a",
                 "pcm_s24le",
                 "-shortest",
@@ -3853,9 +3930,9 @@ mod tests {
                 "-i",
                 "testsrc2=size=160x90:rate=24:duration=1",
                 "-c:v",
-                "h264_videotoolbox",
+                H264_ENCODER,
                 "-pix_fmt",
-                "nv12",
+                H264_PIXELS,
             ],
         );
         assert!(attach_check(&original, &opaque_silent).is_err());
@@ -3872,11 +3949,11 @@ mod tests {
                 "-i",
                 "sine=frequency=440:sample_rate=48000:duration=1",
                 "-c:v",
-                "prores_videotoolbox",
+                PRORES_ENCODER,
                 "-profile:v",
                 "4444",
                 "-pix_fmt",
-                "ayuv64le",
+                PRORES_ALPHA_PIXELS,
                 "-c:a",
                 "pcm_s24le",
                 "-shortest",
@@ -3896,11 +3973,11 @@ mod tests {
                 "-i",
                 "sine=frequency=440:sample_rate=44100:duration=1",
                 "-c:v",
-                "prores_videotoolbox",
+                PRORES_ENCODER,
                 "-profile:v",
                 "4444",
                 "-pix_fmt",
-                "ayuv64le",
+                PRORES_ALPHA_PIXELS,
                 "-c:a",
                 "pcm_s24le",
                 "-shortest",
@@ -3920,11 +3997,11 @@ mod tests {
                 "-i",
                 "sine=frequency=440:sample_rate=48000:duration=1",
                 "-c:v",
-                "prores_videotoolbox",
+                PRORES_ENCODER,
                 "-profile:v",
                 "4444",
                 "-pix_fmt",
-                "ayuv64le",
+                PRORES_ALPHA_PIXELS,
                 "-c:a",
                 "pcm_s24le",
                 "-shortest",
@@ -3944,11 +4021,11 @@ mod tests {
                 "-i",
                 "sine=frequency=440:sample_rate=48000:duration=1",
                 "-c:v",
-                "prores_videotoolbox",
+                PRORES_ENCODER,
                 "-profile:v",
                 "4444",
                 "-pix_fmt",
-                "ayuv64le",
+                PRORES_ALPHA_PIXELS,
                 "-c:a",
                 "pcm_s24le",
                 "-shortest",
@@ -3982,11 +4059,11 @@ mod tests {
                     "-i",
                     &format!("testsrc2=size={size}:rate=24:duration=1"),
                     "-c:v",
-                    "prores_videotoolbox",
+                    PRORES_ENCODER,
                     "-profile:v",
                     "hq",
                     "-pix_fmt",
-                    "p216le",
+                    PRORES_DEEP_PIXELS,
                 ],
             )
         };
@@ -4217,7 +4294,7 @@ mod tests {
                 "-i",
                 "color=black:s=64x64:r=30:d=0.1",
                 "-c:v",
-                "prores_videotoolbox",
+                PRORES_ENCODER,
                 "-profile:v",
                 "proxy",
             ],
@@ -4329,7 +4406,7 @@ mod tests {
                 "-i",
                 "color=black:s=2000x1200:r=30:d=0.1",
                 "-c:v",
-                "prores_videotoolbox",
+                PRORES_ENCODER,
                 "-profile:v",
                 "proxy",
             ],

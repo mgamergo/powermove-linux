@@ -159,8 +159,7 @@ mod play_range;
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
 #[path = "linux_compile/poster.rs"]
 mod poster;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
-#[path = "linux_compile/pro_media.rs"]
+#[cfg(target_os = "linux")]
 mod pro_media;
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
 #[path = "linux_compile/project_extensions.rs"]
