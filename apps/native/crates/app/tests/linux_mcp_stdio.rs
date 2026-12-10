@@ -401,7 +401,7 @@ def probe(server, capture):
             "toolCount": len(tools),
             "hasListProjects": any(tool["name"] == "list_projects" for tool in tools),
             "callRejected": called["result"].get("isError") is True,
-            "serverArgCount": len(server["args"]),
+            "serverArgs": server["args"],
         }, output)
     child.stdin.close()
     child.wait(timeout=5)
@@ -628,8 +628,13 @@ fn fake_codex_and_claude_runs_reach_tools_with_their_launch_grants() {
         // `--powermove-mcp --profile <dir>`: the run's grant travels in the
         // tool server's environment, never in its argv.
         assert_eq!(
-            evidence["serverArgCount"], 3,
-            "{provider:?} exact MCP argv shape"
+            evidence["serverArgs"],
+            serde_json::json!([
+                "--powermove-mcp",
+                "--profile",
+                host.profile.display().to_string()
+            ]),
+            "{provider:?} exact MCP argv shape keeps the run grant out of argv"
         );
         drop(handle);
     }
