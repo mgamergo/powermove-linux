@@ -1031,6 +1031,51 @@ mod tests {
         fixture
     }
 
+    fn send_integration(
+        fixture: &RealControllerFixture,
+        cx: &mut TestAppContext,
+        name: &str,
+        args: Vec<serde_json::Value>,
+    ) -> bool {
+        let integration = fixture.integration.clone();
+        fixture
+            .window
+            .update(cx, |_, window, cx| {
+                integration.command(
+                    &Command {
+                        name: name.into(),
+                        args,
+                        token: None,
+                    },
+                    window,
+                    cx,
+                )
+            })
+            .unwrap()
+    }
+
+    fn write_fixture_project_with_id(path: &std::path::Path, id: &str) {
+        use pm_kernel::project_io::{SaveOptions, SaveTarget};
+        let json = include_str!("../../kernel/src/project_io/fixtures/main-document.json")
+            .replacen("\"id\": \"synthetic\"", &format!("\"id\": \"{id}\""), 1);
+        let document = pm_model::json::parse(&json)
+            .unwrap()
+            .get("proj")
+            .unwrap()
+            .clone();
+        let mut store = pm_kernel::DocumentStore::new_untitled(document);
+        let plan = store
+            .prepare_save(
+                SaveTarget::SaveAs {
+                    path: path.to_path_buf(),
+                    replace: true,
+                },
+                SaveOptions::default(),
+            )
+            .unwrap();
+        store.finish_save(plan.run().unwrap()).unwrap();
+    }
+
     #[gpui::test]
     fn transport_play_pause_and_seek_reach_the_real_viewer_runtime(cx: &mut TestAppContext) {
         let fixture = open_transport_fixture(cx, "compile-shell-transport");
@@ -1184,6 +1229,52 @@ mod tests {
     }
 
     #[gpui::test]
+    fn cancelling_a_dirty_project_close_disposes_its_replacement(cx: &mut TestAppContext) {
+        use pm_kernel::{Call, Caller, CompCommand, Request};
+        let fixture = open_transport_fixture(cx, "compile-shell-close-replacement");
+        let session = cx.update(|cx| fixture.entity.read(cx).session.clone().unwrap());
+        let edit = Request::new(
+            Caller::native(),
+            Call::Transact {
+                label: Some("Width".into()),
+                body: vec![
+                    CompCommand::Set {
+                        patch: Box::new(pm_kernel::commands::comps::CompPatch {
+                            width: Some(640.),
+                            ..Default::default()
+                        }),
+                    }
+                    .into(),
+                ]
+                .into(),
+                expected_revision: None,
+            },
+        );
+        fixture
+            .kernel
+            .call_blocking(&session.project, edit)
+            .unwrap();
+        let replacement = fixture.profile.join("cancelled-replacement.pmv");
+        write_fixture_project_with_id(&replacement, "synthetic-cancelled-replacement");
+        fixture.entity.update(cx, |controller, cx| {
+            controller.refresh_compile_publication();
+            controller.replace_project(crate::entry::Pending::File(replacement), cx);
+        });
+        assert!(cx.has_pending_prompt());
+        assert!(cx.update(|cx| fixture.entity.read(cx).replace_with.is_some()));
+
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let controller = fixture.entity.read(cx);
+            assert!(controller.replace_with.is_none());
+            assert!(!controller.close_pending);
+            assert_eq!(controller.session.as_ref(), Some(&session));
+        });
+        assert!(fixture.kernel.published(&session.project).is_some());
+    }
+
+    #[gpui::test]
     fn one_builtins_tick_uses_the_real_panel_runtime(cx: &mut TestAppContext) {
         let fixture = open_transport_fixture(cx, "compile-shell-builtins");
         fixture.entity.update(cx, |controller, cx| {
@@ -1283,6 +1374,34 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_video_frame_uses_controller_zoom_and_pan(cx: &mut TestAppContext) {
+        let fixture = real_controller_fixture(cx);
+        fixture.entity.update(cx, |controller, _| {
+            controller
+                .host
+                .borrow()
+                .viewer_rect
+                .set(Some(pm_shell::layout::Rect {
+                    x: 10.,
+                    y: 20.,
+                    w: 400.,
+                    h: 200.,
+                }));
+            controller.dimensions = [100., 50.];
+            controller.view.place(Some(2.), [7., 11.]);
+            let frame = controller
+                .composition_frame()
+                .expect("the compile shell has a viewer frame");
+            assert_eq!(frame.scale, 2.);
+            let x = f32::from(frame.origin.x);
+            let y = f32::from(frame.origin.y);
+            assert!((x - 117.).abs() < 0.01, "x={x}");
+            assert!((y - 81.).abs() < 0.01, "y={y}");
+            assert_eq!(frame.size, [100., 50.]);
+        });
+    }
+
+    #[gpui::test]
     fn the_entry_registry_finds_controller_windows(cx: &mut TestAppContext) {
         let fixture = real_controller_fixture(cx);
         let window_id = cx.update(|cx| fixture.window.window_id().as_u64());
@@ -1318,11 +1437,174 @@ mod tests {
     }
 
     #[gpui::test]
+    fn closing_one_controller_removes_its_own_window_only(cx: &mut TestAppContext) {
+        let first = open_transport_fixture(cx, "compile-shell-close-first");
+        let second = open_transport_fixture(cx, "compile-shell-close-second");
+        let first_id = cx.update(|cx| first.window.window_id().as_u64());
+        let second_id = cx.update(|cx| second.window.window_id().as_u64());
+        first.entity.update(cx, |controller, cx| {
+            controller.request_close(crate::lifecycle::Intent::Window, cx);
+        });
+        for _ in 0..30 {
+            cx.run_until_parked();
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(10));
+            let (first_open, second_open) = cx.update(|cx| {
+                let ids: Vec<u64> = cx
+                    .windows()
+                    .into_iter()
+                    .map(|window| window.window_id().as_u64())
+                    .collect();
+                (ids.contains(&first_id), ids.contains(&second_id))
+            });
+            if !first_open {
+                assert!(second_open, "the other controller window closed instead");
+                return;
+            }
+        }
+        panic!("the closing controller's own window was not removed");
+    }
+
+    #[gpui::test]
+    fn a_project_close_consumes_its_queued_replacement(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "compile-shell-replaced");
+        let first_project =
+            cx.update(|cx| fixture.entity.read(cx).session.clone().unwrap().project);
+        let second_path = fixture.profile.join("replacement.pmv");
+        write_fixture_project_with_id(&second_path, "synthetic-replacement");
+        fixture.entity.update(cx, |controller, cx| {
+            controller.replace_project(crate::entry::Pending::File(second_path.clone()), cx);
+        });
+        for _ in 0..80 {
+            cx.run_until_parked();
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(10));
+            let done = cx.update(|cx| {
+                let controller = fixture.entity.read(cx);
+                controller.replace_with.is_none()
+                    && controller
+                        .session
+                        .as_ref()
+                        .is_some_and(|session| session.project != first_project)
+            });
+            if done {
+                break;
+            }
+        }
+        cx.update(|cx| {
+            let controller = fixture.entity.read(cx);
+            assert!(controller.replace_with.is_none());
+            let session = controller
+                .session
+                .clone()
+                .expect("the replacement project did not open");
+            assert_ne!(session.project, first_project);
+            assert!(!controller.close_pending);
+            assert_eq!(
+                controller
+                    .mcp
+                    .window_session(controller.window_key)
+                    .as_ref()
+                    .map(|bound| &bound.project),
+                Some(&session.project)
+            );
+            assert!(fixture.kernel.published(&first_project).is_none());
+            assert!(fixture.kernel.published(&session.project).is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn builtins_publications_drain_after_the_initial_mount(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "compile-shell-drain");
+        fixture.entity.update(cx, |controller, cx| {
+            controller.tick_builtins(cx);
+        });
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(60));
+        cx.run_until_parked();
+        let before = cx.update(|cx| fixture.entity.read(cx).builtins.publications);
+        fixture.entity.update(cx, |controller, cx| {
+            controller.update_builtins(cx);
+        });
+        let mut after = before;
+        for _ in 0..30 {
+            cx.run_until_parked();
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(60));
+            cx.run_until_parked();
+            after = cx.update(|cx| fixture.entity.read(cx).builtins.publications);
+            if after > before {
+                break;
+            }
+        }
+        assert!(
+            after > before,
+            "publications remained queued after the initial builtin mount"
+        );
+    }
+
+    #[gpui::test]
+    fn viewer_commands_dispatch_and_invalidate_paused_frames(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "compile-shell-viewer-commands");
+        let before = cx.update(|cx| {
+            fixture.entity.read(cx).viewer_surface.take_invalidated();
+            fixture.entity.read(cx).viewer_surface.invalidation_epoch()
+        });
+        assert!(send_integration(&fixture, cx, "viewer.showRed", vec![]));
+        cx.update(|cx| {
+            let controller = fixture.entity.read(cx);
+            assert_eq!(controller.channels, pm_engine_service::Channels::Red);
+            assert!(
+                controller.viewer_surface.invalidation_epoch() > before,
+                "changing channels did not invalidate the paused frame"
+            );
+        });
+        assert!(send_integration(
+            &fixture,
+            cx,
+            "viewer.output",
+            vec![serde_json::json!("sdr")],
+        ));
+        cx.update(|cx| {
+            assert_eq!(
+                fixture.entity.read(cx).output_mode,
+                crate::viewer2::OutputMode::Sdr
+            );
+        });
+        fixture
+            .entity
+            .update(cx, |controller, _| controller.seek(1.));
+        cx.update(|cx| {
+            assert!(
+                fixture.entity.read(cx).viewer_surface.take_invalidated(),
+                "seeking while paused did not invalidate the presented frame"
+            );
+        });
+        let (before, old_viewer) = cx.update(|cx| {
+            let controller = fixture.entity.read(cx);
+            (
+                controller.viewer_surface.invalidation_epoch(),
+                controller.viewer.as_ref().unwrap().id(),
+            )
+        });
+        fixture.entity.update(cx, |controller, _| {
+            controller.bind_composition();
+        });
+        cx.update(|cx| {
+            let controller = fixture.entity.read(cx);
+            assert_ne!(controller.viewer.as_ref().unwrap().id(), old_viewer);
+            assert!(
+                controller.viewer_surface.invalidation_epoch() > before,
+                "replacing the runtime did not invalidate the presented frame"
+            );
+        });
+    }
+
+    #[gpui::test]
     fn popout_creation_and_retargeting_are_controller_owned(cx: &mut TestAppContext) {
         let fixture = open_transport_fixture(cx, "compile-shell-popout");
-        fixture.entity.update(cx, |controller, cx| {
-            controller.viewer_action(crate::viewer2::Action::Popout, cx);
-        });
+        assert!(send_integration(&fixture, cx, "viewer.popout", vec![]));
         cx.run_until_parked();
         let popout_surface = cx.update(|cx| {
             fixture
@@ -1358,9 +1640,7 @@ mod tests {
             "the replacement-safe fanout did not retarget the popout surface"
         );
 
-        fixture.entity.update(cx, |controller, cx| {
-            controller.viewer_action(crate::viewer2::Action::Popout, cx);
-        });
+        assert!(send_integration(&fixture, cx, "viewer.popout", vec![]));
         cx.run_until_parked();
         assert!(cx.update(|cx| fixture.entity.read(cx).popout.is_none()));
         assert!(

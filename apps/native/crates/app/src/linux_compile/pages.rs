@@ -11,4 +11,8 @@ impl Pages {
 
 impl crate::session::Controller {
     pub(crate) fn sync_pages(&self) {}
+
+    /// Pages cannot open in this compile closure, so leaving one is a
+    /// truthful no-op here.
+    pub(crate) fn leave_page(&mut self, _cx: &mut gpui::Context<Self>) {}
 }

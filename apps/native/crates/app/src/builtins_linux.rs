@@ -319,28 +319,26 @@ impl crate::gizmo::Host for CompileGizmoHost {
 
     fn overlay(
         &self,
-        _lines: Vec<pm_engine_service::OverlayLine>,
+        lines: Vec<pm_engine_service::OverlayLine>,
         _at: Option<crate::gizmo_layer::Placement>,
-        _cx: &mut App,
+        cx: &mut App,
     ) {
-        // Selection lines need the composited gizmo layer/overlay renderer.
-        // The interactive gizmo surface itself is mounted; that last paint
-        // fanout is still outside this compile closure.
+        let _ = self.0.update(cx, |controller, cx| {
+            controller.gizmo_lines = lines;
+            cx.notify();
+        });
     }
 
     fn marks(&self, marks: Vec<crate::gizmo_layer::Mark>, cx: &mut App) {
-        let _ = self.0.update(cx, |controller, _| {
+        let _ = self.0.update(cx, |controller, cx| {
             controller.gizmo_marks = marks;
+            cx.notify();
         });
     }
 
     fn navigate(&self, change: crate::gizmo::Navigate, cx: &mut App) {
         let _ = self.0.update(cx, |controller, cx| {
-            let stage = controller.view.stage;
-            let center = gpui::point(
-                gpui::px((stage[0] / 2.) as f32),
-                gpui::px((stage[1] / 2.) as f32),
-            );
+            let center = controller.viewer_center();
             controller.view.navigate(change, center, 64.);
             controller.write_view(Some(crate::gizmo::NAVIGATION_IDLE), cx);
             cx.notify();
@@ -446,6 +444,25 @@ impl Controller {
         }
     }
 
+    fn viewer_center(&self) -> gpui::Point<gpui::Pixels> {
+        if let Some(slot) = self
+            .host
+            .borrow()
+            .viewer_rect
+            .get()
+            .or(self.builtins.viewer_place)
+        {
+            return gpui::point(
+                gpui::px(slot.x + slot.w / 2.),
+                gpui::px(slot.y + slot.h / 2.),
+            );
+        }
+        gpui::point(
+            gpui::px((self.view.stage[0] / 2.) as f32),
+            gpui::px((self.view.stage[1] / 2.) as f32),
+        )
+    }
+
     /// Where the composition is drawn in the window, at what scale. The
     /// shell's viewer slot wins; while the builtin chrome owns the slot the
     /// panel rect recorded by `builtin_panel` is the same geometry.
@@ -539,22 +556,18 @@ impl Controller {
             timeline.update(cx, |timeline, _| timeline.set_outline_runtime(&runtime));
         }
         self.builtins.runtime = Some(runtime.clone());
-        let mount_count = tickets.len();
-        let mount_progress = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let worker_progress = mount_progress.clone();
         cx.background_executor()
             .spawn(async move {
                 for (_, ticket) in tickets {
                     if let Ok(ticket) = ticket {
                         let _ = pollster::block_on(ticket);
                     }
-                    worker_progress.fetch_add(1, std::sync::atomic::Ordering::Release);
                 }
             })
             .detach();
-        // Poll initial mounting from GPUI's own timer, never from the runtime
-        // worker. The compile shell has no display-link playback loop yet; once
-        // the initial mount settles, command and transport paths drain explicitly.
+        // Drain from GPUI's own timer, never from the runtime worker. The
+        // runtime has no safe foreground wake callback in the compile shell,
+        // so this light poll lasts as long as the controller keeps this runtime.
         let runtime_weak = Arc::downgrade(&runtime);
         cx.spawn(async move |this, cx| {
             loop {
@@ -563,16 +576,15 @@ impl Controller {
                     .await;
                 let polling = this
                     .update(cx, |controller, cx| {
-                        if !controller
-                            .builtins
-                            .runtime
-                            .as_ref()
-                            .is_some_and(|current| Arc::as_ptr(current) == runtime_weak.as_ptr())
-                        {
+                        if !controller.builtins.runtime.as_ref().is_some_and(|current| {
+                            runtime_weak
+                                .upgrade()
+                                .is_some_and(|runtime| Arc::ptr_eq(current, &runtime))
+                        }) {
                             return false;
                         }
                         controller.drain_builtins(cx);
-                        mount_progress.load(std::sync::atomic::Ordering::Acquire) < mount_count
+                        true
                     })
                     .unwrap_or(false);
                 if !polling {
@@ -906,11 +918,7 @@ impl Controller {
         window: &gpui::Window,
         cx: &mut Context<Self>,
     ) {
-        let stage = self.view.stage;
-        let center = gpui::point(
-            gpui::px((stage[0] / 2.) as f32),
-            gpui::px((stage[1] / 2.) as f32),
-        );
+        let center = self.viewer_center();
         let current = self.view.scale.get();
         let factor = to.map_or(factor, |to| to / current.max(f64::MIN_POSITIVE));
         let limit = 64.;

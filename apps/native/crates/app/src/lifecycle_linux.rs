@@ -49,6 +49,28 @@ pub enum Intent {
     Quit,
 }
 
+fn close_project_blocking(
+    kernel: &pm_kernel::KernelHandle,
+    session: pm_kernel::session::SessionHandle,
+    discard: bool,
+) -> anyhow::Result<crate::linux::project::CloseOutcome> {
+    let call = if discard {
+        pm_kernel::session::ShellCall::DiscardClose(session)
+    } else {
+        pm_kernel::session::ShellCall::Close(session)
+    };
+    match kernel
+        .shell(call)
+        .wait()
+        .ok_or_else(|| anyhow::anyhow!("The project service stopped"))??
+    {
+        pm_kernel::session::ShellReply::Closed { .. } => {
+            Ok(crate::linux::project::CloseOutcome::Closed)
+        }
+        _ => anyhow::bail!("The project did not close"),
+    }
+}
+
 impl Controller {
     /// Asks before discarding a dirty project, then closes through the same
     /// kernel shell close call the Linux editor uses. The Save answer uses the controller's kernel save before closing.
@@ -60,7 +82,7 @@ impl Controller {
             return;
         };
         let dirty = self.published.as_ref().is_some_and(|p| p.dirty);
-        let handle = cx.windows().into_iter().next();
+        let handle = self.host.borrow().window_handle();
         if !dirty {
             self.close_pending = true;
             self.close_after_answer(session, intent, false, handle, cx);
@@ -100,10 +122,14 @@ impl Controller {
                             controller.close_pending = true;
                             controller.close_after_answer(session, intent, false, Some(handle), cx);
                         }
-                        Err(error) => controller.message = error,
+                        Err(error) => {
+                            controller.message = error;
+                            controller.cancel_close(cx);
+                        }
                     },
                     _ => {
                         controller.message = "Close cancelled".into();
+                        controller.cancel_close(cx);
                     }
                 }
                 cx.notify();
@@ -121,8 +147,11 @@ impl Controller {
         cx: &mut Context<Self>,
     ) {
         let kernel = self.kernel.clone();
+        let closing = cx
+            .background_executor()
+            .spawn(async move { close_project_blocking(&kernel, session, discard) });
         cx.spawn(async move |this, cx| {
-            let result = crate::linux::project::close(&kernel, session, discard, None).await;
+            let result = closing.await;
             let _ = this.update(cx, |controller, cx| {
                 controller.close_pending = false;
                 match result {
@@ -132,27 +161,59 @@ impl Controller {
                             let _ = viewer.retire();
                         }
                         controller.refresh_compile_publication();
-                        controller.message = match intent {
-                            Intent::Quit => "Closed for quit".into(),
-                            _ => "Closed".into(),
-                        };
-                        if !matches!(intent, Intent::Quit)
-                            && let Some(handle) = window_handle
-                        {
-                            let _ = handle.update(cx, |_, window, _| window.remove_window());
+                        if intent == Intent::Project {
+                            controller.show_no_project(cx);
+                            controller.leave_page(cx);
+                            if let Some(next) = controller.replace_with.take() {
+                                controller.apply_pending(next, cx);
+                            }
+                        } else {
+                            controller.message = match intent {
+                                Intent::Quit => "Closed for quit".into(),
+                                _ => "Closed".into(),
+                            };
+                            if !matches!(intent, Intent::Quit)
+                                && let Some(handle) = window_handle
+                            {
+                                let _ = handle.update(cx, |_, window, _| window.remove_window());
+                            }
                         }
                     }
                     Ok(crate::linux::project::CloseOutcome::Mismatch) => {
                         controller.message = "The project changed while it closed".into();
+                        controller.cancel_close(cx);
                     }
                     Err(error) => {
                         controller.message = error.to_string();
+                        controller.cancel_close(cx);
                     }
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+}
+
+impl Controller {
+    /// The window after its project closed and nothing replaced it: no
+    /// project, not closing. Linux has no metal layer to restore here.
+    fn show_no_project(&mut self, cx: &mut Context<Self>) {
+        self.mcp
+            .closing
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.close_pending = false;
+        self.closed_for_quit = false;
+        self.closing_note = None;
+        self.path = None;
+        self.mcp.bind_window(self.window_key, None);
+        self.host
+            .borrow()
+            .set_document_metadata("Untitled", "", false, None);
+        self.message = "No project".into();
+        if let Some(shell) = self.shell.as_ref().and_then(gpui::WeakEntity::upgrade) {
+            shell.update(cx, |shell, _| shell.bind_project("shell-untitled".into()));
+        }
     }
 }
 
@@ -229,7 +290,10 @@ impl Controller {
         };
         let kernel = self.kernel.clone();
         cx.spawn(async move |this, cx| {
-            let result = crate::linux::project::close(&kernel, session, false, None).await;
+            let result = cx
+                .background_executor()
+                .spawn(async move { close_project_blocking(&kernel, session, false) })
+                .await;
             let _ = this.update(cx, |controller, cx| {
                 match result {
                     Ok(crate::linux::project::CloseOutcome::Closed) => {
@@ -238,15 +302,27 @@ impl Controller {
                             let _ = viewer.retire();
                         }
                         controller.refresh_compile_publication();
-                        controller.message = match intent {
-                            Intent::Quit => "Closed for quit".into(),
-                            _ => "Closed".into(),
-                        };
+                        if intent == Intent::Project {
+                            controller.show_no_project(cx);
+                            controller.leave_page(cx);
+                            if let Some(next) = controller.replace_with.take() {
+                                controller.apply_pending(next, cx);
+                            }
+                        } else {
+                            controller.message = match intent {
+                                Intent::Quit => "Closed for quit".into(),
+                                _ => "Closed".into(),
+                            };
+                        }
                     }
                     Ok(crate::linux::project::CloseOutcome::Mismatch) => {
                         controller.message = "The project changed while it closed".into();
+                        controller.cancel_close(cx);
                     }
-                    Err(error) => controller.message = error.to_string(),
+                    Err(error) => {
+                        controller.message = error.to_string();
+                        controller.cancel_close(cx);
+                    }
                 }
                 cx.notify();
             });

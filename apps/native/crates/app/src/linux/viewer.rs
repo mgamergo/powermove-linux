@@ -41,6 +41,8 @@ struct LinuxSurfaceState {
     open: bool,
     visible: bool,
     requested_size: Option<[u32; 2]>,
+    invalidated: bool,
+    invalidation_epoch: u64,
 }
 
 impl Default for LinuxSurfaceState {
@@ -54,6 +56,8 @@ impl Default for LinuxSurfaceState {
             open: true,
             visible: true,
             requested_size: None,
+            invalidated: true,
+            invalidation_epoch: 1,
         }
     }
 }
@@ -187,6 +191,23 @@ impl LinuxViewerSurface {
 
     pub(crate) fn set_requested_size(&self, size: [u32; 2]) {
         self.state.lock().unwrap().requested_size = Some(size);
+    }
+
+    /// Marks the current still unusable for the next paint. The texture is
+    /// kept as a cover until the replacement arrives; the flag only forces the
+    /// caller-driven runtime to render once while paused.
+    pub(crate) fn invalidate(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.invalidated = true;
+        state.invalidation_epoch = state.invalidation_epoch.saturating_add(1);
+    }
+
+    pub(crate) fn invalidation_epoch(&self) -> u64 {
+        self.state.lock().unwrap().invalidation_epoch
+    }
+
+    pub(crate) fn take_invalidated(&self) -> bool {
+        std::mem::take(&mut self.state.lock().unwrap().invalidated)
     }
 
     pub(crate) fn requested_size(&self) -> Option<[u32; 2]> {

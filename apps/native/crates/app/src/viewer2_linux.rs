@@ -31,10 +31,18 @@ impl Controller {
             Action::Rulers => {
                 self.rulers = !self.rulers;
                 self.apply_viewer_options();
+                if let Some(gizmos) = &self.builtins.gizmos {
+                    let (rulers, grid) = (self.rulers, self.grid);
+                    gizmos.update(cx, |gizmos, cx| gizmos.set_rulers(rulers, grid, cx));
+                }
             }
             Action::Grid => {
                 self.grid = !self.grid;
                 self.apply_viewer_options();
+                if let Some(gizmos) = &self.builtins.gizmos {
+                    let (rulers, grid) = (self.rulers, self.grid);
+                    gizmos.update(cx, |gizmos, cx| gizmos.set_rulers(rulers, grid, cx));
+                }
             }
             Action::SafeAreas => {
                 self.safe_areas = !self.safe_areas;
@@ -67,6 +75,16 @@ impl Controller {
         cx.notify();
     }
 
+    /// Forces one replacement frame on every surface while keeping the last
+    /// texture up as its cover. Caller-driven Linux runtimes only learn that
+    /// their inputs changed; painting remains shell-owned.
+    pub(crate) fn invalidate_viewer_frames(&self) {
+        self.viewer_surface.invalidate();
+        if let Some(popout) = &self.popout {
+            popout.surface.invalidate();
+        }
+    }
+
     /// Applies controller-owned output, overlay, grid and quality policy to
     /// the real Linux surface/runtime. Channel choice is carried in controller
     /// state and consumed by the Linux draw request path; it is not a render
@@ -96,6 +114,7 @@ impl Controller {
                 self.message = error.to_string();
             }
         }
+        self.invalidate_viewer_frames();
     }
 
     /// Reattaches popout presentation state after a viewer replacement. The
@@ -144,6 +163,132 @@ impl Controller {
             });
         }
         cx.notify();
+    }
+}
+
+fn overlay_color(color: [f32; 4]) -> Rgba {
+    let channel = |v: f32| (v.clamp(0., 1.) * 255.).round() as u32;
+    rgba(
+        (channel(color[0]) << 24)
+            | (channel(color[1]) << 16)
+            | (channel(color[2]) << 8)
+            | channel(color[3]),
+    )
+}
+
+fn overlay_point(frame: Bounds<Pixels>, at: [f32; 2]) -> Point<Pixels> {
+    point(
+        frame.origin.x + px(at[0] * f32::from(frame.size.width)),
+        frame.origin.y + px(at[1] * f32::from(frame.size.height)),
+    )
+}
+
+fn paint_overlay_line(
+    window: &mut Window,
+    frame: Bounds<Pixels>,
+    from: [f32; 2],
+    to: [f32; 2],
+    color: [f32; 4],
+    width: f32,
+) {
+    let mut path = PathBuilder::stroke(px(width.max(0.5)));
+    path.move_to(overlay_point(frame, from));
+    path.line_to(overlay_point(frame, to));
+    if let Ok(path) = path.build() {
+        window.paint_path(path, overlay_color(color));
+    }
+}
+
+fn paint_overlay_mark(window: &mut Window, frame: Bounds<Pixels>, mark: crate::gizmo_layer::Mark) {
+    use crate::gizmo_layer::Shape;
+    let center = overlay_point(frame, mark.at);
+    match mark.shape {
+        Shape::To(to) => paint_overlay_line(
+            window,
+            frame,
+            mark.at,
+            to,
+            mark.stroke.or(mark.fill).unwrap_or([1., 1., 1., 1.]),
+            mark.width,
+        ),
+        Shape::Square | Shape::Circle => {
+            let radius = px(mark.size.max(1.) / 2.);
+            let bounds = Bounds::new(
+                center - point(radius, radius),
+                size(radius * 2., radius * 2.),
+            );
+            let mut quad = PaintQuad::new(bounds);
+            if mark.shape == Shape::Circle {
+                quad = quad.corner_radii(radius);
+            }
+            if let Some(fill) = mark.fill {
+                quad = quad.background(overlay_color(fill));
+            }
+            if let Some(stroke) = mark.stroke {
+                quad = quad
+                    .border_widths(mark.width.max(0.5))
+                    .border_color(overlay_color(stroke));
+            }
+            window.paint_quad(quad);
+        }
+        Shape::Arrow(direction) => {
+            let length = mark.size.max(1.);
+            let magnitude = (direction[0] * direction[0] + direction[1] * direction[1]).sqrt();
+            let direction = if magnitude > 0. {
+                [direction[0] / magnitude, direction[1] / magnitude]
+            } else {
+                [0., -1.]
+            };
+            let tip = center;
+            let base = point(
+                tip.x - px(direction[0] * length),
+                tip.y - px(direction[1] * length),
+            );
+            let normal = [-direction[1], direction[0]];
+            let half = length * 0.35;
+            let mut path = PathBuilder::fill();
+            path.move_to(tip);
+            path.line_to(point(
+                base.x + px(normal[0] * half),
+                base.y + px(normal[1] * half),
+            ));
+            path.line_to(point(
+                base.x - px(normal[0] * half),
+                base.y - px(normal[1] * half),
+            ));
+            path.close();
+            if let Ok(path) = path.build() {
+                window.paint_path(
+                    path,
+                    overlay_color(mark.fill.or(mark.stroke).unwrap_or([1., 1., 1., 1.])),
+                );
+            }
+        }
+    }
+}
+
+fn paint_viewer_overlay(
+    window: &mut Window,
+    frame: Bounds<Pixels>,
+    static_lines: &[pm_engine_service::OverlayLine],
+    lines: &[pm_engine_service::OverlayLine],
+    marks: &[crate::gizmo_layer::Mark],
+) {
+    for mark in marks.iter().filter(|mark| mark.under) {
+        paint_overlay_mark(window, frame, *mark);
+    }
+    for line in static_lines.iter().chain(lines) {
+        paint_overlay_line(
+            window,
+            frame,
+            [line.ends[0], line.ends[1]],
+            [line.ends[2], line.ends[3]],
+            line.color,
+            1.,
+        );
+    }
+    for mark in marks.iter().filter(|mark| !mark.under) {
+        paint_overlay_mark(window, frame, *mark);
     }
 }
 
@@ -272,19 +417,22 @@ impl Render for PopoutView {
                             ((composition[0] * scale) * factor).ceil().max(1.) as u32,
                             ((composition[1] * scale) * factor).ceil().max(1.) as u32,
                         ];
+                        let size_changed = surface.requested_size() != Some(requested);
                         surface.set_requested_size(requested);
                         let runtime = view.viewer.clone();
                         let channels = view.channels;
                         let draw_in_flight = view.viewer_draw_in_flight.clone();
-                        let should_draw = runtime.as_ref().is_some_and(|viewer| {
-                            viewer.status().playing
-                                || surface
-                                    .latest_texture::<gpui_wgpu::wgpu::Texture>()
-                                    .is_none()
-                        });
-                        if should_draw
-                            && let Some(viewer) = runtime
-                            && draw_in_flight
+                        let invalidated = surface.take_invalidated();
+                        let should_draw = invalidated
+                            || size_changed
+                            || runtime.as_ref().is_some_and(|viewer| {
+                                viewer.status().playing
+                                    || surface
+                                        .latest_texture::<gpui_wgpu::wgpu::Texture>()
+                                        .is_none()
+                            });
+                        if should_draw && let Some(viewer) = runtime {
+                            if draw_in_flight
                                 .compare_exchange(
                                     false,
                                     true,
@@ -292,33 +440,44 @@ impl Render for PopoutView {
                                     std::sync::atomic::Ordering::Acquire,
                                 )
                                 .is_ok()
-                        {
-                            let request = pm_engine_service::runtime::ViewerDrawRequest {
-                                snapshot: None,
-                                presentation_size: requested,
-                                channels,
-                                scrubbing: false,
-                            };
-                            let draw = cx
-                                .background_executor()
-                                .spawn(async move { viewer.draw(request) });
-                            let in_flight = draw_in_flight.clone();
-                            let owner = owner.clone();
-                            cx.spawn(async move |cx| {
-                                let drawn = draw.await;
-                                in_flight.store(false, std::sync::atomic::Ordering::Release);
-                                if drawn.is_ok() {
-                                    let _ = owner.update(cx, |_, cx| cx.notify());
-                                }
-                            })
-                            .detach();
+                            {
+                                let request = pm_engine_service::runtime::ViewerDrawRequest {
+                                    snapshot: None,
+                                    presentation_size: requested,
+                                    channels,
+                                    scrubbing: false,
+                                };
+                                let draw = cx
+                                    .background_executor()
+                                    .spawn(async move { viewer.draw(request) });
+                                let in_flight = draw_in_flight.clone();
+                                let owner = owner.clone();
+                                let completion_surface = surface.clone();
+                                let completion_epoch = surface.invalidation_epoch();
+                                cx.spawn(async move |cx| {
+                                    let drawn = draw.await;
+                                    in_flight.store(false, std::sync::atomic::Ordering::Release);
+                                    if drawn.is_ok()
+                                        || completion_surface.invalidation_epoch()
+                                            != completion_epoch
+                                    {
+                                        let _ = owner.update(cx, |_, cx| cx.notify());
+                                    }
+                                })
+                                .detach();
+                            } else if invalidated || size_changed {
+                                // The frame in flight can predate this input or size. Keep the
+                                // invalidation pending; its completion repaint starts another.
+                                surface.invalidate();
+                            }
                         }
                         let (texture, _) = surface.latest_texture::<gpui_wgpu::wgpu::Texture>()?;
-                        Some((origin, composition, scale, texture))
+                        Some((origin, composition, scale, texture, surface.static_lines()))
                     },
                     move |bounds, picture, window, _cx| {
                         window.paint_quad(PaintQuad::new(bounds).background(black()));
-                        let Some((origin, composition, scale, texture)) = picture else {
+                        let Some((origin, composition, scale, texture, static_lines)) = picture
+                        else {
                             return;
                         };
                         let frame = Bounds::new(
@@ -339,6 +498,7 @@ impl Render for PopoutView {
                                 size: texture_size,
                             },
                         );
+                        paint_viewer_overlay(window, frame, &static_lines, &[], &[]);
                     },
                 )
                 .size_full(),
@@ -359,42 +519,46 @@ pub(crate) fn panel(
         return None;
     }
     let surface = controller.viewer_surface.clone();
-    let composition = controller.dimensions;
-    let runtime = controller.viewer.clone();
-    let channels = controller.channels;
     let draw_in_flight = controller.viewer_draw_in_flight.clone();
     let controller_entity = _cx.weak_entity();
     Some(
         canvas(
             move |bounds, window, cx| {
-                let width = f64::from(bounds.size.width);
-                let height = f64::from(bounds.size.height);
-                if width <= 0. || height <= 0. {
+                let controller = controller_entity.upgrade()?;
+                let (frame, runtime, channels, lines, marks) = {
+                    let view = controller.read(cx);
+                    let frame = view.composition_frame()?;
+                    (
+                        frame,
+                        view.viewer.clone(),
+                        view.channels,
+                        view.gizmo_lines.clone(),
+                        view.gizmo_marks.clone(),
+                    )
+                };
+                let scale = frame.scale;
+                let shown = [frame.size[0] * scale, frame.size[1] * scale];
+                if shown[0] <= 0. || shown[1] <= 0. {
                     return None;
                 }
-                let scale = (width / composition[0].max(1.))
-                    .min(height / composition[1].max(1.))
-                    .max(0.001);
-                let shown = [composition[0] * scale, composition[1] * scale];
-                let origin = gpui::point(
-                    bounds.origin.x + px(((width - shown[0]) / 2.) as f32),
-                    bounds.origin.y + px(((height - shown[1]) / 2.) as f32),
-                );
                 let factor = f64::from(window.scale_factor());
                 let requested = [
                     (shown[0] * factor).ceil().max(1.) as u32,
                     (shown[1] * factor).ceil().max(1.) as u32,
                 ];
+                let size_changed = surface.requested_size() != Some(requested);
                 surface.set_requested_size(requested);
-                let should_draw = runtime.as_ref().is_some_and(|viewer| {
-                    viewer.status().playing
-                        || surface
-                            .latest_texture::<gpui_wgpu::wgpu::Texture>()
-                            .is_none()
-                });
-                if should_draw
-                    && let Some(viewer) = runtime.clone()
-                    && draw_in_flight
+                let invalidated = surface.take_invalidated();
+                let should_draw = invalidated
+                    || size_changed
+                    || runtime.as_ref().is_some_and(|viewer| {
+                        viewer.status().playing
+                            || surface
+                                .latest_texture::<gpui_wgpu::wgpu::Texture>()
+                                .is_none()
+                    });
+                if should_draw && let Some(viewer) = runtime.clone() {
+                    if draw_in_flight
                         .compare_exchange(
                             false,
                             true,
@@ -402,36 +566,48 @@ pub(crate) fn panel(
                             std::sync::atomic::Ordering::Acquire,
                         )
                         .is_ok()
-                {
-                    let request = pm_engine_service::runtime::ViewerDrawRequest {
-                        snapshot: None,
-                        presentation_size: requested,
-                        channels,
-                        scrubbing: false,
-                    };
-                    let draw = cx
-                        .background_executor()
-                        .spawn(async move { viewer.draw(request) });
-                    let in_flight = draw_in_flight.clone();
-                    let controller_entity = controller_entity.clone();
-                    cx.spawn(async move |cx| {
-                        let drawn = draw.await;
-                        in_flight.store(false, std::sync::atomic::Ordering::Release);
-                        if drawn.is_ok() {
-                            let _ = controller_entity.update(cx, |_, cx| cx.notify());
-                        }
-                    })
-                    .detach();
+                    {
+                        let request = pm_engine_service::runtime::ViewerDrawRequest {
+                            snapshot: None,
+                            presentation_size: requested,
+                            channels,
+                            scrubbing: false,
+                        };
+                        let draw = cx
+                            .background_executor()
+                            .spawn(async move { viewer.draw(request) });
+                        let in_flight = draw_in_flight.clone();
+                        let controller_entity = controller_entity.clone();
+                        let completion_surface = surface.clone();
+                        let completion_epoch = surface.invalidation_epoch();
+                        cx.spawn(async move |cx| {
+                            let drawn = draw.await;
+                            in_flight.store(false, std::sync::atomic::Ordering::Release);
+                            if drawn.is_ok()
+                                || completion_surface.invalidation_epoch() != completion_epoch
+                            {
+                                let _ = controller_entity.update(cx, |_, cx| cx.notify());
+                            }
+                        })
+                        .detach();
+                    } else if invalidated || size_changed {
+                        // The frame in flight can predate this input or size. Keep the
+                        // invalidation pending; its completion repaint starts another.
+                        surface.invalidate();
+                    }
                 }
                 let (texture, _presented) = surface.latest_texture::<gpui_wgpu::wgpu::Texture>()?;
                 Some((
-                    Bounds::new(origin, size(px(shown[0] as f32), px(shown[1] as f32))),
+                    Bounds::new(frame.origin, size(px(shown[0] as f32), px(shown[1] as f32))),
                     texture,
+                    surface.static_lines(),
+                    lines,
+                    marks,
                 ))
             },
             move |bounds, picture, window, _cx| {
                 window.paint_quad(PaintQuad::new(bounds).background(black()));
-                let Some((frame, texture)) = picture else {
+                let Some((frame, texture, static_lines, lines, marks)) = picture else {
                     return;
                 };
                 let texture_size = size(
@@ -445,6 +621,7 @@ pub(crate) fn panel(
                         size: texture_size,
                     },
                 );
+                paint_viewer_overlay(window, frame, &static_lines, &lines, &marks);
             },
         )
         .size_full()
