@@ -30,13 +30,11 @@ mod render;
 pub mod render_cache;
 pub mod resources;
 pub mod runtime;
-#[cfg(target_os = "macos")]
 mod scopes;
 #[cfg(target_os = "macos")]
 pub mod sequence_watch;
 #[cfg(target_os = "macos")]
 mod settle;
-#[cfg(target_os = "macos")]
 pub use scopes::ScopeResult;
 #[cfg(target_os = "macos")]
 mod picker_sample;

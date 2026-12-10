@@ -85,6 +85,17 @@ pub enum CaptureAttempt {
     Pending(String),
 }
 
+/// One interactive preview frame: the display texture handed to the window,
+/// plus the floating-point composition texture it was composited from. The
+/// source is the viewer frame scopes analyze; the display pass only scales it
+/// and applies presentation channel conversion.
+pub struct PreviewFrame {
+    pub texture: Arc<wgpu::Texture>,
+    pub source: Arc<wgpu::Texture>,
+    pub failure: Option<String>,
+    pub cost: FrameCost,
+}
+
 /// The measured cost of one presented preview frame.
 #[derive(Clone, Copy, Debug)]
 pub struct FrameCost {
@@ -417,7 +428,7 @@ impl Preview {
         quality_scale: f64,
         channels: Channels,
         presentation_size: [u32; 2],
-    ) -> Result<(Arc<wgpu::Texture>, Option<String>, FrameCost)> {
+    ) -> Result<PreviewFrame> {
         self.prewarm(snapshot, resources)?;
         self.fonts
             .sync(&mut self.renderer, &mut self.installed_fonts);
@@ -544,14 +555,15 @@ impl Preview {
             u64::MAX => f64::NAN,
             micros => micros as f64 / 1000.,
         };
-        Ok((
+        Ok(PreviewFrame {
             texture,
+            source: slot.texture.clone(),
             failure,
-            FrameCost {
+            cost: FrameCost {
                 total_ms,
                 gpu_ms: gpu_us / 1000.,
             },
-        ))
+        })
     }
 }
 

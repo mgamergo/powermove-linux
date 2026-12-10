@@ -501,6 +501,13 @@ pub struct ViewerCapabilities {
     pub caller_driven_frames: bool,
 }
 
+/// One viewer scope tap: what to count and where results go. The runtime owns
+/// throttling and readback; `None` removes every analysis cost.
+pub type ScopeTap = (
+    pm_render::scopes::ScopeConfig,
+    async_channel::Sender<crate::ScopeResult>,
+);
+
 #[cfg(target_os = "macos")]
 pub type ExportActivity = crate::jobs::Activity;
 
@@ -572,6 +579,13 @@ pub trait ViewerRuntime: Send + Sync {
     fn overlays(&self, stamp: policy::Stamp, time: Ticks, geometry: OverlayGeometry) -> Result<()>;
     fn status(&self) -> ViewerStatus;
     fn capabilities(&self) -> ViewerCapabilities;
+
+    /// Sends this viewer's scope analysis while `tap` is set. The default
+    /// truthfully refuses; `ViewerCapabilities::scopes` is true only where
+    /// implemented.
+    fn scopes(&self, _tap: Option<ScopeTap>) -> Result<()> {
+        bail!("scope analysis is unsupported by this viewer runtime")
+    }
 
     /// Read back one settled composition frame. The default truthfully
     /// refuses; `ViewerCapabilities::settled_frame_capture` is true only on
@@ -783,6 +797,10 @@ pub mod macos_adapter {
             self.viewer.set_shown(shown)
         }
 
+        fn scopes(&self, tap: Option<ScopeTap>) -> Result<()> {
+            self.viewer.scopes(tap)
+        }
+
         fn overlays(
             &self,
             stamp: policy::Stamp,
@@ -923,9 +941,12 @@ pub mod linux_adapter {
         Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     };
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     const TICKS: f64 = pm_protocol::common::TICKS_PER_SECOND as f64;
+    /// Media file versions can change without a project edit; look again no
+    /// more often than the macOS viewer's media observation interval.
+    const SCOPE_HDR_RECHECK: Duration = Duration::from_secs(2);
 
     pub struct LinuxEngineHost {
         gpu: Arc<Mutex<(u64, Option<(wgpu::Device, wgpu::Queue)>)>>,
@@ -1141,12 +1162,24 @@ pub mod linux_adapter {
         stamp: (u64, u64),
     }
 
+    struct ScopeHdr {
+        stamp: (u64, u64),
+        composition: String,
+        media: Arc<pm_export::render::MediaPaths>,
+        at: Instant,
+        view: Option<crate::color::HdrView>,
+    }
+
     struct Inner {
         id: ViewerId,
         state: Mutex<State>,
         preview: Mutex<Option<(u64, linux_viewer::Preview)>>,
         capture: Mutex<Option<(u64, linux_viewer::Preview)>>,
         quality_measure: Mutex<linux_viewer::PlaybackQuality>,
+        scope_request: Mutex<Option<ScopeTap>>,
+        scope_tap: Mutex<Option<(u64, crate::scopes::Tap)>>,
+        scope_hdr: Mutex<Option<ScopeHdr>>,
+        scope_flush_scheduled: AtomicBool,
         gpu: Arc<Mutex<(u64, Option<(wgpu::Device, wgpu::Queue)>)>>,
         fonts: RenderFonts,
         audio: linux_audio::Audio,
@@ -1339,6 +1372,128 @@ pub mod linux_adapter {
             }
         }
 
+        fn scope_request(&self) -> Option<ScopeTap> {
+            self.scope_request.lock().unwrap().clone()
+        }
+
+        /// The project's HDR view for Output scopes. Probing every presented
+        /// frame would make the analysis cost part of playback even though its
+        /// answer only changes with the document or a media file version.
+        fn scope_hdr_view(
+            &self,
+            snapshot: &Snapshot,
+            composition: &str,
+            media: &Arc<pm_export::render::MediaPaths>,
+        ) -> Option<crate::color::HdrView> {
+            let stamp = (snapshot.doc_id, snapshot.revision);
+            {
+                let cached = self.scope_hdr.lock().unwrap();
+                if let Some(cached) = cached.as_ref().filter(|cached| {
+                    cached.stamp == stamp
+                        && cached.composition == composition
+                        && Arc::ptr_eq(&cached.media, media)
+                        && cached.at.elapsed() < SCOPE_HDR_RECHECK
+                }) {
+                    return cached.view;
+                }
+            }
+            let view = crate::color::HdrView::of(&snapshot.document, composition, media.as_ref());
+            *self.scope_hdr.lock().unwrap() = Some(ScopeHdr {
+                stamp,
+                composition: composition.to_owned(),
+                media: media.clone(),
+                at: Instant::now(),
+                view,
+            });
+            view
+        }
+
+        fn set_scopes(&self, tap: Option<ScopeTap>) {
+            *self.scope_request.lock().unwrap() = tap;
+            let current = self.scope_request();
+            if let Some((_, tap)) = self.scope_tap.lock().unwrap().as_mut() {
+                tap.retain(current.as_ref());
+                tap.reset();
+            }
+        }
+
+        /// Records analysis for the floating-point frame the presentation
+        /// pass composited. Encoding happens here, before later frames can be
+        /// submitted on the same queue; only the map wait moves to the scope worker.
+        fn frame_scopes(
+            self: &Arc<Self>,
+            generation: u64,
+            device: &wgpu::Device,
+            queue: &wgpu::Queue,
+            texture: &Arc<wgpu::Texture>,
+            config: pm_render::scopes::ScopeConfig,
+            frames: &async_channel::Sender<crate::ScopeResult>,
+        ) {
+            let current = self.scope_request();
+            let wanted = current
+                .as_ref()
+                .is_some_and(|(current_config, current_frames)| {
+                    crate::scopes::same_settings(*current_config, config)
+                        && current_frames.same_channel(frames)
+                });
+            if !wanted {
+                return;
+            }
+            let wait = {
+                let mut taps = self.scope_tap.lock().unwrap();
+                if taps.as_ref().is_none_or(|(used, _)| *used != generation) {
+                    *taps = Some((generation, crate::scopes::Tap::new(device.clone())));
+                }
+                let Some((_, tap)) = taps.as_mut() else {
+                    return;
+                };
+                tap.frame_texture(device, queue, texture, config, frames)
+            };
+            if let Some(wait) = wait {
+                self.schedule_scope_flush(wait);
+            }
+        }
+
+        /// Gives a frame that arrived inside the throttle interval its turn on
+        /// a caller-driven runtime, where a paused viewer may draw no next frame.
+        fn flush_scopes(self: &Arc<Self>) {
+            let (generation, device, queue) = {
+                let gpu = self.gpu.lock().unwrap();
+                let Some((device, queue)) = gpu.1.clone() else {
+                    return;
+                };
+                (gpu.0, device, queue)
+            };
+            let current = self.scope_request();
+            let wait = {
+                let mut taps = self.scope_tap.lock().unwrap();
+                if taps.as_ref().is_some_and(|(used, _)| *used != generation) {
+                    *taps = None;
+                    return;
+                }
+                let Some((_, tap)) = taps.as_mut() else {
+                    return;
+                };
+                tap.retain(current.as_ref());
+                tap.flush(&device, &queue)
+            };
+            if let Some(wait) = wait {
+                self.schedule_scope_flush(wait);
+            }
+        }
+
+        fn schedule_scope_flush(self: &Arc<Self>, wait: Duration) {
+            if self.scope_flush_scheduled.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let inner = Arc::clone(self);
+            std::thread::spawn(move || {
+                std::thread::sleep(wait);
+                inner.scope_flush_scheduled.store(false, Ordering::Release);
+                inner.flush_scopes();
+            });
+        }
+
         fn retire(&self) {
             let mut state = self.state.lock().unwrap();
             if state.retired {
@@ -1517,6 +1672,10 @@ pub mod linux_adapter {
                 quality_measure: Mutex::new(linux_viewer::PlaybackQuality::new(
                     policy::Quality::Auto,
                 )),
+                scope_request: Mutex::new(None),
+                scope_tap: Mutex::new(None),
+                scope_hdr: Mutex::new(None),
+                scope_flush_scheduled: AtomicBool::new(false),
                 gpu,
                 fonts,
                 audio,
@@ -1680,11 +1839,18 @@ pub mod linux_adapter {
         fn capabilities(&self) -> ViewerCapabilities {
             ViewerCapabilities {
                 atomic_replace: true,
+                scopes: true,
                 caller_driven_frames: true,
                 popout_retargeting: true,
                 settled_frame_capture: true,
                 ..ViewerCapabilities::default()
             }
+        }
+
+        fn scopes(&self, tap: Option<ScopeTap>) -> Result<()> {
+            self.inner.live()?;
+            self.inner.set_scopes(tap);
+            Ok(())
         }
 
         fn capture_settled_frame(&self, request: SettledFrameRequest) -> Result<SettledFrame> {
@@ -1865,12 +2031,16 @@ pub mod linux_adapter {
             if preview.as_ref().is_none_or(|(used, _)| *used != generation) {
                 *preview = Some((
                     generation,
-                    linux_viewer::Preview::new(device, queue, self.inner.fonts.sibling()),
+                    linux_viewer::Preview::new(
+                        device.clone(),
+                        queue.clone(),
+                        self.inner.fonts.sibling(),
+                    ),
                 ));
             }
             let preview = &mut preview.as_mut().unwrap().1;
             let resources = self.inner.consumer.latest();
-            let (texture, failure, cost) = preview.frame(
+            let preview_frame = preview.frame(
                 &snapshot,
                 &media.paths,
                 &resources,
@@ -1880,6 +2050,34 @@ pub mod linux_adapter {
                 request.channels,
                 request.presentation_size,
             )?;
+            if let Some((config, frames)) = self.inner.scope_request() {
+                // The scope reads the same floating-point composition frame the
+                // presentation pass composited. Output analysis applies the
+                // project's delivery tone exactly as the macOS tap does.
+                let mut config = config;
+                if config.stage == pm_render::scopes::ScopeStage::Output && config.tone.is_none() {
+                    config.tone = self
+                        .inner
+                        .scope_hdr_view(&snapshot, &snapshot.render_comp(), &media.paths)
+                        .and_then(|view| {
+                            pm_render::OutputTone::for_target(
+                                view.source_peak,
+                                view.mastering_peak,
+                                config.signal == pm_render::scopes::ScopeSignal::Pq,
+                            )
+                        });
+                }
+                self.inner.frame_scopes(
+                    generation,
+                    &device,
+                    &queue,
+                    &preview_frame.source,
+                    config,
+                    &frames,
+                );
+            }
+            let cost = preview_frame.cost;
+            let failure = preview_frame.failure.clone();
             let content_ms = frame_ms;
             let refresh_ms = 1000. / 60.;
             let quality_changed = {
@@ -1898,7 +2096,9 @@ pub mod linux_adapter {
             let frame = ViewerFrame {
                 time: Ticks::new(time).unwrap_or(Ticks::ZERO),
                 size: request.presentation_size.into(),
-                texture: ViewerTexture::from_arc(texture as Arc<dyn Any + Send + Sync>),
+                texture: ViewerTexture::from_arc(
+                    preview_frame.texture as Arc<dyn Any + Send + Sync>,
+                ),
                 mastering: crate::color::Mastering::LinearP3,
                 cost_ms: cost.total_ms,
                 gpu_ms: cost.gpu_ms,
@@ -1941,6 +2141,27 @@ pub mod linux_adapter {
                 "layers":[{"id":"red","type":"solid","name":"red","from":0,"dur":1,"on":true,"solo":false,"mblur":false,
                 "p":{"position.x":{"v":0,"kf":[]},"position.y":{"v":0,"kf":[]},"anchor.x":{"v":0,"kf":[]},"anchor.y":{"v":0,"kf":[]},"scale.x":{"v":100,"kf":[]},"scale.y":{"v":100,"kf":[]},"rotation":{"v":0,"kf":[]},"opacity":{"v":100,"kf":[]}},
                 "fx":[],"masks":[],"d":{"color":"#FF0000","w":16,"h":16}}],
+                "comps":{},"assets":{},"markers":[],"work":[0,1],"params":{}}"##,
+            )
+            .unwrap();
+            Snapshot {
+                #[cfg(feature = "kernel")]
+                extension_bundle: Default::default(),
+                doc_id: 1,
+                revision: 1,
+                document: Arc::new(pm_model::Document::new(
+                    Some(pm_model::canonical::canonical_project(root)),
+                    1,
+                )),
+            }
+        }
+
+        fn hdr_solid_snapshot() -> Snapshot {
+            let root = pm_model::json::parse(
+                r##"{"id":"P","name":"P","color":{"mode":"hdr","masteringPeak":1000},"colorDepth":32,"compId":"C","compName":"C","w":16,"h":16,"fps":30,"dur":1,"bg":"#000000",
+                "layers":[{"id":"white","type":"solid","name":"white","from":0,"dur":1,"on":true,"solo":false,"mblur":false,
+                "p":{"position.x":{"v":0,"kf":[],"expr":null},"position.y":{"v":0,"kf":[],"expr":null},"anchor.x":{"v":0,"kf":[],"expr":null},"anchor.y":{"v":0,"kf":[],"expr":null},"scale.x":{"v":100,"kf":[],"expr":null},"scale.y":{"v":100,"kf":[],"expr":null},"rotation":{"v":0,"kf":[],"expr":null},"opacity":{"v":100,"kf":[],"expr":null}},
+                "fx":[],"masks":[],"d":{"color":"#FFFFFF","w":16,"h":16}}],
                 "comps":{},"assets":{},"markers":[],"work":[0,1],"params":{}}"##,
             )
             .unwrap();
@@ -2019,6 +2240,154 @@ pub mod linux_adapter {
         }
 
         fn assert_send_sync<T: Send + Sync>() {}
+
+        fn receive_scope(
+            receiver: &async_channel::Receiver<crate::ScopeResult>,
+        ) -> pm_render::scopes::ScopeFrame {
+            for _ in 0..200 {
+                if let Ok(result) = receiver.try_recv() {
+                    return result.unwrap();
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("scope analysis did not arrive");
+        }
+
+        fn scope_draw(runtime: &Arc<LinuxViewerRuntime>) {
+            runtime
+                .draw(ViewerDrawRequest {
+                    snapshot: None,
+                    presentation_size: [16, 16],
+                    channels: crate::Channels::Rgb,
+                    scrubbing: false,
+                })
+                .unwrap();
+        }
+
+        fn write_png(path: &std::path::Path, width: u32, height: u32, pixels: &[[u8; 4]]) {
+            let mut png = vec![];
+            {
+                let mut encoder = png::Encoder::new(&mut png, width, height);
+                encoder.set_color(png::ColorType::Rgba);
+                encoder.set_depth(png::BitDepth::Eight);
+                let mut writer = encoder.write_header().unwrap();
+                let bytes = pixels.iter().flatten().copied().collect::<Vec<_>>();
+                writer.write_image_data(&bytes).unwrap();
+            }
+            std::fs::write(path, png).unwrap();
+        }
+
+        fn image_scope_frame(pixels: &[[u8; 4]]) -> pm_render::scopes::ScopeFrame {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("fixture.png");
+            write_png(&path, 16, 16, pixels);
+            let host = host();
+            let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
+            let mut initial = request(image_snapshot());
+            initial.media.originals.insert("pic".into(), path);
+            let (_id, runtime) = host.open(initial, &feed).unwrap();
+            let config = pm_render::scopes::ScopeConfig {
+                columns: 16,
+                levels: 16,
+                vector_bins: 15,
+                ..pm_render::scopes::ScopeConfig::PANEL
+            };
+            let (frames, inbox) = async_channel::bounded(1);
+            runtime.scopes(Some((config, frames))).unwrap();
+            scope_draw(&runtime);
+            receive_scope(&inbox)
+        }
+
+        fn assert_reference_scopes(
+            frame: &pm_render::scopes::ScopeFrame,
+            pixels: &[[u8; 4]],
+            fixture: &str,
+        ) {
+            let rgb = pixels
+                .iter()
+                .map(|pixel| {
+                    [
+                        f64::from(pixel[0]) / 255.,
+                        f64::from(pixel[1]) / 255.,
+                        f64::from(pixel[2]) / 255.,
+                    ]
+                })
+                .collect::<Vec<_>>();
+            let reference = pm_color::scopes::compute(
+                &rgb,
+                16,
+                16,
+                pm_color::scopes::ScopeConfig {
+                    columns: 16,
+                    levels: 16,
+                    vector_bins: 15,
+                    ..pm_color::scopes::ScopeConfig::default()
+                },
+            )
+            .unwrap();
+            let bins = |actual: &[u32], expected: &[u64], name: &str| {
+                assert_eq!(
+                    actual,
+                    expected
+                        .iter()
+                        .map(|count| *count as u32)
+                        .collect::<Vec<_>>(),
+                    "{fixture} {name}"
+                );
+            };
+            assert_eq!(frame.pixels, 256, "{fixture} pixels");
+            assert_eq!(frame.invalid, 0, "{fixture} invalid");
+            assert_eq!(frame.under, 0, "{fixture} under");
+            assert_eq!(frame.over, 0, "{fixture} over");
+            assert_eq!(
+                frame.outside, reference.vector_outside as u32,
+                "{fixture} vectorscope outside"
+            );
+            bins(
+                &frame.luma_histogram,
+                &reference.luma_histogram.bins,
+                "luma",
+            );
+            for channel in 0..3 {
+                bins(
+                    &frame.histogram[channel],
+                    &reference.histogram[channel].bins,
+                    &format!("histogram channel {channel}"),
+                );
+                bins(
+                    &frame.parade[channel],
+                    &reference.parade[channel],
+                    &format!("parade channel {channel}"),
+                );
+            }
+            bins(&frame.waveform, &reference.waveform, "waveform");
+            bins(&frame.vectorscope, &reference.vectorscope, "vectorscope");
+        }
+
+        fn gray_ramp_pixels() -> Vec<[u8; 4]> {
+            (0..16)
+                .flat_map(|_| {
+                    (0..16).map(|x| {
+                        let value = x * 17;
+                        [value, value, value, 255]
+                    })
+                })
+                .collect()
+        }
+
+        fn colour_bars_pixels() -> Vec<[u8; 4]> {
+            let bars = [
+                [255, 255, 255, 255],
+                [191, 191, 0, 255],
+                [0, 191, 191, 255],
+                [0, 191, 0, 255],
+                [191, 0, 191, 255],
+                [191, 0, 0, 255],
+                [0, 0, 191, 255],
+                [0, 0, 0, 255],
+            ];
+            (0..16).flat_map(|_| (0..16).map(|x| bars[x / 2])).collect()
+        }
 
         #[test]
         fn linux_runtime_state_machine_orders_commands_and_draws_offscreen() {
@@ -2114,12 +2483,149 @@ pub mod linux_adapter {
         }
 
         #[test]
+        fn linux_scopes_count_reference_values_from_the_presented_frame() {
+            let host = host();
+            let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
+            let (_id, runtime) = host.open(request(solid_snapshot()), &feed).unwrap();
+            assert!(runtime.capabilities().scopes);
+            let config = pm_render::scopes::ScopeConfig {
+                columns: 16,
+                levels: 64,
+                vector_bins: 64,
+                ..pm_render::scopes::ScopeConfig::PANEL
+            };
+            let (frames, inbox) = async_channel::bounded(1);
+            runtime.scopes(Some((config, frames))).unwrap();
+            scope_draw(&runtime);
+            let frame = receive_scope(&inbox);
+
+            assert_eq!(frame.pixels, 256);
+            assert_eq!(frame.invalid, 0);
+            assert_eq!(frame.under, 0);
+            assert_eq!(frame.over, 0);
+            assert_eq!(frame.outside, 0);
+            // The solid fixture is display-encoded red. Rec. 709 luma is
+            // 0.2126, which lands in bin 13 of the 64 display levels.
+            assert_eq!(frame.luma_histogram[13], 256);
+            assert_eq!(
+                frame
+                    .luma_histogram
+                    .iter()
+                    .filter(|count| **count != 0)
+                    .count(),
+                1
+            );
+            assert_eq!(frame.histogram[0][63], 256);
+            assert_eq!(frame.histogram[1][0], 256);
+            assert_eq!(frame.histogram[2][0], 256);
+            for column in 0..16 {
+                assert_eq!(frame.waveform[13 * 16 + column], 16, "column {column}");
+                assert_eq!(frame.parade[0][63 * 16 + column], 16, "red column {column}");
+                assert_eq!(frame.parade[1][column], 16, "green column {column}");
+                assert_eq!(frame.parade[2][column], 16, "blue column {column}");
+            }
+            // Pure red is Cb -0.1146 / Cr +0.5 in analog units. At 64 bins
+            // that is row 24 in the green axis and the last blue-red bin.
+            assert_eq!(frame.vectorscope[63 * 64 + 24], 256);
+            std::thread::sleep(Duration::from_secs(2));
+        }
+
+        #[test]
+        fn linux_scopes_count_reference_values_from_gray_ramp_and_colour_bars() {
+            for (fixture, pixels) in [
+                ("gray ramp", gray_ramp_pixels()),
+                ("colour bars", colour_bars_pixels()),
+            ] {
+                let frame = image_scope_frame(&pixels);
+                assert_reference_scopes(&frame, &pixels, fixture);
+            }
+            // See the teardown note in the caller-driven frame test: NVIDIA's
+            // pipeline worker must drain before the device is dropped.
+            std::thread::sleep(Duration::from_secs(2));
+        }
+
+        #[test]
+        fn linux_output_scopes_apply_the_projects_output_tone() {
+            let host = host();
+            let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
+            let (_id, runtime) = host.open(request(hdr_solid_snapshot()), &feed).unwrap();
+            let config = pm_render::scopes::ScopeConfig {
+                columns: 16,
+                levels: 64,
+                vector_bins: 64,
+                stage: pm_render::scopes::ScopeStage::Output,
+                ..pm_render::scopes::ScopeConfig::PANEL
+            };
+            let (frames, inbox) = async_channel::bounded(1);
+            runtime.scopes(Some((config, frames))).unwrap();
+            scope_draw(&runtime);
+            let frame = receive_scope(&inbox);
+
+            assert_eq!(
+                frame.config.tone,
+                Some(pm_render::OutputTone {
+                    source_peak: 1000.,
+                    target_peak: 203.,
+                })
+            );
+            assert_eq!(frame.pixels, 256);
+            assert_eq!(frame.invalid, 0);
+            assert_eq!(frame.under, 0);
+            assert_eq!(frame.over, 0);
+            let occupied = frame
+                .luma_histogram
+                .iter()
+                .enumerate()
+                .filter(|(_, count)| **count != 0)
+                .collect::<Vec<_>>();
+            assert_eq!(occupied.len(), 1, "a uniform solid: {occupied:?}");
+            assert_eq!(occupied[0].1, &256);
+            assert!(
+                occupied[0].0 < 63,
+                "the output tone rolls HDR white below SDR white: {occupied:?}"
+            );
+            std::thread::sleep(Duration::from_secs(2));
+        }
+
+        #[test]
+        fn removing_the_linux_scope_tap_stops_analysis_and_readback() {
+            let host = host();
+            let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
+            let (_id, runtime) = host.open(request(solid_snapshot()), &feed).unwrap();
+            let config = pm_render::scopes::ScopeConfig {
+                columns: 16,
+                levels: 64,
+                vector_bins: 64,
+                ..pm_render::scopes::ScopeConfig::PANEL
+            };
+            let (frames, inbox) = async_channel::bounded(1);
+            runtime.scopes(Some((config, frames))).unwrap();
+            scope_draw(&runtime);
+            receive_scope(&inbox);
+
+            runtime.scopes(None).unwrap();
+            // Move past the analysis throttle first: any frame now would be a
+            // fresh readback rather than merely the previous frame's flush.
+            std::thread::sleep(Duration::from_millis(200));
+            scope_draw(&runtime);
+            for _ in 0..20 {
+                assert!(
+                    inbox.try_recv().is_err(),
+                    "a scope result arrived after the panel removed its tap"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+
+        #[test]
         fn capability_bits_exactly_match_the_implemented_runtime_operations() {
             let host = host();
             let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
             let (id, runtime) = host.open(request(snapshot()), &feed).unwrap();
             let expected = ViewerCapabilities {
                 atomic_replace: true,
+                scopes: true,
                 caller_driven_frames: true,
                 popout_retargeting: true,
                 settled_frame_capture: true,
@@ -2135,7 +2641,7 @@ pub mod linux_adapter {
             let (_new, successor) = host.replace(id, request(snapshot()), &feed).unwrap();
             assert!(successor.capabilities().atomic_replace);
             assert!(successor.capabilities().caller_driven_frames);
-            assert!(!successor.capabilities().scopes);
+            assert!(successor.capabilities().scopes);
             assert!(!successor.capabilities().hdr_output);
             assert!(!successor.capabilities().studio_navigation);
             assert!(!successor.capabilities().display_link_pacing);
