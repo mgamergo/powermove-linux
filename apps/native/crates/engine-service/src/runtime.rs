@@ -574,6 +574,11 @@ pub trait ViewerRuntime: Send + Sync {
     fn publish(&self, published: &pm_kernel::Published) -> Result<()>;
     fn snapshot(&self, snapshot: Snapshot) -> Result<()>;
     fn media(&self, media: MediaCatalog) -> Result<()>;
+    /// Which file each clip plays from (View › Media). Audio follows it.
+    /// Runtimes without user-selectable media modes truthfully refuse.
+    fn media_mode(&self, _mode: MediaMode) -> Result<()> {
+        bail!("viewer media mode selection is unsupported by this viewer runtime")
+    }
     fn command(&self, command: TransportCommand) -> Result<()>;
     /// Apply a disposable gain-only mix preview. Runtimes without an audio
     /// mirror truthfully refuse rather than reporting the edit as heard.
@@ -824,6 +829,10 @@ pub mod macos_adapter {
             self.viewer.media(media)
         }
 
+        fn media_mode(&self, mode: MediaMode) -> Result<()> {
+            self.viewer.media_mode(mode)
+        }
+
         fn command(&self, command: TransportCommand) -> Result<()> {
             self.viewer.command(command)
         }
@@ -1013,7 +1022,7 @@ pub mod linux_adapter {
     use pm_render::text::host::RenderFonts;
     use std::sync::{
         Mutex, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     };
     use std::time::{Duration, Instant};
 
@@ -1030,7 +1039,7 @@ pub mod linux_adapter {
         notifications: async_channel::Receiver<()>,
         next: AtomicU64,
         viewers: Mutex<BTreeMap<ViewerId, Weak<Inner>>>,
-        activity: ExportActivity,
+        activity: Arc<ViewerActivity>,
     }
 
     impl LinuxEngineHost {
@@ -1067,8 +1076,17 @@ pub mod linux_adapter {
                 notifications,
                 next: AtomicU64::new(1),
                 viewers: Mutex::new(BTreeMap::new()),
-                activity: ExportActivity::default(),
+                activity: Arc::new(ViewerActivity::default()),
             })
+        }
+
+        /// Use the shell's shared activity object instead of this host's
+        /// default. Call before opening the host's first viewer.
+        pub fn share_activity(&mut self, activity: ExportActivity) {
+            self.activity = Arc::new(ViewerActivity {
+                activity,
+                playing: AtomicUsize::new(0),
+            });
         }
 
         pub fn attach_gpu(&self, device: wgpu::Device, queue: wgpu::Queue) {
@@ -1091,6 +1109,7 @@ pub mod linux_adapter {
                 self.fonts.sibling(),
                 self.audio.clone(),
                 self.notifications_send.clone(),
+                self.activity.clone(),
             )?;
             feed.attach_consumer(runtime.inner.consumer())?;
             self.viewers
@@ -1159,7 +1178,7 @@ pub mod linux_adapter {
         }
 
         fn export_activity(&self) -> ExportActivity {
-            self.activity.clone()
+            self.activity.activity.clone()
         }
     }
 
@@ -1209,6 +1228,7 @@ pub mod linux_adapter {
         composition: String,
         catalog: MediaCatalog,
         table: pm_kernel::project_io::MediaTable,
+        media_mode: MediaMode,
         output: policy::Output,
         quality: policy::Quality,
         rate: pm_time::Rate,
@@ -1266,6 +1286,29 @@ pub mod linux_adapter {
         pending: Option<PendingScopeFrame>,
     }
 
+    /// Viewer playback activity shared by every Linux runtime on one host.
+    /// The pro-media workers read the busy flag: reference counting keeps one
+    /// viewer's Pause from releasing another viewer's playback.
+    #[derive(Default)]
+    struct ViewerActivity {
+        activity: ExportActivity,
+        playing: AtomicUsize,
+    }
+
+    impl ViewerActivity {
+        fn start(&self) {
+            if self.playing.fetch_add(1, Ordering::AcqRel) == 0 {
+                self.activity.set(true);
+            }
+        }
+
+        fn stop(&self) {
+            if self.playing.fetch_sub(1, Ordering::AcqRel) == 1 {
+                self.activity.set(false);
+            }
+        }
+    }
+
     struct Inner {
         id: ViewerId,
         state: Mutex<State>,
@@ -1278,6 +1321,7 @@ pub mod linux_adapter {
         gpu: Arc<Mutex<(u64, Option<(wgpu::Device, wgpu::Queue)>)>>,
         fonts: RenderFonts,
         audio: linux_audio::Audio,
+        activity: Arc<ViewerActivity>,
         notifications: async_channel::Sender<()>,
         consumer: Arc<Consumer>,
     }
@@ -1340,7 +1384,7 @@ pub mod linux_adapter {
             ticks
         }
 
-        fn refresh_time(state: &mut State, audio: &linux_audio::Audio) {
+        fn refresh_time(state: &mut State, audio: &linux_audio::Audio, activity: &ViewerActivity) {
             let Some(mut play) = state.playback.clone() else {
                 return;
             };
@@ -1349,6 +1393,7 @@ pub mod linux_adapter {
                 // device failure: this run is superseded and stops rather
                 // than continuing silently on a wall clock.
                 state.playback = None;
+                activity.stop();
                 return;
             }
             let raw = match audio.time(play.run) {
@@ -1372,13 +1417,48 @@ pub mod linux_adapter {
             state.playback = Some(play);
         }
 
-        fn catalog_paths(catalog: &MediaCatalog) -> Arc<pm_export::render::MediaPaths> {
-            let paths = catalog.viewer_paths(MediaMode::Automatic);
+        fn catalog_paths(
+            catalog: &MediaCatalog,
+            mode: MediaMode,
+        ) -> Arc<pm_export::render::MediaPaths> {
+            let paths = catalog.viewer_paths(mode);
             Arc::new(pm_export::render::MediaPaths {
                 originals: catalog.copied(&paths),
                 resolving: catalog.resolving.clone(),
                 paths,
             })
+        }
+
+        /// Kernel project media is authoritative where both seams name an
+        /// asset; the rendition catalog is authoritative when it chooses a
+        /// proxy/optimized copy or intentionally leaves an asset out in
+        /// Proxy Only. Catalog-only entries (standalone or relinked media)
+        /// survive unchanged.
+        fn merge_media_paths(
+            catalog: &MediaCatalog,
+            catalog_paths: &pm_export::render::MediaPaths,
+            viewer: &pm_export::render::MediaPaths,
+        ) -> pm_export::render::MediaPaths {
+            let mut merged = catalog_paths.clone();
+            merged.resolving.extend(viewer.resolving.iter().cloned());
+            for (asset, path) in &viewer.paths {
+                let chosen = merged.paths.get(asset).cloned();
+                let catalog_original = catalog.originals.get(asset);
+                let original = catalog_original.unwrap_or(path);
+                let rendition = chosen.as_ref().is_some_and(|chosen| *chosen != *original);
+                merged.originals.insert(asset.clone(), path.clone());
+                match chosen {
+                    Some(_) if rendition => {}
+                    Some(_) => {
+                        merged.paths.insert(asset.clone(), path.clone());
+                    }
+                    None if catalog_original.is_none() => {
+                        merged.paths.insert(asset.clone(), path.clone());
+                    }
+                    None => {}
+                }
+            }
+            merged
         }
 
         fn cached_media(state: &State) -> Option<ResolvedMedia> {
@@ -1397,12 +1477,13 @@ pub mod linux_adapter {
 
         fn resolve_media(&self) -> Result<ResolvedMedia> {
             loop {
-                let (snapshot, table, catalog, cached) = {
+                let (snapshot, table, catalog, mode, cached) = {
                     let state = self.state.lock().unwrap();
                     (
                         state.snapshot.clone(),
                         state.table.clone(),
                         state.catalog.clone(),
+                        state.media_mode,
                         Self::cached_media(&state),
                     )
                 };
@@ -1415,29 +1496,8 @@ pub mod linux_adapter {
                 // responsive, then install the result only for the publication
                 // it was resolved from.
                 let viewer = Arc::new(linux_viewer::Media::resolve(&snapshot, table)?);
-                // Kernel project media is authoritative where both seams name
-                // an asset; the legacy catalog still supplies standalone and
-                // relinked paths, and the Linux resolver supplies retained LUTs
-                // even when the kernel table itself is empty.
-                let catalog_paths = Self::catalog_paths(&catalog);
-                let mut merged = (*catalog_paths).clone();
-                merged
-                    .resolving
-                    .extend(viewer.paths.resolving.iter().cloned());
-                merged.originals.extend(
-                    viewer
-                        .paths
-                        .originals
-                        .iter()
-                        .map(|(asset, path)| (asset.clone(), path.clone())),
-                );
-                merged.paths.extend(
-                    viewer
-                        .paths
-                        .paths
-                        .iter()
-                        .map(|(asset, path)| (asset.clone(), path.clone())),
-                );
+                let catalog_paths = Self::catalog_paths(&catalog, mode);
+                let merged = Self::merge_media_paths(&catalog, &catalog_paths, &viewer.paths);
                 let paths = Arc::new(merged);
                 let resolved = ResolvedMedia {
                     audio: linux_audio::AudioMedia::owned(viewer.clone(), paths.clone()),
@@ -1450,6 +1510,7 @@ pub mod linux_adapter {
                 if state.snapshot.doc_id == snapshot.doc_id
                     && state.snapshot.revision == snapshot.revision
                     && state.catalog == catalog
+                    && state.media_mode == mode
                     && resolved
                         .viewer
                         .as_ref()
@@ -1483,6 +1544,7 @@ pub mod linux_adapter {
         fn pause_locked(&self, state: &mut State) {
             if let Some(play) = state.playback.take() {
                 self.audio.pause(play.run);
+                self.activity.stop();
             }
         }
 
@@ -1662,7 +1724,7 @@ pub mod linux_adapter {
             if state.retired {
                 return;
             }
-            Self::refresh_time(&mut state, &self.audio);
+            Self::refresh_time(&mut state, &self.audio, &self.activity);
             self.pause_locked(&mut state);
             state.retired = true;
             self.consumer.live.store(false, Ordering::Release);
@@ -1677,7 +1739,7 @@ pub mod linux_adapter {
             for _ in 0..8 {
                 let mut state = self.state.lock().unwrap();
                 ensure!(!state.retired, "viewer runtime is retired");
-                Self::refresh_time(&mut state, &self.audio);
+                Self::refresh_time(&mut state, &self.audio, &self.activity);
                 let needs_media = matches!(
                     command,
                     TransportCommand::Play { .. } | TransportCommand::Grain { .. }
@@ -1708,6 +1770,7 @@ pub mod linux_adapter {
                             started_ticks: state.time_ticks,
                             fallback: None,
                         });
+                        self.activity.start();
                     }
                     TransportCommand::Pause => self.pause_locked(&mut state),
                     TransportCommand::Seek { time, .. } => {
@@ -1759,7 +1822,7 @@ pub mod linux_adapter {
 
         fn status(&self) -> ViewerStatus {
             let mut state = self.state.lock().unwrap();
-            Self::refresh_time(&mut state, &self.audio);
+            Self::refresh_time(&mut state, &self.audio, &self.activity);
             let playing = state.playback.is_some();
             let audio_time = state
                 .playback
@@ -1805,12 +1868,14 @@ pub mod linux_adapter {
             fonts: RenderFonts,
             audio: linux_audio::Audio,
             notifications: async_channel::Sender<()>,
+            activity: Arc<ViewerActivity>,
         ) -> Result<Self> {
             let state = State {
                 snapshot: request.snapshot,
                 composition: request.composition,
                 catalog: request.media,
                 table: pm_kernel::project_io::MediaTable::default(),
+                media_mode: MediaMode::Automatic,
                 output: request.output,
                 quality: policy::Quality::Auto,
                 rate: request.rate,
@@ -1848,6 +1913,7 @@ pub mod linux_adapter {
                 gpu,
                 fonts,
                 audio,
+                activity,
                 notifications,
                 consumer: Arc::new(Consumer {
                     live: AtomicBool::new(true),
@@ -1922,12 +1988,71 @@ pub mod linux_adapter {
             let mut state = self.inner.state.lock().unwrap();
             ensure!(!state.retired, "viewer runtime is retired");
             state.catalog = media;
-            state.table = pm_kernel::project_io::MediaTable::default();
             state.media = None;
             Inner::bump(&mut state);
             drop(state);
             self.inner.notify();
             Ok(())
+        }
+
+        fn media_mode(&self, mode: MediaMode) -> Result<()> {
+            for _ in 0..8 {
+                let (snapshot, playback, loop_range) = {
+                    let mut state = self.inner.state.lock().unwrap();
+                    ensure!(!state.retired, "viewer runtime is retired");
+                    if state.media_mode == mode {
+                        return Ok(());
+                    }
+                    Inner::refresh_time(&mut state, &self.inner.audio, &self.inner.activity);
+                    state.media_mode = mode;
+                    state.media = None;
+                    let playback = state.playback.clone();
+                    if playback.is_some() {
+                        self.inner.pause_locked(&mut state);
+                    }
+                    Inner::bump(&mut state);
+                    (state.snapshot.clone(), playback, state.loop_range)
+                };
+                self.inner.notify();
+                let Some(playback) = playback else {
+                    return Ok(());
+                };
+                let media = self.inner.resolve_media()?;
+                let mut state = self.inner.state.lock().unwrap();
+                if state.media_mode != mode
+                    || state.snapshot.doc_id != snapshot.doc_id
+                    || state.snapshot.revision != snapshot.revision
+                {
+                    drop(state);
+                    continue;
+                }
+                // A command racing the mode change owns playback now; never
+                // restart over it. Ordinarily the pause above leaves the run
+                // free, so audio follows the newly selected files at the same
+                // media time.
+                if state.playback.is_none() {
+                    let time = Ticks::new(state.time_ticks).unwrap_or(Ticks::ZERO);
+                    let run = self.inner.audio.play(
+                        state.snapshot.clone(),
+                        media.audio,
+                        time,
+                        playback.rate,
+                        loop_range.map(|range| (range.start, range.end)),
+                    );
+                    state.playback = Some(Playback {
+                        run,
+                        rate: playback.rate,
+                        started_ticks: state.time_ticks,
+                        fallback: None,
+                    });
+                    self.inner.activity.start();
+                    Inner::bump(&mut state);
+                }
+                drop(state);
+                self.inner.notify();
+                return Ok(());
+            }
+            bail!("viewer media changed while applying its media mode")
         }
 
         fn command(&self, command: TransportCommand) -> Result<()> {
@@ -2200,7 +2325,7 @@ pub mod linux_adapter {
                     media = Some(self.inner.resolve_media()?);
                 }
                 let mut state = self.inner.state.lock().unwrap();
-                Inner::refresh_time(&mut state, &self.inner.audio);
+                Inner::refresh_time(&mut state, &self.inner.audio, &self.inner.activity);
                 let current = Inner::cached_media(&state);
                 if current.as_ref().is_none_or(|cached| {
                     cached.stamp != media.as_ref().unwrap().stamp
@@ -2466,6 +2591,149 @@ pub mod linux_adapter {
 
         fn assert_send_sync<T: Send + Sync>() {}
 
+        fn media_paths(
+            paths: &[(&str, &str)],
+            originals: &[(&str, &str)],
+        ) -> pm_export::render::MediaPaths {
+            pm_export::render::MediaPaths {
+                paths: paths
+                    .iter()
+                    .map(|(asset, path)| ((*asset).to_owned(), std::path::PathBuf::from(path)))
+                    .collect(),
+                originals: originals
+                    .iter()
+                    .map(|(asset, path)| ((*asset).to_owned(), std::path::PathBuf::from(path)))
+                    .collect(),
+                ..Default::default()
+            }
+        }
+
+        #[test]
+        fn viewer_media_modes_select_renditions_originals_and_proxy_only() {
+            let mut catalog = MediaCatalog::default();
+            catalog
+                .originals
+                .insert("a".into(), std::path::PathBuf::from("original.mov"));
+            catalog
+                .proxies
+                .insert("a".into(), std::path::PathBuf::from("proxy.mov"));
+            catalog
+                .optimized
+                .insert("a".into(), std::path::PathBuf::from("optimized.mov"));
+
+            assert_eq!(
+                catalog.viewer_paths(MediaMode::Automatic)["a"],
+                std::path::PathBuf::from("optimized.mov")
+            );
+            catalog.automatic_proxies.insert("a".into());
+            assert_eq!(
+                catalog.viewer_paths(MediaMode::Automatic)["a"],
+                std::path::PathBuf::from("proxy.mov")
+            );
+            assert_eq!(
+                catalog.viewer_paths(MediaMode::ProxyPreferred)["a"],
+                std::path::PathBuf::from("proxy.mov")
+            );
+            assert_eq!(
+                catalog.viewer_paths(MediaMode::Originals)["a"],
+                std::path::PathBuf::from("original.mov")
+            );
+            assert_eq!(
+                catalog.viewer_paths(MediaMode::ProxyOnly)["a"],
+                std::path::PathBuf::from("proxy.mov")
+            );
+
+            catalog.play_original.insert("a".into());
+            for mode in [
+                MediaMode::Automatic,
+                MediaMode::Originals,
+                MediaMode::ProxyPreferred,
+                MediaMode::ProxyOnly,
+            ] {
+                assert_eq!(
+                    catalog.viewer_paths(mode)["a"],
+                    std::path::PathBuf::from("original.mov"),
+                    "Always Play Original wins in {mode:?}"
+                );
+            }
+
+            catalog.play_original.clear();
+            catalog.proxies.clear();
+            assert!(
+                !catalog.viewer_paths(MediaMode::ProxyOnly).contains_key("a"),
+                "Proxy Only never falls back to the original"
+            );
+            assert_eq!(
+                catalog.viewer_paths(MediaMode::ProxyPreferred)["a"],
+                std::path::PathBuf::from("optimized.mov"),
+                "Proxy Preferred falls back through optimized media to the original"
+            );
+        }
+
+        #[test]
+        fn kernel_media_merge_keeps_rendition_choice_and_proxy_only_offline() {
+            let mut catalog = MediaCatalog::default();
+            catalog
+                .originals
+                .insert("a".into(), std::path::PathBuf::from("original.mov"));
+            catalog
+                .proxies
+                .insert("a".into(), std::path::PathBuf::from("proxy.mov"));
+            let viewer = media_paths(&[("a", "kernel-original.mov")], &[]);
+
+            let chosen = catalog.viewer_paths(MediaMode::ProxyPreferred);
+            let catalog_paths = pm_export::render::MediaPaths {
+                originals: catalog.copied(&chosen),
+                paths: chosen,
+                ..Default::default()
+            };
+            let merged = Inner::merge_media_paths(&catalog, &catalog_paths, &viewer);
+            assert_eq!(merged.paths["a"], std::path::PathBuf::from("proxy.mov"));
+            assert_eq!(
+                merged.originals["a"],
+                std::path::PathBuf::from("kernel-original.mov"),
+                "the kernel's materialized original remains the copy's original"
+            );
+
+            catalog.proxies.clear();
+            let chosen = catalog.viewer_paths(MediaMode::ProxyOnly);
+            let catalog_paths = pm_export::render::MediaPaths {
+                originals: catalog.copied(&chosen),
+                paths: chosen,
+                ..Default::default()
+            };
+            let merged = Inner::merge_media_paths(&catalog, &catalog_paths, &viewer);
+            assert!(
+                !merged.paths.contains_key("a"),
+                "Proxy Only does not re-add the kernel original"
+            );
+            assert_eq!(
+                merged.originals["a"],
+                std::path::PathBuf::from("kernel-original.mov")
+            );
+
+            catalog.originals.clear();
+            catalog
+                .proxies
+                .insert("a".into(), std::path::PathBuf::from("proxy.mov"));
+            let chosen = catalog.viewer_paths(MediaMode::ProxyPreferred);
+            let catalog_paths = pm_export::render::MediaPaths {
+                originals: catalog.copied(&chosen),
+                paths: chosen,
+                ..Default::default()
+            };
+            let merged = Inner::merge_media_paths(&catalog, &catalog_paths, &viewer);
+            assert_eq!(
+                merged.paths["a"],
+                std::path::PathBuf::from("proxy.mov"),
+                "an embedded asset's proxy is not overwritten by its extracted original"
+            );
+            assert_eq!(
+                merged.originals["a"],
+                std::path::PathBuf::from("kernel-original.mov")
+            );
+        }
+
         fn receive_scope(
             receiver: &async_channel::Receiver<crate::ScopeResult>,
         ) -> pm_render::scopes::ScopeFrame {
@@ -2656,9 +2924,14 @@ pub mod linux_adapter {
             assert!(playing.playing);
             assert_eq!(playing.rate, PlaybackRate::NORMAL);
             assert_eq!(playing.applied_sequence, playing.command_sequence);
+            assert!(
+                host.export_activity().busy(),
+                "viewer playback holds the shared activity pro-media reads"
+            );
             runtime.command(TransportCommand::Pause).unwrap();
             let paused = runtime.status();
             assert!(!paused.playing);
+            assert!(!host.export_activity().busy());
             assert_eq!(paused.rate, PlaybackRate::STOPPED);
             assert_eq!(paused.applied_sequence, paused.command_sequence);
 

@@ -31,7 +31,6 @@ pub mod render_cache;
 pub mod resources;
 pub mod runtime;
 mod scopes;
-#[cfg(target_os = "macos")]
 pub mod sequence_watch;
 #[cfg(target_os = "macos")]
 mod settle;
@@ -102,7 +101,7 @@ pub mod linux_audio;
 #[cfg(all(target_os = "linux", feature = "kernel"))]
 pub mod linux_viewer;
 
-pub use runtime::{MediaCatalog, MediaMode, OverlayGeometry, OverlayLine};
+pub use runtime::{ExportActivity, MediaCatalog, MediaMode, OverlayGeometry, OverlayLine};
 
 #[cfg(target_os = "linux")]
 #[derive(Clone, Debug)]
