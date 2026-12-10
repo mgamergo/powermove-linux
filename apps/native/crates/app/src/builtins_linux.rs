@@ -81,19 +81,17 @@ impl Controller {
         let facts = self.builtins_facts();
         let time = facts["time"].as_f64().unwrap_or(0.);
         let playing = facts["playing"].as_bool().unwrap_or(false);
-        cx.spawn(async move |_, cx| {
-            let ticket = cx
-                .background_executor()
-                .spawn(async move {
-                    runtime.update_facts(facts);
-                    runtime.follow_time("inspector", time, playing)
-                })
-                .await;
-            if let Some(Ok(ticket)) = ticket {
-                let _ = ticket.await;
-            }
-        })
-        .detach();
+        // Wait with a thread-local waker rather than a GPUI task waker: the
+        // runtime worker can close after this window's scheduler, and waking a
+        // stale scheduler then is both useless and nondeterministic.
+        cx.background_executor()
+            .spawn(async move {
+                runtime.update_facts(facts);
+                if let Some(Ok(ticket)) = runtime.follow_time("inspector", time, playing) {
+                    let _ = pollster::block_on(ticket);
+                }
+            })
+            .detach();
         self.builtins.fact_updates += 1;
     }
 
@@ -103,21 +101,16 @@ impl Controller {
             return;
         };
         let facts = self.builtins_facts();
-        cx.spawn(async move |_, cx| {
-            let tickets = cx
-                .background_executor()
-                .spawn(async move {
-                    runtime.update_facts(facts);
-                    runtime.publish()
-                })
-                .await;
-            for (_, ticket) in tickets {
-                if let Ok(ticket) = ticket {
-                    let _ = ticket.await;
+        cx.background_executor()
+            .spawn(async move {
+                runtime.update_facts(facts);
+                for (_, ticket) in runtime.publish() {
+                    if let Ok(ticket) = ticket {
+                        let _ = pollster::block_on(ticket);
+                    }
                 }
-            }
-        })
-        .detach();
+            })
+            .detach();
         self.builtins.fact_updates += 1;
     }
 
