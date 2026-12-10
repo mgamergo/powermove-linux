@@ -12,10 +12,47 @@ use gpui::{prelude::*, *};
 use pm_design::{Accessibility, Scheme, Tokens};
 use std::{
     cell::{Cell, RefCell},
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     path::Path,
     rc::Rc,
 };
+
+/// The export activity shown in the toolbar. Linux compile-shell hosts keep
+/// the state even though their minimal chrome has no export toolbar item yet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExportActivity {
+    pub percent: Option<u8>,
+    pub count: usize,
+}
+
+/// Composition-flowchart rows shared with the controller. Linux compile-shell
+/// chrome does not present the AppKit popover, but the row model is platform
+/// neutral.
+#[derive(Clone, Debug)]
+pub enum FlowchartRow {
+    Heading(String),
+    Empty(String),
+    Composition {
+        id: String,
+        name: String,
+        current: bool,
+    },
+}
+
+pub const SHAPES: [(&str, &str, &str); 5] = [
+    ("rect", "Rectangle", "rectangle"),
+    ("ellipse", "Ellipse", "ellipse"),
+    ("polygon", "Polygon", "hexagon"),
+    ("star", "Star", "star"),
+    ("line", "Line", "line"),
+];
+
+fn window_registry() -> &'static std::sync::Mutex<BTreeMap<u64, async_channel::Sender<Command>>> {
+    static REGISTRY: std::sync::OnceLock<
+        std::sync::Mutex<BTreeMap<u64, async_channel::Sender<Command>>>,
+    > = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(Default::default)
+}
 
 pub struct Host {
     menu: Entity<crate::linux::MenuBar>,
@@ -31,7 +68,7 @@ pub struct Host {
     mouse: Cell<(f32, f32)>,
     fullscreen: bool,
     active: bool,
-    tokens: Tokens,
+    pub tokens: Tokens,
     resolver: Resolver,
     keymap_revision: u64,
     next_key: u64,
@@ -40,6 +77,15 @@ pub struct Host {
     pub viewer_tiles: Rc<RefCell<Vec<Rect>>>,
     pub viewer_split: Cell<u8>,
     pub viewer_corners: Cell<[bool; 2]>,
+    /// Restored-window state owned by the shell on macOS. The Linux compile
+    /// shell keeps the same fields so restore policy compiles; launch restore
+    /// itself remains outside that non-shipping closure.
+    pub restored_project: Option<(String, bool)>,
+    pub restored_front: bool,
+    pub restored_pages: Vec<String>,
+    pub restored_name: Option<String>,
+    export_activity: Option<ExportActivity>,
+    attention: Cell<bool>,
     pub canvas_focus: Cell<bool>,
     pub keyboard_control_focus: Cell<bool>,
     pub splitter_focus: bool,
@@ -129,6 +175,12 @@ impl Host {
             viewer_tiles: Rc::default(),
             viewer_split: Cell::new(1),
             viewer_corners: Cell::new([true, true]),
+            restored_project: None,
+            restored_front: false,
+            restored_pages: Vec::new(),
+            restored_name: None,
+            export_activity: None,
+            attention: Cell::new(false),
             canvas_focus: Cell::new(false),
             keyboard_control_focus: Cell::new(false),
             splitter_focus: false,
@@ -136,8 +188,19 @@ impl Host {
     }
 
     pub(crate) fn attach_window(&mut self, window: &mut Window) {
-        self.window = Some(window.window_handle());
+        let handle = window.window_handle();
+        window_registry()
+            .lock()
+            .unwrap()
+            .insert(handle.window_id().as_u64(), self.commands.clone());
+        self.window = Some(handle);
         self.sync_window(window);
+    }
+
+    /// The GPUI handle this host owns, cloned for platform seams. Product code
+    /// must use this rather than reaching into shell storage.
+    pub fn window_handle(&self) -> Option<AnyWindowHandle> {
+        self.window.clone()
     }
 
     pub(crate) fn sync_window(&mut self, window: &mut Window) {
@@ -326,6 +389,33 @@ impl Host {
         entries.sort_by(|a, b| a.label.cmp(&b.label));
         entries.dedup_by(|a, b| a.command == b.command);
         self.context_menu(&entries, (self.frame[2] / 3.) as f32, self.toolbar_inset());
+    }
+
+    pub fn set_export_progress(&mut self, activity: Option<ExportActivity>) {
+        self.export_activity = activity;
+    }
+
+    pub fn export_progress(&self) -> Option<ExportActivity> {
+        self.export_activity
+    }
+
+    /// Marks attention-needed state. The minimal Linux chrome has no tab-strip
+    /// badge yet; the state is kept rather than reported as presented.
+    pub fn set_attention(&self, on: bool) {
+        self.attention.set(on);
+    }
+
+    pub fn attention(&self) -> bool {
+        self.attention.get()
+    }
+
+    /// No composition-flowchart popover exists in the Linux compile shell, so
+    /// there is never one to close.
+    pub fn close_flowchart(&mut self) {}
+
+    /// GPUI modal ownership is still outside the compile closure.
+    pub fn has_sheet(&self) -> bool {
+        false
     }
 
     pub fn send_command(&self, name: &str, args: Vec<serde_json::Value>) {
@@ -709,5 +799,78 @@ mod tests {
         cx.run_until_parked();
         cx.simulate_keystrokes(handle.into(), "ctrl-o ctrl-e super-e space");
         assert_eq!(commands.borrow().as_slice(), &["open", "export", "play"]);
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        if let Some(window) = &self.window {
+            window_registry()
+                .lock()
+                .unwrap()
+                .remove(&window.window_id().as_u64());
+        }
+    }
+}
+
+/// Whether the Linux shell window is present. Linux compile-shell windows have
+/// no OS tab groups, and GPUI does not expose minimization through this
+/// handle; presence is the truthful visibility information available here.
+pub fn window_shown(window: &Option<AnyWindowHandle>) -> bool {
+    window.as_ref().is_some_and(|window| {
+        window_registry()
+            .lock()
+            .unwrap()
+            .contains_key(&window.window_id().as_u64())
+    })
+}
+
+/// Live compile-shell editor window ids. They are window identities, not
+/// project session ids; restore sequencing uses only their count on Linux.
+pub fn live_window_ids() -> Vec<u64> {
+    window_registry().lock().unwrap().keys().copied().collect()
+}
+
+pub fn request_close(window: &Option<AnyWindowHandle>) {
+    let Some(window) = window else { return };
+    let sender = window_registry()
+        .lock()
+        .unwrap()
+        .get(&window.window_id().as_u64())
+        .cloned();
+    if let Some(sender) = sender {
+        let _ = sender.try_send(Command {
+            name: "closeWindow".into(),
+            args: vec![],
+            token: None,
+        });
+    }
+}
+
+static RESTORE_ARRANGING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn set_restore_arranging(arranging: bool) {
+    RESTORE_ARRANGING.store(arranging, std::sync::atomic::Ordering::Release);
+}
+pub fn restore_arranging() -> bool {
+    RESTORE_ARRANGING.load(std::sync::atomic::Ordering::Acquire)
+}
+
+static FRONT_RESTORING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub fn set_front_restoring(id: Option<u64>) {
+    FRONT_RESTORING.store(id.unwrap_or(0), std::sync::atomic::Ordering::Release);
+}
+pub fn front_restoring() -> Option<u64> {
+    Some(FRONT_RESTORING.load(std::sync::atomic::Ordering::Acquire)).filter(|id| *id != 0)
+}
+
+/// Toolbar subtitle for a document: `Saving…` while a save runs, else
+/// `Edited` when there are unsaved changes, else nothing.
+pub fn document_subtitle(edited: bool, saving: bool) -> &'static str {
+    if saving {
+        "Saving…"
+    } else if edited {
+        "Edited"
+    } else {
+        ""
     }
 }

@@ -67,7 +67,11 @@ mod native;
 #[path = "linux/host.rs"]
 mod native;
 #[cfg(target_os = "linux")]
-pub use native::{Command, Host};
+pub use native::{
+    Command, ExportActivity, FlowchartRow, Host, SHAPES, document_subtitle, front_restoring,
+    live_window_ids, request_close, restore_arranging, set_front_restoring, set_restore_arranging,
+    window_shown,
+};
 #[cfg(target_os = "macos")]
 pub mod native_control;
 #[cfg(target_os = "linux")]

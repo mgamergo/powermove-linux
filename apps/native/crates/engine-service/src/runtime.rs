@@ -583,6 +583,36 @@ pub trait ViewerRuntime: Send + Sync {
     }
     fn skim(&self, time: Option<Ticks>, input: f64) -> Result<()>;
     fn scrub(&self, time: Ticks) -> Result<()>;
+    /// Scrub with the input event's timestamp. Runtimes whose scrub path does
+    /// not measure input latency use the same ordered scrub; the timestamp is
+    /// diagnostic/policy input, not a correctness requirement.
+    fn scrub_at(&self, time: Ticks, _input: f64) -> Result<()> {
+        self.scrub(time)
+    }
+    /// Whether interactive edits may lower preview resolution. Runtimes with
+    /// no separate drag policy already apply their quality policy, so accepting
+    /// the hint is truthful.
+    fn adapt_drags(&self, _on: bool) -> Result<()> {
+        Ok(())
+    }
+    /// Enable or disable scrub audio through the transport command stream.
+    fn skim_audio(&self, on: bool) -> Result<()> {
+        self.command(TransportCommand::AudioScrub { enabled: on })
+    }
+    /// One shuttle keypress. The neutral implementation is the shared shuttle
+    /// state machine over the runtime's reported rate and ordered transport
+    /// commands; platform runtimes may override it for lower-latency pausing.
+    fn shuttle(&self, key: crate::transport::ShuttleKey, from_pause: bool) -> Result<bool> {
+        let Some(command) = crate::transport::shuttle(key, self.status().rate, from_pause) else {
+            return Ok(false);
+        };
+        self.command(command)?;
+        Ok(true)
+    }
+    /// Stamp an input time in the platform viewer trace. Runtimes without a
+    /// trace clock treat it as diagnostic only.
+    fn input_event(&self, _input: f64) {}
+
     fn quality(&self, quality: policy::Quality) -> Result<()>;
     fn set_shown(&self, shown: bool) -> Result<()>;
     fn overlays(&self, stamp: policy::Stamp, time: Ticks, geometry: OverlayGeometry) -> Result<()>;
@@ -810,6 +840,26 @@ pub mod macos_adapter {
 
         fn scrub(&self, time: Ticks) -> Result<()> {
             self.viewer.scrub(time)
+        }
+
+        fn scrub_at(&self, time: Ticks, input: f64) -> Result<()> {
+            self.viewer.scrub_at(time, input)
+        }
+
+        fn adapt_drags(&self, on: bool) -> Result<()> {
+            self.viewer.adapt_drags(on)
+        }
+
+        fn skim_audio(&self, on: bool) -> Result<()> {
+            self.viewer.skim_audio(on)
+        }
+
+        fn shuttle(&self, key: crate::transport::ShuttleKey, from_pause: bool) -> Result<bool> {
+            self.viewer.shuttle(key, from_pause)
+        }
+
+        fn input_event(&self, input: f64) {
+            self.viewer.input_event(input);
         }
 
         fn quality(&self, quality: policy::Quality) -> Result<()> {
