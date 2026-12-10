@@ -625,8 +625,10 @@ fn fake_codex_and_claude_runs_reach_tools_with_their_launch_grants() {
             evidence["callRejected"], false,
             "{provider:?} valid launch grant was rejected: {evidence}"
         );
+        // `--powermove-mcp --profile <dir>`: the run's grant travels in the
+        // tool server's environment, never in its argv.
         assert_eq!(
-            evidence["serverArgCount"], 5,
+            evidence["serverArgCount"], 3,
             "{provider:?} exact MCP argv shape"
         );
         drop(handle);
