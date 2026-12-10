@@ -171,7 +171,7 @@ pub fn real_controller_linkage() -> bool {
 pub fn remaining_prefix_boundaries() -> &'static [&'static str] {
     &[
         "extensions execution: capability-gated refusal; inert project records and consent metadata are preserved but extension install/execution is outside C26c",
-        "pro-media generation: state compiles and generation reports unavailable until M3",
+        "pro-media controller events: the shared service compiles and generates renditions, but the controller's rendition-event hook is a no-op until it joins the media refresh worker",
         "generated panels/project library/store/pages: state shells compile, while interactive mounting is blocked on store services and project-library window presentation (C26d)",
         "first-run flow: planning types compile; platform drive/presentation joins later",
         "media refresh/render cache workers: state shells compile; workers join with viewer/media chunks",

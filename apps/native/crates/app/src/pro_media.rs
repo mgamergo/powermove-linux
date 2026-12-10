@@ -2560,6 +2560,15 @@ pub(crate) fn cold_playback_bench() -> anyhow::Result<()> {
     cold_playback_bench::run()
 }
 
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+impl crate::session::Controller {
+    /// Linux has no per-folder privacy grants that keep originals out, so no
+    /// folder is ever waiting.
+    pub(crate) fn refresh_waiting_folders(&mut self, _cx: &mut gpui::Context<Self>) {
+        self.waiting_folders.clear();
+    }
+}
+
 #[cfg(target_os = "macos")]
 impl crate::session::Controller {
     /// Settings › Media, as this Mac keeps it.
