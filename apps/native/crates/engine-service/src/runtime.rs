@@ -1218,6 +1218,9 @@ pub mod linux_adapter {
         run: u64,
         rate: PlaybackRate,
         started_ticks: i64,
+        /// The media files the audio run reads: a rendition change that
+        /// re-resolves them restarts the run instead of drifting from video.
+        paths: Arc<pm_export::render::MediaPaths>,
         /// Wall-clock fallback anchor: the last position the audio clock
         /// reported (or the held pre-roll position) and when silence began.
         fallback: Option<(i64, Instant)>,
@@ -1235,6 +1238,10 @@ pub mod linux_adapter {
         end: Option<i64>,
         surface: Option<ViewerSurfaceHandle>,
         media: Option<ResolvedMedia>,
+        /// The last extraction, kept across catalog invalidations: embedded
+        /// media keeps one stable path while its table is the same, so
+        /// pro-media identification does not chase a new copy every resolve.
+        extraction: Option<Arc<linux_viewer::Media>>,
         time_ticks: i64,
         skim: Option<Ticks>,
         playback: Option<Playback>,
@@ -1477,7 +1484,7 @@ pub mod linux_adapter {
 
         fn resolve_media(&self) -> Result<ResolvedMedia> {
             loop {
-                let (snapshot, table, catalog, mode, cached) = {
+                let (snapshot, table, catalog, mode, cached, extraction) = {
                     let state = self.state.lock().unwrap();
                     (
                         state.snapshot.clone(),
@@ -1485,6 +1492,7 @@ pub mod linux_adapter {
                         state.catalog.clone(),
                         state.media_mode,
                         Self::cached_media(&state),
+                        state.extraction.clone(),
                     )
                 };
                 if let Some(media) = cached {
@@ -1494,8 +1502,13 @@ pub mod linux_adapter {
                 // Extraction and relinking can copy large embedded media. Do it
                 // outside the state lock so status, seeks and replacement stay
                 // responsive, then install the result only for the publication
-                // it was resolved from.
-                let viewer = Arc::new(linux_viewer::Media::resolve(&snapshot, table)?);
+                // it was resolved from. The extraction itself depends only on
+                // the media table: a catalog change reuses it, keeping every
+                // extracted file at the path identification already hashed.
+                let viewer = match extraction.filter(|media| media.matches(&table)) {
+                    Some(media) => media,
+                    None => Arc::new(linux_viewer::Media::resolve(&snapshot, table)?),
+                };
                 let catalog_paths = Self::catalog_paths(&catalog, mode);
                 let merged = Self::merge_media_paths(&catalog, &catalog_paths, &viewer.paths);
                 let paths = Arc::new(merged);
@@ -1516,6 +1529,7 @@ pub mod linux_adapter {
                         .as_ref()
                         .is_some_and(|viewer| viewer.matches(&state.table))
                 {
+                    state.extraction = resolved.viewer.clone();
                     state.media = Some(resolved.clone());
                     return Ok(resolved);
                 }
@@ -1768,6 +1782,7 @@ pub mod linux_adapter {
                             run,
                             rate,
                             started_ticks: state.time_ticks,
+                            paths: media.paths.clone(),
                             fallback: None,
                         });
                         self.activity.start();
@@ -1882,6 +1897,7 @@ pub mod linux_adapter {
                 end: request.end,
                 surface: request.surface,
                 media: None,
+                extraction: None,
                 time_ticks: 0,
                 skim: None,
                 playback: None,
@@ -1985,14 +2001,75 @@ pub mod linux_adapter {
         }
 
         fn media(&self, media: MediaCatalog) -> Result<()> {
-            let mut state = self.inner.state.lock().unwrap();
-            ensure!(!state.retired, "viewer runtime is retired");
-            state.catalog = media;
-            state.media = None;
-            Inner::bump(&mut state);
-            drop(state);
-            self.inner.notify();
-            Ok(())
+            for _ in 0..8 {
+                let (snapshot, playback, loop_range) = {
+                    let mut state = self.inner.state.lock().unwrap();
+                    ensure!(!state.retired, "viewer runtime is retired");
+                    if state.catalog == media {
+                        return Ok(());
+                    }
+                    state.catalog = media.clone();
+                    state.media = None;
+                    Inner::bump(&mut state);
+                    (
+                        state.snapshot.clone(),
+                        state.playback.clone(),
+                        state.loop_range,
+                    )
+                };
+                self.inner.notify();
+                let Some(playback) = playback else {
+                    return Ok(());
+                };
+                // The frame path re-resolves from the new catalog on its own;
+                // the audio run does not. When the rendition change picks
+                // different files it is restarted at the run's position, as a
+                // media mode change is. Files that did not change keep their
+                // run: a finished proxy of another clip is never audible.
+                let resolved = self.inner.resolve_media()?;
+                if resolved.paths.paths == playback.paths.paths {
+                    return Ok(());
+                }
+                let mut state = self.inner.state.lock().unwrap();
+                if state.catalog != media
+                    || state.snapshot.doc_id != snapshot.doc_id
+                    || state.snapshot.revision != snapshot.revision
+                {
+                    drop(state);
+                    continue;
+                }
+                if state
+                    .playback
+                    .as_ref()
+                    .is_some_and(|now| now.run == playback.run)
+                {
+                    Inner::refresh_time(&mut state, &self.inner.audio, &self.inner.activity);
+                    if let Some(now) = state.playback.clone() {
+                        self.inner.pause_locked(&mut state);
+                        let time = Ticks::new(state.time_ticks).unwrap_or(Ticks::ZERO);
+                        let run = self.inner.audio.play(
+                            state.snapshot.clone(),
+                            resolved.audio,
+                            time,
+                            now.rate,
+                            loop_range.map(|range| (range.start, range.end)),
+                        );
+                        state.playback = Some(Playback {
+                            run,
+                            rate: now.rate,
+                            started_ticks: state.time_ticks,
+                            paths: resolved.paths.clone(),
+                            fallback: None,
+                        });
+                        self.inner.activity.start();
+                        Inner::bump(&mut state);
+                    }
+                }
+                drop(state);
+                self.inner.notify();
+                return Ok(());
+            }
+            bail!("viewer media changed while applying its catalog")
         }
 
         fn media_mode(&self, mode: MediaMode) -> Result<()> {
@@ -2043,6 +2120,7 @@ pub mod linux_adapter {
                         run,
                         rate: playback.rate,
                         started_ticks: state.time_ticks,
+                        paths: media.paths.clone(),
                         fallback: None,
                     });
                     self.inner.activity.start();
@@ -2667,6 +2745,38 @@ pub mod linux_adapter {
                 catalog.viewer_paths(MediaMode::ProxyPreferred)["a"],
                 std::path::PathBuf::from("optimized.mov"),
                 "Proxy Preferred falls back through optimized media to the original"
+            );
+        }
+
+        #[test]
+        fn embedded_extraction_reuse_follows_media_entry_identity() {
+            // resolve_media reuses its extraction only while the media table
+            // shares entry storage, so identification always hashes a stable
+            // path instead of looping on fresh temporary files.
+            use pm_kernel::project_io::{MediaEntry, MediaSource, MediaTable};
+            let entry = |length: u64| MediaEntry {
+                id: "e".into(),
+                media_type: "video/mp4".into(),
+                revision: "r".into(),
+                source: MediaSource::File {
+                    path: "media.mov".into(),
+                    length,
+                    sha256: None,
+                },
+            };
+            let table = MediaTable::default();
+            let mut with_media = table.clone();
+            with_media.insert(entry(10));
+            let cloned = with_media.clone();
+            assert!(
+                with_media.shares_entries_with(&cloned),
+                "a clone shares entry storage: the extraction is reused"
+            );
+            let mut edited = with_media.clone();
+            edited.insert(entry(11));
+            assert!(
+                !with_media.shares_entries_with(&edited),
+                "any entry change replaces the storage: the extraction is redone"
             );
         }
 
