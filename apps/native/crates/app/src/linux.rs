@@ -35,7 +35,6 @@ mod workspace;
 use crate::gizmo::text::TextEditTicket;
 use crate::notes_panel::{NotesFlushOutcome, NotesPanelController};
 use crate::platform::{PickKind, PlatformIo, WindowRef};
-use crate::scopes_panel::ScopesPanelController;
 use crate::seams::extensions::{ExtensionCapabilityGate, LinuxExtensionCapability};
 use crate::seams::modal::ModalHost;
 use crate::seams::sheet::{SheetEvent, SheetHost, SizeEditDecision, size_edit_decision};
@@ -3646,6 +3645,21 @@ impl Editor {
                                         editor.picture = Some(texture);
                                         editor.preview_error = presented.failure.clone();
                                         editor.viewer.validated_frame = Some(presented.clone());
+                                        // Scope analysis waits for this
+                                        // acceptance: frames a seek or edit
+                                        // discards are never read back. The
+                                        // submit itself encodes on the GPU
+                                        // queue, so it stays off the UI thread.
+                                        let scope_runtime = runtime.clone();
+                                        let scope_frame =
+                                            (draw.frame.time, draw.frame.size);
+                                        cx.background_spawn(async move {
+                                            let _ = scope_runtime.scopes_presented(
+                                                scope_frame.0,
+                                                scope_frame.1,
+                                            );
+                                        })
+                                        .detach();
                                         if editor.viewer.presented_scale != presented.quality_scale
                                         {
                                             editor.viewer.presented_scale =

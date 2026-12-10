@@ -587,6 +587,14 @@ pub trait ViewerRuntime: Send + Sync {
         bail!("scope analysis is unsupported by this viewer runtime")
     }
 
+    /// Tells a caller-driven runtime the editor accepted the drawn frame for
+    /// this time and size, so scope analysis may read it back. Frames the
+    /// editor discards never reach analysis. The default is a truthful no-op:
+    /// runtimes without deferred scope analysis have nothing to submit.
+    fn scopes_presented(&self, _time: Ticks, _size: (u32, u32)) -> Result<()> {
+        Ok(())
+    }
+
     /// Read back one settled composition frame. The default truthfully
     /// refuses; `ViewerCapabilities::settled_frame_capture` is true only on
     /// runtimes implementing this contract.
@@ -1170,14 +1178,33 @@ pub mod linux_adapter {
         view: Option<crate::color::HdrView>,
     }
 
+    /// A drawn composition frame held for scope analysis until the editor
+    /// accepts it. Draws the editor discards (a seek or edit racing the draw)
+    /// are never read back: only acceptance submits analysis.
+    struct PendingScopeFrame {
+        time: Ticks,
+        size: (u32, u32),
+        texture: Arc<wgpu::Texture>,
+        config: pm_render::scopes::ScopeConfig,
+        frames: async_channel::Sender<crate::ScopeResult>,
+    }
+
+    /// The scope request, its analysis tap and the frame awaiting acceptance
+    /// move together under one lock: a settings change or a scheduled flush
+    /// can never observe a tap state the request has already left behind.
+    struct ScopeState {
+        request: Option<ScopeTap>,
+        tap: Option<(u64, crate::scopes::Tap)>,
+        pending: Option<PendingScopeFrame>,
+    }
+
     struct Inner {
         id: ViewerId,
         state: Mutex<State>,
         preview: Mutex<Option<(u64, linux_viewer::Preview)>>,
         capture: Mutex<Option<(u64, linux_viewer::Preview)>>,
         quality_measure: Mutex<linux_viewer::PlaybackQuality>,
-        scope_request: Mutex<Option<ScopeTap>>,
-        scope_tap: Mutex<Option<(u64, crate::scopes::Tap)>>,
+        scope: Mutex<ScopeState>,
         scope_hdr: Mutex<Option<ScopeHdr>>,
         scope_flush_scheduled: AtomicBool,
         gpu: Arc<Mutex<(u64, Option<(wgpu::Device, wgpu::Queue)>)>>,
@@ -1373,7 +1400,7 @@ pub mod linux_adapter {
         }
 
         fn scope_request(&self) -> Option<ScopeTap> {
-            self.scope_request.lock().unwrap().clone()
+            self.scope.lock().unwrap().request.clone()
         }
 
         /// The project's HDR view for Output scopes. Probing every presented
@@ -1409,45 +1436,90 @@ pub mod linux_adapter {
         }
 
         fn set_scopes(&self, tap: Option<ScopeTap>) {
-            *self.scope_request.lock().unwrap() = tap;
-            let current = self.scope_request();
-            if let Some((_, tap)) = self.scope_tap.lock().unwrap().as_mut() {
+            let mut scope = self.scope.lock().unwrap();
+            scope.request = tap;
+            scope.pending = None;
+            let current = scope.request.clone();
+            if let Some((_, tap)) = scope.tap.as_mut() {
                 tap.retain(current.as_ref());
                 tap.reset();
             }
         }
 
-        /// Records analysis for the floating-point frame the presentation
-        /// pass composited. Encoding happens here, before later frames can be
-        /// submitted on the same queue; only the map wait moves to the scope worker.
-        fn frame_scopes(
+        /// Holds the floating-point frame a draw composited for analysis. The
+        /// readback itself waits for the editor to accept the frame: a draw a
+        /// seek or edit discards never reaches the scopes. Holds are validated
+        /// under the scope lock, so a pending frame always matches the request
+        /// that `set_scopes` atomically clears with it.
+        fn hold_scope_frame(
+            &self,
+            time: Ticks,
+            size: (u32, u32),
+            texture: Arc<wgpu::Texture>,
+            config: pm_render::scopes::ScopeConfig,
+            frames: async_channel::Sender<crate::ScopeResult>,
+        ) {
+            let mut scope = self.scope.lock().unwrap();
+            let wanted = scope
+                .request
+                .as_ref()
+                .is_some_and(|(current_config, current_frames)| {
+                    crate::scopes::same_settings(*current_config, config)
+                        && current_frames.same_channel(&frames)
+                });
+            if wanted {
+                scope.pending = Some(PendingScopeFrame {
+                    time,
+                    size,
+                    texture,
+                    config,
+                    frames,
+                });
+            }
+        }
+
+        /// Records analysis for the frame the editor accepted. Encoding
+        /// happens here, before later frames can be submitted on the same
+        /// queue; only the map wait moves to the scope worker. A newer draw
+        /// replaces the pending frame, so a late acceptance for a stale frame
+        /// analyzes nothing.
+        fn present_scope_frame(
             self: &Arc<Self>,
             generation: u64,
             device: &wgpu::Device,
             queue: &wgpu::Queue,
-            texture: &Arc<wgpu::Texture>,
-            config: pm_render::scopes::ScopeConfig,
-            frames: &async_channel::Sender<crate::ScopeResult>,
+            time: Ticks,
+            size: (u32, u32),
         ) {
-            let current = self.scope_request();
-            let wanted = current
-                .as_ref()
-                .is_some_and(|(current_config, current_frames)| {
-                    crate::scopes::same_settings(*current_config, config)
-                        && current_frames.same_channel(frames)
-                });
-            if !wanted {
-                return;
-            }
             let wait = {
-                let mut taps = self.scope_tap.lock().unwrap();
-                if taps.as_ref().is_none_or(|(used, _)| *used != generation) {
-                    *taps = Some((generation, crate::scopes::Tap::new(device.clone())));
+                let mut scope = self.scope.lock().unwrap();
+                let accepted = scope
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.time == time && pending.size == size);
+                if !accepted {
+                    return;
                 }
-                let Some((_, tap)) = taps.as_mut() else {
+                let Some(pending) = scope.pending.take() else {
                     return;
                 };
-                tap.frame_texture(device, queue, texture, config, frames)
+                if scope
+                    .tap
+                    .as_ref()
+                    .is_none_or(|(used, _)| *used != generation)
+                {
+                    scope.tap = Some((generation, crate::scopes::Tap::new(device.clone())));
+                }
+                let Some((_, tap)) = scope.tap.as_mut() else {
+                    return;
+                };
+                tap.frame_texture(
+                    device,
+                    queue,
+                    &pending.texture,
+                    pending.config,
+                    &pending.frames,
+                )
             };
             if let Some(wait) = wait {
                 self.schedule_scope_flush(wait);
@@ -1464,14 +1536,18 @@ pub mod linux_adapter {
                 };
                 (gpu.0, device, queue)
             };
-            let current = self.scope_request();
             let wait = {
-                let mut taps = self.scope_tap.lock().unwrap();
-                if taps.as_ref().is_some_and(|(used, _)| *used != generation) {
-                    *taps = None;
+                let mut scope = self.scope.lock().unwrap();
+                if scope
+                    .tap
+                    .as_ref()
+                    .is_some_and(|(used, _)| *used != generation)
+                {
+                    scope.tap = None;
                     return;
                 }
-                let Some((_, tap)) = taps.as_mut() else {
+                let current = scope.request.clone();
+                let Some((_, tap)) = scope.tap.as_mut() else {
                     return;
                 };
                 tap.retain(current.as_ref());
@@ -1672,8 +1748,11 @@ pub mod linux_adapter {
                 quality_measure: Mutex::new(linux_viewer::PlaybackQuality::new(
                     policy::Quality::Auto,
                 )),
-                scope_request: Mutex::new(None),
-                scope_tap: Mutex::new(None),
+                scope: Mutex::new(ScopeState {
+                    request: None,
+                    tap: None,
+                    pending: None,
+                }),
                 scope_hdr: Mutex::new(None),
                 scope_flush_scheduled: AtomicBool::new(false),
                 gpu,
@@ -1850,6 +1929,21 @@ pub mod linux_adapter {
         fn scopes(&self, tap: Option<ScopeTap>) -> Result<()> {
             self.inner.live()?;
             self.inner.set_scopes(tap);
+            Ok(())
+        }
+
+        fn scopes_presented(&self, time: Ticks, size: (u32, u32)) -> Result<()> {
+            self.inner.live()?;
+            let (generation, device, queue) = {
+                let gpu = self.inner.gpu.lock().unwrap();
+                let (device, queue) = gpu
+                    .1
+                    .clone()
+                    .context("viewer runtime has no GPU surface device")?;
+                (gpu.0, device, queue)
+            };
+            self.inner
+                .present_scope_frame(generation, &device, &queue, time, size);
             Ok(())
         }
 
@@ -2067,13 +2161,12 @@ pub mod linux_adapter {
                             )
                         });
                 }
-                self.inner.frame_scopes(
-                    generation,
-                    &device,
-                    &queue,
-                    &preview_frame.source,
+                self.inner.hold_scope_frame(
+                    Ticks::new(time).unwrap_or(Ticks::ZERO),
+                    request.presentation_size.into(),
+                    preview_frame.source.clone(),
                     config,
-                    &frames,
+                    frames,
                 );
             }
             let cost = preview_frame.cost;
@@ -2253,7 +2346,7 @@ pub mod linux_adapter {
             panic!("scope analysis did not arrive");
         }
 
-        fn scope_draw(runtime: &Arc<LinuxViewerRuntime>) {
+        fn scope_draw(runtime: &Arc<LinuxViewerRuntime>) -> ViewerFrame {
             runtime
                 .draw(ViewerDrawRequest {
                     snapshot: None,
@@ -2261,7 +2354,14 @@ pub mod linux_adapter {
                     channels: crate::Channels::Rgb,
                     scrubbing: false,
                 })
-                .unwrap();
+                .unwrap()
+                .frame
+        }
+
+        /// The editor's half of the scope contract: analysis is submitted only
+        /// for a frame presentation accepted.
+        fn accept_scope_draw(runtime: &Arc<LinuxViewerRuntime>, frame: &ViewerFrame) {
+            runtime.scopes_presented(frame.time, frame.size).unwrap();
         }
 
         fn write_png(path: &std::path::Path, width: u32, height: u32, pixels: &[[u8; 4]]) {
@@ -2294,7 +2394,7 @@ pub mod linux_adapter {
             };
             let (frames, inbox) = async_channel::bounded(1);
             runtime.scopes(Some((config, frames))).unwrap();
-            scope_draw(&runtime);
+            accept_scope_draw(&runtime, &scope_draw(&runtime));
             receive_scope(&inbox)
         }
 
@@ -2496,7 +2596,7 @@ pub mod linux_adapter {
             };
             let (frames, inbox) = async_channel::bounded(1);
             runtime.scopes(Some((config, frames))).unwrap();
-            scope_draw(&runtime);
+            accept_scope_draw(&runtime, &scope_draw(&runtime));
             let frame = receive_scope(&inbox);
 
             assert_eq!(frame.pixels, 256);
@@ -2558,7 +2658,7 @@ pub mod linux_adapter {
             };
             let (frames, inbox) = async_channel::bounded(1);
             runtime.scopes(Some((config, frames))).unwrap();
-            scope_draw(&runtime);
+            accept_scope_draw(&runtime, &scope_draw(&runtime));
             let frame = receive_scope(&inbox);
 
             assert_eq!(
@@ -2588,6 +2688,50 @@ pub mod linux_adapter {
         }
 
         #[test]
+        fn linux_scopes_ignore_drawn_frames_the_editor_never_accepted() {
+            let host = host();
+            let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
+            let (_id, runtime) = host.open(request(solid_snapshot()), &feed).unwrap();
+            let config = pm_render::scopes::ScopeConfig {
+                columns: 16,
+                levels: 64,
+                vector_bins: 64,
+                ..pm_render::scopes::ScopeConfig::PANEL
+            };
+            let (frames, inbox) = async_channel::bounded(1);
+            runtime.scopes(Some((config, frames))).unwrap();
+
+            // A seek or edit can discard a finished draw. Without acceptance
+            // no readback happens, however long the scope worker is given.
+            scope_draw(&runtime);
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(
+                inbox.try_recv().is_err(),
+                "a scope result arrived for a frame the editor never accepted"
+            );
+
+            // A late acceptance naming a stale frame analyzes nothing either:
+            // the newer draw has already replaced what the runtime holds.
+            let stale = scope_draw(&runtime);
+            runtime
+                .command(TransportCommand::Step { frames: 1 })
+                .unwrap();
+            scope_draw(&runtime);
+            runtime.scopes_presented(stale.time, stale.size).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(
+                inbox.try_recv().is_err(),
+                "a scope result arrived for a stale frame a newer draw replaced"
+            );
+
+            // Accepting the frame presentation actually accepted analyzes it.
+            let frame = scope_draw(&runtime);
+            accept_scope_draw(&runtime, &frame);
+            assert_eq!(receive_scope(&inbox).pixels, 256);
+            std::thread::sleep(Duration::from_secs(2));
+        }
+
+        #[test]
         fn removing_the_linux_scope_tap_stops_analysis_and_readback() {
             let host = host();
             let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
@@ -2600,14 +2744,14 @@ pub mod linux_adapter {
             };
             let (frames, inbox) = async_channel::bounded(1);
             runtime.scopes(Some((config, frames))).unwrap();
-            scope_draw(&runtime);
+            accept_scope_draw(&runtime, &scope_draw(&runtime));
             receive_scope(&inbox);
 
             runtime.scopes(None).unwrap();
             // Move past the analysis throttle first: any frame now would be a
             // fresh readback rather than merely the previous frame's flush.
             std::thread::sleep(Duration::from_millis(200));
-            scope_draw(&runtime);
+            accept_scope_draw(&runtime, &scope_draw(&runtime));
             for _ in 0..20 {
                 assert!(
                     inbox.try_recv().is_err(),
