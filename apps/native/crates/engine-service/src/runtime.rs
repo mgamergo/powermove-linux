@@ -470,6 +470,8 @@ pub struct ViewerStatus {
     pub starting: bool,
     pub audio_fallback: bool,
     pub effective_quality: f64,
+    /// Frames accepted for presentation by this runtime.
+    pub presented: u64,
     pub error: Option<String>,
 }
 
@@ -484,6 +486,7 @@ impl Default for ViewerStatus {
             starting: false,
             audio_fallback: false,
             effective_quality: 1.,
+            presented: 0,
             error: None,
         }
     }
@@ -835,6 +838,7 @@ pub mod macos_adapter {
                 starting: self.viewer.running() && !playing,
                 audio_fallback: status.audio_fallback,
                 effective_quality: status.effective_quality,
+                presented: status.presented,
                 error: status.error,
                 ..Default::default()
             }
@@ -1158,6 +1162,7 @@ pub mod linux_adapter {
         retired: bool,
         command_sequence: u64,
         applied_sequence: u64,
+        presented: u64,
         error: Option<String>,
     }
 
@@ -1699,6 +1704,7 @@ pub mod linux_adapter {
                 audio_fallback: playing
                     && matches!(audio_time, Some(linux_audio::AudioTime::Unavailable)),
                 effective_quality,
+                presented: state.presented,
                 error: state.error.clone(),
             }
         }
@@ -1738,6 +1744,7 @@ pub mod linux_adapter {
                 retired: false,
                 command_sequence: 0,
                 applied_sequence: 0,
+                presented: 0,
                 error: None,
             };
             let inner = Arc::new(Inner {
@@ -2198,9 +2205,12 @@ pub mod linux_adapter {
                 quality_scale,
                 failure,
             };
-            if let Some(surface) = &self.inner.state.lock().unwrap().surface {
+            let mut state = self.inner.state.lock().unwrap();
+            if let Some(surface) = &state.surface {
                 surface.enqueue_present(frame.clone());
+                state.presented = state.presented.saturating_add(1);
             }
+            drop(state);
             Ok(ViewerDraw {
                 frame,
                 media: Some(ViewerMedia::owned(media.owner, media.paths)),
@@ -2497,8 +2507,11 @@ pub mod linux_adapter {
 
             let host = host();
             let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
-            let (_id, runtime) = host.open(request(snapshot()), &feed).unwrap();
+            let mut opening = request(snapshot());
+            opening.surface = Some(Arc::new(NullViewerSurface));
+            let (_id, runtime) = host.open(opening, &feed).unwrap();
             let initial = runtime.status();
+            assert_eq!(initial.presented, 0);
             assert_eq!(initial.command_sequence, initial.applied_sequence);
 
             runtime
@@ -2541,6 +2554,7 @@ pub mod linux_adapter {
             assert!(drawn.frame.texture.get::<wgpu::Texture>().is_some());
             assert_eq!(drawn.frame.size, (16, 16));
             assert!(drawn.frame.failure.is_none());
+            assert_eq!(runtime.status().presented, 1);
             // NVIDIA's Vulkan driver compiles pipelines on its own worker even
             // after the queue is idle; tearing the device down while that worker
             // is still finishing crashes the driver, not the runtime. Let the

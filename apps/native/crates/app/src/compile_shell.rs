@@ -144,21 +144,21 @@ pub fn real_controller_linkage() -> bool {
         save as usize,
         close as usize,
         bridge as usize,
-        Controller::checked_commands as usize,
-        Controller::unavailable_commands as usize,
-        Controller::transport as usize,
-        Controller::running as usize,
-        Controller::seek as usize,
-        Controller::apply_viewer_options as usize,
-        Controller::rebuild_popout_viewer as usize,
-        Controller::viewer_action as usize,
-        Controller::request_close as usize,
-        Controller::shell_window_id as usize,
-        Controller::tick_builtins as usize,
-        Controller::update_builtins as usize,
-        Controller::drain_builtins as usize,
-        Controller::step_zoom as usize,
-        workspace_panel as usize,
+        Controller::checked_commands as *const () as usize,
+        Controller::unavailable_commands as *const () as usize,
+        Controller::transport as *const () as usize,
+        Controller::running as *const () as usize,
+        Controller::seek as *const () as usize,
+        Controller::apply_viewer_options as *const () as usize,
+        Controller::rebuild_popout_viewer as *const () as usize,
+        Controller::viewer_action as *const () as usize,
+        Controller::request_close as *const () as usize,
+        Controller::shell_window_id as *const () as usize,
+        Controller::tick_builtins as *const () as usize,
+        Controller::update_builtins as *const () as usize,
+        Controller::drain_builtins as *const () as usize,
+        Controller::step_zoom as *const () as usize,
+        workspace_panel as *const () as usize,
     ];
     std::hint::black_box(addresses)
         .into_iter()
@@ -171,12 +171,9 @@ pub fn real_controller_linkage() -> bool {
 pub fn remaining_prefix_boundaries() -> &'static [&'static str] {
     &[
         "session macOS product impl blocks: the large impl at session.rs remains macOS-gated because it still calls product methods outside this closure (extension hosting, media workers, home/pages/store, pro-media, raster/gizmo layers and save/open dialogs)",
-        "session cross-window waiting: tell_front_waiting stays macOS-only because linux_compile::entry has no Entries registry/editors() and Controller::note is still product-shell behavior",
-        "session playback status: ViewerRuntime::ViewerStatus has no presented-frame counter, so Linux status_trailing reports format facts without measured preview fps",
         "builtins panel views: builtins_linux::Host now runs pm-builtins and drains publications/requests, but lacks timeline/views/gizmos/native panel mounting and defers zoom placement writes",
         "extensions execution: capability-gated refusal, inert project records preserved",
         "pro-media generation: state compiles, generation reports unimplemented until M3",
-        "viewer/popout presentation: Bridge mounts main viewer/workspace surfaces, but popout window creation/retargeting is blocked on a controller-owned GPUI window rather than linux::popout's Editor owner",
         "generated panels/project library/store/pages: linux_compile state shells remain; real modules are blocked on store_window::Services, v4_native, generated_panel host functions and project-library windows",
         "first-run flow: planning types compile, platform drive/presentation joins later",
         "media refresh/render cache workers: state shells only, workers join with viewer/media chunks",
@@ -681,6 +678,9 @@ mod tests {
             .unwrap()
         });
         cx.run_until_parked();
+        cx.update(|cx| {
+            crate::entry::register(entity_slot.borrow().as_ref().unwrap(), window.into(), cx);
+        });
         RealControllerFixture {
             entity: entity_slot.borrow().clone().unwrap(),
             integration: integration_slot.borrow().clone().unwrap(),
@@ -1015,8 +1015,6 @@ mod tests {
         assert!(cx.update(|cx| fixture.entity.read(cx).session.is_none()));
     }
 
-
-
     fn open_transport_fixture(cx: &mut TestAppContext, name: &str) -> RealControllerFixture {
         let fixture = real_controller_fixture(cx);
         let path = fixture.profile.join(format!("{name}.pmv"));
@@ -1034,25 +1032,48 @@ mod tests {
 
     #[gpui::test]
     fn transport_play_pause_and_seek_reach_the_real_viewer_runtime(cx: &mut TestAppContext) {
-        use pm_protocol::{clock::TransportCommand, common::PlaybackRate};
         let fixture = open_transport_fixture(cx, "compile-shell-transport");
         assert!(cx.update(|cx| fixture.entity.read(cx).viewer.is_some()));
 
-        fixture.entity.update(cx, |controller, _| {
-            controller.transport(TransportCommand::Play {
-                rate: PlaybackRate::NORMAL,
-            });
-        });
+        fn send(
+            fixture: &RealControllerFixture,
+            cx: &mut TestAppContext,
+            name: &str,
+            args: Vec<serde_json::Value>,
+        ) -> bool {
+            let integration = fixture.integration.clone();
+            fixture
+                .window
+                .update(cx, |_, window, cx| {
+                    integration.command(
+                        &Command {
+                            name: name.into(),
+                            args,
+                            token: None,
+                        },
+                        window,
+                        cx,
+                    )
+                })
+                .unwrap()
+        }
+        assert!(send(&fixture, cx, "play", vec![]));
         assert!(cx.update(|cx| fixture.entity.read(cx).running()));
         assert!(cx.update(|cx| fixture.entity.read(cx).playing()));
 
-        fixture.entity.update(cx, |controller, _| controller.seek(1.25));
-        let time = cx.update(|cx| fixture.entity.read(cx).time());
-        assert!((time - 1.25).abs() < 0.002, "seek landed at {time}");
-
-        fixture.entity.update(cx, |controller, _| {
-            controller.transport(TransportCommand::Pause)
+        assert!(send(&fixture, cx, "transport.seek", vec![serde_json::json!(1.25)]));
+        let (time, rate) = cx.update(|cx| {
+            let controller = fixture.entity.read(cx);
+            (controller.time(), controller.rate)
         });
+        let expected = crate::session::frame_start_at(rate, 1.25).unwrap() as f64
+            / pm_protocol::common::TICKS_PER_SECOND as f64;
+        assert!(
+            (time - expected).abs() < 0.0001,
+            "seek landed at {time}, not frame start {expected}"
+        );
+
+        assert!(send(&fixture, cx, "play", vec![]));
         assert!(!cx.update(|cx| fixture.entity.read(cx).running()));
         let project = cx.update(|cx| {
             fixture.entity.read(cx).session.clone().unwrap().project
@@ -1172,6 +1193,119 @@ mod tests {
             fixture.entity.read(cx).session.clone().unwrap().project
         });
         assert!(fixture.kernel.published(&project).is_some());
+    }
+
+    #[gpui::test]
+    fn the_entry_registry_finds_controller_windows(cx: &mut TestAppContext) {
+        let fixture = real_controller_fixture(cx);
+        let window_id = cx.update(|cx| fixture.window.window_id().as_u64());
+        let found = cx.update(|cx| crate::entry::editor(window_id, cx));
+        assert!(found.is_some_and(|found| found == fixture.entity));
+        let editors = cx.update(|cx| crate::entry::editors(cx));
+        assert!(editors.contains(&fixture.entity));
+        let windows = cx.update(|cx| crate::entry::editor_windows(cx));
+        assert!(
+            windows
+                .iter()
+                .any(|(editor, window)| *editor == fixture.entity
+                    && window.window_id().as_u64() == window_id)
+        );
+    }
+
+    #[gpui::test]
+    fn a_waiting_note_reaches_the_front_registered_controller(cx: &mut TestAppContext) {
+        let front = real_controller_fixture(cx);
+        let asking = real_controller_fixture(cx);
+        front
+            .window
+            .update(cx, |_, window, _| window.activate())
+            .unwrap();
+        cx.run_until_parked();
+        let asking_id = cx.update(|cx| asking.entity.entity_id());
+        cx.update(|cx| crate::session::tell_front_waiting(asking_id, "Paper", cx));
+        cx.run_until_parked();
+        let front_message = cx.update(|cx| front.entity.read(cx).message.clone());
+        let asking_message = cx.update(|cx| asking.entity.read(cx).message.clone());
+        assert_eq!(front_message, crate::session::waiting_note("Paper"));
+        assert_ne!(asking_message, front_message);
+    }
+
+    #[gpui::test]
+    fn popout_creation_and_retargeting_are_controller_owned(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "compile-shell-popout");
+        fixture.entity.update(cx, |controller, cx| {
+            controller.viewer_action(crate::viewer2::Action::Popout, cx);
+        });
+        cx.run_until_parked();
+        let popout_surface = cx.update(|cx| {
+            fixture
+                .entity
+                .read(cx)
+                .popout
+                .as_ref()
+                .map(|popout| popout.surface.clone())
+        });
+        let Some(popout_surface) = popout_surface else {
+            panic!("popout did not open");
+        };
+
+        let frame = pm_engine_service::runtime::ViewerFrame {
+            time: pm_protocol::common::Ticks::new(30).unwrap(),
+            size: (16, 9),
+            texture: pm_engine_service::runtime::ViewerTexture::new(17_u32),
+            mastering: pm_engine_service::color::Mastering::LinearP3,
+            cost_ms: 1.,
+            gpu_ms: 1.,
+            quality_scale: 1.,
+            failure: None,
+        };
+        cx.update(|cx| {
+            let controller = fixture.entity.read(cx);
+            let handle = crate::viewer2::surface_contract(&controller.viewer_surface_fanout);
+            pm_engine_service::runtime::ViewerFrameSink::enqueue_present(&*handle, frame);
+        });
+        assert!(
+            popout_surface
+                .presented_texture::<u32>(pm_protocol::common::Ticks::new(30).unwrap(), (16, 9))
+                .is_some(),
+            "the replacement-safe fanout did not retarget the popout surface"
+        );
+
+        fixture.entity.update(cx, |controller, cx| {
+            controller.viewer_action(crate::viewer2::Action::Popout, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.update(|cx| fixture.entity.read(cx).popout.is_none()));
+        assert!(
+            popout_surface
+                .presented_texture::<u32>(pm_protocol::common::Ticks::new(30).unwrap(), (16, 9))
+                .is_none(),
+            "closing the popout closes its surface before window removal"
+        );
+    }
+
+    #[gpui::test]
+    fn playing_status_reports_measured_preview_state(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "compile-shell-status-playback");
+        let integration = fixture.integration.clone();
+        fixture
+            .window
+            .update(cx, |_, window, cx| {
+                assert!(integration.command(
+                    &Command {
+                        name: "play".into(),
+                        args: vec![],
+                        token: None,
+                    },
+                    window,
+                    cx,
+                ));
+                let trailing = integration.status_trailing(cx);
+                assert!(trailing.starts_with("Measuring FPS…"), "{trailing}");
+                assert!(trailing.contains("1920×1080 · "), "{trailing}");
+                assert!(trailing.ends_with("fps"), "{trailing}");
+            })
+            .unwrap();
     }
 
     #[gpui::test]

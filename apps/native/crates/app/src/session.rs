@@ -698,7 +698,8 @@ impl pm_shell::integration::Integration for Bridge {
     }
     #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
     fn command(&self, cmd: &ShellCommand, _w: &mut Window, cx: &mut App) -> bool {
-        self.0.update(cx, |v, cx| v.surface_command(&cmd.name, cx))
+        self.0
+            .update(cx, |v, cx| v.surface_command(&cmd.name, &cmd.args, cx))
     }
     fn checked(&self, cx: &App) -> std::collections::BTreeSet<String> {
         self.0.read(cx).checked_commands(cx)
@@ -1141,7 +1142,14 @@ impl pm_shell::integration::Integration for Bridge {
         if c.published.is_none() {
             return String::new();
         }
-        panels::format_facts(c.dimensions, c.rate.to_f64())
+        let presented = c.viewer.as_ref().map_or(0, |v| v.status().presented);
+        let playback = c
+            .frame_facts
+            .playback_state(c.playing(), presented, std::time::Instant::now());
+        format!(
+            "{playback} · {}",
+            panels::format_facts(c.dimensions, c.rate.to_f64())
+        )
     }
     #[cfg(target_os = "macos")]
     fn status_alert(&self, cx: &App) -> String {
@@ -1339,17 +1347,20 @@ mod first_save_tests {
     }
 }
 /// A background project has a question: the editor in front says so once.
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "linux-compile-shell")
+))]
 pub(crate) fn tell_front_waiting(asking: gpui::EntityId, name: &str, cx: &mut App) {
     let shown = crate::entry::editors(cx)
         .into_iter()
-        .find(|c| c.entity_id() != asking && c.read(cx).host.borrow().window.isKeyWindow());
+        .find(|c| c.entity_id() != asking && c.read(cx).host.borrow().is_key());
     if let Some(front) = shown {
         let text = waiting_note(name);
         front.update(cx, |v, cx| v.note(text, cx));
     }
 }
-fn waiting_note(name: &str) -> String {
+pub(crate) fn waiting_note(name: &str) -> String {
     format!("“{name}” is waiting for an answer. Switch to the project to respond.")
 }
 /// Whether `text` is a program's error value rather than a sentence: a type
@@ -6323,6 +6334,26 @@ impl Controller {
 
 #[cfg(target_os = "linux")]
 impl Controller {
+    /// A passing status note, held for the platform host's note motion and
+    /// then cleared if nothing replaced it.
+    pub fn note(&mut self, text: String, cx: &mut Context<Self>) {
+        let hold = self.host.borrow().tokens().motion.note_hold;
+        self.message = text.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs_f64(hold))
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                if v.message == text {
+                    v.message.clear();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Linux compile-closure constructor. This is the real session owner: it
     /// keeps the kernel session/publication and controller state, while the
     /// platform viewer/runtime remains behind the C09 object seam. Extension
@@ -6662,6 +6693,7 @@ impl Controller {
                 let _ = runtime.set_shown(true);
                 let _ = runtime.quality(self.quality);
                 self.viewer = Some(runtime);
+                self.rebuild_popout_viewer();
             }
             Err(error) => {
                 self.message = format!("Viewer: {error:#}");
@@ -6669,8 +6701,8 @@ impl Controller {
         }
     }
 
-    /// Linux input ordering uses the process trace clock; the runtime command
-    /// queue is the ordering authority once a command is accepted.
+    /// Linux input ordering uses the system clock; the runtime command queue
+    /// is the ordering authority once a command is accepted.
     pub(crate) fn event_time() -> f64 {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -6750,7 +6782,12 @@ impl Controller {
     /// Compile-shell command surface. Real integration commands join as their
     /// product seams converge; extension routes refuse through the capability
     /// answer instead of reaching an absent host.
-    pub(crate) fn surface_command(&mut self, name: &str, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn surface_command(
+        &mut self,
+        name: &str,
+        args: &[serde_json::Value],
+        cx: &mut Context<Self>,
+    ) -> bool {
         if crate::seams::extensions::extension_route(name) {
             self.message = crate::seams::extensions::LINUX_UNAVAILABLE.into();
             return true;
@@ -6760,42 +6797,70 @@ impl Controller {
             return true;
         }
         match name {
-            "undo" | "contextUndo" if self.history_allows(true) => self.compile_kernel_call(
-                Call::History(HistoryCall::EditorUndo {
-                    seal_left_open: false,
-                }),
-                cx,
-            ),
-            "redo" | "contextRedo" if self.history_allows(false) => {
-                self.compile_kernel_call(Call::History(HistoryCall::Redo), cx)
-            }
-            "play" => {
-                if self.running() {
-                    self.transport(TransportCommand::Pause);
-                } else {
-                    self.transport(TransportCommand::Play {
-                        rate: PlaybackRate::NORMAL,
-                    });
+            "transport.play" | "transport.pause" => {
+                let play = name == "transport.play";
+                if self.running() == play {
+                    return true;
                 }
+                self.transport(if play {
+                    TransportCommand::Play {
+                        rate: PlaybackRate::NORMAL,
+                    }
+                } else {
+                    TransportCommand::Pause
+                });
                 self.tick_builtins(cx);
-                true
+                return true;
+            }
+            "transport.seek" => {
+                let Some(seconds) = args.first().and_then(|value| value.as_f64()) else {
+                    return false;
+                };
+                if self.running() {
+                    self.end_run();
+                }
+                self.seek(seconds);
+                self.tick_builtins(cx);
+                return true;
             }
             "pause" | "stop" => {
                 self.transport(TransportCommand::Pause);
                 self.tick_builtins(cx);
-                true
+                return true;
             }
-            "gotoStart" => {
+            "undo" | "contextUndo" if self.history_allows(true) => {
+                return self.compile_kernel_call(
+                    Call::History(HistoryCall::EditorUndo {
+                        seal_left_open: false,
+                    }),
+                    cx,
+                );
+            }
+            "redo" | "contextRedo" if self.history_allows(false) => {
+                return self.compile_kernel_call(Call::History(HistoryCall::Redo), cx);
+            }
+            _ => {}
+        }
+        use crate::command_matrix::PlaybackRoute;
+        match crate::command_matrix::playback(name, args, self.running()) {
+            Some(PlaybackRoute::Transport(command)) => {
+                let accepted = self.transport(command);
+                if accepted {
+                    self.tick_builtins(cx);
+                }
+                accepted
+            }
+            Some(PlaybackRoute::GotoStart) => {
                 self.seek(0.);
                 self.tick_builtins(cx);
                 true
             }
-            "gotoEnd" => {
+            Some(PlaybackRoute::GotoEnd) => {
                 self.seek((self.duration() - 1. / self.rate.to_f64()).max(0.));
                 self.tick_builtins(cx);
                 true
             }
-            _ => false,
+            None => false,
         }
     }
 }

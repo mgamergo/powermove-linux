@@ -81,14 +81,20 @@ impl Controller {
         let facts = self.builtins_facts();
         let time = facts["time"].as_f64().unwrap_or(0.);
         let playing = facts["playing"].as_bool().unwrap_or(false);
-        runtime.update_facts(facts);
-        self.builtins.fact_updates += 1;
-        if let Some(Ok(ticket)) = runtime.follow_time("inspector", time, playing) {
-            cx.spawn(async move |_, _| {
+        cx.spawn(async move |_, cx| {
+            let ticket = cx
+                .background_executor()
+                .spawn(async move {
+                    runtime.update_facts(facts);
+                    runtime.follow_time("inspector", time, playing)
+                })
+                .await;
+            if let Some(Ok(ticket)) = ticket {
                 let _ = ticket.await;
-            })
-            .detach();
-        }
+            }
+        })
+        .detach();
+        self.builtins.fact_updates += 1;
     }
 
     /// Publishes current project facts to every mounted builtin panel.
@@ -96,10 +102,15 @@ impl Controller {
         let Some(runtime) = self.ensure_builtins_runtime() else {
             return;
         };
-        runtime.update_facts(self.builtins_facts());
-        self.builtins.fact_updates += 1;
-        let tickets = runtime.publish();
-        cx.spawn(async move |_, _| {
+        let facts = self.builtins_facts();
+        cx.spawn(async move |_, cx| {
+            let tickets = cx
+                .background_executor()
+                .spawn(async move {
+                    runtime.update_facts(facts);
+                    runtime.publish()
+                })
+                .await;
             for (_, ticket) in tickets {
                 if let Ok(ticket) = ticket {
                     let _ = ticket.await;
@@ -107,6 +118,7 @@ impl Controller {
             }
         })
         .detach();
+        self.builtins.fact_updates += 1;
     }
 
     /// Drains panel publications and platform requests produced by the real
