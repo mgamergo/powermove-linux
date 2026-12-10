@@ -443,9 +443,11 @@ impl super::Editor {
                 .background_executor()
                 .spawn(async move {
                     let mut summaries = Vec::new();
+                    let mut assets = Vec::new();
                     for request in requests {
                         match runtime.import_media(document, &profile, request, &cancel) {
                             Ok(outcome) => {
+                                assets.extend(outcome.assets.clone());
                                 if !outcome.summary().is_empty() {
                                     summaries.push(outcome.summary());
                                 }
@@ -453,14 +455,17 @@ impl super::Editor {
                             Err(error) => return Err(error),
                         }
                     }
-                    Ok::<_, String>(summaries.join(" · "))
+                    Ok::<_, String>((summaries.join(" · "), assets))
                 })
                 .await;
             let _ = this.update(cx, |editor, cx| {
                 editor.import_active = false;
                 editor.busy = false;
                 match result {
-                    Ok(summary) => editor.message(summary, cx),
+                    Ok((summary, assets)) => {
+                        editor.pro_media.after_import(assets);
+                        editor.message(summary, cx);
+                    }
                     Err(error) => editor.failure("Media Import", error, cx),
                 }
                 editor.refresh(cx);

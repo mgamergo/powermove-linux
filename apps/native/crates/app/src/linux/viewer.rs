@@ -344,6 +344,7 @@ pub(super) struct Viewer {
     pub(super) safe_areas: bool,
     pub(super) guides: bool,
     pub channels: Channels,
+    pub media_mode: pm_engine_service::MediaMode,
     pub requested_presentation: Cell<Option<[u32; 2]>>,
     pub presented_scale: f64,
     presentation_scale: Cell<f32>,
@@ -372,6 +373,7 @@ impl Default for Viewer {
             safe_areas: false,
             guides: false,
             channels: Channels::default(),
+            media_mode: pm_engine_service::MediaMode::default(),
             requested_presentation: Cell::new(None),
             presented_scale: 1.,
             presentation_scale: Cell::new(1.0),
@@ -1247,6 +1249,7 @@ impl Editor {
                         | "viewer.rulers"
                         | "viewer.grid"
                         | "viewer.popout"
+                        | "viewer.toggleProxies"
                         | "viewer.clearGuides"
                         | "viewer.lockGuides"
                         | "viewer.snapping"
@@ -1333,6 +1336,41 @@ impl Editor {
         }
         self.apply_viewer(action, cx);
         true
+    }
+
+    /// View › Toggle Proxies (and the chrome's explicit media choices where
+    /// they reach Linux): the runtime, not the shell, chooses the files each
+    /// clip plays so video and audio move together.
+    fn set_viewer_media_mode(
+        &mut self,
+        mode: pm_engine_service::MediaMode,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.viewer.media_mode == mode {
+            return true;
+        }
+        let Some(runtime) = self.viewer_runtime.clone() else {
+            self.viewer.media_mode = mode;
+            return true;
+        };
+        match runtime.media_mode(mode) {
+            Ok(()) => {
+                self.viewer.media_mode = mode;
+                let label = crate::viewer_model::MEDIA_MODES
+                    .iter()
+                    .find(|(candidate, _)| *candidate == mode)
+                    .map(|(_, label)| *label)
+                    .unwrap_or("Automatic");
+                self.message(format!("Viewer media: {label}"), cx);
+                self.request_preview(cx);
+                cx.notify();
+                true
+            }
+            Err(error) => {
+                self.message(format!("Viewer media mode did not change: {error:#}"), cx);
+                true
+            }
+        }
     }
 
     /// One portable viewer action, as the command matrix and the View menu
@@ -1449,13 +1487,15 @@ impl Editor {
                 self.toggle_popout_detached(cx);
                 true
             }
-            ViewerAction::Media(_) | ViewerAction::ToggleProxies => {
-                self.message(
-                    "Viewer media mode selection is not available on Linux yet.",
-                    cx,
-                );
-                true
-            }
+            ViewerAction::Media(mode) => self.set_viewer_media_mode(mode, cx),
+            ViewerAction::ToggleProxies => self.set_viewer_media_mode(
+                if crate::viewer_model::proxies_checked(self.viewer.media_mode) {
+                    pm_engine_service::MediaMode::Originals
+                } else {
+                    pm_engine_service::MediaMode::ProxyPreferred
+                },
+                cx,
+            ),
             ViewerAction::RenderSelection
             | ViewerAction::KeepRendered
             | ViewerAction::DeleteRendered => {

@@ -366,6 +366,7 @@ struct Editor {
     fonts: pm_render::text::host::RenderFonts,
     preview_gpu: Option<WgpuContextHandle>,
     runtime_host: Option<Arc<LinuxEngineHost>>,
+    viewer_activity: pm_engine_service::ExportActivity,
     viewer_runtime: Option<Arc<dyn ViewerRuntime>>,
     viewer_runtime_key: Option<(u64, String, u64, i64, i64, u64)>,
     resource_feed: ResourceFeed,
@@ -373,6 +374,8 @@ struct Editor {
     preview_error: Option<String>,
     extension_preview_notice: Option<String>,
     media: Option<Arc<ViewerMedia>>,
+    pro_media: Arc<crate::pro_media::ProMedia>,
+    pro_media_task: Option<Task<()>>,
     preview_running: bool,
     preview_requested: bool,
     time: f64,
@@ -1007,6 +1010,32 @@ impl Editor {
         let sheet_host = sheet::LinuxSheetHost::new(pm_shell::scale().clone(), cx);
         let alert_host =
             alert::LinuxAlertHost::new(sheet_host.modal(), pm_shell::scale().clone(), cx);
+        let viewer_activity = pm_engine_service::ExportActivity::default();
+        let pro_media = Arc::new(crate::pro_media::ProMedia::new(
+            profile.clone(),
+            crate::pro_media::media_objects_dir(&profile),
+            viewer_activity.flag(),
+        ));
+        pro_media.refresh_usage();
+        let pro_events = pro_media.event_receiver.clone();
+        // GPUI's deterministic test scheduler cannot be woken from the
+        // service's file thread; tests drive `pro_media_changed` explicitly.
+        let pro_media_task = (!cfg!(test)).then(|| {
+            cx.spawn(async move |this, cx| {
+                while let Ok(first) = pro_events.recv().await {
+                    let mut renditions = matches!(first, crate::pro_media::Event::Renditions);
+                    while let Ok(event) = pro_events.try_recv() {
+                        renditions |= matches!(event, crate::pro_media::Event::Renditions);
+                    }
+                    if this
+                        .update(cx, |editor, cx| editor.pro_media_changed(renditions, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        });
         let editor = Self {
             kernel,
             profile,
@@ -1040,6 +1069,7 @@ impl Editor {
             fonts,
             preview_gpu: None,
             runtime_host: None,
+            viewer_activity,
             viewer_runtime: None,
             viewer_runtime_key: None,
             resource_feed: ResourceFeed::default(),
@@ -1047,6 +1077,8 @@ impl Editor {
             preview_error: None,
             extension_preview_notice: None,
             media: None,
+            pro_media,
+            pro_media_task,
             preview_running: false,
             preview_requested: false,
             time: 0.,
@@ -3363,6 +3395,7 @@ impl Editor {
             let _ = runtime.publish(&published);
             let _ = runtime.quality(self.viewer.quality());
         }
+        self.sync_pro_media();
         self.bind_mcp_current();
         if end_nudge_burst {
             self.request_nudge_close(true, cx);
@@ -3387,6 +3420,192 @@ impl Editor {
             &hosting,
         )
         .preview_notice();
+        cx.notify();
+    }
+
+    /// The open project's asset ids.
+    fn project_asset_ids(&self) -> Vec<String> {
+        self.published
+            .as_ref()
+            .and_then(|p| p.snapshot.root())
+            .and_then(|root| root.get("assets"))
+            .and_then(|assets| match assets.kind() {
+                pm_model::NodeKind::Object(map) => {
+                    Some(map.keys().map(|key| key.to_string()).collect())
+                }
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    fn asset_title(&self, id: &str) -> String {
+        self.published
+            .as_ref()
+            .and_then(|p| p.snapshot.root())
+            .and_then(|root| root.get("assets"))
+            .and_then(|assets| assets.get(id))
+            .and_then(|asset| asset.get("name"))
+            .and_then(crate::node_string)
+            .unwrap_or(id)
+            .to_owned()
+    }
+
+    /// Linked originals in the current media table. Embedded items are
+    /// identified again once the viewer materializes them.
+    fn linked_originals(&self) -> Vec<(String, PathBuf)> {
+        self.published
+            .as_ref()
+            .map(|published| {
+                published
+                    .media
+                    .iter()
+                    .filter_map(|entry| match &entry.source {
+                        pm_kernel::project_io::MediaSource::File { path, .. } => {
+                            Some((entry.id.to_string(), path.clone()))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The viewer catalog with this project's renditions and per-asset
+    /// playback choices. Kernel media remains authoritative for originals;
+    /// the runtime merges these rendition maps into its resolved paths.
+    fn decorated_media_catalog(&self) -> pm_engine_service::MediaCatalog {
+        let mut catalog = pm_engine_service::MediaCatalog::default();
+        for (asset, path) in self.linked_originals() {
+            catalog.originals.insert(asset, path);
+        }
+        if let Some(project) = self.published.as_ref().map(|p| p.project.clone()) {
+            self.pro_media
+                .decorate(&project, &mut catalog, &self.project_asset_ids());
+        }
+        catalog
+    }
+
+    fn publish_pro_media_catalog(&self) {
+        if let Some(runtime) = &self.viewer_runtime {
+            let _ = runtime.media(self.decorated_media_catalog());
+        }
+    }
+
+    /// Identify the current originals off the UI thread and publish the
+    /// rendition-decorated catalog to the viewer runtime.
+    fn sync_pro_media(&self) {
+        let Some(published) = self.published.as_ref() else {
+            return;
+        };
+        let originals = self.linked_originals();
+        self.pro_media
+            .prioritize(&published.project, &published.snapshot, self.time);
+        let imported = self
+            .pro_media
+            .take_imported(|asset| originals.iter().any(|(id, _)| id == asset));
+        if !imported.is_empty() {
+            let candidates: Vec<_> = imported
+                .iter()
+                .filter_map(|asset| {
+                    originals
+                        .iter()
+                        .find(|(id, _)| id == asset)
+                        .map(|(_, path)| (asset.clone(), self.asset_title(asset), path.clone()))
+                })
+                .collect();
+            if !candidates.is_empty() {
+                self.pro_media.create_on_import(
+                    published.project.clone(),
+                    self.pro_media.preferences(),
+                    candidates,
+                );
+            }
+        }
+        self.pro_media
+            .identify(published.project.clone(), originals);
+        self.publish_pro_media_catalog();
+    }
+
+    /// The original files behind the viewer's current paths. `originals` is
+    /// sparse by design: it only overrides the entries played from a copy.
+    fn viewer_original_paths(paths: &pm_export::render::MediaPaths) -> BTreeMap<String, PathBuf> {
+        paths
+            .paths
+            .iter()
+            .map(|(asset, path)| {
+                (
+                    asset.clone(),
+                    paths.originals.get(asset).unwrap_or(path).clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// Every original the Project panel can read: linked files whether the
+    /// viewer omits them in Proxy Only or not, plus materialized embedded
+    /// media once the viewer owns it.
+    fn panel_original_paths(&self) -> BTreeMap<String, PathBuf> {
+        let mut originals: BTreeMap<_, _> = self.linked_originals().into_iter().collect();
+        if let Some(media) = &self.media
+            && self
+                .published
+                .as_ref()
+                .is_some_and(|p| panels::viewer_media_matches(media, &p.media))
+        {
+            for (asset, path) in Self::viewer_original_paths(&media.paths()) {
+                originals.entry(asset).or_insert(path);
+            }
+        }
+        originals
+    }
+
+    /// The original file for an asset, never the proxy or optimized copy the
+    /// viewer may currently be playing.
+    fn original_path(&self, asset: &str) -> Option<PathBuf> {
+        if let Some(media) = &self.media
+            && self
+                .published
+                .as_ref()
+                .is_some_and(|p| panels::viewer_media_matches(media, &p.media))
+        {
+            let paths = media.paths();
+            if let Some(path) = paths
+                .originals
+                .get(asset)
+                .or_else(|| paths.paths.get(asset))
+            {
+                return Some(path.clone());
+            }
+        }
+        self.linked_originals()
+            .into_iter()
+            .find_map(|(id, path)| (id == asset).then_some(path))
+    }
+
+    /// Identification can only use the materialized path the viewer owns for
+    /// embedded media; linked files hash at their stable paths.
+    fn identify_resolved_media(&self, media: &ViewerMedia) {
+        let Some(project) = self.published.as_ref().map(|p| p.project.clone()) else {
+            return;
+        };
+        self.pro_media.identify(
+            project,
+            Self::viewer_original_paths(&media.paths())
+                .into_iter()
+                .collect(),
+        );
+    }
+
+    fn pro_media_changed(&mut self, renditions: bool, cx: &mut Context<Self>) {
+        if let Some(published) = self.published.as_ref() {
+            self.pro_media
+                .prioritize(&published.project, &published.snapshot, self.time);
+        }
+        if renditions {
+            self.publish_pro_media_catalog();
+            self.request_preview(cx);
+        }
+        self.publish_panels();
         cx.notify();
     }
 
@@ -3467,7 +3686,10 @@ impl Editor {
                 }
             }
             .ok()
-            .map(Arc::new);
+            .map(|mut host| {
+                host.share_activity(self.viewer_activity.clone());
+                Arc::new(host)
+            });
         }
         if let (Some(host), Some(gpu)) = (self.runtime_host.clone(), gpu) {
             host.attach_gpu(gpu.device().clone(), gpu.queue().clone());
@@ -3477,7 +3699,7 @@ impl Editor {
         let request = ViewerRequest {
             snapshot: published.snapshot.clone(),
             composition: published.snapshot.render_comp(),
-            media: Default::default(),
+            media: self.decorated_media_catalog(),
             output: policy::Output {
                 width: 2,
                 height: 2,
@@ -3507,6 +3729,7 @@ impl Editor {
             .requests_frames(self.viewer.popout.is_some());
         let _ = runtime.set_shown(shown);
         let _ = runtime.quality(self.viewer.quality());
+        let _ = runtime.media_mode(self.viewer.media_mode);
         let _ = runtime.command(TransportCommand::AudioScrub {
             enabled: self.skimming.on && self.skimming.audio,
         });
@@ -3601,11 +3824,12 @@ impl Editor {
                                     .media
                                     .as_ref()
                                     .is_some_and(|old| Arc::ptr_eq(old, &media));
-                                editor.media = Some(media);
                                 if changed {
+                                    editor.identify_resolved_media(&media);
                                     editor.update_timeline_media(cx);
                                     editor.publish_panels();
                                 }
+                                editor.media = Some(media);
                             }
                             if draw.quality_changed {
                                 editor.preview_requested = true;
@@ -5084,6 +5308,9 @@ impl Editor {
         if self.viewer.popout.is_some() {
             on.insert("viewer.popout".to_owned());
         }
+        if crate::viewer_model::proxies_checked(self.viewer.media_mode) {
+            on.insert("viewer.toggleProxies".to_owned());
+        }
         if let Some(timeline) = &self.timeline_surface {
             let timeline = timeline.read(cx);
             if timeline.hides_shy() {
@@ -5400,6 +5627,7 @@ impl Editor {
                 let queue_runtime = self.panels.queue_runtime.clone();
                 crate::tasks_window::open_linux(
                     &self.profile,
+                    self.pro_media.clone(),
                     cx,
                     std::sync::Arc::new(move |queue| queue_runtime.publish(queue)),
                 )
@@ -8027,6 +8255,90 @@ mod tests {
         fixture.actor.shutdown();
     }
 
+    #[test]
+    fn viewer_original_paths_overlay_only_copied_entries() {
+        let mut paths = pm_export::render::MediaPaths::default();
+        paths.insert("original", PathBuf::from("/media/original.mov"));
+        paths.insert("proxy", PathBuf::from("/cache/proxy.mov"));
+        paths.insert("embedded", PathBuf::from("/tmp/embedded.mov"));
+        paths
+            .originals
+            .insert("proxy".into(), PathBuf::from("/media/proxy-source.mov"));
+
+        let originals = super::Editor::viewer_original_paths(&paths);
+        assert_eq!(
+            originals,
+            BTreeMap::from([
+                ("original".into(), PathBuf::from("/media/original.mov")),
+                ("proxy".into(), PathBuf::from("/media/proxy-source.mov")),
+                ("embedded".into(), PathBuf::from("/tmp/embedded.mov")),
+            ])
+        );
+    }
+
+    /// Project panel rendition effects reach the pro-media service with the
+    /// publication stamp they were authored against; a stale stamp is refused.
+    #[gpui::test]
+    fn c28_project_rendition_commands_reach_pro_media(cx: &mut gpui::TestAppContext) {
+        let fixture = opened_editor(cx);
+        captionable_clip(&fixture, "proxy-command-source.mov");
+        cx.run_until_parked();
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| editor.refresh(cx));
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                let published = editor.published.clone().expect("published fixture");
+                let owner = serde_json::json!({
+                    "project": published.project.clone(),
+                    "document": published.snapshot.doc_id,
+                    "revision": published.revision(),
+                });
+                let create = serde_json::json!({
+                    "owner": owner.clone(),
+                    "effect": {"Renditions":{"action":"CreateProxy","assets":["speech-asset"]}}
+                });
+                assert_eq!(
+                    editor.project_panel_effect(&create, cx),
+                    Ok(serde_json::Value::Null)
+                );
+                assert!(
+                    editor.pro_media.snapshot().iter().any(|task| {
+                        task.project == published.project
+                            && task.kind == pm_promedia::tasks::TaskKind::Proxy
+                            && task.title == "Fake speech"
+                    }),
+                    "Create Proxy queued a background media task"
+                );
+
+                let play_original = serde_json::json!({
+                    "owner": owner,
+                    "effect": {"Renditions":{"action":{"PlayOriginal":true},"assets":["speech-asset"]}}
+                });
+                assert_eq!(
+                    editor.project_panel_effect(&play_original, cx),
+                    Ok(serde_json::Value::Null)
+                );
+                assert!(
+                    editor
+                        .decorated_media_catalog()
+                        .play_original
+                        .contains("speech-asset"),
+                    "Always Play Original reached the playback catalog"
+                );
+
+                let mut stale = play_original.clone();
+                stale["owner"]["revision"] = serde_json::json!(published.revision() + 1);
+                assert_eq!(
+                    editor.project_panel_effect(&stale, cx),
+                    Err("Project panel action belongs to an earlier publication".to_owned())
+                );
+            });
+        });
+        fixture.actor.shutdown();
+    }
+
     /// Viewer's safe areas, guides, grid and output commands dispatch directly
     /// into the app-owned ViewerSurface; unsupported HDR output is refused
     /// explicitly and its menu command stays disabled.
@@ -8084,11 +8396,11 @@ mod tests {
                 assert!(editor.status.contains("capability gap"));
 
                 assert!(editor.viewer_command("viewer.toggleProxies", &[], false, cx));
-                assert!(
-                    editor
-                        .status
-                        .contains("media mode selection is not available")
+                assert_eq!(
+                    editor.viewer.media_mode,
+                    pm_engine_service::MediaMode::ProxyPreferred
                 );
+                assert!(editor.checked_commands(cx).contains("viewer.toggleProxies"));
                 assert!(editor.viewer_command("viewer.renderSelection", &[], false, cx));
                 assert!(
                     editor

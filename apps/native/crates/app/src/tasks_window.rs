@@ -346,6 +346,7 @@ impl crate::session::Controller {
 enum LinuxTaskSource {
     Export,
     Captions,
+    Media,
 }
 
 #[cfg(target_os = "linux")]
@@ -401,71 +402,85 @@ fn linux_rows(projection: &serde_json::Value) -> Vec<LinuxTaskRow> {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_caption_rows(tasks: &pm_promedia::tasks::BackgroundTasks) -> Vec<LinuxTaskRow> {
+fn linux_background_row(task: &pm_promedia::tasks::Task, source: LinuxTaskSource) -> LinuxTaskRow {
     use pm_promedia::tasks::TaskState;
+    let (status, progress) = match task.state {
+        TaskState::Queued | TaskState::Paused | TaskState::PauseRequested => ("Pending", 0.),
+        TaskState::Running | TaskState::CancelRequested => (
+            "Rendering",
+            if task.total == 0 {
+                0.
+            } else {
+                task.completed as f64 / task.total as f64
+            },
+        ),
+        TaskState::Completed => ("Done", 1.),
+        TaskState::Cancelled => ("Cancelled", 0.),
+        TaskState::Failed => ("Failed", 0.),
+    };
+    LinuxTaskRow {
+        id: task.id.0,
+        source,
+        name: task.title.clone(),
+        status: status.into(),
+        progress: progress.clamp(0., 1.),
+        error: task
+            .presentation()
+            .error_message
+            .unwrap_or_default()
+            .to_owned(),
+        path: String::new(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_caption_rows(tasks: &pm_promedia::tasks::BackgroundTasks) -> Vec<LinuxTaskRow> {
     tasks
         .iter()
-        .map(|task| {
-            let (status, progress) = match task.state {
-                TaskState::Queued | TaskState::Paused | TaskState::PauseRequested => {
-                    ("Pending", 0.)
-                }
-                TaskState::Running | TaskState::CancelRequested => (
-                    "Rendering",
-                    if task.total == 0 {
-                        0.
-                    } else {
-                        task.completed as f64 / task.total as f64
-                    },
-                ),
-                TaskState::Completed => ("Done", 1.),
-                TaskState::Cancelled => ("Cancelled", 0.),
-                TaskState::Failed => ("Failed", 0.),
-            };
-            LinuxTaskRow {
-                id: task.id.0,
-                source: LinuxTaskSource::Captions,
-                name: task.title.clone(),
-                status: status.into(),
-                progress: progress.clamp(0., 1.),
-                error: task
-                    .presentation()
-                    .error_message
-                    .unwrap_or_default()
-                    .to_owned(),
-                path: String::new(),
-            }
-        })
+        .map(|task| linux_background_row(task, LinuxTaskSource::Captions))
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn linux_media_rows(tasks: &[pm_promedia::tasks::Task]) -> Vec<LinuxTaskRow> {
+    tasks
+        .iter()
+        .map(|task| linux_background_row(task, LinuxTaskSource::Media))
         .collect()
 }
 
 #[cfg(target_os = "linux")]
 fn linux_detail(row: &LinuxTaskRow) -> String {
     let captions = row.source == LinuxTaskSource::Captions;
+    let media = row.source == LinuxTaskSource::Media;
     match row.status.as_str() {
         "Pending" => "Waiting…".into(),
         "Rendering" if captions => format!("Transcribing · {:.0}%", row.progress * 100.),
+        "Rendering" if media => format!("Generating · {:.0}%", row.progress * 100.),
         "Rendering" => format!("Exporting · {:.0}%", row.progress * 100.),
         "Interrupted" => "Interrupted".into(),
         "Done" if captions => "Captions generated".into(),
+        "Done" if media => "Generated".into(),
         "Done" => "Exported".into(),
         "Cancelled" => "Cancelled".into(),
         "Failed" if !row.error.is_empty() => row.error.clone(),
         "Failed" if captions => "Caption generation failed".into(),
+        "Failed" if media => "Media generation failed".into(),
         "Failed" => "Export failed".into(),
         _ => "Working…".into(),
     }
 }
 
 /// Linux's Background Tasks window. Export work is projected from the same
-/// durable render queue the export panel uses. Pro-media generation is not yet
-/// a Linux service, so no synthetic proxy rows are claimed here.
+/// durable render queue the export panel uses; pro-media rows come from the
+/// editor's generation service.
 #[cfg(target_os = "linux")]
 pub struct LinuxTasksWindow {
     motion: Motion<u64>,
     store: crate::render_queue::Store,
     publish: Arc<dyn Fn(&crate::render_queue::Queue) + Send + Sync>,
     rows: Vec<LinuxTaskRow>,
+    pro_media: Arc<crate::pro_media::ProMedia>,
     _watch: Option<gpui::Task<()>>,
 }
 
@@ -478,6 +493,13 @@ impl LinuxTasksWindow {
     fn cancel(&self, id: u64, source: LinuxTaskSource, cx: &mut Context<Self>) {
         if source == LinuxTaskSource::Captions {
             crate::linux::caption_tasks::cancel(id);
+            return;
+        }
+        if source == LinuxTaskSource::Media {
+            let _ = self.pro_media.act(
+                pm_promedia::tasks::TaskId(id),
+                crate::pro_media::TaskAction::Cancel,
+            );
             return;
         }
         crate::linux::cancel_running_export(id);
@@ -497,7 +519,11 @@ impl LinuxTasksWindow {
         .detach();
     }
 
-    fn watch(store: crate::render_queue::Store, cx: &mut Context<Self>) -> gpui::Task<()> {
+    fn watch(
+        store: crate::render_queue::Store,
+        pro_media: Arc<crate::pro_media::ProMedia>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Task<()> {
         cx.spawn(async move |this, cx| {
             let mut shown = None;
             loop {
@@ -505,8 +531,10 @@ impl LinuxTasksWindow {
                     .run(|queue| Ok(queue.projection()))
                     .await
                     .unwrap_or_else(|_| serde_json::json!([]));
-                let mut rows =
-                    linux_caption_rows(&crate::linux::caption_tasks::tasks().lock().unwrap());
+                let mut rows = linux_media_rows(&pro_media.snapshot());
+                rows.extend(linux_caption_rows(
+                    &crate::linux::caption_tasks::tasks().lock().unwrap(),
+                ));
                 rows.extend(linux_rows(&projection));
                 if shown.as_ref() != Some(&rows) {
                     shown = Some(rows.clone());
@@ -562,6 +590,7 @@ impl Render for LinuxTasksWindow {
                         match source {
                             LinuxTaskSource::Export => "export",
                             LinuxTaskSource::Captions => "captions",
+                            LinuxTaskSource::Media => "media",
                         }
                     )))
                     .flex()
@@ -627,6 +656,7 @@ impl Render for LinuxTasksWindow {
 #[cfg(target_os = "linux")]
 pub(crate) fn open_linux(
     profile: &std::path::Path,
+    pro_media: Arc<crate::pro_media::ProMedia>,
     cx: &mut App,
     publish: Arc<dyn Fn(&crate::render_queue::Queue) + Send + Sync>,
 ) {
@@ -652,12 +682,13 @@ pub(crate) fn open_linux(
             )))),
         move |_, cx| {
             cx.new(|cx| {
-                let watch = LinuxTasksWindow::watch(store.clone(), cx);
+                let watch = LinuxTasksWindow::watch(store.clone(), pro_media.clone(), cx);
                 LinuxTasksWindow {
                     motion: Motion::default(),
                     store,
                     publish,
                     rows: vec![],
+                    pro_media,
                     _watch: Some(watch),
                 }
             })
@@ -768,11 +799,17 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].name, "Opening Sequence");
         assert_eq!(rows[0].progress, 0.5);
+        let pro_media = std::sync::Arc::new(crate::pro_media::ProMedia::new(
+            temporary.path().join("profile"),
+            temporary.path().join("objects"),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        ));
         let (_view, vcx) = cx.add_window_view(|_, _| super::LinuxTasksWindow {
             motion: Default::default(),
             store,
             publish: std::sync::Arc::new(|_| {}),
             rows,
+            pro_media,
             _watch: None,
         });
         let mut vcx = vcx.clone();

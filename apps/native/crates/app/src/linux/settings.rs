@@ -5,6 +5,7 @@
 
 use super::Editor;
 use crate::platform::{PickKind, PlatformIo, WindowRef};
+use crate::seams::alert::AlertHost;
 use crate::seams::settings::{LinuxSettingsHost, SettingsHost};
 use crate::shortcuts::{self, Act, Recorded, SETTING};
 use gpui::{AppContext, Context, KeyDownEvent, Window};
@@ -58,6 +59,7 @@ pub(super) fn fact_bundle(editor: &Editor) -> Value {
     let mut facts = json!({
         "skimming": editor.skimming.on,
         "shortcuts": editor.settings.shortcuts_page,
+        "mediaSettings": crate::pro_media::linux_settings_fact(&editor.pro_media),
         "settingsVersion": crate::version::current_version(),
     });
     if let Some(published) = &editor.published {
@@ -117,6 +119,7 @@ impl Editor {
         runtime.update_facts(json!({
             "skimming": self.skimming.on,
             "shortcuts": self.settings.shortcuts_page,
+            "mediaSettings": crate::pro_media::linux_settings_fact(&self.pro_media),
             "settingsHeader": Value::Null,
             "settingsVersion": crate::version::current_version(),
             "agentClients": super::agent_clients::fact(cx),
@@ -250,6 +253,97 @@ impl Editor {
         self.publish_application_settings(cx);
         self.publish_panels();
         cx.notify();
+    }
+
+    /// A Settings › Media write or action (`media.settings`).
+    pub(super) fn media_settings(&mut self, input: &Value, cx: &mut Context<Self>) {
+        if let Some(id) = input["write"].as_str() {
+            if let Err(error) = self.pro_media.set_preference(id, &input["value"]) {
+                self.message(error, cx);
+            }
+            self.refresh_settings_facts(cx);
+            return;
+        }
+        match input["action"].as_str() {
+            Some("media.location") => {
+                let owner = WindowRef::new(self.window_key);
+                let rx = crate::platform::linux::io(cx).pick(
+                    &owner,
+                    PickKind::Files {
+                        extensions: vec![],
+                        multiple: false,
+                        folders: true,
+                    },
+                );
+                let pro_media = self.pro_media.clone();
+                cx.spawn(async move |this, cx| {
+                    let Ok(Ok(Some(paths))) = rx.recv().await else {
+                        return;
+                    };
+                    let Some(folder) = paths.into_iter().next() else {
+                        return;
+                    };
+                    let result = pro_media
+                        .set_location(folder)
+                        .recv()
+                        .await
+                        .unwrap_or_else(|_| Err("The media storage could not be changed".into()));
+                    let _ = this.update(cx, |editor, cx| {
+                        if let Err(error) = result {
+                            editor.message(error, cx);
+                        }
+                        editor.refresh_settings_facts(cx);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Some("media.reveal") => {
+                crate::project_actions::reveal(
+                    &crate::platform::linux::io(cx),
+                    &self.pro_media.location(),
+                );
+            }
+            Some("media.clear") => {
+                use crate::seams::alert::{Alert, Button};
+                let alert = Alert::new(
+                    "Clear generated media?",
+                    "Proxies, optimized media and renders the open project doesn’t use are removed. Originals, attached proxies and this project’s media stay. Powermove can make them again.",
+                    vec![
+                        Button::new("Clear", true).default(),
+                        Button::new("Cancel", false).cancel(),
+                    ],
+                );
+                let answer = self.alert_host.show(&self.window_ref(), alert, cx).answer;
+                let pro_media = self.pro_media.clone();
+                let project = self
+                    .published
+                    .as_ref()
+                    .map(|p| p.project.clone())
+                    .unwrap_or_default();
+                let pinned = self.project_asset_ids();
+                cx.spawn(async move |this, cx| {
+                    let accepted = answer
+                        .recv()
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|outcome| outcome.action);
+                    if !accepted {
+                        return;
+                    }
+                    let freed = pro_media.clear(project, pinned).recv().await.unwrap_or(0);
+                    let _ = this.update(cx, |editor, cx| {
+                        editor.message(format!("Freed {}", crate::pro_media::bytes(freed)), cx);
+                        editor.refresh_settings_facts(cx);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Some("media.folders") => {}
+            _ => {}
+        }
     }
 
     pub(super) fn cancel_shortcut_recording(&mut self, cx: &mut Context<Self>) {
@@ -501,6 +595,54 @@ mod tests {
                         .unwrap()
                         .iter()
                         .all(|row| row["recording"] != json!(true))
+                );
+            });
+        });
+        fixture.actor.shutdown();
+    }
+
+    #[gpui::test]
+    fn media_settings_rows_dispatch_to_the_pro_media_preferences(cx: &mut gpui::TestAppContext) {
+        let fixture = fixture(cx);
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                editor.media_settings(&json!({"write":"media.proxySize","value":"half"}), cx);
+                assert_eq!(
+                    editor.pro_media.preferences().size,
+                    pm_protocol::priority::ProxySize::Half
+                );
+                editor.media_settings(&json!({"write":"media.proxyFormat","value":"hevc10"}), cx);
+                assert_eq!(
+                    editor.pro_media.preferences().format,
+                    pm_protocol::priority::ProxyFormat::Hevc10
+                );
+                editor.media_settings(&json!({"write":"media.proxyCreate","value":"allVideo"}), cx);
+                assert_eq!(
+                    editor.pro_media.preferences().create,
+                    crate::pro_media::Create::AllVideo
+                );
+
+                let fact = crate::pro_media::linux_settings_fact(&editor.pro_media);
+                let rows = fact["rows"].as_array().unwrap();
+                assert_eq!(
+                    rows.iter()
+                        .find(|row| row["id"] == json!("media.proxySize"))
+                        .unwrap()["value"],
+                    json!("half")
+                );
+                assert_eq!(
+                    rows.iter()
+                        .find(|row| row["id"] == json!("media.proxyFormat"))
+                        .unwrap()["value"],
+                    json!("hevc10")
+                );
+
+                editor.media_settings(&json!({"write":"media.proxySize","value":"not-a-size"}), cx);
+                assert!(editor.status.contains("Invalid setting value"));
+                assert_eq!(
+                    editor.pro_media.preferences().size,
+                    pm_protocol::priority::ProxySize::Half,
+                    "an invalid row write leaves the preference unchanged"
                 );
             });
         });

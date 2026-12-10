@@ -4,6 +4,7 @@ use super::{
     export::{ActiveExport, ExportDestination, ExportRetry},
     panel_view::PanelView,
 };
+use crate::platform::PlatformIo;
 use crate::seams::file_drop::FileDrops;
 use crate::seams::window::WindowRef;
 use gpui::{prelude::*, *};
@@ -161,6 +162,8 @@ struct PanelUpdate {
     /// shows rather than claiming the choice is exact.
     effective_quality: f64,
     media: Option<Arc<ViewerMedia>>,
+    originals: BTreeMap<String, PathBuf>,
+    pro_media: Arc<crate::pro_media::ProMedia>,
     profile: PathBuf,
     settings_facts: Value,
 }
@@ -354,11 +357,66 @@ fn poster_list(posters: &BTreeMap<String, Poster>) -> Vec<(String, String)> {
         .collect()
 }
 
+fn rendition_status(status: crate::pro_media::Status) -> pm_panel_media::ProxyStatus {
+    use crate::pro_media::Status;
+    use pm_panel_media::ProxyStatus;
+    match status {
+        Status::Absent => ProxyStatus::Absent,
+        Status::Queued => ProxyStatus::Queued,
+        Status::Creating { percent } => ProxyStatus::Generating { percent },
+        Status::Ready => ProxyStatus::Ready {
+            version: "generated".into(),
+        },
+        Status::Failed => ProxyStatus::Failed("The task couldn’t be completed.".into()),
+    }
+}
+
+fn apply_renditions(
+    runtime: pm_panel_media::readiness::ObservedRuntime,
+    pro_media: &crate::pro_media::ProMedia,
+    project: &str,
+    originals: &BTreeMap<String, PathBuf>,
+) -> pm_panel_media::readiness::ObservedRuntime {
+    runtime.with_states(|asset, state| {
+        let (proxy, optimized) =
+            pro_media.status(project, asset, originals.get(asset).map(PathBuf::as_path));
+        state.proxy = rendition_status(proxy);
+        state.optimized = rendition_status(optimized);
+        state.play_original = pro_media.plays_original(project, asset);
+    })
+}
+
+fn rendition_signature(
+    pro_media: &crate::pro_media::ProMedia,
+    project: &str,
+    originals: &BTreeMap<String, PathBuf>,
+) -> Vec<(
+    String,
+    crate::pro_media::Status,
+    crate::pro_media::Status,
+    bool,
+)> {
+    originals
+        .keys()
+        .map(|asset| {
+            let (proxy, optimized) =
+                pro_media.status(project, asset, originals.get(asset).map(PathBuf::as_path));
+            (
+                asset.clone(),
+                proxy,
+                optimized,
+                pro_media.plays_original(project, asset),
+            )
+        })
+        .collect()
+}
+
 fn media_with_posters(
     media: &MediaPublication,
     posters: &BTreeMap<String, Poster>,
+    pro_media: &crate::pro_media::ProMedia,
 ) -> pm_panel_media::readiness::ObservedRuntime {
-    media
+    let runtime = media
         .observed
         .clone()
         .with_states(|asset, state| {
@@ -366,19 +424,24 @@ fn media_with_posters(
                 state.poster = None;
             }
         })
-        .with_posters(media.stamp.clone(), poster_list(posters))
+        .with_posters(media.stamp.clone(), poster_list(posters));
+    apply_renditions(runtime, pro_media, &media.stamp.project, &media.originals)
 }
 
 fn publish_posters(
     runtime: &Builtins,
     media: &MediaPublication,
     posters: &BTreeMap<String, Poster>,
+    pro_media: &crate::pro_media::ProMedia,
 ) {
-    runtime.update_media(media.originals.clone(), media_with_posters(media, posters));
+    runtime.update_media(
+        media.originals.clone(),
+        media_with_posters(media, posters, pro_media),
+    );
 }
 
-fn publish_media_update(changed: bool, posters_changed: bool) -> bool {
-    changed || posters_changed
+fn publish_media_update(changed: bool, posters_changed: bool, renditions_changed: bool) -> bool {
+    changed || posters_changed || renditions_changed
 }
 
 fn finish_poster_state(
@@ -413,6 +476,7 @@ fn finish_poster(
     queued: &mut BTreeMap<String, String>,
     failed: &mut HashSet<(String, String)>,
     done: PosterDone,
+    pro_media: &crate::pro_media::ProMedia,
 ) -> (bool, bool) {
     if generation != done.generation {
         return (false, true);
@@ -427,7 +491,7 @@ fn finish_poster(
     let Some(media) = media.as_ref() else {
         return (false, true);
     };
-    publish_posters(runtime, media, posters);
+    publish_posters(runtime, media, posters, pro_media);
     (true, true)
 }
 
@@ -634,6 +698,8 @@ async fn publish(
     let mut probe_serial = 0u64;
     let mut latest_media: Option<Arc<ViewerMedia>> = None;
     let mut latest_revision = None;
+    let mut latest_pro_media: Option<Arc<crate::pro_media::ProMedia>> = None;
+    let mut latest_renditions = None;
     let mut poster_completions = 0usize;
     loop {
         let mut publish = false;
@@ -678,8 +744,10 @@ async fn publish(
                         failed.clear();
                         latest_media = None;
                         latest_revision = None;
+                        latest_renditions = None;
                     }
-                    let originals = &media.paths().paths;
+                    latest_pro_media = Some(update.pro_media.clone());
+                    let originals = &update.originals;
                     let posters_changed = queue_posters(
                         &poster_jobs,
                         &update,
@@ -695,6 +763,10 @@ async fn publish(
                         .as_ref()
                         .is_none_or(|old| !Arc::ptr_eq(old, &media))
                         || latest_revision != Some(stamp.revision);
+                    let renditions =
+                        rendition_signature(&update.pro_media, &stamp.project, originals);
+                    let renditions_changed = latest_renditions.as_ref() != Some(&renditions);
+                    latest_renditions = Some(renditions);
                     if changed {
                         probe_serial += 1;
                         media_publication =
@@ -709,25 +781,30 @@ async fn publish(
                             originals: originals.clone(),
                         });
                     }
-                    if publish_media_update(changed, posters_changed)
+                    if publish_media_update(changed, posters_changed, renditions_changed)
                         && let Some(publication) = media_publication.as_ref()
                     {
-                        publish_posters(&runtime, publication, &posters);
+                        publish_posters(&runtime, publication, &posters, &update.pro_media);
                     }
                 }
                 publish = true;
             }
             PublisherInput::Event(Ok(PublisherEvent::Poster(done))) => {
                 poster_completions += 1;
-                let (update_media, finished) = finish_poster(
-                    &runtime,
-                    generation,
-                    &mut media_publication,
-                    &mut posters,
-                    &mut queued,
-                    &mut failed,
-                    done,
-                );
+                let (update_media, finished) = if let Some(pro_media) = latest_pro_media.clone() {
+                    finish_poster(
+                        &runtime,
+                        generation,
+                        &mut media_publication,
+                        &mut posters,
+                        &mut queued,
+                        &mut failed,
+                        done,
+                        &pro_media,
+                    )
+                } else {
+                    (false, true)
+                };
                 if finished {
                     pump_poster_jobs(&poster_jobs, &mut waiting);
                 }
@@ -742,9 +819,11 @@ async fn publish(
                                 originals: observed.originals.clone(),
                                 observed: observed_runtime,
                             };
-                            publish_posters(&runtime, &publication, &posters);
-                            media_publication = Some(publication);
-                            publish = true;
+                            if let Some(pro_media) = latest_pro_media.clone() {
+                                publish_posters(&runtime, &publication, &posters, &pro_media);
+                                media_publication = Some(publication);
+                                publish = true;
+                            }
                         }
                         Err(error) => eprintln!("Project media: {error}"),
                     }
@@ -1012,6 +1091,8 @@ impl Editor {
             channels: super::viewer::channel_command_name(self.viewer.channels),
             effective_quality: self.viewer.presented_scale,
             media: self.media.clone(),
+            originals: self.panel_original_paths(),
+            pro_media: self.pro_media.clone(),
             profile: self.profile.clone(),
             settings_facts: crate::linux::settings::fact_bundle(self),
         });
@@ -1138,6 +1219,10 @@ impl Editor {
                 if let Some(view) = self.panel_view("settings") {
                     view.update(cx, |view, cx| view.scroll_to_start(cx));
                 }
+                Ok(Value::Null)
+            }
+            "media.settings" => {
+                self.media_settings(&request.input, cx);
                 Ok(Value::Null)
             }
             "project.view" => {
@@ -1805,7 +1890,108 @@ impl Editor {
         .detach();
     }
 
-    fn project_panel_effect(
+    /// A Project panel rendition command for selected videos. File work and
+    /// validation stay on the pro-media service's threads.
+    fn renditions(
+        &mut self,
+        action: pm_panel_media::RenditionAction,
+        assets: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        use pm_panel_media::RenditionAction as A;
+        let Some(project) = self.published.as_ref().map(|p| p.project.clone()) else {
+            return;
+        };
+        let prefs = self.pro_media.preferences();
+        let online: Vec<_> = assets
+            .iter()
+            .filter_map(|id| {
+                self.original_path(id)
+                    .map(|path| (id.clone(), self.asset_title(id), path))
+            })
+            .collect();
+        let all: Vec<_> = assets
+            .iter()
+            .map(|id| (id.clone(), self.original_path(id)))
+            .collect();
+        let result = match action {
+            A::CreateProxy => self
+                .pro_media
+                .create(&project, crate::pro_media::Rendition::Proxy, &prefs, online)
+                .map(|_| ()),
+            A::RebuildProxy => {
+                self.pro_media.delete(
+                    project,
+                    crate::pro_media::Rendition::Proxy,
+                    all,
+                    Some((prefs, online)),
+                );
+                Ok(())
+            }
+            A::DeleteProxy => {
+                self.pro_media
+                    .delete(project, crate::pro_media::Rendition::Proxy, all, None);
+                Ok(())
+            }
+            A::CreateOptimized => self
+                .pro_media
+                .create(
+                    &project,
+                    crate::pro_media::Rendition::Optimized,
+                    &prefs,
+                    online,
+                )
+                .map(|_| ()),
+            A::DeleteOptimized => {
+                self.pro_media
+                    .delete(project, crate::pro_media::Rendition::Optimized, all, None);
+                Ok(())
+            }
+            A::PlayOriginal(on) => {
+                self.pro_media.set_play_original(&project, &assets, on);
+                Ok(())
+            }
+            A::AttachProxy => {
+                let Some((asset, _, original)) = online.into_iter().next() else {
+                    return;
+                };
+                let owner = WindowRef::new(self.window_key);
+                let rx = crate::platform::linux::io(cx).pick(
+                    &owner,
+                    crate::platform::PickKind::Files {
+                        extensions: vec!["mov".into(), "mp4".into(), "m4v".into(), "mxf".into()],
+                        multiple: false,
+                        folders: false,
+                    },
+                );
+                let pro_media = self.pro_media.clone();
+                cx.spawn(async move |this, cx| {
+                    let Ok(Ok(Some(paths))) = rx.recv().await else {
+                        return;
+                    };
+                    let Some(file) = paths.into_iter().next() else {
+                        return;
+                    };
+                    let result = pro_media
+                        .attach(project, asset, original, file)
+                        .recv()
+                        .await
+                        .unwrap_or_else(|_| Err("The proxy could not be attached".into()));
+                    if let Err(error) = result {
+                        let _ = this.update(cx, |editor, cx| editor.message(error, cx));
+                    }
+                })
+                .detach();
+                return;
+            }
+        };
+        if let Err(error) = result {
+            self.message(error, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn project_panel_effect(
         &mut self,
         value: &Value,
         cx: &mut Context<Self>,
@@ -1854,6 +2040,9 @@ impl Editor {
             }
             pm_panel_media::Effect::Deleted { message } => {
                 self.show_delete_toast(request.owner.clone(), message, cx);
+            }
+            pm_panel_media::Effect::Renditions { action, assets } => {
+                self.renditions(action, assets, cx);
             }
             pm_panel_media::Effect::ConfirmDelete {
                 token,
@@ -2332,7 +2521,7 @@ mod tests {
         MediaPublication, POSTER_COMPLETIONS_BEFORE_UPDATE, Poster, PosterDone, PosterWorkers,
         PublisherInput, agent_menu_rows, finish_poster_state, media_with_posters, next_input,
         panel_menu_item, panel_menu_rows, panel_transport, pending_media_publication,
-        publish_media_update, queue_poster_item, settings_navigation,
+        publish_media_update, queue_poster_item, rendition_status, settings_navigation,
     };
     use gpui::{Bounds, Context, Pixels, Render, VisualTestContext, prelude::*, px, size};
     use pm_builtins::Builtins;
@@ -2354,6 +2543,28 @@ mod tests {
 
     fn write(path: &Path) {
         write_png(path, 1, 1);
+    }
+
+    #[test]
+    fn pro_media_status_replaces_the_panel_rendition_state() {
+        assert_eq!(
+            rendition_status(crate::pro_media::Status::Absent),
+            pm_panel_media::ProxyStatus::Absent
+        );
+        assert_eq!(
+            rendition_status(crate::pro_media::Status::Queued),
+            pm_panel_media::ProxyStatus::Queued
+        );
+        assert_eq!(
+            rendition_status(crate::pro_media::Status::Creating { percent: 42 }),
+            pm_panel_media::ProxyStatus::Generating { percent: 42 }
+        );
+        assert_eq!(
+            rendition_status(crate::pro_media::Status::Ready),
+            pm_panel_media::ProxyStatus::Ready {
+                version: "generated".into()
+            }
+        );
     }
 
     #[test]
@@ -2722,17 +2933,24 @@ mod tests {
         };
         let posters = std::collections::BTreeMap::new();
 
-        let runtime = media_with_posters(&publication, &posters);
+        let pro_temp = tempfile::tempdir().unwrap();
+        let pro_media = crate::pro_media::ProMedia::new(
+            pro_temp.path().join("profile"),
+            pro_temp.path().join("objects"),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let runtime = media_with_posters(&publication, &posters, &pro_media);
 
         assert_eq!(runtime.state(&stamp, "asset").poster, None);
     }
 
     #[test]
     fn a_new_stamp_publishes_before_a_delayed_probe() {
-        assert!(publish_media_update(true, false));
-        assert!(publish_media_update(true, true));
-        assert!(publish_media_update(false, true));
-        assert!(!publish_media_update(false, false));
+        assert!(publish_media_update(true, false, false));
+        assert!(publish_media_update(true, true, false));
+        assert!(publish_media_update(false, true, false));
+        assert!(publish_media_update(false, false, true));
+        assert!(!publish_media_update(false, false, false));
     }
 
     #[test]
@@ -2753,7 +2971,13 @@ mod tests {
             },
         )]);
 
-        let runtime = media_with_posters(&publication, &posters);
+        let pro_temp = tempfile::tempdir().unwrap();
+        let pro_media = crate::pro_media::ProMedia::new(
+            pro_temp.path().join("profile"),
+            pro_temp.path().join("objects"),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let runtime = media_with_posters(&publication, &posters, &pro_media);
 
         assert_eq!(
             runtime.state(&stamp, "asset").poster.as_deref(),
