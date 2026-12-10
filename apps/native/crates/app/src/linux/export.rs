@@ -604,8 +604,19 @@ fn pin_media_entries(
                 created = true;
             }
             let index = pinned.len();
-            let source = pin_media_entry(entry, &directory, index)?;
             let id = entry.id.to_string();
+            // A draft export renders this asset's proxy: an original that
+            // cannot be read now (an offline volume) must not keep the job
+            // from queueing. The entry keeps its source record for
+            // interpretation; the renderer only reads it when no proxy
+            // substitution happens, where the failure is honest.
+            let source = match pin_media_entry(entry, &directory, index) {
+                Ok(source) => source,
+                Err(_) if proxies.get(&id).is_some_and(|path| path.is_file()) => {
+                    entry.source.clone()
+                }
+                Err(error) => return Err(error),
+            };
             if let Some(proxy) = proxies.get(&id).filter(|path| path.is_file()) {
                 let mut copy = directory.join(format!("proxy-{index}"));
                 if let Some(extension) = proxy.extension() {
@@ -1937,6 +1948,55 @@ mod tests {
         assert_eq!(
             pinned_proxy.extension().and_then(|ext| ext.to_str()),
             Some("mov")
+        );
+    }
+
+    #[test]
+    fn draft_pinning_tolerates_an_offline_original_but_plain_export_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("offline.mov");
+        let proxy = dir.path().join("proxy.mov");
+        std::fs::write(&proxy, b"proxy bytes").unwrap();
+        let mut table = MediaTable::default();
+        table.insert(MediaEntry {
+            id: "offline".into(),
+            media_type: "video/mp4".into(),
+            revision: "revision".into(),
+            source: MediaSource::File {
+                path: missing.clone(),
+                length: 14,
+                sha256: None,
+            },
+        });
+        let document = pm_model::Document::new(
+            Some(
+                pm_model::json::parse(r#"{"assets":{"offline":{}},"layers":[],"w":1,"h":1}"#)
+                    .unwrap(),
+            ),
+            0,
+        );
+
+        let no_proxies = std::collections::BTreeMap::new();
+        assert!(
+            pin_media_entries(&table, &document, profile.path(), &no_proxies).is_err(),
+            "an unreadable original fails a job with nothing to play instead"
+        );
+
+        let proxies = std::collections::BTreeMap::from([("offline".to_owned(), proxy.clone())]);
+        let (pinned, pinned_proxies, _) =
+            pin_media_entries(&table, &document, profile.path(), &proxies)
+                .expect("the draft job queues on its proxy");
+        let entry = pinned
+            .get("offline")
+            .expect("the entry survives for interpretation");
+        match &entry.source {
+            MediaSource::File { path, .. } => assert_eq!(path, &missing),
+            _ => panic!("the original source record is kept"),
+        }
+        assert_eq!(
+            std::fs::read(pinned_proxies.get("offline").unwrap()).unwrap(),
+            b"proxy bytes"
         );
     }
 
