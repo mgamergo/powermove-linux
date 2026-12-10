@@ -388,7 +388,7 @@ impl super::Editor {
                                     super::panels::viewer_media_matches(media, &p.media)
                                 })
                             })
-                            .map(|media| media.paths().paths.clone())
+                            .map(|media| Self::viewer_original_paths(&media.paths()))
                             .unwrap_or_default();
                         editor.run_import_requests(
                             vec![ImportRequest {
@@ -469,6 +469,9 @@ impl super::Editor {
                     Err(error) => editor.failure("Media Import", error, cx),
                 }
                 editor.refresh(cx);
+                // The import's publication may already be adopted: the assets
+                // handed over above still owe their create-on-import pass.
+                editor.sync_pro_media();
                 if let Some(next) = editor.import_queue.pop_front() {
                     editor.run_import_requests(next, cx);
                 }
@@ -607,7 +610,7 @@ impl super::Editor {
                                 super::panels::viewer_media_matches(media, &p.media)
                             })
                         })
-                        .map(|media| media.paths().paths.clone())
+                        .map(|media| Self::viewer_original_paths(&media.paths()))
                         .unwrap_or_default();
                     request.originals = originals;
                     self.run_import_requests(vec![request], cx);

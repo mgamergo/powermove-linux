@@ -1855,7 +1855,7 @@ impl Editor {
                     .as_ref()
                     .is_some_and(|p| viewer_media_matches(media, &p.media))
             })
-            .map(|media| media.paths().paths.clone())
+            .map(|media| Self::viewer_original_paths(&media.paths()))
             .unwrap_or_default();
         // Hold a materialized drop for the whole plan/sheet/import path. A
         // stable filesystem path simply has no lease.

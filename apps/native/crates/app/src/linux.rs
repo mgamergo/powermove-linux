@@ -3824,12 +3824,12 @@ impl Editor {
                                     .media
                                     .as_ref()
                                     .is_some_and(|old| Arc::ptr_eq(old, &media));
+                                editor.media = Some(media.clone());
                                 if changed {
                                     editor.identify_resolved_media(&media);
                                     editor.update_timeline_media(cx);
                                     editor.publish_panels();
                                 }
-                                editor.media = Some(media);
                             }
                             if draw.quality_changed {
                                 editor.preview_requested = true;
