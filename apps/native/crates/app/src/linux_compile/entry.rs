@@ -1,9 +1,18 @@
-#[derive(Debug)]
 pub enum Pending {
     File(std::path::PathBuf),
-    ReceivedFile(std::path::PathBuf, bool),
+    ReceivedFile(
+        std::path::PathBuf,
+        std::sync::Arc<dyn crate::seams::file_drop::DropLease>,
+    ),
     Library(String),
     Session(pm_kernel::session::SessionHandle),
+    /// A project the Project Library's worker already opened.
+    Adopt {
+        reply: Box<pm_kernel::session::ShellReply>,
+        name: String,
+        file: Option<std::path::PathBuf>,
+        created: bool,
+    },
 }
 
 use crate::session::Controller;
@@ -57,4 +66,19 @@ pub fn editor_windows(cx: &App) -> Vec<(Entity<Controller>, AnyWindowHandle)> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// New-window creation is outside the Linux compile closure. Record the
+/// refusal in the Error Log rather than dropping the project silently.
+pub fn open_in_new_window(_pending: Pending, cx: &mut App) {
+    crate::error_log::shared(cx).borrow_mut().push(
+        "Open",
+        "Opening another editor window is outside the Linux compile closure.",
+    );
+}
+
+/// Linux has no OS tab groups in this shell; this is the same truthful
+/// unavailable result as opening another compile-shell window.
+pub fn open_in_new_tab(pending: Pending, _leader: u64, cx: &mut App) {
+    open_in_new_window(pending, cx);
 }

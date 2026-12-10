@@ -2,7 +2,7 @@
 //! reuses the shipping Linux presentation surface and fanout; the controller
 //! owns policy and transport while GPUI owns only painting.
 use crate::session::Controller;
-pub use crate::viewer_model::{Action, CHANNELS, OutputMode};
+pub use crate::viewer_model::{Action, CHANNELS, OutputMode, engine_quality};
 use gpui::{prelude::*, *};
 use pm_engine_service::{Channels, runtime::ViewerSurface};
 

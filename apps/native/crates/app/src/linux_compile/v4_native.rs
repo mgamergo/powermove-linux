@@ -28,3 +28,10 @@ pub fn menu_at(
 ) {
     cx.defer(move |cx| choose(None, cx));
 }
+
+/// Accessibility announcement presentation is not implemented by the Linux
+/// compile shell. The call is retained so status flows compile; no visual or
+/// behavioral success is reported back through this API.
+pub fn announce(_window: &Option<gpui::AnyWindowHandle>, _message: &str) {}
+
+pub fn announce_priority(_window: &Option<gpui::AnyWindowHandle>, _message: &str, _high: bool) {}

@@ -170,13 +170,11 @@ pub fn real_controller_linkage() -> bool {
 /// either waits for its own convergence chunk or is capability-gated off here.
 pub fn remaining_prefix_boundaries() -> &'static [&'static str] {
     &[
-        "session macOS product impl blocks: the large impl at session.rs remains macOS-gated because it still calls product methods outside this closure (extension hosting, media workers, home/pages/store, pro-media, raster/gizmo layers and save/open dialogs)",
-        "builtins panel views: builtins_linux::Host now runs pm-builtins and drains publications/requests, but lacks timeline/views/gizmos/native panel mounting and defers zoom placement writes",
-        "extensions execution: capability-gated refusal, inert project records preserved",
-        "pro-media generation: state compiles, generation reports unimplemented until M3",
-        "generated panels/project library/store/pages: linux_compile state shells remain; real modules are blocked on store_window::Services, v4_native, generated_panel host functions and project-library windows",
-        "first-run flow: planning types compile, platform drive/presentation joins later",
-        "media refresh/render cache workers: state shells only, workers join with viewer/media chunks",
+        "extensions execution: capability-gated refusal; inert project records and consent metadata are preserved but extension install/execution is outside C26c",
+        "pro-media generation: state compiles and generation reports unavailable until M3",
+        "generated panels/project library/store/pages: state shells compile, while interactive mounting is blocked on store services and project-library window presentation (C26d)",
+        "first-run flow: planning types compile; platform drive/presentation joins later",
+        "media refresh/render cache workers: state shells compile; workers join with viewer/media chunks",
         "studio panes/native control/window lifecycle: platform-native objects remain outside Linux",
     ]
 }
@@ -324,11 +322,14 @@ mod tests {
         assert!(runtime_contract_compiled());
         assert!(closure_module_references() != 0);
         assert!(real_controller_linkage());
-        assert!(
-            remaining_prefix_boundaries()
-                .iter()
-                .any(|entry| entry.contains("session macOS product impl"))
-        );
+        for closed in ["session macOS product impl", "builtins panel views"] {
+            assert!(
+                !remaining_prefix_boundaries()
+                    .iter()
+                    .any(|entry| entry.contains(closed)),
+                "closed boundary still listed: {closed}"
+            );
+        }
         assert!(
             remaining_prefix_boundaries()
                 .iter()
@@ -456,7 +457,8 @@ mod tests {
         }
 
         fn retire(&self) -> anyhow::Result<()> {
-            self.retired.store(true, std::sync::atomic::Ordering::Release);
+            self.retired
+                .store(true, std::sync::atomic::Ordering::Release);
             Ok(())
         }
 
@@ -552,7 +554,9 @@ mod tests {
             std::sync::Arc<dyn pm_engine_service::runtime::ViewerRuntime>,
         ) {
             let id = pm_engine_service::runtime::ViewerId(
-                self.next_viewer.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
+                self.next_viewer
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1,
             );
             (id, std::sync::Arc::new(CompileViewer::new(id)))
         }
@@ -1021,10 +1025,7 @@ mod tests {
         write_fixture_project(&path, None);
         fixture.entity.update(cx, |controller, _| {
             controller
-                .compile_open(
-                    name,
-                    pm_kernel::session::SessionSource::File(path.clone()),
-                )
+                .compile_open(name, pm_kernel::session::SessionSource::File(path.clone()))
                 .unwrap();
         });
         fixture
@@ -1061,7 +1062,12 @@ mod tests {
         assert!(cx.update(|cx| fixture.entity.read(cx).running()));
         assert!(cx.update(|cx| fixture.entity.read(cx).playing()));
 
-        assert!(send(&fixture, cx, "transport.seek", vec![serde_json::json!(1.25)]));
+        assert!(send(
+            &fixture,
+            cx,
+            "transport.seek",
+            vec![serde_json::json!(1.25)]
+        ));
         let (time, rate) = cx.update(|cx| {
             let controller = fixture.entity.read(cx);
             (controller.time(), controller.rate)
@@ -1075,9 +1081,7 @@ mod tests {
 
         assert!(send(&fixture, cx, "play", vec![]));
         assert!(!cx.update(|cx| fixture.entity.read(cx).running()));
-        let project = cx.update(|cx| {
-            fixture.entity.read(cx).session.clone().unwrap().project
-        });
+        let project = cx.update(|cx| fixture.entity.read(cx).session.clone().unwrap().project);
         assert!(fixture.kernel.published(&project).is_some());
     }
 
@@ -1127,7 +1131,11 @@ mod tests {
             .window
             .update(cx, |_, window, cx| {
                 assert!(integration.panel("viewer", bounds, window, cx).is_some());
-                assert!(integration.panel("workspaces", bounds, window, cx).is_some());
+                assert!(
+                    integration
+                        .panel("workspaces", bounds, window, cx)
+                        .is_some()
+                );
             })
             .unwrap();
     }
@@ -1183,16 +1191,95 @@ mod tests {
             controller.update_builtins(cx);
         });
         cx.run_until_parked();
-        fixture.entity.update(cx, |controller, cx| controller.drain_builtins(cx));
+        fixture
+            .entity
+            .update(cx, |controller, cx| controller.drain_builtins(cx));
         cx.update(|cx| {
             let controller = fixture.entity.read(cx);
             assert!(controller.builtins.runtime.is_some());
             assert!(controller.builtins.fact_updates >= 2);
         });
-        let project = cx.update(|cx| {
-            fixture.entity.read(cx).session.clone().unwrap().project
+        // Bridge::panel is exercised by the shell's real draw, not by calling
+        // it here: an AnyElement made outside a frame lives in GPUI's
+        // thread-local element arena until process end, which the leak
+        // detector rightly reports as a leaked view handle.
+        let mut visual = gpui::VisualTestContext::from_window(fixture.window.into(), cx);
+        visual.simulate_frame();
+        cx.update(|cx| {
+            let controller = fixture.entity.read(cx);
+            for panel in ["timeline", "inspector", "viewer"] {
+                assert!(
+                    controller.builtins.views.contains_key(panel),
+                    "{panel} did not mount as a shared SurfaceView"
+                );
+            }
+            assert!(controller.builtins.timeline.is_some());
+            assert!(controller.builtins.gizmos.is_some());
+            assert!(controller.builtins.timeline_place.is_some());
+            assert!(controller.builtins.viewer_place.is_some());
         });
+        // Mounted SurfaceViews remain in the window's last element tree. Drop
+        // the controller's handles and render once so the headless test does
+        // not leak entities whose product lifetime is the still-open window.
+        fixture.entity.update(cx, |controller, _| {
+            controller.builtins.views.clear();
+        });
+        fixture.window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        let mut visual = gpui::VisualTestContext::from_window(fixture.window.into(), cx);
+        visual.simulate_frame();
+        cx.run_until_parked();
+        let project = cx.update(|cx| fixture.entity.read(cx).session.clone().unwrap().project);
         assert!(fixture.kernel.published(&project).is_some());
+    }
+
+    #[gpui::test]
+    fn zoom_commands_write_deferred_viewer_placement(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "compile-shell-zoom-write");
+        let integration = fixture.integration.clone();
+        let accepted = fixture
+            .window
+            .update(cx, |_, window, cx| {
+                integration.command(
+                    &Command {
+                        name: "zoomIn".into(),
+                        args: vec![],
+                        token: None,
+                    },
+                    window,
+                    cx,
+                )
+            })
+            .unwrap();
+        assert!(accepted);
+        let project = cx.update(|cx| fixture.entity.read(cx).session.clone().unwrap().project);
+        let mut written = None;
+        for _ in 0..40 {
+            cx.executor().advance_clock(
+                crate::gizmo::NAVIGATION_IDLE + std::time::Duration::from_millis(10),
+            );
+            cx.run_until_parked();
+            let state = fixture.kernel.state();
+            written = state
+                .ui
+                .get(&project)
+                .and_then(|ui| ui.viewer.as_object())
+                .and_then(|viewer| viewer.get("zoom"))
+                .and_then(|zoom| zoom.as_f64());
+            if written.is_some_and(|zoom| zoom > 1.) {
+                break;
+            }
+        }
+        let zoom = written.expect("deferred viewer zoom write did not reach kernel UI state");
+        assert!(zoom > 1., "zoomIn wrote {zoom}");
+        let fit = fixture
+            .kernel
+            .state()
+            .ui
+            .get(&project)
+            .and_then(|ui| ui.viewer.as_object())
+            .and_then(|viewer| viewer.get("fit"))
+            .and_then(|fit| fit.as_bool());
+        assert_eq!(fit, Some(false));
     }
 
     #[gpui::test]

@@ -1,38 +1,485 @@
 //! Linux compile-closure builtins host. This runs the real pm-builtins panel
 //! runtime for the controller; extension hosting remains capability-gated off.
 use crate::session::Controller;
-use gpui::Context;
+use gpui::{App, Context, Entity, WeakEntity, Window, prelude::*};
+use pm_builtins::Publication;
 use serde_json::json;
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+    sync::Arc,
+};
 
 pub struct Host {
+    pub export_job: Option<Arc<crate::export_coordinator::Run>>,
     pub export_tasks: std::sync::Arc<std::sync::Mutex<pm_promedia::tasks::BackgroundTasks>>,
     pub media_observed: bool,
+    /// A ruler scrub is in progress; its final time writes once it ends.
+    pub scrubbing: bool,
+    pub scrub_time: Option<f64>,
     pub runtime: Option<Arc<pm_builtins::Builtins>>,
     pub publications: usize,
     pub platform_requests: usize,
+    /// Platform requests not yet answered by the controller.
+    pub requests: std::collections::VecDeque<pm_builtins::PlatformRequest>,
     pub fact_updates: usize,
+    /// First publications whose SurfaceView has not been laid out yet.
+    pub pending: BTreeMap<String, Publication>,
+    pub views: BTreeMap<String, Entity<crate::v4_view::SurfaceView>>,
+    pub natives: crate::v4_view::Natives,
+    pub timeline: Option<Entity<crate::timeline_surface::TimelineSurface>>,
+    pub gizmos: Option<Entity<crate::gizmo::GizmoSurface>>,
+    pub ready: BTreeSet<String>,
+    /// The timeline's open row menu answer while its shell menu is up.
+    pub timeline_menu: Option<crate::timeline_surface::Choose>,
+    pub timeline_place: Option<(pm_shell::layout::Rect, f32)>,
+    pub viewer_place: Option<pm_shell::layout::Rect>,
 }
 
 impl Default for Host {
     fn default() -> Self {
         Self {
+            export_job: None,
             export_tasks: Default::default(),
             media_observed: false,
+            scrubbing: false,
+            scrub_time: None,
             runtime: None,
             publications: 0,
             platform_requests: 0,
+            requests: Default::default(),
             fact_updates: 0,
+            pending: BTreeMap::new(),
+            views: BTreeMap::new(),
+            natives: crate::v4_view::Natives::default(),
+            timeline: None,
+            gizmos: None,
+            ready: BTreeSet::new(),
+            timeline_menu: None,
+            timeline_place: None,
+            viewer_place: None,
         }
     }
 }
 
+/// Timeline actions backed by the compile-shell controller. Editing gestures
+/// themselves are already planned by the shared timeline surface; this adapter
+/// owns only transport, status, menus and the few shell effects that have a
+/// real Linux implementation.
+struct CompileTimelineDelegate(WeakEntity<Controller>);
+
+impl CompileTimelineDelegate {
+    fn report_text(&self, text: String, cx: &mut App) {
+        let _ = self.0.update(cx, |controller, cx| {
+            controller.message = text;
+            cx.notify();
+        });
+    }
+}
+
+impl crate::timeline_surface::Delegate for CompileTimelineDelegate {
+    fn time(&self, cx: &App) -> f64 {
+        self.0.upgrade().map_or(0., |entity| entity.read(cx).time())
+    }
+
+    fn seek(&self, seconds: f64, cx: &mut App) {
+        let _ = self.0.update(cx, |controller, cx| {
+            controller.seek(seconds);
+            controller.tick_builtins(cx);
+        });
+    }
+
+    fn effect(&self, effect: pm_panel_timeline::HostEffect, cx: &mut App) {
+        use pm_panel_timeline::HostEffect;
+        match effect {
+            HostEffect::Seek(time) => self.seek(time, cx),
+            HostEffect::Status(message) => self.report(message, cx),
+            HostEffect::LockedStrip { message, .. } => {
+                self.report(message.unwrap_or_else(|| "Layer is locked".into()), cx);
+            }
+            HostEffect::Run(name) => self.command(&name, cx),
+            HostEffect::TogglePlayback => self.command("play", cx),
+            HostEffect::FrameComposition => {
+                let _ = self.0.update(cx, |controller, cx| {
+                    controller.view.zoom = None;
+                    controller.view.pan = [0., 0.];
+                    controller.view.scale.set(1.);
+                    controller.write_view(None, cx);
+                    cx.notify();
+                });
+            }
+            HostEffect::FocusGroup(group) => {
+                let _ = self.0.update(cx, |controller, cx| {
+                    controller.focus_group = group;
+                    controller.bind_composition();
+                    controller.update_builtins(cx);
+                    cx.notify();
+                });
+            }
+            HostEffect::FitCurves(_, _)
+            | HostEffect::OpenComposition(_)
+            | HostEffect::ShowLayerMenu(_)
+            | HostEffect::EditKeyValues(_)
+            | HostEffect::EditVelocity(_)
+            | HostEffect::ScaleKeys(_)
+            | HostEffect::CopyKeys(_)
+            | HostEffect::Import { .. }
+            | HostEffect::GatherMenu { .. } => {
+                self.report_text(
+                    "This timeline action is outside the Linux compile closure".into(),
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn report(&self, message: String, cx: &mut App) {
+        self.report_text(message, cx);
+    }
+
+    fn command(&self, name: &str, cx: &mut App) {
+        if let Some(controller) = self.0.upgrade() {
+            controller.read(cx).host.borrow().send_command(name, vec![]);
+        }
+    }
+
+    fn run(&self, name: &str, args: Vec<serde_json::Value>, cx: &mut App) {
+        if let Some(controller) = self.0.upgrade() {
+            controller.read(cx).host.borrow().send_command(name, args);
+        }
+    }
+
+    fn tracks_view(&self, view: Arc<pm_panel_timeline::TimelineModel>, cx: &mut App) {
+        if let Some(runtime) = self
+            .0
+            .upgrade()
+            .and_then(|entity| entity.read(cx).builtins.runtime.clone())
+        {
+            runtime.update_timeline_view(view);
+        }
+    }
+
+    fn timeline_outline(
+        &self,
+        view: Arc<pm_panel_timeline::TimelineModel>,
+        refresh: bool,
+        cx: &mut App,
+    ) {
+        if let Some(runtime) = self
+            .0
+            .upgrade()
+            .and_then(|entity| entity.read(cx).builtins.runtime.clone())
+        {
+            runtime.update_timeline_outline(view, refresh);
+        }
+    }
+
+    fn audio_gain_preview(&self, message: pm_engine_service::audio::GainPreview, cx: &mut App) {
+        if let Some(controller) = self.0.upgrade() {
+            controller.read(cx).audio_gain_preview(message);
+        }
+    }
+
+    fn scrubbing(&self, on: bool, cx: &mut App) {
+        let _ = self.0.update(cx, |controller, cx| {
+            controller.builtins.scrubbing = on;
+            if !on {
+                controller.finish_scrub();
+            }
+            controller.tick_builtins(cx);
+        });
+    }
+
+    fn skim(&self, seconds: Option<f64>, cx: &mut App) {
+        let _ = self.0.update(cx, |controller, _| {
+            if let Some(viewer) = &controller.viewer {
+                let time = seconds
+                    .and_then(|seconds| crate::session::frame_start_at(controller.rate, seconds));
+                let _ = viewer.skim(
+                    time.and_then(|ticks| pm_protocol::common::Ticks::new(ticks).ok()),
+                    crate::session::Controller::event_time(),
+                );
+            }
+        });
+    }
+
+    fn menu(
+        &self,
+        items: Vec<serde_json::Value>,
+        window: &mut Window,
+        cx: &mut App,
+        choose: crate::timeline_surface::Choose,
+    ) {
+        let at = window.mouse_position();
+        let _ = self.0.update(cx, |controller, cx| {
+            let mut index = 0;
+            let entries = timeline_menu_rows(&items, &mut index);
+            if entries.is_empty() {
+                return;
+            }
+            controller.builtins.timeline_menu = Some(choose);
+            controller
+                .host
+                .borrow()
+                .context_menu(&entries, f32::from(at.x), f32::from(at.y));
+            cx.notify();
+        });
+    }
+}
+
+fn timeline_menu_rows(values: &[serde_json::Value], index: &mut usize) -> Vec<pm_shell::MenuEntry> {
+    values
+        .iter()
+        .filter_map(|row| {
+            let current = *index;
+            *index += 1;
+            if row.is_null() {
+                return Some(pm_shell::MenuEntry::separator());
+            }
+            let label = row["label"].as_str()?;
+            if let Some(children) = row["children"].as_array() {
+                return Some(pm_shell::MenuEntry::submenu(
+                    label,
+                    timeline_menu_rows(children, index),
+                ));
+            }
+            if row["header"] == true {
+                return Some(pm_shell::MenuEntry::header(label));
+            }
+            let mut item =
+                pm_shell::MenuEntry::item(label, format!("linux.compile.timeline.menu.{current}"))
+                    .checked(row["checked"] == true);
+            item.enabled = row["disabled"] != true;
+            Some(item)
+        })
+        .collect()
+}
+
+/// Viewer-gizmo actions backed by the compile-shell controller. The shared
+/// gizmo surface owns hit testing and gesture planning; unavailable import and
+/// extension-tool side effects are reported rather than silently succeeding.
+struct CompileGizmoHost(WeakEntity<Controller>);
+
+impl crate::gizmo::Host for CompileGizmoHost {
+    fn sample_color(&self, _: &App) -> Option<crate::colour_picker::SampleSource> {
+        crate::colour_picker::portal_sample_source()
+    }
+
+    fn time(&self, cx: &App) -> f64 {
+        self.0.upgrade().map_or(0., |entity| entity.read(cx).time())
+    }
+
+    fn playing(&self, cx: &App) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|entity| entity.read(cx).playing())
+    }
+
+    fn viewer_grid(&self, cx: &App) -> Option<bool> {
+        self.0
+            .upgrade()
+            .map(|entity| entity.read(cx).viewer_surface.grid())
+    }
+
+    fn frame(
+        &self,
+        _bounds: gpui::Bounds<gpui::Pixels>,
+        cx: &App,
+    ) -> Option<crate::gizmo::ViewFrame> {
+        self.0.upgrade()?.read(cx).composition_frame()
+    }
+
+    fn tool(&self, cx: &App) -> crate::gizmo::Tool {
+        use crate::gizmo::Tool;
+        let Some(controller) = self.0.upgrade() else {
+            return Tool::Other;
+        };
+        match controller.read(cx).tool.as_str() {
+            "toolSelect" => Tool::Select,
+            "toolHand" => Tool::Hand,
+            "toolZoom" => Tool::Zoom,
+            "toolRotate" => Tool::Rotate,
+            "toolAnchor" => Tool::Anchor,
+            "toolShape" => Tool::Shape,
+            "toolText" => Tool::Text,
+            "toolPen" => Tool::Pen,
+            "toolEditPoints" => Tool::EditPoints,
+            "toolBend" => Tool::Bend,
+            "toolCut" => Tool::Cut,
+            _ => Tool::Other,
+        }
+    }
+
+    fn shape_variant(&self, cx: &App) -> String {
+        self.0.upgrade().map_or_else(
+            || "rect".into(),
+            |entity| entity.read(cx).shape_variant.clone(),
+        )
+    }
+
+    fn overlay(
+        &self,
+        _lines: Vec<pm_engine_service::OverlayLine>,
+        _at: Option<crate::gizmo_layer::Placement>,
+        _cx: &mut App,
+    ) {
+        // Selection lines need the composited gizmo layer/overlay renderer.
+        // The interactive gizmo surface itself is mounted; that last paint
+        // fanout is still outside this compile closure.
+    }
+
+    fn marks(&self, marks: Vec<crate::gizmo_layer::Mark>, cx: &mut App) {
+        let _ = self.0.update(cx, |controller, _| {
+            controller.gizmo_marks = marks;
+        });
+    }
+
+    fn navigate(&self, change: crate::gizmo::Navigate, cx: &mut App) {
+        let _ = self.0.update(cx, |controller, cx| {
+            let stage = controller.view.stage;
+            let center = gpui::point(
+                gpui::px((stage[0] / 2.) as f32),
+                gpui::px((stage[1] / 2.) as f32),
+            );
+            controller.view.navigate(change, center, 64.);
+            controller.write_view(Some(crate::gizmo::NAVIGATION_IDLE), cx);
+            cx.notify();
+        });
+    }
+
+    fn focus_canvas(&self, window: &mut Window, cx: &mut App) {
+        let shell = self
+            .0
+            .upgrade()
+            .and_then(|entity| entity.read(cx).shell.clone());
+        if let Some(shell) = shell.and_then(|shell| shell.upgrade()) {
+            let _ = shell.update(cx, |shell, cx| shell.focus_canvas(window, cx));
+        }
+    }
+
+    fn layer_menu(&self, layer: Option<String>, window: &mut Window, cx: &mut App) {
+        let at = window.mouse_position();
+        let _ = self.0.update(cx, |controller, cx| {
+            let entries = vec![pm_shell::MenuEntry::item("Fit Composition", "viewer.fit")];
+            let _ = layer;
+            controller
+                .host
+                .borrow()
+                .context_menu(&entries, f32::from(at.x), f32::from(at.y));
+            cx.notify();
+        });
+    }
+
+    fn report(&self, message: String, cx: &mut App) {
+        let _ = self.0.update(cx, |controller, cx| {
+            controller.message = message;
+            cx.notify();
+        });
+    }
+
+    fn pause(&self, cx: &mut App) {
+        let _ = self.0.update(cx, |controller, cx| {
+            controller.transport(pm_protocol::clock::TransportCommand::Pause);
+            controller.tick_builtins(cx);
+        });
+    }
+
+    fn command(&self, name: &str, cx: &mut App) {
+        if let Some(controller) = self.0.upgrade() {
+            controller.read(cx).host.borrow().send_command(name, vec![]);
+        }
+    }
+
+    fn drop_project_items(&self, cx: &mut App) {
+        self.report(
+            "Project-item drops are outside the Linux compile closure".into(),
+            cx,
+        );
+    }
+
+    fn drop_files(&self, _paths: Vec<std::path::PathBuf>, _alt: bool, cx: &mut App) {
+        self.report(
+            "Viewer file drops are outside the Linux compile closure".into(),
+            cx,
+        );
+    }
+
+    fn drop_effect(&self, _drop: crate::timeline_surface::EffectDrop, cx: &mut App) {
+        self.report(
+            "Effect drops are outside the Linux compile closure".into(),
+            cx,
+        );
+    }
+
+    fn reveal_in_timeline(&self, layer: &str, cx: &mut App) {
+        let timeline = self
+            .0
+            .upgrade()
+            .and_then(|entity| entity.read(cx).builtins.timeline.clone());
+        if let Some(timeline) = timeline {
+            let layer = layer.to_owned();
+            timeline.update(cx, |timeline, cx| timeline.scroll_to_layer(layer, cx));
+        }
+    }
+
+    fn effect_visible(&self, layer: &str, effect: &str, cx: &App) -> Option<bool> {
+        self.0.upgrade().and_then(|entity| {
+            entity
+                .read(cx)
+                .builtins
+                .runtime
+                .as_ref()?
+                .viewer_effect_visible(layer, effect)
+        })
+    }
+}
+
 impl Controller {
-    fn ensure_builtins_runtime(&mut self) -> Option<Arc<pm_builtins::Builtins>> {
+    /// Sends a disposable mixer gain edit to the real Linux audio mirror.
+    /// The main viewer owns the composition's playback; popout surfaces are
+    /// presentation fanout, not independent audio runtimes.
+    pub(crate) fn audio_gain_preview(&self, message: pm_engine_service::audio::GainPreview) {
+        if let Some(viewer) = &self.viewer
+            && let Err(error) = viewer.audio_gain_preview(message)
+        {
+            eprintln!("gain preview refused: {error}");
+        }
+    }
+
+    /// Where the composition is drawn in the window, at what scale. The
+    /// shell's viewer slot wins; while the builtin chrome owns the slot the
+    /// panel rect recorded by `builtin_panel` is the same geometry.
+    pub(crate) fn composition_frame(&self) -> Option<crate::gizmo::ViewFrame> {
+        let slot = self
+            .host
+            .borrow()
+            .viewer_rect
+            .get()
+            .or(self.builtins.viewer_place)?;
+        let scale = self.view.scale.get();
+        let (w, h) = (self.dimensions[0] * scale, self.dimensions[1] * scale);
+        Some(crate::gizmo::ViewFrame {
+            origin: gpui::point(
+                gpui::px(slot.x + (slot.w - w as f32) / 2. + self.view.shown_pan()[0] as f32),
+                gpui::px(slot.y + (slot.h - h as f32) / 2. + self.view.shown_pan()[1] as f32),
+            ),
+            scale,
+            size: self.dimensions,
+        })
+    }
+
+    fn ensure_builtins_runtime(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<Arc<pm_builtins::Builtins>> {
         if let Some(runtime) = &self.builtins.runtime {
             return Some(runtime.clone());
         }
         let project = self.session.as_ref()?.project.clone();
+        // A V8 owner thread must never wake GPUI's scheduler directly: tests
+        // rightly reject that cross-thread wake and a closing window can race
+        // it. Initial mounting is polled below; later controller gestures drain
+        // the runtime when they publish facts or answer platform requests.
         let mut runtime = match pm_builtins::Builtins::new(self.kernel.clone(), &project, || {}) {
             Ok(runtime) => runtime,
             Err(error) => {
@@ -41,11 +488,99 @@ impl Controller {
             }
         };
         runtime.refuse_extension_hosting(crate::seams::extensions::LINUX_UNAVAILABLE);
-        if let Err(error) = runtime.mount("inspector") {
-            self.message = format!("Could not mount Inspector: {error}");
+        let mut tickets = Vec::new();
+        for panel in ["timeline", "viewer", "inspector"] {
+            tickets.push((panel, runtime.mount(panel)));
         }
+
+        // The builtins' native leases are real GPUI entities owned by this
+        // controller: the timeline surface and the viewer's transparent gizmo
+        // surface. The JSX surface mounts them through `Natives::views` when a
+        // publication names their native lease.
+        let tokens = self.host.borrow().tokens().clone();
+        let delegate = Rc::new(CompileTimelineDelegate(cx.entity().downgrade()));
+        let timeline = cx.new(|cx| {
+            crate::timeline_surface::TimelineSurface::new(
+                self.kernel.clone(),
+                project.clone(),
+                tokens.clone(),
+                delegate,
+                Default::default(),
+                cx,
+            )
+        });
+        self.builtins
+            .natives
+            .views
+            .borrow_mut()
+            .insert("timeline".into(), timeline.clone().into());
+        self.builtins.timeline = Some(timeline);
+        let gizmo_host = Rc::new(CompileGizmoHost(cx.entity().downgrade()));
+        let gizmos = cx.new(|_| {
+            crate::gizmo::GizmoSurface::new(
+                self.kernel.clone(),
+                project.clone(),
+                tokens,
+                gizmo_host,
+            )
+        });
+        self.builtins
+            .natives
+            .views
+            .borrow_mut()
+            .insert("viewer.gizmos".into(), gizmos.clone().into());
+        self.builtins.gizmos = Some(gizmos);
+        *self.builtins.natives.gain_preview.borrow_mut() = Some(cx.entity().downgrade());
+        *self.builtins.natives.sample_color.borrow_mut() =
+            crate::colour_picker::portal_sample_source();
+
         let runtime = Arc::new(runtime);
+        if let Some(timeline) = &self.builtins.timeline {
+            timeline.update(cx, |timeline, _| timeline.set_outline_runtime(&runtime));
+        }
         self.builtins.runtime = Some(runtime.clone());
+        let mount_count = tickets.len();
+        let mount_progress = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker_progress = mount_progress.clone();
+        cx.background_executor()
+            .spawn(async move {
+                for (_, ticket) in tickets {
+                    if let Ok(ticket) = ticket {
+                        let _ = pollster::block_on(ticket);
+                    }
+                    worker_progress.fetch_add(1, std::sync::atomic::Ordering::Release);
+                }
+            })
+            .detach();
+        // Poll initial mounting from GPUI's own timer, never from the runtime
+        // worker. The compile shell has no display-link playback loop yet; once
+        // the initial mount settles, command and transport paths drain explicitly.
+        let runtime_weak = Arc::downgrade(&runtime);
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(50))
+                    .await;
+                let polling = this
+                    .update(cx, |controller, cx| {
+                        if !controller
+                            .builtins
+                            .runtime
+                            .as_ref()
+                            .is_some_and(|current| Arc::as_ptr(current) == runtime_weak.as_ptr())
+                        {
+                            return false;
+                        }
+                        controller.drain_builtins(cx);
+                        mount_progress.load(std::sync::atomic::Ordering::Acquire) < mount_count
+                    })
+                    .unwrap_or(false);
+                if !polling {
+                    break;
+                }
+            }
+        })
+        .detach();
         Some(runtime)
     }
 
@@ -75,7 +610,7 @@ impl Controller {
     /// shell mounts Inspector as its minimal coherent panel set; richer panel
     /// mounting belongs with the product workspace handoff.
     pub fn tick_builtins(&mut self, cx: &mut Context<Self>) {
-        let Some(runtime) = self.ensure_builtins_runtime() else {
+        let Some(runtime) = self.ensure_builtins_runtime(cx) else {
             return;
         };
         let facts = self.builtins_facts();
@@ -97,7 +632,7 @@ impl Controller {
 
     /// Publishes current project facts to every mounted builtin panel.
     pub fn update_builtins(&mut self, cx: &mut Context<Self>) {
-        let Some(runtime) = self.ensure_builtins_runtime() else {
+        let Some(runtime) = self.ensure_builtins_runtime(cx) else {
             return;
         };
         let facts = self.builtins_facts();
@@ -118,17 +653,252 @@ impl Controller {
     /// runtime. UI mounting of those publications joins with the workspace
     /// panel surface; requests are counted rather than executed here so
     /// capability-gated extension behavior cannot escape through this host.
-    pub fn drain_builtins(&mut self, _cx: &mut Context<Self>) {
+    pub fn drain_builtins(&mut self, cx: &mut Context<Self>) {
         let Some(runtime) = self.builtins.runtime.clone() else {
             return;
         };
-        self.builtins.publications += runtime.take_publications().len();
-        self.builtins.platform_requests += runtime.take_platform_requests().len();
+        let mut mounted = false;
+        for publication in runtime.take_publications() {
+            self.builtins.ready.insert(publication.panel.clone());
+            if let Some(view) = self.builtins.views.get(&publication.panel) {
+                view.update(cx, |view, cx| view.publish(publication, cx));
+            } else {
+                self.builtins
+                    .pending
+                    .insert(publication.panel.clone(), publication);
+                mounted = true;
+            }
+            self.builtins.publications += 1;
+        }
+        for error in runtime.take_errors() {
+            eprintln!("v4: {error}");
+        }
+        let requests = runtime.take_platform_requests();
+        self.builtins.platform_requests += requests.len();
+        let had_requests = !requests.is_empty();
+        self.builtins.requests.extend(requests);
+        if had_requests {
+            self.host.borrow().send_command("v4.platform", vec![]);
+        }
+        // Existing surfaces notify themselves; only a first mount needs the shell.
+        if mounted {
+            cx.notify();
+        }
     }
 
-    /// Zooms the portable viewer placement. Persistence of that placement
-    /// through the workspace/navigation write path is still a product-shell
-    /// boundary; the navigation math and controller state are real.
+    /// Mounts one published builtin as the real shared `SurfaceView`. The
+    /// viewer's video canvas remains controller-owned; the caller layers this
+    /// chrome over it. Timeline and viewer.gizmos leases resolve through the
+    /// native view registry created with the runtime.
+    pub(crate) fn builtin_view(
+        &mut self,
+        id: &str,
+        bounds: pm_shell::layout::Rect,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<crate::v4_view::SurfaceView>> {
+        let runtime = self.ensure_builtins_runtime(cx)?;
+        if !self.builtins.ready.contains(id) {
+            return None;
+        }
+        let tokens = self.host.borrow().tokens().clone();
+        if let Some(publication) = self.builtins.pending.remove(id) {
+            let natives = self.builtins.natives.clone();
+            let view = cx.new(|cx| {
+                crate::v4_view::SurfaceView::new(
+                    runtime,
+                    publication,
+                    tokens.clone(),
+                    natives,
+                    window,
+                    cx,
+                )
+            });
+            if id == "timeline" {
+                self.builtins.natives.outline.bind(view.downgrade());
+            }
+            self.builtins.views.insert(id.into(), view);
+        }
+        let view = self.builtins.views.get(id).cloned()?;
+        view.update(cx, |view, cx| {
+            view.attach(window, cx);
+            if *view.tokens() != tokens {
+                view.retheme(tokens.clone(), cx);
+            }
+        });
+        if id == "timeline" {
+            self.builtins.timeline_place = Some((bounds, tokens.metrics.header));
+            if let Some(timeline) = &self.builtins.timeline {
+                timeline.update(cx, |timeline, cx| timeline.set_tokens(tokens.clone(), cx));
+            }
+        }
+        if id == "viewer" {
+            self.builtins.viewer_place = Some(bounds);
+            let body = [
+                bounds.w as f64,
+                (bounds.h - tokens.metrics.header).max(1.) as f64,
+            ];
+            if self.view.stage != body {
+                self.view.stage = body;
+                cx.defer_in(window, |controller, _, cx| controller.update_builtins(cx));
+            }
+            let fit = crate::panels::fit_scale(
+                body[0] as f32,
+                body[1] as f32,
+                self.dimensions,
+                tokens.metrics.inset
+                    + if self.rulers {
+                        tokens.metrics.viewer_ruler
+                    } else {
+                        0.
+                    },
+            );
+            let scale = self.view.zoom.unwrap_or(fit);
+            self.view.scale.set(scale);
+        }
+        Some(view)
+    }
+
+    /// Mounts one published builtin as the real shared `SurfaceView` element.
+    pub fn builtin_panel(
+        &mut self,
+        id: &str,
+        bounds: pm_shell::layout::Rect,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        self.builtin_view(id, bounds, window, cx)
+            .map(|view| view.into_any_element())
+    }
+
+    /// Writes the viewer placement now or after `after`, replacing any write
+    /// not yet made. Deferred writes coalesce hot zoom/pan gestures into one
+    /// kernel state transaction, as the product controller does.
+    pub(crate) fn write_view(
+        &mut self,
+        after: Option<std::time::Duration>,
+        cx: &mut Context<Self>,
+    ) {
+        self.view_write = Some(cx.spawn(async move |this, cx| {
+            if let Some(after) = after {
+                cx.background_executor().timer(after).await;
+            }
+            let Ok(pending) = this.update(cx, |controller, cx| {
+                cx.notify();
+                controller.write_ui()
+            }) else {
+                return;
+            };
+            if let Some(pending) = pending {
+                // Poll the one-shot rather than registering GPUI's waker in
+                // the kernel thread. That keeps the write host-deterministic;
+                // the idle delay already coalesces the hot gesture.
+                loop {
+                    if pending.try_take().is_some() {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(5))
+                        .await;
+                }
+            }
+            let _ = this.update(cx, |controller, cx| {
+                controller.view.written();
+                controller.update_builtins(cx);
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Answers builtin platform requests that belong to the mounted compile
+    /// closure. Extension/file-dialog/media services remain capability-gated
+    /// and receive an explicit unavailable error rather than a silent success.
+    pub fn builtin_platform(&mut self, cx: &mut Context<Self>) {
+        use serde_json::Value;
+        let Some(runtime) = self.builtins.runtime.clone() else {
+            return;
+        };
+        while let Some(request) = self.builtins.requests.pop_front() {
+            if !self.builtins.ready.contains(&request.panel) {
+                runtime.platform_reply(request.id, Err("Panel is not ready".into()));
+                continue;
+            }
+            let result = match request.operation.as_str() {
+                "timeline.effect" | "viewer.action" => {
+                    match request.input["kind"].as_str() {
+                        Some("seek") => {
+                            if let Some(time) = request.input["time"].as_f64() {
+                                self.seek(time);
+                            }
+                        }
+                        Some("status") => {
+                            if let Some(message) = request.input["message"].as_str() {
+                                self.note(message.to_owned(), cx);
+                            }
+                        }
+                        Some("pause") => {
+                            self.transport(pm_protocol::clock::TransportCommand::Pause);
+                        }
+                        Some("command") => {
+                            let name = request.input["name"].as_str().unwrap_or("");
+                            let args = request.input["args"]
+                                .as_array()
+                                .cloned()
+                                .unwrap_or_default();
+                            self.host.borrow().send_command(name, args);
+                        }
+                        Some("focusGroup") => {
+                            self.focus_group = request.input["id"]
+                                .as_str()
+                                .filter(|id| !id.is_empty())
+                                .map(str::to_owned);
+                            self.bind_composition();
+                        }
+                        Some("openComposition") => {
+                            let id = request.input["id"].as_str().unwrap_or("");
+                            let valid = self
+                                .published
+                                .as_ref()
+                                .and_then(|published| published.snapshot.root())
+                                .is_some_and(|root| {
+                                    pm_kernel::model::comp_node(root, Some(id)).is_some()
+                                });
+                            if valid {
+                                let document = self
+                                    .published
+                                    .as_ref()
+                                    .map(|published| published.snapshot.doc_id)
+                                    .unwrap_or_default();
+                                self.compile_kernel_call(
+                                    pm_kernel::Call::OpenComposition {
+                                        comp_id: id.into(),
+                                        document,
+                                    },
+                                    cx,
+                                );
+                            }
+                        }
+                        Some("compositionSettings") => {
+                            self.message =
+                                "Composition settings are outside the Linux compile closure".into();
+                        }
+                        _ => {
+                            self.message = format!(
+                                "Native action unavailable: {}",
+                                request.input["action"].as_str().unwrap_or("unknown")
+                            );
+                        }
+                    }
+                    Ok(Value::Null)
+                }
+                operation => Err(format!("Native service unavailable: {operation}")),
+            };
+            runtime.platform_reply(request.id, result);
+        }
+    }
+
+    /// Zooms the portable viewer placement and coalesces its persistence
+    /// through the same deferred viewer write used by gesture navigation.
     pub(crate) fn step_zoom(
         &mut self,
         factor: f64,
@@ -147,6 +917,32 @@ impl Controller {
         let at = window.mouse_position();
         self.view
             .navigate(crate::gizmo::Navigate::Zoom { factor, at }, center, limit);
+        self.write_view(Some(crate::gizmo::NAVIGATION_IDLE), cx);
         cx.notify();
+    }
+}
+
+impl Controller {
+    /// The open project's asset names, by id (what the Project shows).
+    pub(crate) fn asset_names(&self) -> std::collections::HashMap<String, String> {
+        self.published
+            .as_ref()
+            .map(|published| crate::project_actions::asset_names(published))
+            .unwrap_or_default()
+    }
+
+    /// View-only builtin updates use the same Linux compile-shell runtime
+    /// update; scoped deferral beyond that remains product work.
+    pub(crate) fn update_view_builtins(&mut self, cx: &mut Context<Self>) {
+        self.update_builtins(cx);
+    }
+
+    /// The Agent launcher sheet is outside the compile closure.
+    pub(crate) fn open_agent_from_launcher(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.note(crate::seams::extensions::LINUX_UNAVAILABLE.into(), cx);
     }
 }

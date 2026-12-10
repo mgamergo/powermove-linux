@@ -189,3 +189,62 @@ pub enum PastedMedia {
 pub(crate) fn history_labels(_undo: Option<&str>, _redo: Option<&str>) {
     // linux_compile_shell_history_labels: the converged menu seam owns this later.
 }
+
+/// Process-activity token on Linux. GPUI/desktop portals expose no direct
+/// equivalent of AppKit's activity token in this compile closure; the value
+/// is explicit state rather than a pretend OS assertion.
+#[cfg(target_os = "linux")]
+pub(crate) struct Busy {
+    #[allow(dead_code)]
+    reason: &'static str,
+}
+
+#[cfg(target_os = "linux")]
+impl Busy {
+    pub fn begin(reason: &'static str) -> Self {
+        Self { reason }
+    }
+}
+
+/// Reveal a file in the desktop file manager when the handoff is available.
+#[cfg(target_os = "linux")]
+pub(crate) fn reveal(path: &std::path::Path) {
+    let target = if path.is_dir() {
+        path
+    } else {
+        path.parent().unwrap_or(path)
+    };
+    let _ = std::process::Command::new("xdg-open")
+        .arg(target)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+fn unavailable_path_answer() -> async_channel::Receiver<Option<PathBuf>> {
+    let (tx, rx) = async_channel::bounded(1);
+    let _ = tx.try_send(None);
+    rx
+}
+
+/// The compile shell cannot present a portal picker without an `App` borrow at
+/// this legacy call boundary. `None` is a cancelled/unavailable answer, never
+/// a chosen path.
+#[cfg(target_os = "linux")]
+pub(crate) fn paths(
+    _window: &Option<gpui::AnyWindowHandle>,
+    _save: bool,
+) -> async_channel::Receiver<Option<PathBuf>> {
+    unavailable_path_answer()
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn paths_named_in(
+    _window: &Option<gpui::AnyWindowHandle>,
+    _save: bool,
+    _name: &str,
+    _folder: Option<&std::path::Path>,
+) -> async_channel::Receiver<Option<PathBuf>> {
+    unavailable_path_answer()
+}

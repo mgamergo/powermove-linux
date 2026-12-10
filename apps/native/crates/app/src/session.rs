@@ -1,11 +1,8 @@
-use crate::shader_panel::ShaderPanelController as _;
 use crate::seams::file_drop::FileDrops;
+use crate::shader_panel::ShaderPanelController as _;
 use crate::{panels, platform};
 use gpui::{prelude::*, *};
 use pm_engine_service::MediaCatalog;
-#[cfg(target_os = "macos")]
-use pm_engine_service::{EngineService, Viewer, ViewerConfig};
-#[cfg(target_os = "linux")]
 use pm_engine_service::runtime::{EngineHost, ViewerRuntime};
 use pm_kernel::{
     session::*,
@@ -176,8 +173,12 @@ pub(crate) async fn recovery_answer<A>(
         if cancellation.as_mut().poll(cx).is_ready() {
             return std::task::Poll::Ready(Err(()));
         }
-        answer.as_mut().poll(cx).map(|answer| Ok(answer.ok().flatten()))
-    }).await
+        answer
+            .as_mut()
+            .poll(cx)
+            .map(|answer| Ok(answer.ok().flatten()))
+    })
+    .await
 }
 
 #[derive(Clone)]
@@ -198,13 +199,12 @@ pub struct Controller {
     pub extensions: crate::extensions::Extensions,
     #[cfg(target_os = "macos")]
     pub(crate) project_extension_scope: Option<(u64, pm_compat_runner::host::ProjectScope)>,
+    #[cfg(target_os = "linux")]
+    pub(crate) project_extension_scope: Option<(u64, crate::project_extensions::ProjectScope)>,
     pub font_broker: Option<pm_text::host::FontBroker>,
     /// Per-composition navigation view, scoped to the live document identity.
     composition_views: std::collections::BTreeMap<(u64, String), CompositionView>,
     pub kernel: KernelHandle,
-    #[cfg(target_os = "macos")]
-    pub engine: Arc<EngineService>,
-    #[cfg(target_os = "linux")]
     pub engine: Arc<dyn EngineHost>,
     pub host: Rc<RefCell<Host>>,
     pub profile: PathBuf,
@@ -216,9 +216,6 @@ pub struct Controller {
     pub(crate) waiting_folders: Vec<pm_first_launch::WaitingFolder>,
     pub session: Option<SessionHandle>,
     pub published: Option<Arc<Published>>,
-    #[cfg(target_os = "macos")]
-    pub viewer: Option<Viewer>,
-    #[cfg(target_os = "linux")]
     pub viewer: Option<Arc<dyn ViewerRuntime>>,
     /// Linux presentation surface owned by this controller.
     #[cfg(target_os = "linux")]
@@ -262,7 +259,7 @@ pub struct Controller {
     #[cfg(target_os = "macos")]
     pub(crate) busy: Option<crate::platform::Busy>,
     #[cfg(target_os = "linux")]
-    pub(crate) busy: Option<()>,
+    pub(crate) busy: Option<crate::platform::Busy>,
     /// The project an open is reading, shown until it lands or fails, and
     /// then until the panels have drawn it (`settling`).
     pub opening_name: Option<String>,
@@ -558,7 +555,11 @@ fn restore_step(now: RestoreNow) -> RestoreStep {
     let open = !now.quitting
         && !now.busy
         && (now.shown || (now.spaced && (now.quiet || now.waited >= RESTORE_POSTPONE)));
-    if open { RestoreStep::Open } else { RestoreStep::Wait }
+    if open {
+        RestoreStep::Open
+    } else {
+        RestoreStep::Wait
+    }
 }
 
 /// Why a project opened as a copy, in user language (never the enum name):
@@ -697,9 +698,10 @@ impl pm_shell::integration::Integration for Bridge {
         self.0.update(cx, |v, cx| v.command(cmd, w, cx))
     }
     #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
-    fn command(&self, cmd: &ShellCommand, _w: &mut Window, cx: &mut App) -> bool {
-        self.0
-            .update(cx, |v, cx| v.surface_command(&cmd.name, &cmd.args, cx))
+    fn command(&self, cmd: &ShellCommand, window: &mut Window, cx: &mut App) -> bool {
+        self.0.update(cx, |v, cx| {
+            v.surface_command(&cmd.name, &cmd.args, window, cx)
+        })
     }
     fn checked(&self, cx: &App) -> std::collections::BTreeSet<String> {
         self.0.read(cx).checked_commands(cx)
@@ -737,11 +739,28 @@ impl pm_shell::integration::Integration for Bridge {
         &self,
         id: &str,
         bounds: pm_shell::layout::Rect,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
         self.0.update(cx, |v, cx| {
-            crate::viewer2::panel(v, id, bounds, cx)
+            if id == "viewer" {
+                let video = crate::viewer2::panel(v, id, bounds, cx);
+                let chrome = v.builtin_panel(id, bounds, window, cx);
+                return match (video, chrome) {
+                    (Some(video), Some(chrome)) => Some(
+                        div()
+                            .relative()
+                            .size_full()
+                            .child(video)
+                            .child(div().absolute().inset_0().child(chrome))
+                            .into_any_element(),
+                    ),
+                    (Some(video), None) => Some(video),
+                    (None, chrome) => chrome,
+                    (None, None) => None,
+                };
+            }
+            v.builtin_panel(id, bounds, window, cx)
                 .or_else(|| crate::workspaces::panel(v, id, bounds, cx))
         })
     }
@@ -1143,9 +1162,9 @@ impl pm_shell::integration::Integration for Bridge {
             return String::new();
         }
         let presented = c.viewer.as_ref().map_or(0, |v| v.status().presented);
-        let playback = c
-            .frame_facts
-            .playback_state(c.playing(), presented, std::time::Instant::now());
+        let playback =
+            c.frame_facts
+                .playback_state(c.playing(), presented, std::time::Instant::now());
         format!(
             "{playback} · {}",
             panels::format_facts(c.dimensions, c.rate.to_f64())
@@ -1343,7 +1362,10 @@ mod first_save_tests {
     #[test]
     fn a_save_to_a_chosen_place_says_where() {
         let note = super::saved_where(std::path::Path::new("/Users/someone/Movies/Paper.pmv"));
-        assert_eq!(note, "Saved “Paper.pmv” in Movies. File ▸ Show in Finder shows it.");
+        assert_eq!(
+            note,
+            "Saved “Paper.pmv” in Movies. File ▸ Show in Finder shows it."
+        );
     }
 }
 /// A background project has a question: the editor in front says so once.
@@ -1368,7 +1390,10 @@ pub(crate) fn waiting_note(name: &str) -> String {
 /// `Closed { id: 3 }` print.
 fn raw_error(text: &str) -> bool {
     let text = text.trim();
-    let name: String = text.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+    let name: String = text
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
     let rest = &text[name.len()..];
     name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
         && !name.contains(' ')
@@ -1432,7 +1457,12 @@ mod raw_error_tests {
     }
     #[test]
     fn a_program_error_value_never_reads_as_status() {
-        for raw in [r#"Storage("Kernel state changed")"#, "GestureActive()", "Closed { id: 3 }", r#"Kernel("x")"#] {
+        for raw in [
+            r#"Storage("Kernel state changed")"#,
+            "GestureActive()",
+            "Closed { id: 3 }",
+            r#"Kernel("x")"#,
+        ] {
             assert!(super::raw_error(raw), "{raw}");
         }
         for plain in [
@@ -1446,7 +1476,10 @@ mod raw_error_tests {
         }
     }
 }
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "linux-compile-shell")
+))]
 impl Controller {
     /// A program's error value left in the status line goes to the Error Log
     /// and reads as [`RAW_ERROR_NOTE`] until the next edit (PM-476).
@@ -1499,7 +1532,7 @@ impl Controller {
         };
         let project = session.project.clone();
         let kernel = self.kernel.clone();
-        crate::v4_native::announce(&self.host.borrow().window, &message);
+        crate::v4_native::announce(&self.host.borrow().window_handle(), &message);
         self.note(message.clone(), cx);
         let mut unique = Vec::new();
         for id in layers {
@@ -1508,9 +1541,10 @@ impl Controller {
             }
         }
         if unique.is_empty() {
-            self.action_toast = Some(cx.new(|cx| {
-                crate::action_toast::ToastView::notice(Some("lock.fill"), message, cx)
-            }));
+            self.action_toast =
+                Some(cx.new(|cx| {
+                    crate::action_toast::ToastView::notice(Some("lock.fill"), message, cx)
+                }));
         } else {
             let label = if unique.len() > 1 {
                 "Unlock All"
@@ -1587,7 +1621,10 @@ impl Controller {
                 layer.name.to_string_lossy(),
                 group.name.to_string_lossy()
             ),
-            (Some(layer), _) => format!("“{}” is locked — can't {action}", layer.name.to_string_lossy()),
+            (Some(layer), _) => format!(
+                "“{}” is locked — can't {action}",
+                layer.name.to_string_lossy()
+            ),
             _ => format!("That layer is locked — can't {action}"),
         };
         self.show_locked_toast(
@@ -1629,7 +1666,12 @@ impl Controller {
         if let Some(note) = &self.closing_note {
             return note.clone();
         }
-        if let Some(progress) = self.builtins.export_job.as_ref().and_then(|run| run.status()) {
+        if let Some(progress) = self
+            .builtins
+            .export_job
+            .as_ref()
+            .and_then(|run| run.status())
+        {
             return progress;
         }
         let preview_pause = self
@@ -1663,7 +1705,7 @@ impl Controller {
 
     pub fn new(
         kernel: KernelHandle,
-        engine: Arc<EngineService>,
+        engine: Arc<dyn EngineHost>,
         profile: PathBuf,
         electron: Option<PathBuf>,
         mcp: Arc<crate::mcp::Host>,
@@ -1683,11 +1725,14 @@ impl Controller {
         .detach();
         cx.observe_global::<crate::pro_media::MediaPassDone>(|v, cx| v.refresh_waiting_folders(cx))
             .detach();
-        crate::render_frames::install(engine.render_cache());
-        sync_render_storage(&pro_media, &engine);
-        engine
-            .render_cache()
-            .set_background(pro_media.preferences().background());
+        #[cfg(target_os = "macos")]
+        {
+            crate::render_frames::install(engine.render_cache());
+            sync_render_storage(&pro_media, &engine);
+            engine
+                .render_cache()
+                .set_background(pro_media.preferences().background());
+        }
         let pro_events = pro_media.event_receiver.clone();
         cx.spawn(async move |this, cx| {
             while let Ok(first) = pro_events.recv().await {
@@ -1707,21 +1752,37 @@ impl Controller {
         // The profile's Appearance, from launch on.
         crate::appearance::follow(&kernel.state());
         let events = kernel.subscribe();
-        let (tx, rx) = async_channel::unbounded();
+        // Kernel events are a blocking OS channel. The forwarder therefore
+        // writes into a synchronous queue and the foreground polls it on the
+        // executor's own timer; a foreign thread must never wake GPUI's test
+        // or app scheduler directly.
+        let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             while let Ok(e) = events.recv() {
-                if tx.send_blocking(e).is_err() {
+                if tx.send(e).is_err() {
                     break;
                 }
             }
         });
         cx.spawn(async move |this, cx| {
-            while let Ok(first) = rx.recv().await {
+            loop {
                 // Coalesce a burst (an MCP run publishes several revisions):
                 // one refresh reads the newest publication for all of them.
-                let mut events = vec![first];
+                let mut events = Vec::new();
                 while let Ok(e) = rx.try_recv() {
                     events.push(e);
+                }
+                if events.is_empty() {
+                    match rx.try_recv() {
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(20))
+                                .await;
+                            continue;
+                        }
+                        Ok(e) => events.push(e),
+                    }
                 }
                 if this
                     .update(cx, |v, cx| {
@@ -1771,14 +1832,23 @@ impl Controller {
             }
         })
         .detach();
-        let layer = host.borrow().viewer_layer();
-        pm_engine_service::layers::configure_layer(
-            objc2::MainThreadMarker::new().unwrap(),
-            &layer,
-            &engine.metal_device(),
-        )
-        .expect("viewer layer");
-        host.borrow().set_viewer_label("Composition viewer");
+        #[cfg(target_os = "macos")]
+        {
+            let layer = host.borrow().viewer_layer();
+            pm_engine_service::layers::configure_layer(
+                objc2::MainThreadMarker::new().unwrap(),
+                &layer,
+                &engine.metal_device(),
+            )
+            .expect("viewer layer");
+            host.borrow().set_viewer_label("Composition viewer");
+        }
+        #[cfg(target_os = "linux")]
+        let viewer_surface = crate::linux::viewer::LinuxViewerSurface::default();
+        #[cfg(target_os = "linux")]
+        let viewer_surface_fanout = Arc::new(crate::linux::viewer::ViewerSurfaceFanout::new(
+            viewer_surface.clone(),
+        ));
         let mut builtins = crate::builtins::Host::default();
         builtins.export_tasks = crate::export_coordinator::tasks();
         // A viewer made before the window's extensions start draws their
@@ -1789,6 +1859,7 @@ impl Controller {
         Self {
             builtins,
             extensions,
+            #[cfg(target_os = "macos")]
             project_extension_scope: None,
             font_broker: None,
             composition_views: Default::default(),
@@ -1801,6 +1872,12 @@ impl Controller {
             session: None,
             published: None,
             viewer: None,
+            #[cfg(target_os = "linux")]
+            viewer_surface,
+            #[cfg(target_os = "linux")]
+            viewer_surface_fanout,
+            #[cfg(target_os = "linux")]
+            viewer_draw_in_flight: Arc::new(false.into()),
             viewer_shown: None,
             extensions_shown: None,
             media: MediaCatalog::default(),
@@ -1868,6 +1945,7 @@ impl Controller {
             playback: Default::default(),
             popout: None,
             studio_panes: vec![],
+            #[cfg(target_os = "macos")]
             studio_pane_targets: vec![],
             studio_pane_sender: None,
             studio_pane_scenes: Default::default(),
@@ -1901,6 +1979,7 @@ impl Controller {
             stop_offered: None,
             reopening_stopped: false,
             mcp,
+            project_extension_scope: None,
             job_overrides: Default::default(),
             poster_revision: None,
             window_key: 0,
@@ -1967,9 +2046,12 @@ impl Controller {
                 });
                 let Ok(current) = current else { break };
                 sequence = Some(current);
-                cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(150))
+                    .await;
             }
-        }).detach();
+        })
+        .detach();
         self.load_recent(cx);
         match opening {
             Some(pending) => self.apply_pending(pending, cx),
@@ -2222,7 +2304,7 @@ impl Controller {
                     // have joined their groups (until then every window is).
                     let shown = |v: &Self| {
                         !pm_shell::restore_arranging()
-                            && pm_shell::window_shown(&v.host.borrow().window)
+                            && pm_shell::window_shown(&v.host.borrow().window_handle())
                     };
                     for _ in 0..FRONT_WAIT_LOOKS {
                         if pm_shell::front_restoring().is_none()
@@ -2244,7 +2326,16 @@ impl Controller {
                                 shown: shown(v),
                                 quitting: crate::lifecycle::quitting(cx),
                                 busy: v.mcp.operation_in_progress(),
-                                quiet: pm_engine_service::jobs::app_quiet_for(RESTORE_QUIET),
+                                quiet: {
+                                    #[cfg(target_os = "macos")]
+                                    {
+                                        pm_engine_service::jobs::app_quiet_for(RESTORE_QUIET)
+                                    }
+                                    #[cfg(not(target_os = "macos"))]
+                                    {
+                                        true
+                                    }
+                                },
                                 waited: deferred.elapsed(),
                                 spaced: restore_spaced(false),
                             });
@@ -2351,8 +2442,7 @@ impl Controller {
                         time: left_at(
                             self.viewer
                                 .as_ref()
-                                .and_then(|v| v.status().clock)
-                                .map(|c| c.media_time.get() as f64 / TICKS_PER_SECOND as f64),
+                                .map(|v| v.status().time.get() as f64 / TICKS_PER_SECOND as f64),
                             old.ui_state.transport.get("time").and_then(|v| v.as_f64()),
                         ),
                         timeline: old.ui_state.timeline.clone(),
@@ -2394,8 +2484,7 @@ impl Controller {
             let playing = self.running().then(|| {
                 self.viewer
                     .as_ref()
-                    .and_then(|v| v.status().clock)
-                    .map(|c| c.rate)
+                    .map(|v| v.status().rate)
                     .filter(|rate| *rate != PlaybackRate::STOPPED)
                     .unwrap_or(PlaybackRate::NORMAL)
             });
@@ -2425,6 +2514,7 @@ impl Controller {
                 self.message = e.to_string();
             }
         }
+        #[cfg(target_os = "macos")]
         if render_changed
             && let Some(popout) = &self.popout
             && let Some(viewer) = &*popout.viewer.borrow()
@@ -2458,10 +2548,11 @@ impl Controller {
                 viewer_changed = true;
             }
         }
-        let focus_group = if document_changed || previous.as_ref().is_some_and(|old| {
-            pm_panel_timeline::focused_group_from_ui(&old.ui_state)
-                != pm_panel_timeline::focused_group_from_ui(&p.ui_state)
-        }) {
+        let focus_group = if document_changed
+            || previous.as_ref().is_some_and(|old| {
+                pm_panel_timeline::focused_group_from_ui(&old.ui_state)
+                    != pm_panel_timeline::focused_group_from_ui(&p.ui_state)
+            }) {
             crate::gizmo::focused_group(&p)
         } else {
             self.focus_group.clone()
@@ -2566,7 +2657,9 @@ impl Controller {
         if timeline_changed && let Some(timeline) = &self.builtins.timeline {
             timeline.update(cx, |t, cx| t.published(cx));
         }
-        if (gizmos_changed || viewer_changed) && let Some(gizmos) = &self.builtins.gizmos {
+        if (gizmos_changed || viewer_changed)
+            && let Some(gizmos) = &self.builtins.gizmos
+        {
             gizmos.update(cx, |g, cx| g.refresh(cx));
         }
         if !view_only {
@@ -2639,7 +2732,14 @@ impl Controller {
     /// open then is one its owner left open; the kernel decides that when
     /// the call runs (and waits for an agent's edit that is applying).
     pub fn not_editing(&self, cx: &App) -> bool {
-        objc2_app_kit::NSEvent::pressedMouseButtons() == 0
+        #[cfg(target_os = "macos")]
+        let mouse_up = objc2_app_kit::NSEvent::pressedMouseButtons() == 0;
+        // GPUI exposes no cross-backend global pressed-button state here. The
+        // compile shell therefore uses the authoritative in-flight edit state
+        // it owns; pointer-only drags remain outside the closure.
+        #[cfg(not(target_os = "macos"))]
+        let mouse_up = true;
+        mouse_up
             && !self
                 .builtins
                 .gizmos
@@ -2647,7 +2747,10 @@ impl Controller {
                 .is_some_and(|g| g.read(cx).text_open().is_some())
     }
     pub fn call(&mut self, call: Call, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
         let input = pm_engine_service::trace::enabled().then(Self::event_time);
+        #[cfg(not(target_os = "macos"))]
+        let input = None;
         self.call_at(call, input, cx);
     }
     /// `input`: the edit's input time for the viewer trace, if traced.
@@ -2663,7 +2766,10 @@ impl Controller {
             )
             && let Some(viewer) = &self.viewer
         {
+            #[cfg(target_os = "macos")]
             viewer.input_event(input);
+            #[cfg(not(target_os = "macos"))]
+            let _ = input;
         }
         let pending = self
             .kernel
@@ -2785,12 +2891,14 @@ impl Controller {
             .map(|t| t.read(cx).copied_keys())
             .unwrap_or_default();
         let (clipboard, text, cut_layers) = if keys.is_empty() {
-            let Some((copied, ids)) = layer_commands::copy_layers(
-                &published, pressed, cut, &self.media.originals,
-            ) else {
+            let Some((copied, ids)) =
+                layer_commands::copy_layers(&published, pressed, cut, &self.media.originals)
+            else {
                 return false;
             };
-            let text = copied.layers.iter()
+            let text = copied
+                .layers
+                .iter()
                 .filter_map(|layer| layer.get("name").and_then(pm_model::Value::as_str))
                 .collect::<Vec<_>>()
                 .join("\n");
@@ -2799,19 +2907,28 @@ impl Controller {
             if cut && self.disabled.contains("cutLayers") {
                 return false;
             }
-            (Clipboard::Keys(keys), "Powermove keyframes".to_owned(), None)
+            (
+                Clipboard::Keys(keys),
+                "Powermove keyframes".to_owned(),
+                None,
+            )
         };
         layer_commands::set_clipboard(clipboard);
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
         if cut {
             if let Some(layer_ids) = cut_layers {
                 let time = self.time();
-                self.run_layer_plan(layer_commands::Plan {
-                    label: "Cut".into(),
-                    commands: vec![pm_kernel::LayerCommand::DeleteAt { layer_ids, time }.into()],
-                    select: Some(Vec::new()),
-                    count_keys: None,
-                }, cx);
+                self.run_layer_plan(
+                    layer_commands::Plan {
+                        label: "Cut".into(),
+                        commands: vec![
+                            pm_kernel::LayerCommand::DeleteAt { layer_ids, time }.into(),
+                        ],
+                        select: Some(Vec::new()),
+                        count_keys: None,
+                    },
+                    cx,
+                );
             } else if let Some(timeline) = self.builtins.timeline.clone() {
                 let time = self.time();
                 timeline.update(cx, |t, cx| t.command("delete", time, None, false, cx));
@@ -2887,7 +3004,14 @@ impl Controller {
             return;
         };
         let still = self.pro_media.preferences().still();
-        match pm_builtins::media_import::place_items(published, assets, comps, self.time(), None, still) {
+        match pm_builtins::media_import::place_items(
+            published,
+            assets,
+            comps,
+            self.time(),
+            None,
+            still,
+        ) {
             Ok((layers, commands)) if !commands.is_empty() => self.run_layer_plan(
                 crate::layer_commands::Plan {
                     label: "Add to Timeline".into(),
@@ -2922,7 +3046,7 @@ impl Controller {
             .filter(|_| assets.len() == 1 && references > 0)
             .and_then(|id| self.asset_names().get(id).cloned());
         let rx = delete_media_alert(name.as_deref(), assets.len(), references)
-            .sheet(&self.host.borrow().window);
+            .sheet(&self.host.borrow().window_handle());
         let undo_owner = owner.clone();
         cx.spawn(async move |this, cx| {
             let approved = rx.recv().await == Ok(Some(true));
@@ -2979,7 +3103,7 @@ impl Controller {
         message: String,
         cx: &mut Context<Self>,
     ) {
-        crate::v4_native::announce(&self.host.borrow().window, &message);
+        crate::v4_native::announce(&self.host.borrow().window_handle(), &message);
         let kernel = self.kernel.clone();
         self.action_toast = Some(cx.new(|cx| {
             crate::action_toast::ToastView::new(
@@ -3043,7 +3167,14 @@ impl Controller {
                         return;
                     }
                     v.call(Call::OpenComposition { comp_id, document }, cx);
-                    v.call(SelectionCall::Layers { ids: layers, add: false }.into(), cx);
+                    v.call(
+                        SelectionCall::Layers {
+                            ids: layers,
+                            add: false,
+                        }
+                        .into(),
+                        cx,
+                    );
                 }
                 Some(Err(e)) => {
                     v.message = format!("{e:?}");
@@ -3137,24 +3268,31 @@ impl Controller {
         .detach();
     }
     pub fn time(&self) -> f64 {
-        self.viewer
-            .as_ref()
-            .and_then(|v| v.status().clock)
-            .map_or(0., |c| c.media_time.get() as f64 / TICKS_PER_SECOND as f64)
+        self.viewer.as_ref().map_or(0., |v| {
+            v.status().time.get() as f64 / TICKS_PER_SECOND as f64
+        })
     }
     pub(crate) fn event_time() -> f64 {
+        let clock = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0., |duration| duration.as_secs_f64())
+        };
         if let Some(t) = DISPATCHING.get() {
-            return if t > 0. {
-                t
-            } else {
-                pm_engine_service::trace::now()
-            };
+            return if t > 0. { t } else { clock() };
         }
-        objc2::MainThreadMarker::new()
-            .and_then(|main| objc2_app_kit::NSApplication::sharedApplication(main).currentEvent())
-            .map(|e| e.timestamp())
-            .filter(|t| t.is_finite() && *t > 0.)
-            .unwrap_or_else(pm_engine_service::trace::now)
+        #[cfg(target_os = "macos")]
+        {
+            return objc2::MainThreadMarker::new()
+                .and_then(|main| {
+                    objc2_app_kit::NSApplication::sharedApplication(main).currentEvent()
+                })
+                .map(|e| e.timestamp())
+                .filter(|t| t.is_finite() && *t > 0.)
+                .unwrap_or_else(pm_engine_service::trace::now);
+        }
+        #[cfg(not(target_os = "macos"))]
+        clock()
     }
     pub fn seek(&mut self, seconds: f64) {
         self.seek_at(seconds, Self::event_time());
@@ -3221,12 +3359,7 @@ impl Controller {
             m.insert("time", pm_model::Value::from(time));
             m.insert(
                 "playing",
-                pm_model::Value::from(
-                    self.viewer
-                        .as_ref()
-                        .and_then(|v| v.status().clock)
-                        .is_some_and(|c| c.state != TransportState::Stopped),
-                ),
+                pm_model::Value::from(self.viewer.as_ref().is_some_and(|v| v.status().playing)),
             );
         }
         if let pm_model::Value::Object(m) = &mut ui.viewer {
@@ -3258,9 +3391,8 @@ impl Controller {
         }
         crate::telemetry::note_source(&mut self.telemetry_open, &source);
         let received = match &source {
-            SessionSource::File(path) => {
-                crate::seams::file_drop::system_file_drops().lease_for_paths(std::slice::from_ref(path))
-            }
+            SessionSource::File(path) => crate::seams::file_drop::system_file_drops()
+                .lease_for_paths(std::slice::from_ref(path)),
             _ => None,
         };
         // One project per window: an open replaces the project shown, which
@@ -3546,20 +3678,36 @@ impl Controller {
                         v.recovery_pending = true;
                         v.recovery_cancel = Some(cancel);
                         let kind = match reply {
-                            ShellReply::RecoveryRequired { recovery: RecoveryResult::Recovered { .. }, .. } => "recover",
-                            ShellReply::RecoveryRequired { recovery: RecoveryResult::OfferCopy { .. }, .. } => "offer_copy",
-                            ShellReply::RecoveryRequired { recovery: RecoveryResult::Unrecoverable { .. }, .. } => "unrecoverable",
-                            ShellReply::RecoveryRequired { recovery: RecoveryResult::FromOtherFile { .. }, .. } => "other_file",
+                            ShellReply::RecoveryRequired {
+                                recovery: RecoveryResult::Recovered { .. },
+                                ..
+                            } => "recover",
+                            ShellReply::RecoveryRequired {
+                                recovery: RecoveryResult::OfferCopy { .. },
+                                ..
+                            } => "offer_copy",
+                            ShellReply::RecoveryRequired {
+                                recovery: RecoveryResult::Unrecoverable { .. },
+                                ..
+                            } => "unrecoverable",
+                            ShellReply::RecoveryRequired {
+                                recovery: RecoveryResult::FromOtherFile { .. },
+                                ..
+                            } => "other_file",
                             _ => "none",
                         };
-                        v.open_timer.mark("recovery_question", serde_json::json!({"kind":kind}));
+                        v.open_timer
+                            .mark("recovery_question", serde_json::json!({"kind":kind}));
                         v.mcp.awaiting_recovery(Some(name.clone()));
                         // Mark the project while its question waits for the front.
-                        let hidden = !v.host.borrow().window.isKeyWindow();
+                        let hidden = !v.host.borrow().is_key();
                         if hidden {
                             v.host.borrow().set_attention(true);
                         }
-                        let answer = recovery.alert.clone().background_sheet(&v.host.borrow().window, cx);
+                        let answer = recovery
+                            .alert
+                            .clone()
+                            .background_sheet(&v.host.borrow().window_handle(), cx);
                         (answer, hidden)
                     });
                     // ... and the window in front says so, once.
@@ -3574,14 +3722,22 @@ impl Controller {
                                 cancelled = true;
                                 // Await acknowledgement before releasing the fence:
                                 // no prepared file lock can outlive this open.
-                                let _ = kernel.shell(ShellCall::CancelRecovery { ticket: ticket.clone() }).await;
+                                let _ = kernel
+                                    .shell(ShellCall::CancelRecovery {
+                                        ticket: ticket.clone(),
+                                    })
+                                    .await;
                                 None
                             }
                         },
                         Err(_) => {
-                            let _ = kernel.shell(ShellCall::CancelRecovery { ticket: ticket.clone() }).await;
+                            let _ = kernel
+                                .shell(ShellCall::CancelRecovery {
+                                    ticket: ticket.clone(),
+                                })
+                                .await;
                             None
-                        },
+                        }
                     };
                     let _ = this.update(cx, |v, _| {
                         v.mcp.awaiting_recovery(None);
@@ -3751,7 +3907,7 @@ impl Controller {
                         v.message = String::new();
                         if std::mem::take(&mut v.restoring) {
                             if pm_shell::live_window_ids().len() > 1 {
-                                let window = v.host.borrow().window.clone();
+                                let window = v.host.borrow().window_handle();
                                 cx.defer(move |_| pm_shell::request_close(&window));
                             }
                         } else {
@@ -3831,7 +3987,7 @@ impl Controller {
                     );
                     return Some(
                         earlier_copy_alert(&file, &names)
-                            .background_sheet(&v.host.borrow().window, cx),
+                            .background_sheet(&v.host.borrow().window_handle(), cx),
                     );
                 }
                 v.errors.borrow_mut().push(
@@ -3843,7 +3999,7 @@ impl Controller {
                 );
                 Some(
                     stranded_copies_alert(&file, &names)
-                        .background_sheet(&v.host.borrow().window, cx),
+                        .background_sheet(&v.host.borrow().window_handle(), cx),
                 )
             }) else {
                 return;
@@ -3923,7 +4079,11 @@ impl Controller {
                     .iter()
                     .find_map(|(why, path)| path.clone().filter(|_| why != "trashed"))
                     .or(v.path.clone());
-                Some((alert.background_sheet(&v.host.borrow().window, cx), reveal, told))
+                Some((
+                    alert.background_sheet(&v.host.borrow().window_handle(), cx),
+                    reveal,
+                    told,
+                ))
             }) else {
                 return;
             };
@@ -3967,11 +4127,23 @@ impl Controller {
             for _ in 0..24_000 {
                 let shown = this.update(cx, |v, _| {
                     let status = v.viewer.as_ref().map(|v| v.status());
-                    let frame = status.as_ref().and_then(|s| s.frame.as_ref());
-                    if let Some(f) = frame.filter(|f| f.stamp.doc_id == doc && f.gpu_ok) {
-                        v.open_timer
-                            .mark("first_frame", serde_json::json!({"cache_hit": f.cache_hit}));
-                        return true;
+                    #[cfg(target_os = "macos")]
+                    {
+                        let frame = status.as_ref().and_then(|s| s.frame.as_ref());
+                        if let Some(f) = frame.filter(|f| f.stamp.doc_id == doc && f.gpu_ok) {
+                            v.open_timer
+                                .mark("first_frame", serde_json::json!({"cache_hit": f.cache_hit}));
+                            return true;
+                        }
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let _ = doc;
+                        if status.as_ref().is_some_and(|s| s.presented > 0) {
+                            v.open_timer
+                                .mark("first_frame", serde_json::json!({"cache_hit": false}));
+                            return true;
+                        }
                     }
                     if let Some(error) = status.and_then(|s| s.error) {
                         v.open_timer
@@ -3995,7 +4167,10 @@ impl Controller {
             return;
         };
         if key == self.window_key {
+            #[cfg(target_os = "macos")]
             gpui_macos::child_window::raise_if_active(&self.host.borrow().window);
+            #[cfg(not(target_os = "macos"))]
+            self.host.borrow().activate_window(cx);
             return;
         }
         // Only while the app is active, as for this window: activating the
@@ -4003,7 +4178,10 @@ impl Controller {
         // launch restoring its windows that is also handed one of their
         // files, an agent's open) in front of the one the person is using.
         if let Some(editor) = crate::entry::editor(key, cx) {
+            #[cfg(target_os = "macos")]
             gpui_macos::child_window::raise_if_active(&editor.read(cx).host.borrow().window);
+            #[cfg(not(target_os = "macos"))]
+            editor.update(cx, |editor, cx| editor.host.borrow().activate_window(cx));
         }
     }
     /// An internal error stopped this window's project: the kernel takes no
@@ -4021,7 +4199,7 @@ impl Controller {
             .to_owned();
         self.message = format!("“{name}” stopped after an internal error. Reopen it to recover.");
         let session = self.session.clone();
-        let rx = stopped(&name).background_sheet(&self.host.borrow().window, cx);
+        let rx = stopped(&name).background_sheet(&self.host.borrow().window_handle(), cx);
         cx.spawn(async move |this, cx| {
             if rx.recv().await.ok().flatten() == Some(Action::Reopen) {
                 let _ = this.update(cx, |v, cx| {
@@ -4151,7 +4329,7 @@ impl Controller {
                         &format!("{} {} ({error})", alert.message, alert.informative),
                     );
                     v.message = String::new();
-                    let answer = alert.background_sheet(&v.host.borrow().window, cx);
+                    let answer = alert.background_sheet(&v.host.borrow().window_handle(), cx);
                     cx.spawn(async move |_, _| {
                         if answer.recv().await.ok().flatten()
                             == Some(crate::surfaces::documents::Action::ShowInFinder)
@@ -4193,7 +4371,7 @@ impl Controller {
                     "Project",
                     &format!("{} {}", alert.message, alert.informative),
                 );
-                alert.background_sheet(&v.host.borrow().window, cx)
+                alert.background_sheet(&v.host.borrow().window_handle(), cx)
             }) else {
                 return;
             };
@@ -4231,7 +4409,7 @@ impl Controller {
             .push("Project", &format!("“{name}” was not reopened: {error}"));
         self.message = String::new();
         if pm_shell::live_window_ids().len() > 1 {
-            let window = self.host.borrow().window.clone();
+            let window = self.host.borrow().window_handle();
             cx.defer(move |_| pm_shell::request_close(&window));
         }
         cx.notify();
@@ -4258,7 +4436,7 @@ impl Controller {
         };
         self.errors.borrow_mut().push("Project", &logged);
         self.message = String::new();
-        let rx = alert.background_sheet(&self.host.borrow().window, cx);
+        let rx = alert.background_sheet(&self.host.borrow().window_handle(), cx);
         cx.spawn(async move |_, _| {
             if rx.recv().await.ok().flatten() == Some(Action::ShowInFinder)
                 && let Some(path) = path
@@ -4384,13 +4562,13 @@ impl Controller {
             && !host.restored_front
             && self.session.is_none()
             && !self.opening
-            && !(!pm_shell::restore_arranging() && pm_shell::window_shown(&host.window))
+            && !(!pm_shell::restore_arranging() && pm_shell::window_shown(&host.window_handle()))
     }
     /// Tells the viewer whether its window can be seen: a tab behind
     /// another (or a minimized window) draws nothing until it is shown.
     pub(crate) fn follow_shown(&mut self, cx: &mut Context<Self>) {
         self.present_busy_prompt(cx);
-        let shown = pm_shell::window_shown(&self.host.borrow().window);
+        let shown = pm_shell::window_shown(&self.host.borrow().window_handle());
         // Its extensions' panels count as not showing while it cannot be
         // seen: they get no animation frames.
         if let Some(host) = &self.extensions.host {
@@ -4403,7 +4581,7 @@ impl Controller {
         let Some(viewer) = &self.viewer else {
             return;
         };
-        let now = (viewer.identity(), shown);
+        let now = (viewer.id().0, shown);
         if self.viewer_shown == Some(now) {
             return;
         }
@@ -4419,15 +4597,15 @@ impl Controller {
             self.viewer_shown = Some(now);
         }
     }
-    fn bind_composition(&mut self) {
+    pub(crate) fn bind_composition(&mut self) {
         // The viewer before this one changes places with the next in one
         // step (`replace_viewer`): retired first, its document would be
         // without a view for a moment, and the engine closes a document
         // without views (its override answers, caches and programs go).
         let old = self.viewer.take();
-        let retire = |old: Option<Viewer>| {
+        let retire = |old: Option<Arc<dyn ViewerRuntime>>| {
             if let Some(viewer) = old {
-                viewer.retire();
+                let _ = viewer.retire();
             }
         };
         let Some(p) = self.published.clone() else {
@@ -4453,18 +4631,28 @@ impl Controller {
             .get("bg")
             .and_then(crate::node_string)
             .and_then(panels::parse_background);
-        let config = ViewerConfig {
+        #[cfg(target_os = "linux")]
+        let surface = Some(pm_engine_service::runtime::ViewerSurface::engine_handle(
+            self.viewer_surface_fanout.as_ref(),
+        ));
+        #[cfg(target_os = "macos")]
+        let surface = Some(
+            pm_engine_service::runtime::macos_adapter::MetalSurfaceToken::new(
+                self.host.borrow().viewer_layer(),
+            ),
+        );
+        let request = pm_engine_service::runtime::ViewerRequest {
             snapshot: p.snapshot.clone(),
             composition: comp,
             media,
-            output: pm_engine_service::Output {
+            output: pm_engine_service::policy::Output {
                 width: 640,
                 height: 360,
-                display: 0,
+                display: 60,
                 headroom: 1.,
                 crop: None,
             },
-            layer: Some(self.host.borrow().viewer_layer()),
+            surface,
             rate: self.rate,
             end: Some((self.duration() * TICKS_PER_SECOND as f64) as i64),
             audio: true,
@@ -4472,17 +4660,23 @@ impl Controller {
         // Placed with the window's resources, so its first frame already
         // holds while the window's extensions load.
         let placed = match &old {
-            Some(old) => self
+            Some(old) => {
+                self.engine
+                    .replace_viewer_fed(old.id(), request, self.resource_feed.clone())
+            }
+            None => self
                 .engine
-                .replace_viewer_fed(old, config, &self.resource_feed),
-            None => self.engine.viewer_fed(config, &self.resource_feed),
+                .open_viewer_fed(request, self.resource_feed.clone()),
         };
         match placed {
-            Ok(viewer) => {
+            Ok((_id, viewer)) => {
                 // The editor's viewer drags a slow project at reduced resolution.
                 let _ = viewer.adapt_drags(true);
                 let _ = viewer.skim_audio(self.skimming.on && self.skimming.audio);
+                let _ = viewer.set_shown(true);
+                let _ = viewer.quality(self.quality);
                 self.skimming.at = None;
+                self.rebuild_popout_viewer();
                 self.viewer = Some(viewer)
             }
             Err(e) => {
@@ -4557,8 +4751,11 @@ impl Controller {
                 // P-LAUNCH-TRACE: Home's list is its content.
                 static FIRST: std::sync::Once = std::sync::Once::new();
                 FIRST.call_once(|| {
-                    gpui_macos::launch::mark("recent");
-                    gpui_macos::launch::arm_present("recent");
+                    #[cfg(target_os = "macos")]
+                    {
+                        gpui_macos::launch::mark("recent");
+                        gpui_macos::launch::arm_present("recent");
+                    }
                 });
             }
         })
@@ -4775,7 +4972,7 @@ impl Controller {
             ),
         );
         let answer = other_version_kept(&name, &file, &file_name(&kept))
-            .background_sheet(&self.host.borrow().window, cx);
+            .background_sheet(&self.host.borrow().window_handle(), cx);
         cx.spawn(async move |this, cx| {
             // Shown and answered: only then was the notice about this file
             // seen, by the session it was about.
@@ -4819,7 +5016,7 @@ impl Controller {
             None => (save_failed(&name, failure, path.is_some()), path),
         };
         let kept = pm_kernel::project_io::kept_beside(detail);
-        let answer = alert.background_sheet(&self.host.borrow().window, cx);
+        let answer = alert.background_sheet(&self.host.borrow().window_handle(), cx);
         let session = self.session.clone();
         cx.spawn(async move |this, cx| {
             let answered = answer.recv().await.ok().flatten();
@@ -4886,7 +5083,7 @@ impl Controller {
                 }
                 let session = self.session.clone();
                 let answer = not_protected(&name, WriteFailure::of(&message))
-                    .background_sheet(&self.host.borrow().window, cx);
+                    .background_sheet(&self.host.borrow().window_handle(), cx);
                 cx.spawn(async move |this, cx| {
                     if answer.recv().await.ok().flatten() == Some(Action::Save) {
                         let _ = this.update(cx, |v, cx| {
@@ -4962,12 +5159,14 @@ impl Controller {
                 })
                 .await;
             let rx = this
-                .update(cx, |v, _| platform::paths_named_in(
-                    &v.host.borrow().window,
-                    true,
-                    &name,
-                    Some(&folder),
-                ))
+                .update(cx, |v, _| {
+                    platform::paths_named_in(
+                        &v.host.borrow().window_handle(),
+                        true,
+                        &name,
+                        Some(&folder),
+                    )
+                })
                 .ok();
             let Some(rx) = rx else {
                 let _ = this.update(cx, |v, cx| {
@@ -5018,6 +5217,7 @@ impl Controller {
         self.open_agent_from_launcher(window, cx);
     }
 
+    #[cfg(target_os = "macos")]
     pub fn command(
         &mut self,
         cmd: &ShellCommand,
@@ -5056,9 +5256,13 @@ impl Controller {
                 .is_some_and(|view| view.update(cx, |v, cx| v.cite_selection(window, cx)));
         }
         if matches!(cmd.name.as_str(), "copyLayers" | "contextCopy") && cmd.args.is_empty() {
-            if self.builtins.views.get("agent").cloned().is_some_and(|view| {
-                view.update(cx, |v, cx| v.copy_selection(window, cx))
-            }) {
+            if self
+                .builtins
+                .views
+                .get("agent")
+                .cloned()
+                .is_some_and(|view| view.update(cx, |v, cx| v.copy_selection(window, cx)))
+            {
                 return true;
             }
         }
@@ -5099,11 +5303,19 @@ impl Controller {
             self.dismiss_part_picker(id, cx);
             return true;
         }
-        if let Some(id) = cmd.name.strip_prefix("dismissAgentPicker:").and_then(|id| id.parse().ok()) {
+        if let Some(id) = cmd
+            .name
+            .strip_prefix("dismissAgentPicker:")
+            .and_then(|id| id.parse().ok())
+        {
             self.dismiss_agent_picker(id);
             return true;
         }
-        if let Some(id) = cmd.name.strip_prefix("dismissFontPicker:").and_then(|id| id.parse().ok()) {
+        if let Some(id) = cmd
+            .name
+            .strip_prefix("dismissFontPicker:")
+            .and_then(|id| id.parse().ok())
+        {
             self.dismiss_font_picker(id);
             return true;
         }
@@ -5153,8 +5365,17 @@ impl Controller {
             }
             return true;
         }
-        if matches!(cmd.name.as_str(), "vector.seek" | "vector.panelKeyPath" | "vector.addAnimator" | "vector.morphMenu") {
-            return self.panel_vector_command(&cmd.name, &cmd.args, cmd.token.is_some(), window, cx);
+        if matches!(
+            cmd.name.as_str(),
+            "vector.seek" | "vector.panelKeyPath" | "vector.addAnimator" | "vector.morphMenu"
+        ) {
+            return self.panel_vector_command(
+                &cmd.name,
+                &cmd.args,
+                cmd.token.is_some(),
+                window,
+                cx,
+            );
         }
         match cmd.name.as_str() {
             "timeline.parentMenu" => {
@@ -5170,7 +5391,12 @@ impl Controller {
                 let Some(published) = self.published.as_ref() else {
                     return false;
                 };
-                let rows = crate::layer_commands::layer_menu(published, id, self.time(), crate::layer_commands::can_paste());
+                let rows = crate::layer_commands::layer_menu(
+                    published,
+                    id,
+                    self.time(),
+                    crate::layer_commands::can_paste(),
+                );
                 let items = rows
                     .iter()
                     .find(|row| row["label"] == "Parent")
@@ -5299,8 +5525,7 @@ impl Controller {
         // Edit menu items reach a focused text field before the document.
         // Under a sheet, one that no field took goes nowhere.
         if cmd.name.starts_with("context")
-            && (self.host.borrow().system(&cmd.name)
-                || self.host.borrow().window.attachedSheet().is_some())
+            && (self.host.borrow().system(&cmd.name) || self.host.borrow().has_sheet())
         {
             return true;
         }
@@ -5314,11 +5539,22 @@ impl Controller {
             }
             return true;
         }
-        let point_editing = matches!(self.tool.as_str(), "toolEditPoints" | "toolBend" | "toolCut");
+        let point_editing = matches!(
+            self.tool.as_str(),
+            "toolEditPoints" | "toolBend" | "toolCut"
+        );
         let canvas = self.host.borrow().composition_canvas_focused();
-        if !self.home_visible && let Some(gizmo) = self.builtins.gizmos.clone() {
+        if !self.home_visible
+            && let Some(gizmo) = self.builtins.gizmos.clone()
+        {
             use crate::gizmo::PointKey;
-            let step = || cmd.args.first().and_then(serde_json::Value::as_i64).unwrap_or(1).signum();
+            let step = || {
+                cmd.args
+                    .first()
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(1)
+                    .signum()
+            };
             let action = match cmd.name.as_str() {
                 "vector.stepPoint" if point_editing && canvas => Some(PointKey::Step(step())),
                 "vector.keyPath" if point_editing && canvas => Some(PointKey::Key),
@@ -5326,10 +5562,19 @@ impl Controller {
                 "vector.ghosts" if point_editing && canvas => Some(PointKey::Ghosts),
                 "selectAll" | "contextSelectAll" if point_editing && canvas => Some(PointKey::All),
                 "delete" if point_editing && canvas => Some(PointKey::Delete),
-                "nudgeSelection" if point_editing && canvas => Some(PointKey::Nudge(
-                    [0, 1].map(|i| cmd.args.get(i).and_then(serde_json::Value::as_f64).unwrap_or_default())
-                )),
-                "undo" | "contextUndo" if self.tool == "toolPen" && gizmo.read(cx).pen_drawing() => Some(PointKey::Undo),
+                "nudgeSelection" if point_editing && canvas => {
+                    Some(PointKey::Nudge([0, 1].map(|i| {
+                        cmd.args
+                            .get(i)
+                            .and_then(serde_json::Value::as_f64)
+                            .unwrap_or_default()
+                    })))
+                }
+                "undo" | "contextUndo"
+                    if self.tool == "toolPen" && gizmo.read(cx).pen_drawing() =>
+                {
+                    Some(PointKey::Undo)
+                }
                 _ => None,
             };
             if let Some(action) = action {
@@ -5337,8 +5582,7 @@ impl Controller {
                 return true;
             }
             match cmd.name.as_str() {
-                "vector.canvasMorphMenu" if canvas && gizmo.read(cx).has_path_key_selected() =>
-                {
+                "vector.canvasMorphMenu" if canvas && gizmo.read(cx).has_path_key_selected() => {
                     self.host.borrow().send_command("vector.morphMenu", vec![]);
                     return true;
                 }
@@ -5355,10 +5599,17 @@ impl Controller {
                         return true;
                     }
                     if self.published.as_ref().is_some_and(|published| {
-                        let [id] = published.selection.layers() else { return false };
+                        let [id] = published.selection.layers() else {
+                            return false;
+                        };
                         published.snapshot.root().is_some_and(|root| {
-                            pm_kernel::model::list_layers(root, None).iter().any(|layer|
-                                layer.id == *id && layer.kind == "shape" && !layer.effectively_locked)
+                            pm_kernel::model::list_layers(root, None)
+                                .iter()
+                                .any(|layer| {
+                                    layer.id == *id
+                                        && layer.kind == "shape"
+                                        && !layer.effectively_locked
+                                })
                         })
                     }) {
                         if let Some(path) = cmd.args.first().and_then(serde_json::Value::as_str) {
@@ -5373,9 +5624,11 @@ impl Controller {
                     return true;
                 }
                 "vector.escape" if point_editing => {
-                    cx.defer(move |cx| gizmo.update(cx, |g, cx| {
-                        g.cancel(cx);
-                    }));
+                    cx.defer(move |cx| {
+                        gizmo.update(cx, |g, cx| {
+                            g.cancel(cx);
+                        })
+                    });
                     self.host.borrow().send_command("toolSelect", vec![]);
                     return true;
                 }
@@ -5522,7 +5775,11 @@ impl Controller {
         match crate::layer_commands::route(&cmd.name, &cmd.args) {
             Some(Route::Plan(name)) => return self.run_plan(name, &cmd.args, cx),
             Some(Route::Copy { cut }) => {
-                return self.copy_selection(cut, cmd.args.first().and_then(serde_json::Value::as_str), cx);
+                return self.copy_selection(
+                    cut,
+                    cmd.args.first().and_then(serde_json::Value::as_str),
+                    cx,
+                );
             }
             Some(Route::Paste) => return self.paste_clipboard(cx),
             Some(Route::Timeline { frames, shift }) => {
@@ -5792,7 +6049,7 @@ impl Controller {
                 return self.captions_command(name, window, cx);
             }
             "open" => {
-                let rx = platform::paths(&self.host.borrow().window, false);
+                let rx = platform::paths(&self.host.borrow().window_handle(), false);
                 cx.spawn(async move |this, cx| {
                     if let Ok(Some(path)) = rx.recv().await {
                         let _ = this.update(cx, |v, cx| v.open_file(path, cx));
@@ -6289,27 +6546,24 @@ impl Controller {
                     return false;
                 }
                 use crate::command_matrix::PlaybackRoute;
-                let command = match crate::command_matrix::playback(
-                    &cmd.name,
-                    &cmd.args,
-                    self.running(),
-                ) {
-                    Some(PlaybackRoute::Transport(command)) => {
-                        if cmd.name == "play" && !self.running() {
-                            pm_telemetry::note_playback_target(self.rate.to_f64() as f32);
+                let command =
+                    match crate::command_matrix::playback(&cmd.name, &cmd.args, self.running()) {
+                        Some(PlaybackRoute::Transport(command)) => {
+                            if cmd.name == "play" && !self.running() {
+                                pm_telemetry::note_playback_target(self.rate.to_f64() as f32);
+                            }
+                            command
                         }
-                        command
-                    }
-                    Some(PlaybackRoute::GotoStart) => {
-                        self.seek(0.);
-                        return true;
-                    }
-                    Some(PlaybackRoute::GotoEnd) => {
-                        self.seek((self.duration() - 1. / self.rate.to_f64()).max(0.));
-                        return true;
-                    }
-                    None => return false,
-                };
+                        Some(PlaybackRoute::GotoStart) => {
+                            self.seek(0.);
+                            return true;
+                        }
+                        Some(PlaybackRoute::GotoEnd) => {
+                            self.seek((self.duration() - 1. / self.rate.to_f64()).max(0.));
+                            return true;
+                        }
+                        None => return false,
+                    };
                 // A step never leaves the composition: past its first or
                 // last frame it lands on that frame.
                 if let TransportCommand::Step { frames } = command {
@@ -6334,211 +6588,6 @@ impl Controller {
 
 #[cfg(target_os = "linux")]
 impl Controller {
-    /// A passing status note, held for the platform host's note motion and
-    /// then cleared if nothing replaced it.
-    pub fn note(&mut self, text: String, cx: &mut Context<Self>) {
-        let hold = self.host.borrow().tokens().motion.note_hold;
-        self.message = text.clone();
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_secs_f64(hold))
-                .await;
-            let _ = this.update(cx, |v, cx| {
-                if v.message == text {
-                    v.message.clear();
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// Linux compile-closure constructor. This is the real session owner: it
-    /// keeps the kernel session/publication and controller state, while the
-    /// platform viewer/runtime remains behind the C09 object seam. Extension
-    /// execution and pro-media generation stay capability-gated off.
-    pub fn new(
-        kernel: KernelHandle,
-        engine: Arc<dyn EngineHost>,
-        profile: PathBuf,
-        electron: Option<PathBuf>,
-        mcp: Arc<crate::mcp::Host>,
-        host: Rc<RefCell<Host>>,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        crate::diag::EDITORS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let pro_media = Arc::new(crate::pro_media::ProMedia::new(
-            profile.clone(),
-            crate::media::objects_dir(&profile),
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        ));
-        let mut builtins = crate::builtins::Host::default();
-        builtins.export_tasks = crate::export_coordinator::tasks();
-        let extensions = crate::extensions::Extensions::default();
-        let resource_feed =
-            pm_engine_service::resources::ResourceFeed::new(extensions.resources.clone());
-        let viewer_surface = crate::linux::viewer::LinuxViewerSurface::default();
-        let viewer_surface_fanout = Arc::new(crate::linux::viewer::ViewerSurfaceFanout::new(
-            viewer_surface.clone(),
-        ));
-        Self {
-            builtins,
-            extensions,
-            font_broker: None,
-            composition_views: Default::default(),
-            kernel,
-            engine,
-            profile,
-            electron,
-            waiting_folders: vec![],
-            host,
-            session: None,
-            published: None,
-            viewer: None,
-            viewer_surface,
-            viewer_surface_fanout,
-            viewer_draw_in_flight: Arc::new(false.into()),
-            viewer_shown: None,
-            extensions_shown: None,
-            media: MediaCatalog::default(),
-            linked_sync: Default::default(),
-            media_refresh: Default::default(),
-            thumbs: Default::default(),
-            media_base: MediaCatalog::default(),
-            media_resolved: false,
-            pro_media,
-            tasks_window: None,
-            opening: false,
-            unsaved_new: false,
-            recovery_cancel: None,
-            busy: None,
-            opening_name: None,
-            ghost_aspect: None,
-            ghost_picture: None,
-            ghost_retired: Vec::new(),
-            viewer_poster: None,
-            last_frame_watch: Default::default(),
-            opening_workspace: None,
-            front_restore: false,
-            ghosted: Default::default(),
-            revealed: Default::default(),
-            settling: None,
-            open_timer: Default::default(),
-            telemetry_open: None,
-            telemetry_panels: None,
-            after_open: Default::default(),
-            settling_open: 0,
-            rows: Default::default(),
-            saving_note: false,
-            output_mode: crate::viewer2::OutputMode::from_env(),
-            media_mode: Default::default(),
-            quality: Default::default(),
-            focus_group: None,
-            project_output: pm_protocol::color::ProjectOutput::Sdr,
-            scopes: Default::default(),
-            perf: Default::default(),
-            mixer: Default::default(),
-            workspace_store: Default::default(),
-            workspaces_status: String::new(),
-            generated_menu_layer: None,
-            agent_panel_sweep: false,
-            agent_panel_builds: Default::default(),
-            panel_builds: Default::default(),
-            panel_build_views: Default::default(),
-            workspace_json: Default::default(),
-            generated_switches: Default::default(),
-            shell: None,
-            cloud: Default::default(),
-            captions: Default::default(),
-            shader: Default::default(),
-            takes: Default::default(),
-            notes: Default::default(),
-            safe_areas: false,
-            guides: false,
-            channels: Default::default(),
-            part_focus: None,
-            rulers: false,
-            timeline_shown: None,
-            grid: false,
-            skimming: Default::default(),
-            shuttle: Default::default(),
-            playback: Default::default(),
-            popout: None,
-            studio_panes: vec![],
-            studio_pane_sender: None,
-            studio_pane_scenes: Default::default(),
-            render_wait: 0,
-            resource_feed,
-            main_output: Default::default(),
-            selected: None,
-            // The status bar holds facts, not instructions (review shell 2 #11).
-            message: "No project".into(),
-            raw_note_at: None,
-            action_toast: None,
-            svg_sources: Default::default(),
-            path: None,
-            recent: vec![],
-            frame_facts: Default::default(),
-            library: None,
-            home: false,
-            home_visible: false,
-            pages: Default::default(),
-            store: None,
-            page_drawn: false,
-            reopening: false,
-            restoring: false,
-            playback_wake: None,
-            errors: crate::error_log::shared(cx),
-            rate: pm_time::Rate::FPS_30,
-            dimensions: [1920., 1080.],
-            background: None,
-            keyframes: 0,
-            recovery_pending: false,
-            stop_offered: None,
-            reopening_stopped: false,
-            mcp,
-            job_overrides: Default::default(),
-            poster_revision: None,
-            window_key: 0,
-            close_pending: false,
-            closed_for_quit: false,
-            replace_with: None,
-            unprotected: false,
-            closing_note: None,
-            close_window: None,
-            close_operation: None,
-            gizmo_layer: None,
-            gizmo_marks: Vec::new(),
-            tool: "toolSelect".into(),
-            shape_variant: "rect".into(),
-            view: Default::default(),
-            view_write: None,
-            disabled: crate::layer_commands::disabled_indexed(
-                None,
-                &[],
-                &Default::default(),
-                false,
-            ),
-            command_rows: None,
-            studio_eligibility: StudioEligibility::default(),
-            transition_menu: Default::default(),
-            save_pending: false,
-            choosing_save_path: false,
-            close_after_save: None,
-            imports: Default::default(),
-            importing: None,
-            shortcut_recording: None,
-            shortcut_asked: None,
-            workspace_after_open: false,
-            keymap_revision: None,
-            keymap_seen: None,
-            shortcuts_page: serde_json::Value::Null,
-            nudge_mark: None,
-            nudge_idle: None,
-        }
-    }
-
     /// Minimal publication refresh owned by the controller. Unlike the macOS
     /// implementation this does not start viewers, extension runtimes or
     /// media workers; those join seam by seam. It is still the same session
@@ -6591,7 +6640,7 @@ impl Controller {
             ShellReply::Opened { session, .. } => {
                 self.session = Some(session);
                 self.refresh_compile_publication();
-                self.rebind_compile_viewer();
+                self.bind_composition();
                 self.apply_viewer_options();
                 Ok(())
             }
@@ -6647,88 +6696,6 @@ impl Controller {
         }
     }
 
-    /// Opens or replaces the controller's viewer over the real Linux runtime
-    /// surface fanout. Failure is reported in controller state, as a product
-    /// viewer failure is, rather than making the project open fail.
-    pub(crate) fn rebind_compile_viewer(&mut self) {
-        let Some(published) = self.published.clone() else {
-            return;
-        };
-        let rate = self.rate;
-        let end = Ticks::new(
-            (composition_duration(&published) * TICKS_PER_SECOND as f64).round() as i64,
-        )
-        .unwrap_or(Ticks::ZERO)
-        .get();
-        let request = pm_engine_service::runtime::ViewerRequest {
-            snapshot: published.snapshot.clone(),
-            composition: published.snapshot.render_comp(),
-            media: self.media.clone(),
-            output: pm_engine_service::policy::Output {
-                width: 2,
-                height: 2,
-                display: 60,
-                headroom: 1.,
-                crop: None,
-            },
-            surface: Some(pm_engine_service::runtime::ViewerSurface::engine_handle(
-                self.viewer_surface_fanout.as_ref(),
-            )),
-            rate,
-            end: Some(end),
-            audio: false,
-        };
-        let result = match self.viewer.take() {
-            Some(old) => self.engine.replace_viewer_fed(
-                old.id(),
-                request,
-                self.resource_feed.clone(),
-            ),
-            None => self
-                .engine
-                .open_viewer_fed(request, self.resource_feed.clone()),
-        };
-        match result {
-            Ok((_id, runtime)) => {
-                let _ = runtime.set_shown(true);
-                let _ = runtime.quality(self.quality);
-                self.viewer = Some(runtime);
-                self.rebuild_popout_viewer();
-            }
-            Err(error) => {
-                self.message = format!("Viewer: {error:#}");
-            }
-        }
-    }
-
-    /// Linux input ordering uses the system clock; the runtime command queue
-    /// is the ordering authority once a command is accepted.
-    pub(crate) fn event_time() -> f64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0., |duration| duration.as_secs_f64())
-    }
-
-    /// Seeks the real runtime on the composition frame grid.
-    pub fn seek(&mut self, seconds: f64) {
-        self.seek_at(seconds, Self::event_time());
-    }
-
-    pub fn seek_at(&mut self, seconds: f64, _input: f64) {
-        let Some(viewer) = &self.viewer else {
-            return;
-        };
-        let Some(time) = frame_start_at(self.rate, seconds.clamp(0., self.duration())) else {
-            return;
-        };
-        if let Err(error) = viewer.command(TransportCommand::Seek {
-            time: Ticks::new(time).unwrap_or(Ticks::ZERO),
-            mode: pm_protocol::clock::SeekMode::Exact,
-        }) {
-            self.message = error.to_string();
-        }
-    }
-
     pub(crate) fn playing(&self) -> bool {
         self.viewer
             .as_ref()
@@ -6737,22 +6704,10 @@ impl Controller {
     pub(crate) fn offline_count(&self) -> usize {
         0
     }
-    pub(crate) fn status_text(&self) -> String {
-        self.message.clone()
-    }
-    pub fn layers(&self) -> &[LayerInfo] {
-        &self.rows.rows
-    }
-    pub fn time(&self) -> f64 {
-        self.viewer.as_ref().map_or(0., |viewer| {
-            viewer.status().time.get() as f64 / TICKS_PER_SECOND as f64
-        })
-    }
-
     /// Sends one document call through the same kernel request path the product
     /// controller uses. Compile-shell command handling only routes calls whose
     /// inputs need no platform dialog or native viewer surface.
-    fn compile_kernel_call(&mut self, call: Call, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn compile_kernel_call(&mut self, call: Call, cx: &mut Context<Self>) -> bool {
         let Some(session) = &self.session else {
             return false;
         };
@@ -6786,6 +6741,7 @@ impl Controller {
         &mut self,
         name: &str,
         args: &[serde_json::Value],
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         if crate::seams::extensions::extension_route(name) {
@@ -6796,7 +6752,42 @@ impl Controller {
             self.message = "compile shell ping".into();
             return true;
         }
+        if name == "v4.platform" {
+            self.builtin_platform(cx);
+            return true;
+        }
+        if let Some(index) = name
+            .strip_prefix("linux.compile.timeline.menu.")
+            .and_then(|s| s.parse().ok())
+        {
+            if let Some(choose) = self.builtins.timeline_menu.take() {
+                cx.defer(move |cx| choose(Some(index), cx));
+            }
+            return true;
+        }
         match name {
+            "actualSize" => {
+                self.step_zoom(1., Some(1.), window, cx);
+                return true;
+            }
+            "viewer.zoom200" => {
+                self.step_zoom(1., Some(2.), window, cx);
+                return true;
+            }
+            "zoomIn" => {
+                self.step_zoom(1.25, None, window, cx);
+                return true;
+            }
+            "zoomOut" => {
+                self.step_zoom(0.8, None, window, cx);
+                return true;
+            }
+            "viewer.fit" => {
+                self.view.zoom = None;
+                self.view.pan = [0., 0.];
+                self.write_view(None, cx);
+                return true;
+            }
             "transport.play" | "transport.pause" => {
                 let play = name == "transport.play";
                 if self.running() == play {
@@ -7333,17 +7324,33 @@ mod restore_tests {
     #[test]
     fn a_deferred_tab_opens_when_quiet_or_after_its_postponement() {
         assert_eq!(restore_step(now()), RestoreStep::Wait);
-        assert_eq!(restore_step(RestoreNow { quiet: true, ..now() }), RestoreStep::Open);
-        let late = RestoreNow { waited: RESTORE_POSTPONE, ..now() };
+        assert_eq!(
+            restore_step(RestoreNow {
+                quiet: true,
+                ..now()
+            }),
+            RestoreStep::Open
+        );
+        let late = RestoreNow {
+            waited: RESTORE_POSTPONE,
+            ..now()
+        };
         assert_eq!(restore_step(late), RestoreStep::Open, "quiet never came");
         assert_eq!(
-            restore_step(RestoreNow { spaced: false, ..late }),
+            restore_step(RestoreNow {
+                spaced: false,
+                ..late
+            }),
             RestoreStep::Wait,
             "inside another's spacing"
         );
         // Selected, it opens at once, quiet or not, spaced or not.
         assert_eq!(
-            restore_step(RestoreNow { shown: true, spaced: false, ..now() }),
+            restore_step(RestoreNow {
+                shown: true,
+                spaced: false,
+                ..now()
+            }),
             RestoreStep::Open
         );
     }
@@ -7352,16 +7359,38 @@ mod restore_tests {
     /// another open) defers them until it is answered (PM-453 review).
     #[test]
     fn a_quit_or_a_recover_question_holds_deferred_opens() {
-        let ready = RestoreNow { quiet: true, waited: RESTORE_POSTPONE, ..now() };
+        let ready = RestoreNow {
+            quiet: true,
+            waited: RESTORE_POSTPONE,
+            ..now()
+        };
         for held in [
-            RestoreNow { quitting: true, ..ready },
-            RestoreNow { quitting: true, shown: true, ..ready },
-            RestoreNow { busy: true, ..ready },
-            RestoreNow { busy: true, shown: true, ..ready },
+            RestoreNow {
+                quitting: true,
+                ..ready
+            },
+            RestoreNow {
+                quitting: true,
+                shown: true,
+                ..ready
+            },
+            RestoreNow {
+                busy: true,
+                ..ready
+            },
+            RestoreNow {
+                busy: true,
+                shown: true,
+                ..ready
+            },
         ] {
             assert_eq!(restore_step(held), RestoreStep::Wait);
         }
-        assert_eq!(restore_step(ready), RestoreStep::Open, "the quit was cancelled");
+        assert_eq!(
+            restore_step(ready),
+            RestoreStep::Open,
+            "the quit was cancelled"
+        );
     }
 }
 
@@ -7379,7 +7408,8 @@ fn delete_media_alert(
             "Remove",
         )
     } else {
-        let (title, detail) = crate::project_actions::delete_media_question(name, count, references);
+        let (title, detail) =
+            crate::project_actions::delete_media_question(name, count, references);
         (title, detail, "Delete")
     };
     Alert::new(

@@ -20,7 +20,11 @@ impl Mode {
     /// The profile's choice; anything else (unset, unknown) follows the Mac,
     /// as v1 did.
     pub fn of(state: &StateSnapshot) -> Mode {
-        match state.settings.get("themeMode").and_then(pm_model::Value::as_str) {
+        match state
+            .settings
+            .get("themeMode")
+            .and_then(pm_model::Value::as_str)
+        {
             Some("light") => Mode::Light,
             Some("dark") => Mode::Dark,
             _ => Mode::System,
@@ -48,6 +52,7 @@ pub fn follow(state: &StateSnapshot) {
 /// Sets the app's appearance on the main run loop's next turn: windows tell
 /// GPUI of their new appearance as they change, and GPUI can only take that
 /// while no app code is running (as with the Mac's own switch).
+#[cfg(target_os = "macos")]
 pub fn apply_later(mode: Mode) {
     use objc2_foundation::NSRunLoop;
     let block = block2::RcBlock::new(move || apply_now(mode));
@@ -57,6 +62,7 @@ pub fn apply_later(mode: Mode) {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn apply_now(mode: Mode) {
     use objc2_app_kit::{
         NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
@@ -73,6 +79,12 @@ fn apply_now(mode: Mode) {
     NSApplication::sharedApplication(mtm).setAppearance(appearance.as_deref());
 }
 
+/// Linux's compile shell has no app-wide native appearance object; the shell
+/// applies its own scheme, so this is deliberately a no-op rather than a
+/// hidden mode change.
+#[cfg(not(target_os = "macos"))]
+pub fn apply_later(_mode: Mode) {}
+
 #[cfg(test)]
 mod tests {
     use super::Mode;
@@ -81,7 +93,12 @@ mod tests {
     fn the_profiles_choice_and_match_system_otherwise() {
         let mut state = pm_kernel::state::StateSnapshot::default();
         assert_eq!(Mode::of(&state), Mode::System);
-        for (value, mode) in [("light", Mode::Light), ("dark", Mode::Dark), ("system", Mode::System), ("sepia", Mode::System)] {
+        for (value, mode) in [
+            ("light", Mode::Light),
+            ("dark", Mode::Dark),
+            ("system", Mode::System),
+            ("sepia", Mode::System),
+        ] {
             std::sync::Arc::make_mut(&mut state.settings)
                 .insert("themeMode".into(), pm_model::Value::from(value));
             assert_eq!(Mode::of(&state), mode, "{value}");

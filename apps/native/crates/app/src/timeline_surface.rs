@@ -6785,8 +6785,12 @@ async fn run(client: &mut TimelineClient, job: Job) -> Result<Vec<HostEffect>, S
                 }],
                 ..Default::default()
             });
+            // This job already runs on a background executor. Wait on the
+            // kernel's condvar rather than registering that executor's waker
+            // with the kernel thread: in deterministic GPUI tests such a wake
+            // is cross-thread scheduler activity.
             pending
-                .await
+                .wait()
                 .ok_or("Kernel closed")?
                 .map_err(|e| e.to_string())?;
             Ok(vec![])
