@@ -355,6 +355,13 @@ impl TextInputView {
         cx.notify();
     }
 
+    /// Replace the visible edit without committing it. Host-driven stepping
+    /// uses this while the field keeps the keyboard.
+    pub fn replace_edit_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.set(text.to_owned());
+        cx.notify();
+    }
+
     /// The committed/model value, as opposed to the in-progress edit.
     pub fn value(&self) -> String {
         self.saved.as_str().to_owned()

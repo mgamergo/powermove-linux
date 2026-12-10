@@ -42,6 +42,24 @@ pub use menu::{MenuEntry, opens_in_place, project_menu_entries};
 mod host_contract;
 pub mod icons;
 pub mod menu_input;
+
+/// Resize a sheet/popup window to newly measured content. Wayland and X11
+/// window origins are top-left, so resizing the content height keeps the top
+/// edge where the sheet opened; `tallest` is the cap supplied by the caller's
+/// fitted content.
+#[cfg(target_os = "linux")]
+pub fn resize_from_top(window: &gpui::Window, height: f32, tallest: f32, cx: &mut gpui::App) {
+    let handle = window.window_handle();
+    let width = window.viewport_size().width;
+    let height = height.min(tallest.max(height));
+    cx.defer(move |cx| {
+        use gpui::AppContext as _;
+        let _ = cx.update_window(handle, |_, window, _| {
+            window.resize(gpui::size(width, gpui::px(height)));
+        });
+    });
+}
+
 pub mod motion;
 #[cfg(target_os = "macos")]
 mod native;
@@ -51,6 +69,9 @@ mod native;
 #[cfg(target_os = "linux")]
 pub use native::{Command, Host};
 #[cfg(target_os = "macos")]
+pub mod native_control;
+#[cfg(target_os = "linux")]
+#[path = "native_control_linux.rs"]
 pub mod native_control;
 pub mod pill;
 #[cfg(target_os = "macos")]
@@ -65,6 +86,9 @@ mod spinner;
 pub mod symbol;
 pub mod telemetry;
 #[cfg(target_os = "macos")]
+pub mod text;
+#[cfg(target_os = "linux")]
+#[path = "text_linux.rs"]
 pub mod text;
 pub mod text_input;
 pub mod theme;

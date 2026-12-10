@@ -90,6 +90,10 @@ impl ControlCore {
         self.enabled = enabled;
     }
 
+    pub fn set_label(&mut self, label: &str) {
+        self.spec.label = label.to_owned();
+    }
+
     /// The size the control wants, mirroring the AppKit host's rules: pop-ups
     /// and fields take the value column, buttons fit their title, toggles
     /// their fixed metric.
@@ -575,8 +579,24 @@ impl GpuiControl {
         cx.notify();
     }
 
+    pub fn set_label(&mut self, label: &str, cx: &mut Context<Self>) {
+        self.core.set_label(label);
+        cx.notify();
+    }
+
     pub fn measure(&self) -> (f32, f32) {
         self.core.measure(&self.tokens)
+    }
+
+    pub fn focus_input(&self, window: &mut Window, cx: &mut App) {
+        if self.focus.is_focused(window) {
+            return;
+        }
+        window.focus(&self.focus, cx);
+    }
+
+    pub fn is_focused(&self, window: &Window) -> bool {
+        self.focus.is_focused(window)
     }
 
     fn emit(&self, value: Value, cx: &mut Context<Self>) {

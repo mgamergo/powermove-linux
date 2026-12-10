@@ -142,6 +142,49 @@ pub(crate) use macos::*;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
 
+#[cfg(target_os = "linux")]
+pub(crate) fn open_url(url: &str) -> bool {
+    if blocked_url_open(url, cfg!(debug_assertions), lane_launch()) {
+        return true;
+    }
+    std::process::Command::new("xdg-open")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .is_ok()
+}
+
+/// Agent paste on Linux is not yet connected to the compile-shell composer.
+/// Returning no paste is a truthful unavailable result; no attachment is
+/// silently dropped after the composer reports Paste handled.
+#[cfg(target_os = "linux")]
+pub(crate) enum AgentPaste {
+    Files(Vec<PathBuf>),
+}
+
+#[cfg(target_os = "linux")]
+impl AgentPaste {
+    pub(crate) fn into_media(self) -> Result<PastedMedia, String> {
+        match self {
+            Self::Files(paths) => Ok(PastedMedia::Files(paths)),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn agent_pasteboard() -> Option<AgentPaste> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq)]
+pub enum PastedMedia {
+    Files(Vec<PathBuf>),
+    Image { data: Vec<u8>, png: bool },
+}
+
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
 pub(crate) fn history_labels(_undo: Option<&str>, _redo: Option<&str>) {
     // linux_compile_shell_history_labels: the converged menu seam owns this later.

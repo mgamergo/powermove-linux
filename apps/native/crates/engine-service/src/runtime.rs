@@ -575,6 +575,12 @@ pub trait ViewerRuntime: Send + Sync {
     fn snapshot(&self, snapshot: Snapshot) -> Result<()>;
     fn media(&self, media: MediaCatalog) -> Result<()>;
     fn command(&self, command: TransportCommand) -> Result<()>;
+    /// Apply a disposable gain-only mix preview. Runtimes without an audio
+    /// mirror truthfully refuse rather than reporting the edit as heard.
+    #[cfg(feature = "kernel")]
+    fn audio_gain_preview(&self, _message: crate::audio::GainPreview) -> Result<()> {
+        bail!("gain previews are unsupported by this viewer runtime")
+    }
     fn skim(&self, time: Option<Ticks>, input: f64) -> Result<()>;
     fn scrub(&self, time: Ticks) -> Result<()>;
     fn quality(&self, quality: policy::Quality) -> Result<()>;
@@ -790,6 +796,12 @@ pub mod macos_adapter {
 
         fn command(&self, command: TransportCommand) -> Result<()> {
             self.viewer.command(command)
+        }
+
+        #[cfg(feature = "kernel")]
+        fn audio_gain_preview(&self, message: crate::audio::GainPreview) -> Result<()> {
+            self.viewer.audio_gain_preview(message);
+            Ok(())
         }
 
         fn skim(&self, time: Option<Ticks>, input: f64) -> Result<()> {
@@ -1158,6 +1170,7 @@ pub mod linux_adapter {
         playback: Option<Playback>,
         loop_range: Option<pm_protocol::common::TickRange>,
         audio_scrub: bool,
+        gain: Option<crate::audio::ActiveGain>,
         shown: bool,
         retired: bool,
         command_sequence: u64,
@@ -1395,6 +1408,25 @@ pub mod linux_adapter {
                     state.media = Some(resolved.clone());
                     return Ok(resolved);
                 }
+            }
+        }
+
+        fn apply_gain_preview(&self, state: &State) {
+            let document = state
+                .gain
+                .as_ref()
+                .and_then(|gain| gain.preview_document(&state.snapshot.document))
+                .unwrap_or_else(|| state.snapshot.document.clone());
+            self.audio
+                .preview_levels(document, linux_audio::AudioScope::new(&state.snapshot));
+        }
+
+        fn finish_gain_if_committed(state: &mut State) {
+            if state.gain.as_ref().is_some_and(|gain| {
+                gain.commit
+                    .is_some_and(|revision| revision <= state.snapshot.document.revision())
+            }) {
+                state.gain = None;
             }
         }
 
@@ -1740,6 +1772,7 @@ pub mod linux_adapter {
                 playback: None,
                 loop_range: None,
                 audio_scrub: false,
+                gain: None,
                 shown: true,
                 retired: false,
                 command_sequence: 0,
@@ -1815,6 +1848,8 @@ pub mod linux_adapter {
                 None
             };
             Inner::bump(&mut state);
+            Inner::finish_gain_if_committed(&mut state);
+            self.inner.apply_gain_preview(&state);
             drop(state);
             if let Some((snapshot, media)) = audio_update {
                 self.inner.audio.set_project(snapshot, media);
@@ -1847,6 +1882,35 @@ pub mod linux_adapter {
 
         fn command(&self, command: TransportCommand) -> Result<()> {
             self.inner.command(command)
+        }
+
+        fn audio_gain_preview(&self, message: crate::audio::GainPreview) -> Result<()> {
+            let mut state = self.inner.state.lock().unwrap();
+            ensure!(!state.retired, "viewer runtime is retired");
+            match message {
+                crate::audio::GainPreview::Sample {
+                    gesture,
+                    base_revision,
+                    commands,
+                } => {
+                    state.gain = Some(crate::audio::ActiveGain {
+                        gesture,
+                        base_revision,
+                        commands,
+                        commit: None,
+                    });
+                }
+                crate::audio::GainPreview::Finish { gesture, revision } => {
+                    let Some(gain) = state.gain.as_mut().filter(|gain| gain.gesture == gesture)
+                    else {
+                        return Ok(());
+                    };
+                    gain.commit = revision;
+                }
+            }
+            Inner::finish_gain_if_committed(&mut state);
+            self.inner.apply_gain_preview(&state);
+            Ok(())
         }
 
         fn skim(&self, time: Option<Ticks>, _input: f64) -> Result<()> {

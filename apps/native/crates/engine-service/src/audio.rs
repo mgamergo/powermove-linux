@@ -198,16 +198,19 @@ impl GainPreview {
 }
 
 #[cfg(feature = "kernel")]
-struct ActiveGain {
-    gesture: u64,
-    base_revision: Option<u64>,
-    commands: Vec<pm_kernel::Command>,
-    commit: Option<u64>,
+pub(crate) struct ActiveGain {
+    pub(crate) gesture: u64,
+    pub(crate) base_revision: Option<u64>,
+    pub(crate) commands: Vec<pm_kernel::Command>,
+    pub(crate) commit: Option<u64>,
 }
 
 #[cfg(feature = "kernel")]
 impl ActiveGain {
-    fn preview_document(&self, doc: &pm_model::Document) -> Option<Arc<pm_model::Document>> {
+    pub(crate) fn preview_document(
+        &self,
+        doc: &pm_model::Document,
+    ) -> Option<Arc<pm_model::Document>> {
         if self
             .base_revision
             .is_some_and(|base| base != doc.revision())

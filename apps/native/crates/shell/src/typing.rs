@@ -132,6 +132,14 @@ pub fn field_ready() {
     }
 }
 
+/// Linux does not hold OS key events for a native field: GPUI delivers keys to
+/// the focused input directly. Ending the wait is still needed so `expecting`
+/// does not outlive the field.
+#[cfg(target_os = "linux")]
+pub fn field_ready() {
+    EXPECTED.with(|e| e.set(None));
+}
+
 /// The wait ran out with keys still held: they were typed for a field that
 /// never came, so they go nowhere.
 #[cfg(target_os = "macos")]
