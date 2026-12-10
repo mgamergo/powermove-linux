@@ -426,6 +426,10 @@ impl ScopesView {
                 .text_size(px(ty.reading))
                 .text_color(rgb(c.secondary))
                 .child(label)
+                // A press must not reach the panel header's drag: that clears
+                // maximization on mouse-down and moves the button away before
+                // the click's mouse-up lands.
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |v, _, window, cx| {
                     // After this click's update: the request reads this view
                     // (its kind and settings), which can't happen while it is
