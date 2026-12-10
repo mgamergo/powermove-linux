@@ -93,6 +93,7 @@ pub(super) struct FrozenExport {
     queue: Option<u64>,
     options: Options,
     media_table: MediaTable,
+    proxies: std::collections::BTreeMap<String, PathBuf>,
     playhead: f64,
     destination: PathBuf,
     replace: bool,
@@ -113,6 +114,11 @@ impl FrozenExport {
             "document": pm_model::json::to_canonical_string(root),
             "options": self.options,
             "media": media_entries_record(&self.media_table)?,
+            "proxies": self.proxies.iter().map(|(id, path)| json!({
+                "id": id,
+                "path": path.to_string_lossy(),
+                "pathBytes": path_bytes_value(path),
+            })).collect::<Vec<_>>(),
             "playhead": self.playhead,
             "destination": self.destination.to_string_lossy(),
             "destinationBytes": path_bytes_value(&self.destination),
@@ -155,6 +161,7 @@ impl FrozenExport {
             options: serde_json::from_value(record["options"].clone())
                 .map_err(|error| error.to_string())?,
             media_table: restore_media_entries(&record["media"])?,
+            proxies: restore_path_map(&record["proxies"])?,
             playhead: record["playhead"].as_f64().unwrap_or(0.),
             destination: path_from_bytes(&record["destinationBytes"], &record["destination"])?,
             replace: record["replace"] == true,
@@ -169,6 +176,7 @@ pub(super) struct ExportRequest {
     publication: Arc<Published>,
     options: Options,
     media_table: MediaTable,
+    proxies: std::collections::BTreeMap<String, PathBuf>,
     playhead: f64,
     name: String,
     enqueue: bool,
@@ -180,6 +188,7 @@ impl ExportRequest {
             publication: frozen.publication.clone(),
             options: frozen.options.clone(),
             media_table: frozen.media_table.clone(),
+            proxies: frozen.proxies.clone(),
             playhead: frozen.playhead,
             name: frozen.name.clone(),
             enqueue: false,
@@ -280,6 +289,20 @@ fn path_from_bytes(bytes: &Value, display: &Value) -> Result<PathBuf, String> {
         .as_str()
         .map(PathBuf::from)
         .ok_or_else(|| "Missing queued destination".into())
+}
+
+fn restore_path_map(value: &Value) -> Result<std::collections::BTreeMap<String, PathBuf>, String> {
+    let mut paths = std::collections::BTreeMap::new();
+    for item in value.as_array().into_iter().flatten() {
+        let Some(id) = item["id"].as_str() else {
+            continue;
+        };
+        paths.insert(
+            id.to_owned(),
+            path_from_bytes(&item["pathBytes"], &item["path"])?,
+        );
+    }
+    Ok(paths)
 }
 
 fn restore_media_entries(value: &Value) -> Result<MediaTable, String> {
@@ -554,13 +577,22 @@ fn pin_media_entries(
     table: &MediaTable,
     document: &pm_model::Document,
     profile: &Path,
-) -> Result<(MediaTable, Option<PathBuf>), String> {
+    proxies: &std::collections::BTreeMap<String, PathBuf>,
+) -> Result<
+    (
+        MediaTable,
+        std::collections::BTreeMap<String, PathBuf>,
+        Option<PathBuf>,
+    ),
+    String,
+> {
     let needed: std::collections::HashSet<_> =
         pm_export::render::asset_ids(document).into_iter().collect();
     let directory = profile
         .join("render-jobs")
         .join(pm_kernel::new_id("export-media-"));
     let mut pinned = MediaTable::default();
+    let mut pinned_proxies = std::collections::BTreeMap::new();
     let mut created = false;
     let result = (|| {
         for entry in table.iter() {
@@ -571,7 +603,19 @@ fn pin_media_entries(
                 std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
                 created = true;
             }
-            let source = pin_media_entry(entry, &directory, pinned.len())?;
+            let index = pinned.len();
+            let source = pin_media_entry(entry, &directory, index)?;
+            let id = entry.id.to_string();
+            if let Some(proxy) = proxies.get(&id).filter(|path| path.is_file()) {
+                let mut copy = directory.join(format!("proxy-{index}"));
+                if let Some(extension) = proxy.extension() {
+                    copy.add_extension(extension);
+                }
+                std::fs::copy(proxy, &copy).map_err(|error| {
+                    format!("Could not pin proxy media {}: {error}", proxy.display())
+                })?;
+                pinned_proxies.insert(id, copy);
+            }
             pinned.insert(MediaEntry {
                 id: entry.id.clone(),
                 media_type: entry.media_type.clone(),
@@ -587,20 +631,22 @@ fn pin_media_entries(
         }
         return Err(error);
     }
-    Ok((pinned, created.then_some(directory)))
+    Ok((pinned, pinned_proxies, created.then_some(directory)))
 }
 
 fn pin_frozen_media(
     frozen: &FrozenExport,
     profile: &Path,
 ) -> Result<(FrozenExport, Option<PathBuf>), String> {
-    let (media_table, directory) = pin_media_entries(
+    let (media_table, pinned_proxies, directory) = pin_media_entries(
         &frozen.media_table,
         &frozen.publication.snapshot.document,
         profile,
+        &frozen.proxies,
     )?;
     let mut pinned = frozen.clone();
     pinned.media_table = media_table;
+    pinned.proxies = pinned_proxies;
     pinned.pin_directory = directory.clone();
     Ok((pinned, directory))
 }
@@ -762,6 +808,29 @@ fn rendered_delivery_preflight(
     }
 }
 
+/// Export media is original-first: proxies enter the renderer's file map
+/// only for an explicit draft export, while each displaced original remains
+/// available to interpretation and diagnostics.
+fn render_media_paths(
+    media: &pm_export::render::MediaPaths,
+    proxies: &std::collections::BTreeMap<String, PathBuf>,
+    draft_from_proxies: bool,
+) -> pm_export::render::MediaPaths {
+    let mut render_media = media.clone();
+    if draft_from_proxies {
+        for (asset, proxy) in proxies {
+            if let Some(original) = render_media.paths.get(asset).cloned() {
+                render_media
+                    .originals
+                    .entry(asset.clone())
+                    .or_insert(original);
+            }
+            render_media.paths.insert(asset.clone(), proxy.clone());
+        }
+    }
+    render_media
+}
+
 fn run_frozen_export(
     frozen: &FrozenExport,
     fonts: pm_render::text::host::RenderFonts,
@@ -789,6 +858,8 @@ fn run_frozen_export(
         frozen.playhead,
     )?;
     let settings = planned.settings.ok_or("Missing render settings")?;
+    let render_media =
+        render_media_paths(&media.paths, &frozen.proxies, settings.draft_from_proxies);
     let overwrite = if frozen.replace {
         Overwrite::Replace
     } else {
@@ -796,7 +867,7 @@ fn run_frozen_export(
     };
     engine::render_delivery(
         frozen.publication.snapshot.clone(),
-        &media.paths,
+        &render_media,
         frozen.destination.clone(),
         settings,
         fonts,
@@ -999,8 +1070,13 @@ impl Editor {
                 (
                     ExportRequest {
                         publication: published.clone(),
-                        options,
+                        options: options.clone(),
                         media_table: published.media.clone(),
+                        proxies: if options.use_proxies {
+                            self.decorated_media_catalog().proxies
+                        } else {
+                            Default::default()
+                        },
                         playhead: self.time,
                         name: project_name(&published),
                         enqueue,
@@ -1113,6 +1189,7 @@ impl Editor {
                     queue: None,
                     options: request.options,
                     media_table: request.media_table,
+                    proxies: request.proxies,
                     playhead: request.playhead,
                     destination,
                     replace,
@@ -1545,20 +1622,29 @@ mod tests {
         let pinned = materialize_captured_c24_pin(&mut record, pin_dir.path());
         assert_eq!(
             std::fs::read(&pinned).unwrap(),
-            std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixtures/c24-linux-queue/pinned-image-0")).unwrap(),
+            std::fs::read(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("src/fixtures/c24-linux-queue/pinned-image-0")
+            )
+            .unwrap(),
         );
         let (_actor, template) = captured_c24_template();
         let frozen = FrozenExport::restore(&record, &template, 24).unwrap();
         assert_eq!(frozen.queue, Some(24));
-        assert_eq!(frozen.destination, PathBuf::from("/tmp/powermove-c24-linux-queue-capture-output.mp4"));
+        assert_eq!(
+            frozen.destination,
+            PathBuf::from("/tmp/powermove-c24-linux-queue-capture-output.mp4")
+        );
         assert!(frozen.pin_directory.is_some());
         let output = tempfile::tempdir().unwrap();
         let mut render = frozen;
         render.destination = output.path().join("c24-fixture.mp4");
         let fonts = pm_render::text::host::RenderFonts::new(pm_text::host::FontBroker::new());
         let mut progressed = false;
-        let rendered = run_frozen_export(&render, fonts, &AtomicBool::new(false), &mut |_| progressed = true)
-            .unwrap_or_else(|error| panic!("captured Linux queue render failed: {error}"));
+        let rendered = run_frozen_export(&render, fonts, &AtomicBool::new(false), &mut |_| {
+            progressed = true
+        })
+        .unwrap_or_else(|error| panic!("captured Linux queue render failed: {error}"));
         assert_eq!(rendered, output.path().join("c24-fixture.mp4"));
         assert!(progressed);
         assert!(std::fs::metadata(rendered).unwrap().len() > 0);
@@ -1786,6 +1872,75 @@ mod tests {
     }
 
     #[test]
+    fn export_media_stays_original_by_default_and_draft_substitution_records_originals() {
+        let original = PathBuf::from("original.mov");
+        let proxy = PathBuf::from("proxy.mov");
+        let media = pm_export::render::MediaPaths {
+            paths: std::collections::BTreeMap::from([("asset".to_owned(), original.clone())]),
+            ..Default::default()
+        };
+        let proxies = std::collections::BTreeMap::from([("asset".to_owned(), proxy.clone())]);
+
+        let normal = render_media_paths(&media, &proxies, false);
+        assert_eq!(normal, media);
+        assert_eq!(normal.paths["asset"], original);
+
+        let draft = render_media_paths(&media, &proxies, true);
+        assert_eq!(draft.paths["asset"], proxy);
+        assert_eq!(draft.originals["asset"], original);
+
+        let resolved_original = PathBuf::from("resolved-original.mov");
+        let mut converted = media.clone();
+        converted
+            .originals
+            .insert("asset".into(), resolved_original.clone());
+        let draft = render_media_paths(&converted, &proxies, true);
+        assert_eq!(
+            draft.originals["asset"], resolved_original,
+            "an already materialized original remains authoritative"
+        );
+    }
+
+    #[test]
+    fn queued_proxy_media_is_pinned_with_the_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = tempfile::tempdir().unwrap();
+        let linked = dir.path().join("linked.mov");
+        std::fs::write(&linked, b"original bytes").unwrap();
+        let proxy = dir.path().join("proxy.mov");
+        std::fs::write(&proxy, b"proxy bytes").unwrap();
+        let mut table = MediaTable::default();
+        table.insert(MediaEntry {
+            id: "linked".into(),
+            media_type: "video/mp4".into(),
+            revision: "revision".into(),
+            source: MediaSource::File {
+                path: linked.clone(),
+                length: 14,
+                sha256: None,
+            },
+        });
+        let document = pm_model::Document::new(
+            Some(
+                pm_model::json::parse(r#"{"assets":{"linked":{}},"layers":[],"w":1,"h":1}"#)
+                    .unwrap(),
+            ),
+            0,
+        );
+        let proxies = std::collections::BTreeMap::from([("linked".to_owned(), proxy.clone())]);
+        let (_pinned, pinned_proxies, pin_directory) =
+            pin_media_entries(&table, &document, profile.path(), &proxies).unwrap();
+        assert!(pin_directory.is_some());
+        let pinned_proxy = pinned_proxies.get("linked").expect("the proxy was pinned");
+        assert_eq!(std::fs::read(pinned_proxy).unwrap(), b"proxy bytes");
+        assert_ne!(pinned_proxy, &proxy);
+        assert_eq!(
+            pinned_proxy.extension().and_then(|ext| ext.to_str()),
+            Some("mov")
+        );
+    }
+
+    #[test]
     fn queued_media_is_pinned_before_the_job_is_frozen() {
         let dir = tempfile::tempdir().unwrap();
         let profile = tempfile::tempdir().unwrap();
@@ -1828,7 +1983,8 @@ mod tests {
             ),
             0,
         );
-        let (pinned, pin_directory) = pin_media_entries(&table, &document, profile.path()).unwrap();
+        let (pinned, _, pin_directory) =
+            pin_media_entries(&table, &document, profile.path(), &Default::default()).unwrap();
         assert!(pin_directory.is_some());
         std::fs::rename(&project, dir.path().join("saved elsewhere.pmv")).unwrap();
         std::fs::remove_file(&linked).unwrap();
@@ -1887,7 +2043,8 @@ mod tests {
             ),
             0,
         );
-        let (pinned, pin_directory) = pin_media_entries(&table, &document, profile.path()).unwrap();
+        let (pinned, _, pin_directory) =
+            pin_media_entries(&table, &document, profile.path(), &Default::default()).unwrap();
         std::fs::write(frames.join("frame_0001.png"), b"replacement").unwrap();
         std::fs::remove_dir_all(&frames).unwrap();
 
@@ -1941,7 +2098,8 @@ mod tests {
             ),
             0,
         );
-        let (pinned, pin_directory) = pin_media_entries(&table, &document, profile.path()).unwrap();
+        let (pinned, _, pin_directory) =
+            pin_media_entries(&table, &document, profile.path(), &Default::default()).unwrap();
         std::fs::remove_dir_all(&frames).unwrap();
 
         let pin_directory = pin_directory.expect("sequence pin directory");
