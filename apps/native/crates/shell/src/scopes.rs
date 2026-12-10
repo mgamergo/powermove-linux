@@ -390,6 +390,15 @@ impl ScopesView {
         cx.notify();
     }
 
+    /// Clears the plot without an error: the analysis settings behind its
+    /// counts changed, so keeping it up would read as the new scale's answer.
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        self.error = None;
+        self.reading = None;
+        self.retired.extend(self.image.take());
+        cx.notify();
+    }
+
     /// Clears the plot: nothing stale stays up beside an error.
     pub fn fail(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.error = Some(message.into());

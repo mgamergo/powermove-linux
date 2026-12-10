@@ -26,6 +26,13 @@ pub struct State {
     /// The project's defaults were applied to this document.
     defaults: Option<u64>,
     watching: bool,
+    /// Incremented for every installed tap: results an older tap's receiver
+    /// still delivers are dropped with its generation.
+    tap_generation: u64,
+    /// Incremented whenever the displayed plot becomes invalid: raster
+    /// completions carry the series they started with and apply only while
+    /// they are still the newest.
+    series: u64,
 }
 
 /// What the panel's settings ask the engine to count.
@@ -287,6 +294,13 @@ fn tap_scopes<H: ScopesPanelController>(v: &mut H, cx: &mut Context<H>) {
         return;
     }
     v.scopes_state().tapped = Some(wanted);
+    v.scopes_state().tap_generation += 1;
+    let generation = v.scopes_state().tap_generation;
+    // The analysis behind any counted frame and in-flight raster no longer
+    // matches what the panel asks for: neither may appear under the new scale.
+    v.scopes_state().latest = None;
+    v.scopes_state().series += 1;
+    view.update(cx, |view, cx| view.clear(cx));
     start_visibility_watch(v, cx);
     // Linux presentation is caller-driven: installing or changing a tap must
     // explicitly ask for the real viewer frame it analyzes.
@@ -294,7 +308,7 @@ fn tap_scopes<H: ScopesPanelController>(v: &mut H, cx: &mut Context<H>) {
     cx.spawn(async move |this, cx| {
         while let Ok(result) = inbox.recv().await {
             let stop = this
-                .update(cx, |v, cx| scope_result(v, result, cx))
+                .update(cx, |v, cx| scope_result(v, result, generation, cx))
                 .unwrap_or(true);
             if stop {
                 break;
@@ -343,11 +357,17 @@ fn start_visibility_watch<H: ScopesPanelController>(v: &mut H, cx: &mut Context<
 fn scope_result<H: ScopesPanelController>(
     v: &mut H,
     result: pm_engine_service::ScopeResult,
+    generation: u64,
     cx: &mut Context<H>,
 ) -> bool {
     let Some(view) = v.scopes_state().view.clone() else {
         return true;
     };
+    // A replaced tap's receiver can still deliver what it counted with the
+    // old settings: none of it may appear under the new tap's scale.
+    if v.scopes_state().tap_generation != generation {
+        return true;
+    }
     if view.read(cx).painted().elapsed() > HIDDEN {
         if let Some(runtime) = v.scopes_runtime() {
             runtime.scopes(None).ok();
@@ -357,6 +377,7 @@ fn scope_result<H: ScopesPanelController>(
     }
     match result {
         Ok(frame) if frame.invalid > 0 => {
+            v.scopes_state().series += 1;
             v.scopes_message(
                 format!("Scopes: {} pixels are not finite", frame.invalid),
                 cx,
@@ -365,6 +386,7 @@ fn scope_result<H: ScopesPanelController>(
         }
         Ok(frame) => draw_scope(v, Some(Arc::new(frame)), cx),
         Err(error) => {
+            v.scopes_state().series += 1;
             v.scopes_message(format!("Scopes: {error}"), cx);
             view.update(cx, |view, cx| view.fail(READ_FAILED, cx));
         }
@@ -388,18 +410,29 @@ fn draw_scope<H: ScopesPanelController>(
     };
     let kind = view.read(cx).kind;
     let colors = v.scopes_tokens().colors;
-    cx.spawn(async move |_, cx| {
+    // Rasters complete out of order: only the newest may land. An older frame
+    // overwriting a newer one (or a plot landing over a newer error) reads as
+    // the current frame while it is not.
+    v.scopes_state().series += 1;
+    let series = v.scopes_state().series;
+    cx.spawn(async move |this, cx| {
         let (image, values) = cx
             .background_spawn(async move {
                 let counts = counts(&frame);
                 (raster(&counts, kind, &colors), reading(&counts, kind))
             })
             .await;
-        view.update(cx, |view, cx| {
-            if view.kind == kind {
-                view.show(image, values, cx);
+        this.update(cx, |v, cx| {
+            if v.scopes_state().series != series {
+                return;
             }
-        });
+            view.update(cx, |view, cx| {
+                if view.kind == kind {
+                    view.show(image, values, cx);
+                }
+            });
+        })
+        .ok();
     })
     .detach();
 }
@@ -589,6 +622,56 @@ mod tests {
         assert_eq!(runtime.taps().len(), 1);
         assert!(runtime.taps()[0].is_some());
         harness.update(cx, |harness, _| assert_eq!(harness.previews, 1));
+    }
+
+    #[gpui::test]
+    fn changing_analysis_settings_drops_the_counts_counted_with_the_old_ones(
+        cx: &mut TestAppContext,
+    ) {
+        let runtime = Arc::new(FakeRuntime {
+            taps: Mutex::new(vec![]),
+        });
+        let harness = cx.new(|_| Harness::new(runtime.clone()));
+        let _window = cx.add_window(|_, _| HarnessRoot {
+            harness: harness.clone(),
+        });
+        cx.run_until_parked();
+        assert_eq!(runtime.taps().len(), 1);
+        harness.update(cx, |harness, cx| {
+            // A frame the old settings counted, and a raster in flight for it.
+            harness.state.latest = Some(Arc::new(pm_render::scopes::ScopeFrame {
+                config: scope_config(false, false, false),
+                pixels: 1,
+                waveform: vec![],
+                parade: [vec![], vec![], vec![]],
+                vectorscope: vec![],
+                luma_histogram: vec![],
+                histogram: [vec![], vec![], vec![]],
+                under: 0,
+                over: 0,
+                outside: 0,
+                invalid: 0,
+            }));
+            let generation = harness.state.tap_generation;
+            let series = harness.state.series;
+            assert!(super::command(harness, "scopes.more:1", cx));
+            assert!(
+                harness.state.latest.is_none(),
+                "counts the old settings produced survived the change"
+            );
+            assert_eq!(harness.state.tap_generation, generation + 1);
+            assert!(
+                harness.state.series > series,
+                "an in-flight raster may still land over the new scale"
+            );
+        });
+        cx.run_until_parked();
+        let taps = runtime.taps();
+        assert_eq!(taps.len(), 2, "the new settings did not re-tap: {taps:?}");
+        assert_eq!(
+            taps[1].map(|config| config.matrix),
+            Some(ScopeMatrix::Rec2020)
+        );
     }
 
     #[gpui::test]
