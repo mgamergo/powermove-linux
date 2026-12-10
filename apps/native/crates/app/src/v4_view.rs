@@ -21,6 +21,36 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(target_os = "macos")]
+fn host_clock() -> f64 {
+    gpui_macos::feel::now()
+}
+
+#[cfg(target_os = "linux")]
+fn host_clock() -> f64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()
+}
+
+#[cfg(target_os = "macos")]
+fn note_host_clock(label: &'static str) {
+    gpui_macos::feel::note_now(label);
+}
+
+#[cfg(target_os = "linux")]
+fn note_host_clock(_label: &'static str) {}
+
+#[cfg(target_os = "macos")]
+fn appkit_window(window: &Window) -> bool {
+    use raw_window_handle::HasWindowHandle;
+    HasWindowHandle::window_handle(window).is_ok()
+}
+
+#[cfg(target_os = "linux")]
+fn appkit_window(_window: &Window) -> bool {
+    false
+}
+
 /// Native surfaces by the opaque `surface` lease a `canvas`/`frame` node mounts.
 #[path = "v4_agent.rs"]
 pub mod agent;
@@ -727,7 +757,6 @@ impl SurfaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        use raw_window_handle::HasWindowHandle;
         let table = Arc::new(TokenTable::new(tokens));
         let prepared = Rc::new(Prepared::new(publication.surface.clone(), &table));
         if publication.panel == "timeline" {
@@ -759,7 +788,7 @@ impl SurfaceView {
             table,
             prepared,
             window: (*window).window_handle(),
-            appkit: HasWindowHandle::window_handle(window).is_ok(),
+            appkit: appkit_window(window),
             natives,
             quote_selection: Default::default(),
             fields: BTreeMap::new(),
@@ -1072,7 +1101,7 @@ impl SurfaceView {
         if crate::diag::enabled() {
             crate::diag::line(
                 serde_json::json!({"ui": "publication", "panel": publication.panel,
-                "revision": publication.surface.revision(), "host": gpui_macos::feel::now()}),
+                "revision": publication.surface.revision(), "host": host_clock()}),
             );
         }
         self.received = Some(publication.clone());
@@ -1215,10 +1244,10 @@ impl SurfaceView {
         if crate::diag::enabled() {
             crate::diag::line(
                 serde_json::json!({"ui": "install", "panel": compiled.publication.panel,
-                "host": gpui_macos::feel::now()}),
+                "host": host_clock()}),
             );
             // The frame that shows it reaches the glass: its own feel line.
-            gpui_macos::feel::note_now("panel.install");
+            note_host_clock("panel.install");
         }
         self.parked = None;
         self.shown = compiled.ticket;
@@ -1634,18 +1663,21 @@ impl SurfaceView {
         if messages.is_empty() || !self.appkit {
             return;
         }
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        let Ok(handle) = HasWindowHandle::window_handle(window) else {
-            return;
-        };
-        let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-            return;
-        };
-        let view: objc2::rc::Retained<objc2_app_kit::NSView> =
-            unsafe { objc2::rc::Retained::retain(handle.ns_view.as_ptr().cast()).unwrap() };
-        if let Some(ns_window) = view.window() {
-            for message in messages {
-                crate::v4_native::announce(&ns_window, &message);
+        #[cfg(target_os = "macos")]
+        {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            let Ok(handle) = HasWindowHandle::window_handle(window) else {
+                return;
+            };
+            let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+                return;
+            };
+            let view: objc2::rc::Retained<objc2_app_kit::NSView> =
+                unsafe { objc2::rc::Retained::retain(handle.ns_view.as_ptr().cast()).unwrap() };
+            if let Some(ns_window) = view.window() {
+                for message in messages {
+                    crate::v4_native::announce(&ns_window, &message);
+                }
             }
         }
     }
@@ -2880,7 +2912,7 @@ impl SurfaceView {
         let sent = crate::diag::enabled().then(|| {
             crate::diag::line(
                 serde_json::json!({"ui": "send", "panel": p.panel, "event": event,
-                "semantic": semantic, "host": gpui_macos::feel::now()}),
+                "semantic": semantic, "host": host_clock()}),
             );
             std::time::Instant::now()
         });
@@ -7765,6 +7797,7 @@ mod tests {
     use super::file_drop;
     use serde_json::json;
 
+    #[cfg(target_os = "macos")]
     #[gpui::test]
     fn queue_busy_range_is_marked_sent_only_after_ack(cx: &mut gpui::TestAppContext) {
         use crate::v4_view_tests::{rig, settle, window};
@@ -7880,6 +7913,7 @@ mod tests {
         );
     }
     /// The shared picker uses the same keyframe-aware binding as the Properties row.
+    #[cfg(target_os = "macos")]
     #[gpui::test]
     fn colour_picker_live_preview_commits_one_undo_and_keys_animated_color(
         cx: &mut gpui::TestAppContext,
@@ -7994,10 +8028,19 @@ mod tests {
 /// Whether the left button is down as the hardware has it (macOS); tests
 /// have no hardware button and follow their events alone.
 fn button_held() -> bool {
-    if cfg!(test) {
-        true
-    } else {
-        pm_shell::left_button_held()
+    #[cfg(target_os = "linux")]
+    {
+        // The move event itself carries the button state on Linux. This
+        // helper is reached only when that state says the button is down.
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if cfg!(test) {
+            true
+        } else {
+            pm_shell::left_button_held()
+        }
     }
 }
 

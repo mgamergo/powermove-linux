@@ -48,6 +48,13 @@ mod svg_drop;
 mod v4_compile;
 mod v4_control;
 mod v4_menu;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[path = "linux_compile/v4_native.rs"]
+mod v4_native;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+mod v4_quote;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+mod v4_view;
 mod colour_ops;
 mod viewer_model;
 

@@ -560,52 +560,7 @@ fn control_fraction(control: &Value, current: &Value) -> f32 {
     }
 }
 
-pub(crate) fn control_opacity(
-    build: Option<&panel_build::State>,
-    index: usize,
-    reduced: bool,
-) -> f32 {
-    let Some(build) = build else {
-        return 1.;
-    };
-    if build.stage == panel_build::Stage::Ready {
-        return 1.;
-    }
-    build.committed.get(&index).map_or(0., |at| {
-        if reduced {
-            panel_build::reveal(
-                build.now().saturating_duration_since(*at).as_secs_f32(),
-                true,
-            )
-        } else {
-            1.
-        }
-    })
-}
-pub(crate) fn dot_filter(
-    build: Option<&panel_build::State>,
-    index: Option<usize>,
-    t: &pm_design::Tokens,
-) -> Vec<Filter> {
-    let Some(build) = build else {
-        return vec![];
-    };
-    if t.accessibility.reduce_motion {
-        return vec![];
-    }
-    let now = build.now();
-    let detail = index
-        .or(Some(0))
-        .and_then(|i| build.committed.get(&i))
-        .map_or(0.6, |at| {
-            pm_design::dots::detail(now.saturating_duration_since(*at).as_secs_f32())
-        });
-    vec![Filter::DotMatrix {
-        detail,
-        resolve: build.resolve(now),
-        accent: t.colors.accent,
-    }]
-}
+pub(crate) use panel_build::{control_opacity, dot_filter};
 
 /// What a control reads and writes.
 enum Bind {

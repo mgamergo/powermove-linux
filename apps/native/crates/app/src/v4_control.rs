@@ -4,7 +4,6 @@
 // The portable contract surface, re-exported on Linux ahead of its callers.
 #[allow(unused_imports)]
 pub use pm_shell::control::*;
-#[cfg(target_os = "macos")]
 pub use pm_shell::native_control::*;
 
 use pm_surface::kit::Component;

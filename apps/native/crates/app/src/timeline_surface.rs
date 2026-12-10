@@ -6,6 +6,8 @@
 mod audio;
 #[cfg(target_os = "linux")]
 use crate::linux::panel_view::PanelDrag;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+use crate::v4_view::TimelineOutline;
 #[cfg(target_os = "macos")]
 use crate::v4_view::{Outline, PanelDrag, TimelineOutline};
 use gpui::{prelude::*, *};
@@ -2244,7 +2246,10 @@ impl TimelineSurface {
         scene.mount_range(self.scroll_for_scene(model, scene, height), height)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", feature = "linux-compile-shell")
+    ))]
     pub(crate) fn can_show_outline(&self, outline: &TimelineOutline) -> bool {
         if !self
             .kernel

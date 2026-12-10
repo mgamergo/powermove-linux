@@ -496,6 +496,14 @@ fn clamped(handle: &ScrollHandle) -> f32 {
 }
 
 /// Whether VoiceOver is running: it reads only what is built.
+#[cfg(target_os = "macos")]
 fn voiceover_running() -> bool {
     objc2_app_kit::NSWorkspace::sharedWorkspace().isVoiceOverEnabled()
+}
+
+#[cfg(target_os = "linux")]
+fn voiceover_running() -> bool {
+    // The compile shell has no AT-SPI accessibility-tree publisher yet. Treat
+    // culling as visual-only rather than claiming assistive content is read.
+    false
 }

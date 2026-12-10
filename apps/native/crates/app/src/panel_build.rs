@@ -138,6 +138,55 @@ impl State {
     }
 }
 
+/// A row committed during the build is hidden until its reveal lands; once
+/// the build is ready every control is fully opaque. Reduced motion uses the
+/// same deterministic reveal clock without the dot-matrix motion effect.
+pub(crate) fn control_opacity(build: Option<&State>, index: usize, reduced: bool) -> f32 {
+    let Some(build) = build else {
+        return 1.;
+    };
+    if build.stage == Stage::Ready {
+        return 1.;
+    }
+    build.committed.get(&index).map_or(0., |at| {
+        if reduced {
+            reveal(
+                build.now().saturating_duration_since(*at).as_secs_f32(),
+                true,
+            )
+        } else {
+            1.
+        }
+    })
+}
+
+/// The dot-matrix build treatment for one row, or for the panel when `index`
+/// is `None`. Reduced motion and rows outside the build have no filter.
+pub(crate) fn dot_filter(
+    build: Option<&State>,
+    index: Option<usize>,
+    t: &pm_design::Tokens,
+) -> Vec<gpui::Filter> {
+    let Some(build) = build else {
+        return vec![];
+    };
+    if t.accessibility.reduce_motion {
+        return vec![];
+    }
+    let now = build.now();
+    let detail = index
+        .or(Some(0))
+        .and_then(|i| build.committed.get(&i))
+        .map_or(0.6, |at| {
+            pm_design::dots::detail(now.saturating_duration_since(*at).as_secs_f32())
+        });
+    vec![gpui::Filter::DotMatrix {
+        detail,
+        resolve: build.resolve(now),
+        accent: t.colors.accent,
+    }]
+}
+
 impl State {
     /// Publications are committed data. Queue every newly published control;
     /// a short plan phase precedes each ink instead of dropping burst arrivals.
