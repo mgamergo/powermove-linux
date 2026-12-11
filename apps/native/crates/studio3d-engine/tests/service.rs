@@ -124,8 +124,8 @@ fn provider_ids_layers_progress_and_resource_invalidation() {
                 .unwrap()
                 .features()
                 .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
-                && std::env::var_os("STUDIO_NO_RT").is_none()),
-        "instances use hardware traversal when the device supports it"
+                && pm_studio::gpu::hardware_rt_enabled()),
+        "instances use hardware traversal when the device and platform policy enable it"
     );
     assert_eq!(service.blas_builds(), 1);
     let first = pixels(&service, &frame);

@@ -45,6 +45,9 @@ When the GPU offers ray queries (wgpu's `EXPERIMENTAL_RAY_QUERY`, on Metal
 for Apple silicon), the tracer's `intersect` becomes a ray query against a
 Metal acceleration structure built from the same triangles; everything else
 is the shared WGSL. `--no-rt` (or `STUDIO_NO_RT=1`) uses the software BVH.
+On Linux hardware ray queries are opt-in with `STUDIO_RT=1` because NVIDIA's
+Vulkan shader compiler is pathologically slow for these large ray-query
+entry points; the software BVH is the same renderer's default correctness path.
 
 M5, 1920×1080, 2026-10-30 (same build, same frames; images match within
 noise):
