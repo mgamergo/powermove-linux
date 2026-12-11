@@ -299,6 +299,11 @@ pub fn install(device: &wgpu::Device, info: &wgpu::AdapterInfo) -> bool {
     install_with_driver_version(device, info, None)
 }
 
+/// [`install`] using the adapter's identity and numeric driver version.
+pub fn install_for_adapter(device: &wgpu::Device, adapter: &wgpu::Adapter) -> bool {
+    install_with_driver_version(device, &adapter.get_info(), vulkan_driver_version(adapter))
+}
+
 /// [`install`] with the adapter's numeric driver version in the key.
 pub(crate) fn install_with_driver_version(
     device: &wgpu::Device,

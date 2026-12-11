@@ -441,7 +441,7 @@ impl Renderer {
         }))
         .map_err(|e| e.to_string())?;
         let info = adapter.get_info();
-        pm_gpu::pipeline_cache::install(&device, &info);
+        pm_gpu::pipeline_cache::install_for_adapter(&device, &adapter);
         Renderer::with_device(device, queue, info.name, rt_ok, width, height)
     }
 
