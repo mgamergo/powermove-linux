@@ -4,11 +4,20 @@
 //! first), search, select-and-seek, inline edit, Add at Playhead, Split,
 //! Delete, Import (SRT/WebVTT picker or drop) and Export Captions….
 //! Every edit is one kernel transaction with today's Undo names.
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "linux-compile-shell")
+))]
 use crate::seams::file_drop::FileDrops;
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "linux-compile-shell")
+))]
 use crate::session::Controller;
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "linux-compile-shell")
+))]
 use gpui::{prelude::*, *};
 #[cfg(any(target_os = "macos", test))]
 use pm_captions::CaptionCue;
@@ -17,19 +26,32 @@ use pm_kernel::Command;
 use pm_kernel::commands::captions::{
     AddCaptions, CaptionCommand, CaptionEdit, CaptionFormat as WireFormat, CueSource,
 };
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "linux-compile-shell")
+))]
 use pm_kernel::{Call, Caller, Reply, Request, SelectionCall, WriteBody};
 use pm_services::surfaces::captions::{self as backing, Layer};
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "linux-compile-shell")
+))]
 use pm_services::surfaces::captions::{Selection, SelectionMode};
 #[cfg(target_os = "macos")]
 use pm_shell::MenuEntry;
 #[cfg(target_os = "macos")]
 use pm_shell::text::{TextEvent, TextField, TextKind};
 use serde_json::Value;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(
+    target_os = "macos",
+    test,
+    all(target_os = "linux", feature = "linux-compile-shell")
+))]
 use serde_json::json;
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "linux-compile-shell")
+))]
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -352,25 +374,39 @@ struct Editing {
     _events: Subscription,
 }
 #[derive(Default)]
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "linux-compile-shell")
+))]
 pub struct State {
     cache: Option<(u64, u64, Doc)>,
     chosen: Option<String>,
     pub selection: Selection,
+    #[cfg(target_os = "macos")]
     query: String,
+    #[cfg(target_os = "macos")]
     search: Option<(Entity<TextField>, Subscription)>,
+    #[cfg(target_os = "macos")]
     editing: Option<Editing>,
     /// The keyboard cursor in the shown rows.
+    #[cfg(target_os = "macos")]
     cursor: Option<usize>,
+    #[cfg(target_os = "macos")]
     list_focused: bool,
+    #[cfg(target_os = "macos")]
     scroll: UniformListScrollHandle,
+    #[cfg(target_os = "macos")]
     followed: Option<usize>,
+    #[cfg(target_os = "macos")]
     focus: Option<FocusHandle>,
     pub generating: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// An added cue opens its editor once the layer shows it.
+    #[cfg(target_os = "macos")]
     pending_edit: bool,
     /// The cue under the playhead last drawn, and whether its watcher runs.
+    #[cfg(target_os = "macos")]
     drawn_cue: Option<usize>,
+    #[cfg(target_os = "macos")]
     watching: bool,
 }
 
@@ -385,7 +421,10 @@ pub fn panel(
     (id == "captions").then(|| render(v, bounds, window, cx))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "linux-compile-shell")
+))]
 impl Controller {
     /// The open composition's captions layers at the current revision.
     pub fn captions_doc(&mut self) -> Option<Doc> {
@@ -430,26 +469,32 @@ impl Controller {
             expected_revision: revision,
             body: WriteBody::Commands(commands),
         };
-        let pending = self
-            .kernel
-            .call(&session.project, Request::new(Caller::native(), call));
-        let label = label.to_owned();
-        cx.spawn(async move |this, cx| {
-            let result = pending.await;
-            let _ = this.update(cx, |v, cx| {
-                match result {
-                    Some(Ok(ack)) if !matches!(ack.reply, Reply::Throw(_)) => then(v, cx),
-                    Some(Ok(ack)) => {
-                        if let Reply::Throw(e) = ack.reply {
-                            v.message = e.to_string();
+        let request = Request::new(Caller::native(), call);
+        #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+        {
+            self.compile_kernel_request_then(request, then, cx);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let pending = self.kernel.call(&session.project, request);
+            let label = label.to_owned();
+            cx.spawn(async move |this, cx| {
+                let result = pending.await;
+                let _ = this.update(cx, |v, cx| {
+                    match result {
+                        Some(Ok(ack)) if !matches!(ack.reply, Reply::Throw(_)) => then(v, cx),
+                        Some(Ok(ack)) => {
+                            if let Reply::Throw(e) = ack.reply {
+                                v.message = e.to_string();
+                            }
                         }
+                        _ => v.message = format!("Couldn’t {}", label.to_lowercase()),
                     }
-                    _ => v.message = format!("Couldn’t {}", label.to_lowercase()),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
     }
     fn select_only(&mut self, layer: &str, cx: &mut Context<Self>) {
         if self.selected_layers() != [layer.to_owned()] {
@@ -496,8 +541,18 @@ impl Controller {
         match name {
             "addCaption" => self.add_caption(window, cx),
             "importCaptions" => self.pick_captions(cx),
-            "exportCaptions" => self.export_captions_sheet(None, cx),
-            "generateCaptions" => self.generate_captions(None, cx),
+            "exportCaptions" => {
+                #[cfg(target_os = "macos")]
+                self.export_captions_sheet(None, cx);
+                #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+                self.note("Export Captions is outside the Linux compile closure".into(), cx);
+            }
+            "generateCaptions" => {
+                #[cfg(target_os = "macos")]
+                self.generate_captions(None, cx);
+                #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+                self.note("Generate Captions is outside the Linux compile closure".into(), cx);
+            }
             "deleteCaptions" => return self.delete_cues(cx),
             "splitCaption" => return self.split_cue(cx),
             other if other.starts_with("captions.cue:") => {
@@ -522,7 +577,10 @@ impl Controller {
                 };
                 self.captions_select_in(layer.clone(), cue, mode, cx);
                 if verb == "edit" {
+                    #[cfg(target_os = "macos")]
                     self.begin_edit(&layer, cue, window, cx);
+                    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+                    let _ = window;
                 }
             }
             other => {
@@ -662,10 +720,12 @@ impl Controller {
         self.captions.selection.layer_id = Some(layer.clone());
         self.captions.selection.cues = [cue.clone()].into_iter().collect();
         self.select_only(&layer, cx);
+        #[cfg(target_os = "macos")]
         self.captions.pending_edit(layer, cue);
         cx.notify();
     }
     /// File ▸ Import Captions…: an open panel for `.srt` and `.vtt`.
+    #[cfg(target_os = "macos")]
     fn pick_captions(&mut self, cx: &mut Context<Self>) {
         if self.session.is_none() {
             return;
@@ -682,6 +742,55 @@ impl Controller {
             {
                 let _ = this.update(cx, |v, cx| v.import_captions(path, 0., cx));
             }
+        })
+        .detach();
+    }
+
+    /// File ▸ Import Captions… through the Linux compile closure's platform
+    /// picker. Replies are polled on GPUI's executor so the portal worker never
+    /// wakes a foreground task directly.
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    fn pick_captions(&mut self, cx: &mut Context<Self>) {
+        if self.session.is_none() {
+            return;
+        }
+        let chosen = {
+            let mut platform = crate::platform::linux::io(cx);
+            crate::platform::PlatformIo::pick(
+                &mut platform,
+                &crate::seams::window::WindowRef::new(self.window_key),
+                crate::platform::PickKind::Files {
+                    extensions: CAPTION_EXTENSIONS.map(str::to_owned).into(),
+                    multiple: false,
+                    folders: false,
+                },
+            )
+        };
+        cx.spawn(async move |this, cx| {
+            let result = loop {
+                match chosen.try_recv() {
+                    Ok(result) => break result,
+                    Err(async_channel::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(10))
+                            .await;
+                    }
+                    Err(async_channel::TryRecvError::Closed) => {
+                        break Err(crate::platform::PickError::Failed(
+                            "The file picker closed".into(),
+                        ));
+                    }
+                }
+            };
+            let _ = this.update(cx, |v, cx| match result {
+                Ok(Some(paths)) => {
+                    if let Some(path) = paths.into_iter().next() {
+                        v.import_captions(path, 0., cx);
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => v.note(error.to_string(), cx),
+            });
         })
         .detach();
     }
@@ -747,6 +856,7 @@ impl Controller {
     }
     /// S093 Export Captions…: layer (with several), format and range (with a
     /// work area), then a save panel; the file is written off main.
+    #[cfg(target_os = "macos")]
     pub fn export_captions_sheet(&mut self, layer: Option<String>, cx: &mut Context<Self>) {
         use crate::surfaces::dialog_model::{DialogId, Field, NativePiece, Surface, WindowId};
         let Some(doc) = self.captions_doc() else {
@@ -833,6 +943,7 @@ impl Controller {
         })
         .detach();
     }
+    #[cfg(target_os = "macos")]
     fn save_captions(
         &mut self,
         index: usize,
@@ -924,6 +1035,7 @@ impl Controller {
         .detach();
     }
     /// The panel's actions menu (header ⋯ in v1.2.0's panel).
+    #[cfg(target_os = "macos")]
     fn captions_menu(&mut self, at: Point<Pixels>) {
         let items = [
             MenuEntry::item("Add Caption at Playhead", "addCaption"),
@@ -936,6 +1048,7 @@ impl Controller {
             .borrow()
             .context_menu(&items, f32::from(at.x), f32::from(at.y));
     }
+    #[cfg(target_os = "macos")]
     fn begin_edit(
         &mut self,
         layer: &Layer,
@@ -970,6 +1083,7 @@ impl Controller {
         cx.notify();
     }
     /// Commits (or drops) the open editor; an unchanged text writes nothing.
+    #[cfg(target_os = "macos")]
     fn finish_edit(&mut self, commit: bool, cx: &mut Context<Self>) {
         let Some(editing) = self.captions.editing.take() else {
             return;

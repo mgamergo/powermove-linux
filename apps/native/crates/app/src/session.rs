@@ -357,7 +357,9 @@ pub struct Controller {
     pub cloud: crate::cloud_media::State,
     #[cfg(target_os = "macos")]
     pub captions: crate::captions_panel::State,
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    pub captions: crate::captions_panel::State,
+    #[cfg(all(target_os = "linux", not(feature = "linux-compile-shell")))]
     pub captions: (),
     pub shader: crate::shader_panel::State,
     pub takes: crate::takes_panel::State,
@@ -7032,7 +7034,7 @@ impl Controller {
         self.compile_kernel_request_then(request, |_, _| {}, cx)
     }
 
-    fn compile_kernel_request_then(
+    pub(crate) fn compile_kernel_request_then(
         &mut self,
         request: Request,
         then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
@@ -7744,6 +7746,13 @@ impl Controller {
             }
             "import" => {
                 return self.compile_pick_media(cx);
+            }
+            "addCaption" | "importCaptions" | "exportCaptions" | "generateCaptions"
+            | "deleteCaptions" | "splitCaption" => {
+                return self.captions_command(name, window, cx);
+            }
+            name if name.starts_with("captions.cue:") || name.starts_with("captions.layer:") => {
+                return self.captions_command(name, window, cx);
             }
             "quit" => {
                 if self.session.is_none() {

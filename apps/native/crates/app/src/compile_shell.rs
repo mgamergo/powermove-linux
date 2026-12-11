@@ -3008,7 +3008,6 @@ mod tests {
     }
 
     #[gpui::test]
-    #[ignore = "C27 gap: the real controller has no Linux captions host or caption command routing; Controller.captions is a unit stub"]
     fn parity_captions_add(cx: &mut TestAppContext) {
         let fixture = open_transport_fixture(cx, "parity-captions-add");
         let before = caption_cue_count(&fixture, cx);
@@ -3023,7 +3022,6 @@ mod tests {
     }
 
     #[gpui::test]
-    #[ignore = "C27 gap: the real controller has no Linux captions host, caption picker, or SRT import routing"]
     fn parity_captions_import_srt(cx: &mut TestAppContext) {
         let fixture = open_transport_fixture(cx, "parity-captions-import");
         let srt = fixture.profile.join("captions.srt");
