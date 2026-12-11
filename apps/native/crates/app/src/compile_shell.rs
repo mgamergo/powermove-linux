@@ -170,12 +170,12 @@ pub fn real_controller_linkage() -> bool {
 /// either waits for its own convergence chunk or is capability-gated off here.
 pub fn remaining_prefix_boundaries() -> &'static [&'static str] {
     &[
-        "extensions execution: capability-gated refusal; inert project records and consent metadata are preserved but extension install/execution is outside C26c",
+        "extensions execution: capability-gated refusal; inert project records and consent metadata are preserved but extension install/execution remains a pending product decision outside this closure",
         "pro-media controller events: the shared service compiles and generates renditions, but the controller's rendition-event hook is a no-op until it joins the media refresh worker",
-        "generated panels/project library/store/pages: state shells compile, while interactive mounting is blocked on store services and project-library window presentation (C26d)",
-        "first-run flow: planning types compile; platform drive/presentation joins later",
-        "media refresh/render cache workers: state shells compile; workers join with viewer/media chunks",
-        "studio panes/native control/window lifecycle: platform-native objects remain outside Linux",
+        "store network browsing/install/publishing: store window state compiles and the page truthfully reports unavailable while store enablement remains a pending product decision",
+        "first-run account/cloud steps: the non-account flow is driven and presented; sign-in, cloud and download steps truthfully report unavailable pending product decisions",
+        "render cache worker: media refresh watches and republishes modified sources through the engine-service polling worker; disk render-cache/background rendering remains M4",
+        "studio panes/native window lifecycle: platform-native objects remain outside Linux (M10)",
     ]
 }
 
@@ -304,6 +304,19 @@ pub fn probe() -> (Rc<dyn Integration>, Rc<RefCell<ProbeController>>) {
 mod tests {
     use super::*;
     use gpui::{EmptyView, TestAppContext, prelude::*};
+
+    struct GeneratedPanelMount {
+        integration: Rc<dyn Integration>,
+        panel: String,
+        bounds: Rect,
+    }
+    impl Render for GeneratedPanelMount {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.integration
+                .panel(&self.panel, self.bounds, window, cx)
+                .unwrap_or_else(|| gpui::div().into_any_element())
+        }
+    }
 
     #[test]
     fn inventory_names_the_real_controller_compile_closure() {
@@ -638,6 +651,64 @@ mod tests {
         store.finish_save(plan.run().unwrap()).unwrap();
     }
 
+    fn write_fixture_project_with_source_path(path: &std::path::Path, source: &std::path::Path) {
+        use pm_kernel::project_io::{SaveOptions, SaveTarget};
+        let source_json = serde_json::to_string(source.to_str().unwrap()).unwrap();
+        let document = pm_model::json::parse(
+            &include_str!("../../kernel/src/project_io/fixtures/main-document.json").replacen(
+                "\"/synthetic/offline.mov\"",
+                &source_json,
+                1,
+            ),
+        )
+        .unwrap()
+        .get("proj")
+        .unwrap()
+        .clone();
+        let mut store = pm_kernel::DocumentStore::new_untitled(document);
+        let plan = store
+            .prepare_save(
+                SaveTarget::SaveAs {
+                    path: path.to_path_buf(),
+                    replace: true,
+                },
+                SaveOptions::default(),
+            )
+            .unwrap();
+        store.finish_save(plan.run().unwrap()).unwrap();
+    }
+
+    /// A library Media Store key whose bytes are the external source path.
+    /// Kernel open hydrates the matching asset's media entry from this record.
+    fn write_media_store_record(profile: &std::path::Path, key: &str, source: &std::path::Path) {
+        use sha2::Digest;
+        let bytes = std::fs::read(source).unwrap();
+        let hash = format!("{:x}", sha2::Sha256::digest(&bytes));
+        let store = profile.join("Media Store");
+        std::fs::create_dir_all(store.join("keys")).unwrap();
+        let name = format!("{:x}.json", sha2::Sha256::digest(key.as_bytes()));
+        let record = serde_json::json!({
+            "key": key,
+            "hash": hash,
+            "size": bytes.len(),
+            "type": "video/quicktime",
+            "revision": "source-r1",
+            "path": source,
+            "at": 1,
+            "source": "indexeddb"
+        });
+        std::fs::write(store.join("keys").join(name), record.to_string()).unwrap();
+    }
+
+    fn settle_kernel_events(fixture: &RealControllerFixture, cx: &mut TestAppContext) {
+        fixture.kernel.sync().wait().unwrap();
+        for _ in 0..3 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(25));
+            cx.run_until_parked();
+        }
+    }
+
     fn real_controller_fixture(cx: &mut TestAppContext) -> RealControllerFixture {
         let temp = tempfile::tempdir().unwrap();
         let profile = temp.path().join("profile");
@@ -650,6 +721,18 @@ mod tests {
         };
         let actor = pm_kernel::KernelActor::spawn(config);
         let kernel = actor.handle();
+        assert!(matches!(
+            kernel
+                .shell(pm_kernel::session::ShellCall::AttachLibrary {
+                    profile: profile.clone(),
+                    format: pm_kernel::persistence::DiskFormat::V1_3,
+                    electron_profile: None,
+                })
+                .wait(),
+            Some(Ok(pm_kernel::session::ShellReply::Library(
+                pm_kernel::locks::OpenDecision::Writable
+            )))
+        ));
         let mcp = pm_mcp::app_host::Host::new(kernel.clone(), profile.clone());
         let entity_slot = Rc::new(RefCell::new(None));
         let integration_slot = Rc::new(RefCell::new(None));
@@ -775,6 +858,367 @@ mod tests {
         visual.simulate_frame();
         cx.run_until_parked();
         cx.update(|cx| assert!(fixture.entity.read(cx).store.is_none()));
+    }
+
+    #[gpui::test]
+    fn project_library_presents_and_opens_through_the_controller(cx: &mut TestAppContext) {
+        let fixture = real_controller_fixture(cx);
+        let path = fixture.profile.join("library-open-fixture.pmv");
+        write_fixture_project(&path, None);
+        let mut visual = gpui::VisualTestContext::from_window(fixture.window.into(), cx);
+        let present_home = |fixture: &RealControllerFixture, cx: &mut TestAppContext| {
+            fixture.entity.update(cx, |controller, cx| {
+                controller.sync_home_visibility(cx);
+            });
+        };
+        present_home(&fixture, cx);
+        visual.simulate_frame();
+        cx.run_until_parked();
+        fixture.entity.update(cx, |controller, _| {
+            controller
+                .compile_open(
+                    "compile-shell-library-open",
+                    pm_kernel::session::SessionSource::File(path.clone()),
+                )
+                .unwrap();
+            controller.compile_save().unwrap();
+        });
+        present_home(&fixture, cx);
+        visual.simulate_frame();
+        cx.run_until_parked();
+        fixture
+            .entity
+            .update(cx, |controller, _| controller.compile_close().unwrap());
+
+        present_home(&fixture, cx);
+        visual.simulate_frame();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let controller = fixture.entity.read(cx);
+            assert!(controller.home_shown());
+            assert!(controller.home_visible);
+            assert!(controller.library.is_some());
+        });
+
+        let mut row = None;
+        for _ in 0..250 {
+            visual.simulate_frame();
+            cx.run_until_parked();
+            row = cx.update(|cx| {
+                fixture.entity.read(cx).library.clone().and_then(|library| {
+                    library
+                        .read(cx)
+                        .library_controller()
+                        .rows
+                        .iter()
+                        .find(|row| row.id == "compile-shell-library-open" && !row.trashed)
+                        .cloned()
+                })
+            });
+            if row.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(20));
+        }
+        let row = row.expect("the library worker never published the fixture row");
+        let library = cx.update(|cx| fixture.entity.read(cx).library.clone().unwrap());
+        library.update(cx, |home, cx| {
+            home.library_controller_mut()
+                .double_click(&row.id, false)
+                .unwrap();
+            home.pump(cx);
+        });
+        drop(library);
+
+        let mut opened = false;
+        for _ in 0..250 {
+            visual.simulate_frame();
+            cx.run_until_parked();
+            opened = cx.update(|cx| {
+                fixture
+                    .entity
+                    .read(cx)
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.project == row.id)
+            });
+            if opened {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(20));
+        }
+        assert!(opened, "opening from Home never reached the controller");
+        cx.update(|cx| {
+            let controller = fixture.entity.read(cx);
+            assert!(!controller.home_shown());
+            assert!(controller.published.is_some());
+        });
+        fixture.entity.update(cx, |controller, _| {
+            controller.library = None;
+        });
+        fixture.window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        let mut visual = gpui::VisualTestContext::from_window(fixture.window.into(), cx);
+        visual.simulate_frame();
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_generated_panel_mounts_and_follows_workspace_publications(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "compile-shell-generated-panel");
+        let panel_id = "exposure-controls";
+        let write_custom =
+            |fixture: &RealControllerFixture, cx: &mut TestAppContext, label: &str| {
+                let mut usable = false;
+                for _ in 0..250 {
+                    cx.run_until_parked();
+                    usable = cx.update(|cx| {
+                        fixture
+                            .entity
+                            .read(cx)
+                            .workspace_store()
+                            .project
+                            .as_ref()
+                            .is_some_and(pm_shell::workspace::usable)
+                    });
+                    if usable {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    cx.executor()
+                        .advance_clock(std::time::Duration::from_millis(20));
+                }
+                assert!(usable, "the shell never seeded the project workspace");
+                let before = cx.update(|cx| {
+                    fixture
+                        .entity
+                        .read(cx)
+                        .workspace_store()
+                        .project
+                        .clone()
+                        .expect("fixture project workspace")
+                });
+                let mut after = before.clone();
+                after["custom"] = serde_json::json!([{
+                    "id": panel_id,
+                    "title": "Exposure",
+                    "controls": [{
+                        "type": "slider",
+                        "label": label,
+                        "stateKey": "exposure",
+                        "def": 0.5,
+                        "min": 0,
+                        "max": 1
+                    }]
+                }]);
+                cx.update(|cx| {
+                    fixture
+                        .entity
+                        .read(cx)
+                        .write_workspace(pm_shell::workspace::Write::Active { before, after });
+                });
+                let mut written = false;
+                for _ in 0..250 {
+                    settle_kernel_events(fixture, cx);
+                    written = cx.update(|cx| {
+                        fixture
+                            .entity
+                            .read(cx)
+                            .workspace_store()
+                            .project
+                            .as_ref()
+                            .and_then(|project| project.pointer("/custom/0/controls/0/label"))
+                            .and_then(serde_json::Value::as_str)
+                            == Some(label)
+                    });
+                    if written {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                assert!(written, "the workspace write never published");
+            };
+
+        write_custom(&fixture, cx, "Exposure");
+        cx.update(|cx| {
+            let controller = fixture.entity.read(cx);
+            let project = controller.workspace_store().project.clone().unwrap();
+            assert_eq!(project["custom"][0]["id"], panel_id);
+            assert!(
+                controller.panel_builds.contains_key(panel_id),
+                "the workspace publication did not reach generated panel state"
+            );
+        });
+
+        let integration = fixture.integration.clone();
+        let bounds = pm_shell::layout::Rect {
+            x: 0.,
+            y: 0.,
+            w: 320.,
+            h: 240.,
+        };
+        let mount_view = cx.new(|_| GeneratedPanelMount {
+            integration: integration.clone(),
+            panel: panel_id.into(),
+            bounds,
+        });
+        let mut mounting = gpui::VisualTestContext::from_window(fixture.window.into(), cx);
+        let mounted = mounting.draw(
+            gpui::point(gpui::px(0.), gpui::px(0.)),
+            gpui::size(gpui::px(bounds.w), gpui::px(bounds.h)),
+            |_, _| mount_view.clone().into_any_element(),
+        );
+        cx.update(|cx| {
+            assert!(
+                fixture
+                    .entity
+                    .read(cx)
+                    .panel_build_views
+                    .contains_key(panel_id),
+                "the mounted panel did not create its build view"
+            );
+        });
+
+        write_custom(&fixture, cx, "Exposure amount");
+        cx.update(|cx| {
+            let controller = fixture.entity.read(cx);
+            let state = controller.panel_builds.get(panel_id).unwrap();
+            assert!(
+                state.pending.iter().any(|row| *row == 0),
+                "the changed control publication did not reach the mounted panel"
+            );
+        });
+        let _ = mounted;
+        drop(mount_view);
+        fixture.entity.update(cx, |controller, _| {
+            controller.panel_build_views.clear();
+            controller.panel_builds.clear();
+        });
+        fixture.window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        let mut visual = gpui::VisualTestContext::from_window(fixture.window.into(), cx);
+        visual.simulate_frame();
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn first_run_presents_the_shared_welcome_and_completes_non_account_steps(
+        cx: &mut TestAppContext,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        let flow = std::rc::Rc::new(std::cell::RefCell::new(crate::first_run::Flow::new(
+            profile.clone(),
+            true,
+        )));
+        let tokens = pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default());
+        let window = cx
+            .update(|cx| crate::first_run::open(flow.clone(), tokens, cx))
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| assert!(window.entity(cx).is_ok()));
+        for action in [
+            "continue",
+            "choose:tracks",
+            "continue",
+            "continue",
+            "choose:none",
+            "continue",
+            "continue",
+            "choose:skip",
+            "continue",
+        ] {
+            assert!(
+                matches!(flow.borrow_mut().action(action), Ok(true)),
+                "{action}"
+            );
+        }
+        assert_eq!(
+            flow.borrow().onboarding.step,
+            pm_services::surface_backing::onboarding::Step::Complete
+        );
+        assert!(pm_first_launch::onboarding_completed(&profile));
+        cx.update(|cx| assert!(window.entity(cx).is_ok()));
+    }
+
+    #[gpui::test]
+    fn media_refresh_notices_a_modified_source_file(cx: &mut TestAppContext) {
+        let fixture = real_controller_fixture(cx);
+        let source = fixture.profile.join("source.mov");
+        std::fs::write(&source, [1u8; 9]).unwrap();
+        write_media_store_record(&fixture.profile, "media:synthetic", &source);
+        let path = fixture.profile.join("media-refresh-fixture.pmv");
+        write_fixture_project_with_source_path(&path, &source);
+        fixture.entity.update(cx, |controller, _| {
+            controller
+                .compile_open(
+                    "compile-shell-media-refresh",
+                    pm_kernel::session::SessionSource::File(path.clone()),
+                )
+                .unwrap();
+        });
+        fixture.entity.update(cx, |controller, cx| {
+            controller.refresh_compile_publication();
+            controller.refresh_media(cx);
+        });
+
+        let mut resolved = false;
+        for _ in 0..100 {
+            cx.run_until_parked();
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(20));
+            resolved = cx.update(|cx| {
+                let controller = fixture.entity.read(cx);
+                controller.media_resolved
+                    && controller.media.originals.get("linked") == Some(&source)
+            });
+            if resolved {
+                break;
+            }
+        }
+        assert!(
+            resolved,
+            "the initial media resolution never adopted the source"
+        );
+        let before = cx.update(|cx| fixture.entity.read(cx).media_refresh.observation_epoch());
+
+        let watch = pm_engine_service::sequence_watch::global();
+        let mut watched = false;
+        for _ in 0..100 {
+            watch.rescan();
+            watched = watch.snapshot().generations.contains_key(&source);
+            if watched {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(watched, "the media source never entered the watch snapshot");
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&source, [2u8; 9]).unwrap();
+        let mut refreshed = false;
+        for _ in 0..250 {
+            watch.rescan();
+            cx.run_until_parked();
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(20));
+            refreshed = cx.update(|cx| {
+                let controller = fixture.entity.read(cx);
+                controller.media_resolved
+                    && controller.media_refresh.observation_epoch() > before
+                    && controller.media.originals.get("linked") == Some(&source)
+            });
+            if refreshed {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            refreshed,
+            "the modified source file did not refresh through the controller"
+        );
     }
 
     #[gpui::test]
