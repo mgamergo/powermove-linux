@@ -118,7 +118,7 @@ fn adaptive_stops_constant_pixels_and_resets() {
 }
 #[test]
 fn shared_blas_and_displacement_render_in_both_traversal_paths() {
-    let mut r = Renderer::new(32, 32).expect("GPU");
+    let mut r = Renderer::new_with_hardware_rt(32, 32).expect("GPU");
     let mut s = world_scene();
     s.objects.push(Object {
         mesh: mesh::sphere(Vec3::ZERO, 0.5, 16, 32),
@@ -146,10 +146,15 @@ fn shared_blas_and_displacement_render_in_both_traversal_paths() {
     ];
     r.set_scene(&s, &s.prepare());
     r.hardware_rt = true;
-    r.trace(64, 3, true, 1000000);
+    // Hardware and portable traversal use different floating-point
+    // intersection paths. At 64 samples one edge pixel differed by 0.0198 on
+    // Linux/NVIDIA while the mean difference was only 2.0e-5; at 256 samples
+    // the measured maximum falls to 0.0049 (mean 7.3e-6). Use 256 samples so
+    // this compares stable traversal radiance rather than a Monte Carlo outlier.
+    r.trace(256, 3, true, 1000000);
     let native = r.radiance();
     r.hardware_rt = false;
-    r.trace(64, 3, true, 1000000);
+    r.trace(256, 3, true, 1000000);
     let portable = r.radiance();
     let max = native
         .iter()
