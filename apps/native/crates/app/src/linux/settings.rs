@@ -258,8 +258,12 @@ impl Editor {
     /// A Settings › Media write or action (`media.settings`).
     pub(super) fn media_settings(&mut self, input: &Value, cx: &mut Context<Self>) {
         if let Some(id) = input["write"].as_str() {
-            if let Err(error) = self.pro_media.set_preference(id, &input["value"]) {
-                self.message(error, cx);
+            match self.pro_media.set_preference(id, &input["value"]) {
+                Ok(()) => {
+                    super::render_cache::sync_storage(&self.pro_media);
+                    super::render_cache::sync_background(&self.pro_media);
+                }
+                Err(error) => self.message(error, cx),
             }
             self.refresh_settings_facts(cx);
             return;
@@ -289,8 +293,9 @@ impl Editor {
                         .await
                         .unwrap_or_else(|_| Err("The media storage could not be changed".into()));
                     let _ = this.update(cx, |editor, cx| {
-                        if let Err(error) = result {
-                            editor.message(error, cx);
+                        match result {
+                            Ok(()) => super::render_cache::sync_storage(&editor.pro_media),
+                            Err(error) => editor.message(error, cx),
                         }
                         editor.refresh_settings_facts(cx);
                         cx.notify();
@@ -334,6 +339,7 @@ impl Editor {
                     }
                     let freed = pro_media.clear(project, pinned).recv().await.unwrap_or(0);
                     let _ = this.update(cx, |editor, cx| {
+                        super::render_cache::sync_storage(&editor.pro_media);
                         editor.message(format!("Freed {}", crate::pro_media::bytes(freed)), cx);
                         editor.refresh_settings_facts(cx);
                         cx.notify();
@@ -621,6 +627,14 @@ mod tests {
                     editor.pro_media.preferences().create,
                     crate::pro_media::Create::AllVideo
                 );
+                editor.media_settings(&json!({"write":"media.renderLimit","value":10}), cx);
+                assert_eq!(editor.pro_media.preferences().render_limit_gb, 10);
+                editor.media_settings(&json!({"write":"media.cacheLimit","value":2}), cx);
+                assert_eq!(editor.pro_media.preferences().cache_limit_gb, 2);
+                editor.media_settings(&json!({"write":"media.backgroundDelay","value":10}), cx);
+                assert_eq!(editor.pro_media.preferences().background_delay_s, 10);
+                editor.media_settings(&json!({"write":"media.backgroundRender","value":false}), cx);
+                assert!(!editor.pro_media.preferences().background_render);
 
                 let fact = crate::pro_media::linux_settings_fact(&editor.pro_media);
                 let rows = fact["rows"].as_array().unwrap();
@@ -636,6 +650,31 @@ mod tests {
                         .unwrap()["value"],
                     json!("hevc10")
                 );
+                assert_eq!(
+                    rows.iter()
+                        .find(|row| row["id"] == json!("media.renderLimit"))
+                        .unwrap()["value"],
+                    json!(10)
+                );
+                assert_eq!(
+                    rows.iter()
+                        .find(|row| row["id"] == json!("media.cacheLimit"))
+                        .unwrap()["value"],
+                    json!(2)
+                );
+                let background = rows
+                    .iter()
+                    .find(|row| row["id"] == json!("media.backgroundRender"))
+                    .unwrap();
+                assert_eq!(background["value"], json!(false));
+                assert_eq!(background["section"], json!("general"));
+                assert_eq!(background["control"], json!("switch"));
+                assert!(
+                    rows.iter()
+                        .all(|row| row["id"] != json!("media.backgroundDelay")),
+                    "the delay row hides while background rendering is off"
+                );
+                assert!(fact["location"].as_str().is_some());
 
                 editor.media_settings(&json!({"write":"media.proxySize","value":"not-a-size"}), cx);
                 assert!(editor.status.contains("Invalid setting value"));

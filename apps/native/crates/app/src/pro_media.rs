@@ -252,7 +252,7 @@ impl Preferences {
     }
 
     /// What the render cache's background rendering does.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn background(&self) -> pm_engine_service::render_cache::Background {
         pm_engine_service::render_cache::Background {
             enabled: self.background_render,
@@ -635,22 +635,40 @@ pub(crate) fn media_objects_dir(profile: &Path) -> PathBuf {
     profile.join("media-cache").join("objects")
 }
 
-/// Settings › Media facts for the Linux settings host. Only rows whose
-/// behavior exists on Linux are claimed here; playback/render-cache rows stay
-/// out until their workers are part of the Linux runtime.
+/// Settings › Media facts for the Linux settings host. Rows whose behavior
+/// exists on Linux include proxy generation and the disk render cache's
+/// limits; playback rows use the same shared Settings backend as macOS.
 pub(crate) fn linux_settings_fact(media: &ProMedia) -> serde_json::Value {
-    const LINUX_ROWS: &[&str] = &["media.proxyCreate", "media.proxySize", "media.proxyFormat"];
+    const LINUX_ROWS: &[&str] = &[
+        "media.proxyCreate",
+        "media.proxySize",
+        "media.proxyFormat",
+        "media.cacheLimit",
+        "media.renderLimit",
+    ];
     let row = |(id, label, detail, value, options): Row| {
         serde_json::json!({"id":id,"label":label,"detail":detail,"value":value,
             "options":options.into_iter().map(|(v, label)| serde_json::json!({"v":v,"label":label})).collect::<Vec<_>>()})
     };
-    let rows: Vec<_> = media
-        .preferences()
+    let prefs = media.preferences();
+    let mut rows: Vec<_> = prefs
         .rows()
         .into_iter()
         .filter(|row| LINUX_ROWS.contains(&row.0))
         .map(row)
         .collect();
+    let paused = crate::linux::render_cache::background_paused_note();
+    rows.extend(prefs.playback_rows().into_iter().map(|r| {
+        let switch = r.0 == "media.backgroundRender";
+        let mut r = row(r);
+        if let (true, Some(note)) = (switch, &paused) {
+            r["detail"] = note.as_str().into();
+        }
+        r["section"] = "general".into();
+        r["group"] = "Playback".into();
+        r["control"] = if switch { "switch" } else { "choice" }.into();
+        r
+    }));
     let usage = media.cached_usage();
     serde_json::json!({
         "rows": rows,
@@ -1164,8 +1182,14 @@ impl Inner {
     }
 
     fn measure_usage(&self) {
-        if let Ok(storage) = self.storage(&self.preferences()) {
-            *self.usage.lock().unwrap() = Some(measure(&storage));
+        let prefs = self.preferences();
+        if let Ok(storage) = self.storage(&prefs) {
+            let mut usage = measure(&storage);
+            #[cfg(target_os = "linux")]
+            if prefs.location.is_none() {
+                usage.renders = render_frames_bytes(&render_frames_root(&self.profile, &prefs));
+            }
+            *self.usage.lock().unwrap() = Some(usage);
             let _ = self.events.try_send(Event::Changed);
         }
     }
@@ -1498,10 +1522,21 @@ impl Inner {
             }
         }
         drop(state);
+        #[cfg(target_os = "macos")]
         if let Ok(storage) = self.storage(&self.preferences())
             && let Ok(cache) = storage.render_cache()
         {
             freed += cache.clear_unkept().unwrap_or(0);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let prefs = self.preferences();
+            if let Ok(cache) = pm_promedia::cache::RenderCache::open(
+                &render_frames_root(&self.profile, &prefs),
+                u64::from(prefs.render_limit_gb) * 1_000_000_000,
+            ) {
+                freed += cache.clear_unkept().unwrap_or(0);
+            }
         }
         freed
     }
@@ -1784,6 +1819,97 @@ fn storage_root(profile: &Path, prefs: &Preferences) -> PathBuf {
         .location
         .clone()
         .unwrap_or_else(|| profile.join("Media Storage"))
+}
+
+/// The profile's render-cache root. Linux cache files belong in XDG cache
+/// storage by default; a media-storage location chosen in Settings moves
+/// them with the rest of the generated media, as on macOS.
+#[cfg(target_os = "linux")]
+fn linux_render_cache_root_in(
+    xdg_cache_home: Option<&Path>,
+    home: Option<&Path>,
+    profile: &Path,
+) -> PathBuf {
+    let cache_home = xdg_cache_home
+        .filter(|path| path.is_absolute())
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            home.filter(|path| path.is_absolute())
+                .map(|home| home.join(".cache"))
+        })
+        .unwrap_or_else(|| profile.join("Media Storage").join("Cache"));
+    let identity = std::path::absolute(profile).unwrap_or_else(|_| profile.to_path_buf());
+    let key = blake3::hash(identity.to_string_lossy().as_bytes()).to_hex();
+    cache_home
+        .join("powermove")
+        .join("profiles")
+        .join(&key.as_str()[..16])
+}
+
+#[cfg(target_os = "linux")]
+fn render_frames_root_in(
+    profile: &Path,
+    prefs: &Preferences,
+    xdg_cache_home: Option<&Path>,
+    home: Option<&Path>,
+) -> PathBuf {
+    prefs.location.clone().map_or_else(
+        || {
+            linux_render_cache_root_in(xdg_cache_home, home, profile)
+                .join("Renders")
+                .join("frames")
+        },
+        |location| location.join("Renders").join("frames"),
+    )
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+fn render_frames_root(profile: &Path, prefs: &Preferences) -> PathBuf {
+    render_frames_root_in(
+        profile,
+        prefs,
+        std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .as_deref(),
+        std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+    )
+}
+
+/// Unit tests never open the developer's XDG cache: their default render
+/// storage stays inside the temporary profile. The production XDG mapping is
+/// proved by pure path tests through `render_frames_root_in`.
+#[cfg(all(target_os = "linux", test))]
+fn render_frames_root(profile: &Path, prefs: &Preferences) -> PathBuf {
+    prefs.location.clone().map_or_else(
+        || profile.join("render-cache-test").join("frames"),
+        |location| location.join("Renders").join("frames"),
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn render_frames_root(profile: &Path, prefs: &Preferences) -> PathBuf {
+    storage_root(profile, prefs).join("Renders").join("frames")
+}
+
+/// Bytes in the flat disk-frame cache directory. Missing cache directories
+/// are zero, not an error; malformed entries fail closed rather than being
+/// counted as usable rendered media.
+#[cfg(target_os = "linux")]
+fn render_frames_bytes(root: &Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "frame")
+        {
+            total = total.saturating_add(entry.metadata().map_or(0, |m| m.len()));
+        }
+    }
+    total
 }
 
 impl Inner {
@@ -2076,9 +2202,10 @@ impl ProMedia {
     /// checked) at the current location. Disk work: call off the main thread.
     pub fn render_frames(&self) -> Option<(PathBuf, u64)> {
         let prefs = self.preferences();
+        #[cfg(target_os = "macos")]
         self.inner.storage(&prefs).ok()?;
         let limit = u64::from(prefs.render_limit_gb) * 1_000_000_000;
-        Some((self.location().join("Renders").join("frames"), limit))
+        Some((render_frames_root(&self.inner.profile, &prefs), limit))
     }
 
     /// Writes Settings › Media's row `id`: checked and applied now, saved on
@@ -3007,6 +3134,38 @@ mod tests {
         )
         .unwrap();
         assert_eq!(super::stored_cache_limit(root.path()), 2_000_000_000);
+    }
+
+    /// Linux render frames live below the temporary XDG cache home unless
+    /// Settings chooses a media-storage location; two profiles never share
+    /// one cache folder, and a chosen location is respected exactly.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_render_frames_follow_xdg_cache_and_the_storage_location() {
+        let temp = tempfile::tempdir().unwrap();
+        let xdg = temp.path().join("xdg-cache");
+        let profile = temp.path().join("profile-a");
+        let other = temp.path().join("profile-b");
+        let root = super::linux_render_cache_root_in(Some(&xdg), None, &profile);
+        assert!(root.starts_with(xdg.join("powermove").join("profiles")));
+        assert_ne!(
+            root,
+            super::linux_render_cache_root_in(Some(&xdg), None, &other)
+        );
+        let prefs = super::Preferences::default();
+        assert_eq!(
+            super::render_frames_root_in(&profile, &prefs, Some(&xdg), None),
+            root.join("Renders").join("frames")
+        );
+        let location = temp.path().join("chosen-media");
+        let prefs = super::Preferences {
+            location: Some(location.clone()),
+            ..prefs
+        };
+        assert_eq!(
+            super::render_frames_root_in(&profile, &prefs, Some(&xdg), None),
+            location.join("Renders").join("frames")
+        );
     }
 
     use super::*;

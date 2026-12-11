@@ -24,6 +24,7 @@ mod panels;
 mod popout;
 pub(crate) mod project;
 mod recovery_prompt;
+pub(crate) mod render_cache;
 mod routing;
 mod session_store;
 mod settings;
