@@ -872,8 +872,9 @@ impl pm_shell::integration::Integration for Bridge {
     }
     #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
     fn home(&self, w: &mut Window, cx: &mut App) -> Option<AnyElement> {
-        self.0
-            .update(cx, |v, cx| v.page_element(w, cx).or_else(|| v.home_element(w, cx)))
+        self.0.update(cx, |v, cx| {
+            v.page_element(w, cx).or_else(|| v.home_element(w, cx))
+        })
     }
     #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
     fn action_toast(&self, cx: &mut App) -> Option<AnyElement> {
@@ -4356,9 +4357,11 @@ impl Controller {
                     return;
                 }
                 if let Some(viewer) = v.viewer.take() {
-                    viewer.retire();
+                    let _ = viewer.retire();
                 }
                 v.session = None;
+                #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+                v.media_refresh.stop_watching();
                 v.published = None;
                 v.builtins.natives.published.replace(None);
                 v.mcp.bind_window(v.window_key, None);
@@ -4603,7 +4606,7 @@ impl Controller {
             cx.defer(move |cx| g.update(cx, |g, cx| g.studio_fly_end(false, cx)));
         }
         if let Some(viewer) = self.viewer.take() {
-            viewer.retire();
+            let _ = viewer.retire();
         }
         self.host.borrow_mut().close_flowchart();
         self.composition_views.clear();
@@ -5647,14 +5650,7 @@ impl Controller {
         if matches!(cmd.name.as_str(), "deselect" | "cancel") && self.home_visible {
             match self.library.clone() {
                 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
-                Some(library)
-                    if !library
-                        .read(cx)
-                        .library_controller()
-                        .query
-                        .text
-                        .is_empty() =>
-                {
+                Some(library) if !library.read(cx).library_controller().query.text.is_empty() => {
                     library.update(cx, |v, cx| v.clear_search(cx));
                 }
                 #[cfg(not(all(target_os = "linux", feature = "linux-compile-shell")))]
@@ -6760,6 +6756,23 @@ impl Controller {
         }
     }
 
+    /// Binds a freshly opened compile-shell session and starts the workers
+    /// whose inputs come from its first publication.
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    fn adopt_compile_session(&mut self, session: SessionHandle, cx: &mut Context<Self>) {
+        self.session = Some(session);
+        self.home = false;
+        self.media_refresh.reset();
+        self.media = MediaCatalog::default();
+        self.media_base = MediaCatalog::default();
+        self.media_resolved = false;
+        self.refresh_compile_publication();
+        self.bind_composition();
+        self.apply_viewer_options();
+        self.mcp.bind_window(self.window_key, self.session.clone());
+        self.refresh_media(cx);
+    }
+
     /// Opens a project in the compile shell without registering a GPUI waker
     /// in the kernel thread. The kernel wait blocks a background task; only
     /// the reply handoff returns to the window scheduler.
@@ -6794,13 +6807,7 @@ impl Controller {
                 controller.opening = false;
                 match result {
                     Some(Ok(ShellReply::Opened { session, .. })) => {
-                        controller.session = Some(session);
-                        controller.refresh_compile_publication();
-                        controller.bind_composition();
-                        controller.apply_viewer_options();
-                        controller
-                            .mcp
-                            .bind_window(controller.window_key, controller.session.clone());
+                        controller.adopt_compile_session(session, cx);
                         controller.message = "Opened".into();
                     }
                     Some(Ok(ShellReply::RecoveryRequired { ticket, .. })) => {
@@ -6869,12 +6876,7 @@ impl Controller {
         }
         match reply {
             ShellReply::Opened { session, .. } => {
-                self.session = Some(session);
-                self.home = false;
-                self.refresh_compile_publication();
-                self.bind_composition();
-                self.apply_viewer_options();
-                self.mcp.bind_window(self.window_key, self.session.clone());
+                self.adopt_compile_session(session, cx);
                 self.message = format!("Opened “{name}”");
             }
             ShellReply::RecoveryRequired { ticket, .. } => {
@@ -6897,7 +6899,12 @@ impl Controller {
     /// shell's fixture tests. Recovery questions remain unhandled in this
     /// internal target and are reported as unavailable rather than silently
     /// recovered or discarded.
-    pub fn compile_open(&mut self, id: &str, source: SessionSource) -> Result<(), String> {
+    pub fn compile_open(
+        &mut self,
+        id: &str,
+        source: SessionSource,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         let reply = self
             .kernel
             .shell(ShellCall::PrepareOpen {
@@ -6910,11 +6917,7 @@ impl Controller {
             .map_err(|error| error.to_string())?;
         match reply {
             ShellReply::Opened { session, .. } => {
-                self.session = Some(session);
-                self.refresh_compile_publication();
-                self.bind_composition();
-                self.apply_viewer_options();
-                self.mcp.bind_window(self.window_key, self.session.clone());
+                self.adopt_compile_session(session, cx);
                 Ok(())
             }
             ShellReply::RecoveryRequired { ticket, .. } => {
@@ -7031,8 +7034,16 @@ impl Controller {
             self.message = "compile shell ping".into();
             return true;
         }
+        if crate::generated_panel::pick(self, name, cx) {
+            return true;
+        }
         if self.page_command(name, cx) {
             return true;
+        }
+        // Home and a project's own tab leave a page showing over it, then
+        // keep their ordinary toggle/navigation meaning below.
+        if matches!(name, "home" | "projects" | "leaveHome") && self.pages.shown.is_some() {
+            self.leave_page(cx);
         }
         if name == "v4.platform" {
             self.builtin_platform(cx);

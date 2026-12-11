@@ -132,8 +132,12 @@ pub fn real_controller_linkage() -> bool {
         Rc<RefCell<pm_shell::Host>>,
         &mut gpui::Context<Controller>,
     ) -> Controller = Controller::new;
-    let open: fn(&mut Controller, &str, pm_kernel::session::SessionSource) -> Result<(), String> =
-        Controller::compile_open;
+    let open: fn(
+        &mut Controller,
+        &str,
+        pm_kernel::session::SessionSource,
+        &mut gpui::Context<Controller>,
+    ) -> Result<(), String> = Controller::compile_open;
     let save: fn(&mut Controller) -> Result<(), String> = Controller::compile_save;
     let close: fn(&mut Controller) -> Result<(), String> = Controller::compile_close;
     let bridge: fn(gpui::Entity<Controller>) -> Rc<dyn Integration> = bridge_factory;
@@ -444,12 +448,14 @@ mod tests {
     #[derive(Default)]
     struct CompileEngine {
         next_viewer: std::sync::atomic::AtomicU64,
+        viewers: std::sync::Mutex<Vec<std::sync::Weak<CompileViewer>>>,
     }
 
     struct CompileViewer {
         id: pm_engine_service::runtime::ViewerId,
         status: std::sync::Mutex<pm_engine_service::runtime::ViewerStatus>,
         commands: std::sync::Mutex<Vec<pm_protocol::clock::TransportCommand>>,
+        media_publications: std::sync::atomic::AtomicUsize,
         retired: std::sync::atomic::AtomicBool,
     }
 
@@ -459,6 +465,7 @@ mod tests {
                 id,
                 status: Default::default(),
                 commands: Default::default(),
+                media_publications: 0.into(),
                 retired: false.into(),
             }
         }
@@ -484,6 +491,8 @@ mod tests {
         }
 
         fn media(&self, _media: pm_engine_service::MediaCatalog) -> anyhow::Result<()> {
+            self.media_publications
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             Ok(())
         }
 
@@ -571,7 +580,26 @@ mod tests {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                     + 1,
             );
-            (id, std::sync::Arc::new(CompileViewer::new(id)))
+            let viewer = std::sync::Arc::new(CompileViewer::new(id));
+            self.viewers
+                .lock()
+                .unwrap()
+                .push(std::sync::Arc::downgrade(&viewer));
+            (id, viewer)
+        }
+
+        fn media_publications(&self) -> usize {
+            self.viewers
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .map(|viewer| {
+                    viewer
+                        .media_publications
+                        .load(std::sync::atomic::Ordering::Acquire)
+                })
+                .sum()
         }
     }
 
@@ -618,6 +646,7 @@ mod tests {
         integration: Rc<dyn Integration>,
         window: gpui::WindowHandle<pm_shell::view::Editor>,
         kernel: pm_kernel::KernelHandle,
+        engine: std::sync::Arc<CompileEngine>,
         profile: std::path::PathBuf,
         _actor: pm_kernel::KernelActor,
         _temp: tempfile::TempDir,
@@ -734,6 +763,7 @@ mod tests {
             )))
         ));
         let mcp = pm_mcp::app_host::Host::new(kernel.clone(), profile.clone());
+        let engine = std::sync::Arc::new(CompileEngine::default());
         let entity_slot = Rc::new(RefCell::new(None));
         let integration_slot = Rc::new(RefCell::new(None));
         let window = cx.update(|cx| {
@@ -741,13 +771,14 @@ mod tests {
             let integration_slot = integration_slot.clone();
             let kernel = kernel.clone();
             let profile = profile.clone();
+            let engine = engine.clone();
             pm_shell::linux::open_integrated(
                 gpui::WindowOptions::default(),
                 move |host, _, cx| {
                     let entity = cx.new(|cx| {
                         crate::session::Controller::new(
                             kernel.clone(),
-                            std::sync::Arc::new(CompileEngine::default()),
+                            engine.clone(),
                             profile.clone(),
                             None,
                             mcp.clone(),
@@ -773,6 +804,7 @@ mod tests {
             integration: integration_slot.borrow().clone().unwrap(),
             window,
             kernel,
+            engine,
             profile,
             _actor: actor,
             _temp: temp,
@@ -861,6 +893,38 @@ mod tests {
     }
 
     #[gpui::test]
+    fn home_navigation_leaves_a_visible_page_before_toggling_home(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "compile-shell-home-page-navigation");
+        assert!(send_integration(&fixture, cx, "projects", vec![]));
+        assert!(send_integration(&fixture, cx, "store", vec![]));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let controller = fixture.entity.read(cx);
+            assert!(controller.home_shown());
+            assert_eq!(controller.pages.shown.as_deref(), Some("store"));
+        });
+
+        assert!(send_integration(&fixture, cx, "leaveHome", vec![]));
+        cx.update(|cx| {
+            let controller = fixture.entity.read(cx);
+            assert!(!controller.home_shown());
+            assert_eq!(controller.pages.shown, None);
+        });
+
+        assert!(send_integration(&fixture, cx, "projects", vec![]));
+        assert!(send_integration(&fixture, cx, "store", vec![]));
+        assert!(send_integration(&fixture, cx, "projects", vec![]));
+        cx.update(|cx| {
+            let controller = fixture.entity.read(cx);
+            assert!(
+                !controller.home_shown(),
+                "Projects kept its ordinary toggle after leaving Store"
+            );
+            assert_eq!(controller.pages.shown, None);
+        });
+    }
+
+    #[gpui::test]
     fn project_library_presents_and_opens_through_the_controller(cx: &mut TestAppContext) {
         let fixture = real_controller_fixture(cx);
         let path = fixture.profile.join("library-open-fixture.pmv");
@@ -874,11 +938,12 @@ mod tests {
         present_home(&fixture, cx);
         visual.simulate_frame();
         cx.run_until_parked();
-        fixture.entity.update(cx, |controller, _| {
+        fixture.entity.update(cx, |controller, cx| {
             controller
                 .compile_open(
                     "compile-shell-library-open",
                     pm_kernel::session::SessionSource::File(path.clone()),
+                    cx,
                 )
                 .unwrap();
             controller.compile_save().unwrap();
@@ -1104,6 +1169,90 @@ mod tests {
     }
 
     #[gpui::test]
+    fn generated_pick_commands_reach_the_shared_select_picker(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "compile-shell-generated-pick");
+        let panel_id = "quality-controls";
+        let mut usable = false;
+        for _ in 0..250 {
+            cx.run_until_parked();
+            usable = cx.update(|cx| {
+                fixture
+                    .entity
+                    .read(cx)
+                    .workspace_store()
+                    .project
+                    .as_ref()
+                    .is_some_and(pm_shell::workspace::usable)
+            });
+            if usable {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(20));
+        }
+        assert!(usable, "the shell never seeded the project workspace");
+        let before = cx.update(|cx| {
+            fixture
+                .entity
+                .read(cx)
+                .workspace_store()
+                .project
+                .clone()
+                .expect("fixture project workspace")
+        });
+        let mut after = before.clone();
+        after["custom"] = serde_json::json!([{
+            "id": panel_id,
+            "title": "Quality",
+            "controls": [{
+                "type": "select",
+                "label": "Quality",
+                "stateKey": "quality",
+                "def": "draft",
+                "options": ["draft", "final"]
+            }]
+        }]);
+        cx.update(|cx| {
+            fixture
+                .entity
+                .read(cx)
+                .write_workspace(pm_shell::workspace::Write::Active { before, after });
+        });
+        settle_kernel_events(&fixture, cx);
+
+        assert!(send_integration(
+            &fixture,
+            cx,
+            "generatedPick:1:0:quality-controls",
+            vec![]
+        ));
+        let mut picked = false;
+        for _ in 0..250 {
+            settle_kernel_events(&fixture, cx);
+            picked = cx.update(|cx| {
+                fixture
+                    .entity
+                    .read(cx)
+                    .workspace_store()
+                    .project
+                    .as_ref()
+                    .and_then(|project| project.pointer("/custom/0/state/quality"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some("final")
+            });
+            if picked {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            picked,
+            "the generated select command never wrote its picked option"
+        );
+    }
+
+    #[gpui::test]
     fn first_run_presents_the_shared_welcome_and_completes_non_account_steps(
         cx: &mut TestAppContext,
     ) {
@@ -1151,11 +1300,12 @@ mod tests {
         write_media_store_record(&fixture.profile, "media:synthetic", &source);
         let path = fixture.profile.join("media-refresh-fixture.pmv");
         write_fixture_project_with_source_path(&path, &source);
-        fixture.entity.update(cx, |controller, _| {
+        fixture.entity.update(cx, |controller, cx| {
             controller
                 .compile_open(
                     "compile-shell-media-refresh",
                     pm_kernel::session::SessionSource::File(path.clone()),
+                    cx,
                 )
                 .unwrap();
         });
@@ -1183,6 +1333,7 @@ mod tests {
             "the initial media resolution never adopted the source"
         );
         let before = cx.update(|cx| fixture.entity.read(cx).media_refresh.observation_epoch());
+        let media_before = fixture.engine.media_publications();
 
         let watch = pm_engine_service::sequence_watch::global();
         let mut watched = false;
@@ -1209,6 +1360,7 @@ mod tests {
                 controller.media_resolved
                     && controller.media_refresh.observation_epoch() > before
                     && controller.media.originals.get("linked") == Some(&source)
+                    && fixture.engine.media_publications() > media_before
             });
             if refreshed {
                 break;
@@ -1217,7 +1369,36 @@ mod tests {
         }
         assert!(
             refreshed,
-            "the modified source file did not refresh through the controller"
+            "the modified source file did not refresh and republish through the controller"
+        );
+
+        let stop = cx.update(|cx| {
+            fixture
+                .entity
+                .read(cx)
+                .media_refresh
+                .watch_stop_for_test()
+                .expect("media watch is running")
+        });
+        fixture.entity.update(cx, |controller, _| {
+            controller.compile_close().unwrap();
+        });
+        assert!(
+            stop.load(std::sync::atomic::Ordering::Acquire),
+            "closing the session did not stop its media polling task"
+        );
+        let mut untracked = false;
+        for _ in 0..100 {
+            watch.rescan();
+            untracked = !watch.snapshot().generations.contains_key(&source);
+            if untracked {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            untracked,
+            "closing the session left its media source registered"
         );
     }
 
@@ -1237,11 +1418,12 @@ mod tests {
         let fixture = real_controller_fixture(cx);
         let path = fixture.profile.join("undo-fixture.pmv");
         write_fixture_project(&path, None);
-        fixture.entity.update(cx, |controller, _| {
+        fixture.entity.update(cx, |controller, cx| {
             controller
                 .compile_open(
                     "compile-shell-undo",
                     pm_kernel::session::SessionSource::File(path.clone()),
+                    cx,
                 )
                 .unwrap();
         });
@@ -1363,11 +1545,12 @@ mod tests {
         let path = fixture.profile.join("extension-fixture.pmv");
         write_fixture_project(&path, Some((manifest.clone(), files.clone())));
 
-        fixture.entity.update(cx, |controller, _| {
+        fixture.entity.update(cx, |controller, cx| {
             controller
                 .compile_open(
                     "compile-shell-extensions",
                     pm_kernel::session::SessionSource::File(path.clone()),
+                    cx,
                 )
                 .unwrap();
         });
@@ -1396,11 +1579,12 @@ mod tests {
         fixture
             .entity
             .update(cx, |controller, _| controller.compile_close().unwrap());
-        fixture.entity.update(cx, |controller, _| {
+        fixture.entity.update(cx, |controller, cx| {
             controller
                 .compile_open(
                     "compile-shell-extensions-reopen",
                     pm_kernel::session::SessionSource::File(path.clone()),
+                    cx,
                 )
                 .unwrap();
         });
@@ -1412,11 +1596,12 @@ mod tests {
         let fixture = real_controller_fixture(cx);
         let path = fixture.profile.join("workspace-fixture.pmv");
         write_fixture_project(&path, None);
-        fixture.entity.update(cx, |controller, _| {
+        fixture.entity.update(cx, |controller, cx| {
             controller
                 .compile_open(
                     "compile-shell-workspaces",
                     pm_kernel::session::SessionSource::File(path.clone()),
+                    cx,
                 )
                 .unwrap();
         });
@@ -1462,11 +1647,12 @@ mod tests {
         let fixture = real_controller_fixture(cx);
         let path = fixture.profile.join("recovery-fixture.pmv");
         write_fixture_project(&path, None);
-        fixture.entity.update(cx, |controller, _| {
+        fixture.entity.update(cx, |controller, cx| {
             controller
                 .compile_open(
                     "compile-shell-recovery",
                     pm_kernel::session::SessionSource::File(path.clone()),
+                    cx,
                 )
                 .unwrap();
         });
@@ -1506,10 +1692,11 @@ mod tests {
             controller.session = None;
             controller.published = None;
         });
-        let outcome = fixture.entity.update(cx, |controller, _| {
+        let outcome = fixture.entity.update(cx, |controller, cx| {
             controller.compile_open(
                 "compile-shell-recovery",
                 pm_kernel::session::SessionSource::File(path.clone()),
+                cx,
             )
         });
         assert_eq!(
@@ -1523,9 +1710,13 @@ mod tests {
         let fixture = real_controller_fixture(cx);
         let path = fixture.profile.join(format!("{name}.pmv"));
         write_fixture_project(&path, None);
-        fixture.entity.update(cx, |controller, _| {
+        fixture.entity.update(cx, |controller, cx| {
             controller
-                .compile_open(name, pm_kernel::session::SessionSource::File(path.clone()))
+                .compile_open(
+                    name,
+                    pm_kernel::session::SessionSource::File(path.clone()),
+                    cx,
+                )
                 .unwrap();
         });
         fixture
