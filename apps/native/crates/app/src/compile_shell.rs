@@ -2388,4 +2388,631 @@ mod tests {
             ["compileShell.ping"]
         );
     }
+
+    fn wait_for_controller(
+        fixture: &RealControllerFixture,
+        cx: &mut TestAppContext,
+        what: &str,
+        mut condition: impl FnMut(&crate::session::Controller) -> bool,
+    ) {
+        let mut met = false;
+        for _ in 0..160 {
+            settle_kernel_events(fixture, cx);
+            met = cx.update(|cx| condition(fixture.entity.read(cx)));
+            if met {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(met, "{what}");
+    }
+
+    fn seek_and_wait(fixture: &RealControllerFixture, cx: &mut TestAppContext, seconds: f64) {
+        wait_for_controller(fixture, cx, "the viewer never opened", |controller| {
+            controller.viewer.is_some()
+        });
+        assert!(send_integration(
+            fixture,
+            cx,
+            "transport.seek",
+            vec![serde_json::json!(seconds)],
+        ));
+        wait_for_controller(
+            fixture,
+            cx,
+            "the playhead never reached the requested time",
+            |controller| (controller.time() - seconds).abs() < 0.05,
+        );
+    }
+
+    fn project_layers(
+        fixture: &RealControllerFixture,
+        cx: &mut TestAppContext,
+    ) -> Vec<pm_kernel::model::LayerInfo> {
+        cx.update(|cx| {
+            fixture
+                .entity
+                .read(cx)
+                .published
+                .as_ref()
+                .expect("project publication")
+                .snapshot
+                .layers(None)
+        })
+    }
+
+    fn selected_layers(fixture: &RealControllerFixture, cx: &mut TestAppContext) -> Vec<String> {
+        cx.update(|cx| {
+            fixture
+                .entity
+                .read(cx)
+                .published
+                .as_ref()
+                .expect("project publication")
+                .selection
+                .layers()
+                .to_vec()
+        })
+    }
+
+    fn asset_count(fixture: &RealControllerFixture, cx: &mut TestAppContext) -> usize {
+        cx.update(|cx| {
+            let published = fixture
+                .entity
+                .read(cx)
+                .published
+                .as_ref()
+                .expect("project publication")
+                .clone();
+            let Some(root) = published.snapshot.root() else {
+                return 0;
+            };
+            let project = root.to_value();
+            project
+                .get("assets")
+                .and_then(pm_model::Value::as_object)
+                .map_or(0, |assets| assets.len())
+        })
+    }
+
+    fn caption_cues_in(published: &pm_kernel::Published) -> usize {
+        crate::captions_panel::read(published).map_or(0, |doc| {
+            doc.layers.iter().map(|layer| layer.cues.len()).sum()
+        })
+    }
+
+    fn caption_cue_count(fixture: &RealControllerFixture, cx: &mut TestAppContext) -> usize {
+        cx.update(|cx| {
+            fixture
+                .entity
+                .read(cx)
+                .published
+                .as_ref()
+                .map_or(0, |published| caption_cues_in(published))
+        })
+    }
+
+    fn make_dirty_with_solid(fixture: &RealControllerFixture, cx: &mut TestAppContext) -> String {
+        assert!(send_integration(fixture, cx, "newSolid", vec![]));
+        wait_for_controller(
+            fixture,
+            cx,
+            "the solid layer never published",
+            |controller| {
+                controller.published.as_ref().is_some_and(|published| {
+                    published.dirty
+                        && published
+                            .snapshot
+                            .layers(None)
+                            .iter()
+                            .any(|layer| layer.kind == "solid")
+                })
+            },
+        );
+        let layer = project_layers(fixture, cx)
+            .into_iter()
+            .find(|layer| layer.kind == "solid")
+            .expect("solid layer");
+        wait_for_controller(
+            fixture,
+            cx,
+            "the new solid was never selected",
+            |controller| {
+                controller
+                    .published
+                    .as_ref()
+                    .is_some_and(|published| published.selection.layers().contains(&layer.id))
+            },
+        );
+        layer.id
+    }
+
+    fn close_dirty_project(fixture: &RealControllerFixture, cx: &mut TestAppContext, answer: &str) {
+        assert!(send_integration(fixture, cx, "closeProject", vec![]));
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer(answer);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn parity_open_new_project(cx: &mut TestAppContext) {
+        let fixture = real_controller_fixture(cx);
+        fixture.entity.update(cx, |controller, cx| {
+            controller
+                .compile_open(
+                    "parity-open-new",
+                    pm_kernel::session::SessionSource::New(crate::linux::project::new_project()),
+                    cx,
+                )
+                .unwrap();
+        });
+        cx.update(|cx| {
+            let controller = fixture.entity.read(cx);
+            assert_eq!(
+                controller
+                    .session
+                    .as_ref()
+                    .map(|session| session.project.as_str()),
+                Some("parity-open-new")
+            );
+            assert!(controller.published.is_some());
+            assert!(!controller.home_shown());
+        });
+    }
+
+    #[gpui::test]
+    fn parity_open_from_library(cx: &mut TestAppContext) {
+        let fixture = real_controller_fixture(cx);
+        let path = fixture.profile.join("parity-library-source.pmv");
+        write_fixture_project(&path, None);
+        fixture.entity.update(cx, |controller, cx| {
+            controller
+                .compile_open(
+                    "parity-open-library",
+                    pm_kernel::session::SessionSource::File(path.clone()),
+                    cx,
+                )
+                .unwrap();
+            controller.compile_save().unwrap();
+            controller.compile_close().unwrap();
+            controller
+                .compile_open(
+                    "parity-open-library",
+                    pm_kernel::session::SessionSource::Library {
+                        profile: fixture.profile.clone(),
+                        project: "parity-open-library".into(),
+                    },
+                    cx,
+                )
+                .unwrap();
+        });
+        cx.update(|cx| {
+            let controller = fixture.entity.read(cx);
+            assert_eq!(
+                controller
+                    .session
+                    .as_ref()
+                    .map(|session| session.project.as_str()),
+                Some("parity-open-library")
+            );
+            assert!(controller.published.is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn parity_open_file_project(cx: &mut TestAppContext) {
+        let fixture = real_controller_fixture(cx);
+        let path = fixture.profile.join("parity-open-file.pmv");
+        write_fixture_project(&path, None);
+        fixture.entity.update(cx, |controller, cx| {
+            controller
+                .compile_open(
+                    "parity-open-file",
+                    pm_kernel::session::SessionSource::File(path.clone()),
+                    cx,
+                )
+                .unwrap();
+        });
+        cx.update(|cx| {
+            let controller = fixture.entity.read(cx);
+            assert_eq!(controller.path.as_deref(), Some(path.as_path()));
+            assert!(controller.published.is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn parity_layer_edit_add_move_delete_and_undo_redo(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "parity-layer-edit");
+        fixture
+            .entity
+            .update(cx, |controller, cx| controller.tick_builtins(cx));
+        let layer = make_dirty_with_solid(&fixture, cx);
+        let len = project_layers(&fixture, cx).len();
+
+        assert!(send_integration(&fixture, cx, "sendToBack", vec![]));
+        wait_for_controller(
+            &fixture,
+            cx,
+            "sendToBack never moved the selected layer",
+            |controller| {
+                controller.published.as_ref().is_some_and(|published| {
+                    published
+                        .snapshot
+                        .layers(None)
+                        .iter()
+                        .find(|row| row.id == layer)
+                        .is_some_and(|row| row.index == len - 1)
+                })
+            },
+        );
+        assert!(send_integration(&fixture, cx, "undo", vec![]));
+        wait_for_controller(
+            &fixture,
+            cx,
+            "undo never restored the layer order",
+            |controller| {
+                controller.published.as_ref().is_some_and(|published| {
+                    published
+                        .snapshot
+                        .layers(None)
+                        .iter()
+                        .find(|row| row.id == layer)
+                        .is_some_and(|row| row.index == 0)
+                })
+            },
+        );
+        assert!(send_integration(&fixture, cx, "redo", vec![]));
+        wait_for_controller(
+            &fixture,
+            cx,
+            "redo never moved the layer back",
+            |controller| {
+                controller.published.as_ref().is_some_and(|published| {
+                    published
+                        .snapshot
+                        .layers(None)
+                        .iter()
+                        .find(|row| row.id == layer)
+                        .is_some_and(|row| row.index == len - 1)
+                })
+            },
+        );
+
+        assert!(send_integration(&fixture, cx, "delete", vec![]));
+        wait_for_controller(
+            &fixture,
+            cx,
+            "delete never removed the layer",
+            |controller| {
+                controller.published.as_ref().is_some_and(|published| {
+                    !published
+                        .snapshot
+                        .layers(None)
+                        .iter()
+                        .any(|row| row.id == layer)
+                })
+            },
+        );
+        assert!(send_integration(&fixture, cx, "undo", vec![]));
+        wait_for_controller(
+            &fixture,
+            cx,
+            "undo never restored the deleted layer",
+            |controller| {
+                controller.published.as_ref().is_some_and(|published| {
+                    published
+                        .snapshot
+                        .layers(None)
+                        .iter()
+                        .any(|row| row.id == layer)
+                })
+            },
+        );
+        assert!(send_integration(&fixture, cx, "redo", vec![]));
+        wait_for_controller(
+            &fixture,
+            cx,
+            "redo never deleted the layer again",
+            |controller| {
+                controller.published.as_ref().is_some_and(|published| {
+                    !published
+                        .snapshot
+                        .layers(None)
+                        .iter()
+                        .any(|row| row.id == layer)
+                })
+            },
+        );
+    }
+
+    #[gpui::test]
+    fn parity_timeline_trim_split_and_move(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "parity-timeline-edit");
+        fixture
+            .entity
+            .update(cx, |controller, cx| controller.tick_builtins(cx));
+        let layer = make_dirty_with_solid(&fixture, cx);
+
+        seek_and_wait(&fixture, cx, 1.0);
+        assert!(send_integration(&fixture, cx, "trimIn", vec![]));
+        wait_for_controller(
+            &fixture,
+            cx,
+            "trimIn never moved the layer In point",
+            |controller| {
+                controller.published.as_ref().is_some_and(|published| {
+                    published
+                        .snapshot
+                        .layers(None)
+                        .iter()
+                        .find(|row| row.id == layer)
+                        .is_some_and(|row| (row.in_time - 1.).abs() < 0.05)
+                })
+            },
+        );
+
+        seek_and_wait(&fixture, cx, 5.0);
+        assert!(send_integration(&fixture, cx, "trimOut", vec![]));
+        wait_for_controller(
+            &fixture,
+            cx,
+            "trimOut never moved the layer Out point",
+            |controller| {
+                controller.published.as_ref().is_some_and(|published| {
+                    published
+                        .snapshot
+                        .layers(None)
+                        .iter()
+                        .find(|row| row.id == layer)
+                        .is_some_and(|row| (row.out_time - 5.).abs() < 0.05)
+                })
+            },
+        );
+
+        seek_and_wait(&fixture, cx, 2.0);
+        assert!(send_integration(&fixture, cx, "moveLayerIn", vec![]));
+        wait_for_controller(
+            &fixture,
+            cx,
+            "moveLayerIn never moved the layer",
+            |controller| {
+                controller.published.as_ref().is_some_and(|published| {
+                    published
+                        .snapshot
+                        .layers(None)
+                        .iter()
+                        .find(|row| row.id == layer)
+                        .is_some_and(|row| (row.in_time - 2.).abs() < 0.05)
+                })
+            },
+        );
+
+        seek_and_wait(&fixture, cx, 3.0);
+        assert!(send_integration(&fixture, cx, "split", vec![]));
+        wait_for_controller(
+            &fixture,
+            cx,
+            "split never produced two solid halves",
+            |controller| {
+                controller.published.as_ref().is_some_and(|published| {
+                    let solids: Vec<_> = published
+                        .snapshot
+                        .layers(None)
+                        .into_iter()
+                        .filter(|row| row.kind == "solid")
+                        .collect();
+                    solids.len() == 2
+                        && solids.iter().any(|row| {
+                            (row.in_time - 2.).abs() < 0.05 && (row.out_time - 3.).abs() < 0.05
+                        })
+                        && solids.iter().any(|row| {
+                            (row.in_time - 3.).abs() < 0.05 && (row.out_time - 6.).abs() < 0.05
+                        })
+                })
+            },
+        );
+    }
+
+    #[gpui::test]
+    fn parity_import_media_image_and_video(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "parity-media-import");
+        let image = fixture.profile.join("pixel.png");
+        let video = fixture.profile.join("broll.mp4");
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        std::fs::copy(
+            manifest.join("../aero-core/tests/support/pixel.png"),
+            &image,
+        )
+        .unwrap();
+        std::fs::copy(
+            manifest.join("../aero-eval/data/fixtures/media/broll.mp4"),
+            &video,
+        )
+        .unwrap();
+        let before_layers = project_layers(&fixture, cx).len();
+        let before_assets = asset_count(&fixture, cx);
+
+        assert!(send_integration(&fixture, cx, "import", vec![]));
+        assert!(cx.did_prompt_for_paths());
+        cx.simulate_path_prompt_response(move |_| Some(vec![image, video]));
+        wait_for_controller(
+            &fixture,
+            cx,
+            "the image and video admissions never published",
+            |controller| {
+                controller.published.as_ref().is_some_and(|published| {
+                    let layers = published.snapshot.layers(None);
+                    layers.iter().any(|row| row.kind == "image")
+                        && layers.iter().any(|row| row.kind == "video")
+                })
+            },
+        );
+        assert_eq!(project_layers(&fixture, cx).len(), before_layers + 2);
+        assert_eq!(asset_count(&fixture, cx), before_assets + 2);
+    }
+
+    #[gpui::test]
+    fn parity_close_save_dont_save_and_cancel(cx: &mut TestAppContext) {
+        let save = open_transport_fixture(cx, "parity-close-save");
+        make_dirty_with_solid(&save, cx);
+        close_dirty_project(&save, cx, "Save");
+        wait_for_controller(&save, cx, "Save did not close the project", |controller| {
+            controller.session.is_none() && !controller.close_pending
+        });
+        let save_path = save.profile.join("parity-close-save.pmv");
+        save.entity.update(cx, |controller, cx| {
+            controller
+                .compile_open(
+                    "parity-close-save",
+                    pm_kernel::session::SessionSource::File(save_path.clone()),
+                    cx,
+                )
+                .unwrap();
+        });
+        assert!(
+            project_layers(&save, cx)
+                .iter()
+                .any(|layer| layer.kind == "solid"),
+            "Save closed the project without persisting the solid"
+        );
+
+        let discard = open_transport_fixture(cx, "parity-close-discard");
+        make_dirty_with_solid(&discard, cx);
+        close_dirty_project(&discard, cx, "Don't Save");
+        wait_for_controller(
+            &discard,
+            cx,
+            "Don't Save did not close the project",
+            |controller| controller.session.is_none() && !controller.close_pending,
+        );
+        let discard_path = discard.profile.join("parity-close-discard.pmv");
+        discard.entity.update(cx, |controller, cx| {
+            controller
+                .compile_open(
+                    "parity-close-discard",
+                    pm_kernel::session::SessionSource::File(discard_path.clone()),
+                    cx,
+                )
+                .unwrap();
+        });
+        assert!(
+            !project_layers(&discard, cx)
+                .iter()
+                .any(|layer| layer.kind == "solid"),
+            "Don't Save persisted the solid"
+        );
+
+        let cancel = open_transport_fixture(cx, "parity-close-cancel");
+        make_dirty_with_solid(&cancel, cx);
+        close_dirty_project(&cancel, cx, "Cancel");
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let controller = cancel.entity.read(cx);
+            assert!(controller.session.is_some());
+            assert!(!controller.close_pending);
+            assert!(controller.published.as_ref().is_some_and(|p| p.dirty));
+        });
+    }
+
+    #[gpui::test]
+    #[ignore = "C27 gap: the real controller has no Linux captions host or caption command routing; Controller.captions is a unit stub"]
+    fn parity_captions_add(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "parity-captions-add");
+        let before = caption_cue_count(&fixture, cx);
+        assert!(send_integration(&fixture, cx, "addCaption", vec![]));
+        wait_for_controller(&fixture, cx, "addCaption never added a cue", |controller| {
+            controller
+                .published
+                .as_ref()
+                .is_some_and(|published| caption_cues_in(published) > before)
+        });
+        assert!(caption_cue_count(&fixture, cx) > before);
+    }
+
+    #[gpui::test]
+    #[ignore = "C27 gap: the real controller has no Linux captions host, caption picker, or SRT import routing"]
+    fn parity_captions_import_srt(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "parity-captions-import");
+        let srt = fixture.profile.join("captions.srt");
+        std::fs::write(&srt, "1\n00:00:01,000 --> 00:00:02,000\nImported caption\n").unwrap();
+        let before = caption_cue_count(&fixture, cx);
+        assert!(send_integration(&fixture, cx, "importCaptions", vec![]));
+        assert!(cx.did_prompt_for_paths());
+        cx.simulate_path_prompt_response(move |_| Some(vec![srt]));
+        wait_for_controller(
+            &fixture,
+            cx,
+            "the SRT import never published",
+            |controller| {
+                controller
+                    .published
+                    .as_ref()
+                    .is_some_and(|published| caption_cues_in(published) > before)
+            },
+        );
+        assert!(caption_cue_count(&fixture, cx) > before);
+    }
+
+    #[gpui::test]
+    #[ignore = "C27 gap: export panel mounting, export.begin platform answers and the export coordinator are macOS-only or stubs in the compile closure"]
+    fn parity_export_immediate(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "parity-export-immediate");
+        assert!(send_integration(&fixture, cx, "export", vec![]));
+        wait_for_controller(
+            &fixture,
+            cx,
+            "the export panel never mounted",
+            |controller| controller.builtins.views.contains_key("export"),
+        );
+    }
+
+    #[gpui::test]
+    #[ignore = "C27 gap: queued export requires the export panel queue runtime and export coordinator, neither owned by the Linux compile closure yet"]
+    fn parity_export_queued(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "parity-export-queued");
+        assert!(send_integration(&fixture, cx, "renderPending", vec![]));
+        wait_for_controller(
+            &fixture,
+            cx,
+            "the queued export never became visible",
+            |controller| controller.builtins.export_job.is_some(),
+        );
+    }
+
+    #[gpui::test]
+    fn parity_cli_export_remains_controller_independent(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "parity-cli-independent");
+        assert!(cx.update(|cx| fixture.entity.read(cx).published.is_some()));
+        let entry = include_str!("linux/entry.rs");
+        assert!(entry.contains("\"--export\""));
+        assert!(entry.contains("engine::export_file"));
+    }
+
+    #[gpui::test]
+    fn parity_quit_with_a_blocked_close(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "parity-quit-blocked-close");
+        make_dirty_with_solid(&fixture, cx);
+        assert!(send_integration(&fixture, cx, "quit", vec![]));
+        cx.run_until_parked();
+        let message = cx.update(|cx| fixture.entity.read(cx).message.clone());
+        assert!(cx.has_pending_prompt(), "controller message: {message}");
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        cx.update(|cx| assert!(fixture.entity.read(cx).session.is_some()));
+    }
+
+    #[gpui::test]
+    #[ignore = "C27 gap: second-instance handoff and opening another editor window are outside the Linux compile closure; linux_compile::entry::open_in_new_window only records a refusal"]
+    fn parity_second_instance_handoff(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "parity-second-instance");
+        let path = fixture.profile.join("handoff.pmv");
+        write_fixture_project(&path, None);
+        let before = cx.update(|cx| cx.windows().len());
+        cx.update(|cx| {
+            crate::entry::open_in_new_window(crate::entry::Pending::File(path), cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.update(|cx| cx.windows().len()) > before);
+    }
 }

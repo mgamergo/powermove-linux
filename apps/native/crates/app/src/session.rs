@@ -7018,12 +7018,30 @@ impl Controller {
     /// controller uses. Compile-shell command handling only routes calls whose
     /// inputs need no platform dialog or native viewer surface.
     pub(crate) fn compile_kernel_call(&mut self, call: Call, cx: &mut Context<Self>) -> bool {
+        self.compile_kernel_request(Request::new(Caller::native(), call), cx)
+    }
+
+    /// Sends an already-prepared kernel request. Media admission carries its
+    /// retained original and document pin on the request, so it cannot be
+    /// represented as a bare document call.
+    pub(crate) fn compile_kernel_request(
+        &mut self,
+        request: Request,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.compile_kernel_request_then(request, |_, _| {}, cx)
+    }
+
+    fn compile_kernel_request_then(
+        &mut self,
+        request: Request,
+        then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(session) = &self.session else {
             return false;
         };
-        let pending = self
-            .kernel
-            .call(&session.project, Request::new(Caller::native(), call));
+        let pending = self.kernel.call(&session.project, request);
         // Wait on the background executor, then await that task: the kernel
         // thread must never register or wake a foreground GPUI task directly.
         let answer = cx
@@ -7033,20 +7051,431 @@ impl Controller {
             let result = answer.await;
             let _ = this.update(cx, |controller, cx| {
                 controller.refresh_compile_publication();
-                match result {
-                    Some(Ok(ack)) => {
-                        if let Reply::Throw(error) = ack.reply {
+                let succeeded = match result {
+                    Some(Ok(ack)) => match ack.reply {
+                        Reply::Throw(error) => {
                             controller.message = error.to_string();
+                            false
                         }
+                        _ => true,
+                    },
+                    Some(Err(error)) => {
+                        controller.message = error.to_string();
+                        false
                     }
-                    Some(Err(error)) => controller.message = error.to_string(),
-                    None => controller.message = "kernel stopped".into(),
+                    None => {
+                        controller.message = "kernel stopped".into();
+                        false
+                    }
+                };
+                if succeeded {
+                    then(controller, cx);
                 }
                 cx.notify();
             });
         })
         .detach();
         true
+    }
+
+    /// Opens the platform media picker and imports every selected file through
+    /// the real media-admission kernel request. Probing and archival stay on
+    /// the background executor; files are admitted serially because each
+    /// request is pinned to the publication current when it was prepared.
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    pub(crate) fn compile_pick_media(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.session.is_none() || self.published.is_none() {
+            return false;
+        }
+        let chosen = {
+            let mut platform = crate::platform::linux::io(cx);
+            crate::platform::PlatformIo::pick(
+                &mut platform,
+                &crate::seams::window::WindowRef::new(self.window_key),
+                crate::platform::PickKind::Media {
+                    extensions: pm_builtins::media_import::extensions()
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect(),
+                },
+            )
+        };
+        cx.spawn(async move |this, cx| {
+            let result = loop {
+                match chosen.try_recv() {
+                    Ok(result) => break result,
+                    Err(async_channel::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(10))
+                            .await;
+                    }
+                    Err(async_channel::TryRecvError::Closed) => {
+                        break Err(crate::platform::PickError::Failed(
+                            "The file picker closed".into(),
+                        ));
+                    }
+                }
+            };
+            let _ = this.update(cx, |controller, cx| match result {
+                Ok(Some(paths)) if !paths.is_empty() => {
+                    controller.compile_import_media_paths(paths, cx);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    controller.message = error.to_string();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        true
+    }
+
+    /// Imports picked media files one at a time. This deliberately uses the
+    /// same archive/probe/admission planning as the shipping Linux editor, but
+    /// ownership stays in the real controller: each committed admission causes
+    /// this controller's own publication refresh before the next file is read.
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    pub(crate) fn compile_import_media_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            for path in paths {
+                let prepared = this
+                    .update(cx, |controller, _| {
+                        let project = controller.session.as_ref()?.project.clone();
+                        let published = controller.published.clone()?;
+                        Some((
+                            project,
+                            controller.profile.clone(),
+                            published,
+                            controller.time(),
+                        ))
+                    })
+                    .ok()
+                    .flatten();
+                let Some((project, profile, published, time)) = prepared else {
+                    return;
+                };
+                let probe_path = path.clone();
+                let request = cx
+                    .background_executor()
+                    .spawn(async move {
+                        crate::linux::project::import(&profile, &published, &probe_path, time, None)
+                            .map(|(_, request)| request)
+                    })
+                    .await;
+                let request = match request {
+                    Ok(request) => request,
+                    Err(error) => {
+                        let message = error.to_string();
+                        let _ = this.update(cx, |controller, cx| {
+                            controller.message = message;
+                            cx.notify();
+                        });
+                        return;
+                    }
+                };
+                let pending = this
+                    .update(cx, |controller, _| {
+                        controller.kernel.call(&project, request)
+                    })
+                    .ok();
+                let Some(pending) = pending else {
+                    return;
+                };
+                let answer = cx
+                    .background_executor()
+                    .spawn(async move { pending.wait() })
+                    .await;
+                let admitted = this
+                    .update(cx, |controller, cx| {
+                        controller.refresh_compile_publication();
+                        let admitted = match answer {
+                            Some(Ok(ack)) => match ack.reply {
+                                Reply::Throw(error) => {
+                                    controller.message = error.to_string();
+                                    false
+                                }
+                                _ => true,
+                            },
+                            Some(Err(error)) => {
+                                controller.message = error.to_string();
+                                false
+                            }
+                            None => {
+                                controller.message = "kernel stopped".into();
+                                false
+                            }
+                        };
+                        cx.notify();
+                        admitted
+                    })
+                    .unwrap_or(false);
+                if !admitted {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// The selection-based timing commands whose inputs are already owned by
+    /// the controller. Planning still comes from the shared headless timeline
+    /// model, but the resulting calls are sent here rather than through the
+    /// timeline surface's async client; deterministic compile-shell tests
+    /// therefore never register a GPUI waker with the kernel thread.
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    pub(crate) fn compile_simple_timing_command(
+        &mut self,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(published) = self.published.clone() else {
+            return false;
+        };
+        if published.selection.is_empty() {
+            return false;
+        }
+        let live = self
+            .builtins
+            .timeline
+            .as_ref()
+            .map(|timeline| timeline.read(cx).model().as_ref().clone());
+        let time = self.time();
+        let name = name.to_owned();
+        let planned = cx.background_executor().spawn(async move {
+            let mut model = live.unwrap_or_default();
+            model.sync(&published);
+            model.command(
+                &name,
+                time,
+                None,
+                false,
+                0,
+                &pm_panel_timeline::PropertyFacts::default(),
+            )
+        });
+        let document = self
+            .published
+            .as_ref()
+            .map(|published| published.snapshot.doc_id);
+        cx.spawn(async move |this, cx| {
+            let planned = planned.await;
+            let _ = this.update(cx, |controller, cx| match planned {
+                Ok(plan) => {
+                    controller.compile_timeline_plan(plan, document, cx);
+                }
+                Err(error) => {
+                    controller.message = error.to_string();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        true
+    }
+
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    fn compile_timeline_plan(
+        &mut self,
+        plan: pm_panel_timeline::Plan,
+        document: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let pm_panel_timeline::Plan {
+            calls,
+            effects,
+            expected_document,
+            required_origin,
+        } = plan;
+        let current_document = self
+            .published
+            .as_ref()
+            .map(|published| published.snapshot.doc_id);
+        if expected_document.is_some_and(|expected| current_document != Some(expected)) {
+            self.message = pm_panel_timeline::ClientError::DocumentChanged.to_string();
+            cx.notify();
+            return true;
+        }
+        let document = expected_document.or(document);
+        if required_origin.is_some_and(|origin| origin != Caller::native().origin) {
+            self.message = pm_panel_timeline::ClientError::OriginMismatch.to_string();
+            cx.notify();
+            return true;
+        }
+        let mut calls = calls.into_iter().peekable();
+        let mut folded = Vec::new();
+        while let Some(call) = calls.next() {
+            let call = match call {
+                Call::Transact {
+                    label,
+                    body,
+                    expected_revision,
+                } => {
+                    let mut selection = Vec::new();
+                    while matches!(calls.peek(), Some(Call::Selection(_))) {
+                        if let Some(Call::Selection(next)) = calls.next() {
+                            selection.push(next);
+                        }
+                    }
+                    if selection.is_empty() {
+                        Call::Transact {
+                            label,
+                            body,
+                            expected_revision,
+                        }
+                    } else {
+                        Call::TransactWithSelection {
+                            label,
+                            body,
+                            expected_revision,
+                            selection: SelectionCall::Batch(selection),
+                        }
+                    }
+                }
+                call => call,
+            };
+            folded.push(call);
+        }
+        self.compile_timeline_calls(folded, document, effects, cx)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    fn compile_timeline_calls(
+        &mut self,
+        mut calls: Vec<Call>,
+        document: Option<u64>,
+        effects: Vec<pm_panel_timeline::HostEffect>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if calls.is_empty() {
+            self.apply_compile_timeline_effects(effects, cx);
+            return true;
+        }
+        let call = calls.remove(0);
+        let mut request = Request::new(Caller::native(), call);
+        if let Some(document) = document {
+            request = request.with_document(document);
+        }
+        self.compile_kernel_request_then(
+            request,
+            move |controller, cx| {
+                controller.compile_timeline_calls(calls, document, effects, cx);
+            },
+            cx,
+        )
+    }
+
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    fn apply_compile_timeline_effects(
+        &mut self,
+        effects: Vec<pm_panel_timeline::HostEffect>,
+        cx: &mut Context<Self>,
+    ) {
+        for effect in effects {
+            match effect {
+                pm_panel_timeline::HostEffect::Seek(time) => self.seek(time),
+                pm_panel_timeline::HostEffect::Status(message) => self.message = message,
+                pm_panel_timeline::HostEffect::LockedStrip { message, .. } => {
+                    self.message = message.unwrap_or_else(|| "Layer is locked".into());
+                }
+                _ => {}
+            }
+        }
+        cx.notify();
+    }
+
+    /// Adds one ordinary layer through the same kernel transaction shape as
+    /// the product controller, selecting the layer in the same history step.
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    pub(crate) fn compile_add_layer(&mut self, kind: &str, cx: &mut Context<Self>) -> bool {
+        let Some(published) = self.published.clone() else {
+            return false;
+        };
+        let (layer, command) =
+            crate::linux::project::add_layer(kind, None, self.time(), None, Default::default());
+        let request = Request::new(
+            Caller::native(),
+            Call::TransactWithSelection {
+                label: Some("Add Layer".into()),
+                body: WriteBody::Commands(vec![command]),
+                expected_revision: Some(published.revision()),
+                selection: SelectionCall::Layers {
+                    ids: vec![layer],
+                    add: false,
+                },
+            },
+        )
+        .with_document(published.snapshot.doc_id);
+        self.compile_kernel_request(request, cx)
+    }
+
+    /// Runs one shared layer-command plan without borrowing GPUI across the
+    /// pure planning work. The kernel receives the resulting ordinary document
+    /// call; there is no compile-shell document mutation outside that path.
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    pub(crate) fn compile_run_plan(
+        &mut self,
+        name: &str,
+        args: &[serde_json::Value],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(published) = self.published.clone() else {
+            return false;
+        };
+        let (name, args, time) = (name.to_owned(), args.to_vec(), self.time());
+        let expected_revision = published.revision();
+        cx.spawn(async move |this, cx| {
+            let (plan, reason) = cx
+                .background_executor()
+                .spawn(async move {
+                    let plan = crate::layer_commands::command_plan(&name, &args, &published, time);
+                    let reason = plan
+                        .is_none()
+                        .then(|| crate::layer_commands::nothing_reason(&name, &published))
+                        .flatten();
+                    (plan, reason)
+                })
+                .await;
+            let _ = this.update(cx, |controller, cx| match plan {
+                Some(plan) => {
+                    if let Some(call) =
+                        crate::layer_commands::transaction(&plan, Some(expected_revision))
+                    {
+                        controller.compile_kernel_call(call, cx);
+                    } else if let Some(ids) = plan.select {
+                        let call: Call = SelectionCall::User(Box::new(SelectionCall::Layers {
+                            ids,
+                            add: false,
+                        }))
+                        .into();
+                        controller.compile_kernel_call(call, cx);
+                    }
+                }
+                None => {
+                    controller.message = reason.unwrap_or("Nothing to change").into();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        true
+    }
+
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    fn compile_defer_close(&mut self, intent: crate::lifecycle::Intent, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let _ = this.update(cx, |controller, cx| {
+                controller.request_close(intent, cx);
+            });
+        });
     }
 
     /// Compile-shell command surface. Real integration commands join as their
@@ -7099,6 +7528,68 @@ impl Controller {
             }
             self.viewer_action(action, cx);
             return true;
+        }
+        if matches!(name, "selectAll" | "contextSelectAll")
+            && let Some(timeline) = self.builtins.timeline.clone()
+            && timeline.update(cx, |timeline, cx| timeline.select_all(cx))
+        {
+            return true;
+        }
+        if name == "delete"
+            && self
+                .builtins
+                .timeline
+                .as_ref()
+                .is_some_and(|timeline| timeline.read(cx).model().transition.is_some())
+        {
+            let Some(timeline) = self.builtins.timeline.clone() else {
+                return false;
+            };
+            let time = self.time();
+            timeline.update(cx, |timeline, cx| {
+                timeline.command(name, time, None, false, cx)
+            });
+            return true;
+        }
+        use crate::layer_commands::Route;
+        match crate::layer_commands::route(name, args) {
+            Some(Route::Plan(plan)) => return self.compile_run_plan(plan, args, cx),
+            Some(Route::Timeline { .. })
+                if matches!(
+                    name,
+                    "delete" | "split" | "trimIn" | "trimOut" | "moveLayerIn"
+                ) =>
+            {
+                return self.compile_simple_timing_command(name, cx);
+            }
+            Some(Route::Timeline { frames, shift }) => {
+                let Some(timeline) = self.builtins.timeline.clone() else {
+                    return false;
+                };
+                if name.starts_with("timeline.keyProperty:")
+                    && self
+                        .published
+                        .as_ref()
+                        .is_none_or(|p| p.selection.layers().is_empty())
+                {
+                    return false;
+                }
+                if name == "timeline.toggleHold"
+                    && self
+                        .published
+                        .as_ref()
+                        .is_none_or(|p| p.selection.keys().is_empty())
+                {
+                    return false;
+                }
+                let time = self.time();
+                timeline.update(cx, |timeline, cx| {
+                    timeline.command(name, time, frames, shift, cx)
+                });
+                return true;
+            }
+            Some(Route::Copy { .. }) | Some(Route::Paste) => return false,
+            None => {}
         }
         match name {
             "home" | "projects" if self.home_shown() && self.session.is_some() => {
@@ -7174,6 +7665,35 @@ impl Controller {
             "pause" | "stop" => {
                 self.transport(TransportCommand::Pause);
                 self.tick_builtins(cx);
+                return true;
+            }
+            "newSolid" => {
+                return self.compile_add_layer("solid", cx);
+            }
+            "newShape" => {
+                return self.compile_add_layer("shape", cx);
+            }
+            "save" => {
+                return match self.compile_save() {
+                    Ok(()) => true,
+                    Err(error) => {
+                        self.message = error;
+                        cx.notify();
+                        false
+                    }
+                };
+            }
+            "import" => {
+                return self.compile_pick_media(cx);
+            }
+            "quit" => {
+                self.compile_defer_close(crate::lifecycle::Intent::Quit, cx);
+                return true;
+            }
+            "closeProject" => {
+                if self.session.is_some() {
+                    self.compile_defer_close(crate::lifecycle::Intent::Project, cx);
+                }
                 return true;
             }
             "undo" | "contextUndo" if self.history_allows(true) => {
