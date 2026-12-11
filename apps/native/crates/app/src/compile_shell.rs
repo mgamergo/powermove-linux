@@ -3132,6 +3132,44 @@ mod tests {
     }
 
     #[gpui::test]
+    fn caption_picker_replies_never_import_into_a_replacement_project(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "parity-captions-import-replaced");
+        let srt = fixture.profile.join("late-captions.srt");
+        std::fs::write(&srt, "1\n00:00:01,000 --> 00:00:02,000\nLate caption\n").unwrap();
+        assert!(send_integration(&fixture, cx, "importCaptions", vec![]));
+        assert!(cx.did_prompt_for_paths());
+        let first_project =
+            cx.update(|cx| fixture.entity.read(cx).session.clone().unwrap().project);
+        let second_path = fixture.profile.join("caption-replacement.pmv");
+        write_fixture_project_with_id(&second_path, "caption-replacement");
+        fixture.entity.update(cx, |controller, cx| {
+            controller.replace_project(crate::entry::Pending::File(second_path.clone()), cx);
+        });
+        wait_for_controller(
+            &fixture,
+            cx,
+            "the replacement project never opened",
+            |controller| {
+                controller
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.project != first_project)
+            },
+        );
+        let before = caption_cue_count(&fixture, cx);
+        cx.simulate_path_prompt_response(move |_| Some(vec![srt]));
+        for _ in 0..30 {
+            settle_kernel_events(&fixture, cx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            caption_cue_count(&fixture, cx),
+            before,
+            "the stale caption picker reply imported into the replacement project"
+        );
+    }
+
+    #[gpui::test]
     fn export_platform_failures_leave_the_sheet_dismissible(cx: &mut TestAppContext) {
         let fixture = open_transport_fixture(cx, "compile-shell-export-failure");
         assert!(send_integration(&fixture, cx, "export", vec![]));

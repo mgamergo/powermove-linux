@@ -500,15 +500,18 @@ impl Controller {
     }
     fn select_only(&mut self, layer: &str, cx: &mut Context<Self>) {
         if self.selected_layers() != [layer.to_owned()] {
-            self.call(
-                SelectionCall::Layers {
-                    ids: vec![layer.into()],
-                    add: false,
-                }
-                .user()
-                .into(),
-                cx,
-            );
+            let call: Call = SelectionCall::Layers {
+                ids: vec![layer.into()],
+                add: false,
+            }
+            .user()
+            .into();
+            #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+            {
+                self.compile_kernel_call(call, cx);
+            }
+            #[cfg(not(all(target_os = "linux", feature = "linux-compile-shell")))]
+            self.call(call, cx);
         }
     }
     /// Click (Shift extends, Command toggles) selects the cue, makes its layer
@@ -756,6 +759,9 @@ impl Controller {
         if self.session.is_none() {
             return;
         }
+        let Some(opened) = self.captions_stamp() else {
+            return;
+        };
         let chosen = {
             let owner = crate::seams::window::WindowRef::new(self.shell_window_id(cx));
             let mut platform = crate::platform::linux::io(cx);
@@ -787,7 +793,12 @@ impl Controller {
             };
             let _ = this.update(cx, |v, cx| match result {
                 Ok(Some(paths)) => {
-                    if let Some(path) = paths.into_iter().next() {
+                    let same_document = v.captions_stamp().is_some_and(|current| {
+                        current.project == opened.project && current.session == opened.session
+                    });
+                    if same_document
+                        && let Some(path) = paths.into_iter().next()
+                    {
                         v.import_captions(path, 0., cx);
                     }
                 }
