@@ -16,7 +16,8 @@ pub enum Pending {
 }
 
 use crate::session::Controller;
-use gpui::{AnyWindowHandle, App, Entity, Global, WeakEntity};
+use gpui::{AnyWindowHandle, App, AppContext, Entity, Global, WeakEntity};
+use std::{cell::RefCell, rc::Rc};
 
 #[derive(Default)]
 struct Entries {
@@ -68,17 +69,70 @@ pub fn editor_windows(cx: &App) -> Vec<(Entity<Controller>, AnyWindowHandle)> {
         .unwrap_or_default()
 }
 
-/// New-window creation is outside the Linux compile closure. Record the
-/// refusal in the Error Log rather than dropping the project silently.
-pub fn open_in_new_window(_pending: Pending, cx: &mut App) {
-    crate::error_log::shared(cx).borrow_mut().push(
-        "Open",
-        "Opening another editor window is outside the Linux compile closure.",
-    );
+/// Opens another compile-shell editor window owned by the same kernel,
+/// engine, profile and MCP host as the current one. This is the Linux form of
+/// the product controller's multi-window handoff: every window has its own
+/// controller and shell host, while document state remains kernel-owned.
+pub fn open_in_new_window(pending: Pending, cx: &mut App) {
+    let Some(source) = editors(cx).into_iter().next() else {
+        crate::error_log::shared(cx)
+            .borrow_mut()
+            .push("Open", "No editor window is open to receive this project.");
+        return;
+    };
+    let (kernel, engine, profile, electron, mcp) = {
+        let source = source.read(cx);
+        (
+            source.kernel.clone(),
+            source.engine.clone(),
+            source.profile.clone(),
+            source.electron.clone(),
+            source.mcp.clone(),
+        )
+    };
+    let entity_slot = Rc::new(RefCell::new(None));
+    let opened = {
+        let entity_slot = entity_slot.clone();
+        pm_shell::linux::open_integrated(
+            gpui::WindowOptions::default(),
+            move |host, _, cx| {
+                let entity = cx.new(|cx| {
+                    Controller::new(
+                        kernel.clone(),
+                        engine.clone(),
+                        profile.clone(),
+                        electron.clone(),
+                        mcp.clone(),
+                        host,
+                        cx,
+                    )
+                });
+                *entity_slot.borrow_mut() = Some(entity.clone());
+                Rc::new(crate::session::Bridge(entity)) as Rc<dyn pm_shell::integration::Integration>
+            },
+            cx,
+        )
+    };
+    match opened {
+        Ok(window) => {
+            let window: AnyWindowHandle = window.into();
+            let entity = entity_slot.borrow().clone();
+            if let Some(entity) = entity {
+                register(&entity, window, cx);
+                entity.update(cx, |controller, cx| controller.initialize(Some(pending), cx));
+            }
+        }
+        Err(error) => {
+            let message = format!("Could not open another editor window: {error}");
+            crate::error_log::shared(cx)
+                .borrow_mut()
+                .push("Open", &message);
+        }
+    }
 }
 
-/// Linux has no OS tab groups in this shell; this is the same truthful
-/// unavailable result as opening another compile-shell window.
+/// Linux has no OS tab groups in this shell; a tab handoff opens its own
+/// compile-shell window instead.
 pub fn open_in_new_tab(pending: Pending, _leader: u64, cx: &mut App) {
     open_in_new_window(pending, cx);
 }

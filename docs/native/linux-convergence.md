@@ -855,9 +855,9 @@ Common verification gates replace two entries that do not prove this contract on
 **Seams used.** All core seams.
 **Tests.** Linux parity matrix: open new/library/file project; edit layer/timeline; import media; captions; export immediate/queued/CLI as applicable; close-save/don't-save/cancel; quit with blocked close; second-instance handoff. All driven by command dispatch/kernel assertions and the isolated-profile smoke. **GPU.** Yes. **macOS risk.** Highest structural risk. Mitigate by making this primarily deletion/cfg flips after all call sites already use shared APIs. Do not combine with a feature chunk.
 
-**C27a parity status.** The rows below are `compile_shell::tests::parity_*` tests driven through the real `session::Controller` under `linux-compile-shell`. “Fixed here” means C27a added or corrected compile-shell controller routing; it does not mean the row was already passing before this slice.
+**C27 parity status.** The rows below are `compile_shell::tests::parity_*` tests driven through the real `session::Controller` under `linux-compile-shell`. “Fixed here” means C27a added or corrected compile-shell controller routing; it does not mean the row was already passing before that slice. Later rows name the slice that closed them or the precise remaining owner.
 
-| Parity row | C27a status |
+| Parity row | C27 status |
 |---|---|
 | Open new project | Fixed here: `newProject` command dispatch now opens a new project through the real controller |
 | Open from library | Pass |
@@ -865,14 +865,14 @@ Common verification gates replace two entries that do not prove this contract on
 | Edit a layer: add, move, delete, undo and redo | Fixed here: ordinary layer creation and selection-based layer commands now route through controller-owned kernel transactions |
 | Timeline edit: trim, split and move | Fixed here: selection-based trim/split/move commands now route through controller-owned kernel transactions instead of depending on the timeline surface's asynchronous client |
 | Import image and video media | Fixed here: the import command now opens a file-only platform picker and admits selected media serially in the project that opened the picker; picker replies are drained on the GPUI scheduler rather than awaited from a foreign-thread-fed channel |
-| Captions: add | Gap: the real controller has no Linux captions host or caption command routing; `Controller.captions` is a unit stub |
-| Captions: import SRT | Gap: the real controller has no Linux captions host, caption picker or SRT import routing |
-| Export immediate | Gap: export panel mounting, `export.begin` platform answers and the export coordinator are macOS-only or stubs in the compile closure |
-| Export queued | Gap: queued export requires the export panel queue runtime and export coordinator, neither owned by the Linux compile closure yet |
+| Captions: add | Pass in C27b: caption commands route through the shared captions controller state and compile-shell kernel transaction path |
+| Captions: import SRT | Pass in C27b: the Linux platform picker admits caption files and SRT import routes through the shared captions controller state into the kernel |
+| Export immediate | Gap: the shared Export sheet now mounts and portable cancel/reveal/dismiss replies are wired, but `export.begin` execution needs `apps/native/crates/engine-service/src/jobs.rs` (M4-owned) |
+| Export queued | Gap: durable queue projection/reveal plumbing is wired, but queued admission and rendering need `apps/native/crates/engine-service/src/jobs.rs` (M4-owned) |
 | CLI export where applicable | Pass: the CLI export seam is controller-independent in the compile closure |
 | Close with save, don't save and cancel | Fixed here: `closeProject` and the menu's `closeTab` now route into the real controller close-intent path, and Save, Don't Save and Cancel all pass through command dispatch |
-| Quit with a blocked close | Fixed here: `quit` and the menu's `pmQuit:` action now enter the real controller close-intent path and a Cancel answer keeps the session open; coordinated application quit after the last close remains outside the compile closure |
-| Second-instance handoff | Gap: second-instance handoff and opening another editor window are outside the Linux compile closure; `linux_compile::entry::open_in_new_window` only records a refusal |
+| Quit with a blocked close | Fixed here: `quit` and the menu's `pmQuit:` action now enter the real controller close-intent path and a Cancel answer keeps the session open; coordinated application quit after the last close remains a gap: the shared coordinator in `lifecycle.rs` is still coupled to AppKit window/sheet/termination objects and has no portable Linux seam in the compile closure |
+| Second-instance handoff | Pass in C27b: `linux_compile::entry::open_in_new_window` opens another real controller window sharing the same kernel, engine, profile and MCP host, then applies the handed-off pending project |
 
 ### C28 — GPU media/caching/scopes sequence (M5, M3, M4, M10, M6)
 

@@ -178,6 +178,7 @@ pub fn remaining_prefix_boundaries() -> &'static [&'static str] {
         "store network browsing/install/publishing: store window state compiles and the page truthfully reports unavailable while store enablement remains a pending product decision",
         "first-run account/cloud steps: the non-account flow is driven and presented; sign-in, cloud and download steps truthfully report unavailable pending product decisions",
         "render cache worker: media refresh watches and republishes modified sources through the engine-service polling worker; disk render-cache/background rendering remains M4",
+        "export job admission/encoding: the shared Export sheet mounts and portable sheet/queue replies are wired, but engine-service jobs remain M4",
         "studio panes/native window lifecycle: platform-native objects remain outside Linux (M10)",
     ]
 }
@@ -3045,7 +3046,7 @@ mod tests {
     }
 
     #[gpui::test]
-    #[ignore = "C27 gap: export panel mounting, export.begin platform answers and the export coordinator are macOS-only or stubs in the compile closure"]
+    #[ignore = "C27 gap: immediate export execution needs apps/native/crates/engine-service/src/jobs.rs (M4-owned); the shared export panel mounts and its portable sheet/queue replies are wired"]
     fn parity_export_immediate(cx: &mut TestAppContext) {
         let fixture = open_transport_fixture(cx, "parity-export-immediate");
         assert!(send_integration(&fixture, cx, "export", vec![]));
@@ -3058,7 +3059,7 @@ mod tests {
     }
 
     #[gpui::test]
-    #[ignore = "C27 gap: queued export requires the export panel queue runtime and export coordinator, neither owned by the Linux compile closure yet"]
+    #[ignore = "C27 gap: queued export admission/execution needs apps/native/crates/engine-service/src/jobs.rs (M4-owned); durable queue projection/reveal plumbing is wired but rendering cannot start"]
     fn parity_export_queued(cx: &mut TestAppContext) {
         let fixture = open_transport_fixture(cx, "parity-export-queued");
         assert!(send_integration(&fixture, cx, "renderPending", vec![]));
@@ -3098,7 +3099,6 @@ mod tests {
     }
 
     #[gpui::test]
-    #[ignore = "C27 gap: second-instance handoff and opening another editor window are outside the Linux compile closure; linux_compile::entry::open_in_new_window only records a refusal"]
     fn parity_second_instance_handoff(cx: &mut TestAppContext) {
         let fixture = open_transport_fixture(cx, "parity-second-instance");
         let path = fixture.profile.join("handoff.pmv");
@@ -3109,5 +3109,12 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(cx.update(|cx| cx.windows().len()) > before);
+        let open_sessions = cx.update(|cx| {
+            crate::entry::editors(cx)
+                .iter()
+                .filter(|editor| editor.read(cx).session.is_some())
+                .count()
+        });
+        assert!(open_sessions >= 2, "handoff did not open its project");
     }
 }
