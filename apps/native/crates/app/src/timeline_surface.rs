@@ -842,7 +842,9 @@ impl TimelineSurface {
         // untouched app drew the timeline nine times a second).
         #[cfg(target_os = "macos")]
         let changes = crate::render_frames::watch();
-        #[cfg(target_os = "macos")]
+        #[cfg(target_os = "linux")]
+        let changes = crate::linux::render_cache::watch();
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         cx.spawn(async move |this, cx| {
             while changes.recv().await.is_ok() {
                 if this.update(cx, |s, cx| s.render_bars_changed(cx)).is_err() {
@@ -1745,10 +1747,13 @@ impl TimelineSurface {
     }
     /// The disk render cache changed: the scene takes its bars, and the
     /// panel draws again only when they would draw other points.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn render_bars_changed(&mut self, cx: &mut Context<Self>) {
         let Some(scene) = &self.scene else { return };
+        #[cfg(target_os = "macos")]
         let bars = crate::render_frames::bars(self.model.index.comp_id.as_deref());
+        #[cfg(target_os = "linux")]
+        let bars = crate::linux::render_cache::bars(self.model.index.comp_id.as_deref());
         let seen = self.drawn_bars(&bars) != self.drawn_bars(&scene.bars);
         let mut next = Scene::clone(scene);
         next.bars = bars;
@@ -1762,7 +1767,7 @@ impl TimelineSurface {
         }
     }
     /// The render bars as the ruler draws them now: state and whole points.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn drawn_bars(&self, bars: &[pm_panel_timeline::render::Bar]) -> Vec<(BarState, i64, i64)> {
         let x = |t: f64| {
             (self.view.layer_column + (t - self.view.scroll_time) * self.view.pps).round() as i64
@@ -7346,6 +7351,12 @@ fn build_with(
     let scene = {
         let mut scene = scene;
         scene.bars = crate::render_frames::bars(model.index.comp_id.as_deref());
+        scene
+    };
+    #[cfg(target_os = "linux")]
+    let scene = {
+        let mut scene = scene;
+        scene.bars = crate::linux::render_cache::bars(model.index.comp_id.as_deref());
         scene
     };
     let graph = build_graph(&model, &published, tokens);

@@ -347,6 +347,7 @@ enum LinuxTaskSource {
     Export,
     Captions,
     Media,
+    Render,
 }
 
 #[cfg(target_os = "linux")]
@@ -450,22 +451,34 @@ fn linux_media_rows(tasks: &[pm_promedia::tasks::Task]) -> Vec<LinuxTaskRow> {
 }
 
 #[cfg(target_os = "linux")]
+fn linux_render_rows(tasks: &[pm_promedia::tasks::Task]) -> Vec<LinuxTaskRow> {
+    tasks
+        .iter()
+        .map(|task| linux_background_row(task, LinuxTaskSource::Render))
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
 fn linux_detail(row: &LinuxTaskRow) -> String {
     let captions = row.source == LinuxTaskSource::Captions;
     let media = row.source == LinuxTaskSource::Media;
+    let render = row.source == LinuxTaskSource::Render;
     match row.status.as_str() {
         "Pending" => "Waiting…".into(),
         "Rendering" if captions => format!("Transcribing · {:.0}%", row.progress * 100.),
         "Rendering" if media => format!("Generating · {:.0}%", row.progress * 100.),
+        "Rendering" if render => format!("Rendering · {:.0}%", row.progress * 100.),
         "Rendering" => format!("Exporting · {:.0}%", row.progress * 100.),
         "Interrupted" => "Interrupted".into(),
         "Done" if captions => "Captions generated".into(),
         "Done" if media => "Generated".into(),
+        "Done" if render => "Rendered".into(),
         "Done" => "Exported".into(),
         "Cancelled" => "Cancelled".into(),
         "Failed" if !row.error.is_empty() => row.error.clone(),
         "Failed" if captions => "Caption generation failed".into(),
         "Failed" if media => "Media generation failed".into(),
+        "Failed" if render => "Render failed".into(),
         "Failed" => "Export failed".into(),
         _ => "Working…".into(),
     }
@@ -502,6 +515,10 @@ impl LinuxTasksWindow {
             );
             return;
         }
+        if source == LinuxTaskSource::Render {
+            crate::linux::render_tasks::cancel(id);
+            return;
+        }
         crate::linux::cancel_running_export(id);
         let store = self.store.clone();
         let publish = self.publish.clone();
@@ -535,6 +552,7 @@ impl LinuxTasksWindow {
                 rows.extend(linux_caption_rows(
                     &crate::linux::caption_tasks::tasks().lock().unwrap(),
                 ));
+                rows.extend(linux_render_rows(&crate::linux::render_tasks::snapshot()));
                 rows.extend(linux_rows(&projection));
                 if shown.as_ref() != Some(&rows) {
                     shown = Some(rows.clone());
@@ -591,6 +609,7 @@ impl Render for LinuxTasksWindow {
                             LinuxTaskSource::Export => "export",
                             LinuxTaskSource::Captions => "captions",
                             LinuxTaskSource::Media => "media",
+                            LinuxTaskSource::Render => "render",
                         }
                     )))
                     .flex()
@@ -600,6 +619,8 @@ impl Render for LinuxTasksWindow {
                     .child(kit.symbol(
                         if source == LinuxTaskSource::Captions {
                             "waveform"
+                        } else if source == LinuxTaskSource::Render {
+                            "square.stack.3d.down.right"
                         } else {
                             "film"
                         },
