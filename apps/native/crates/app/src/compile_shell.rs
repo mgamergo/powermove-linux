@@ -2527,8 +2527,13 @@ mod tests {
         layer.id
     }
 
-    fn close_dirty_project(fixture: &RealControllerFixture, cx: &mut TestAppContext, answer: &str) {
-        assert!(send_integration(fixture, cx, "closeProject", vec![]));
+    fn close_dirty_project(
+        fixture: &RealControllerFixture,
+        cx: &mut TestAppContext,
+        command: &str,
+        answer: &str,
+    ) {
+        assert!(send_integration(fixture, cx, command, vec![]));
         cx.run_until_parked();
         assert!(cx.has_pending_prompt());
         cx.simulate_prompt_answer(answer);
@@ -2538,26 +2543,12 @@ mod tests {
     #[gpui::test]
     fn parity_open_new_project(cx: &mut TestAppContext) {
         let fixture = real_controller_fixture(cx);
-        fixture.entity.update(cx, |controller, cx| {
-            controller
-                .compile_open(
-                    "parity-open-new",
-                    pm_kernel::session::SessionSource::New(crate::linux::project::new_project()),
-                    cx,
-                )
-                .unwrap();
+        assert!(send_integration(&fixture, cx, "newProject", vec![]));
+        wait_for_controller(&fixture, cx, "newProject never opened", |controller| {
+            controller.session.is_some() && controller.published.is_some()
         });
         cx.update(|cx| {
-            let controller = fixture.entity.read(cx);
-            assert_eq!(
-                controller
-                    .session
-                    .as_ref()
-                    .map(|session| session.project.as_str()),
-                Some("parity-open-new")
-            );
-            assert!(controller.published.is_some());
-            assert!(!controller.home_shown());
+            assert!(!fixture.entity.read(cx).home_shown());
         });
     }
 
@@ -2576,28 +2567,25 @@ mod tests {
                 .unwrap();
             controller.compile_save().unwrap();
             controller.compile_close().unwrap();
-            controller
-                .compile_open(
-                    "parity-open-library",
-                    pm_kernel::session::SessionSource::Library {
-                        profile: fixture.profile.clone(),
-                        project: "parity-open-library".into(),
-                    },
-                    cx,
-                )
-                .unwrap();
         });
-        cx.update(|cx| {
-            let controller = fixture.entity.read(cx);
-            assert_eq!(
+        assert!(send_integration(
+            &fixture,
+            cx,
+            "openRecentProject:parity-open-library",
+            vec![]
+        ));
+        wait_for_controller(
+            &fixture,
+            cx,
+            "openRecentProject never opened the library project",
+            |controller| {
                 controller
                     .session
                     .as_ref()
-                    .map(|session| session.project.as_str()),
-                Some("parity-open-library")
-            );
-            assert!(controller.published.is_some());
-        });
+                    .is_some_and(|session| session.project == "parity-open-library")
+                    && controller.published.is_some()
+            },
+        );
     }
 
     #[gpui::test]
@@ -2605,19 +2593,12 @@ mod tests {
         let fixture = real_controller_fixture(cx);
         let path = fixture.profile.join("parity-open-file.pmv");
         write_fixture_project(&path, None);
-        fixture.entity.update(cx, |controller, cx| {
-            controller
-                .compile_open(
-                    "parity-open-file",
-                    pm_kernel::session::SessionSource::File(path.clone()),
-                    cx,
-                )
-                .unwrap();
-        });
-        cx.update(|cx| {
-            let controller = fixture.entity.read(cx);
-            assert_eq!(controller.path.as_deref(), Some(path.as_path()));
-            assert!(controller.published.is_some());
+        let chosen = path.clone();
+        assert!(send_integration(&fixture, cx, "open", vec![]));
+        assert!(cx.did_prompt_for_paths());
+        cx.simulate_path_prompt_response(move |_| Some(vec![chosen]));
+        wait_for_controller(&fixture, cx, "open never opened the file", |controller| {
+            controller.path.as_deref() == Some(path.as_path()) && controller.published.is_some()
         });
     }
 
@@ -2723,6 +2704,82 @@ mod tests {
                         .any(|row| row.id == layer)
                 })
             },
+        );
+    }
+
+    #[gpui::test]
+    fn parity_layer_plan_does_not_follow_a_replacement_project(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "parity-layer-plan-source");
+        assert!(send_integration(&fixture, cx, "newSolid", vec![]));
+        fixture.entity.update(cx, |controller, cx| {
+            controller.compile_close().unwrap();
+            controller
+                .compile_open(
+                    "parity-layer-plan-replacement",
+                    pm_kernel::session::SessionSource::New(crate::linux::project::new_project()),
+                    cx,
+                )
+                .unwrap();
+        });
+        for _ in 0..50 {
+            settle_kernel_events(&fixture, cx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            !project_layers(&fixture, cx)
+                .iter()
+                .any(|row| row.kind == "solid"),
+            "the pending layer plan wrote into the replacement project"
+        );
+    }
+
+    #[gpui::test]
+    fn parity_delete_honours_live_transition_selection(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "parity-transition-delete");
+        fixture
+            .entity
+            .update(cx, |controller, cx| controller.tick_builtins(cx));
+        let layer = make_dirty_with_solid(&fixture, cx);
+        let revision = cx.update(|cx| {
+            fixture
+                .entity
+                .read(cx)
+                .published
+                .as_ref()
+                .unwrap()
+                .revision()
+        });
+        assert!(send_integration(
+            &fixture,
+            cx,
+            "addDefaultTransition",
+            vec![]
+        ));
+        wait_for_controller(
+            &fixture,
+            cx,
+            "the default transition never published",
+            |controller| {
+                controller
+                    .published
+                    .as_ref()
+                    .is_some_and(|published| published.revision() > revision)
+            },
+        );
+        let timeline = cx.update(|cx| fixture.entity.read(cx).builtins.timeline.clone().unwrap());
+        timeline.update(cx, |timeline, cx| {
+            timeline.set_transition_selection(Some((layer.clone(), "in".into())), cx);
+        });
+        assert!(send_integration(&fixture, cx, "delete", vec![]));
+        for _ in 0..30 {
+            settle_kernel_events(&fixture, cx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            project_layers(&fixture, cx)
+                .iter()
+                .any(|row| row.id == layer),
+            "delete bypassed the live transition selection and removed the clip"
         );
     }
 
@@ -2853,10 +2910,45 @@ mod tests {
     }
 
     #[gpui::test]
+    fn parity_import_does_not_follow_a_replacement_project(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "parity-import-source");
+        let image = fixture.profile.join("pixel.png");
+        std::fs::copy(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../aero-core/tests/support/pixel.png"),
+            &image,
+        )
+        .unwrap();
+        assert!(send_integration(&fixture, cx, "import", vec![]));
+        assert!(cx.did_prompt_for_paths());
+        fixture.entity.update(cx, |controller, cx| {
+            controller.compile_close().unwrap();
+            controller
+                .compile_open(
+                    "parity-import-replacement",
+                    pm_kernel::session::SessionSource::New(crate::linux::project::new_project()),
+                    cx,
+                )
+                .unwrap();
+        });
+        cx.simulate_path_prompt_response(move |_| Some(vec![image]));
+        for _ in 0..50 {
+            settle_kernel_events(&fixture, cx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            !project_layers(&fixture, cx)
+                .iter()
+                .any(|row| row.kind == "image"),
+            "the picker batch moved into the replacement project"
+        );
+    }
+
+    #[gpui::test]
     fn parity_close_save_dont_save_and_cancel(cx: &mut TestAppContext) {
         let save = open_transport_fixture(cx, "parity-close-save");
         make_dirty_with_solid(&save, cx);
-        close_dirty_project(&save, cx, "Save");
+        close_dirty_project(&save, cx, "closeProject", "Save");
         wait_for_controller(&save, cx, "Save did not close the project", |controller| {
             controller.session.is_none() && !controller.close_pending
         });
@@ -2879,7 +2971,7 @@ mod tests {
 
         let discard = open_transport_fixture(cx, "parity-close-discard");
         make_dirty_with_solid(&discard, cx);
-        close_dirty_project(&discard, cx, "Don't Save");
+        close_dirty_project(&discard, cx, "closeTab", "Don't Save");
         wait_for_controller(
             &discard,
             cx,
@@ -2905,7 +2997,7 @@ mod tests {
 
         let cancel = open_transport_fixture(cx, "parity-close-cancel");
         make_dirty_with_solid(&cancel, cx);
-        close_dirty_project(&cancel, cx, "Cancel");
+        close_dirty_project(&cancel, cx, "closeTab", "Cancel");
         cx.run_until_parked();
         cx.update(|cx| {
             let controller = cancel.entity.read(cx);
@@ -2993,7 +3085,12 @@ mod tests {
     fn parity_quit_with_a_blocked_close(cx: &mut TestAppContext) {
         let fixture = open_transport_fixture(cx, "parity-quit-blocked-close");
         make_dirty_with_solid(&fixture, cx);
-        assert!(send_integration(&fixture, cx, "quit", vec![]));
+        assert!(send_integration(
+            &fixture,
+            cx,
+            pm_shell::menu::QUIT_ACTION,
+            vec![]
+        ));
         cx.run_until_parked();
         let message = cx.update(|cx| fixture.entity.read(cx).message.clone());
         assert!(cx.has_pending_prompt(), "controller message: {message}");

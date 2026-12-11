@@ -7078,25 +7078,81 @@ impl Controller {
         true
     }
 
+    /// Opens the platform project picker, then sends the chosen file through
+    /// the same replacement path as a launched file. Picker replies are polled
+    /// on the GPUI executor rather than awaited directly.
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    pub(crate) fn compile_pick_project(&mut self, cx: &mut Context<Self>) -> bool {
+        let chosen = {
+            let mut platform = crate::platform::linux::io(cx);
+            crate::platform::PlatformIo::pick(
+                &mut platform,
+                &crate::seams::window::WindowRef::new(self.window_key),
+                crate::platform::PickKind::Project {
+                    save: false,
+                    suggested_name: "Project.pmv".into(),
+                    start: None,
+                },
+            )
+        };
+        cx.spawn(async move |this, cx| {
+            let result = loop {
+                match chosen.try_recv() {
+                    Ok(result) => break result,
+                    Err(async_channel::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(10))
+                            .await;
+                    }
+                    Err(async_channel::TryRecvError::Closed) => {
+                        break Err(crate::platform::PickError::Failed(
+                            "The file picker closed".into(),
+                        ));
+                    }
+                }
+            };
+            let _ = this.update(cx, |controller, cx| match result {
+                Ok(Some(paths)) => {
+                    if let Some(path) = paths.into_iter().next() {
+                        controller.replace_project(crate::entry::Pending::File(path), cx);
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    controller.message = error.to_string();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        true
+    }
+
     /// Opens the platform media picker and imports every selected file through
     /// the real media-admission kernel request. Probing and archival stay on
     /// the background executor; files are admitted serially because each
     /// request is pinned to the publication current when it was prepared.
     #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
     pub(crate) fn compile_pick_media(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.session.is_none() || self.published.is_none() {
+        let Some(session) = self.session.clone() else {
+            return false;
+        };
+        if self.published.is_none() {
             return false;
         }
+        let project = session.project.clone();
         let chosen = {
             let mut platform = crate::platform::linux::io(cx);
             crate::platform::PlatformIo::pick(
                 &mut platform,
                 &crate::seams::window::WindowRef::new(self.window_key),
-                crate::platform::PickKind::Media {
+                crate::platform::PickKind::Files {
                     extensions: pm_builtins::media_import::extensions()
                         .into_iter()
                         .map(str::to_owned)
                         .collect(),
+                    multiple: true,
+                    folders: false,
                 },
             )
         };
@@ -7118,7 +7174,7 @@ impl Controller {
             };
             let _ = this.update(cx, |controller, cx| match result {
                 Ok(Some(paths)) if !paths.is_empty() => {
-                    controller.compile_import_media_paths(paths, cx);
+                    controller.compile_import_media_paths(project, paths, cx);
                 }
                 Ok(_) => {}
                 Err(error) => {
@@ -7138,6 +7194,7 @@ impl Controller {
     #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
     pub(crate) fn compile_import_media_paths(
         &mut self,
+        project: String,
         paths: Vec<PathBuf>,
         cx: &mut Context<Self>,
     ) {
@@ -7148,18 +7205,17 @@ impl Controller {
             for path in paths {
                 let prepared = this
                     .update(cx, |controller, _| {
-                        let project = controller.session.as_ref()?.project.clone();
+                        if controller.session.as_ref().map(|s| s.project.as_str())
+                            != Some(project.as_str())
+                        {
+                            return None;
+                        }
                         let published = controller.published.clone()?;
-                        Some((
-                            project,
-                            controller.profile.clone(),
-                            published,
-                            controller.time(),
-                        ))
+                        Some((controller.profile.clone(), published, controller.time()))
                     })
                     .ok()
                     .flatten();
-                let Some((project, profile, published, time)) = prepared else {
+                let Some((profile, published, time)) = prepared else {
                     return;
                 };
                 let probe_path = path.clone();
@@ -7391,31 +7447,6 @@ impl Controller {
         cx.notify();
     }
 
-    /// Adds one ordinary layer through the same kernel transaction shape as
-    /// the product controller, selecting the layer in the same history step.
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
-    pub(crate) fn compile_add_layer(&mut self, kind: &str, cx: &mut Context<Self>) -> bool {
-        let Some(published) = self.published.clone() else {
-            return false;
-        };
-        let (layer, command) =
-            crate::linux::project::add_layer(kind, None, self.time(), None, Default::default());
-        let request = Request::new(
-            Caller::native(),
-            Call::TransactWithSelection {
-                label: Some("Add Layer".into()),
-                body: WriteBody::Commands(vec![command]),
-                expected_revision: Some(published.revision()),
-                selection: SelectionCall::Layers {
-                    ids: vec![layer],
-                    add: false,
-                },
-            },
-        )
-        .with_document(published.snapshot.doc_id);
-        self.compile_kernel_request(request, cx)
-    }
-
     /// Runs one shared layer-command plan without borrowing GPUI across the
     /// pure planning work. The kernel receives the resulting ordinary document
     /// call; there is no compile-shell document mutation outside that path.
@@ -7426,9 +7457,14 @@ impl Controller {
         args: &[serde_json::Value],
         cx: &mut Context<Self>,
     ) -> bool {
+        let Some(session) = self.session.clone() else {
+            return false;
+        };
         let Some(published) = self.published.clone() else {
             return false;
         };
+        let project = session.project.clone();
+        let document = published.snapshot.doc_id;
         let (name, args, time) = (name.to_owned(), args.to_vec(), self.time());
         let expected_revision = published.revision();
         cx.spawn(async move |this, cx| {
@@ -7443,24 +7479,34 @@ impl Controller {
                     (plan, reason)
                 })
                 .await;
-            let _ = this.update(cx, |controller, cx| match plan {
-                Some(plan) => {
-                    if let Some(call) =
-                        crate::layer_commands::transaction(&plan, Some(expected_revision))
-                    {
-                        controller.compile_kernel_call(call, cx);
-                    } else if let Some(ids) = plan.select {
-                        let call: Call = SelectionCall::User(Box::new(SelectionCall::Layers {
-                            ids,
-                            add: false,
-                        }))
-                        .into();
-                        controller.compile_kernel_call(call, cx);
-                    }
+            let _ = this.update(cx, |controller, cx| {
+                if controller.session.as_ref().map(|s| s.project.as_str()) != Some(project.as_str())
+                {
+                    return;
                 }
-                None => {
-                    controller.message = reason.unwrap_or("Nothing to change").into();
-                    cx.notify();
+                match plan {
+                    Some(plan) => {
+                        if let Some(call) =
+                            crate::layer_commands::transaction(&plan, Some(expected_revision))
+                        {
+                            let request =
+                                Request::new(Caller::native(), call).with_document(document);
+                            controller.compile_kernel_request(request, cx);
+                        } else if let Some(ids) = plan.select {
+                            let call: Call = SelectionCall::User(Box::new(SelectionCall::Layers {
+                                ids,
+                                add: false,
+                            }))
+                            .into();
+                            let request =
+                                Request::new(Caller::native(), call).with_document(document);
+                            controller.compile_kernel_request(request, cx);
+                        }
+                    }
+                    None => {
+                        controller.message = reason.unwrap_or("Nothing to change").into();
+                        cx.notify();
+                    }
                 }
             });
         })
@@ -7536,11 +7582,10 @@ impl Controller {
             return true;
         }
         if name == "delete"
-            && self
-                .builtins
-                .timeline
-                .as_ref()
-                .is_some_and(|timeline| timeline.read(cx).model().transition.is_some())
+            && self.builtins.timeline.as_ref().is_some_and(|timeline| {
+                let timeline = timeline.read(cx);
+                timeline.model().transition.is_some() || timeline.has_transition_selection()
+            })
         {
             let Some(timeline) = self.builtins.timeline.clone() else {
                 return false;
@@ -7590,6 +7635,10 @@ impl Controller {
             }
             Some(Route::Copy { .. }) | Some(Route::Paste) => return false,
             None => {}
+        }
+        if let Some(project) = name.strip_prefix("openRecentProject:") {
+            self.replace_project(crate::entry::Pending::Library(project.to_owned()), cx);
+            return true;
         }
         match name {
             "home" | "projects" if self.home_shown() && self.session.is_some() => {
@@ -7667,11 +7716,21 @@ impl Controller {
                 self.tick_builtins(cx);
                 return true;
             }
-            "newSolid" => {
-                return self.compile_add_layer("solid", cx);
+            "newProject" => {
+                if self.session.is_some() || self.opening {
+                    self.message = "Close this project before opening another here.".into();
+                    cx.notify();
+                } else {
+                    self.compile_open_in_window(
+                        pm_kernel::new_id("app"),
+                        pm_kernel::session::SessionSource::New(crate::linux::project::new_project()),
+                        cx,
+                    );
+                }
+                return true;
             }
-            "newShape" => {
-                return self.compile_add_layer("shape", cx);
+            "open" => {
+                return self.compile_pick_project(cx);
             }
             "save" => {
                 return match self.compile_save() {
@@ -7687,6 +7746,16 @@ impl Controller {
                 return self.compile_pick_media(cx);
             }
             "quit" => {
+                if self.session.is_none() {
+                    return false;
+                }
+                self.compile_defer_close(crate::lifecycle::Intent::Quit, cx);
+                return true;
+            }
+            name if name == pm_shell::menu::QUIT_ACTION => {
+                if self.session.is_none() {
+                    return false;
+                }
                 self.compile_defer_close(crate::lifecycle::Intent::Quit, cx);
                 return true;
             }
@@ -7694,6 +7763,37 @@ impl Controller {
                 if self.session.is_some() {
                     self.compile_defer_close(crate::lifecycle::Intent::Project, cx);
                 }
+                return true;
+            }
+            "closeTab" => {
+                match close_tab_target(
+                    self.pages.shown.is_some(),
+                    self.session.is_some(),
+                    pm_shell::tabs_mode(),
+                    crate::entry::editors(cx).len(),
+                ) {
+                    CloseTab::Page => {
+                        if let Some(id) = self.pages.shown.clone() {
+                            self.close_tab_page(&id, cx);
+                        }
+                    }
+                    CloseTab::Project => {
+                        self.compile_defer_close(crate::lifecycle::Intent::Project, cx);
+                    }
+                    CloseTab::Window => {
+                        if self.session.is_none() {
+                            return false;
+                        }
+                        self.compile_defer_close(crate::lifecycle::Intent::Window, cx);
+                    }
+                }
+                return true;
+            }
+            "closeWindow" => {
+                if self.session.is_none() {
+                    return false;
+                }
+                self.compile_defer_close(crate::lifecycle::Intent::Window, cx);
                 return true;
             }
             "undo" | "contextUndo" if self.history_allows(true) => {

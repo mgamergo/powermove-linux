@@ -6280,6 +6280,10 @@ impl TimelineSurface {
         }
         true
     }
+    pub(crate) fn has_transition_selection(&self) -> bool {
+        self.transition_selected.is_some()
+    }
+
     pub(crate) fn set_transition_selection(
         &mut self,
         target: Option<(String, String)>,

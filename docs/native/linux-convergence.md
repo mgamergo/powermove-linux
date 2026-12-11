@@ -859,19 +859,19 @@ Common verification gates replace two entries that do not prove this contract on
 
 | Parity row | C27a status |
 |---|---|
-| Open new project | Pass |
+| Open new project | Fixed here: `newProject` command dispatch now opens a new project through the real controller |
 | Open from library | Pass |
-| Open file project | Pass |
+| Open file project | Fixed here: `open` command dispatch now uses the platform project picker and the controller replacement/open path |
 | Edit a layer: add, move, delete, undo and redo | Fixed here: ordinary layer creation and selection-based layer commands now route through controller-owned kernel transactions |
 | Timeline edit: trim, split and move | Fixed here: selection-based trim/split/move commands now route through controller-owned kernel transactions instead of depending on the timeline surface's asynchronous client |
-| Import image and video media | Fixed here: the import command now opens the platform picker and admits selected media serially; picker replies are drained on the GPUI scheduler rather than awaited from a foreign-thread-fed channel |
+| Import image and video media | Fixed here: the import command now opens a file-only platform picker and admits selected media serially in the project that opened the picker; picker replies are drained on the GPUI scheduler rather than awaited from a foreign-thread-fed channel |
 | Captions: add | Gap: the real controller has no Linux captions host or caption command routing; `Controller.captions` is a unit stub |
 | Captions: import SRT | Gap: the real controller has no Linux captions host, caption picker or SRT import routing |
 | Export immediate | Gap: export panel mounting, `export.begin` platform answers and the export coordinator are macOS-only or stubs in the compile closure |
 | Export queued | Gap: queued export requires the export panel queue runtime and export coordinator, neither owned by the Linux compile closure yet |
 | CLI export where applicable | Pass: the CLI export seam is controller-independent in the compile closure |
-| Close with save, don't save and cancel | Fixed here: `closeProject` now routes into the real controller close-intent path, and Save, Don't Save and Cancel all pass through command dispatch |
-| Quit with a blocked close | Fixed here: the quit command now enters the real controller close-intent path and a Cancel answer keeps the session open; coordinated application quit after the last close remains outside the compile closure |
+| Close with save, don't save and cancel | Fixed here: `closeProject` and the menu's `closeTab` now route into the real controller close-intent path, and Save, Don't Save and Cancel all pass through command dispatch |
+| Quit with a blocked close | Fixed here: `quit` and the menu's `pmQuit:` action now enter the real controller close-intent path and a Cancel answer keeps the session open; coordinated application quit after the last close remains outside the compile closure |
 | Second-instance handoff | Gap: second-instance handoff and opening another editor window are outside the Linux compile closure; `linux_compile::entry::open_in_new_window` only records a refusal |
 
 ### C28 — GPU media/caching/scopes sequence (M5, M3, M4, M10, M6)
