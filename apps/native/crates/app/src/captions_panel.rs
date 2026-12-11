@@ -30,7 +30,9 @@ use pm_kernel::commands::captions::{
     target_os = "macos",
     all(target_os = "linux", feature = "linux-compile-shell")
 ))]
-use pm_kernel::{Call, Caller, Reply, Request, SelectionCall, WriteBody};
+use pm_kernel::{Call, Caller, Request, SelectionCall, WriteBody};
+#[cfg(target_os = "macos")]
+use pm_kernel::Reply;
 use pm_services::surfaces::captions::{self as backing, Layer};
 #[cfg(any(
     target_os = "macos",
