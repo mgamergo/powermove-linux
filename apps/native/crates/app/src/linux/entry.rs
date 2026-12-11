@@ -103,6 +103,9 @@ fn mcp_server_worker(
 
 pub fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "--engine-job") {
+        return pm_engine_service::jobs::run_child();
+    }
     #[cfg(debug_assertions)]
     if args.len() == 1 && args[0] == "--acceptance-keyboard" {
         return super::acceptance::run();
@@ -193,6 +196,7 @@ pub fn run() -> Result<()> {
             .spawn(move || mcp_server_worker(attachment, server_profile, tools, server_out))
             .context("Could not start the MCP server worker")?;
     }
+    pm_shell::input::on_input(pm_engine_service::jobs::note_input);
     let audio = audio::Audio::new()?;
     let mut instance_receive = None;
     if shared_workspace {
@@ -235,6 +239,8 @@ pub fn run() -> Result<()> {
         let fonts = fonts.render();
         let error_out = window_error.clone();
         move |cx: &mut App| {
+            cx.observe_keystrokes(|_, _, _| pm_engine_service::jobs::note_input())
+                .detach();
             cx.set_gpu_requirements(Box::new(engine::preview_device_requirements()));
             super::agent_clients::init(profile.clone(), cx);
             crate::error_log::persist(&profile, cx);

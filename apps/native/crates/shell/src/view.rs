@@ -3906,6 +3906,7 @@ impl Editor {
             div()
                 .id("editor")
                 .on_scroll_wheel(cx.listener(|this, e: &ScrollWheelEvent, window, cx| {
+                    crate::input::noted();
                     this.dock_wheel(e, window, cx)
                 }))
                 .role(Role::Group)
