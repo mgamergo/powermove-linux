@@ -1786,6 +1786,7 @@ impl Controller {
                 .set_background(pro_media.preferences().background());
         }
         let pro_events = pro_media.event_receiver.clone();
+        #[cfg(target_os = "macos")]
         cx.spawn(async move |this, cx| {
             while let Ok(first) = pro_events.recv().await {
                 let mut renditions = matches!(first, crate::pro_media::Event::Renditions);
@@ -1797,6 +1798,38 @@ impl Controller {
                     .is_err()
                 {
                     break;
+                }
+            }
+        })
+        .detach();
+        // The pro-media IO thread must never wake a foreground GPUI task
+        // directly, so Linux drains its events on a timer instead.
+        #[cfg(target_os = "linux")]
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(100))
+                    .await;
+                let mut changed = None;
+                loop {
+                    match pro_events.try_recv() {
+                        Ok(e) => {
+                            let renditions = matches!(e, crate::pro_media::Event::Renditions);
+                            changed = Some(changed.unwrap_or(false) | renditions);
+                        }
+                        Err(async_channel::TryRecvError::Empty) => break,
+                        Err(async_channel::TryRecvError::Closed) => return,
+                    }
+                }
+                if let Some(renditions) = changed
+                    && this
+                        .update(cx, |v, cx| v.pro_media_changed(renditions, cx))
+                        .is_err()
+                {
+                    return;
+                }
+                if this.upgrade().is_none() {
+                    return;
                 }
             }
         })
