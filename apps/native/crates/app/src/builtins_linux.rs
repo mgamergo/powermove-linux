@@ -1031,13 +1031,15 @@ impl Controller {
                 "export.queue.finder" => {
                     let id = request.input["id"].as_u64().unwrap_or(0);
                     let store = crate::render_queue::store(&self.profile);
-                    let _ = std::thread::spawn(move || {
-                        if let Ok(Some(path)) =
-                            pollster::block_on(store.run(move |queue| Ok(queue.completed_path(id))))
-                        {
-                            crate::platform::reveal(&path);
-                        }
-                    });
+                    cx.background_executor()
+                        .spawn(async move {
+                            if let Ok(Some(path)) = pollster::block_on(
+                                store.run(move |queue| Ok(queue.completed_path(id))),
+                            ) {
+                                crate::platform::reveal(&path);
+                            }
+                        })
+                        .detach();
                     Ok(Value::Null)
                 }
                 operation => Err(format!("Native service unavailable: {operation}")),
