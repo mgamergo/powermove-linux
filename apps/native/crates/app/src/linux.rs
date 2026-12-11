@@ -1011,13 +1011,16 @@ impl Editor {
         let sheet_host = sheet::LinuxSheetHost::new(pm_shell::scale().clone(), cx);
         let alert_host =
             alert::LinuxAlertHost::new(sheet_host.modal(), pm_shell::scale().clone(), cx);
-        let viewer_activity = pm_engine_service::ExportActivity::default();
+        let viewer_activity = render_cache::activity();
         let pro_media = Arc::new(crate::pro_media::ProMedia::new(
             profile.clone(),
             crate::pro_media::media_objects_dir(&profile),
             viewer_activity.flag(),
         ));
         pro_media.refresh_usage();
+        render_cache::sync_storage(&pro_media);
+        render_cache::sync_background(&pro_media);
+        render_cache::serve_background();
         let pro_events = pro_media.event_receiver.clone();
         // GPUI's deterministic test scheduler cannot be woken from the
         // service's file thread; tests drive `pro_media_changed` explicitly.
@@ -2334,6 +2337,9 @@ impl Editor {
                     editor.busy = false;
                     match result {
                         Ok(project::CloseOutcome::Closed) => {
+                            if let Some(published) = &editor.published {
+                                render_cache::forget_document(published.snapshot.doc_id);
+                            }
                             editor.close_popout(true, cx);
                             cx.defer(routing::persist_windows);
                             if intent == CloseIntent::Project {
@@ -3689,6 +3695,7 @@ impl Editor {
             .ok()
             .map(|mut host| {
                 host.share_activity(self.viewer_activity.clone());
+                host.share_render_cache(render_cache::disk());
                 Arc::new(host)
             });
         }
