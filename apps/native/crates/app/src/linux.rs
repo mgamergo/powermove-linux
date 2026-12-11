@@ -3616,7 +3616,7 @@ impl Editor {
             self.publish_pro_media_catalog();
             self.request_preview(cx);
         }
-        self.publish_panels();
+        self.refresh_settings_facts(cx);
         cx.notify();
     }
 

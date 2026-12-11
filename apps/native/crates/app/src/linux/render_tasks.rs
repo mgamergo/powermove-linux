@@ -24,7 +24,7 @@ pub(crate) fn cancel(id: u64) -> bool {
 }
 
 /// Follow one render fill as a cancellable Background Tasks row.
-pub(crate) fn follow(disk: DiskFrames, project: String, title: String, total: u64) {
+pub(crate) fn follow(disk: DiskFrames, project: String, title: String, total: u64, fill_id: u64) {
     let ticket = {
         let mut tasks = tasks().lock().unwrap();
         tasks
@@ -51,7 +51,7 @@ pub(crate) fn follow(disk: DiskFrames, project: String, title: String, total: u6
                 let state = tasks().lock().unwrap().worker_state(ticket);
                 match state {
                     Ok(TaskState::CancelRequested | TaskState::PauseRequested) => {
-                        disk.cancel_fill();
+                        disk.cancel_fill_serial(fill_id);
                         let _ = tasks().lock().unwrap().settle_control(ticket);
                         return;
                     }
@@ -59,6 +59,17 @@ pub(crate) fn follow(disk: DiskFrames, project: String, title: String, total: u6
                     _ => return,
                 }
                 let bars = disk.bars();
+                if bars.fill != fill_id {
+                    let _ = tasks().lock().unwrap().finish(
+                        ticket,
+                        Err(TaskFailure {
+                            code: TaskFailureCode::Unknown,
+                            diagnostic: "The render ended before its final state was observed"
+                                .into(),
+                        }),
+                    );
+                    return;
+                }
                 let mut tasks = tasks().lock().unwrap();
                 let _ = tasks.progress(ticket, bars.done.min(total), total);
                 if bars.running {

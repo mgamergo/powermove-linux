@@ -1753,7 +1753,17 @@ impl TimelineSurface {
         #[cfg(target_os = "macos")]
         let bars = crate::render_frames::bars(self.model.index.comp_id.as_deref());
         #[cfg(target_os = "linux")]
-        let bars = crate::linux::render_cache::bars(self.model.index.comp_id.as_deref());
+        let bars = self
+            .kernel
+            .published(&self.project)
+            .map(|published| {
+                let composition = published.snapshot.render_comp();
+                crate::linux::render_cache::bars(
+                    published.snapshot.doc_id,
+                    Some(composition.as_str()),
+                )
+            })
+            .unwrap_or_default();
         let seen = self.drawn_bars(&bars) != self.drawn_bars(&scene.bars);
         let mut next = Scene::clone(scene);
         next.bars = bars;
@@ -7356,7 +7366,9 @@ fn build_with(
     #[cfg(target_os = "linux")]
     let scene = {
         let mut scene = scene;
-        scene.bars = crate::linux::render_cache::bars(model.index.comp_id.as_deref());
+        let composition = published.snapshot.render_comp();
+        scene.bars =
+            crate::linux::render_cache::bars(published.snapshot.doc_id, Some(composition.as_str()));
         scene
     };
     let graph = build_graph(&model, &published, tokens);

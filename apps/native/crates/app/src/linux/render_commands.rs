@@ -118,6 +118,12 @@ impl Editor {
         })
     }
 
+    /// The open document and composition a cache command may act on.
+    fn render_scope(&self) -> Option<(u64, String)> {
+        let published = self.published.as_ref()?;
+        Some((published.snapshot.doc_id, published.snapshot.render_comp()))
+    }
+
     /// The viewer has drawn a settled frame of what `asked` names, as this
     /// window's document revision and resource pins are now.
     fn render_observed(&self, asked: &Asked) -> bool {
@@ -228,20 +234,21 @@ impl Editor {
                 comp: &asked.composition,
                 definitions: &resources.definitions,
             };
-            let queued = fill.start_fill_of(of, from, to, &executable, activity, |_session| {})?;
+            let (queued, fill_id) =
+                fill.start_fill_of_tracked(of, from, to, &executable, activity, |_session| {})?;
             if queued > 0 {
-                render_tasks::follow(fill, published.project.clone(), title, queued);
+                render_tasks::follow(fill, published.project.clone(), title, queued, fill_id);
             }
-            Ok::<u64, String>(queued)
+            Ok::<(u64, u64), String>((queued, fill_id))
         });
         cx.spawn(async move |this, cx| {
             let queued = match started.await {
-                Ok(0) => Err("Already rendered".to_owned()),
-                Ok(n) => Ok(n),
+                Ok((0, _)) => Err("Already rendered".to_owned()),
+                Ok(started) => Ok(started),
                 Err(e) => Err(e),
             };
-            let total = match queued {
-                Ok(total) => total,
+            let (total, fill_id) = match queued {
+                Ok(started) => started,
                 Err(message) => {
                     let _ = this.update(cx, |editor, cx| {
                         editor.message(message, cx);
@@ -252,7 +259,8 @@ impl Editor {
             let mut shown = String::new();
             loop {
                 let bars = disk.bars();
-                let next = if bars.running {
+                let ours_running = bars.running && bars.fill == fill_id;
+                let next = if ours_running {
                     format!("Rendering {} of {total} frames", bars.done.min(total))
                 } else {
                     String::new()
@@ -266,7 +274,7 @@ impl Editor {
                         ours
                     })
                     .unwrap_or(false);
-                if !ours || !bars.running {
+                if !ours || !ours_running {
                     return;
                 }
                 shown = next;
@@ -283,10 +291,14 @@ impl Editor {
             self.message("Nothing to keep", cx);
             return;
         };
+        let Some((doc_id, composition)) = self.render_scope() else {
+            self.message("Nothing to keep", cx);
+            return;
+        };
         let disk = render_cache::disk();
         let done = cx
             .background_executor()
-            .spawn(async move { disk.keep_range(from, to, true) });
+            .spawn(async move { disk.keep_range_for(doc_id, &composition, from, to, true) });
         cx.spawn(async move |this, cx| {
             let message = match done.await {
                 Ok(kept) => keep_message(kept),
@@ -300,9 +312,17 @@ impl Editor {
     }
 
     pub(super) fn delete_rendered(&mut self, cx: &mut Context<Self>) {
-        let done = cx
-            .background_executor()
-            .spawn(async move { render_cache::delete_all() });
+        let Some((doc_id, composition)) = self.render_scope() else {
+            self.message("No rendered frames", cx);
+            return;
+        };
+        let pro_media = self.pro_media.clone();
+        let done = cx.background_executor().spawn(async move {
+            let disk = render_cache::disk();
+            let deleted = disk.delete_rendered_for(doc_id, &composition);
+            pro_media.refresh_usage();
+            deleted
+        });
         cx.spawn(async move |this, cx| {
             let message = match done.await {
                 Ok(0) => "No rendered frames".to_owned(),

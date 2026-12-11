@@ -47,6 +47,19 @@ impl ActiveExport {
 
 static ACTIVE_EXPORTS: OnceLock<std::sync::Mutex<std::collections::HashMap<u64, Arc<AtomicBool>>>> =
     OnceLock::new();
+static RUNNING_EXPORTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct RunningExport;
+impl Drop for RunningExport {
+    fn drop(&mut self) {
+        RUNNING_EXPORTS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// A foreground export is preparing, rendering or encoding in this process.
+pub(crate) fn exports_running() -> bool {
+    RUNNING_EXPORTS.load(Ordering::Acquire) != 0
+}
 
 fn active_exports() -> &'static std::sync::Mutex<std::collections::HashMap<u64, Arc<AtomicBool>>> {
     ACTIVE_EXPORTS.get_or_init(Default::default)
@@ -768,7 +781,10 @@ fn portable_staged_with_options(
     // The untitled store has no envelope, so a portable copy would lose the
     // source project's inert extension records without this.
     if !snapshot.extension_bundle.is_empty() {
-        let manifest = snapshot.extension_bundle.get("extensions/manifest").cloned();
+        let manifest = snapshot
+            .extension_bundle
+            .get("extensions/manifest")
+            .cloned();
         let files = snapshot.extension_bundle.get("extensions/files").cloned();
         plan.set_export_extension_bundle(manifest, files);
     }
@@ -1308,7 +1324,10 @@ impl Editor {
         let fonts = self.fonts.sibling();
         let profile = self.profile.clone();
         let queue_runtime = self.panels.queue_runtime.clone();
+        RUNNING_EXPORTS.fetch_add(1, Ordering::AcqRel);
+        let running = RunningExport;
         cx.spawn(async move |editor, cx| {
+            let running = running;
             let store = crate::render_queue::store(&profile);
             let mut queue_id = frozen.queue;
             if queue_id.is_none() {
@@ -1385,6 +1404,7 @@ impl Editor {
                 })
             });
             let result = work.await;
+            drop(running);
             if let Some(id) = queue_id {
                 forget_active_export(id);
             }
@@ -1578,7 +1598,10 @@ mod tests {
     }
 
     fn captured_c24_queue_record() -> Value {
-        serde_json::from_str(include_str!("../fixtures/c24-linux-queue/record-renderable.json")).unwrap()
+        serde_json::from_str(include_str!(
+            "../fixtures/c24-linux-queue/record-renderable.json"
+        ))
+        .unwrap()
     }
 
     fn captured_c24_template() -> (pm_kernel::KernelActor, Arc<Published>) {
@@ -1599,9 +1622,11 @@ mod tests {
     fn materialize_captured_c24_pin(record: &mut Value, directory: &Path) -> PathBuf {
         let path = directory.join("pinned-image-0");
         std::fs::copy(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixtures/c24-linux-queue/pinned-image-0"),
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src/fixtures/c24-linux-queue/pinned-image-0"),
             &path,
-        ).unwrap();
+        )
+        .unwrap();
         record["media"][0]["source"]["path"]["bytes"] = json!(path.as_os_str().as_bytes());
         record["media"][0]["source"]["path"]["display"] = json!(path.to_string_lossy());
         path
@@ -1618,8 +1643,8 @@ mod tests {
         let mut render = frozen;
         render.destination = output.path().join("c24-exact.mp4");
         let fonts = pm_render::text::host::RenderFonts::new(pm_text::host::FontBroker::new());
-        let error = run_frozen_export(&render, fonts, &AtomicBool::new(false), &mut |_| {})
-            .unwrap_err();
+        let error =
+            run_frozen_export(&render, fonts, &AtomicBool::new(false), &mut |_| {}).unwrap_err();
         assert_eq!(error, "Work area is not set");
     }
 
