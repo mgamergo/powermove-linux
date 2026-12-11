@@ -309,13 +309,13 @@ impl Controller {
                 comp: &asked.composition,
                 definitions: &resources.definitions,
             };
-            let queued = fill.start_fill_of(of, from, to, &exe, activity, |session| {
+            let (queued, serial) = fill.start_fill_of_tracked(of, from, to, &exe, activity, |session| {
                 if let Some(overrides) = overrides {
                     overrides.pin(session, &p, false);
                 }
             })?;
             if queued > 0 {
-                follow(fill, tasks, p.project.clone(), title, queued);
+                follow(fill, tasks, p.project.clone(), title, queued, serial);
             }
             Ok::<u64, String>(queued)
         });
@@ -372,11 +372,16 @@ impl Controller {
         let Some((from, to)) = self.render_range() else {
             return;
         };
+        let Some(p) = self.published.clone() else {
+            return;
+        };
+        let (doc_id, composition) = (p.snapshot.doc_id, p.snapshot.render_comp().to_string());
         let disk = self.engine.render_cache();
-        // Disk work: off the main thread.
+        // Disk work: off the main thread. The range belongs to this window's
+        // composition: another editor's frames are never theirs to keep.
         let done = cx
             .background_executor()
-            .spawn(async move { disk.keep_range(from, to, true) });
+            .spawn(async move { disk.keep_range_for(doc_id, &composition, from, to, true) });
         cx.spawn(async move |this, cx| {
             let message = match done.await {
                 Ok(kept) => keep_message(kept),
@@ -391,10 +396,15 @@ impl Controller {
     }
 
     pub(crate) fn delete_rendered(&mut self, cx: &mut Context<Self>) {
+        let Some(p) = self.published.clone() else {
+            return;
+        };
+        let (doc_id, composition) = (p.snapshot.doc_id, p.snapshot.render_comp().to_string());
         let disk = self.engine.render_cache();
+        // Another editor's rendered frames are never this window's to delete.
         let done = cx
             .background_executor()
-            .spawn(async move { disk.delete_all() });
+            .spawn(async move { disk.delete_rendered_for(doc_id, &composition) });
         cx.spawn(async move |this, cx| {
             let message = match done.await {
                 Ok(0) => "No rendered frames".to_owned(),
@@ -436,6 +446,7 @@ fn follow(
     project: String,
     title: String,
     total: u64,
+    serial: u64,
 ) {
     use pm_promedia::tasks::{TaskFailure, TaskFailureCode};
     let ticket = {
@@ -464,7 +475,7 @@ fn follow(
                 let state = tasks.lock().unwrap().worker_state(ticket);
                 match state {
                     Ok(TaskState::CancelRequested | TaskState::PauseRequested) => {
-                        disk.cancel_fill();
+                        disk.cancel_fill_serial(serial);
                         let _ = tasks.lock().unwrap().settle_control(ticket);
                         return;
                     }
@@ -472,6 +483,19 @@ fn follow(
                     _ => return,
                 }
                 let bars = disk.bars();
+                if bars.fill != serial {
+                    // A newer fill owns the cache now: this row never reports
+                    // or cancels another render's frames.
+                    let _ = tasks.lock().unwrap().finish(
+                        ticket,
+                        Err(TaskFailure {
+                            code: TaskFailureCode::Unknown,
+                            diagnostic: "The render ended before its final state was observed"
+                                .into(),
+                        }),
+                    );
+                    return;
+                }
                 let mut tasks = tasks.lock().unwrap();
                 let _ = tasks.progress(ticket, bars.done.min(total), total);
                 if bars.running {
