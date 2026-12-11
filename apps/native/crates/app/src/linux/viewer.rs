@@ -1496,13 +1496,16 @@ impl Editor {
                 },
                 cx,
             ),
-            ViewerAction::RenderSelection
-            | ViewerAction::KeepRendered
-            | ViewerAction::DeleteRendered => {
-                self.message(
-                    "Viewer render-cache controls are not available on Linux yet.",
-                    cx,
-                );
+            ViewerAction::RenderSelection => {
+                self.render_selection(cx);
+                true
+            }
+            ViewerAction::KeepRendered => {
+                self.keep_rendered(cx);
+                true
+            }
+            ViewerAction::DeleteRendered => {
+                self.delete_rendered(cx);
                 true
             }
             ViewerAction::Interpret(_)

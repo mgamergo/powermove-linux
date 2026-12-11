@@ -25,6 +25,8 @@ mod popout;
 pub(crate) mod project;
 mod recovery_prompt;
 pub(crate) mod render_cache;
+mod render_commands;
+pub(crate) mod render_tasks;
 mod routing;
 mod session_store;
 mod settings;
@@ -371,6 +373,7 @@ struct Editor {
     viewer_runtime: Option<Arc<dyn ViewerRuntime>>,
     viewer_runtime_key: Option<(u64, String, u64, i64, i64, u64)>,
     resource_feed: ResourceFeed,
+    render_wait: u64,
     picture: Option<Arc<wgpu::Texture>>,
     preview_error: Option<String>,
     extension_preview_notice: Option<String>,
@@ -1077,6 +1080,7 @@ impl Editor {
             viewer_runtime: None,
             viewer_runtime_key: None,
             resource_feed: ResourceFeed::default(),
+            render_wait: 0,
             picture: None,
             preview_error: None,
             extension_preview_notice: None,
@@ -5345,6 +5349,12 @@ impl Editor {
         if command.starts_with("openRecentProject:") {
             return self.ready && !self.busy;
         }
+        if matches!(
+            command,
+            "viewer.renderSelection" | "viewer.keepRendered" | "viewer.deleteRendered"
+        ) {
+            return self.published.is_some() && !self.busy;
+        }
         if self.viewer_available(command) || self.timeline_available(command) {
             return true;
         }
@@ -8411,9 +8421,64 @@ mod tests {
                 assert!(editor.checked_commands(cx).contains("viewer.toggleProxies"));
                 assert!(editor.viewer_command("viewer.renderSelection", &[], false, cx));
                 assert!(
-                    editor
+                    !editor
                         .status
                         .contains("render-cache controls are not available")
+                );
+            });
+        });
+        fixture.actor.shutdown();
+    }
+
+    /// View ▸ Render Selection, Keep Rendered and Delete Rendered Frames use
+    /// the Linux viewer-command path rather than a missing macOS menu action.
+    /// With no settled viewer frame their truthful states are "waiting" or
+    /// "nothing rendered", never the old unsupported-platform message.
+    #[gpui::test]
+    fn linux_render_cache_commands_dispatch(cx: &mut gpui::TestAppContext) {
+        let fixture = opened_editor(cx);
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                assert!(editor.command_available("viewer.renderSelection", cx));
+                assert!(editor.command_available("viewer.keepRendered", cx));
+                assert!(editor.command_available("viewer.deleteRendered", cx));
+                assert!(editor.viewer_command("viewer.keepRendered", &[], false, cx));
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                assert!(
+                    editor.status.contains("Render the selection first")
+                        || editor.status.contains("Couldn't keep"),
+                    "unexpected Keep Rendered status: {}",
+                    editor.status
+                );
+                assert!(editor.viewer_command("viewer.deleteRendered", &[], false, cx));
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, cx| {
+                assert!(
+                    editor.status.contains("No rendered frames")
+                        || editor.status.contains("Couldn't delete"),
+                    "unexpected Delete Rendered status: {}",
+                    editor.status
+                );
+                assert!(editor.viewer_command("viewer.renderSelection", &[], false, cx));
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            fixture.editor.update(cx, |editor, _cx| {
+                assert!(
+                    editor.status.contains("Reading the composition to render")
+                        || editor
+                            .status
+                            .contains("Render Selection starts once resources have loaded"),
+                    "unexpected Render Selection status: {}",
+                    editor.status
                 );
             });
         });
