@@ -122,16 +122,98 @@ struct Present {
     pipelines: std::collections::HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
 }
 
-/// Pipelines and acceleration structures for hardware ray tracing.
+/// Hardware ray-tracing shader objects and acceleration structures. Compute
+/// pipelines are created on first use: compiling all of these large ray-query
+/// entry points eagerly can take minutes in the Linux Vulkan shader compiler,
+/// including in renders that never use Live reservoirs or caustic photons.
 struct Rt {
-    aovs: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
-    trace: wgpu::ComputePipeline,
-    resampled: wgpu::ComputePipeline,
-    photons: wgpu::ComputePipeline,
+    module: wgpu::ShaderModule,
+    pipeline_layout: wgpu::PipelineLayout,
+    trace: Option<wgpu::ComputePipeline>,
+    photons: Option<wgpu::ComputePipeline>,
+    resampled_module: wgpu::ShaderModule,
+    resampled_layout: wgpu::PipelineLayout,
+    resampled: Option<wgpu::ComputePipeline>,
+    aov_module: wgpu::ShaderModule,
+    aov_layout: wgpu::PipelineLayout,
+    aovs: Option<wgpu::ComputePipeline>,
     group: Option<wgpu::BindGroup>,
     tlas: Option<wgpu::Tlas>,
     blas: Vec<wgpu::Blas>,
+}
+
+fn compute_pipeline(
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
+    entry: &str,
+) -> wgpu::ComputePipeline {
+    let cache = pm_gpu::pipeline_cache::for_device(device);
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(entry),
+        layout: Some(layout),
+        module,
+        entry_point: Some(entry),
+        compilation_options: Default::default(),
+        cache: cache.as_ref(),
+    })
+}
+
+impl Rt {
+    fn ensure_trace(&mut self, device: &wgpu::Device) {
+        if self.trace.is_none() {
+            self.trace = Some(compute_pipeline(
+                device,
+                &self.module,
+                &self.pipeline_layout,
+                "main",
+            ));
+        }
+    }
+    fn ensure_photons(&mut self, device: &wgpu::Device) {
+        if self.photons.is_none() {
+            self.photons = Some(compute_pipeline(
+                device,
+                &self.module,
+                &self.pipeline_layout,
+                "photons",
+            ));
+        }
+    }
+    fn ensure_resampled(&mut self, device: &wgpu::Device) {
+        if self.resampled.is_none() {
+            self.resampled = Some(compute_pipeline(
+                device,
+                &self.resampled_module,
+                &self.resampled_layout,
+                "main",
+            ));
+        }
+    }
+    fn ensure_aovs(&mut self, device: &wgpu::Device) {
+        if self.aovs.is_none() {
+            self.aovs = Some(compute_pipeline(
+                device,
+                &self.aov_module,
+                &self.aov_layout,
+                "aovs",
+            ));
+        }
+    }
+}
+
+/// Whether Studio uses hardware ray queries by default. They remain optional:
+/// the portable BVH tracer is the same renderer's correctness path. On Linux,
+/// NVIDIA's Vulkan compiler is pathologically slow for these large ray-query
+/// shaders (the RT pipeline family measured about a minute and nearly 2 GB
+/// before finishing; the Live reservoir variant did not finish within three
+/// minutes), so ray queries are opt-in with STUDIO_RT=1 there.
+pub fn hardware_rt_enabled() -> bool {
+    if std::env::var_os("STUDIO_NO_RT").is_some() {
+        return false;
+    }
+    !cfg!(target_os = "linux") || std::env::var("STUDIO_RT").is_ok_and(|v| v != "0")
 }
 
 /// Guide images for the Final denoiser (aov.wgsl), bound as group 1 here;
@@ -252,6 +334,7 @@ pub struct Renderer {
     metalfx: Option<metalfx::MetalFX>,
     pub metalfx_enabled: bool,
     pub last_surface: Option<u64>,
+    _pipeline_cache_token: Option<pm_gpu::pipeline_cache::SaveOnDrop>,
     pub resampled_lighting: bool,
     photons_emitted: f32,
     photon_bounces: u32,
@@ -296,12 +379,23 @@ impl Renderer {
         None
     }
     pub fn new(width: u32, height: u32) -> Result<Renderer, String> {
+        Self::new_impl(width, height, false)
+    }
+
+    /// A renderer that uses hardware ray queries when the adapter has them,
+    /// even on Linux where they are otherwise opt-in (see
+    /// [`hardware_rt_enabled`]). Tests use this to compare both traversal paths.
+    pub fn new_with_hardware_rt(width: u32, height: u32) -> Result<Renderer, String> {
+        Self::new_impl(width, height, true)
+    }
+
+    fn new_impl(width: u32, height: u32, force_hardware_rt: bool) -> Result<Renderer, String> {
         crate::validation::target_bytes(width, height, u64::MAX)?;
         let adapter = pm_gpu::device::request_adapter().map_err(|e| e.to_string())?;
         let rt_ok = adapter
             .features()
             .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
-            && std::env::var_os("STUDIO_NO_RT").is_none();
+            && (force_hardware_rt || hardware_rt_enabled());
         let have = adapter.limits();
         let mut limits = wgpu::Limits {
             max_storage_buffer_binding_size: have.max_storage_buffer_binding_size,
@@ -322,14 +416,20 @@ impl Renderer {
             limits.max_buffers_and_acceleration_structures_per_shader_stage =
                 have.max_buffers_and_acceleration_structures_per_shader_stage;
         }
+        let cache_feature = if adapter.features().contains(wgpu::Features::PIPELINE_CACHE) {
+            wgpu::Features::PIPELINE_CACHE
+        } else {
+            wgpu::Features::empty()
+        };
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("pm-studio"),
             required_limits: limits,
-            required_features: if rt_ok {
-                wgpu::Features::EXPERIMENTAL_RAY_QUERY
-            } else {
-                wgpu::Features::empty()
-            },
+            required_features: cache_feature
+                | if rt_ok {
+                    wgpu::Features::EXPERIMENTAL_RAY_QUERY
+                } else {
+                    wgpu::Features::empty()
+                },
             // SAFETY: ray queries are wgpu's experimental feature; Studio only
             // traces opaque triangles through one instance, the tested path.
             experimental_features: if rt_ok {
@@ -340,7 +440,9 @@ impl Renderer {
             ..Default::default()
         }))
         .map_err(|e| e.to_string())?;
-        Renderer::with_device(device, queue, adapter.get_info().name, rt_ok, width, height)
+        let info = adapter.get_info();
+        pm_gpu::pipeline_cache::install(&device, &info);
+        Renderer::with_device(device, queue, info.name, rt_ok, width, height)
     }
 
     /// The device and queue Studio needs (see [`Renderer::new`]); `limits`
@@ -433,14 +535,7 @@ impl Renderer {
                     bind_group_layouts: &[Some(layout)],
                     immediate_size: 0,
                 });
-                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some(entry),
-                    layout: Some(&pl),
-                    module,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    cache: None,
-                })
+                compute_pipeline(&device, module, &pl, entry)
             };
         let trace_src = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("trace.wgsl"),
@@ -477,31 +572,21 @@ impl Renderer {
                     count: None,
                 }],
             });
+            let rt_source = rt_source();
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("trace rt"),
-                source: wgpu::ShaderSource::Wgsl(rt_source().into()),
+                source: wgpu::ShaderSource::Wgsl(rt_source.clone().into()),
             });
-            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("trace rt"),
                 bind_group_layouts: &[Some(&trace_layout), Some(&layout)],
                 immediate_size: 0,
             });
-            let make = |entry: &str| {
-                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some(entry),
-                    layout: Some(&pl),
-                    module: &module,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    cache: None,
-                })
-            };
-            let ris_src = resampling::source(&rt_source());
             let ris_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("trace reservoirs"),
-                source: wgpu::ShaderSource::Wgsl(ris_src.into()),
+                source: wgpu::ShaderSource::Wgsl(resampling::source(&rt_source).into()),
             });
-            let ris_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            let resampled_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("trace reservoirs"),
                 bind_group_layouts: &[
                     Some(&trace_layout),
@@ -510,44 +595,34 @@ impl Renderer {
                 ],
                 immediate_size: 0,
             });
-            let resampled = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("trace reservoirs"),
-                layout: Some(&ris_layout),
-                module: &ris_module,
-                entry_point: Some("main"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
-            let guide_source = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            let aov_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("aovs rt"),
                 source: wgpu::ShaderSource::Wgsl(
                     format!(
                         "{}\n{}",
-                        rt_source(),
+                        rt_source,
                         AOV_WGSL.replacen("@group(1)", "@group(2)", 1)
                     )
                     .into(),
                 ),
             });
-            let guide_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            let aov_layout_rt = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("aovs rt"),
                 bind_group_layouts: &[Some(&trace_layout), Some(&layout), Some(&aov_layout)],
                 immediate_size: 0,
             });
-            let aovs = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("aovs rt"),
-                layout: Some(&guide_layout),
-                module: &guide_source,
-                entry_point: Some("aovs"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
             Rt {
-                aovs,
-                trace: make("main"),
-                resampled,
-                photons: make("photons"),
                 layout,
+                module,
+                pipeline_layout,
+                trace: None,
+                photons: None,
+                resampled_module: ris_module,
+                resampled_layout,
+                resampled: None,
+                aov_module,
+                aov_layout: aov_layout_rt,
+                aovs: None,
                 group: None,
                 tlas: None,
                 blas: Vec::new(),
@@ -559,20 +634,16 @@ impl Renderer {
                 format!("{}\n{}", include_str!("shaders/trace.wgsl"), AOV_WGSL).into(),
             ),
         });
-        let aovs = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("aovs"),
-            layout: Some(
-                &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("aovs"),
-                    bind_group_layouts: &[Some(&trace_layout), Some(&aov_layout)],
-                    immediate_size: 0,
-                }),
-            ),
-            module: &aov_src,
-            entry_point: Some("aovs"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let aovs = compute_pipeline(
+            &device,
+            &aov_src,
+            &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("aovs"),
+                bind_group_layouts: &[Some(&trace_layout), Some(&aov_layout)],
+                immediate_size: 0,
+            }),
+            "aovs",
+        );
 
         let metalfx_ok = device.limits().max_storage_textures_per_shader_stage >= 8;
         let pixels = (width * height) as u64;
@@ -606,6 +677,7 @@ impl Renderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let pipeline_cache_token = pm_gpu::pipeline_cache::token(&device);
         let mut r = Renderer {
             adapter,
             timings: Default::default(),
@@ -696,6 +768,7 @@ impl Renderer {
             #[cfg(all(feature = "metalfx", target_os = "macos"))]
             metalfx: None,
             last_surface: None,
+            _pipeline_cache_token: pipeline_cache_token,
             metalfx_enabled: metalfx_ok
                 && cfg!(all(feature = "metalfx", target_os = "macos"))
                 && std::env::var_os("STUDIO_NO_METALFX").is_none(),
@@ -1449,11 +1522,18 @@ impl Renderer {
                 }
                 self.queue
                     .write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
+                let hardware_photons = self.uses_hardware_rt();
+                if hardware_photons {
+                    let device = self.device.clone();
+                    if let Some(rt) = self.rt.as_mut() {
+                        rt.ensure_photons(&device);
+                    }
+                }
                 {
                     let mut pass = enc.begin_compute_pass(&Default::default());
-                    match (self.uses_hardware_rt(), self.rt.as_ref()) {
+                    match (hardware_photons, self.rt.as_ref()) {
                         (true, Some(rt)) => {
-                            pass.set_pipeline(&rt.photons);
+                            pass.set_pipeline(rt.photons.as_ref().expect("rt photons prepared"));
                             pass.set_bind_group(1, rt.group.as_ref(), &[]);
                         }
                         _ => pass.set_pipeline(&self.photons),
@@ -1480,17 +1560,30 @@ impl Renderer {
             }
             self.queue
                 .write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
-            let use_reservoirs = self.live && self.resampled_lighting && self.uses_hardware_rt();
+            let hardware_trace = self.uses_hardware_rt();
+            let use_reservoirs = self.live && self.resampled_lighting && hardware_trace;
+            if hardware_trace {
+                let device = self.device.clone();
+                if let Some(rt) = self.rt.as_mut() {
+                    if use_reservoirs {
+                        rt.ensure_resampled(&device);
+                    } else {
+                        rt.ensure_trace(&device);
+                    }
+                }
+            }
             let reservoirs = use_reservoirs.then(|| self.reservoir_group());
             {
                 let mut pass = enc.begin_compute_pass(&Default::default());
-                match (self.uses_hardware_rt(), self.rt.as_ref()) {
+                match (hardware_trace, self.rt.as_ref()) {
                     (true, Some(rt)) => {
                         if let Some(group) = &reservoirs {
-                            pass.set_pipeline(&rt.resampled);
+                            pass.set_pipeline(
+                                rt.resampled.as_ref().expect("rt reservoirs prepared"),
+                            );
                             pass.set_bind_group(2, group, &[]);
                         } else {
-                            pass.set_pipeline(&rt.trace);
+                            pass.set_pipeline(rt.trace.as_ref().expect("rt trace prepared"));
                         }
                         pass.set_bind_group(1, rt.group.as_ref(), &[]);
                     }
@@ -1971,12 +2064,13 @@ impl Renderer {
         self.queue
             .write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
         let trace_group = self.trace_group.clone().expect("traced before finishing");
+        let hardware_guides = self.uses_hardware_rt();
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
             pass.set_bind_group(0, &trace_group, &[]);
-            if self.uses_hardware_rt() {
+            if hardware_guides {
                 let rt = self.rt.as_ref().unwrap();
-                pass.set_pipeline(&rt.aovs);
+                pass.set_pipeline(rt.aovs.as_ref().expect("rt guides prepared"));
                 pass.set_bind_group(1, rt.group.as_ref(), &[]);
                 pass.set_bind_group(2, &group, &[]);
             } else {
@@ -1986,6 +2080,15 @@ impl Renderer {
             pass.dispatch_workgroups(groups.0, groups.1, 1);
         }
     }
+    fn prepare_rt_guides(&mut self) {
+        if self.uses_hardware_rt() {
+            let device = self.device.clone();
+            if let Some(rt) = self.rt.as_mut() {
+                rt.ensure_aovs(&device);
+            }
+        }
+    }
+
     pub fn begin_shutter(&mut self, first: bool, previous_samples: u32, salt: u32) {
         if first {
             self.shutter_guides = false;
@@ -1998,6 +2101,7 @@ impl Renderer {
         self.shutter_guides = false;
     }
     pub fn accumulate_shutter_guides(&mut self, index: u32) {
+        self.prepare_rt_guides();
         let mut enc = self.device.create_command_encoder(&Default::default());
         self.encode_guides(&mut enc, Some(index));
         self.queue.submit([enc.finish()]);
@@ -2036,6 +2140,9 @@ impl Renderer {
                 })
             });
             self.history_valid = false;
+        }
+        if denoise.is_some() && !self.shutter_guides {
+            self.prepare_rt_guides();
         }
         let groups = (w.div_ceil(8), h.div_ceil(8));
         let mut enc = self.device.create_command_encoder(&Default::default());

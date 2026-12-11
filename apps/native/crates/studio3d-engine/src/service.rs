@@ -231,7 +231,7 @@ impl StudioService {
                 let rt = device
                     .features()
                     .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
-                    && std::env::var_os("STUDIO_NO_RT").is_none();
+                    && pm_studio::gpu::hardware_rt_enabled();
                 Renderer::with_device(
                     device.clone(),
                     queue.clone(),
