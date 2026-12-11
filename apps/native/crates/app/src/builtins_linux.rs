@@ -781,7 +781,7 @@ impl Controller {
     /// drain are the shared v4 implementation; only the sheet presenter is the
     /// Linux compile closure's modal seam.
     pub fn show_builtin(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if id != "export" || self.session.is_none() {
+        if id != "export" || self.session.is_none() || self.home_visible {
             return;
         }
         let Some(runtime) = self.ensure_builtins_runtime(cx) else {
