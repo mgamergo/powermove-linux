@@ -2163,6 +2163,27 @@ mod tests {
             cx.update(|cx| fixture.entity.read(cx).session.clone().unwrap().project);
         let second_path = fixture.profile.join("replacement.pmv");
         write_fixture_project_with_id(&second_path, "synthetic-replacement");
+        assert!(send_integration(&fixture, cx, "export", vec![]));
+        cx.update(|cx| {
+            let controller = fixture.entity.read(cx);
+            assert!(
+                controller.builtins.views.contains_key("export"),
+                "session={} home_visible={} modal={}",
+                controller.session.is_some(),
+                controller.home_visible,
+                controller.builtins.export_modal.is_some()
+            );
+            assert!(controller.builtins.export_modal.is_some());
+        });
+        let first_runtime = cx.update(|cx| {
+            fixture
+                .entity
+                .read(cx)
+                .builtins
+                .runtime
+                .clone()
+                .expect("the first project did not mount its builtins runtime")
+        });
         fixture.entity.update(cx, |controller, cx| {
             controller.replace_project(crate::entry::Pending::File(second_path.clone()), cx);
         });
@@ -2201,6 +2222,22 @@ mod tests {
             );
             assert!(fixture.kernel.published(&first_project).is_none());
             assert!(fixture.kernel.published(&session.project).is_some());
+            if let Some(runtime) = &controller.builtins.runtime {
+                assert!(!std::sync::Arc::ptr_eq(&first_runtime, runtime));
+            }
+            assert!(controller.builtins.views.is_empty());
+            assert!(controller.builtins.export_modal.is_none());
+        });
+        fixture.entity.update(cx, |controller, cx| controller.update_builtins(cx));
+        cx.update(|cx| {
+            let replacement_runtime = fixture
+                .entity
+                .read(cx)
+                .builtins
+                .runtime
+                .clone()
+                .expect("the replacement project did not rebuild its builtins runtime");
+            assert!(!std::sync::Arc::ptr_eq(&first_runtime, &replacement_runtime));
         });
     }
 
@@ -2406,6 +2443,22 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(met, "{what}");
+    }
+
+    fn finish_builtin_ticket(
+        ticket: pm_runtime_v8::Ticket<pm_runtime_v8::Evaluation>,
+    ) -> Result<pm_runtime_v8::Evaluation, String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some(result) = ticket.try_take() {
+                return result.map_err(|error| error.to_string());
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "builtin panel command timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
     fn seek_and_wait(fixture: &RealControllerFixture, cx: &mut TestAppContext, seconds: f64) {
@@ -3043,6 +3096,98 @@ mod tests {
             },
         );
         assert!(caption_cue_count(&fixture, cx) > before);
+    }
+
+    #[gpui::test]
+    fn export_platform_failures_leave_the_sheet_dismissible(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "compile-shell-export-failure");
+        assert!(send_integration(&fixture, cx, "export", vec![]));
+        wait_for_controller(
+            &fixture,
+            cx,
+            "the export panel never became ready",
+            |controller| {
+                controller.builtins.ready.contains("export")
+                    && controller.builtins.views.contains_key("export")
+            },
+        );
+        let runtime = cx.update(|cx| {
+            fixture
+                .entity
+                .read(cx)
+                .builtins
+                .runtime
+                .clone()
+                .expect("the export panel has no builtins runtime")
+        });
+        let mut typed_options = pm_promedia::export_panel::Options::new(1920, 1080, 30.);
+        typed_options.range = "all".into();
+        let options = serde_json::to_value(typed_options).unwrap();
+
+        let choose = runtime
+            .panel_command(
+                "export",
+                "export.destination.choose",
+                &serde_json::json!({"options": options.clone()}),
+            )
+            .unwrap();
+        finish_builtin_ticket(choose).unwrap();
+        let mut choosing_cleared = false;
+        let mut reset_error = String::new();
+        for _ in 0..160 {
+            settle_kernel_events(&fixture, cx);
+            let reset = runtime
+                .panel_command("export", "export.reset", &serde_json::Value::Null)
+                .unwrap();
+            match finish_builtin_ticket(reset) {
+                Ok(_) => {
+                    choosing_cleared = true;
+                    break;
+                }
+                Err(error) => reset_error = error,
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let controller_message = cx.update(|cx| fixture.entity.read(cx).message.clone());
+        assert!(
+            choosing_cleared,
+            "the unavailable destination chooser left destinationChoosing set: reset={reset_error} message={controller_message}"
+        );
+
+        let begin = runtime
+            .panel_command(
+                "export",
+                "export.begin",
+                &serde_json::json!({"options": options}),
+            )
+            .unwrap();
+        finish_builtin_ticket(begin).unwrap();
+        let mut failure_closed = false;
+        for _ in 0..160 {
+            settle_kernel_events(&fixture, cx);
+            let close = runtime
+                .panel_command("export", "export.closeFailure", &serde_json::Value::Null)
+                .unwrap();
+            if finish_builtin_ticket(close).is_ok() {
+                failure_closed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            failure_closed,
+            "the unavailable export never reached a closable failure state"
+        );
+        let dismiss = runtime
+            .panel_command("export", "export.dismiss", &serde_json::Value::Null)
+            .unwrap();
+        finish_builtin_ticket(dismiss).unwrap();
+        wait_for_controller(
+            &fixture,
+            cx,
+            "the export sheet never dismissed",
+            |controller| controller.builtins.export_modal.is_none(),
+        );
     }
 
     #[gpui::test]

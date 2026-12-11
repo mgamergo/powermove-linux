@@ -872,6 +872,31 @@ impl Controller {
         }
     }
 
+    /// Retires panel state bound to the project being replaced. The next use
+    /// lazily builds a fresh runtime, native leases and surface views for the
+    /// newly adopted project.
+    pub fn retire_project_builtins(&mut self, cx: &mut Context<Self>) {
+        self.close_export_sheet(cx);
+        if let Some(runtime) = self.builtins.runtime.take() {
+            runtime.close();
+        }
+        if let Some(job) = self.builtins.export_job.take() {
+            job.cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
+        self.builtins.pending.clear();
+        self.builtins.views.clear();
+        self.builtins.natives.views.borrow_mut().clear();
+        self.builtins.natives.published.replace(None);
+        self.builtins.timeline = None;
+        self.builtins.gizmos = None;
+        self.builtins.ready.clear();
+        self.builtins.requests.clear();
+        self.builtins.media_observed = false;
+        self.builtins.publications = 0;
+        self.builtins.platform_requests = 0;
+        self.builtins.fact_updates = 0;
+    }
+
     /// Mounts one published builtin as the real shared `SurfaceView` element.
     pub fn builtin_panel(
         &mut self,
@@ -1002,6 +1027,32 @@ impl Controller {
                             );
                         }
                     }
+                    Ok(Value::Null)
+                }
+                "export.destination.choose" => {
+                    let runtime = runtime.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            if let Ok(ticket) = runtime.observe_export_destination(Value::Null) {
+                                let _ = pollster::block_on(ticket);
+                            }
+                        })
+                        .detach();
+                    self.message = "Exporting is unavailable in the Linux compile shell".into();
+                    Ok(Value::Null)
+                }
+                "export.begin" | "export.retry" | "export.without" | "export.queue.add" => {
+                    let runtime = runtime.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            if let Ok(ticket) = runtime.observe_export(json!({
+                                "phase":"failed",
+                                "message":"Export rendering needs the engine-service job admission boundary, which is not in the Linux compile shell"
+                            })) {
+                                let _ = pollster::block_on(ticket);
+                            }
+                        })
+                        .detach();
                     Ok(Value::Null)
                 }
                 "export.cancel" => {

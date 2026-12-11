@@ -6795,8 +6795,11 @@ impl Controller {
     /// whose inputs come from its first publication.
     #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
     fn adopt_compile_session(&mut self, session: SessionHandle, cx: &mut Context<Self>) {
+        self.retire_project_builtins(cx);
         self.session = Some(session);
         self.home = false;
+        self.home_visible = false;
+        self.host.borrow().set_home(false);
         self.media_refresh.reset();
         self.media = MediaCatalog::default();
         self.media_base = MediaCatalog::default();
