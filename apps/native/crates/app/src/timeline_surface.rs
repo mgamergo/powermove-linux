@@ -840,14 +840,44 @@ impl TimelineSurface {
         // it grows (the channel keeps one report), and the panel draws again
         // only when the bar would draw other points at this zoom (PM-431: an
         // untouched app drew the timeline nine times a second).
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", feature = "linux-compile-shell"))]
         let changes = crate::render_frames::watch();
-        #[cfg(target_os = "linux")]
+        // The legacy editor's cache lane: never fed by the real controller's
+        // fills, so the compile closure must not read it.
+        #[cfg(all(target_os = "linux", not(feature = "linux-compile-shell")))]
         let changes = crate::linux::render_cache::watch();
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(target_os = "macos", all(target_os = "linux", not(feature = "linux-compile-shell"))))]
         cx.spawn(async move |this, cx| {
             while changes.recv().await.is_ok() {
                 if this.update(cx, |s, cx| s.render_bars_changed(cx)).is_err() {
+                    break;
+                }
+                cx.background_executor().timer(RENDER_BAR_EVERY).await;
+            }
+        })
+        .detach();
+        // The compile closure drains the cache notifications on the test
+        // scheduler's clock: the cache reports from engine threads, and a
+        // foreign thread waking this foreground task panics in tests.
+        #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+        cx.spawn(async move |this, cx| {
+            loop {
+                let mut closed = false;
+                let mut fired = false;
+                loop {
+                    match changes.try_recv() {
+                        Ok(()) => fired = true,
+                        Err(async_channel::TryRecvError::Empty) => break,
+                        Err(async_channel::TryRecvError::Closed) => {
+                            closed = true;
+                            break;
+                        }
+                    }
+                }
+                if closed {
+                    break;
+                }
+                if fired && this.update(cx, |s, cx| s.render_bars_changed(cx)).is_err() {
                     break;
                 }
                 cx.background_executor().timer(RENDER_BAR_EVERY).await;
@@ -1750,9 +1780,9 @@ impl TimelineSurface {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn render_bars_changed(&mut self, cx: &mut Context<Self>) {
         let Some(scene) = &self.scene else { return };
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", feature = "linux-compile-shell"))]
         let bars = crate::render_frames::bars(self.model.index.comp_id.as_deref());
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(feature = "linux-compile-shell")))]
         let bars = self
             .kernel
             .published(&self.project)
