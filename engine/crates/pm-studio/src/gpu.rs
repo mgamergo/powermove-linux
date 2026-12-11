@@ -213,7 +213,7 @@ pub fn hardware_rt_enabled() -> bool {
     if std::env::var_os("STUDIO_NO_RT").is_some() {
         return false;
     }
-    !cfg!(target_os = "linux") || std::env::var("STUDIO_RT").is_ok_and(|v| v != "0")
+    !cfg!(target_os = "linux") || std::env::var("STUDIO_RT").is_ok_and(|v| v == "1")
 }
 
 /// Guide images for the Final denoiser (aov.wgsl), bound as group 1 here;
@@ -395,7 +395,11 @@ impl Renderer {
         let rt_ok = adapter
             .features()
             .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
-            && (force_hardware_rt || hardware_rt_enabled());
+            && if force_hardware_rt {
+                std::env::var_os("STUDIO_NO_RT").is_none()
+            } else {
+                hardware_rt_enabled()
+            };
         let have = adapter.limits();
         let mut limits = wgpu::Limits {
             max_storage_buffer_binding_size: have.max_storage_buffer_binding_size,

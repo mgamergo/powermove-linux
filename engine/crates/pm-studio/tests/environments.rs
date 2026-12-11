@@ -145,7 +145,15 @@ fn shared_blas_and_displacement_render_in_both_traversal_paths() {
         },
     ];
     r.set_scene(&s, &s.prepare());
+    if !r.has_hardware_rt() {
+        eprintln!("hardware ray queries unavailable; skipping traversal parity");
+        return;
+    }
     r.hardware_rt = true;
+    assert!(
+        r.uses_hardware_rt(),
+        "the first trace must use hardware traversal for this comparison"
+    );
     // Hardware and portable traversal use different floating-point
     // intersection paths. At 64 samples one edge pixel differed by 0.0198 on
     // Linux/NVIDIA while the mean difference was only 2.0e-5; at 256 samples

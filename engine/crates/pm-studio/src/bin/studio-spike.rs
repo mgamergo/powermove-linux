@@ -48,8 +48,17 @@ fn main() {
     };
 
     let mut r = Renderer::new(w, h).expect("GPU");
-    // Live renders at half resolution and is upscaled for display.
-    let mut live_r = Renderer::new(w / 2, h / 2).expect("GPU");
+    // Live renders at half resolution and is upscaled for display. Share the
+    // device so both renderers use one persistent pipeline-cache snapshot.
+    let mut live_r = Renderer::with_device(
+        r.device().clone(),
+        r.queue().clone(),
+        r.adapter.clone(),
+        r.has_hardware_rt(),
+        w / 2,
+        h / 2,
+    )
+    .expect("GPU");
     live_r.live = true;
     let (sw, sh) = (1024u32, 1488u32);
     r.set_screen(&scene::screen_wallpaper(sw, sh, 0.0), sw, sh);
