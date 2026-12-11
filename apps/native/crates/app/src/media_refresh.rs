@@ -541,7 +541,10 @@ impl Controller {
     }
     /// The pro media worker moved: renditions change the catalog; every
     /// change redraws the Project panel's status and the tasks window.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(
+        target_os = "macos",
+        all(target_os = "linux", feature = "linux-compile-shell")
+    ))]
     pub(crate) fn pro_media_changed(&mut self, renditions: bool, cx: &mut Context<Self>) {
         if let (Some(session), Some(p)) = (&self.session, &self.published) {
             self.pro_media
@@ -555,7 +558,11 @@ impl Controller {
             }
         }
         self.update_builtins(cx);
+        // The disk render cache joins Linux with M4.
+        #[cfg(target_os = "macos")]
         crate::session::sync_render_storage(&self.pro_media, &self.engine);
+        // The compile shell's tasks window is still a placeholder.
+        #[cfg(target_os = "macos")]
         if let Some(tasks) = &self.tasks_window {
             tasks.update(cx, |_, cx| cx.notify());
         }

@@ -175,7 +175,6 @@ pub fn real_controller_linkage() -> bool {
 pub fn remaining_prefix_boundaries() -> &'static [&'static str] {
     &[
         "extensions execution: capability-gated refusal; inert project records and consent metadata are preserved but extension install/execution remains a pending product decision outside this closure",
-        "pro-media controller events: the shared service compiles and generates renditions, but the controller's rendition-event hook is a no-op until it joins the media refresh worker",
         "store network browsing/install/publishing: store window state compiles and the page truthfully reports unavailable while store enablement remains a pending product decision",
         "first-run account/cloud steps: the non-account flow is driven and presented; sign-in, cloud and download steps truthfully report unavailable pending product decisions",
         "render cache worker: media refresh watches and republishes modified sources through the engine-service polling worker; disk render-cache/background rendering remains M4",
