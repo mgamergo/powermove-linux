@@ -855,6 +855,25 @@ Common verification gates replace two entries that do not prove this contract on
 **Seams used.** All core seams.
 **Tests.** Linux parity matrix: open new/library/file project; edit layer/timeline; import media; captions; export immediate/queued/CLI as applicable; close-save/don't-save/cancel; quit with blocked close; second-instance handoff. All driven by command dispatch/kernel assertions and the isolated-profile smoke. **GPU.** Yes. **macOS risk.** Highest structural risk. Mitigate by making this primarily deletion/cfg flips after all call sites already use shared APIs. Do not combine with a feature chunk.
 
+**C27a parity status.** The rows below are `compile_shell::tests::parity_*` tests driven through the real `session::Controller` under `linux-compile-shell`. “Fixed here” means C27a added or corrected compile-shell controller routing; it does not mean the row was already passing before this slice.
+
+| Parity row | C27a status |
+|---|---|
+| Open new project | Pass |
+| Open from library | Pass |
+| Open file project | Pass |
+| Edit a layer: add, move, delete, undo and redo | Fixed here: ordinary layer creation and selection-based layer commands now route through controller-owned kernel transactions |
+| Timeline edit: trim, split and move | Fixed here: selection-based trim/split/move commands now route through controller-owned kernel transactions instead of depending on the timeline surface's asynchronous client |
+| Import image and video media | Fixed here: the import command now opens the platform picker and admits selected media serially; picker replies are drained on the GPUI scheduler rather than awaited from a foreign-thread-fed channel |
+| Captions: add | Gap: the real controller has no Linux captions host or caption command routing; `Controller.captions` is a unit stub |
+| Captions: import SRT | Gap: the real controller has no Linux captions host, caption picker or SRT import routing |
+| Export immediate | Gap: export panel mounting, `export.begin` platform answers and the export coordinator are macOS-only or stubs in the compile closure |
+| Export queued | Gap: queued export requires the export panel queue runtime and export coordinator, neither owned by the Linux compile closure yet |
+| CLI export where applicable | Pass: the CLI export seam is controller-independent in the compile closure |
+| Close with save, don't save and cancel | Fixed here: `closeProject` now routes into the real controller close-intent path, and Save, Don't Save and Cancel all pass through command dispatch |
+| Quit with a blocked close | Fixed here: the quit command now enters the real controller close-intent path and a Cancel answer keeps the session open; coordinated application quit after the last close remains outside the compile closure |
+| Second-instance handoff | Gap: second-instance handoff and opening another editor window are outside the Linux compile closure; `linux_compile::entry::open_in_new_window` only records a refusal |
+
 ### C28 — GPU media/caching/scopes sequence (M5, M3, M4, M10, M6)
 
 **Goal.** Re-express the engine-heavy plan as compile-through-seams work after the editor cutover: scopes frame tap/panel (M5), proxy/optimized media (M3), disk render cache/background render (M4), Studio3D (M10), then HDR investigation/implementation (M6).
