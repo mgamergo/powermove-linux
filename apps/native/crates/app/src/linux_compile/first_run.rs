@@ -128,6 +128,9 @@ impl Flow {
         };
         if let Err(error) = &handled {
             self.error = Some(error.to_string());
+            // The action was part of the flow even though its work failed:
+            // its frame must redraw with that error rather than stay stale.
+            return Ok(true);
         }
         handled
     }
@@ -181,6 +184,23 @@ impl Flow {
             import_after_effects,
         };
         let result = execute(&mut host, &begin);
+        // A completion without its durable marker is not completion: the
+        // next launch would otherwise silently repeat setup after showing
+        // "complete". Keep the flow retryable at Workspace instead.
+        let result = match result {
+            Ok(completion) if !completion.marker_written => {
+                let code = completion
+                    .warnings
+                    .first()
+                    .copied()
+                    .unwrap_or(ServiceErrorCode::Unknown);
+                Err(ServiceError::message(
+                    code,
+                    "the setup completion marker could not be written",
+                ))
+            }
+            result => result,
+        };
         let completion = self.onboarding.settle(&begin, result)?;
         if import_after_effects {
             WORKSPACE_REQUEST.store(true, Ordering::Release);
@@ -466,6 +486,47 @@ mod tests {
         assert_eq!(marker["timelineMode"], "tracks");
         assert_eq!(marker["version"], 1);
         assert_eq!(marker["linuxSkipped"][0], "account");
+    }
+
+    #[test]
+    fn a_failed_completion_marker_keeps_workspace_retryable() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("blocked-profile");
+        std::fs::write(&profile, b"not a directory").unwrap();
+        let mut flow = Flow::new(profile.clone(), true);
+        for action in [
+            "continue",
+            "choose:tracks",
+            "continue",
+            "continue",
+            "choose:none",
+            "continue",
+            "continue",
+            "choose:skip",
+        ] {
+            assert!(matches!(flow.action(action), Ok(true)), "{action}");
+        }
+        assert_eq!(flow.onboarding.step, Step::Workspace);
+
+        assert!(matches!(flow.action("continue"), Ok(true)));
+        assert_eq!(
+            flow.onboarding.step,
+            Step::Workspace,
+            "a missing durable marker must not complete setup"
+        );
+        assert!(flow.completion().is_none());
+        assert!(flow.onboarding.first_run_pending);
+        let frame = flow.frame();
+        assert!(frame.surface.contains("workspace"));
+        assert!(
+            frame
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("completion marker")),
+            "unexpected frame error: {:?}",
+            frame.error
+        );
+        assert!(!pm_first_launch::onboarding_completed(&profile));
     }
 
     #[test]
