@@ -1779,13 +1779,18 @@ impl Controller {
         .detach();
         cx.observe_global::<crate::pro_media::MediaPassDone>(|v, cx| v.refresh_waiting_folders(cx))
             .detach();
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             crate::render_frames::install(engine.render_cache());
             sync_render_storage(&pro_media, &engine);
             engine
                 .render_cache()
                 .set_background(pro_media.preferences().background());
+            #[cfg(target_os = "linux")]
+            crate::render_frames::serve_background(
+                &engine,
+                crate::raster_overrides::OverrideWindows::default(),
+            );
         }
         let pro_events = pro_media.event_receiver.clone();
         #[cfg(target_os = "macos")]
@@ -7756,6 +7761,24 @@ impl Controller {
                 self.show_builtin("export", window, cx);
                 return true;
             }
+            "renderPending" => {
+                self.render_pending(cx);
+                return true;
+            }
+            "backgroundTasks" => {
+                let runtime = self.builtins.runtime.clone();
+                crate::tasks_window::open_linux(
+                    &self.profile,
+                    self.pro_media.clone(),
+                    cx,
+                    std::sync::Arc::new(move |queue| {
+                        if let Some(runtime) = &runtime {
+                            let _ = runtime.observe_render_queue(queue.projection());
+                        }
+                    }),
+                );
+                return true;
+            }
             "addCaption" | "importCaptions" | "exportCaptions" | "generateCaptions"
             | "deleteCaptions" | "splitCaption" => {
                 return self.captions_command(name, window, cx);
@@ -7764,17 +7787,11 @@ impl Controller {
                 return self.captions_command(name, window, cx);
             }
             "quit" => {
-                if self.session.is_none() {
-                    return false;
-                }
-                self.compile_defer_close(crate::lifecycle::Intent::Quit, cx);
+                cx.defer(crate::lifecycle::begin_quit);
                 return true;
             }
             name if name == pm_shell::menu::QUIT_ACTION => {
-                if self.session.is_none() {
-                    return false;
-                }
-                self.compile_defer_close(crate::lifecycle::Intent::Quit, cx);
+                cx.defer(crate::lifecycle::begin_quit);
                 return true;
             }
             "closeProject" => {
@@ -8004,10 +8021,10 @@ impl Drop for Controller {
 }
 /// Points the engine's disk render cache at Storage › Renders (and finds its
 /// frames again after Clear…), off the main thread.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn sync_render_storage(
     pro_media: &Arc<crate::pro_media::ProMedia>,
-    engine: &Arc<EngineService>,
+    engine: &Arc<dyn EngineHost>,
 ) {
     let (pro_media, disk) = (pro_media.clone(), engine.render_cache());
     std::thread::Builder::new()

@@ -563,6 +563,9 @@ pub trait EngineHost: Send + Sync {
     ) -> Result<(ViewerId, Arc<dyn ViewerRuntime>)>;
     fn memory_usage(&self) -> crate::memory::CacheUsage;
     fn export_activity(&self) -> ExportActivity;
+    /// The host's disk render cache. Export/render commands and viewer frame
+    /// reuse must share one cache identity per app.
+    fn render_cache(&self) -> crate::render_cache::DiskFrames;
 }
 
 pub trait ViewerRuntime: Send + Sync {
@@ -798,6 +801,10 @@ pub mod macos_adapter {
 
         fn export_activity(&self) -> ExportActivity {
             self.service.export_activity()
+        }
+
+        fn render_cache(&self) -> crate::render_cache::DiskFrames {
+            self.service.render_cache()
         }
     }
 
@@ -1195,6 +1202,10 @@ pub mod linux_adapter {
 
         fn export_activity(&self) -> ExportActivity {
             self.activity.activity.clone()
+        }
+
+        fn render_cache(&self) -> crate::render_cache::DiskFrames {
+            self.disk.clone()
         }
     }
 

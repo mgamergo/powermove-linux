@@ -68,6 +68,9 @@ impl Controller {
             Action::Popout => {
                 self.toggle_popout(cx);
             }
+            Action::RenderSelection => self.render_selection(cx),
+            Action::KeepRendered => self.keep_rendered(cx),
+            Action::DeleteRendered => self.delete_rendered(cx),
             _ => {
                 self.message = format!("Viewer action {action:?} is outside this Linux closure");
             }

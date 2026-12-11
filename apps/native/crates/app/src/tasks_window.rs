@@ -435,14 +435,6 @@ fn linux_background_row(task: &pm_promedia::tasks::Task, source: LinuxTaskSource
 }
 
 #[cfg(target_os = "linux")]
-fn linux_caption_rows(tasks: &pm_promedia::tasks::BackgroundTasks) -> Vec<LinuxTaskRow> {
-    tasks
-        .iter()
-        .map(|task| linux_background_row(task, LinuxTaskSource::Captions))
-        .collect()
-}
-
-#[cfg(target_os = "linux")]
 fn linux_media_rows(tasks: &[pm_promedia::tasks::Task]) -> Vec<LinuxTaskRow> {
     tasks
         .iter()
@@ -451,10 +443,36 @@ fn linux_media_rows(tasks: &[pm_promedia::tasks::Task]) -> Vec<LinuxTaskRow> {
 }
 
 #[cfg(target_os = "linux")]
+fn linux_caption_rows(tasks: &pm_promedia::tasks::BackgroundTasks) -> Vec<LinuxTaskRow> {
+    tasks
+        .iter()
+        .map(|task| linux_background_row(task, LinuxTaskSource::Captions))
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
 fn linux_render_rows(tasks: &[pm_promedia::tasks::Task]) -> Vec<LinuxTaskRow> {
     tasks
         .iter()
         .map(|task| linux_background_row(task, LinuxTaskSource::Render))
+        .collect()
+}
+
+/// Real-controller export, captions and render-cache rows share one
+/// `BackgroundTasks` owner in compile-shell builds. Shipping Linux builds
+/// have no shared owner yet: their rows all come from the legacy lanes.
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+fn linux_shared_rows(tasks: &pm_promedia::tasks::BackgroundTasks) -> Vec<LinuxTaskRow> {
+    tasks
+        .iter()
+        .map(|task| {
+            let source = match task.kind {
+                pm_promedia::tasks::TaskKind::Captions => LinuxTaskSource::Captions,
+                pm_promedia::tasks::TaskKind::Render => LinuxTaskSource::Render,
+                _ => LinuxTaskSource::Export,
+            };
+            linux_background_row(task, source)
+        })
         .collect()
 }
 
@@ -486,7 +504,8 @@ fn linux_detail(row: &LinuxTaskRow) -> String {
 
 /// Linux's Background Tasks window. Export work is projected from the same
 /// durable render queue the export panel uses; pro-media rows come from the
-/// editor's generation service.
+/// editor's generation service. Real-controller export, captions and
+/// render-cache rows also come from the shared task owner.
 #[cfg(target_os = "linux")]
 pub struct LinuxTasksWindow {
     motion: Motion<u64>,
@@ -497,6 +516,23 @@ pub struct LinuxTasksWindow {
     _watch: Option<gpui::Task<()>>,
 }
 
+/// Cancels a shared-owner export/render row where the real controller owns
+/// one. Shipping Linux builds have no shared owner, so this is a no-op there.
+#[cfg(target_os = "linux")]
+fn cancel_shared_export(id: u64) {
+    #[cfg(feature = "linux-compile-shell")]
+    {
+        if !crate::export_coordinator::cancel_export(pm_promedia::tasks::TaskId(id)) {
+            let _ = crate::export_coordinator::tasks()
+                .lock()
+                .unwrap()
+                .cancel(pm_promedia::tasks::TaskId(id));
+        }
+    }
+    #[cfg(not(feature = "linux-compile-shell"))]
+    let _ = id;
+}
+
 #[cfg(target_os = "linux")]
 impl LinuxTasksWindow {
     fn motion(&mut self) -> &mut Motion<u64> {
@@ -504,10 +540,6 @@ impl LinuxTasksWindow {
     }
 
     fn cancel(&self, id: u64, source: LinuxTaskSource, cx: &mut Context<Self>) {
-        if source == LinuxTaskSource::Captions {
-            crate::linux::caption_tasks::cancel(id);
-            return;
-        }
         if source == LinuxTaskSource::Media {
             let _ = self.pro_media.act(
                 pm_promedia::tasks::TaskId(id),
@@ -515,11 +547,15 @@ impl LinuxTasksWindow {
             );
             return;
         }
-        if source == LinuxTaskSource::Render {
-            crate::linux::render_tasks::cancel(id);
+        if source == LinuxTaskSource::Captions && crate::linux::caption_tasks::cancel(id) {
             return;
         }
-        crate::linux::cancel_running_export(id);
+        if source == LinuxTaskSource::Render && crate::linux::render_tasks::cancel(id) {
+            return;
+        }
+        if !(source == LinuxTaskSource::Export && crate::linux::cancel_running_export(id)) {
+            cancel_shared_export(id);
+        }
         let store = self.store.clone();
         let publish = self.publish.clone();
         cx.spawn(async move |_, _| {
@@ -553,6 +589,10 @@ impl LinuxTasksWindow {
                     &crate::linux::caption_tasks::tasks().lock().unwrap(),
                 ));
                 rows.extend(linux_render_rows(&crate::linux::render_tasks::snapshot()));
+                #[cfg(feature = "linux-compile-shell")]
+                rows.extend(linux_shared_rows(
+                    &crate::export_coordinator::tasks().lock().unwrap(),
+                ));
                 rows.extend(linux_rows(&projection));
                 if shown.as_ref() != Some(&rows) {
                     shown = Some(rows.clone());

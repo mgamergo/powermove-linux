@@ -171,7 +171,6 @@ mod recent_work;
 #[cfg(target_os = "linux")]
 mod region_attach;
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
-#[path = "linux_compile/render_frames.rs"]
 mod render_frames;
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
 mod rows;

@@ -92,7 +92,7 @@ pub(crate) fn install(disk: pm_engine_service::render_cache::DiskFrames) {
 /// overrides answered by the window whose document it renders, and none
 /// while an export renders. Each window calls it; the first host stays.
 pub(crate) fn serve_background(
-    engine: &pm_engine_service::EngineService,
+    engine: &std::sync::Arc<dyn pm_engine_service::runtime::EngineHost>,
     windows: crate::raster_overrides::OverrideWindows,
 ) {
     // Unit tests' executables are not the app and render no jobs.
@@ -284,7 +284,10 @@ impl Controller {
         };
         let disk = self.engine.render_cache();
         let activity = self.engine.export_activity();
+        #[cfg(target_os = "macos")]
         let overrides = self.extensions.overrides.as_ref().map(|o| o.jobs());
+        #[cfg(target_os = "linux")]
+        let overrides: Option<crate::raster_overrides::JobOverrides> = None;
         // Exactly what the viewer observed for this ask, or nothing.
         let (revision, resources) = (p.snapshot.revision, self.extensions.resources.clone());
         let tasks = self.builtins.export_tasks.clone();

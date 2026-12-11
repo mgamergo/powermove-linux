@@ -558,10 +558,8 @@ impl Controller {
             }
         }
         self.update_builtins(cx);
-        // The disk render cache joins Linux with M4.
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         crate::session::sync_render_storage(&self.pro_media, &self.engine);
-        // The compile shell's tasks window is still a placeholder.
         #[cfg(target_os = "macos")]
         if let Some(tasks) = &self.tasks_window {
             tasks.update(cx, |_, cx| cx.notify());
