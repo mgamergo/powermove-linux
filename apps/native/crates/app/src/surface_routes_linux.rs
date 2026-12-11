@@ -43,12 +43,10 @@ impl Controller {
         cx.notify();
     }
 
-    /// Home for the shell to draw in place of the docks, or `None`.
-    pub(crate) fn home_element(
-        &mut self,
-        window: &mut gpui::Window,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::AnyElement> {
+    /// Brings Home's controller-owned visibility and library worker state up
+    /// to date, without creating the element that only a shell frame may own.
+    /// Returns `(shown, appeared_this_frame)`.
+    pub(crate) fn sync_home_visibility(&mut self, cx: &mut Context<Self>) -> (bool, bool) {
         let shown = self.home_shown();
         let appeared = shown && !self.home_visible;
         if shown != self.home_visible
@@ -62,19 +60,34 @@ impl Controller {
             if let Some(library) = self.library.clone() {
                 library.update(cx, |home, cx| home.set_visible(false, cx));
             }
-            return None;
+            return (false, false);
         }
         self.builtins.timeline_place = None;
         self.builtins.viewer_place = None;
-        let library = self.library(cx)?;
-        library.update(cx, |home, cx| {
-            home.set_visible(true, cx);
-            if appeared {
-                home.activate_library(cx);
-                let _ = home.library_controller_mut().refresh();
-                home.pump(cx);
-            }
-        });
+        if let Some(library) = self.library(cx) {
+            library.update(cx, |home, cx| {
+                home.set_visible(true, cx);
+                if appeared {
+                    home.activate_library(cx);
+                    let _ = home.library_controller_mut().refresh();
+                    home.pump(cx);
+                }
+            });
+        }
+        (true, appeared)
+    }
+
+    /// Home for the shell to draw in place of the docks, or `None`.
+    pub(crate) fn home_element(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let (shown, appeared) = self.sync_home_visibility(cx);
+        if !shown {
+            return None;
+        }
+        let library = self.library.clone()?;
         if appeared {
             let focus = library.read(cx).focus_handle();
             window.focus(&focus, cx);

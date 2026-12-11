@@ -169,7 +169,7 @@ impl HomeOwner for ControllerHomeOwner {
 
     fn refresh_other_homes(&self, cx: &mut App) {
         for editor in crate::entry::editors(cx) {
-            if editor.read(cx).window_key == self.window_key {
+            if editor.entity_id() == self.controller.entity_id() {
                 continue;
             }
             let library = editor.read(cx).library.clone();

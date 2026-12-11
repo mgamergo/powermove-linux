@@ -367,22 +367,43 @@ impl LinuxHome {
         let Some(kernel) = self.kernel.clone() else {
             return;
         };
-        #[cfg(not(test))]
-        let (wake_tx, wake_rx) = async_channel::unbounded();
-        #[cfg(not(test))]
-        let wake = Arc::new(move || {
-            let _ = wake_tx.try_send(());
-        });
-        // GPUI's deterministic test scheduler forbids a library worker thread
-        // waking foreground tasks. Tests ordinarily inject a queued port; if a
-        // production home is rendered in one, its completions are still picked
-        // up by the render-time poll rather than by a foreign-thread wake.
-        #[cfg(test)]
-        let wake = Arc::new(|| {});
-        #[cfg(test)]
-        let wake_rx: Option<async_channel::Receiver<()>> = None;
-        #[cfg(not(test))]
-        let wake_rx = Some(wake_rx);
+        #[cfg(feature = "linux-compile-shell")]
+        let (wake, wake_rx): (Arc<dyn Fn() + Send + Sync>, std::sync::mpsc::Receiver<()>) = {
+            // The compile shell's worker is a foreign thread. It writes into
+            // a synchronous queue and the foreground polls on the executor's
+            // own timer; waking GPUI's scheduler directly is forbidden.
+            let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+            (
+                Arc::new(move || {
+                    let _ = wake_tx.send(());
+                }),
+                wake_rx,
+            )
+        };
+        #[cfg(not(feature = "linux-compile-shell"))]
+        let (wake, wake_rx): (
+            Arc<dyn Fn() + Send + Sync>,
+            Option<async_channel::Receiver<()>>,
+        ) = {
+            #[cfg(not(test))]
+            {
+                let (wake_tx, wake_rx) = async_channel::unbounded();
+                (
+                    Arc::new(move || {
+                        let _ = wake_tx.try_send(());
+                    }),
+                    Some(wake_rx),
+                )
+            }
+            // GPUI's deterministic test scheduler forbids a library worker
+            // thread waking foreground tasks. Tests ordinarily inject a queued
+            // port; if a production home is rendered in one, its completions
+            // are still picked up by the render-time poll.
+            #[cfg(test)]
+            {
+                (Arc::new(|| {}), None)
+            }
+        };
         if let Err(error) =
             self.controller
                 .port
@@ -406,6 +427,32 @@ impl LinuxHome {
             });
         })
         .detach();
+        #[cfg(feature = "linux-compile-shell")]
+        cx.spawn(async move |this, cx| {
+            loop {
+                match wake_rx.try_recv() {
+                    Ok(()) => {
+                        while wake_rx.try_recv().is_ok() {}
+                        if this
+                            .update(cx, |home, cx| {
+                                home.poll_and_pump(cx);
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(20))
+                            .await;
+                    }
+                }
+            }
+        })
+        .detach();
+        #[cfg(not(feature = "linux-compile-shell"))]
         if let Some(wake_rx) = wake_rx {
             cx.spawn(async move |this, cx| {
                 while wake_rx.recv().await.is_ok() {
