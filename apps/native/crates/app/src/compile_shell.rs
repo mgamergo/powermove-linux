@@ -179,6 +179,7 @@ pub fn remaining_prefix_boundaries() -> &'static [&'static str] {
         "first-run account/cloud steps: the non-account flow is driven and presented; sign-in, cloud and download steps truthfully report unavailable pending product decisions",
         "render cache worker: media refresh watches and republishes modified sources through the engine-service polling worker; disk render-cache/background rendering remains M4",
         "export job admission/encoding: the shared Export sheet mounts and portable sheet/queue replies are wired, but engine-service jobs remain M4",
+        "second-instance launch forwarding: the compile closure proves real multi-window handoff, while the shipping instance forwarder in linux/entry.rs remains M4-owned legacy routing",
         "studio panes/native window lifecycle: platform-native objects remain outside Linux (M10)",
     ]
 }
@@ -774,7 +775,8 @@ mod tests {
             let engine = engine.clone();
             pm_shell::linux::open_integrated(
                 gpui::WindowOptions::default(),
-                move |host, _, cx| {
+                move |host, window, cx| {
+                    crate::entry::install_close_guard(host.clone(), window, cx);
                     let entity = cx.new(|cx| {
                         crate::session::Controller::new(
                             kernel.clone(),
@@ -2128,6 +2130,37 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_window_manager_close_uses_the_controller_close_path(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "compile-shell-window-close");
+        let project = cx.update(|cx| fixture.entity.read(cx).session.clone().unwrap().project);
+        let window: gpui::AnyWindowHandle = fixture.window.into();
+        let mut visual = gpui::VisualTestContext::from_window(window, cx);
+        assert!(
+            !visual.simulate_close(),
+            "the compile-shell close guard did not veto the window manager close"
+        );
+        let mut closed = false;
+        for _ in 0..80 {
+            cx.run_until_parked();
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(10));
+            closed = cx.update(|cx| !cx.windows().contains(&window));
+            if closed {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            closed,
+            "the controller close path did not remove its own window"
+        );
+        assert!(
+            fixture.kernel.published(&project).is_none(),
+            "the window closed without closing its kernel session"
+        );
+    }
+
+    #[gpui::test]
     fn closing_one_controller_removes_its_own_window_only(cx: &mut TestAppContext) {
         let first = open_transport_fixture(cx, "compile-shell-close-first");
         let second = open_transport_fixture(cx, "compile-shell-close-second");
@@ -3249,7 +3282,7 @@ mod tests {
         let path = fixture.profile.join("handoff.pmv");
         write_fixture_project(&path, None);
         let before = cx.update(|cx| cx.windows().len());
-        cx.update(|cx| {
+        fixture.entity.update(cx, |_, cx| {
             crate::entry::open_in_new_window(crate::entry::Pending::File(path), cx);
         });
         cx.run_until_parked();

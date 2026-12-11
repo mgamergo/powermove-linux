@@ -872,7 +872,7 @@ Common verification gates replace two entries that do not prove this contract on
 | CLI export where applicable | Pass: the CLI export seam is controller-independent in the compile closure |
 | Close with save, don't save and cancel | Fixed here: `closeProject` and the menu's `closeTab` now route into the real controller close-intent path, and Save, Don't Save and Cancel all pass through command dispatch |
 | Quit with a blocked close | Fixed here: `quit` and the menu's `pmQuit:` action now enter the real controller close-intent path and a Cancel answer keeps the session open; coordinated application quit after the last close remains a gap: the shared coordinator in `lifecycle.rs` is still coupled to AppKit window/sheet/termination objects and has no portable Linux seam in the compile closure |
-| Second-instance handoff | Pass in C27b: `linux_compile::entry::open_in_new_window` opens another real controller window sharing the same kernel, engine, profile and MCP host, then applies the handed-off pending project |
+| Second-instance handoff | Pass in C27b for the compile-closure handoff API: `linux_compile::entry::open_in_new_window` opens another real controller window sharing the same kernel, engine, profile and MCP host, then applies the handed-off pending project. Forwarded OS second-instance launches still enter the legacy shipping router in `linux/entry.rs` (M4-owned) until the C27 cutover |
 
 ### C28 — GPU media/caching/scopes sequence (M5, M3, M4, M10, M6)
 

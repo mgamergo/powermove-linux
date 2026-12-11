@@ -16,7 +16,7 @@ pub enum Pending {
 }
 
 use crate::session::Controller;
-use gpui::{AnyWindowHandle, App, AppContext, Entity, Global, WeakEntity};
+use gpui::{AnyWindowHandle, App, AppContext, Entity, Global, WeakEntity, Window};
 use std::{cell::RefCell, rc::Rc};
 
 #[derive(Default)]
@@ -69,11 +69,31 @@ pub fn editor_windows(cx: &App) -> Vec<(Entity<Controller>, AnyWindowHandle)> {
         .unwrap_or_default()
 }
 
+/// Routes a window-manager close through the controller's command surface so
+/// unsaved-work and kernel session close handling cannot be bypassed.
+pub fn install_close_guard(
+    host: Rc<RefCell<pm_shell::Host>>,
+    window: &mut Window,
+    cx: &App,
+) {
+    window.on_window_should_close(cx, move |_, _| {
+        host.borrow().request_close();
+        false
+    });
+}
+
 /// Opens another compile-shell editor window owned by the same kernel,
 /// engine, profile and MCP host as the current one. This is the Linux form of
 /// the product controller's multi-window handoff: every window has its own
 /// controller and shell host, while document state remains kernel-owned.
 pub fn open_in_new_window(pending: Pending, cx: &mut App) {
+    // Project Library calls here while its controller is already updating.
+    // The factory reads that controller for the shared kernel/profile, so it
+    // must wait until the caller's update ends.
+    cx.defer(move |cx| open_in_new_window_now(pending, cx));
+}
+
+fn open_in_new_window_now(pending: Pending, cx: &mut App) {
     let Some(source) = editors(cx).into_iter().next() else {
         crate::error_log::shared(cx)
             .borrow_mut()
@@ -95,7 +115,8 @@ pub fn open_in_new_window(pending: Pending, cx: &mut App) {
         let entity_slot = entity_slot.clone();
         pm_shell::linux::open_integrated(
             gpui::WindowOptions::default(),
-            move |host, _, cx| {
+            move |host, window, cx| {
+                install_close_guard(host.clone(), window, cx);
                 let entity = cx.new(|cx| {
                     Controller::new(
                         kernel.clone(),
