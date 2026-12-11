@@ -354,6 +354,10 @@ enum LinuxTaskSource {
 #[derive(Clone, Debug, PartialEq)]
 struct LinuxTaskRow {
     id: u64,
+    /// The durable queue allocates this row's id; task-owner rows allocate
+    /// theirs in their own lane. The two spaces overlap, so cancellation and
+    /// element identity must never mix them.
+    queue: bool,
     source: LinuxTaskSource,
     name: String,
     status: String,
@@ -371,6 +375,7 @@ fn linux_rows(projection: &serde_json::Value) -> Vec<LinuxTaskRow> {
         .filter_map(|row| {
             Some(LinuxTaskRow {
                 id: row.get("id")?.as_u64()?,
+                queue: true,
                 source: LinuxTaskSource::Export,
                 name: row
                     .get("name")
@@ -421,6 +426,7 @@ fn linux_background_row(task: &pm_promedia::tasks::Task, source: LinuxTaskSource
     };
     LinuxTaskRow {
         id: task.id.0,
+        queue: false,
         source,
         name: task.title.clone(),
         status: status.into(),
@@ -539,7 +545,36 @@ impl LinuxTasksWindow {
         &mut self.motion
     }
 
-    fn cancel(&self, id: u64, source: LinuxTaskSource, cx: &mut Context<Self>) {
+    fn cancel(&self, id: u64, source: LinuxTaskSource, queue_row: bool, cx: &mut Context<Self>) {
+        if queue_row {
+            // The durable queue owns this id. Its cancellation reaches a
+            // running export through the queue's own cancellation watch; the
+            // legacy lane answers when the shipping editor owns the run.
+            // Never touch task-owner lanes: their overlapping ids are
+            // different work.
+            let _ = crate::linux::cancel_running_export(id);
+            let store = self.store.clone();
+            let publish = self.publish.clone();
+            cx.spawn(async move |_, cx| {
+                // The queue worker answers from its own thread; waiting on
+                // the background executor keeps a foreign thread from waking
+                // this foreground task.
+                let _ = cx
+                    .background_executor()
+                    .spawn(async move {
+                        pollster::block_on(store.run(move |queue| {
+                            let result = queue.action(id, "cancel");
+                            if result.is_ok() {
+                                publish(queue);
+                            }
+                            result
+                        }))
+                    })
+                    .await;
+            })
+            .detach();
+            return;
+        }
         if source == LinuxTaskSource::Media {
             let _ = self.pro_media.act(
                 pm_promedia::tasks::TaskId(id),
@@ -553,23 +588,7 @@ impl LinuxTasksWindow {
         if source == LinuxTaskSource::Render && crate::linux::render_tasks::cancel(id) {
             return;
         }
-        if !(source == LinuxTaskSource::Export && crate::linux::cancel_running_export(id)) {
-            cancel_shared_export(id);
-        }
-        let store = self.store.clone();
-        let publish = self.publish.clone();
-        cx.spawn(async move |_, _| {
-            let _ = store
-                .run(move |queue| {
-                    let result = queue.action(id, "cancel");
-                    if result.is_ok() {
-                        publish(queue);
-                    }
-                    result
-                })
-                .await;
-        })
-        .detach();
+        cancel_shared_export(id);
     }
 
     fn watch(
@@ -580,8 +599,12 @@ impl LinuxTasksWindow {
         cx.spawn(async move |this, cx| {
             let mut shown = None;
             loop {
-                let projection = store
-                    .run(|queue| Ok(queue.projection()))
+                let read = store.clone();
+                let projection = cx
+                    .background_executor()
+                    .spawn(async move {
+                        pollster::block_on(read.run(|queue| Ok(queue.projection())))
+                    })
                     .await
                     .unwrap_or_else(|_| serde_json::json!([]));
                 let mut rows = linux_media_rows(&pro_media.snapshot());
@@ -624,6 +647,7 @@ impl Render for LinuxTasksWindow {
         let mut rows = Vec::new();
         for task in &self.rows {
             let id = task.id;
+            let queue_row = task.queue;
             let source = task.source;
             let active = matches!(task.status.as_str(), "Pending" | "Rendering");
             let failed = task.status == "Failed";
@@ -637,20 +661,21 @@ impl Render for LinuxTasksWindow {
                         false,
                     )
                     .on_click(cx.listener(move |view, _, _, cx| {
-                        view.cancel(id, source, cx);
+                        view.cancel(id, source, queue_row, cx);
                     })),
                 );
             }
             rows.push(
                 div()
                     .id(SharedString::from(format!(
-                        "linux-task-{}-{id}",
+                        "linux-task-{}{}-{id}",
                         match source {
                             LinuxTaskSource::Export => "export",
                             LinuxTaskSource::Captions => "captions",
                             LinuxTaskSource::Media => "media",
                             LinuxTaskSource::Render => "render",
-                        }
+                        },
+                        if queue_row { "-queue" } else { "" },
                     )))
                     .flex()
                     .items_center()
@@ -806,6 +831,33 @@ mod tests {
         assert_eq!(rows[0].id, 7);
         assert_eq!(super::linux_detail(&rows[0]), "Exporting · 42%");
         assert_eq!(super::linux_detail(&rows[1]), "encoder stopped");
+    }
+
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[test]
+    fn queue_and_owner_rows_never_share_a_cancellation_identity() {
+        // Both lanes allocate small integer ids independently; the row must
+        // carry which one owns its id or Cancel can stop unrelated work.
+        let queue_rows = super::linux_rows(&serde_json::json!([
+            {"id": 1, "name": "Queued", "status": "Rendering", "progress": 0.1}
+        ]));
+        assert!(queue_rows[0].queue);
+        let mut tasks = BackgroundTasks::default();
+        tasks
+            .enqueue(
+                "main".into(),
+                "p".into(),
+                TaskSpec {
+                    title: "Running".into(),
+                    kind: TaskKind::Export,
+                    unit: ProgressUnit::Frames,
+                    priority: 0,
+                    total: 10,
+                },
+            )
+            .unwrap();
+        let owner_rows = super::linux_shared_rows(&tasks);
+        assert!(!owner_rows[0].queue);
     }
 
     #[cfg(target_os = "linux")]
