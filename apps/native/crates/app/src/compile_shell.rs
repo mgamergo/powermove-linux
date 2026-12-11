@@ -84,7 +84,8 @@ pub fn extensions_are_capability_gated(extensions: &crate::extensions::Extension
 pub fn closure_module_references() -> usize {
     let media_objects: fn(&std::path::Path) -> std::path::PathBuf = crate::media::objects_dir;
     let format_facts: fn([f64; 2], f64) -> String = crate::panels::format_facts;
-    let render_frames_install: fn() = crate::render_frames::install;
+    let render_frames_install: fn(pm_engine_service::render_cache::DiskFrames) =
+        crate::render_frames::install;
     media_objects as usize
         + format_facts as usize
         + render_frames_install as usize
@@ -177,8 +178,6 @@ pub fn remaining_prefix_boundaries() -> &'static [&'static str] {
         "extensions execution: capability-gated refusal; inert project records and consent metadata are preserved but extension install/execution remains a pending product decision outside this closure",
         "store network browsing/install/publishing: store window state compiles and the page truthfully reports unavailable while store enablement remains a pending product decision",
         "first-run account/cloud steps: the non-account flow is driven and presented; sign-in, cloud and download steps truthfully report unavailable pending product decisions",
-        "render cache worker: media refresh watches and republishes modified sources through the engine-service polling worker; disk render-cache/background rendering remains M4",
-        "export job admission/encoding: the shared Export sheet mounts and portable sheet/queue replies are wired, but engine-service jobs remain M4",
         "second-instance launch forwarding: the compile closure proves real multi-window handoff, while the shipping instance forwarder in linux/entry.rs remains M4-owned legacy routing",
         "studio panes/native window lifecycle: platform-native objects remain outside Linux (M10)",
     ]
@@ -450,6 +449,7 @@ mod tests {
     struct CompileEngine {
         next_viewer: std::sync::atomic::AtomicU64,
         viewers: std::sync::Mutex<Vec<std::sync::Weak<CompileViewer>>>,
+        render_cache: pm_engine_service::render_cache::DiskFrames,
     }
 
     struct CompileViewer {
@@ -639,6 +639,10 @@ mod tests {
 
         fn export_activity(&self) -> pm_engine_service::runtime::ExportActivity {
             Default::default()
+        }
+
+        fn render_cache(&self) -> pm_engine_service::render_cache::DiskFrames {
+            self.render_cache.clone()
         }
     }
 
@@ -2494,6 +2498,196 @@ mod tests {
         }
     }
 
+    /// A protocol-faithful export child: admission, progress and terminal
+    /// status use the real parent-side `ExportHandle`, while no GPU or codec
+    /// is needed by the test suite.
+    fn write_fake_export_engine(path: &std::path::Path) {
+        std::fs::write(
+            path,
+            r#"#!/usr/bin/env python3
+import json, os, sys, time
+line = sys.stdin.readline()
+message = json.loads(line)
+request = message.get("start", message)
+job = request["job"]
+destination = request["destination"]
+
+def status(state, progress, path=None):
+    print(json.dumps({
+        "type": "status",
+        "job": job,
+        "class": "userJob",
+        "state": state,
+        "progress": progress,
+        "path": path,
+        "error": None,
+        "preview": None,
+        "notes": []
+    }), flush=True)
+
+status("running", 0.5)
+time.sleep(0.2)
+os.makedirs(os.path.dirname(destination), exist_ok=True)
+with open(destination, "wb") as output:
+    output.write(b"protocol export")
+status("done", 1.0, destination)
+"#,
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn install_fake_export_engine(fixture: &RealControllerFixture, cx: &mut TestAppContext) {
+        let executable = fixture.profile.join("fake-export-engine");
+        write_fake_export_engine(&executable);
+        fixture.entity.update(cx, |controller, _| {
+            controller.builtins.export_engine_executable = Some(executable);
+        });
+    }
+
+    fn cancel_save_prompt(fixture: &RealControllerFixture, cx: &mut TestAppContext) {
+        for _ in 0..160 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(60));
+            cx.run_until_parked();
+            if cx.did_prompt_for_new_path() {
+                cx.simulate_new_path_selection(|_| None);
+                cx.run_until_parked();
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let debug = cx.update(|cx| {
+            let controller = fixture.entity.read(cx);
+            (
+                controller.message.clone(),
+                controller.builtins.export_job.is_some(),
+                controller.builtins.export_retry.is_some(),
+                controller.builtins.export_modal.is_some(),
+            )
+        });
+        panic!("the export destination picker never opened: {debug:?}");
+    }
+
+    fn answer_save_prompt(
+        fixture: &RealControllerFixture,
+        cx: &mut TestAppContext,
+        path: std::path::PathBuf,
+    ) {
+        for _ in 0..160 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(60));
+            cx.run_until_parked();
+            if cx.did_prompt_for_new_path() {
+                cx.simulate_new_path_selection(move |_| Some(path));
+                cx.run_until_parked();
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let debug = cx.update(|cx| {
+            let controller = fixture.entity.read(cx);
+            (
+                controller.message.clone(),
+                controller.builtins.export_job.is_some(),
+                controller.builtins.export_retry.is_some(),
+                controller.builtins.export_modal.is_some(),
+            )
+        });
+        panic!("the export destination picker never opened: {debug:?}");
+    }
+
+    fn export_options() -> serde_json::Value {
+        let mut options = pm_promedia::export_panel::Options::new(1920, 1080, 30.);
+        options.range = "all".into();
+        serde_json::to_value(options).unwrap()
+    }
+
+    fn export_tasks_after(
+        fixture: &RealControllerFixture,
+        cx: &mut TestAppContext,
+        sequence: u64,
+    ) -> Vec<pm_promedia::tasks::Task> {
+        cx.update(|cx| {
+            fixture
+                .entity
+                .read(cx)
+                .builtins
+                .export_tasks
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|task| {
+                    task.kind == pm_promedia::tasks::TaskKind::Export && task.id.0 > sequence
+                })
+                .cloned()
+                .collect()
+        })
+    }
+
+    fn export_task_sequence(fixture: &RealControllerFixture, cx: &mut TestAppContext) -> u64 {
+        cx.update(|cx| {
+            fixture
+                .entity
+                .read(cx)
+                .builtins
+                .export_tasks
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|task| task.id.0)
+                .max()
+                .unwrap_or(0)
+        })
+    }
+
+    fn wait_for_export_completion(
+        fixture: &RealControllerFixture,
+        cx: &mut TestAppContext,
+        after: u64,
+        output: &std::path::Path,
+    ) -> pm_promedia::tasks::Task {
+        let mut completed = None;
+        for _ in 0..240 {
+            settle_kernel_events(fixture, cx);
+            let tasks = export_tasks_after(fixture, cx, after);
+            completed = tasks.into_iter().find(|task| {
+                task.state == pm_promedia::tasks::TaskState::Completed && output.is_file()
+            });
+            if completed.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        match completed {
+            Some(task) => task,
+            None => {
+                let debug = cx.update(|cx| {
+                    let controller = fixture.entity.read(cx);
+                    let tasks = controller
+                        .builtins
+                        .export_tasks
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|task| {
+                            format!(
+                                "{}:{}:{:?}:{:?}",
+                                task.id.0,
+                                task.title,
+                                task.state,
+                                task.diagnostic_for_log()
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    (controller.message.clone(), tasks)
+                });
+                panic!("the export never completed through its engine job: {debug:?}");
+            }
+        }
+    }
+
     fn seek_and_wait(fixture: &RealControllerFixture, cx: &mut TestAppContext, seconds: f64) {
         wait_for_controller(fixture, cx, "the viewer never opened", |controller| {
             controller.viewer.is_some()
@@ -3170,7 +3364,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn export_platform_failures_leave_the_sheet_dismissible(cx: &mut TestAppContext) {
+    fn cancelled_export_pickers_leave_the_sheet_dismissible(cx: &mut TestAppContext) {
         let fixture = open_transport_fixture(cx, "compile-shell-export-failure");
         assert!(send_integration(&fixture, cx, "export", vec![]));
         wait_for_controller(
@@ -3203,6 +3397,7 @@ mod tests {
             )
             .unwrap();
         finish_builtin_ticket(choose).unwrap();
+        cancel_save_prompt(&fixture, cx);
         let mut choosing_cleared = false;
         let mut reset_error = String::new();
         for _ in 0..160 {
@@ -3222,7 +3417,7 @@ mod tests {
         let controller_message = cx.update(|cx| fixture.entity.read(cx).message.clone());
         assert!(
             choosing_cleared,
-            "the unavailable destination chooser left destinationChoosing set: reset={reset_error} message={controller_message}"
+            "the cancelled destination chooser left destinationChoosing set: reset={reset_error} message={controller_message}"
         );
 
         let begin = runtime
@@ -3233,21 +3428,30 @@ mod tests {
             )
             .unwrap();
         finish_builtin_ticket(begin).unwrap();
-        let mut failure_closed = false;
+        cancel_save_prompt(&fixture, cx);
+        // A cancelled save panel is not a failure: the export releases its
+        // reservation and the sheet returns to its idle form.
+        wait_for_controller(
+            &fixture,
+            cx,
+            "the cancelled export never released its reservation",
+            |controller| controller.builtins.export_job.is_none(),
+        );
+        let mut resettable = false;
         for _ in 0..160 {
             settle_kernel_events(&fixture, cx);
-            let close = runtime
-                .panel_command("export", "export.closeFailure", &serde_json::Value::Null)
+            let reset = runtime
+                .panel_command("export", "export.reset", &serde_json::Value::Null)
                 .unwrap();
-            if finish_builtin_ticket(close).is_ok() {
-                failure_closed = true;
+            if finish_builtin_ticket(reset).is_ok() {
+                resettable = true;
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(
-            failure_closed,
-            "the unavailable export never reached a closable failure state"
+            resettable,
+            "the cancelled export left the sheet stuck outside its idle form"
         );
         let dismiss = runtime
             .panel_command("export", "export.dismiss", &serde_json::Value::Null)
@@ -3262,9 +3466,9 @@ mod tests {
     }
 
     #[gpui::test]
-    #[ignore = "C27 gap: immediate export execution needs apps/native/crates/engine-service/src/jobs.rs (M4-owned); the shared export panel mounts and its portable sheet/queue replies are wired"]
     fn parity_export_immediate(cx: &mut TestAppContext) {
         let fixture = open_transport_fixture(cx, "parity-export-immediate");
+        install_fake_export_engine(&fixture, cx);
         assert!(send_integration(&fixture, cx, "export", vec![]));
         wait_for_controller(
             &fixture,
@@ -3272,18 +3476,113 @@ mod tests {
             "the export panel never mounted",
             |controller| controller.builtins.views.contains_key("export"),
         );
-    }
-
-    #[gpui::test]
-    #[ignore = "C27 gap: queued export admission/execution needs apps/native/crates/engine-service/src/jobs.rs (M4-owned); durable queue projection/reveal plumbing is wired but rendering cannot start"]
-    fn parity_export_queued(cx: &mut TestAppContext) {
-        let fixture = open_transport_fixture(cx, "parity-export-queued");
-        assert!(send_integration(&fixture, cx, "renderPending", vec![]));
+        let runtime = cx.update(|cx| fixture.entity.read(cx).builtins.runtime.clone().unwrap());
+        let after = export_task_sequence(&fixture, cx);
+        let output = fixture.profile.join("immediate.mp4");
+        let begin = runtime
+            .panel_command(
+                "export",
+                "export.begin",
+                &serde_json::json!({"options": export_options()}),
+            )
+            .unwrap();
+        finish_builtin_ticket(begin).unwrap();
+        answer_save_prompt(&fixture, cx, output.clone());
+        let task = wait_for_export_completion(&fixture, cx, after, &output);
+        assert_eq!(task.state, pm_promedia::tasks::TaskState::Completed);
+        assert_eq!(task.completed, task.total);
+        assert_eq!(std::fs::read(&output).unwrap(), b"protocol export");
         wait_for_controller(
             &fixture,
             cx,
-            "the queued export never became visible",
-            |controller| controller.builtins.export_job.is_some(),
+            "the completed export reservation never released",
+            |controller| controller.builtins.export_job.is_none(),
+        );
+    }
+
+    #[gpui::test]
+    fn parity_export_queued(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "parity-export-queued");
+        install_fake_export_engine(&fixture, cx);
+        assert!(send_integration(&fixture, cx, "export", vec![]));
+        wait_for_controller(
+            &fixture,
+            cx,
+            "the export panel never mounted",
+            |controller| controller.builtins.views.contains_key("export"),
+        );
+        let runtime = cx.update(|cx| fixture.entity.read(cx).builtins.runtime.clone().unwrap());
+        let after = export_task_sequence(&fixture, cx);
+        let output = fixture.profile.join("queued.mp4");
+        let add = runtime
+            .panel_command(
+                "export",
+                "export.queue.add",
+                &serde_json::json!({"options": export_options()}),
+            )
+            .unwrap();
+        finish_builtin_ticket(add).unwrap();
+        answer_save_prompt(&fixture, cx, output.clone());
+        wait_for_controller(
+            &fixture,
+            cx,
+            "the queued export never left its picker reservation",
+            |controller| controller.builtins.export_job.is_none(),
+        );
+        assert!(send_integration(&fixture, cx, "renderPending", vec![]));
+        let task = wait_for_export_completion(&fixture, cx, after, &output);
+        assert_eq!(task.state, pm_promedia::tasks::TaskState::Completed);
+        assert_eq!(std::fs::read(&output).unwrap(), b"protocol export");
+    }
+
+    #[gpui::test]
+    fn parity_render_cache_commands_reach_the_engine_cache(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "parity-render-cache");
+        wait_for_controller(&fixture, cx, "the viewer never opened", |controller| {
+            controller.viewer.is_some()
+        });
+        assert!(send_integration(
+            &fixture,
+            cx,
+            "viewer.keepRendered",
+            vec![]
+        ));
+        for _ in 0..160 {
+            settle_kernel_events(&fixture, cx);
+            let message = cx.update(|cx| fixture.entity.read(cx).message.clone());
+            if message == "Render the selection first, then keep it" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let message = cx.update(|cx| fixture.entity.read(cx).message.clone());
+        assert_eq!(message, "Render the selection first, then keep it");
+        assert!(send_integration(
+            &fixture,
+            cx,
+            "viewer.deleteRendered",
+            vec![]
+        ));
+        wait_for_controller(
+            &fixture,
+            cx,
+            "Delete Rendered never answered from the engine cache",
+            |controller| controller.message == "No rendered frames",
+        );
+        // Render Selection admits through the real controller and waits for
+        // the viewer's first settled frame truthfully; no GPU is needed to
+        // reach that wait.
+        assert!(send_integration(
+            &fixture,
+            cx,
+            "viewer.renderSelection",
+            vec![]
+        ));
+        wait_for_controller(
+            &fixture,
+            cx,
+            "Render Selection never reached its settled-frame wait",
+            |controller| controller.message == "Reading the composition to render",
         );
     }
 
@@ -3311,7 +3610,44 @@ mod tests {
         assert!(cx.has_pending_prompt(), "controller message: {message}");
         cx.simulate_prompt_answer("Cancel");
         cx.run_until_parked();
-        cx.update(|cx| assert!(fixture.entity.read(cx).session.is_some()));
+        cx.update(|cx| {
+            assert!(fixture.entity.read(cx).session.is_some());
+            assert!(!crate::lifecycle::quitting(cx));
+        });
+        assert!(!pm_shell::session::quitting());
+    }
+
+    #[gpui::test]
+    fn parity_quit_after_final_successful_close(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "parity-quit-success");
+        let before = crate::lifecycle::quit_requests();
+        assert!(send_integration(
+            &fixture,
+            cx,
+            pm_shell::menu::QUIT_ACTION,
+            vec![]
+        ));
+        wait_for_controller(
+            &fixture,
+            cx,
+            "the clean project never closed for quit",
+            |controller| controller.session.is_none(),
+        );
+        let mut quit_requested = false;
+        for _ in 0..80 {
+            settle_kernel_events(&fixture, cx);
+            quit_requested = crate::lifecycle::quit_requests() > before;
+            if quit_requested {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            quit_requested,
+            "the final successful close never quit the app"
+        );
+        cx.update(|cx| assert!(!crate::lifecycle::quitting(cx)));
+        assert!(!pm_shell::session::quitting());
     }
 
     #[gpui::test]
