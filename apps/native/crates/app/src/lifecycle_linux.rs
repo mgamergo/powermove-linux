@@ -22,10 +22,67 @@ pub fn open_plan(has_project: bool, opening: bool, closing: bool) -> OpenPlan {
     }
 }
 
-/// The compile shell has no coordinated application quit yet. It therefore
-/// never reports one in progress; close-window behavior itself is real.
-pub(crate) fn quitting(_cx: &gpui::App) -> bool {
-    false
+/// Portable quit coordination for the Linux closure. The coordinator owns no
+/// platform object: it asks every registered controller to close, and when
+/// the last close succeeds GPUI quits the application.
+#[derive(Default)]
+struct LinuxQuit {
+    quitting: bool,
+}
+impl gpui::Global for LinuxQuit {}
+
+#[cfg(test)]
+static QUIT_REQUESTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn quitting(cx: &gpui::App) -> bool {
+    cx.try_global::<LinuxQuit>()
+        .is_some_and(|quit| quit.quitting)
+}
+
+#[cfg(test)]
+pub(crate) fn quit_requests() -> usize {
+    QUIT_REQUESTS.load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn cancel_quit(cx: &mut gpui::App) {
+    if cx.has_global::<LinuxQuit>() {
+        cx.global_mut::<LinuxQuit>().quitting = false;
+    }
+    pm_shell::session::set_quitting(false);
+}
+
+/// Starts an application quit through every open controller's ordinary close
+/// path. Dirty projects still ask their own save question; a cancellation or
+/// close failure cancels the quit.
+pub(crate) fn begin_quit(cx: &mut gpui::App) {
+    cx.default_global::<LinuxQuit>().quitting = true;
+    pm_shell::session::set_quitting(true);
+    for controller in crate::entry::editors(cx) {
+        let _ = controller.update(cx, |controller, cx| {
+            if controller.session.is_some() {
+                controller.request_close(Intent::Quit, cx);
+            }
+        });
+    }
+    finish_quit_if_closed(cx);
+}
+
+/// Quits once no registered controller still owns or is closing a project.
+fn finish_quit_if_closed(cx: &mut gpui::App) {
+    if !quitting(cx) {
+        return;
+    }
+    let open = crate::entry::editors(cx).into_iter().any(|controller| {
+        let controller = controller.read(cx);
+        controller.session.is_some() || controller.close_pending || controller.opening
+    });
+    if open {
+        return;
+    }
+    cancel_quit(cx);
+    #[cfg(test)]
+    QUIT_REQUESTS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    cx.quit();
 }
 
 pub(crate) fn reason(
@@ -173,9 +230,9 @@ impl Controller {
                                 Intent::Quit => "Closed for quit".into(),
                                 _ => "Closed".into(),
                             };
-                            if !matches!(intent, Intent::Quit)
-                                && let Some(handle) = window_handle
-                            {
+                            if intent == Intent::Quit {
+                                controller.closed_for_quit = true;
+                            } else if let Some(handle) = window_handle {
                                 let _ = handle.update(cx, |_, window, _| window.remove_window());
                             }
                         }
@@ -190,6 +247,9 @@ impl Controller {
                     }
                 }
                 cx.notify();
+                // A quit waits on every close, not only the ones it started:
+                // the last successful close of any intent finishes it.
+                cx.defer(finish_quit_if_closed);
             });
         })
         .detach();
@@ -223,10 +283,10 @@ impl Controller {
     /// never a region pick owned by the controller to end.
     pub(crate) fn end_region_pick(&self) {}
 
-    /// Cancels this window's pending close and any replacement queued behind
-    /// it. Coordinated application quit state is outside the Linux compile
-    /// closure, so there is no quit to cancel here.
+    /// Cancels this window's pending close, any coordinated application quit
+    /// waiting on it, and any replacement queued behind the close.
     pub fn cancel_close(&mut self, cx: &mut Context<Self>) {
+        cancel_quit(cx);
         if let Some(next) = self.replace_with.take() {
             self.dispose_pending(next, cx);
         }
@@ -327,6 +387,7 @@ impl Controller {
                     }
                 }
                 cx.notify();
+                cx.defer(finish_quit_if_closed);
             });
         })
         .detach();
