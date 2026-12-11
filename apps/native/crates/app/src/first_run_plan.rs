@@ -6,6 +6,25 @@ use std::path::{Path, PathBuf};
 
 pub(crate) const APPLICATION_SUPPORT: &str = "Library/Application Support";
 
+/// Durable onboarding marker. Written last, so leaving the flow runs it again.
+pub fn write_marker(profile: &Path, choices: &serde_json::Value) -> std::io::Result<()> {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let mut record = choices.clone();
+    record["version"] = 1.into();
+    let marker = pm_first_launch::ONBOARDING_MARKER;
+    let target = profile.join(marker);
+    let temporary = profile.join(format!("{marker}.{}.tmp", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    file.write_all(format!("{record}\n").as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(temporary, target)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
     /// Absent on an override with no source: isolated dev and test profiles.

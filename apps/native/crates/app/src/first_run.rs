@@ -1726,21 +1726,7 @@ pub fn spawn_watch(profile: PathBuf, tx: async_channel::Sender<Message>) {
 }
 /// Durable onboarding marker. Written last, so a closed window runs it again.
 pub fn write_marker(profile: &Path, choices: &serde_json::Value) -> std::io::Result<()> {
-    use std::{io::Write, os::unix::fs::OpenOptionsExt};
-    let mut record = choices.clone();
-    record["version"] = 1.into();
-    let marker = pm_first_launch::ONBOARDING_MARKER;
-    let target = profile.join(marker);
-    let temporary = profile.join(format!("{marker}.{}.tmp", std::process::id()));
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temporary)?;
-    file.write_all(format!("{record}\n").as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(temporary, target)
+    crate::first_run_plan::write_marker(profile, choices)
 }
 /// A later launch, before the library attaches: finishes a capture an earlier
 /// attempt already took, and never starts one (`later::resume_pending`). The
