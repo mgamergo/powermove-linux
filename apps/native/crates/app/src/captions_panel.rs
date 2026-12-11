@@ -757,10 +757,11 @@ impl Controller {
             return;
         }
         let chosen = {
+            let owner = crate::seams::window::WindowRef::new(self.shell_window_id(cx));
             let mut platform = crate::platform::linux::io(cx);
             crate::platform::PlatformIo::pick(
                 &mut platform,
-                &crate::seams::window::WindowRef::new(self.window_key),
+                &owner,
                 crate::platform::PickKind::Files {
                     extensions: CAPTION_EXTENSIONS.map(str::to_owned).into(),
                     multiple: false,
