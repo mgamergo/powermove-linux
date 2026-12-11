@@ -661,6 +661,20 @@ impl Controller {
                 without_offline,
             };
             if enqueue {
+                // The wait above spans the destination picker and queue
+                // admission: a cancellation landing anywhere in it (the
+                // project retiring, the person cancelling) must not still
+                // commit a queue row for work nobody will render.
+                if job.cancel.load(Ordering::Acquire) {
+                    let _ = this.update(cx, |v, cx| {
+                        if v.builtins.export_job.as_ref().is_some_and(|j| Arc::ptr_eq(j, &job)) {
+                            v.builtins.export_job = None;
+                            cx.notify();
+                        }
+                    });
+                    observe_polled(cx.background_executor(), &runtime, json!({"phase":"idle"})).await;
+                    return;
+                }
                 let queue_runtime = runtime.clone();
                 let added = run_polled(cx.background_executor(), &queue_store, move |queue| {
                     let result = frozen.record().and_then(|input| queue.add(input));
@@ -1270,7 +1284,9 @@ async fn execute_inner(
         frozen.publication.snapshot.render_comp().as_str(),
         &hosting,
     );
-    debug_assert!(extension_preflight.clean());
+    if let Some(refusal) = extension_preflight.delivery_refusal() {
+        return Err(refusal.into());
+    }
     #[cfg(test)]
     let request_began = std::time::Instant::now();
     let mut request = pm_engine_service::jobs::ExportRequest::new(
