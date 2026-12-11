@@ -784,6 +784,9 @@ impl Controller {
         if id != "export" || self.session.is_none() || self.home_visible {
             return;
         }
+        if self.builtins.export_modal.is_some() {
+            return;
+        }
         let Some(runtime) = self.ensure_builtins_runtime(cx) else {
             return;
         };
