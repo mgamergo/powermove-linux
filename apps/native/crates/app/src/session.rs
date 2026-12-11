@@ -7556,7 +7556,7 @@ impl Controller {
             self.leave_page(cx);
         }
         if name == "v4.platform" {
-            self.builtin_platform(cx);
+            self.builtin_platform(window, cx);
             return true;
         }
         if let Some(index) = name
@@ -7746,6 +7746,10 @@ impl Controller {
             }
             "import" => {
                 return self.compile_pick_media(cx);
+            }
+            "export" => {
+                self.show_builtin("export", window, cx);
+                return true;
             }
             "addCaption" | "importCaptions" | "exportCaptions" | "generateCaptions"
             | "deleteCaptions" | "splitCaption" => {

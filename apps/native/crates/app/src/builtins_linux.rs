@@ -1,5 +1,6 @@
 //! Linux compile-closure builtins host. This runs the real pm-builtins panel
 //! runtime for the controller; extension hosting remains capability-gated off.
+use crate::seams::modal::{ModalHost, ModalId, ModalPlacement};
 use crate::session::Controller;
 use gpui::{App, Context, Entity, WeakEntity, Window, prelude::*};
 use pm_builtins::Publication;
@@ -34,6 +35,7 @@ pub struct Host {
     pub timeline_menu: Option<crate::timeline_surface::Choose>,
     pub timeline_place: Option<(pm_shell::layout::Rect, f32)>,
     pub viewer_place: Option<pm_shell::layout::Rect>,
+    pub export_modal: Option<ModalId>,
 }
 
 impl Default for Host {
@@ -58,6 +60,7 @@ impl Default for Host {
             timeline_menu: None,
             timeline_place: None,
             viewer_place: None,
+            export_modal: None,
         }
     }
 }
@@ -508,7 +511,7 @@ impl Controller {
         };
         runtime.refuse_extension_hosting(crate::seams::extensions::LINUX_UNAVAILABLE);
         let mut tickets = Vec::new();
-        for panel in ["timeline", "viewer", "inspector"] {
+        for panel in ["timeline", "viewer", "inspector", "export"] {
             tickets.push((panel, runtime.mount(panel)));
         }
 
@@ -773,6 +776,99 @@ impl Controller {
         Some(view)
     }
 
+    /// Shows the Export sheet inside the compile shell's embedded modal slot.
+    /// The panel realm, model, surface view, platform requests and publication
+    /// drain are the shared v4 implementation; only the sheet presenter is the
+    /// Linux compile closure's modal seam.
+    pub fn show_builtin(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if id != "export" || self.session.is_none() {
+            return;
+        }
+        let Some(runtime) = self.ensure_builtins_runtime(cx) else {
+            return;
+        };
+        let tokens = self.host.borrow().tokens().clone();
+        if !self.builtins.views.contains_key(id) {
+            let publication = Publication {
+                panel: id.into(),
+                generation: 0,
+                surface: Arc::new(pm_surface::Surface::default()),
+            };
+            let natives = self.builtins.natives.clone();
+            let view = cx.new(|cx| {
+                crate::v4_view::SurfaceView::new(
+                    runtime.clone(),
+                    publication,
+                    tokens.clone(),
+                    natives,
+                    window,
+                    cx,
+                )
+            });
+            self.builtins.views.insert(id.into(), view);
+        }
+        if self.builtins.export_modal.is_none()
+            && let Some(view) = self.builtins.views.get(id).cloned()
+        {
+            let owner = crate::seams::window::WindowRef::new(cx.entity().entity_id().as_u64());
+            let mut modal = self.compile_sheet_host.borrow().modal();
+            let modal_id = modal.reserve(ModalPlacement::Sheet(owner));
+            let fill = tokens.colors.panel;
+            let width = tokens.metrics.sheet_width_wide;
+            let height = tokens.metrics.settings_height;
+            let radius = tokens.radius.xl;
+            let view = view.downgrade();
+            modal.present(
+                modal_id,
+                Rc::new(move || {
+                    let content = view.upgrade().map_or_else(
+                        || gpui::div().into_any_element(),
+                        |view| view.into_any_element(),
+                    );
+                    gpui::div()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            gpui::div()
+                                .w(gpui::px(width))
+                                .h(gpui::px(height))
+                                .rounded(gpui::px(radius))
+                                .overflow_hidden()
+                                .bg(gpui::rgb(fill))
+                                .child(content),
+                        )
+                        .into_any_element()
+                }),
+                cx,
+            );
+            self.builtins.export_modal = Some(modal_id);
+        }
+        let facts = self.builtins_facts();
+        let panel = id.to_owned();
+        cx.background_executor()
+            .spawn(async move {
+                runtime.update_facts(facts);
+                // Extension execution is capability-gated off in this closure,
+                // so the sheet truthfully sees no installed export producers.
+                runtime.set_export_extensions(json!([]));
+                if let Ok(ticket) = runtime.show(&panel) {
+                    let _ = pollster::block_on(ticket);
+                }
+            })
+            .detach();
+        cx.notify();
+    }
+
+    /// Closes the embedded Export sheet without retiring its panel view.
+    pub fn close_export_sheet(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.builtins.export_modal.take() {
+            self.compile_sheet_host.borrow().modal().dismiss(id, cx);
+            cx.notify();
+        }
+    }
+
     /// Mounts one published builtin as the real shared `SurfaceView` element.
     pub fn builtin_panel(
         &mut self,
@@ -827,7 +923,7 @@ impl Controller {
     /// Answers builtin platform requests that belong to the mounted compile
     /// closure. Extension/file-dialog/media services remain capability-gated
     /// and receive an explicit unavailable error rather than a silent success.
-    pub fn builtin_platform(&mut self, cx: &mut Context<Self>) {
+    pub fn builtin_platform(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use serde_json::Value;
         let Some(runtime) = self.builtins.runtime.clone() else {
             return;
@@ -905,9 +1001,61 @@ impl Controller {
                     }
                     Ok(Value::Null)
                 }
+                "export.cancel" => {
+                    if let Some(job) = &self.builtins.export_job {
+                        job.cancel.store(true, std::sync::atomic::Ordering::Release);
+                    } else {
+                        let _ = runtime.observe_export(json!({"phase":"cancelled"}));
+                        self.close_export_sheet(cx);
+                    }
+                    Ok(Value::Null)
+                }
+                "export.showInFinder" => {
+                    if let Some(path) = request.input["path"].as_str() {
+                        crate::platform::reveal(std::path::Path::new(path));
+                    }
+                    Ok(Value::Null)
+                }
+                "export.reveal" => {
+                    self.show_builtin("export", window, cx);
+                    Ok(Value::Null)
+                }
+                "export.dismiss" => {
+                    self.close_export_sheet(cx);
+                    Ok(Value::Null)
+                }
+                "export.queue.list" => {
+                    self.publish_render_queue();
+                    Ok(Value::Null)
+                }
+                "export.queue.finder" => {
+                    let id = request.input["id"].as_u64().unwrap_or(0);
+                    let store = crate::render_queue::store(&self.profile);
+                    let _ = std::thread::spawn(move || {
+                        if let Ok(Some(path)) =
+                            pollster::block_on(store.run(move |queue| Ok(queue.completed_path(id))))
+                        {
+                            crate::platform::reveal(&path);
+                        }
+                    });
+                    Ok(Value::Null)
+                }
                 operation => Err(format!("Native service unavailable: {operation}")),
             };
             runtime.platform_reply(request.id, result);
+        }
+    }
+
+    /// Publishes the durable render queue projection to the shared export
+    /// panel runtime. Queue storage is portable; rendering jobs still stop at
+    /// the M4-owned engine-service admission boundary.
+    pub fn publish_render_queue(&self) {
+        if let Some(runtime) = self.builtins.runtime.clone() {
+            let store = crate::render_queue::store(&self.profile);
+            store.submit(move |queue| {
+                let _ = runtime.observe_render_queue(queue.projection());
+                Ok(())
+            });
         }
     }
 
