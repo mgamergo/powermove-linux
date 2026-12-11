@@ -565,6 +565,110 @@ impl Preview {
             },
         })
     }
+
+    /// Present one validated disk-cache frame. The stored bytes are the
+    /// composition's final RGBA16F frame; the display pass performs the
+    /// viewer's one scaling/conversion pass exactly as for a drawn source.
+    pub fn cached_frame(
+        &mut self,
+        rgba16f: &[u8],
+        width: u32,
+        height: u32,
+        channels: Channels,
+        presentation_size: [u32; 2],
+    ) -> Result<PreviewFrame> {
+        ensure!(width > 0 && height > 0, "empty cached frame");
+        let row = width as usize * 8;
+        ensure!(
+            rgba16f.len() == row * height as usize,
+            "cached frame byte length does not match its size"
+        );
+        let presentation_size = bounded_presentation_size(
+            presentation_size,
+            self.renderer.device().limits().max_texture_dimension_2d,
+        );
+        let texture = Arc::new(
+            self.renderer
+                .device()
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("Powermove disk render cache frame"),
+                    size: wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                }),
+        );
+        // Texture writes need a 256-byte row stride; cache rows are tightly
+        // packed. Copy through a padded staging row layout when needed.
+        let stride = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
+        let mut staged;
+        let bytes: &[u8] = if stride == row {
+            rgba16f
+        } else {
+            staged = vec![0u8; stride * height as usize];
+            for y in 0..height as usize {
+                staged[y * stride..y * stride + row]
+                    .copy_from_slice(&rgba16f[y * row..(y + 1) * row]);
+            }
+            &staged
+        };
+        self.renderer.queue().write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(stride as u32),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        if self.display.is_none() {
+            self.display = Some(display::Renderer::new(self.renderer.device()));
+        }
+        let Some(display) = self.display.as_mut() else {
+            bail!("viewer display pass is unavailable");
+        };
+        let started = Instant::now();
+        let output = display.render(
+            self.renderer.device(),
+            self.renderer.queue(),
+            &texture,
+            channels,
+            presentation_size[0],
+            presentation_size[1],
+            None,
+        );
+        self.renderer.wait_idle();
+        if let Some(error) = self.renderer.watchdog_stopped() {
+            bail!("{error}");
+        }
+        let cost = started.elapsed().as_secs_f64() * 1000.;
+        Ok(PreviewFrame {
+            texture: output,
+            source: texture,
+            failure: None,
+            cost: FrameCost {
+                total_ms: cost,
+                gpu_ms: cost,
+            },
+        })
+    }
 }
 
 /// Keep the extracted ranges alive for every consumer of the scene's paths.

@@ -511,20 +511,20 @@ pub type ScopeTap = (
     async_channel::Sender<crate::ScopeResult>,
 );
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub type ExportActivity = crate::jobs::Activity;
 
 /// Minimal activity flag on platforms whose export scheduler has not yet
 /// converged. It has the same ownership rule as the macOS activity: clones
 /// share one busy/epoch state.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 #[derive(Clone, Default)]
 pub struct ExportActivity {
     busy: Arc<std::sync::atomic::AtomicBool>,
     epoch: Arc<std::sync::atomic::AtomicU64>,
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 impl ExportActivity {
     pub fn set(&self, busy: bool) {
         self.busy.store(busy, std::sync::atomic::Ordering::Release);
@@ -682,7 +682,6 @@ pub(crate) fn unsupported(what: &str) -> anyhow::Error {
 pub mod macos_adapter {
     use super::*;
     use crate::{EngineService, Viewer, ViewerConfig};
-    use anyhow::Context as _;
     use std::sync::Mutex;
 
     /// Direct Metal presentation token. The existing macOS engine presents
@@ -1040,6 +1039,7 @@ pub mod linux_adapter {
         next: AtomicU64,
         viewers: Mutex<BTreeMap<ViewerId, Weak<Inner>>>,
         activity: Arc<ViewerActivity>,
+        disk: crate::render_cache::DiskFrames,
     }
 
     impl LinuxEngineHost {
@@ -1077,16 +1077,28 @@ pub mod linux_adapter {
                 next: AtomicU64::new(1),
                 viewers: Mutex::new(BTreeMap::new()),
                 activity: Arc::new(ViewerActivity::default()),
+                disk: crate::render_cache::DiskFrames::default(),
             })
         }
 
         /// Use the shell's shared activity object instead of this host's
         /// default. Call before opening the host's first viewer.
         pub fn share_activity(&mut self, activity: ExportActivity) {
-            self.activity = Arc::new(ViewerActivity {
-                activity,
-                playing: AtomicUsize::new(0),
-            });
+            crate::jobs::watch_activity(&activity);
+            self.disk.set_activity(activity.clone());
+            self.activity = shared_viewer_activity(activity);
+        }
+
+        /// Use the shell's render cache instead of this host's empty default.
+        /// Call before opening the host's first viewer; playback observations,
+        /// fills and the app's commands must share one identity space.
+        pub fn share_render_cache(&mut self, disk: crate::render_cache::DiskFrames) {
+            disk.set_activity(self.activity.activity.clone());
+            self.disk = disk;
+        }
+
+        pub fn render_cache(&self) -> crate::render_cache::DiskFrames {
+            self.disk.clone()
         }
 
         pub fn attach_gpu(&self, device: wgpu::Device, queue: wgpu::Queue) {
@@ -1110,6 +1122,7 @@ pub mod linux_adapter {
                 self.audio.clone(),
                 self.notifications_send.clone(),
                 self.activity.clone(),
+                self.disk.clone(),
             )?;
             feed.attach_consumer(runtime.inner.consumer())?;
             self.viewers
@@ -1174,7 +1187,10 @@ pub mod linux_adapter {
         }
 
         fn memory_usage(&self) -> crate::memory::CacheUsage {
-            crate::memory::CacheUsage::default()
+            crate::memory::CacheUsage {
+                disk_read_ahead_bytes: self.disk.ready_bytes(),
+                ..Default::default()
+            }
         }
 
         fn export_activity(&self) -> ExportActivity {
@@ -1260,6 +1276,9 @@ pub mod linux_adapter {
     struct ResolvedMedia {
         viewer: Option<Arc<linux_viewer::Media>>,
         paths: Arc<pm_export::render::MediaPaths>,
+        /// What rendered frames are drawn from: `paths` without Automatic's
+        /// high-resolution proxies, matching the paused frame's rendition.
+        rendered: Arc<pm_export::render::MediaPaths>,
         audio: linux_audio::AudioMedia,
         owner: Arc<dyn Any + Send + Sync>,
         stamp: (u64, u64),
@@ -1294,6 +1313,23 @@ pub mod linux_adapter {
     }
 
     /// Viewer playback activity shared by every Linux runtime on one host.
+    /// One activity object shared by several hosts keeps one playback count:
+    /// a pause in one window must not release another window's playback.
+    fn shared_viewer_activity(activity: ExportActivity) -> Arc<ViewerActivity> {
+        static SHARED: Mutex<BTreeMap<usize, Weak<ViewerActivity>>> = Mutex::new(BTreeMap::new());
+        let key = Arc::as_ptr(&activity.flag()) as usize;
+        let mut shared = SHARED.lock().unwrap();
+        if let Some(activity) = shared.get(&key).and_then(Weak::upgrade) {
+            return activity;
+        }
+        let activity = Arc::new(ViewerActivity {
+            activity,
+            playing: AtomicUsize::new(0),
+        });
+        shared.insert(key, Arc::downgrade(&activity));
+        activity
+    }
+
     /// The pro-media workers read the busy flag: reference counting keeps one
     /// viewer's Pause from releasing another viewer's playback.
     #[derive(Default)]
@@ -1331,6 +1367,9 @@ pub mod linux_adapter {
         activity: Arc<ViewerActivity>,
         notifications: async_channel::Sender<()>,
         consumer: Arc<Consumer>,
+        disk: crate::render_cache::DiskFrames,
+        cache_played: Mutex<Option<i64>>,
+        cache_hits: AtomicU64,
     }
 
     impl Inner {
@@ -1372,6 +1411,15 @@ pub mod linux_adapter {
                 ticks = ticks.min(end);
             }
             ticks.max(0)
+        }
+
+        /// The start of the composition frame shown at `ticks`. Transport
+        /// status stays continuous, but a presented frame is the discrete
+        /// output frame containing that instant; a disk-cache key exists only
+        /// at those starts.
+        fn frame_time(state: &State, ticks: i64) -> i64 {
+            let frame = state.rate.frame_of(ticks);
+            state.rate.frame_start(frame).unwrap_or(ticks).max(0)
         }
 
         fn wrap(
@@ -1436,6 +1484,25 @@ pub mod linux_adapter {
             })
         }
 
+        /// A paused/rendered frame does not read Automatic's performance
+        /// proxies: the disk cache would otherwise fill with proxy pixels and
+        /// be orphaned at every pause/play rendition change.
+        fn rendered_catalog_paths(
+            catalog: &MediaCatalog,
+            mode: MediaMode,
+        ) -> Arc<pm_export::render::MediaPaths> {
+            if mode == MediaMode::Automatic && !catalog.automatic_proxies.is_empty() {
+                return Self::catalog_paths(
+                    &MediaCatalog {
+                        automatic_proxies: Default::default(),
+                        ..catalog.clone()
+                    },
+                    mode,
+                );
+            }
+            Self::catalog_paths(catalog, mode)
+        }
+
         /// Kernel project media is authoritative where both seams name an
         /// asset; the rendition catalog is authoritative when it chooses a
         /// proxy/optimized copy or intentionally leaves an asset out in
@@ -1466,6 +1533,58 @@ pub mod linux_adapter {
                 }
             }
             merged
+        }
+
+        /// The local content identity of one document's pinned resources and
+        /// rendition paths. Resource generations are per feed, so the document
+        /// id is mixed in; the document's own revision and pointer remain
+        /// separate identity parts, and a generation that changes without pin
+        /// changes only re-proves the same fingerprint.
+        fn scene_content(
+            doc_id: u64,
+            paths: &pm_export::render::MediaPaths,
+            resources: &crate::resources::ResourceSnapshot,
+        ) -> u64 {
+            let mut hash = blake3::Hasher::new();
+            let bytes = |hash: &mut blake3::Hasher, bytes: &[u8]| {
+                hash.update(&(bytes.len() as u64).to_le_bytes());
+                hash.update(bytes);
+            };
+            hash.update(&doc_id.to_le_bytes());
+            hash.update(&resources.generation.to_le_bytes());
+            for (asset, path) in &paths.paths {
+                bytes(&mut hash, b"path");
+                bytes(&mut hash, asset.as_bytes());
+                bytes(&mut hash, path.as_os_str().as_encoded_bytes());
+            }
+            for asset in &paths.resolving {
+                bytes(&mut hash, b"resolving");
+                bytes(&mut hash, asset.as_bytes());
+            }
+            for (asset, path) in &paths.originals {
+                bytes(&mut hash, b"original");
+                bytes(&mut hash, asset.as_bytes());
+                bytes(&mut hash, path.as_os_str().as_encoded_bytes());
+            }
+            u64::from_le_bytes(
+                hash.finalize().as_bytes()[..8]
+                    .try_into()
+                    .expect("eight bytes"),
+            )
+        }
+
+        fn rendered_scene(
+            snapshot: &Snapshot,
+            composition: &str,
+            paths: &pm_export::render::MediaPaths,
+            resources: &crate::resources::ResourceSnapshot,
+        ) -> crate::render::Scene {
+            crate::render::Scene {
+                doc: snapshot.document.clone(),
+                comp: composition.to_owned(),
+                media: Arc::new(paths.clone()),
+                content: Self::scene_content(snapshot.doc_id, paths, resources),
+            }
         }
 
         fn cached_media(state: &State) -> Option<ResolvedMedia> {
@@ -1512,10 +1631,17 @@ pub mod linux_adapter {
                 let catalog_paths = Self::catalog_paths(&catalog, mode);
                 let merged = Self::merge_media_paths(&catalog, &catalog_paths, &viewer.paths);
                 let paths = Arc::new(merged);
+                let rendered_catalog = Self::rendered_catalog_paths(&catalog, mode);
+                let rendered = Arc::new(Self::merge_media_paths(
+                    &catalog,
+                    &rendered_catalog,
+                    &viewer.paths,
+                ));
                 let resolved = ResolvedMedia {
                     audio: linux_audio::AudioMedia::owned(viewer.clone(), paths.clone()),
                     owner: viewer.clone(),
                     paths,
+                    rendered,
                     viewer: Some(viewer),
                     stamp: (snapshot.doc_id, snapshot.revision),
                 };
@@ -1884,6 +2010,7 @@ pub mod linux_adapter {
             audio: linux_audio::Audio,
             notifications: async_channel::Sender<()>,
             activity: Arc<ViewerActivity>,
+            disk: crate::render_cache::DiskFrames,
         ) -> Result<Self> {
             let state = State {
                 snapshot: request.snapshot,
@@ -1935,6 +2062,9 @@ pub mod linux_adapter {
                     live: AtomicBool::new(true),
                     latest: Mutex::new(Arc::new(crate::resources::ResourceSnapshot::default())),
                 }),
+                disk,
+                cache_played: Mutex::new(None),
+                cache_hits: AtomicU64::new(0),
             });
             Ok(Self { inner })
         }
@@ -1947,6 +2077,11 @@ pub mod linux_adapter {
         #[cfg(test)]
         pub(crate) fn consumer_resource_definitions(&self) -> usize {
             self.inner.consumer.latest().definitions.len()
+        }
+
+        #[cfg(test)]
+        pub(crate) fn cache_hits(&self) -> u64 {
+            self.inner.cache_hits.load(Ordering::Relaxed)
         }
     }
 
@@ -2397,8 +2532,11 @@ pub mod linux_adapter {
                 self.inner.state.lock().unwrap().shown,
                 "viewer runtime is hidden"
             );
+            // Even a caller-driven still draw is GPU activity: a background
+            // fill gives up its next band and starts its idle delay again.
+            self.inner.activity.activity.touch();
             let mut media = None;
-            let (snapshot, media, time, playing, quality_scale, run) = loop {
+            let (snapshot, media, composition, time, playing, playing_rate, quality_scale, run) = loop {
                 if media.is_none() {
                     media = Some(self.inner.resolve_media()?);
                 }
@@ -2428,14 +2566,17 @@ pub mod linux_adapter {
                 } else {
                     state.skim.map_or(state.time_ticks, |time| time.get())
                 };
+                let time = Inner::frame_time(&state, time);
                 break (
                     request
                         .snapshot
                         .clone()
                         .unwrap_or_else(|| state.snapshot.clone()),
                     media,
+                    state.composition.clone(),
                     time,
                     playing,
+                    state.playback.as_ref().map(|play| play.rate),
                     quality_scale,
                     state.playback.as_ref().map(|play| play.run),
                 );
@@ -2465,16 +2606,72 @@ pub mod linux_adapter {
             }
             let preview = &mut preview.as_mut().unwrap().1;
             let resources = self.inner.consumer.latest();
-            let preview_frame = preview.frame(
-                &snapshot,
-                &media.paths,
-                &resources,
-                Ticks::new(time).unwrap_or(Ticks::ZERO),
-                playing,
-                quality_scale,
-                request.channels,
-                request.presentation_size,
-            )?;
+            let frame_time = Ticks::new(time).unwrap_or(Ticks::ZERO);
+            let scene = Inner::rendered_scene(&snapshot, &composition, &media.rendered, &resources);
+            let disk = &self.inner.disk;
+            if let Ok((width, height)) =
+                pm_export::render::composition_size(&snapshot.document, &composition)
+            {
+                disk.viewing(linux_viewer::preview_size(
+                    width,
+                    height,
+                    request.presentation_size[0],
+                    request.presentation_size[1],
+                    quality_scale,
+                ));
+            }
+            // Extensions that have not finished loading are not a fill's
+            // source: their frames would miss effects. Font installation is
+            // observed before the cache identity is compared, as on macOS.
+            if !resources.pending {
+                disk.observe(
+                    &scene,
+                    &resources.definitions,
+                    None,
+                    None,
+                    Some(self.inner.fonts.generation()),
+                    snapshot.doc_id,
+                    frame_time,
+                );
+            }
+            let patience = if playing {
+                crate::render_cache::PATIENCE
+            } else if request.scrubbing {
+                Duration::ZERO
+            } else {
+                crate::render_cache::PAUSED_PATIENCE
+            };
+            let cached = if resources.pending {
+                None
+            } else {
+                match disk.read_within(&scene, frame_time, patience) {
+                    crate::render_cache::Read::Frame(size, pixels, _) => Some((size, pixels)),
+                    _ => None,
+                }
+            };
+            let preview_frame = match cached {
+                Some((size, pixels)) => {
+                    let frame = preview.cached_frame(
+                        &pixels,
+                        size.width,
+                        size.height,
+                        request.channels,
+                        request.presentation_size,
+                    )?;
+                    self.inner.cache_hits.fetch_add(1, Ordering::Relaxed);
+                    frame
+                }
+                None => preview.frame(
+                    &snapshot,
+                    &media.paths,
+                    &resources,
+                    frame_time,
+                    playing,
+                    quality_scale,
+                    request.channels,
+                    request.presentation_size,
+                )?,
+            };
             if let Some((config, frames)) = self.inner.scope_request() {
                 // The scope reads the same floating-point composition frame the
                 // presentation pass composited. Output analysis applies the
@@ -2493,7 +2690,7 @@ pub mod linux_adapter {
                         });
                 }
                 self.inner.hold_scope_frame(
-                    Ticks::new(time).unwrap_or(Ticks::ZERO),
+                    frame_time,
                     request.presentation_size.into(),
                     preview_frame.source.clone(),
                     config,
@@ -2517,8 +2714,28 @@ pub mod linux_adapter {
                     measure.measure_still(cost.total_ms, refresh_ms, quality_scale)
                 }
             };
+            // Frames skipped between two played frames at normal speed did
+            // not play in real time. Background rendering uses those marks;
+            // seeks and irregular rates are not drops.
+            {
+                let mut last = self.inner.cache_played.lock().unwrap();
+                if playing && playing_rate == Some(PlaybackRate::NORMAL) {
+                    if let Some((n, id)) = disk.frame_id(&scene, frame_time) {
+                        if let Some(before) = last.replace(n)
+                            && n > before + 1
+                            && n - before <= 48
+                        {
+                            disk.dropped(before, (n, id));
+                        }
+                    } else {
+                        *last = None;
+                    }
+                } else {
+                    *last = None;
+                }
+            }
             let frame = ViewerFrame {
-                time: Ticks::new(time).unwrap_or(Ticks::ZERO),
+                time: frame_time,
                 size: request.presentation_size.into(),
                 texture: ViewerTexture::from_arc(
                     preview_frame.texture as Arc<dyn Any + Send + Sync>,
@@ -2580,6 +2797,27 @@ pub mod linux_adapter {
                 document: Arc::new(pm_model::Document::new(
                     Some(pm_model::canonical::canonical_project(root)),
                     1,
+                )),
+            }
+        }
+
+        fn blue_solid_snapshot_revision_two() -> Snapshot {
+            let root = pm_model::json::parse(
+                r##"{"id":"P","name":"P","compId":"C","compName":"C","w":16,"h":16,"fps":30,"dur":1,"bg":"#000000",
+                "layers":[{"id":"blue","type":"solid","name":"blue","from":0,"dur":1,"on":true,"solo":false,"mblur":false,
+                "p":{"position.x":{"v":0,"kf":[]},"position.y":{"v":0,"kf":[]},"anchor.x":{"v":0,"kf":[]},"anchor.y":{"v":0,"kf":[]},"scale.x":{"v":100,"kf":[]},"scale.y":{"v":100,"kf":[]},"rotation":{"v":0,"kf":[]},"opacity":{"v":100,"kf":[]}},
+                "fx":[],"masks":[],"d":{"color":"#0000FF","w":16,"h":16}}],
+                "comps":{},"assets":{},"markers":[],"work":[0,1],"params":{}}"##,
+            )
+            .unwrap();
+            Snapshot {
+                #[cfg(feature = "kernel")]
+                extension_bundle: Default::default(),
+                doc_id: 1,
+                revision: 2,
+                document: Arc::new(pm_model::Document::new(
+                    Some(pm_model::canonical::canonical_project(root)),
+                    2,
                 )),
             }
         }
@@ -3064,6 +3302,158 @@ pub mod linux_adapter {
             // after the queue is idle; tearing the device down while that worker
             // is still finishing crashes the driver, not the runtime. Let the
             // small offscreen compilation drain before testing teardown too.
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+
+        #[test]
+        fn the_cache_scene_uses_the_viewers_current_rendition_and_resource_pins() {
+            let snapshot = solid_snapshot();
+            let composition = snapshot.render_comp();
+            let original = std::path::PathBuf::from("original.mov");
+            let proxy = std::path::PathBuf::from("proxy.mov");
+            let mut paths = pm_export::render::MediaPaths::default();
+            paths.insert("asset", proxy.clone());
+            paths.originals.insert("asset".into(), original.clone());
+            let resources = ResourceSnapshot::default();
+            let scene = Inner::rendered_scene(&snapshot, &composition, &paths, &resources);
+            assert_eq!(scene.media.paths["asset"], proxy);
+            assert_eq!(scene.media.originals["asset"], original);
+            let changed = ResourceSnapshot {
+                generation: 2,
+                ..resources
+            };
+            assert_ne!(
+                Inner::rendered_scene(&snapshot, &composition, &paths, &changed).content,
+                scene.content,
+                "a resource-pin change reobserves the cache identity"
+            );
+            let mut original_paths = paths.clone();
+            original_paths.insert("asset", original);
+            assert_ne!(
+                Inner::rendered_scene(
+                    &snapshot,
+                    &composition,
+                    &original_paths,
+                    &ResourceSnapshot::default(),
+                )
+                .content,
+                scene.content,
+                "a rendition change reobserves the cache identity"
+            );
+        }
+
+        #[test]
+        fn playback_reads_the_disk_cache_only_for_current_inputs() {
+            let mut host = host();
+            let disk = crate::render_cache::DiskFrames::default();
+            let dir = tempfile::tempdir().unwrap();
+            disk.set_storage(Some((dir.path().join("frames"), 1 << 30)))
+                .unwrap();
+            host.share_render_cache(disk.clone());
+            let snapshot = solid_snapshot();
+            let composition = snapshot.render_comp();
+            let scene = Inner::rendered_scene(
+                &snapshot,
+                &composition,
+                &pm_export::render::MediaPaths::default(),
+                &ResourceSnapshot::default(),
+            );
+            disk.observe(
+                &scene,
+                &[],
+                None,
+                None,
+                Some(host.fonts.generation()),
+                snapshot.doc_id,
+                Ticks::ZERO,
+            );
+            disk.test_ready();
+            for frame in 0..30 {
+                disk.test_put(frame, 0.25);
+            }
+            let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
+            let (_id, runtime) = host.open(request(snapshot.clone()), &feed).unwrap();
+            scope_draw(&runtime);
+            assert_eq!(runtime.cache_hits(), 1, "a paused frame reads the cache");
+            feed.publish(Arc::new(ResourceSnapshot {
+                pending: true,
+                ..ResourceSnapshot::default()
+            }))
+            .unwrap();
+            scope_draw(&runtime);
+            assert_eq!(
+                runtime.cache_hits(),
+                1,
+                "extensions still loading never validate a rendered frame"
+            );
+            feed.publish(Arc::new(ResourceSnapshot::default())).unwrap();
+            scope_draw(&runtime);
+            assert_eq!(runtime.cache_hits(), 2, "the settled frame reads the cache");
+
+            runtime
+                .command(TransportCommand::Play {
+                    rate: PlaybackRate::NORMAL,
+                })
+                .unwrap();
+            let frame_ticks = pm_time::Rate::FPS_30.exact_frame_ticks().unwrap();
+            let start = Instant::now();
+            let continuous = loop {
+                let time = runtime.status().time.get();
+                if time > 0 && time % frame_ticks != 0 {
+                    break time;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(2),
+                    "playback never ran on a continuous clock"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            assert!(
+                continuous < frame_ticks * 30,
+                "the test playback ran past its cached frames"
+            );
+            scope_draw(&runtime);
+            assert_eq!(
+                runtime.cache_hits(),
+                3,
+                "playback reads the frame containing its continuous transport time"
+            );
+            runtime.command(TransportCommand::Pause).unwrap();
+
+            let edited = blue_solid_snapshot_revision_two();
+            let edited_scene = Inner::rendered_scene(
+                &edited,
+                &composition,
+                &pm_export::render::MediaPaths::default(),
+                &ResourceSnapshot::default(),
+            );
+            runtime.snapshot(edited.clone()).unwrap();
+            scope_draw(&runtime);
+            assert_eq!(
+                runtime.cache_hits(),
+                3,
+                "a new revision never reads the prior revision's frame"
+            );
+            let comp = edited.render_comp();
+            let start = Instant::now();
+            while !disk.observed(crate::render_cache::Observation {
+                doc_id: edited.doc_id,
+                revision: edited.revision,
+                comp: &comp,
+                definitions: &[],
+            }) {
+                assert!(
+                    start.elapsed() < Duration::from_secs(10),
+                    "the edited composition was never fingerprinted"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                disk.stored_frame(&edited_scene, Ticks::ZERO).is_none(),
+                "the prior frame is not current after the edit"
+            );
+            scope_draw(&runtime);
+            assert_eq!(runtime.cache_hits(), 3);
             std::thread::sleep(std::time::Duration::from_secs(2));
         }
 

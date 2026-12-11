@@ -112,6 +112,11 @@ struct Feed {
     viewers: Vec<std::sync::Arc<dyn ResourceConsumer>>,
 }
 impl ResourceFeed {
+    /// The snapshot the next consumer is placed with. Cache commands compare
+    /// exactly what playback is observing rather than a second registry.
+    pub fn current(&self) -> std::sync::Arc<ResourceSnapshot> {
+        self.0.lock().unwrap().current.clone()
+    }
     /// A feed whose viewers draw `snapshot` until another is published.
     pub fn new(snapshot: std::sync::Arc<ResourceSnapshot>) -> Self {
         Self(std::sync::Arc::new(std::sync::Mutex::new(Feed {

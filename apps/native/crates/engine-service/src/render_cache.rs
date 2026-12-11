@@ -51,7 +51,12 @@ use crate::render::Scene;
 /// Frames on disk: RGBA16F rows, top-down, the export's premultiplied
 /// working values rounded to the half floats the viewer's surface holds,
 /// coded losslessly (`crate::frame_codec`).
+#[cfg(target_os = "macos")]
 pub const FORMAT: &str = "rgba16f-export-lzfse-v4";
+/// Linux frames use the same differenced RGBA16F planes with zstd as their
+/// lossless coder. The distinct format key keeps the stores apart.
+#[cfg(target_os = "linux")]
+pub const FORMAT: &str = "rgba16f-export-zstd-v4";
 /// Media stamps are looked at again at most this often.
 pub(crate) const MEDIA_RECHECK: Duration = Duration::from_secs(2);
 /// The same storage is indexed again at most this often.
@@ -746,8 +751,9 @@ impl DiskFrames {
     }
 
     /// Drop a closed project's scene and read-ahead. The generation fences
-    /// any fingerprint or disk read that was already running.
-    pub(crate) fn forget_document(&self, doc_id: u64) {
+    /// any fingerprint or disk read that was already running. This waits for
+    /// the project's fill child to stop: call it off the main thread.
+    pub fn forget_document(&self, doc_id: u64) {
         let generation = self.with(|s| {
             if s.frames.as_ref().is_none_or(|f| f.source.doc_id != doc_id) {
                 return (None, false);
@@ -1992,6 +1998,17 @@ fn stop(running: Running) {
     let _ = running.thread.join();
 }
 
+/// The export job's rate for cache frames: the composition's exact rational
+/// when the job protocol can carry it, with the former millisecond
+/// approximation only for a rate outside it.
+fn fill_frame_rate(rate: Rate, step: i64) -> pm_protocol::common::FrameRate {
+    if let (Ok(num), Ok(den)) = (u32::try_from(rate.num()), u32::try_from(rate.den())) {
+        return pm_protocol::common::FrameRate::new(num, den);
+    }
+    let fps = (TICKS_PER_SECOND as f64 / step as f64 * 1000.).round() as u32;
+    pm_protocol::common::FrameRate::new(fps, 1000)
+}
+
 /// The fill child's request: the viewer's scene as an export job (png
 /// settings stand in for delivery; the child renders `fill`'s frames only).
 fn fill_request(
@@ -2008,7 +2025,7 @@ fn fill_request(
     let first = fill.frames.iter().map(|f| f.ticks).min().unwrap_or(0);
     let last = fill.frames.iter().map(|f| f.ticks).max().unwrap_or(0);
     let step = rate.frame_start(1).unwrap_or(1).max(1);
-    let fps = (TICKS_PER_SECOND as f64 / step as f64 * 1000.).round() as u32;
+    let frame_rate = fill_frame_rate(rate, step);
     let settings = ExportSettings {
         format: ExportFormat::PngSequence { sixteen_bit: true },
         // Cached frames are the export's: opaque (the viewer shows the
@@ -2016,7 +2033,7 @@ fn fill_request(
         alpha: AlphaOutput::None,
         quality: QualityTier::High,
         size: Size::new(fill.width, fill.height),
-        frame_rate: FrameRate::new(fps, 1000),
+        frame_rate,
         range: TickRange {
             start: Ticks::new(first)?,
             end: Ticks::new(last + step)?,
@@ -2807,11 +2824,14 @@ fn composition(scene: &Scene) -> Option<(Size, Rate, i64)> {
         (v.is_finite() && v > 0.).then_some(v)
     };
     let (w, h) = (number("w")?, number("h")?);
-    let fps = number("fps").unwrap_or(30.);
+    let ingest = comp.rate()?;
     let duration = number("dur")?;
-    let rate = Rate::new((fps * 1000.).round() as i64, 1000).ok()?;
-    let count = (duration * fps).round().max(1.) as i64;
-    Some((Size::new(w.round() as u32, h.round() as u32), rate, count))
+    let count = (duration * ingest.fps).round().max(1.) as i64;
+    Some((
+        Size::new(w.round() as u32, h.round() as u32),
+        ingest.rate,
+        count,
+    ))
 }
 
 fn stamp(path: &Path, content_named: Option<&Path>) -> Stamp {
@@ -3508,6 +3528,21 @@ mod tests {
             content: 1,
         }
     }
+
+    /// The cache's frame grid is the composition's exact rate: a 29.97
+    /// project is 30000/1001, never the millisecond approximation 2997/100.
+    #[test]
+    fn compositions_use_their_exact_frame_rate() {
+        let mut project: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/shapes.json")).unwrap();
+        project["fps"] = 29.97.into();
+        project["fpsRational"] = serde_json::json!([30000, 1001]);
+        let scene = scene_from(&project.to_string());
+        let (_, rate, _) = composition(&scene).unwrap();
+        assert_eq!(rate, Rate::FPS_29_97);
+        let job_rate = fill_frame_rate(rate, rate.frame_start(1).unwrap());
+        assert_eq!((job_rate.num, job_rate.den), (30_000, 1001));
+    }
     /// Waits for `until` on the cache's own reports: it fails only when
     /// nothing was published for 30 s (a fill that stalled), however long a
     /// loaded machine takes to render.
@@ -3589,6 +3624,34 @@ mod tests {
         assert_eq!(disk.delete_all().unwrap(), 1);
         assert!(disk.bars().bars.is_empty());
         assert!(read_eventually(&disk, &scene, time).is_none());
+    }
+
+    /// A cache reopened as a process restart reopens it finds the frames
+    /// the first cache wrote and reads them for the same inputs. Another
+    /// state's matching time misses rather than showing those bytes.
+    #[test]
+    fn rendered_frames_survive_a_restart_and_other_states_miss() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("frames");
+        let scene = scene();
+        let time = {
+            let disk = DiskFrames::default();
+            disk.set_storage(Some((root.clone(), u64::MAX))).unwrap();
+            disk.observe(&scene, &[], None, None, None, 1, Ticks::new(0).unwrap());
+            ready(&disk);
+            write_frame(&disk, 30)
+        };
+        let reopened = DiskFrames::default();
+        reopened.set_storage(Some((root, u64::MAX))).unwrap();
+        reopened.observe(&scene, &[], None, None, None, 1, Ticks::new(0).unwrap());
+        ready(&reopened);
+        assert!(
+            read_eventually(&reopened, &scene, time).is_some(),
+            "a restarted cache missed its frame"
+        );
+        let mut edited = scene.clone();
+        edited.content = 2;
+        assert!(reopened.read(&edited, time).is_none());
     }
 
     /// Reads ahead follow the direction of motion: skimming back reads the
@@ -4273,6 +4336,7 @@ mod tests {
     /// What a paused viewer (not a capture) settles on for `scene` at 1 s
     /// on a `width` × `height` drawable: whether it was the frame on disk,
     /// and the presented picture.
+    #[cfg(target_os = "macos")]
     fn paused_picture(
         disk: Option<&DiskFrames>,
         scene: &Scene,
@@ -4313,6 +4377,7 @@ mod tests {
         }
     }
     /// The largest difference between two pictures' samples.
+    #[cfg(target_os = "macos")]
     fn apart(a: &[[f64; 3]], b: &[[f64; 3]]) -> f64 {
         assert_eq!(a.len(), b.len());
         a.iter()
@@ -4328,6 +4393,7 @@ mod tests {
     /// reduced. (Before: the drawn picture had 12 samples, the rendered one
     /// 16, or none at all with the export default off.)
     #[test]
+    #[cfg(target_os = "macos")]
     fn motion_blur_is_the_same_drawn_and_rendered() {
         for export_default in [true, false] {
             let mut project: serde_json::Value =
@@ -4379,6 +4445,7 @@ mod tests {
     /// whole reduction). Thin strokes and a 1-px grid would alias through a
     /// single bilinear tap; motion blur is off.
     #[test]
+    #[cfg(target_os = "macos")]
     fn a_rendered_paused_frame_is_presented_as_a_drawn_one() {
         let scene = scene();
         let (_dir, disk) = filled(&scene);
@@ -4401,6 +4468,7 @@ mod tests {
     /// its refinement at the composition's size in bands. With `disk`, the
     /// frame on disk is shown instead; whether it was comes with each
     /// picture.
+    #[cfg(target_os = "macos")]
     fn settled_pictures(
         disk: Option<&DiskFrames>,
         scene: &Scene,
@@ -4670,6 +4738,7 @@ mod tests {
     /// the file as it was. When that file comes back (same inode, length
     /// and modification time), the frame is drawn from it again.
     #[test]
+    #[cfg(target_os = "macos")]
     fn a_frame_drawn_from_a_changed_file_is_not_kept_as_the_file_it_was() {
         use crate::render::{Engine, FrameSpec};
         let dir = tempfile::tempdir().unwrap();
@@ -4760,6 +4829,7 @@ mod tests {
     /// A paused picture drawn and the same frame read from disk, at a
     /// drawable of the composition's size, at smaller ones, and again at
     /// the first after the window was resized: one picture.
+    #[cfg(target_os = "macos")]
     fn assert_drawn_is_rendered(scene: &Scene, definitions: &[DefinitionSnapshot]) {
         let dir = tempfile::tempdir().unwrap();
         let disk = DiskFrames::default();
@@ -4827,6 +4897,7 @@ mod tests {
     /// of its mips kept for its draws (they kept the whole texture
     /// allocated, and uncounted, until they aged out).
     #[test]
+    #[cfg(target_os = "macos")]
     fn a_settled_frame_keeps_none_of_its_original_stills() {
         use crate::render::{Engine, FrameSpec};
         let dir = tempfile::tempdir().unwrap();
@@ -4890,6 +4961,7 @@ mod tests {
     /// viewer drew it from a thumbnail at the size it is shown, and its
     /// fine texture changed when the render bar turned green.)
     #[test]
+    #[cfg(target_os = "macos")]
     fn a_detailed_still_fitted_small_is_the_same_drawn_and_rendered() {
         let dir = tempfile::tempdir().unwrap();
         let still = dir.path().join("texture.bmp");
@@ -4916,6 +4988,7 @@ mod tests {
     /// and a rendered frame do. (Before: its refinement drew the effect
     /// band by band within the declared spread.)
     #[test]
+    #[cfg(target_os = "macos")]
     fn a_reduced_pass_effect_is_the_same_drawn_and_rendered() {
         const HALO: &str = "#version 300 es
 precision highp float;
@@ -5246,6 +5319,50 @@ void main() {
             }
         }
         None
+    }
+
+    /// Cancelling a running fill stops its child before the range is done,
+    /// and the cache can start another fill afterwards.
+    #[test]
+    fn cancelling_a_fill_stops_it_and_the_cache_can_render_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = DiskFrames::default();
+        disk.set_storage(Some((dir.path().join("frames"), 1 << 30)))
+            .unwrap();
+        let mut project: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/shapes.json")).unwrap();
+        project["dur"] = 30.into();
+        let scene = scene_from(&project.to_string());
+        disk.observe(&scene, &[], None, None, None, 1, Ticks::new(0).unwrap());
+        ready(&disk);
+        let queued = disk
+            .start_fill(
+                0.,
+                30.,
+                &job_binary(),
+                crate::jobs::Activity::default(),
+                |_| {},
+            )
+            .unwrap();
+        assert_eq!(queued, 900);
+        disk.cancel_fill();
+        let bars = disk.bars();
+        assert!(!bars.running, "{bars:?}");
+        assert!(bars.done < queued, "{bars:?}");
+        assert!((present(&disk).len() as u64) < queued);
+        assert!(
+            disk.start_fill(
+                0.,
+                0.2,
+                &job_binary(),
+                crate::jobs::Activity::default(),
+                |_| {}
+            )
+            .unwrap()
+                > 0,
+            "a cancelled fill leaves the cache unable to render again"
+        );
+        disk.cancel_fill();
     }
 
     /// Delete Rendered Frames while a fill runs: the fill stops first, so no
