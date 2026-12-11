@@ -92,7 +92,6 @@ mod builtins;
 #[cfg(target_os = "linux")]
 mod captions_generate;
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
-#[path = "linux_compile/cloud_media.rs"]
 mod cloud_media;
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
 #[path = "linux_compile/colour.rs"]
@@ -138,10 +137,8 @@ mod lifecycle;
 #[path = "linux_compile/linked_sync.rs"]
 mod linked_sync;
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
-#[path = "linux_compile/media.rs"]
 mod media;
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
-#[path = "linux_compile/media_refresh.rs"]
 mod media_refresh;
 #[cfg(target_os = "linux")]
 mod media_thumbs;

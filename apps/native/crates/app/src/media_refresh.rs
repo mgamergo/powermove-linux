@@ -2,9 +2,16 @@
 //! consumed. Tree/table clones are cheap; no project hashing runs on the UI.
 use crate::session::Controller;
 use gpui::Context;
-use pm_kernel::{Published, project_io::MediaTable};
+use pm_kernel::{
+    Published,
+    project_io::{MediaSource, MediaTable},
+};
 use pm_model::{Node, NodeKind};
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 #[derive(Clone)]
 pub struct Inputs {
@@ -108,6 +115,10 @@ pub struct Refresh {
     observation_epoch: u64,
     pending: Option<(u64, Inputs)>,
     retry_pending: bool,
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    watch_owner: String,
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    watch_started: bool,
 }
 pub struct Plan {
     /// Source inputs that changed; `None` means a different document.
@@ -123,6 +134,21 @@ impl Refresh {
         self.resolved = false;
         self.pending = None;
         self.retry_pending = false;
+    }
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    fn watch_owner(&mut self) -> String {
+        if self.watch_owner.is_empty() {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.watch_owner = format!("controller media {id}");
+        }
+        self.watch_owner.clone()
+    }
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    pub(crate) fn stop_watching(&mut self) {
+        if !self.watch_owner.is_empty() {
+            pm_engine_service::sequence_watch::global().track(&self.watch_owner, []);
+        }
     }
     /// A file became available without changing the document's inputs.
     /// Keep the display paths and coalesce retries behind any current read.
@@ -198,6 +224,45 @@ impl Refresh {
     }
 }
 
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+fn media_file_inputs(published: &Published) -> BTreeSet<PathBuf> {
+    let mut files: BTreeSet<PathBuf> = published
+        .media
+        .iter()
+        .filter_map(|item| match &item.source {
+            MediaSource::File { path, .. } => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    let base = published.path.as_deref().and_then(Path::parent);
+    if let Some(assets) = published
+        .snapshot
+        .root()
+        .and_then(|root| root.get("assets"))
+        .and_then(|assets| match assets.kind() {
+            NodeKind::Object(map) => Some(map),
+            _ => None,
+        })
+    {
+        for asset in assets.values() {
+            for key in ["sourcePath", "path"] {
+                if let Some(path) = asset
+                    .get(key)
+                    .map(Node::to_value)
+                    .and_then(|value| value.as_str().map(str::to_owned))
+                {
+                    let path = PathBuf::from(path);
+                    files.insert(match base.filter(|_| path.is_relative()) {
+                        Some(base) => base.join(path),
+                        None => path,
+                    });
+                }
+            }
+        }
+    }
+    files
+}
+
 /// Only a document switch clears displayed source paths immediately. A
 /// same-document replacement is published atomically by adopt_media.
 fn retire_catalog(
@@ -212,12 +277,64 @@ fn retire_catalog(
 }
 
 impl Controller {
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    fn ensure_media_watch(&mut self, cx: &mut Context<Self>) {
+        if self.media_refresh.watch_started {
+            return;
+        }
+        self.media_refresh.watch_started = true;
+        // The watch is a foreign worker thread. It writes into a synchronous
+        // queue and the foreground polls on the executor's own timer; sending
+        // an async-channel item would wake GPUI's test/app scheduler directly.
+        let (send, receive) = std::sync::mpsc::channel::<Vec<PathBuf>>();
+        pm_engine_service::sequence_watch::global()
+            .listen(move |changed| send.send(changed.to_vec()).is_ok());
+        cx.spawn(async move |this, cx| {
+            loop {
+                let mut changed = Vec::new();
+                match receive.try_recv() {
+                    Ok(paths) => changed.extend(paths),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(20))
+                            .await;
+                        continue;
+                    }
+                }
+                while let Ok(paths) = receive.try_recv() {
+                    changed.extend(paths);
+                }
+                if this
+                    .update(cx, |v, cx| v.media_files_changed(&changed, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    fn media_files_changed(&mut self, changed: &[PathBuf], cx: &mut Context<Self>) {
+        let current = self
+            .published
+            .as_ref()
+            .map(|p| media_file_inputs(p))
+            .unwrap_or_default();
+        if !changed.iter().any(|path| current.contains(path)) {
+            return;
+        }
+        self.media_refresh.retry();
+        self.refresh_media(cx);
+    }
     fn publish_media_catalog(&mut self) {
         if let Some(viewer) = &self.viewer
             && let Err(error) = viewer.media(self.media.clone())
         {
             self.message = format!("Viewer media: {error}");
         }
+        #[cfg(target_os = "macos")]
         if let Some(popout) = &self.popout
             && let Some(viewer) = &*popout.viewer.borrow()
             && let Err(error) = viewer.media(self.media.clone())
@@ -241,6 +358,13 @@ impl Controller {
         };
         if published.session.as_ref().map(|s| &s.handle) != Some(session) {
             return;
+        }
+        #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+        {
+            self.ensure_media_watch(cx);
+            let files = media_file_inputs(&published);
+            let owner = self.media_refresh.watch_owner();
+            pm_engine_service::sequence_watch::global().track(&owner, files);
         }
         let plan = self.media_refresh.plan(Inputs::published(&published));
         self.retire_media(plan.retire, cx);
@@ -312,27 +436,49 @@ impl Controller {
         let before = std::mem::take(&mut self.media);
         self.decorate_media(cx);
         self.media_refresh.catalog_adopted();
+        #[cfg(target_os = "macos")]
         self.identify_media();
         if self.media != before {
             self.publish_media_catalog();
         }
-        let imported = self
-            .pro_media
-            .take_imported(|id| self.media_base.originals.contains_key(id));
-        if !imported.is_empty() {
-            self.proxies_on_import(&imported);
+        #[cfg(target_os = "macos")]
+        {
+            let imported = self
+                .pro_media
+                .take_imported(|id| self.media_base.originals.contains_key(id));
+            if !imported.is_empty() {
+                self.proxies_on_import(&imported);
+            }
         }
     }
     /// The catalog the viewer reads: the resolver's, with the open
     /// project's proxies, optimized media and Always Play Original.
     pub(crate) fn decorate_media(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
         let mut media = self.media_base.clone();
+        #[cfg(not(target_os = "macos"))]
+        let media = self.media_base.clone();
+        #[cfg(target_os = "macos")]
         if let Some(project) = self.session.as_ref().map(|s| s.project.clone()) {
             self.pro_media
                 .decorate(&project, &mut media, &self.project_assets());
         }
         self.media = media;
         self.publish_offline_media(cx);
+    }
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    pub(crate) fn project_assets(&self) -> BTreeSet<String> {
+        self.published
+            .as_ref()
+            .and_then(|p| p.snapshot.root())
+            .and_then(|r| r.get("assets"))
+            .and_then(|a| match a.kind() {
+                pm_model::NodeKind::Object(map) => {
+                    Some(map.keys().map(|k| k.to_string()).collect())
+                }
+                _ => None,
+            })
+            .unwrap_or_default()
     }
     /// The assets the viewer cannot read in its media mode, for the timeline's
     /// Media Offline clips (the same catalog the engine draws the card from).
@@ -358,6 +504,7 @@ impl Controller {
     }
     /// The pro media worker moved: renditions change the catalog; every
     /// change redraws the Project panel's status and the tasks window.
+    #[cfg(target_os = "macos")]
     pub(crate) fn pro_media_changed(&mut self, renditions: bool, cx: &mut Context<Self>) {
         if let (Some(session), Some(p)) = (&self.session, &self.published) {
             self.pro_media
@@ -539,6 +686,7 @@ mod tests {
         assert_eq!(plan.retire, Some(BTreeSet::new()));
         assert!(plan.job.is_some(), "paths are still re-resolved");
     }
+    #[cfg(not(all(target_os = "linux", feature = "linux-compile-shell")))]
     fn probe_inputs(document: u64, asset: &str) -> crate::builtins::MediaProbeInputs {
         (
             inputs(document, asset),
@@ -547,12 +695,14 @@ mod tests {
             0,
         )
     }
+    #[cfg(not(all(target_os = "linux", feature = "linux-compile-shell")))]
     fn started(plan: crate::builtins::MediaProbePlan) -> u64 {
         match plan {
             crate::builtins::MediaProbePlan::Start(serial) => serial,
             other => panic!("expected a new probe, got {other:?}"),
         }
     }
+    #[cfg(not(all(target_os = "linux", feature = "linux-compile-shell")))]
     #[test]
     fn probe_import_bursts_run_one_read_then_only_the_latest() {
         use crate::builtins::{MediaProbePlan, MediaProbeRefresh};
@@ -581,6 +731,7 @@ mod tests {
         assert!(probe.finish(serial, Some(&latest)));
         assert_eq!(probe.plan(latest), MediaProbePlan::Reuse);
     }
+    #[cfg(not(all(target_os = "linux", feature = "linux-compile-shell")))]
     #[test]
     fn probe_path_changes_wait_and_undo_reuses_only_settled_inputs() {
         use crate::builtins::{MediaProbePlan, MediaProbeRefresh};
@@ -601,6 +752,7 @@ mod tests {
         assert!(!probe.finish(serial, Some(&original)));
         assert_eq!(probe.plan(original), MediaProbePlan::Reuse);
     }
+    #[cfg(not(all(target_os = "linux", feature = "linux-compile-shell")))]
     #[test]
     fn a_probe_from_a_retired_host_cannot_finish_the_new_hosts_read() {
         use crate::builtins::{MediaProbePlan, MediaProbeRefresh};
@@ -615,6 +767,7 @@ mod tests {
         assert!(next.finish(serial, Some(&current)));
         assert_eq!(next.plan(current), MediaProbePlan::Reuse);
     }
+    #[cfg(not(all(target_os = "linux", feature = "linux-compile-shell")))]
     #[test]
     fn a_restored_file_at_the_same_path_requires_a_fresh_observation() {
         use crate::builtins::{MediaProbePlan, MediaProbeRefresh};

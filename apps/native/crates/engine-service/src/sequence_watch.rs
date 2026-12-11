@@ -80,8 +80,9 @@ pub struct Snapshot {
     pub members: HashMap<PathBuf, Arc<Vec<(PathBuf, FileVersion)>>>,
 }
 
-/// Called on the watch's thread with the manifests whose files changed;
-/// answers false once it no longer listens.
+/// Called on the watch's thread with the tracked files whose generation
+/// changed (sequence manifests, or ordinary media files on Linux); answers
+/// false once it no longer listens.
 type Listener = Box<dyn Fn(&[PathBuf]) -> bool + Send>;
 
 #[derive(Default)]
@@ -167,7 +168,7 @@ impl SequenceWatch {
         self.0.state.lock().unwrap().snapshot.version
     }
 
-    /// Hears the manifests whose files changed, on the watch's thread.
+    /// Hears the tracked files whose generation changed, on the watch's thread.
     pub fn listen(&self, listener: impl Fn(&[PathBuf]) -> bool + Send + 'static) {
         self.0
             .state
@@ -203,6 +204,16 @@ fn run(inner: std::sync::Weak<Inner>) {
                 let files = members_with(sequence, &|p| (watch.stat)(p));
                 generations.insert(file.clone(), digest(&files));
                 members.insert(file.clone(), Arc::new(files));
+            } else {
+                // Linux media refresh uses the same polling worker for one
+                // ordinary source file. Its generation is the file's version,
+                // in the same digest shape as a one-member sequence; sequence
+                // manifests keep the member-list semantics above.
+                #[cfg(target_os = "linux")]
+                generations.insert(
+                    file.clone(),
+                    digest(&[(file.clone(), stamp.unwrap_or_default())]),
+                );
             }
         }
         manifests.retain(|f, _| files.contains(f));
@@ -367,5 +378,42 @@ mod tests {
         assert_eq!(changed, vec![path.clone()]);
         assert_ne!(watch.snapshot().generations[&path], first);
         assert_eq!(watch.snapshot().generations[&path], generation(&sequence));
+    }
+
+    /// Linux media refresh tracks ordinary source files through the same
+    /// polling worker without weakening sequence-member generation semantics.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_ordinary_media_file_generation_follows_rewrites_and_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.mov");
+        std::fs::write(&path, [1u8; 16]).unwrap();
+        let watch = SequenceWatch::with_stat(Arc::new(member_stamp));
+        let (tx, rx) = std::sync::mpsc::channel();
+        watch.listen(move |changed| tx.send(changed.to_vec()).is_ok());
+        watch.track("plain media test", [path.clone()]);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !watch.snapshot().generations.contains_key(&path) {
+            assert!(std::time::Instant::now() < deadline, "never published");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let first = watch.snapshot().generations[&path];
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&path, [2u8; 16]).unwrap();
+        watch.rescan();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            vec![path.clone()]
+        );
+        let rewritten = watch.snapshot().generations[&path];
+        assert_ne!(rewritten, first);
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::remove_file(&path).unwrap();
+        watch.rescan();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+            vec![path.clone()]
+        );
+        assert_ne!(watch.snapshot().generations[&path], rewritten);
     }
 }

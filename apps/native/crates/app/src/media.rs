@@ -216,9 +216,18 @@ pub fn for_session(
     let budget = if IDLE_RETENTION.load(Ordering::Acquire) {
         u64::MAX
     } else {
-        cache
-            .parent()
-            .map_or(1_000_000_000, crate::pro_media::stored_cache_limit)
+        #[cfg(target_os = "macos")]
+        {
+            cache
+                .parent()
+                .map_or(1_000_000_000, crate::pro_media::stored_cache_limit)
+        }
+        // Linux compile-shell pro media has no Settings › Media cache limit
+        // yet; use the product default rather than pretending to read one.
+        #[cfg(not(target_os = "macos"))]
+        {
+            1_000_000_000
+        }
     };
     for_session_within(
         snapshot,
@@ -381,6 +390,29 @@ pub(crate) fn with_idle_cache<T>(task: impl FnOnce() -> T) -> T {
     task()
 }
 
+#[cfg(target_os = "macos")]
+fn storage_used(path: &Path) -> u64 {
+    crate::storage::used(path)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn storage_used(path: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    let own = meta.blocks() * 512;
+    if !meta.is_dir() {
+        return own;
+    }
+    fs::read_dir(path).map_or(own, |entries| {
+        own + entries
+            .flatten()
+            .map(|e| storage_used(&e.path()))
+            .sum::<u64>()
+    })
+}
+
 /// Remove what earlier builds left: one full copy of every project's media per
 /// open, plus partial objects from an interrupted run.
 pub fn sweep_cache(cache: &Path, idle: &impl Fn() -> bool) -> std::io::Result<u64> {
@@ -406,7 +438,7 @@ pub fn sweep_cache(cache: &Path, idle: &impl Fn() -> bool) -> std::io::Result<u6
                 })
             })
         {
-            let bytes = crate::storage::used(&entry.path());
+            let bytes = storage_used(&entry.path());
             if !idle() {
                 return Ok(reclaimed);
             }
@@ -424,13 +456,32 @@ pub fn sweep_cache(cache: &Path, idle: &impl Fn() -> bool) -> std::io::Result<u6
             if entry.file_name().to_string_lossy().ends_with(".part")
                 && entry.file_type()?.is_file()
             {
-                let bytes = crate::storage::used(&entry.path());
+                let bytes = storage_used(&entry.path());
                 fs::remove_file(entry.path())?;
                 reclaimed = reclaimed.saturating_add(bytes);
             }
         }
     }
     Ok(reclaimed)
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+impl crate::session::Controller {
+    /// Clipboard media import is outside the compile closure. Returning false
+    /// leaves paste unhandled rather than reporting an import succeeded.
+    pub(crate) fn paste_media(&mut self, _cx: &mut gpui::Context<Self>) -> bool {
+        false
+    }
+    pub(crate) fn paste_figma(&mut self, _cx: &mut gpui::Context<Self>) -> bool {
+        false
+    }
+    pub(crate) fn paste_shape_as_morph(
+        &mut self,
+        _layers: &[pm_model::Value],
+        _cx: &mut gpui::Context<Self>,
+    ) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -703,11 +754,19 @@ pub fn agent_pasted_records(
     match media {
         crate::platform::PastedMedia::Files(paths) => attachment_records(&paths),
         crate::platform::PastedMedia::Image { data, png } => {
-            let (hold, path) = crate::media_import::stage_pasted_image(data, png)
-                .ok_or("The pasted image could not be read")?;
-            let result = attachment_records(&[path]);
-            drop(hold);
-            result
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (data, png);
+                return Err("pasted image attachments are unavailable on Linux".into());
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let (hold, path) = crate::media_import::stage_pasted_image(data, png)
+                    .ok_or("The pasted image could not be read")?;
+                let result = attachment_records(&[path]);
+                drop(hold);
+                result
+            }
         }
     }
 }
@@ -889,13 +948,15 @@ pub fn attachment_records(paths: &[std::path::PathBuf]) -> Result<Vec<serde_json
             }
         }
         if kind == "image" || kind == "video" {
-            if let Some((key, file)) = crate::media_thumbs::make_attachment(
-                path,
-                kind == "video",
-                crate::pro_media::ffmpeg()
-                    .as_ref()
-                    .map(|(p, _)| p.as_path()),
-            ) {
+            #[cfg(target_os = "macos")]
+            let ffmpeg = crate::pro_media::ffmpeg()
+                .as_ref()
+                .map(|(p, _)| p.as_path());
+            #[cfg(not(target_os = "macos"))]
+            let ffmpeg = None;
+            if let Some((key, file)) =
+                crate::media_thumbs::make_attachment(path, kind == "video", ffmpeg)
+            {
                 crate::media_thumbs::register(&key, file);
                 record["thumbnail"] = key.into();
             }
@@ -1031,6 +1092,7 @@ mod attachment_tests {
         );
         assert!(super::agent_pasted_path(dir.path().to_str().unwrap()).is_none());
     }
+    #[cfg(target_os = "macos")]
     #[test]
     fn agent_clipboard_image_and_file_drop_keep_bytes_and_make_a_thumbnail() {
         let png = crate::region_attach::encode_png(2, 2, &[255; 16]).unwrap();

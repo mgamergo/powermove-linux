@@ -6959,6 +6959,7 @@ impl Controller {
         match reply {
             ShellReply::Closed { .. } => {
                 self.session = None;
+                self.media_refresh.stop_watching();
                 if let Some(viewer) = self.viewer.take() {
                     let _ = viewer.retire();
                 }
@@ -7305,6 +7306,8 @@ pub(crate) fn close_tab_target(page: bool, project: bool, tabs: bool, editors: u
 impl Drop for Controller {
     fn drop(&mut self) {
         crate::diag::EDITORS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+        self.media_refresh.stop_watching();
         #[cfg(target_os = "macos")]
         {
             self.end_region_pick();

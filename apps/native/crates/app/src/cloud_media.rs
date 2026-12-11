@@ -32,6 +32,7 @@ struct Platform;
 const SF_DATALESS: u32 = 0x4000_0000;
 /// The file `path` resolves to (through any symlinks) and its `st_flags`:
 /// a link to a placeholder is a placeholder, whatever the link's own flags.
+#[cfg(target_os = "macos")]
 fn target_flags(path: &Path) -> Option<(PathBuf, u32)> {
     use std::os::macos::fs::MetadataExt;
     let meta = std::fs::metadata(path).ok()?;
@@ -39,6 +40,12 @@ fn target_flags(path: &Path) -> Option<(PathBuf, u32)> {
         let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
         (resolved, meta.st_flags())
     })
+}
+/// Linux has no macOS File Provider dataless-file contract. Cloud media is
+/// therefore never silently detected as a placeholder there.
+#[cfg(not(target_os = "macos"))]
+fn target_flags(_path: &Path) -> Option<(PathBuf, u32)> {
+    None
 }
 impl CloudFiles for Platform {
     fn provider(&self, path: &Path) -> Option<String> {
@@ -213,6 +220,10 @@ impl Controller {
         if automatic {
             return self.download_cloud_media(found, cx);
         }
+        self.ask_cloud_media(found, cx);
+    }
+    #[cfg(target_os = "macos")]
+    fn ask_cloud_media(&mut self, found: Vec<Cloud>, cx: &mut Context<Self>) {
         use crate::alert::{Alert, Button};
         let (message, info) = prompt(&found);
         let alert = Alert::new(
@@ -263,6 +274,13 @@ impl Controller {
             });
         })
         .detach();
+    }
+    #[cfg(not(target_os = "macos"))]
+    fn ask_cloud_media(&mut self, _found: Vec<Cloud>, cx: &mut Context<Self>) {
+        self.note(
+            "Cloud media downloads are not available on Linux yet.".into(),
+            cx,
+        );
     }
     /// Downloads `files` one after another off the main thread; the status line
     /// follows, and each file is resolved into the project as it lands.
@@ -343,6 +361,7 @@ mod tests {
     use super::{Cloud, CloudFiles, Fixture, prompt, target_flags};
     use std::path::PathBuf;
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_symlinked_original_is_judged_by_the_file_it_points_to() {
         // No test can make a real placeholder (only a File Provider sets
