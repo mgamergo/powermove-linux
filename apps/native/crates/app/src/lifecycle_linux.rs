@@ -57,9 +57,21 @@ fn cancel_quit(cx: &mut gpui::App) {
 pub(crate) fn begin_quit(cx: &mut gpui::App) {
     cx.default_global::<LinuxQuit>().quitting = true;
     pm_shell::session::set_quitting(true);
+    reconcile_quit(cx);
+}
+
+/// Reconciles an in-progress quit with the controllers present now: any
+/// project that finished opening after the quit began closes through the same
+/// path, and the quit completes once nothing owns or is closing a project.
+/// Controllers already closing (or answering their close prompt) are left to
+/// the close they are in.
+pub(crate) fn reconcile_quit(cx: &mut gpui::App) {
+    if !quitting(cx) {
+        return;
+    }
     for controller in crate::entry::editors(cx) {
         let _ = controller.update(cx, |controller, cx| {
-            if controller.session.is_some() {
+            if controller.session.is_some() && !controller.close_pending {
                 controller.request_close(Intent::Quit, cx);
             }
         });

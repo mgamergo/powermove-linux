@@ -4091,6 +4091,11 @@ impl Controller {
                     }
                 }
                 cx.notify();
+                // A quit issued while this project was opening waited on the
+                // open; now that it has settled the quit reconciles — closing
+                // what opened or finishing when nothing is held.
+                #[cfg(target_os = "linux")]
+                cx.defer(crate::lifecycle::reconcile_quit);
             });
         })
         .detach();
