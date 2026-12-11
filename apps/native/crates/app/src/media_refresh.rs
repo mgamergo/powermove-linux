@@ -119,6 +119,10 @@ pub struct Refresh {
     watch_owner: String,
     #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
     watch_started: bool,
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    watch_stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    watch_listener: Option<u64>,
 }
 pub struct Plan {
     /// Source inputs that changed; `None` means a different document.
@@ -126,6 +130,13 @@ pub struct Plan {
     pub retire: Option<BTreeSet<String>>,
     pub job: Option<u64>,
 }
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+impl Drop for Refresh {
+    fn drop(&mut self) {
+        self.stop_watching();
+    }
+}
+
 impl Refresh {
     pub fn reset(&mut self) {
         self.serial += 1;
@@ -145,10 +156,28 @@ impl Refresh {
         self.watch_owner.clone()
     }
     #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    fn begin_watch(&mut self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.watch_started = true;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.watch_stop = Some(stop.clone());
+        stop
+    }
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
     pub(crate) fn stop_watching(&mut self) {
         if !self.watch_owner.is_empty() {
             pm_engine_service::sequence_watch::global().track(&self.watch_owner, []);
         }
+        if let Some(listener) = self.watch_listener.take() {
+            pm_engine_service::sequence_watch::global().unlisten(listener);
+        }
+        if let Some(stop) = self.watch_stop.take() {
+            stop.store(true, std::sync::atomic::Ordering::Release);
+        }
+        self.watch_started = false;
+    }
+    #[cfg(all(test, target_os = "linux", feature = "linux-compile-shell"))]
+    pub(crate) fn watch_stop_for_test(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        self.watch_stop.clone()
     }
     /// A file became available without changing the document's inputs.
     /// Keep the display paths and coalesce retries behind any current read.
@@ -282,15 +311,23 @@ impl Controller {
         if self.media_refresh.watch_started {
             return;
         }
-        self.media_refresh.watch_started = true;
+        let stop = self.media_refresh.begin_watch();
         // The watch is a foreign worker thread. It writes into a synchronous
         // queue and the foreground polls on the executor's own timer; sending
         // an async-channel item would wake GPUI's test/app scheduler directly.
         let (send, receive) = std::sync::mpsc::channel::<Vec<PathBuf>>();
-        pm_engine_service::sequence_watch::global()
-            .listen(move |changed| send.send(changed.to_vec()).is_ok());
+        let listener_stop = stop.clone();
+        let listener =
+            pm_engine_service::sequence_watch::global().listen_identified(move |changed| {
+                !listener_stop.load(std::sync::atomic::Ordering::Acquire)
+                    && send.send(changed.to_vec()).is_ok()
+            });
+        self.media_refresh.watch_listener = Some(listener);
         cx.spawn(async move |this, cx| {
             loop {
+                if stop.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
                 let mut changed = Vec::new();
                 match receive.try_recv() {
                     Ok(paths) => changed.extend(paths),
@@ -433,14 +470,14 @@ impl Controller {
         }
         self.media_base = resolution.catalog;
         self.media_resolved = true;
-        let before = std::mem::take(&mut self.media);
         self.decorate_media(cx);
         self.media_refresh.catalog_adopted();
         #[cfg(target_os = "macos")]
         self.identify_media();
-        if self.media != before {
-            self.publish_media_catalog();
-        }
+        // The catalog compares paths, not bytes: a refresh that resolves to
+        // the same paths can still carry rewritten media, and this call is
+        // what retires the viewer's cached pixels for them.
+        self.publish_media_catalog();
         #[cfg(target_os = "macos")]
         {
             let imported = self

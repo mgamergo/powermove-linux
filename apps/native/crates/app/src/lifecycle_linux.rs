@@ -157,6 +157,7 @@ impl Controller {
                 match result {
                     Ok(crate::linux::project::CloseOutcome::Closed) => {
                         controller.session = None;
+                        controller.media_refresh.stop_watching();
                         if let Some(viewer) = controller.viewer.take() {
                             let _ = viewer.retire();
                         }
@@ -298,6 +299,7 @@ impl Controller {
                 match result {
                     Ok(crate::linux::project::CloseOutcome::Closed) => {
                         controller.session = None;
+                        controller.media_refresh.stop_watching();
                         if let Some(viewer) = controller.viewer.take() {
                             let _ = viewer.retire();
                         }

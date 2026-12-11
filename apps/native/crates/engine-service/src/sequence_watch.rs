@@ -94,7 +94,10 @@ struct State {
     /// A look is asked for (coalesced: at most one waits).
     asked: bool,
     started: bool,
-    listeners: Vec<Listener>,
+    listeners: Vec<(u64, Listener)>,
+    next_listener: u64,
+    /// Registrations removed while their callbacks were outside the lock.
+    unlistened: BTreeSet<u64>,
 }
 
 struct Inner {
@@ -170,12 +173,26 @@ impl SequenceWatch {
 
     /// Hears the tracked files whose generation changed, on the watch's thread.
     pub fn listen(&self, listener: impl Fn(&[PathBuf]) -> bool + Send + 'static) {
-        self.0
-            .state
-            .lock()
-            .unwrap()
-            .listeners
-            .push(Box::new(listener));
+        self.listen_identified(listener);
+    }
+
+    /// `listen` with the registration's id, for explicit removal.
+    pub fn listen_identified(&self, listener: impl Fn(&[PathBuf]) -> bool + Send + 'static) -> u64 {
+        let mut state = self.0.state.lock().unwrap();
+        let id = state.next_listener;
+        state.next_listener = state
+            .next_listener
+            .checked_add(1)
+            .expect("sequence watch listener id space exhausted");
+        state.listeners.push((id, Box::new(listener)));
+        id
+    }
+
+    /// Removes a registration returned by [`listen_identified`].
+    pub fn unlisten(&self, id: u64) {
+        let mut state = self.0.state.lock().unwrap();
+        state.listeners.retain(|(registered, _)| *registered != id);
+        state.unlistened.insert(id);
     }
 }
 
@@ -235,11 +252,19 @@ fn run(inner: std::sync::Weak<Inner>) {
         if !changed.is_empty() {
             let listeners = std::mem::take(&mut state.listeners);
             drop(state);
-            let kept: Vec<Listener> = listeners.into_iter().filter(|l| l(&changed)).collect();
+            let kept: Vec<(u64, Listener)> = listeners
+                .into_iter()
+                .filter(|(id, listener)| {
+                    let unlistened = watch.state.lock().unwrap().unlistened.contains(id);
+                    !unlistened && listener(&changed)
+                })
+                .collect();
             state = watch.state.lock().unwrap();
             let added = std::mem::take(&mut state.listeners);
             state.listeners = kept;
             state.listeners.extend(added);
+            let unlistened = std::mem::take(&mut state.unlistened);
+            state.listeners.retain(|(id, _)| !unlistened.contains(id));
         }
         if !state.asked {
             let (next, _) = watch.wake.wait_timeout(state, RECONCILE).unwrap();
@@ -378,6 +403,63 @@ mod tests {
         assert_eq!(changed, vec![path.clone()]);
         assert_ne!(watch.snapshot().generations[&path], first);
         assert_eq!(watch.snapshot().generations[&path], generation(&sequence));
+    }
+
+    /// A registration removed while an earlier listener is still inside its
+    /// callback is not called later in that same dispatch.
+    #[test]
+    fn unlisten_during_dispatch_removes_the_registration_before_its_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, sequence) = manifest(dir.path());
+        for n in 1..=3 {
+            std::fs::write(sequence.file(n), [n as u8; 8]).unwrap();
+        }
+        let watch = SequenceWatch::with_stat(Arc::new(member_stamp));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let first_release = release.clone();
+        watch.listen_identified(move |_| {
+            entered_tx.send(()).unwrap();
+            let (lock, wake) = &*first_release;
+            let mut held = lock.lock().unwrap();
+            while !*held {
+                held = wake.wait(held).unwrap();
+            }
+            drop(held);
+            done_tx.send(()).unwrap();
+            true
+        });
+        let second_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let second_hit = second_calls.clone();
+        let second = watch.listen_identified(move |_| {
+            second_hit.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            true
+        });
+        watch.track("unlisten test", [path.clone()]);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !watch.snapshot().generations.contains_key(&path) {
+            assert!(std::time::Instant::now() < deadline, "never published");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(sequence.file(2), [9u8; 8]).unwrap();
+        watch.rescan();
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the first listener never started");
+        watch.unlisten(second);
+        *release.0.lock().unwrap() = true;
+        release.1.notify_all();
+        done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the first listener never finished");
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            second_calls.load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "a listener removed during dispatch was still called"
+        );
     }
 
     /// Linux media refresh tracks ordinary source files through the same
