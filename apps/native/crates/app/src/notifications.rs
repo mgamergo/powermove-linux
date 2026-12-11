@@ -377,7 +377,9 @@ pub fn export_finished(success: bool, body: &str, cx: &mut App) {
     .into();
     notice.body = body.into();
     #[cfg(target_os = "linux")]
-    if let Some(jobs) = &cx.global::<State>().jobs {
+    if let Some(state) = cx.try_global::<State>()
+        && let Some(jobs) = &state.jobs
+    {
         let _ = jobs.send(LinuxJob::Export(notice));
     }
     #[cfg(target_os = "macos")]

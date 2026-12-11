@@ -1,14 +1,16 @@
 //! Native delivery lifecycle. One reservation spans picker, startup, worker and
 //! reaping. The snapshot/options/playhead stay frozen across an in-place retry.
-#[cfg(target_os = "macos")]
+#[cfg(target_os = "linux")]
+use crate::seams::{alert::AlertHost as _, modal::ModalHost as _};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::session::Controller;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use gpui::Context;
 use pm_promedia::{
     export_panel::{Format, Options},
     tasks::{BackgroundTasks, ProgressUnit, TaskId, TaskKind, TaskSpec, TaskState},
 };
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use pm_protocol::{
     common::SessionId,
     priority::{JobSpec, JobState},
@@ -51,11 +53,8 @@ pub struct Frozen {
     /// The person chose Export Without Them: offline clips are left out.
     without_offline: bool,
 }
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 type ExportHandle = pm_engine_service::jobs::ExportHandle;
-#[cfg(not(target_os = "macos"))]
-#[derive(Debug, Default)]
-pub(crate) struct ExportHandle;
 
 #[derive(Default)]
 pub struct Run {
@@ -85,9 +84,10 @@ struct QueuedRun {
 }
 
 impl QueuedRun {
-    async fn check_cancel(&self, job: &Run) {
+    async fn check_cancel(&self, executor: &gpui::BackgroundExecutor, job: &Run) {
         if let Some(&id) = self.id.get()
-            && self.store.run(move |queue| Ok(queue.cancelled(id))).await == Ok(true)
+            && run_polled(executor, &self.store, move |queue| Ok(queue.cancelled(id))).await
+                == Ok(true)
         {
             job.cancel.store(true, Ordering::Release);
         }
@@ -236,7 +236,7 @@ impl AgentExport {
         }
     }
 }
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl Controller {
     pub fn choose_builtin_export_destination(&mut self, options: Value, cx: &mut Context<Self>) {
         let Some(runtime) = self.builtins.runtime.clone() else { return; };
@@ -253,15 +253,31 @@ impl Controller {
         let project = p.project.clone();
         let last_export = crate::platform::last_export_folder();
         cx.spawn(async move |this, cx| {
-            let folder = cx.background_executor().spawn(async move {
-                let key = crate::document_paths::export_key(&project, project_path.as_deref());
-                crate::document_paths::export_folder(&profile, &key, project_path.as_deref(), last_export.as_deref())
-            }).await;
-            let picker = this.update(cx, |v, _| crate::platform::export_destination_in(
-                &v.host.borrow().window, typed.format == Format::Png, &filename, Some(&folder),
-            ));
+            let folder = cx
+                .background_executor()
+                .spawn(async move {
+                    let key = crate::document_paths::export_key(&project, project_path.as_deref());
+                    crate::document_paths::export_folder(
+                        &profile,
+                        &key,
+                        project_path.as_deref(),
+                        last_export.as_deref(),
+                    )
+                })
+                .await;
+            let picker = this.update(cx, |v, cx| {
+                v.export_destination_picker(
+                    typed.format == Format::Png,
+                    &filename,
+                    Some(&folder),
+                    cx,
+                )
+            });
             let path = match picker {
-                Ok(picker) => picker.recv().await.ok().flatten(),
+                Ok(picker) => recv_polled(cx.background_executor(), &picker)
+                    .await
+                    .ok()
+                    .flatten(),
                 Err(_) => return,
             };
             let _ = this.update(cx, |v, cx| {
@@ -396,12 +412,12 @@ impl Controller {
                 (None, String::new())
             };
             let picker = if needs_picker && !job.cancel.load(Ordering::Acquire) {
-                this.update(cx, |v, _| {
-                    crate::platform::export_destination_in(
-                        &v.host.borrow().window,
+                this.update(cx, |v, cx| {
+                    v.export_destination_picker(
                         typed.format == Format::Png,
                         &filename,
                         folder.as_deref(),
+                        cx,
                     )
                 })
                 .ok()
@@ -412,7 +428,13 @@ impl Controller {
                 Some((frozen.destination, frozen.replace))
             } else if let Some(destination) = match chosen {
                 Some((path, _)) => Some(path),
-                None => match picker { Some(picker) => picker.recv().await.ok().flatten(), None => None },
+                None => match picker {
+                    Some(picker) => recv_polled(cx.background_executor(), &picker)
+                        .await
+                        .ok()
+                        .flatten(),
+                    None => None,
+                },
             } {
                 crate::platform::exported_to(&destination);
                 let profile = profile.clone();
@@ -444,16 +466,50 @@ impl Controller {
                     // On the Export sheet when it is up: a window shows one
                     // sheet at a time, and a question queued behind the
                     // sheet that waits for its answer would never show.
-                    let asked = this.update(cx, |v, _| {
-                        let host = v.host.borrow();
-                        match host.window.attachedSheet() {
-                            Some(sheet) => replace_question(&existing).sheet(&sheet),
-                            None => replace_question(&existing).sheet(&host.window),
+                    #[cfg(target_os = "macos")]
+                    let confirmed = {
+                        let asked = this.update(cx, |v, _| {
+                            let host = v.host.borrow();
+                            match host.window.attachedSheet() {
+                                Some(sheet) => replace_question(&existing).sheet(&sheet),
+                                None => replace_question(&existing).sheet(&host.window),
+                            }
+                        });
+                        match asked {
+                            Ok(rx) => rx.recv().await == Ok(Some(true)),
+                            Err(_) => false,
                         }
-                    });
-                    match asked {
-                        Ok(rx) if rx.recv().await == Ok(Some(true)) => Some((destination, true)),
-                        _ => None,
+                    };
+                    #[cfg(target_os = "linux")]
+                    let confirmed = {
+                        let asked = this.update(cx, |v, cx| {
+                            // The embedded modal slot holds one sheet. Export is
+                            // already committed to its destination choice, so the
+                            // replace question takes the slot rather than queueing
+                            // behind a sheet that is waiting for this answer.
+                            if let Some(id) = v.builtins.export_modal.take() {
+                                v.compile_sheet_host.borrow().modal().dismiss(id, cx);
+                            }
+                            let owner = crate::seams::window::WindowRef::new(
+                                cx.entity().entity_id().as_u64(),
+                            );
+                            v.compile_alert_host
+                                .borrow_mut()
+                                .show(&owner, replace_question(&existing), cx)
+                                .answer
+                        });
+                        match asked {
+                            Ok(rx) => matches!(
+                                rx.recv().await,
+                                Ok(Some(crate::seams::alert::AlertOutcome { action: true, .. }))
+                            ),
+                            Err(_) => false,
+                        }
+                    };
+                    if confirmed {
+                        Some((destination, true))
+                    } else {
+                        None
                     }
                 }
             } else {
@@ -528,11 +584,20 @@ impl Controller {
                 // preparing, the phase whose Cancel it sends (while it chose
                 // the destination its Cancel was off, and a wait left in
                 // that phase could not be cancelled from the panel).
-                observe(&runtime, json!({"phase":"preparing"})).await;
+                observe_polled(
+                    cx.background_executor(),
+                    &runtime,
+                    json!({"phase":"preparing"}),
+                )
+                .await;
             }
             while resources.pending && !job.cancel.load(Ordering::Acquire) {
                 if let Some(id) = queue_id
-                    && queue_store.run(move |queue| Ok(queue.cancelled(id))).await == Ok(true)
+                    && run_polled(cx.background_executor(), &queue_store, move |queue| {
+                        Ok(queue.cancelled(id))
+                    })
+                    .await
+                        == Ok(true)
                 {
                     job.cancel.store(true, Ordering::Release);
                     break;
@@ -597,11 +662,12 @@ impl Controller {
             };
             if enqueue {
                 let queue_runtime = runtime.clone();
-                let added = queue_store.run(move |queue| {
+                let added = run_polled(cx.background_executor(), &queue_store, move |queue| {
                     let result = frozen.record().and_then(|input| queue.add(input));
                     publish_queue(queue, &queue_runtime);
                     result
-                }).await;
+                })
+                .await;
                 let _ = this.update(cx, |v, cx| {
                     if v.builtins.export_job.as_ref().is_some_and(|j| Arc::ptr_eq(j, &job)) {
                         v.builtins.export_job = None;
@@ -609,7 +675,7 @@ impl Controller {
                         cx.notify();
                     }
                 });
-                observe(&runtime, json!({"phase":"idle"})).await;
+                observe_polled(cx.background_executor(), &runtime, json!({"phase":"idle"})).await;
                 return;
             }
             // The window's extensions as the job starts answer its overrides.
@@ -625,12 +691,20 @@ impl Controller {
                         retry.queue = None;
                         v.builtins.export_retry = Some(retry);
                     }
-                    (current, v.extensions.overrides.as_ref().map(|o| o.jobs()))
+                    #[cfg(target_os = "macos")]
+                    let overrides = v.extensions.overrides.as_ref().map(|o| o.jobs());
+                    #[cfg(target_os = "linux")]
+                    let overrides = None;
+                    (current, overrides)
                 })
                 .unwrap_or((false, None));
             if !current {
                 job.cancel.store(true, Ordering::Release);
             }
+            #[cfg(test)]
+            let test_executable = this
+                .update(cx, |v, _| v.builtins.export_engine_executable.clone())
+                .unwrap_or(None);
             let began = std::time::Instant::now();
             let (result, history) = start_tracked_export(
                 cx.background_executor(), frozen, job.clone(),
@@ -638,12 +712,18 @@ impl Controller {
                     activity,
                     overrides,
                     #[cfg(test)]
-                    executable: None,
-                }, runtime.clone(), tasks, queue_store.clone(),
+                    executable: test_executable,
+                },
+                runtime.clone(),
+                tasks,
+                queue_store.clone(),
             );
             let result = result.await;
             let history_id = match history {
-                Some(receipt) => receipt.recv().await.unwrap_or_else(|_| Err("Render queue worker stopped".into())).map(Some),
+                Some(receipt) => recv_polled(cx.background_executor(), &receipt)
+                    .await
+                    .unwrap_or_else(|_| Err("Render queue worker stopped".into()))
+                    .map(Some),
                 None => Ok(queue_id),
             };
             let settled = match history_id {
@@ -652,11 +732,12 @@ impl Controller {
                         else if result.is_ok() { "Done" } else { "Failed" };
                     let error = result.as_ref().err().cloned().unwrap_or_default();
                     let queue_runtime = runtime.clone();
-                    queue_store.run(move |queue| {
+                    run_polled(cx.background_executor(), &queue_store, move |queue| {
                         let result = queue.finish(id, outcome, error);
                         publish_queue(queue, &queue_runtime);
                         result
-                    }).await
+                    })
+                    .await
                 }
                 Ok(None) => Ok(()),
                 Err(error) => Err(error),
@@ -681,6 +762,7 @@ impl Controller {
                         Ok(finished) => {
                             let line = finished.line();
                             crate::notifications::export_finished(true, &line, cx);
+                            #[cfg(target_os = "macos")]
                             crate::star_nudge::exported(v, cx);
                             // A long export ends while the user is
                             // elsewhere, and a file with something to say
@@ -719,13 +801,55 @@ impl Controller {
         .detach();
     }
 }
-#[cfg(target_os = "macos")]
-async fn observe(runtime: &pm_builtins::Builtins, run: Value) {
-    if let Ok(ticket) = runtime.observe_export(run) {
-        let _ = ticket.await;
+/// Progress and terminal phases for the Export sheet, in order: the
+/// runtime worker completes tickets on its own thread, and a foreign
+/// thread waking a task panics under the test scheduler, so completion is
+/// polled on the executor's timer instead of awaited directly.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn observe_polled(
+    executor: &gpui::BackgroundExecutor,
+    runtime: &pm_builtins::Builtins,
+    run: Value,
+) {
+    if let Ok(mut ticket) = runtime.observe_export(run) {
+        loop {
+            if ticket.try_take().is_some() {
+                break;
+            }
+            executor.timer(std::time::Duration::from_millis(5)).await;
+        }
     }
 }
-#[cfg(target_os = "macos")]
+/// A cross-thread channel answer, polled on the executor's timer for the
+/// same reason as [`observe_polled`]: the render-queue worker (or any other
+/// foreign thread) must never wake a GPUI task directly.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn recv_polled<T>(
+    executor: &gpui::BackgroundExecutor,
+    receiver: &async_channel::Receiver<T>,
+) -> Result<T, async_channel::RecvError> {
+    loop {
+        match receiver.try_recv() {
+            Ok(value) => return Ok(value),
+            Err(async_channel::TryRecvError::Closed) => return Err(async_channel::RecvError),
+            Err(async_channel::TryRecvError::Empty) => {
+                executor.timer(std::time::Duration::from_millis(5)).await;
+            }
+        }
+    }
+}
+/// `Store::run` through [`recv_polled`].
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn run_polled<T: Send + 'static>(
+    executor: &gpui::BackgroundExecutor,
+    store: &crate::render_queue::Store,
+    operation: impl FnOnce(&mut crate::render_queue::Queue) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    recv_polled(executor, &store.submit(operation))
+        .await
+        .map_err(|_| "Render queue worker stopped".to_string())?
+}
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn start_tracked_export(
     executor: &gpui::BackgroundExecutor,
     frozen: Frozen,
@@ -759,7 +883,7 @@ fn start_tracked_export(
     (task, history)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 async fn execute(
     frozen: Frozen,
     job: Job,
@@ -870,18 +994,25 @@ async fn execute(
     }
     match &result {
         Err(error) if job.cancel.load(Ordering::Acquire) && error.message == "cancelled" => {
-            observe(&runtime, json!({"phase":if frozen.queue.is_some() { "idle" } else { "cancelled" }})).await
+            observe_polled(
+                &executor,
+                &runtime,
+                json!({"phase":if frozen.queue.is_some() { "idle" } else { "cancelled" }}),
+            )
+            .await
         }
         Err(error) => {
             let offline = !error.offline.is_empty();
-            observe(
+            observe_polled(
+                &executor,
                 &runtime,
                 json!({"phase":"failed","message":plain_failure(&error.message),"offline":offline}),
             )
             .await
         }
         Ok(finished) => {
-            observe(
+            observe_polled(
+                &executor,
                 &runtime,
                 json!({"phase":"done","path":finished.path,"notes":finished.notes}),
             )
@@ -962,7 +1093,7 @@ impl From<pm_protocol::error::EngineError> for Failure {
 /// What the window lends its export's job: the viewer's activity, which
 /// keeps precedence on the GPU, and its extensions, which answer the job's
 /// raster overrides.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 struct EngineJob {
     activity: pm_engine_service::jobs::Activity,
     overrides: Option<crate::raster_overrides::JobOverrides>,
@@ -1086,7 +1217,7 @@ fn replace_question(existing: &[PathBuf]) -> crate::seams::alert::Alert<bool> {
         ],
     )
 }
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 async fn execute_inner(
     frozen: &Frozen,
     job: &Job,
@@ -1098,7 +1229,7 @@ async fn execute_inner(
     queue: &QueuedRun,
 ) -> Result<Finished, Failure> {
     let TaskAdmission { tasks, ticket } = task;
-    queue.check_cancel(job).await;
+    queue.check_cancel(executor, job).await;
     if job.cancel.load(Ordering::Acquire) {
         return Err("cancelled".into());
     }
@@ -1129,9 +1260,11 @@ async fn execute_inner(
     let settings = planned.settings.clone().ok_or("Missing render settings")?;
     // macOS hosts extensions, so the shared preflight is deliberately inert
     // here; Linux uses the same pure decision to degrade and refuse.
-    let hosting = crate::seams::extensions::ExtensionCapabilityGate::hosting(
-        &crate::seams::extensions::MacExtensionCapability,
-    );
+    #[cfg(target_os = "macos")]
+    let capability = crate::seams::extensions::MacExtensionCapability;
+    #[cfg(target_os = "linux")]
+    let capability = crate::seams::extensions::LinuxExtensionCapability;
+    let hosting = crate::seams::extensions::ExtensionCapabilityGate::hosting(&capability);
     let extension_preflight = crate::seams::extensions::delivery_preflight(
         &frozen.publication.snapshot.document,
         frozen.publication.snapshot.render_comp().as_str(),
@@ -1211,8 +1344,9 @@ async fn execute_inner(
     let mut pace = Pace::default();
     let mut shown = Preview::default();
     let mut cancellation_sent = false;
-    let mut queue_foreground = None;
+    let mut queue_foreground: Option<bool> = None;
     loop {
+        #[cfg(target_os = "macos")]
         if frozen.queue.is_some() {
             let foreground = objc2_app_kit::NSRunningApplication::currentApplication().isActive();
             if queue_foreground != Some(foreground) {
@@ -1220,7 +1354,7 @@ async fn execute_inner(
                 queue_foreground = Some(foreground);
             }
         }
-        queue.check_cancel(job).await;
+        queue.check_cancel(executor, job).await;
         if job.cancel.load(Ordering::Acquire) && !cancellation_sent {
             cancellation_sent = true;
             job.handle
@@ -1327,13 +1461,14 @@ async fn execute_inner(
         if let Some(&id) = queue.id.get() {
             let progress = status.progress;
             let queue_runtime = runtime.clone();
-            let _ = queue.store.run(move |queue| {
+            let _ = run_polled(executor, &queue.store, move |queue| {
                 queue.progress(id, progress);
                 publish_queue(queue, &queue_runtime);
                 Ok(())
-            }).await;
+            })
+            .await;
         }
-        observe(runtime, run).await;
+        observe_polled(executor, runtime, run).await;
         executor.timer(std::time::Duration::from_millis(50)).await;
     }
 }
@@ -1733,7 +1868,35 @@ impl Frozen {
             replace:record["replace"] == true, without_offline:record["withoutOffline"] == true })
     }
 }
-#[cfg(target_os = "macos")]
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl Controller {
+    fn export_destination_picker(
+        &mut self,
+        folder: bool,
+        filename: &str,
+        directory: Option<&Path>,
+        cx: &mut Context<Self>,
+    ) -> async_channel::Receiver<Option<PathBuf>> {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = cx;
+            crate::platform::export_destination_in(
+                &self.host.borrow().window,
+                folder,
+                filename,
+                directory,
+            )
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let owner = crate::seams::window::WindowRef::new(cx.entity().entity_id().as_u64());
+            crate::platform::export_destination_in(cx, owner, folder, filename, directory)
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl Controller {
     pub fn publish_render_queue(&self) {
         if let Some(runtime) = self.builtins.runtime.clone() {
@@ -1749,7 +1912,9 @@ impl Controller {
         if self.builtins.export_job.is_some() {
             return;
         }
-        let (Some(template), Some(runtime)) = (self.published.clone(), self.builtins.runtime.clone()) else {
+        let (Some(template), Some(runtime)) =
+            (self.published.clone(), self.builtins.runtime.clone())
+        else {
             return;
         };
         let reservation = Arc::new(Run::default());
@@ -1757,7 +1922,7 @@ impl Controller {
         let store = crate::render_queue::store(&self.profile);
         cx.spawn(async move |this, cx| {
             let queue_runtime = runtime.clone();
-            let taken = store.run(move |queue| {
+            let taken = run_polled(cx.background_executor(), &store, move |queue| {
                 let result = (|| {
                     let Some((id, record)) = queue.take_pending()? else {
                         return Ok(None);
@@ -1772,34 +1937,47 @@ impl Controller {
                 })();
                 publish_queue(queue, &queue_runtime);
                 result
-            }).await;
-            let id = taken.as_ref().ok().and_then(|job| job.as_ref().map(|(id, _)| *id));
-            let started = this.update(cx, |v, cx| {
-                if !v.builtins.export_job.as_ref().is_some_and(|job| Arc::ptr_eq(job, &reservation)) {
-                    return false;
-                }
-                v.builtins.export_job = None;
-                match taken {
-                    Ok(Some((_, frozen))) if !reservation.cancel.load(Ordering::Acquire) => {
-                        v.builtins.export_retry = Some(frozen);
-                        v.begin_builtin_export(Value::Null, true, false, cx);
-                        return true;
+            })
+            .await;
+            let id = taken
+                .as_ref()
+                .ok()
+                .and_then(|job| job.as_ref().map(|(id, _)| *id));
+            let started = this
+                .update(cx, |v, cx| {
+                    if !v
+                        .builtins
+                        .export_job
+                        .as_ref()
+                        .is_some_and(|job| Arc::ptr_eq(job, &reservation))
+                    {
+                        return false;
                     }
-                    Err(error) => v.message = error,
-                    _ => {}
-                }
-                v.sync_export_toolbar();
-                cx.notify();
-                false
-            }).unwrap_or(false);
+                    v.builtins.export_job = None;
+                    match taken {
+                        Ok(Some((_, frozen))) if !reservation.cancel.load(Ordering::Acquire) => {
+                            v.builtins.export_retry = Some(frozen);
+                            v.begin_builtin_export(Value::Null, true, false, cx);
+                            return true;
+                        }
+                        Err(error) => v.message = error,
+                        _ => {}
+                    }
+                    v.sync_export_toolbar();
+                    cx.notify();
+                    false
+                })
+                .unwrap_or(false);
             if !started && let Some(id) = id {
-                let _ = store.run(move |queue| {
+                let _ = run_polled(cx.background_executor(), &store, move |queue| {
                     let result = queue.finish(id, "Cancelled", String::new());
                     publish_queue(queue, &runtime);
                     result
-                }).await;
+                })
+                .await;
             }
-        }).detach();
+        })
+        .detach();
     }
 }
 

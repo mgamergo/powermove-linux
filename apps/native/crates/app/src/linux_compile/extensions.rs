@@ -46,6 +46,20 @@ impl Default for Extensions {
     }
 }
 
+/// The status line while `what` waits for this window's extensions to load.
+pub(crate) fn starts_once_loaded(what: &str, resources: &ResourceSnapshot) -> String {
+    match resources.loading.as_slice() {
+        [] => format!("{what} starts once extensions have loaded"),
+        [(_, one)] => format!("{what} starts once {one} has loaded"),
+        [(_, one), rest @ ..] => {
+            format!(
+                "{what} starts once {one} and {} more have loaded",
+                rest.len()
+            )
+        }
+    }
+}
+
 pub fn hosting_available() -> bool {
     false
 }

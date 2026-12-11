@@ -13,6 +13,76 @@ pub struct ProjectScope {
     pub excluded: std::collections::BTreeSet<String>,
 }
 
+/// Provider attribution for portable export JSON. Extension installation and
+/// execution are unavailable in this closure, so there are no disk roots to
+/// collect package bytes from; references still receive their owner/unavailable
+/// attribution and built-ins are recognised.
+#[derive(Clone, Default)]
+pub struct Inventory {
+    owners: std::collections::BTreeMap<(String, String), String>,
+    unavailable: std::collections::BTreeSet<String>,
+}
+
+impl Inventory {
+    pub fn new(controller: &crate::session::Controller, snapshot: &pm_kernel::Snapshot) -> Self {
+        let _ = snapshot;
+        let (owners, mut unavailable) =
+            pm_mcp::project_extensions::catalog(&controller.kernel.state());
+        if let Some(runtime) = &controller.builtins.runtime {
+            for (owner, _) in runtime.extension_effects() {
+                unavailable.remove(&owner);
+            }
+        }
+        Self {
+            owners,
+            unavailable,
+        }
+    }
+
+    pub fn collect(
+        &self,
+        snapshot: &pm_kernel::Snapshot,
+        include: bool,
+    ) -> pm_mcp::project_extensions::Bundle {
+        let Some(root) = snapshot.root() else {
+            return pm_mcp::project_extensions::Bundle::default();
+        };
+        pm_mcp::project_extensions::Bundle::collect(
+            pm_mcp::project_extensions::references(root),
+            &std::collections::BTreeMap::new(),
+            &self.owners,
+            builtin_definitions(),
+            &self.unavailable,
+            include,
+        )
+    }
+}
+
+fn builtin_definitions() -> &'static std::collections::BTreeSet<(String, String)> {
+    use pm_protocol::definitions::DefinitionKind;
+    static SET: std::sync::LazyLock<std::collections::BTreeSet<(String, String)>> =
+        std::sync::LazyLock::new(|| {
+            pm_render::effects::versions::builtin_snapshot()
+                .definitions
+                .into_iter()
+                .map(|item| {
+                    let kind = match item.kind {
+                        DefinitionKind::Effect => "effect",
+                        DefinitionKind::Transition => "transition",
+                        DefinitionKind::Layer => "layer",
+                    };
+                    (kind.into(), item.id.as_str().into())
+                })
+                .chain(
+                    pm_protocol::definitions::BUILTIN_3D_IDS
+                        .into_iter()
+                        .map(|id| ("layer".into(), id.into())),
+                )
+                .collect()
+        });
+    &SET
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Choice {
     Project,

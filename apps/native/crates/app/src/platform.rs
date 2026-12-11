@@ -206,6 +206,91 @@ impl Busy {
     }
 }
 
+/// Development builds only: `PM_NATIVE_REVIEW_SAVE_DIR` answers the export
+/// destination with `<dir>/<suggested name>` and shows no panel, as on macOS.
+#[cfg(target_os = "linux")]
+fn review_destination(name: &str) -> Option<PathBuf> {
+    let dir = std::env::var_os("PM_NATIVE_REVIEW_SAVE_DIR").filter(|_| cfg!(debug_assertions))?;
+    let name = PathBuf::from(name).file_name()?.to_owned();
+    Some(PathBuf::from(dir).join(name))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn reviewing_saves() -> bool {
+    review_destination("x").is_some()
+}
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static LAST_EXPORT_FOLDER: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn last_export_folder() -> Option<PathBuf> {
+    LAST_EXPORT_FOLDER.with(|last| last.borrow().clone())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn exported_to(destination: &std::path::Path) {
+    if let Some(folder) = destination.parent() {
+        LAST_EXPORT_FOLDER.with(|l| *l.borrow_mut() = Some(folder.to_path_buf()));
+    }
+}
+
+/// The export destination picker through the Linux `PlatformIo` portal seam.
+/// A sequence export chooses an existing folder and receives `<folder>/<name>`.
+#[cfg(target_os = "linux")]
+pub(crate) fn export_destination_in(
+    app: &gpui::App,
+    owner: WindowRef,
+    folder: bool,
+    name: &str,
+    directory: Option<&std::path::Path>,
+) -> async_channel::Receiver<Option<PathBuf>> {
+    if let Some(path) = review_destination(name) {
+        let (tx, rx) = async_channel::bounded(1);
+        let _ = tx.try_send(Some(path));
+        return rx;
+    }
+    let kind = if folder {
+        PickKind::Files {
+            extensions: vec![],
+            multiple: false,
+            folders: true,
+        }
+    } else {
+        PickKind::Save {
+            suggested_name: name.to_owned(),
+            start: directory.map(Path::to_path_buf),
+        }
+    };
+    let picked = linux::io(app).pick(&owner, kind);
+    let (tx, rx) = async_channel::bounded(1);
+    let leaf = folder
+        .then(|| PathBuf::from(name).file_name().map(|n| n.to_owned()))
+        .flatten();
+    std::thread::spawn(move || {
+        let path = picked
+            .recv_blocking()
+            .ok()
+            .and_then(|result| result.ok())
+            .flatten()
+            .and_then(|mut paths| (!paths.is_empty()).then(|| paths.remove(0)));
+        let path = match (path, leaf) {
+            (Some(parent), Some(name)) => Some(parent.join(name)),
+            (path, None) => path,
+            _ => None,
+        };
+        let _ = tx.send_blocking(path);
+    });
+    rx
+}
+
+/// Linux has no Dock attention request in this shell; completion still uses
+/// the window notification and status line.
+#[cfg(target_os = "linux")]
+pub(crate) fn request_attention() {}
+
 /// Reveal a file in the desktop file manager when the handoff is available.
 #[cfg(target_os = "linux")]
 pub(crate) fn reveal(path: &std::path::Path) {

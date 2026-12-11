@@ -9,3 +9,30 @@ pub(crate) fn published(
     _published: &pm_kernel::Published,
 ) {
 }
+
+/// Extension raster jobs are unavailable in this closure, so no overrides are
+/// ever constructed. The type exists so the shared export coordinator keeps
+/// one admission shape across platforms.
+
+impl OverrideWindows {
+    pub(crate) fn of(&self, _doc_id: u64) -> Option<JobOverrides> {
+        None
+    }
+}
+
+pub(crate) struct JobOverrides;
+
+pub(crate) type ExportWaiting = std::sync::Arc<std::sync::Mutex<Option<String>>>;
+
+impl JobOverrides {
+    pub(crate) fn pin(
+        &self,
+        _session: &mut pm_engine_service::jobs::JobSession,
+        _published: &std::sync::Arc<pm_kernel::Published>,
+        _look: bool,
+    ) -> ExportWaiting {
+        ExportWaiting::default()
+    }
+
+    pub(crate) fn pin_current(&self, _session: &mut pm_engine_service::jobs::JobSession) {}
+}

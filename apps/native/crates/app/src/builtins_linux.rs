@@ -13,6 +13,11 @@ use std::{
 
 pub struct Host {
     pub export_job: Option<Arc<crate::export_coordinator::Run>>,
+    pub export_retry: Option<crate::export_coordinator::Frozen>,
+    pub export_destination: Option<crate::export_coordinator::Destination>,
+    pub export_without_offline: std::collections::BTreeSet<String>,
+    #[cfg(test)]
+    pub export_engine_executable: Option<std::path::PathBuf>,
     pub export_tasks: std::sync::Arc<std::sync::Mutex<pm_promedia::tasks::BackgroundTasks>>,
     pub media_observed: bool,
     /// A ruler scrub is in progress; its final time writes once it ends.
@@ -42,6 +47,11 @@ impl Default for Host {
     fn default() -> Self {
         Self {
             export_job: None,
+            export_retry: None,
+            export_destination: None,
+            export_without_offline: Default::default(),
+            #[cfg(test)]
+            export_engine_executable: None,
             export_tasks: Default::default(),
             media_observed: false,
             scrubbing: false,
@@ -1030,29 +1040,26 @@ impl Controller {
                     Ok(Value::Null)
                 }
                 "export.destination.choose" => {
-                    let runtime = runtime.clone();
-                    cx.background_executor()
-                        .spawn(async move {
-                            if let Ok(ticket) = runtime.observe_export_destination(Value::Null) {
-                                let _ = pollster::block_on(ticket);
-                            }
-                        })
-                        .detach();
-                    self.message = "Exporting is unavailable in the Linux compile shell".into();
+                    self.choose_builtin_export_destination(request.input.clone(), cx);
                     Ok(Value::Null)
                 }
-                "export.begin" | "export.retry" | "export.without" | "export.queue.add" => {
-                    let runtime = runtime.clone();
-                    cx.background_executor()
-                        .spawn(async move {
-                            if let Ok(ticket) = runtime.observe_export(json!({
-                                "phase":"failed",
-                                "message":"Export rendering needs the engine-service job admission boundary, which is not in the Linux compile shell"
-                            })) {
-                                let _ = pollster::block_on(ticket);
-                            }
-                        })
-                        .detach();
+                "export.begin" | "export.retry" | "export.without" => {
+                    self.begin_builtin_export(
+                        request.input.clone(),
+                        request.operation != "export.begin",
+                        request.operation == "export.without",
+                        cx,
+                    );
+                    Ok(Value::Null)
+                }
+                "export.queue.add" => {
+                    self.begin_export_mode(
+                        request.input["options"].clone(),
+                        false,
+                        false,
+                        true,
+                        cx,
+                    );
                     Ok(Value::Null)
                 }
                 "export.cancel" => {
@@ -1082,6 +1089,42 @@ impl Controller {
                     self.publish_render_queue();
                     Ok(Value::Null)
                 }
+                "export.queue.render" => {
+                    self.render_pending(cx);
+                    Ok(Value::Null)
+                }
+                "export.queue.action" => {
+                    let id = request.input["id"].as_u64().unwrap_or(0);
+                    let action = request.input["action"].as_str().unwrap_or("").to_owned();
+                    let retry = action == "retry";
+                    let store = crate::render_queue::store(&self.profile);
+                    let queue_runtime = runtime.clone();
+                    let reply = store.submit(move |queue| {
+                        let result = queue.action(id, &action);
+                        let _ = queue_runtime.observe_render_queue(queue.projection());
+                        result
+                    });
+                    let reply_runtime = runtime.clone();
+                    let request_id = request.id;
+                    cx.spawn(async move |this, cx| {
+                        // The queue worker answers from its own thread; waiting
+                        // on the background executor keeps a foreign thread
+                        // from waking this foreground task.
+                        let result = cx
+                            .background_executor()
+                            .spawn(async move {
+                                pollster::block_on(reply.recv())
+                                    .unwrap_or_else(|_| Err("Render queue worker stopped".into()))
+                            })
+                            .await;
+                        if retry && result.is_ok() {
+                            let _ = this.update(cx, |v, cx| v.render_pending(cx));
+                        }
+                        reply_runtime.platform_reply(request_id, result.map(|_| Value::Null));
+                    })
+                    .detach();
+                    continue;
+                }
                 "export.queue.finder" => {
                     let id = request.input["id"].as_u64().unwrap_or(0);
                     let store = crate::render_queue::store(&self.profile);
@@ -1099,19 +1142,6 @@ impl Controller {
                 operation => Err(format!("Native service unavailable: {operation}")),
             };
             runtime.platform_reply(request.id, result);
-        }
-    }
-
-    /// Publishes the durable render queue projection to the shared export
-    /// panel runtime. Queue storage is portable; rendering jobs still stop at
-    /// the M4-owned engine-service admission boundary.
-    pub fn publish_render_queue(&self) {
-        if let Some(runtime) = self.builtins.runtime.clone() {
-            let store = crate::render_queue::store(&self.profile);
-            store.submit(move |queue| {
-                let _ = runtime.observe_render_queue(queue.projection());
-                Ok(())
-            });
         }
     }
 
