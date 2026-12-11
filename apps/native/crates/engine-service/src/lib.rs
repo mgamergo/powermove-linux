@@ -10,11 +10,11 @@ pub mod export_estimate;
 pub use export_estimate::{ExportEstimate, ExportEstimateState, PresetEstimate};
 #[cfg(target_os = "macos")]
 mod font_warm;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod frame_codec;
 mod frame_inputs;
 pub use frame_inputs::draws_studio;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod jobs;
 #[cfg(target_os = "macos")]
 pub mod layers;
@@ -26,7 +26,10 @@ mod present;
 pub mod qos;
 #[cfg(target_os = "macos")]
 mod render;
-#[cfg(target_os = "macos")]
+#[cfg(target_os = "linux")]
+#[path = "render_linux.rs"]
+mod render;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod render_cache;
 pub mod resources;
 pub mod runtime;

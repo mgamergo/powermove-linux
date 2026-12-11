@@ -212,6 +212,9 @@ pub struct Activity {
     epoch: Arc<std::sync::atomic::AtomicU64>,
     /// Wakes the jobs waiting for the viewer to go quiet or to be cancelled.
     quiet: Arc<(Mutex<()>, Condvar)>,
+    /// Test observation: a wait has committed to its busy/cancelled loop.
+    #[cfg(test)]
+    wait_began: Arc<AtomicBool>,
 }
 impl Activity {
     pub fn set(&self, busy: bool) {
@@ -259,6 +262,8 @@ impl Activity {
                 return true;
             }
             waited = true;
+            #[cfg(test)]
+            self.wait_began.store(true, Ordering::Release);
             quiet = self.quiet.1.wait_timeout(quiet, left).unwrap().0;
         }
         waited
@@ -518,6 +523,33 @@ fn send(out: &mut impl Write, message: &impl Serialize) -> std::io::Result<()> {
 /// A compat request's answers as they cross to the child. Pixels go through
 /// private files, never the pipe; their names are the job's own, so
 /// simultaneous exports never share one.
+/// Conversion shared with the macOS compatibility store, kept local so the
+/// same-executable job protocol does not require the viewer-side store on
+/// platforms that have no extension host yet.
+fn override_raster(
+    width: u32,
+    height: u32,
+    premultiplied_rgba: Vec<u8>,
+    size: [f64; 2],
+    anchor: [f64; 2],
+    uv: [f64; 4],
+) -> pm_render::compat::CompatAnswer {
+    pm_render::compat::CompatAnswer::Raster(Arc::new(pm_render::compat::CompatRaster {
+        width,
+        height,
+        format: pm_protocol::snapshot::CompatFormat::Rgba8Premultiplied,
+        anchor,
+        size,
+        uv,
+        data: Arc::new(premultiplied_rgba),
+        window: None,
+    }))
+}
+
+fn hidden_raster() -> pm_render::compat::CompatAnswer {
+    override_raster(1, 1, vec![0; 4], [1., 1.], [0., 0.], [0., 0., 1., 1.])
+}
+
 fn wire_answers(
     job: &str,
     id: u64,
@@ -573,6 +605,7 @@ fn disk_reserve() -> u64 {
 /// Space an export may use on the volume that will hold `destination` (its
 /// nearest existing ancestor: a PNG folder does not exist yet). This is the
 /// figure Finder shows: free space plus what macOS purges on demand.
+#[cfg(target_os = "macos")]
 pub(crate) fn free_bytes(destination: &Path) -> Result<u64> {
     use objc2_foundation::{NSNumber, NSString, NSURL};
     let volume = destination
@@ -595,6 +628,28 @@ pub(crate) fn free_bytes(destination: &Path) -> Result<u64> {
             .map(|n| n.unsignedLongLongValue())
             .ok_or_else(|| anyhow::anyhow!("the destination volume does not report free space"))
     })
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn free_bytes(destination: &Path) -> Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let volume = destination
+        .ancestors()
+        .find(|p| p.exists())
+        .ok_or_else(|| anyhow::anyhow!("export destination has no existing folder"))?;
+    let path = std::ffi::CString::new(volume.as_os_str().as_bytes())
+        .map_err(|_| anyhow::anyhow!("export destination contains a NUL byte"))?;
+    // SAFETY: statvfs only writes through the valid output pointer; the path
+    // is a valid NUL-terminated string for the call's duration.
+    let stat = unsafe {
+        let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        ensure!(
+            libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) == 0,
+            "the destination volume does not report free space"
+        );
+        stat.assume_init()
+    };
+    Ok(u64::from(stat.f_bavail) * stat.f_frsize)
 }
 /// Stops an export (through `cancel`) once `free` drops below `reserve`,
 /// checking every `every` until `finished`.
@@ -2164,7 +2219,7 @@ impl JobRasters {
         } = answer
         else {
             return Ok(match answer {
-                WireAnswer::Hidden => crate::compat::hidden_raster(),
+                WireAnswer::Hidden => hidden_raster(),
                 _ => CompatAnswer::Native,
             });
         };
@@ -2177,9 +2232,7 @@ impl JobRasters {
                 data.len()
             ));
         }
-        Ok(crate::compat::override_raster(
-            width, height, data, size, anchor, uv,
-        ))
+        Ok(override_raster(width, height, data, size, anchor, uv))
     }
     /// The parent's reply, waited for until it comes, the export is
     /// cancelled or the parent ends. A busy machine makes it slow, never a
@@ -2302,6 +2355,25 @@ impl pm_render::compat::CompatRasters for JobRasters {
         mine
     }
 }
+#[cfg(target_os = "macos")]
+fn thread_cpu_ms() -> f64 {
+    crate::trace::thread_cpu_ms()
+}
+
+#[cfg(target_os = "linux")]
+fn thread_cpu_ms() -> f64 {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes through a valid timespec pointer and only
+    // reads this thread's CPU clock.
+    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) } != 0 {
+        return 0.;
+    }
+    time.tv_sec as f64 * 1e3 + time.tv_nsec as f64 / 1e6
+}
+
 /// Renders `fill`'s frames as the export draws them (its request, opaque, at
 /// the composition's size and the project's motion blur, RGBA16F) into the
 /// render cache folder
@@ -2373,7 +2445,7 @@ fn fill_cache(
         gate.take_measured();
         gate.take_waited();
         let deferred_before = deferred.load(Ordering::Acquire);
-        let (started, cpu) = (std::time::Instant::now(), crate::trace::thread_cpu_ms());
+        let (started, cpu) = (std::time::Instant::now(), thread_cpu_ms());
         let read = match pm_export::render::render_frame_reusing(
             renderer,
             &doc,
@@ -2397,7 +2469,7 @@ fn fill_cache(
                 gate.take_waited(),
                 deferred.load(Ordering::Acquire) - deferred_before,
             ),
-            cpu_us: (crate::trace::thread_cpu_ms() - cpu) * 1e3,
+            cpu_us: (thread_cpu_ms() - cpu) * 1e3,
             submissions,
             untimed,
         };
@@ -3043,8 +3115,13 @@ mod tests {
         activity.set(false);
         assert!(quiet.join().unwrap(), "it waited for the viewer");
         activity.set(true);
+        activity.wait_began.store(false, Ordering::Release);
         let cancelled = waiting(&activity, &cancel);
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        let start = std::time::Instant::now();
+        while !activity.wait_began.load(Ordering::Acquire) {
+            assert!(start.elapsed() < std::time::Duration::from_secs(2));
+            std::thread::yield_now();
+        }
         cancel.store(true, Ordering::Release);
         activity.wake();
         assert!(cancelled.join().unwrap());
