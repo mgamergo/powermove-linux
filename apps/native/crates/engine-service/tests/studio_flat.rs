@@ -240,10 +240,6 @@ fn pixel(p: [f64; 3], size: u32) -> (u32, u32) {
 /// turned away from the key light still reads (the scene's default ambient
 /// fills it), and stays darker than the face the key lights.
 #[test]
-#[cfg_attr(
-    not(target_os = "macos"),
-    ignore = "Studio3D rendering is still macOS-only"
-)]
 fn the_menu_cube_shadow_side_reads_against_its_lit_side() {
     const FRAME: u32 = 128;
     let actor = KernelActor::spawn(KernelConfig::default());
@@ -271,10 +267,11 @@ fn the_menu_cube_shadow_side_reads_against_its_lit_side() {
         cam["p"]["position.x"]["v"] = json!(3.);
         cam["p"]["position.y"]["v"] = json!(2.);
         cam["p"]["position.z"]["v"] = json!(6.);
-        cam["p"]["camera.fov"]["v"] = json!(45.);
-        cam["p"]["camera.targetX"]["v"] = json!(0.);
-        cam["p"]["camera.targetY"]["v"] = json!(0.);
-        cam["p"]["camera.targetZ"]["v"] = json!(0.);
+        cam["d"]["data"]["camera"]["autoOrient"] = json!("target");
+        cam["d"]["data"]["camera"]["p"]["fov"]["v"] = json!(45.);
+        cam["d"]["data"]["camera"]["p"]["targetX"]["v"] = json!(0.);
+        cam["d"]["data"]["camera"]["p"]["targetY"]["v"] = json!(0.);
+        cam["d"]["data"]["camera"]["p"]["targetZ"]["v"] = json!(0.);
     }
     let cube = layers(&mut root)
         .iter()
