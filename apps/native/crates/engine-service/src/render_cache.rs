@@ -425,7 +425,14 @@ pub struct BackgroundHost {
 pub struct RenderBars {
     /// Rises whenever anything below changes.
     pub revision: u64,
+    /// The composition and document whose frames the bars are of.
     pub composition: Option<String>,
+    pub document: Option<u64>,
+    /// The fill these progress fields describe (`0`: none yet).
+    pub fill: u64,
+    /// The document and composition that fill renders.
+    pub fill_document: u64,
+    pub fill_composition: Option<String>,
     /// Seconds, half-open, ordered; stretches neither rendered nor known to
     /// need rendering are left out.
     pub bars: Vec<(f64, f64, BarState)>,
@@ -445,6 +452,8 @@ struct Fill {
     serial: u64,
     /// The observation it rendered from.
     generation: u64,
+    doc_id: u64,
+    composition: String,
     background: bool,
     /// Frames shown as rendering (Render Selection's).
     queued: BTreeSet<i64>,
@@ -487,6 +496,9 @@ struct State {
     media_checked: Option<Instant>,
     /// The sequence watch's version the media stamps were taken at.
     sequences_seen: u64,
+    /// The generation whose indexing job is queued or running. Deletion can
+    /// wait for exactly that job instead of racing its submission.
+    indexing: Option<u64>,
     indexed: Option<Instant>,
     fill: Fill,
     revision: u64,
@@ -506,6 +518,7 @@ struct Running {
     /// The fill's child, if it started.
     job: Option<crate::jobs::JobControl>,
     thread: std::thread::JoinHandle<()>,
+    serial: u64,
     background: bool,
 }
 
@@ -609,6 +622,9 @@ fn snapshot(state: &State) -> RenderBars {
     let fill = &state.fill;
     let mut out = RenderBars {
         revision: state.revision,
+        fill: fill.serial,
+        fill_document: fill.doc_id,
+        fill_composition: (!fill.composition.is_empty()).then(|| fill.composition.clone()),
         queued: fill.total,
         done: fill.done,
         running: fill.running,
@@ -621,6 +637,7 @@ fn snapshot(state: &State) -> RenderBars {
         return out;
     };
     out.composition = Some(frames.identity.comp.clone());
+    out.document = Some(frames.source.doc_id);
     let mut marks: Vec<(i64, BarState)> = frames
         .present
         .iter()
@@ -993,6 +1010,7 @@ impl DiskFrames {
         };
         state.generation += 1;
         let generation = state.generation;
+        state.indexing = Some(generation);
         // Until its keys are known, the bar keeps showing what it showed.
         let (present, kept) = state
             .frames
@@ -1204,6 +1222,21 @@ impl DiskFrames {
         activity: crate::jobs::Activity,
         overrides: impl FnOnce(&mut crate::jobs::JobSession),
     ) -> Result<u64, String> {
+        self.start_fill_of_tracked(of, from, to, executable, activity, overrides)
+            .map(|(queued, _)| queued)
+    }
+
+    /// [`Self::start_fill_of`], also returning the fill's serial so progress
+    /// and cancellation can be bound to it rather than to a later fill.
+    pub fn start_fill_of_tracked(
+        &self,
+        of: Observation,
+        from: f64,
+        to: f64,
+        executable: &Path,
+        activity: crate::jobs::Activity,
+        overrides: impl FnOnce(&mut crate::jobs::JobSession),
+    ) -> Result<(u64, u64), String> {
         let frames = {
             let state = self.inner.state.lock().unwrap();
             let frames = ready(&state)?;
@@ -1239,10 +1272,11 @@ impl DiskFrames {
                 .collect::<Vec<_>>()
         };
         self.launch(frames, None, executable, activity, overrides)
+            .map(|(queued, _)| queued)
     }
 
     /// Starts a fill of `frames` (index, frame); `budget_us` makes it a
-    /// background fill. Returns the frames queued.
+    /// background fill. Returns the frames queued and the fill's serial.
     fn launch(
         &self,
         frames: Vec<(i64, CacheFrame)>,
@@ -1250,7 +1284,7 @@ impl DiskFrames {
         executable: &Path,
         activity: crate::jobs::Activity,
         overrides: impl FnOnce(&mut crate::jobs::JobSession),
-    ) -> Result<u64, String> {
+    ) -> Result<(u64, u64), String> {
         let background = budget_us.is_some();
         let mut running = loop {
             let mut running = self.inner.running.lock().unwrap();
@@ -1279,7 +1313,7 @@ impl DiskFrames {
             .filter(|(n, f)| frames_now.key(*n).as_ref() == Some(&f.key))
             .collect();
         if frames.is_empty() {
-            return Ok(0);
+            return Ok((0, 0));
         }
         let order: Vec<(i64, RenderKey)> =
             frames.iter().map(|(n, f)| (*n, f.key.clone())).collect();
@@ -1291,6 +1325,8 @@ impl DiskFrames {
         state.fill = Fill {
             serial,
             generation: state.generation,
+            doc_id: frames_now.source.doc_id,
+            composition: frames_now.identity.comp.clone(),
             background,
             queued: if background {
                 BTreeSet::new()
@@ -1360,15 +1396,31 @@ impl DiskFrames {
         *running = Some(Running {
             job,
             thread,
+            serial,
             background,
         });
-        Ok(self.inner.published.lock().unwrap().queued)
+        Ok((self.inner.published.lock().unwrap().queued, serial))
     }
 
     /// Stops the running fill and waits for its child to exit (frames it
     /// finished stay). Blocks: call off the main thread.
     pub fn cancel_fill(&self) {
         let running = self.inner.running.lock().unwrap().take();
+        if let Some(running) = running {
+            stop(running);
+        }
+    }
+
+    /// Stops fill `serial` when it is still the one running. A newer fill is
+    /// never taken for it.
+    pub fn cancel_fill_serial(&self, serial: u64) {
+        let running = {
+            let mut running = self.inner.running.lock().unwrap();
+            match running.as_ref().is_some_and(|r| r.serial == serial) {
+                true => running.take(),
+                false => None,
+            }
+        };
         if let Some(running) = running {
             stop(running);
         }
@@ -1534,10 +1586,39 @@ impl DiskFrames {
     /// and the rendered frames that already were. Disk work: off the main
     /// thread.
     pub fn keep_range(&self, from: f64, to: f64, keep: bool) -> std::io::Result<Kept> {
+        self.keep_range_matching(None, from, to, keep)
+    }
+
+    /// [`Self::keep_range`], only when the cache's current composition is
+    /// `comp` of document `doc_id`; another project's frames are never its
+    /// range.
+    pub fn keep_range_for(
+        &self,
+        doc_id: u64,
+        comp: &str,
+        from: f64,
+        to: f64,
+        keep: bool,
+    ) -> std::io::Result<Kept> {
+        self.keep_range_matching(Some((doc_id, comp)), from, to, keep)
+    }
+
+    fn keep_range_matching(
+        &self,
+        scope: Option<(u64, &str)>,
+        from: f64,
+        to: f64,
+        keep: bool,
+    ) -> std::io::Result<Kept> {
         let plan = self.with(|s| {
             let (Some(cache), Some(frames)) = (s.cache.clone(), s.frames.as_ref()) else {
                 return (None, false);
             };
+            if scope.is_some_and(|(doc, comp)| {
+                frames.source.doc_id != doc || frames.identity.comp != comp
+            }) {
+                return (None, false);
+            }
             let rendered: Vec<i64> = frame_range(frames, from, to)
                 .filter(|n| frames.present.contains(n))
                 .collect();
@@ -1585,30 +1666,106 @@ impl DiskFrames {
     /// after the deletion. Returns frames deleted. Disk work: off the main
     /// thread.
     pub fn delete_all(&self) -> std::io::Result<u64> {
-        self.cancel_fill();
-        let plan = self.with(|s| {
-            s.generation += 1;
-            s.storage += 1;
-            s.fill = Fill::default();
-            let (Some(cache), Some(frames)) = (s.cache.clone(), s.frames.as_mut()) else {
-                return (None, true);
-            };
-            let keys: Vec<RenderKey> = (0..frames.count).filter_map(|n| frames.key(n)).collect();
-            frames.present.clear();
-            frames.kept.clear();
-            (Some((cache, keys)), true)
-        });
-        let Some((cache, keys)) = plan else {
-            return Ok(0);
-        };
-        let mut deleted = 0;
-        for key in keys {
-            if cache.presence(&key)?.is_some() {
-                cache.remove(&key)?;
-                deleted += 1;
-            }
+        self.delete_matching(None)
+    }
+
+    /// [`Self::delete_all`], only when the cache's current composition is
+    /// `comp` of document `doc_id`; another project's frames stay.
+    pub fn delete_rendered_for(&self, doc_id: u64, comp: &str) -> std::io::Result<u64> {
+        self.delete_matching(Some((doc_id, comp)))
+    }
+
+    fn delete_matching(&self, scope: Option<(u64, &str)>) -> std::io::Result<u64> {
+        fn scoped(frames: &Frames, scope: Option<(u64, &str)>) -> bool {
+            scope.is_none_or(|(doc, comp)| {
+                frames.source.doc_id == doc && frames.identity.comp == comp
+            })
         }
-        Ok(deleted)
+        fn ready_keys(frames: &Frames) -> Option<Vec<RenderKey>> {
+            (frames.fingerprint.is_some() && !frames.ids.is_empty())
+                .then(|| (0..frames.count).filter_map(|n| frames.key(n)).collect())
+        }
+
+        'retry: loop {
+            // Deleting while the state is still being indexed once emptied the
+            // index and left nothing to render again. Wait for that index instead:
+            // the keys it establishes are exactly the keys this deletion removes.
+            loop {
+                {
+                    let state = self.inner.state.lock().unwrap();
+                    let Some(frames) = state.frames.as_ref() else {
+                        return Ok(0);
+                    };
+                    if !scoped(frames, scope) {
+                        return Ok(0);
+                    }
+                    if ready_keys(frames).is_some() || state.indexing.is_none() {
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+
+            // Fill starts take `running` before `state`. Holding it through the
+            // deletion keeps a new fill of the same keys from starting between the
+            // old fill's stop and the last remove.
+            let mut running_guard = self.inner.running.lock().unwrap();
+            {
+                let state = self.inner.state.lock().unwrap();
+                let Some(frames) = state.frames.as_ref() else {
+                    return Ok(0);
+                };
+                if !scoped(frames, scope) {
+                    return Ok(0);
+                }
+            }
+            // The fill stops before the state is emptied, not after: its
+            // terminal reindex scans files this deletion removes and would
+            // otherwise repopulate `present` after it was cleared. The fill
+            // thread never takes `running`, so joining it under the lock
+            // cannot deadlock.
+            if let Some(running) = running_guard.take() {
+                stop(running);
+            }
+            let planned = 'planned: {
+                let mut state = self.inner.state.lock().unwrap();
+                let state = &mut *state;
+                let (Some(cache), Some(frames)) = (state.cache.clone(), state.frames.as_mut())
+                else {
+                    return Ok(0);
+                };
+                if !scoped(frames, scope) {
+                    return Ok(0);
+                }
+                let Some(keys) = ready_keys(frames) else {
+                    break 'planned None;
+                };
+                let fill_serial = state.fill.serial;
+                frames.present.clear();
+                frames.kept.clear();
+                state.generation += 1;
+                state.storage += 1;
+                state.fill = Fill {
+                    serial: fill_serial,
+                    ..Fill::default()
+                };
+                bump(state, &self.inner.published);
+                Some((cache, keys))
+            };
+            let Some((cache, keys)) = planned else {
+                drop(running_guard);
+                std::thread::sleep(Duration::from_millis(5));
+                continue 'retry;
+            };
+            let mut deleted = 0;
+            for key in keys {
+                if cache.presence(&key)?.is_some() {
+                    cache.remove(&key)?;
+                    deleted += 1;
+                }
+            }
+            return Ok(deleted);
+        }
     }
 
     /// The render bar's latest snapshot: cheap, for the main thread.
@@ -1668,6 +1825,32 @@ impl DiskFrames {
         });
     }
 
+    /// Whether the media versions this state's keys name are still the files'
+    /// versions. A hit is never presented from versions left behind while the
+    /// periodic observation was waiting to look again.
+    fn media_current(&self, scene: &Scene) -> bool {
+        let (expected, content_named) = {
+            let state = self.inner.state.lock().unwrap();
+            let Some(frames) = state.frames.as_ref() else {
+                return false;
+            };
+            if !frames.identity.scene_matches(scene) {
+                return false;
+            }
+            (frames.identity.media.clone(), state.content_named.clone())
+        };
+        let sequences = crate::sequence_watch::global().snapshot();
+        stamps_with(&scene.media, content_named.as_deref(), &sequences) == expected
+    }
+
+    fn reject_changed_media(&self, scene: &Scene) -> bool {
+        if self.media_current(scene) {
+            return false;
+        }
+        self.recheck_media(true);
+        true
+    }
+
     /// [`Self::read`], waiting up to `patience` for the frame when it is on
     /// disk and still being read (a playing frame: [`PATIENCE`]).
     pub(crate) fn read_within(&self, scene: &Scene, time: Ticks, patience: Duration) -> Read {
@@ -1676,12 +1859,29 @@ impl DiskFrames {
             return Read::Absent;
         };
         match found {
-            Some(bytes) => Read::Frame(size, bytes, held),
-            None => match self.inner.reader.wait(held.generation, n, patience) {
-                Ok(Some(bytes)) => Read::Frame(size, bytes, held),
-                Ok(None) => Read::Absent,
-                Err(Late) => Read::Late(size),
-            },
+            Some(bytes) => {
+                if self.reject_changed_media(scene) {
+                    Read::Absent
+                } else {
+                    Read::Frame(size, bytes, held)
+                }
+            }
+            None => {
+                if self.reject_changed_media(scene) {
+                    return Read::Absent;
+                }
+                match self.inner.reader.wait(held.generation, n, patience) {
+                    Ok(Some(bytes)) => {
+                        if self.reject_changed_media(scene) {
+                            Read::Absent
+                        } else {
+                            Read::Frame(size, bytes, held)
+                        }
+                    }
+                    Ok(None) => Read::Absent,
+                    Err(Late) => Read::Late(size),
+                }
+            }
         }
     }
 
@@ -2073,7 +2273,7 @@ fn fill_request(
         replace: false,
         shader_cache: crate::jobs::shader_cache(),
         faces_of: crate::jobs::font_broker().map(|broker| broker.generation()),
-        saving_app_version: None,
+        saving_app_version: source.scene.doc.saving_app_version().map(str::to_owned),
         resources: crate::resources::ResourceSnapshot {
             definitions: source.definitions.clone(),
             ..Default::default()
@@ -2708,6 +2908,23 @@ impl Drop for Indexer {
         self.shared.wake.notify_one();
     }
 }
+/// Clears the state's indexing marker when the job for it ends, however it
+/// ends. A newer job has already replaced the marker and is left alone.
+struct IndexingEnd {
+    inner: Weak<Inner>,
+    generation: u64,
+}
+impl Drop for IndexingEnd {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.upgrade() {
+            let mut state = inner.state.lock().unwrap();
+            if state.indexing == Some(self.generation) {
+                state.indexing = None;
+            }
+        }
+    }
+}
+
 impl IndexerShared {
     fn run(&self, job: Indexing) {
         self.begun.fetch_add(1, Ordering::Relaxed);
@@ -2725,6 +2942,10 @@ impl IndexerShared {
             rate,
             count,
         } = job;
+        let _indexing_end = IndexingEnd {
+            inner: inner.clone(),
+            generation,
+        };
         // Anything since (another observation, storage, a deletion) wins.
         let stale = || self.live.load(Ordering::Acquire) != generation;
         if stale() {
@@ -2929,10 +3150,23 @@ fn stamps_with(
     sequences: &crate::sequence_watch::Snapshot,
 ) -> Vec<Stamp> {
     let mut out = Vec::with_capacity(media.paths.len());
-    for path in media.paths.values() {
+    for (asset, path) in &media.paths {
         out.push(stamp(path, content_named));
         if let Some(members) = sequences.members.get(path) {
             out.extend(members.iter().cloned());
+        }
+        // A proxy or optimized copy is read with its original's metadata, and
+        // some originals are decoded instead of the copy: the original is a
+        // render input too.
+        if let Some(original) = media
+            .originals
+            .get(asset)
+            .filter(|original| *original != path)
+        {
+            out.push(stamp(original, content_named));
+            if let Some(members) = sequences.members.get(original) {
+                out.extend(members.iter().cloned());
+            }
         }
     }
     out
@@ -3386,6 +3620,14 @@ fn fingerprint_parts(
                 hash.update(&serde_json::to_vec(&source.definitions).unwrap_or_default());
             }),
         ),
+        (
+            "saving generation",
+            part(&|hash| {
+                let generation =
+                    pm_fx_defs::catalog::saving_generation(source.scene.doc.saving_app_version());
+                hash.update(format!("{generation:?}").as_bytes());
+            }),
+        ),
         // Each asset by the complete file version that names its bytes
         // ([`MediaIds::named`]): its own until all of its bytes are known,
         // then the first version met with the same bytes.
@@ -3529,6 +3771,19 @@ mod tests {
         }
     }
 
+    fn scene_saved_by(version: &str) -> Scene {
+        let project = pm_model::json::parse(include_str!("../tests/fixtures/shapes.json")).unwrap();
+        let mut doc =
+            pm_model::Document::new(Some(pm_model::canonical::canonical_project(project)), 1);
+        doc.set_saving_app_version(Some(version.to_owned()));
+        Scene {
+            doc: Arc::new(doc),
+            comp: "Pshapes-primitives-root".into(),
+            media: Arc::default(),
+            content: 1,
+        }
+    }
+
     /// The cache's frame grid is the composition's exact rate: a 29.97
     /// project is 30000/1001, never the millisecond approximation 2997/100.
     #[test]
@@ -3624,6 +3879,111 @@ mod tests {
         assert_eq!(disk.delete_all().unwrap(), 1);
         assert!(disk.bars().bars.is_empty());
         assert!(read_eventually(&disk, &scene, time).is_none());
+    }
+
+    /// A linked file replaced between the cache's periodic looks is never
+    /// shown from its old key: the hit validates the media versions first.
+    #[test]
+    fn a_replaced_media_file_invalidates_a_hit_before_the_periodic_recheck() {
+        let media = tempfile::tempdir().unwrap();
+        let still = media.path().join("clip.bin");
+        std::fs::write(&still, b"first media bytes").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let disk = DiskFrames::default();
+        disk.set_storage(Some((dir.path().join("frames"), u64::MAX)))
+            .unwrap();
+        let scene = media_scene(&still);
+        assert!(disk.observe(&scene, &[], None, None, None, 1, Ticks::ZERO));
+        ready(&disk);
+        let time = write_frame(&disk, 30);
+        assert!(read_eventually(&disk, &scene, time).is_some());
+
+        std::fs::write(&still, b"replacement media bytes, not the first bytes").unwrap();
+        assert!(
+            disk.read(&scene, time).is_none(),
+            "the old cached picture was presented after the file changed"
+        );
+        ready(&disk);
+        assert!(disk.read(&scene, time).is_none());
+    }
+
+    /// Cache commands name the document and composition they act on. A
+    /// project that happens to have been drawn most recently is not theirs.
+    #[test]
+    fn keep_and_delete_are_scoped_to_their_document_and_composition() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = DiskFrames::default();
+        disk.set_storage(Some((dir.path().join("frames"), u64::MAX)))
+            .unwrap();
+        let scene = scene();
+        assert!(disk.observe(&scene, &[], None, None, None, 7, Ticks::ZERO));
+        ready(&disk);
+        let time = write_frame(&disk, 30);
+
+        assert_eq!(
+            disk.keep_range_for(8, &scene.comp, 0., 3., true).unwrap(),
+            Kept::default()
+        );
+        assert_eq!(
+            disk.keep_range_for(7, "another-composition", 0., 3., true)
+                .unwrap(),
+            Kept::default()
+        );
+        assert_eq!(disk.bars().bars[0].2, BarState::Rendered);
+        assert_eq!(
+            disk.keep_range_for(7, &scene.comp, 0., 3., true).unwrap(),
+            Kept {
+                changed: 1,
+                already: 0
+            }
+        );
+        assert_eq!(disk.delete_rendered_for(8, &scene.comp).unwrap(), 0);
+        assert_eq!(
+            disk.delete_rendered_for(7, "another-composition").unwrap(),
+            0
+        );
+        assert!(read_eventually(&disk, &scene, time).is_some());
+        assert_eq!(disk.delete_rendered_for(7, &scene.comp).unwrap(), 1);
+        assert!(read_eventually(&disk, &scene, time).is_none());
+    }
+
+    /// Delete Rendered during indexing waits for the keys that indexing is
+    /// establishing; it neither invalidates them into a stuck keyless state
+    /// nor deletes behind the indexer's back.
+    #[test]
+    fn deleting_while_indexing_waits_for_the_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = DiskFrames::default();
+        disk.set_storage(Some((dir.path().join("frames"), u64::MAX)))
+            .unwrap();
+        let indexer = disk.inner.indexer.shared.clone();
+        let gate = indexer.gate.lock().unwrap();
+        let scene = scene();
+        assert!(disk.observe(&scene, &[], None, None, None, 1, Ticks::ZERO));
+        let deleting = disk.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(deleting.delete_all());
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            rx.try_recv().is_err(),
+            "deletion finished before indexing finished"
+        );
+        drop(gate);
+        let deleted = rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("deletion waited for indexing")
+            .unwrap();
+        assert_eq!(deleted, 0);
+        {
+            let state = disk.inner.state.lock().unwrap();
+            let frames = state.frames.as_ref().unwrap();
+            assert!(frames.fingerprint.is_some() && !frames.ids.is_empty());
+            assert!(state.indexing.is_none());
+        }
+        let time = write_frame(&disk, 30);
+        assert!(read_eventually(&disk, &scene, time).is_some());
     }
 
     /// A cache reopened as a process restart reopens it finds the frames
@@ -3728,6 +4088,94 @@ mod tests {
             }),
             ..scene()
         }
+    }
+
+    /// The original behind a proxy or optimized copy is both a fingerprint
+    /// input and one of the media versions a fill validates.
+    #[test]
+    fn originals_behind_copies_are_cache_inputs() {
+        let media = tempfile::tempdir().unwrap();
+        let original = media.path().join("original.mov");
+        let proxy = media.path().join("proxy.mov");
+        std::fs::write(&original, b"original bytes").unwrap();
+        std::fs::write(&proxy, b"proxy bytes").unwrap();
+        let scene = |original: &Path, proxy: &Path| Scene {
+            media: Arc::new(pm_export::render::MediaPaths {
+                paths: [("clip".to_owned(), proxy.to_owned())].into(),
+                originals: [("clip".to_owned(), original.to_owned())].into(),
+                ..Default::default()
+            }),
+            ..scene()
+        };
+        let first_scene = scene(&original, &proxy);
+        let listed = stamps(&first_scene.media, None);
+        assert!(listed.iter().any(|(path, _)| path == &proxy));
+        assert!(listed.iter().any(|(path, _)| path == &original));
+
+        let dir = tempfile::tempdir().unwrap();
+        let disk = DiskFrames::default();
+        disk.set_storage(Some((dir.path().join("frames"), u64::MAX)))
+            .unwrap();
+        let first = fingerprint_of(&disk, &first_scene);
+        std::fs::write(&original, b"replacement original bytes").unwrap();
+        assert_ne!(
+            fingerprint_of(&disk, &first_scene),
+            first,
+            "changing only the original left the proxy's cache key current"
+        );
+    }
+
+    /// A document saved by the current app can draw another effect
+    /// definition generation than one without that provenance; cache keys
+    /// and the fill child carry the same saving version as the viewer.
+    #[test]
+    fn saving_app_version_is_a_cache_input_and_fill_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = DiskFrames::default();
+        disk.set_storage(Some((dir.path().join("frames"), u64::MAX)))
+            .unwrap();
+        let unversioned = scene();
+        let current = scene_saved_by("1.3.0");
+        assert_ne!(
+            fingerprint_of(&disk, &current),
+            fingerprint_of(&disk, &unversioned),
+            "the effect-definition generation is missing from the key"
+        );
+
+        let at = Ticks::ZERO;
+        let fill = CacheFill {
+            dir: dir.path().into(),
+            quota: 0,
+            width: 640,
+            height: 360,
+            frames: vec![CacheFrame {
+                ticks: at.get(),
+                key: RenderKey {
+                    graph: [0; 32],
+                    media: [0; 32],
+                    ticks: at.get(),
+                    width: 640,
+                    height: 360,
+                    format: FORMAT.into(),
+                    renderer_version: String::new(),
+                },
+                chunk: 0,
+                probe: false,
+            }],
+            budget_us: None,
+            frame_ticks: 0,
+            probe_scale: 1.,
+            media: Vec::new(),
+            content_named: None,
+        };
+        let source = Source {
+            scene: current,
+            definitions: vec![],
+            doc_id: 1,
+            fonts: None,
+        };
+        let request = fill_request(&source, Rate::FPS_30, fill, 0).unwrap();
+        assert_eq!(request.saving_app_version.as_deref(), Some("1.3.0"));
     }
 
     /// The fingerprint of `scene`'s frames with its media looked at now.
@@ -5363,6 +5811,38 @@ void main() {
             "a cancelled fill leaves the cache unable to render again"
         );
         disk.cancel_fill();
+    }
+
+    /// Cancellation bound to one fill's serial cannot stop a different fill.
+    #[test]
+    fn cancelling_a_fill_by_serial_leaves_other_serials_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = DiskFrames::default();
+        disk.set_storage(Some((dir.path().join("frames"), 1 << 30)))
+            .unwrap();
+        let mut project: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/shapes.json")).unwrap();
+        project["dur"] = 30.into();
+        let scene = scene_from(&project.to_string());
+        disk.observe(&scene, &[], None, None, None, 1, Ticks::ZERO);
+        ready(&disk);
+        assert!(
+            disk.start_fill(
+                0.,
+                30.,
+                &job_binary(),
+                crate::jobs::Activity::default(),
+                |_| {}
+            )
+            .unwrap()
+                > 0
+        );
+        let serial = disk.bars().fill;
+        disk.cancel_fill_serial(serial + 1);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(disk.bars().running, "another serial stopped the fill");
+        disk.cancel_fill_serial(serial);
+        settle(&disk, |bars| !bars.running);
     }
 
     /// Delete Rendered Frames while a fill runs: the fill stops first, so no
