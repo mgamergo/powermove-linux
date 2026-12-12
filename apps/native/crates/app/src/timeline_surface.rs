@@ -4,11 +4,6 @@
 //! No sample waits on V8, and the main thread never waits on the kernel.
 #[path = "timeline_audio.rs"]
 mod audio;
-#[cfg(target_os = "linux")]
-use crate::linux::panel_view::PanelDrag;
-#[cfg(target_os = "linux")]
-use crate::v4_view::{Outline, TimelineOutline};
-#[cfg(target_os = "macos")]
 use crate::v4_view::{Outline, PanelDrag, TimelineOutline};
 use gpui::{prelude::*, *};
 use pm_design::Tokens;

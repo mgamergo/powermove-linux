@@ -7898,10 +7898,6 @@ impl Controller {
             }
             return self.compile_kernel_call(Call::OpenComposition { comp_id: id.into(), document }, cx);
         }
-        if name == "compileShell.ping" {
-            self.message = "compile shell ping".into();
-            return true;
-        }
         if crate::generated_panel::pick(self, name, cx) {
             return true;
         }

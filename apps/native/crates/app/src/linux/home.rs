@@ -2,9 +2,9 @@
 
 use super::project;
 use crate::platform::{PickKind, PlatformIo};
-use crate::seams::alert::{AlertHost, AlertOutcome};
+use crate::seams::alert::AlertOutcome;
 use crate::seams::sheet::{
-    OpenSheetHandle, SheetBlueprint, SheetButtonSpec, SheetError, SheetEvent, SheetHost, SheetId,
+    OpenSheetHandle, SheetBlueprint, SheetButtonSpec, SheetError, SheetEvent, SheetId,
     SheetRowSpec, SheetTextRow, SizeEditDecision, size_edit_decision,
 };
 use crate::surfaces::library::controller::{Content, HostEffect, LibraryController};
@@ -1389,7 +1389,7 @@ mod tests {
     use super::*;
     use crate::surfaces::library::controller::Command;
     use crate::surfaces::library::model::Snapshot;
-    use gpui::{AppContext as _, TestAppContext, VisualTestContext, size};
+    use gpui::{TestAppContext, VisualTestContext, size};
     use std::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
     use std::sync::mpsc;

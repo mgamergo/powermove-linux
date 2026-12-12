@@ -2,9 +2,6 @@
 //! they register with the picture at any zoom; this element owns hit testing and
 //! runs each drag as one kernel gesture on a worker, never through V8.
 use crate::gizmo_layer::{Mark, Shape};
-#[cfg(target_os = "linux")]
-use crate::linux::panel_view::PanelDrag;
-#[cfg(target_os = "macos")]
 use crate::v4_view::PanelDrag;
 use gpui::{prelude::*, *};
 use pm_engine_service::OverlayLine;

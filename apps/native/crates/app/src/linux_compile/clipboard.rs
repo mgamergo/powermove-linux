@@ -4,7 +4,7 @@
 //! the exact write this process still owns.
 use crate::platform::PlatformIo;
 use crate::session::Controller;
-use gpui::{Context, FutureExt, prelude::*};
+use gpui::{Context, FutureExt};
 use pm_kernel::{Caller, Request};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

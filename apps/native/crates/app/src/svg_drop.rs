@@ -1,8 +1,5 @@
 //! SVG drag target, aligned with the actual composition frame.
 use crate::gizmo::ViewFrame;
-#[cfg(target_os = "linux")]
-use crate::linux::panel_view::PanelDrag;
-#[cfg(target_os = "macos")]
 use crate::v4_view::PanelDrag;
 use gpui::{prelude::*, *};
 use pm_design::{Elevation, Text, Tokens};

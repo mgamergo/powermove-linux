@@ -122,7 +122,7 @@ fn close_project_blocking(
     kernel: &pm_kernel::KernelHandle,
     session: pm_kernel::session::SessionHandle,
     discard: bool,
-) -> anyhow::Result<crate::linux::project::CloseOutcome> {
+) -> anyhow::Result<()> {
     let call = if discard {
         pm_kernel::session::ShellCall::DiscardClose(session)
     } else {
@@ -133,9 +133,7 @@ fn close_project_blocking(
         .wait()
         .ok_or_else(|| anyhow::anyhow!("The project service stopped"))??
     {
-        pm_kernel::session::ShellReply::Closed { .. } => {
-            Ok(crate::linux::project::CloseOutcome::Closed)
-        }
+        pm_kernel::session::ShellReply::Closed { .. } => Ok(()),
         _ => anyhow::bail!("The project did not close"),
     }
 }
@@ -218,7 +216,7 @@ impl Controller {
             let _ = this.update(cx, |controller, cx| {
                 controller.close_pending = false;
                 match result {
-                    Ok(crate::linux::project::CloseOutcome::Closed) => {
+                    Ok(()) => {
                         controller.session = None;
                         controller.stop_watching_media();
                         if let Some(viewer) = controller.viewer.take() {
@@ -242,10 +240,6 @@ impl Controller {
                                 let _ = handle.update(cx, |_, window, _| window.remove_window());
                             }
                         }
-                    }
-                    Ok(crate::linux::project::CloseOutcome::Mismatch) => {
-                        controller.message = "The project changed while it closed".into();
-                        controller.cancel_close(cx);
                     }
                     Err(error) => {
                         controller.message = error.to_string();
@@ -348,54 +342,11 @@ impl Controller {
         true
     }
 
-    /// Completes a close through the kernel. Full multi-window quit
-    /// coordination is outside the compile closure; this path is the same
-    /// project close and never discards recovery data.
     pub fn complete_close(&mut self, intent: Intent, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else {
-            return;
-        };
-        let kernel = self.kernel.clone();
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { close_project_blocking(&kernel, session, false) })
-                .await;
-            let _ = this.update(cx, |controller, cx| {
-                match result {
-                    Ok(crate::linux::project::CloseOutcome::Closed) => {
-                        controller.session = None;
-                        controller.stop_watching_media();
-                        if let Some(viewer) = controller.viewer.take() {
-                            let _ = viewer.retire();
-                        }
-                        controller.refresh_compile_publication();
-                        if intent == Intent::Project {
-                            controller.show_no_project(cx);
-                            controller.leave_page(cx);
-                            if let Some(next) = controller.replace_with.take() {
-                                controller.apply_pending(next, cx);
-                            }
-                        } else {
-                            controller.message = match intent {
-                                Intent::Quit => "Closed for quit".into(),
-                                _ => "Closed".into(),
-                            };
-                        }
-                    }
-                    Ok(crate::linux::project::CloseOutcome::Mismatch) => {
-                        controller.message = "The project changed while it closed".into();
-                        controller.cancel_close(cx);
-                    }
-                    Err(error) => {
-                        controller.message = error.to_string();
-                        controller.cancel_close(cx);
-                    }
-                }
-                cx.notify();
-                cx.defer(finish_quit_if_closed);
-            });
-        })
-        .detach();
+        if let Some(session) = self.session.clone() {
+            let handle = self.host.borrow().window_handle();
+            self.close_pending = true;
+            self.close_after_answer(session, intent, false, handle, cx);
+        }
     }
 }

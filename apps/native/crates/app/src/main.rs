@@ -163,8 +163,7 @@ mod infinite_drag;
 #[cfg(target_os = "linux")]
 mod interaction_work;
 #[cfg(target_os = "linux")]
-#[path = "linux_compile/library_surface.rs"]
-mod library_surface;
+use surfaces::library as library_surface;
 #[cfg(target_os = "linux")]
 #[path = "lifecycle_linux.rs"]
 mod lifecycle;

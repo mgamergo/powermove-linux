@@ -31,7 +31,7 @@ repeat manual pass with a pointer automation driver.
 | Import | File picker import of an MP4 | Pass | The asset imports, places at the playhead, renders in the viewer and appears in the timeline. |
 | Thumbnails | Project grid thumbnail for imported video | Pass after fix | A 320×180 cache PNG is written under `<profile>/media-cache/media-thumbnails/` and drawn on the card. |
 | Thumbnails | Embedded media in `portable-media.pmv` | Existing failure | The fixture's embedded `Synthetic.png` still reports **Media unavailable**; this is a media-resolution issue separate from poster generation. |
-| File drops | Project panel receives file paths in its documented `public.file-url` shape | Pass (unit) | `linux::panel_view::tests::a_file_drop_carries_paths_under_the_key_the_project_panel_reads`. |
+| File drops | Project panel receives file paths in its documented `public.file-url` shape | Pass (unit) | `v4_view::tests::a_file_drop_carries_paths_under_the_key_the_project_panel_reads`. |
 | File drops | Multi-file, folder, sequence and SVG admission | Implemented; manual pass pending | Linux now routes batches to the shared `Builtins::import_media` importer rather than taking only the first path. Pointer-driven file-manager DnD still needs verification. |
 | File drops | Project item dragged inside Project or to timeline | Implemented; manual pass pending | Same-panel item drops now reach the panel's `drop` activation; timeline item placement was already wired. |
 | Clipboard | Copy/paste a selected video layer with Ctrl+C/Ctrl+V | Pass | Paste creates `clip.mp4 2` on the timeline; the system clipboard carries plain-text layer names with typed internal metadata. |

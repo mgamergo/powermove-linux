@@ -1,10 +1,6 @@
-//! Portable Home/library presentation helpers shared by the macOS surface and
-//! the Linux compile closure. The GPUI Home surface itself is not wired here.
+//! Portable Home and project library presentation helpers.
 
-#[cfg(target_os = "macos")]
 use crate::library_surface::model::Row;
-#[cfg(not(target_os = "macos"))]
-use crate::surfaces::library::model::Row;
 use crate::surfaces::new_project::Format;
 use serde_json::{Value, json};
 

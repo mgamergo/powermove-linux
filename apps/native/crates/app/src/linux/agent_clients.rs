@@ -2,7 +2,7 @@
 //! `pm-mcp`; this module supplies inspection facts, explicit consent, and the
 //! clipboard setup action for the Linux shell.
 use pm_mcp::registration::Registration;
-use pm_services::surfaces::client_consent::{Answer, ConsentStore, RecordWork, Recorded};
+use pm_services::surfaces::client_consent::{Answer, ConsentStore, Recorded};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,

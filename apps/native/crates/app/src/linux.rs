@@ -7,7 +7,6 @@ pub(crate) mod home;
 pub(crate) mod instance;
 pub(crate) mod mcp_host;
 pub(crate) mod panel_input;
-pub(crate) mod panel_view;
 pub(crate) mod project;
 pub(crate) mod project_preview;
 pub(crate) mod session_store;

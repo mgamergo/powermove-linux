@@ -3,8 +3,7 @@
 use gpui::{App, Context, Window};
 use serde_json::Value;
 
-pub(crate) use crate::v4_menu::children;
-pub use crate::v4_menu::{Place, effect_options, menu_item};
+pub use crate::v4_menu::{Place, menu_item};
 
 type Choose = Box<dyn FnOnce(Option<usize>, &mut App)>;
 

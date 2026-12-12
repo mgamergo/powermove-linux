@@ -612,10 +612,6 @@ pub fn run() -> Result<()> {
     let profile = crate::linux::project::resolve(profile)?;
     std::fs::create_dir_all(&profile)?;
     crate::transcription::install(&profile);
-    let path = path
-        .as_deref()
-        .map(crate::linux::entry::parse_project_argument)
-        .transpose()?;
     let activation_token = std::env::var("XDG_ACTIVATION_TOKEN")
         .ok()
         .filter(|token| !token.is_empty());

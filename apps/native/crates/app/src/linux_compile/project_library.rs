@@ -11,12 +11,9 @@ use crate::seams::sheet::{
 };
 use crate::seams::window::WindowRef;
 use gpui::{AnyElement, App, AppContext, Context, Entity, WeakEntity};
-use pm_kernel::session::{ShellCall, ShellReply};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-
-pub use crate::project_library_shared::{current_format, default_format};
 
 /// The controller-facing library type is the real Linux Home surface itself.
 pub type ProjectLibrary = LinuxHome;
