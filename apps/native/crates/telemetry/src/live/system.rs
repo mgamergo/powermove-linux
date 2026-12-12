@@ -62,7 +62,7 @@ pub fn ram_bytes() -> u64 {
 }
 
 /// e.g. "26.1".
-pub fn macos_version() -> String {
+pub fn os_version() -> String {
     #[cfg(target_os = "macos")]
     {
         let v = objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersion();
@@ -195,7 +195,7 @@ mod tests {
     fn the_mac_answers() {
         assert!(super::ram_bytes() > 1 << 30);
         assert_ne!(super::chip(), "unknown");
-        assert!(super::macos_version().contains('.'));
+        assert!(super::os_version().contains('.'));
         assert!(super::footprint() > 0);
         let start = super::process_start().unwrap();
         assert!(start > super::boot_time().unwrap());

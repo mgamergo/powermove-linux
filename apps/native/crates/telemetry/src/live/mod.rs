@@ -16,6 +16,7 @@ pub mod exception;
 pub mod hang;
 mod outbox;
 pub mod perf;
+#[cfg_attr(target_os = "linux", path = "system_linux.rs")]
 mod system;
 
 use crate::events::*;
@@ -85,7 +86,8 @@ pub fn running() -> bool {
 /// Captures are taken (sharing on, or Settings not read yet: held in memory).
 #[inline]
 pub fn taking() -> bool {
-    CONSENT.load(Relaxed) != OFF && SHARED.get().is_some()
+    let consent = CONSENT.load(Relaxed);
+    SHARED.get().is_some() && (consent == ON || (cfg!(target_os = "macos") && consent == UNKNOWN))
 }
 
 fn generation() -> u64 {
@@ -175,12 +177,18 @@ pub fn set_active(active: bool) {
 }
 
 pub fn store_installed(id: &str, fresh: bool) {
+    if cfg!(target_os = "linux") && !taking() {
+        return;
+    }
     if let Some(id) = clean_id(id) {
         send(Msg::StoreInstalled(id, fresh, now_ms(), generation()));
     }
 }
 
 pub fn store_removed(id: &str) {
+    if cfg!(target_os = "linux") && !taking() {
+        return;
+    }
     if let Some(id) = clean_id(id) {
         send(Msg::StoreRemoved(id, now_ms(), generation()));
     }
@@ -278,7 +286,9 @@ impl Worker {
     }
 
     fn save(&self) {
-        let _ = prefs::store(&self.profile, &self.state);
+        if self.state.install_id.is_some() {
+            let _ = prefs::store(&self.profile, &self.state);
+        }
     }
 
     /// Off the main thread: the state, the Mac's facts, this session's record.
@@ -314,7 +324,7 @@ impl Worker {
             app_version: self.app_version.clone(),
             build: self.build.clone(),
             channel,
-            macos_version: system::macos_version(),
+            macos_version: system::os_version(),
             chip: system::chip(),
             ram_bucket: ram_bucket(system::ram_bytes()),
             display_count: self.displays.0,
@@ -335,6 +345,7 @@ impl Worker {
     }
 
     fn run(mut self, rx: Receiver<Msg>) {
+        #[cfg(target_os = "macos")]
         self.begin();
         loop {
             self.follow_consent();
@@ -369,6 +380,11 @@ impl Worker {
             self.save();
         }
         if CONSENT.load(Relaxed) == ON {
+            #[cfg(target_os = "linux")]
+            if self.state.install_id.is_none() {
+                self.started = Instant::now();
+                self.begin();
+            }
             if self.client.is_none() {
                 self.client = client();
             }
@@ -832,10 +848,7 @@ fn client() -> Option<posthog::Client> {
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
     #[cfg(test)]
-    let host = TEST_HOST
-        .get()
-        .cloned()
-        .unwrap_or_else(|| crate::HOST.to_owned());
+    let host = TEST_HOST.get()?.clone();
     #[cfg(not(test))]
     let host = crate::HOST.to_owned();
     let options = posthog::ClientOptionsBuilder::default()
