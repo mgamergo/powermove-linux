@@ -1,12 +1,4 @@
-//! Linux real-controller compile closure.
-//!
-//! This is not a second editor and never delegates to `linux::Editor`: the
-//! converged desktop modules compile against the real `session::Controller`
-//! boundary. `linux-compile-shell` remains the feature/cfg name for that
-//! closure, but on Linux it is now a default shipping feature rather than a
-//! non-shipping harness. The modules in [`inventory`] are portable product
-//! code or explicitly capability-gated state shells compiled into that
-//! controller path.
+//! Integration tests and compile-time contracts for the shared desktop controller on Linux.
 
 use gpui::{AnyElement, App, Window};
 use pm_shell::{Command, integration::Integration, layout::Rect};
@@ -180,9 +172,8 @@ pub fn real_controller_linkage() -> bool {
 pub fn remaining_prefix_boundaries() -> &'static [&'static str] {
     &[
         "extensions execution: capability-gated refusal; inert project records and consent metadata are preserved but extension install/execution remains a pending product decision outside this closure",
-        "store network browsing/install/publishing: store window state compiles and the page truthfully reports unavailable while store enablement remains a pending product decision",
-        "first-run account/cloud steps: the non-account flow is driven and presented; sign-in, cloud and download steps truthfully report unavailable pending product decisions",
-        "studio panes/native window lifecycle: platform-native objects remain outside Linux (M10)",
+        "store installation and publishing are unavailable on Linux, browsing and search are read-only",
+        "first-run skips Powermove account sign-in and directs provider and transcription setup to Settings",
     ]
 }
 
@@ -460,6 +451,7 @@ mod tests {
         status: std::sync::Mutex<pm_engine_service::runtime::ViewerStatus>,
         commands: std::sync::Mutex<Vec<pm_protocol::clock::TransportCommand>>,
         media_publications: std::sync::atomic::AtomicUsize,
+        media_mode: std::sync::Mutex<pm_engine_service::MediaMode>,
         retired: std::sync::atomic::AtomicBool,
     }
 
@@ -470,6 +462,7 @@ mod tests {
                 status: Default::default(),
                 commands: Default::default(),
                 media_publications: 0.into(),
+                media_mode: Default::default(),
                 retired: false.into(),
             }
         }
@@ -497,6 +490,11 @@ mod tests {
         fn media(&self, _media: pm_engine_service::MediaCatalog) -> anyhow::Result<()> {
             self.media_publications
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            Ok(())
+        }
+
+        fn media_mode(&self, mode: pm_engine_service::MediaMode) -> anyhow::Result<()> {
+            *self.media_mode.lock().unwrap() = mode;
             Ok(())
         }
 
@@ -533,7 +531,10 @@ mod tests {
         }
 
         fn scrub(&self, time: pm_protocol::common::Ticks) -> anyhow::Result<()> {
-            self.status.lock().unwrap().time = time;
+            let mut status = self.status.lock().unwrap();
+            status.playing = false;
+            status.rate = pm_protocol::common::PlaybackRate::STOPPED;
+            status.time = time;
             Ok(())
         }
 
@@ -664,7 +665,6 @@ mod tests {
         path: &std::path::Path,
         extensions: Option<(pm_model::Value, pm_model::Value)>,
     ) {
-        use pm_kernel::project_io::{SaveOptions, SaveTarget};
         let document = pm_model::json::parse(include_str!(
             "../../kernel/src/project_io/fixtures/main-document.json"
         ))
@@ -672,6 +672,15 @@ mod tests {
         .get("proj")
         .unwrap()
         .clone();
+        save_fixture_document(path, document, extensions);
+    }
+
+    fn save_fixture_document(
+        path: &std::path::Path,
+        document: pm_model::Value,
+        extensions: Option<(pm_model::Value, pm_model::Value)>,
+    ) {
+        use pm_kernel::project_io::{SaveOptions, SaveTarget};
         let mut store = pm_kernel::DocumentStore::new_untitled(document);
         let mut plan = store
             .prepare_save(
@@ -854,7 +863,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_store_page_presents_a_truthful_unavailable_state(cx: &mut TestAppContext) {
+    fn the_store_page_browses_and_searches_read_only_metadata(cx: &mut TestAppContext) {
         let fixture = real_controller_fixture(cx);
         let integration = fixture.integration.clone();
         let accepted = fixture
@@ -882,10 +891,16 @@ mod tests {
         visual.simulate_frame();
         cx.update(|cx| {
             let store = fixture.entity.read(cx).store.clone().unwrap();
-            assert_eq!(
-                store.read(cx).unavailable_reason(),
-                crate::store_window::UNAVAILABLE
-            );
+            assert_eq!(store.read(cx).names(), ["Featured"]);
+            store.update(cx, |store, cx| {
+                store.submit("Glow & light".into(), Some("effects"), cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let store = fixture.entity.read(cx).store.clone().unwrap();
+            assert_eq!(store.read(cx).names(), ["Glow"]);
+            assert!(crate::store_window::READ_ONLY.contains("Installing, running and publishing"));
         });
         let closed = fixture
             .window
@@ -1273,40 +1288,51 @@ mod tests {
     fn first_run_presents_the_shared_welcome_and_completes_non_account_steps(
         cx: &mut TestAppContext,
     ) {
-        let temp = tempfile::tempdir().unwrap();
-        let profile = temp.path().join("profile");
+        let fixture = real_controller_fixture(cx);
+        let profile = fixture.profile.clone();
         let flow = std::rc::Rc::new(std::cell::RefCell::new(crate::first_run::Flow::new(
             profile.clone(),
             true,
         )));
         let tokens = pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default());
         let window = cx
-            .update(|cx| crate::first_run::open(flow.clone(), tokens, cx))
+            .update(|cx| crate::first_run::open(flow.clone(), tokens, fixture.kernel.clone(), cx))
             .unwrap();
         cx.run_until_parked();
         cx.update(|cx| assert!(window.entity(cx).is_ok()));
-        for action in [
-            "continue",
-            "choose:tracks",
-            "continue",
-            "continue",
-            "choose:none",
-            "continue",
-            "continue",
-            "choose:skip",
-            "continue",
+        for key in [
+            "enter", "right", "enter", "enter", "enter", "enter", "enter",
         ] {
-            assert!(
-                matches!(flow.borrow_mut().action(action), Ok(true)),
-                "{action}"
-            );
+            cx.simulate_keystrokes(window.into(), key);
         }
+        cx.run_until_parked();
         assert_eq!(
             flow.borrow().onboarding.step,
             pm_services::surface_backing::onboarding::Step::Complete
         );
         assert!(pm_first_launch::onboarding_completed(&profile));
-        cx.update(|cx| assert!(window.entity(cx).is_ok()));
+        cx.update(|cx| {
+            assert!(window.entity(cx).is_err());
+            assert!(fixture.window.entity(cx).is_ok());
+        });
+        let marker = std::fs::read(profile.join(pm_first_launch::ONBOARDING_MARKER)).unwrap();
+        let marker: serde_json::Value = serde_json::from_slice(&marker).unwrap();
+        assert_eq!(marker["timelineMode"], "tracks");
+        assert!(send_integration(&fixture, cx, "newProject", vec![]));
+        wait_for_controller(
+            &fixture,
+            cx,
+            "setup timeline preference was lost",
+            |controller| {
+                controller.published.as_ref().is_some_and(|p| {
+                    p.ui_state
+                        .timeline
+                        .get("mode")
+                        .and_then(pm_model::Value::as_str)
+                        == Some("tracks")
+                })
+            },
+        );
     }
 
     #[gpui::test]
@@ -1981,6 +2007,142 @@ mod tests {
     }
 
     #[gpui::test]
+    fn unavailable_effects_warn_on_open_and_only_stale_builtin_flags_are_removed(
+        cx: &mut TestAppContext,
+    ) {
+        let fixture = real_controller_fixture(cx);
+        let mut document = crate::linux::project::new_project();
+        document.as_object_mut().unwrap().insert(
+            "layers",
+            pm_model::json::parse(
+                r#"[{"id":"A","type":"shape","from":0,"dur":5,"d":{},"fx":[
+                    {"type":"toy.unknown","missing":true,"p":{"original":123}},
+                    {"type":"blur","missing":true,"p":{}}
+                ]}]"#,
+            )
+            .unwrap(),
+        );
+        let path = fixture.profile.join("missing-definitions.pmv");
+        save_fixture_document(&path, document, None);
+        fixture.entity.update(cx, |controller, cx| {
+            controller
+                .compile_open(
+                    "missing-definitions",
+                    pm_kernel::session::SessionSource::File(path),
+                    cx,
+                )
+                .unwrap();
+            let warning = controller.extensions.preview_warning.as_deref().unwrap();
+            assert!(warning.contains("toy.unknown"));
+            assert!(!warning.contains("blur"));
+            assert!(controller.action_toast.is_some());
+            assert!(crate::viewer2::extension_warning(controller).is_some());
+        });
+        settle_kernel_events(&fixture, cx);
+        let published = fixture.kernel.published("missing-definitions").unwrap();
+        let root = published.snapshot.root().unwrap();
+        let composition = pm_kernel::model::comp_node(root, Some(&published.snapshot.render_comp()))
+            .unwrap_or(root);
+        let layer = pm_kernel::model::layers_of(composition).next().unwrap().to_value();
+        let effects = layer.get("fx").unwrap().as_array().unwrap();
+        assert_eq!(
+            effects[0].get("missing").and_then(pm_model::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            effects[0]
+                .get("p")
+                .unwrap()
+                .get("original")
+                .and_then(pm_model::Value::as_f64),
+            Some(123.)
+        );
+        assert!(effects[1].get("missing").is_none());
+        assert!(!published.dirty);
+    }
+
+    #[gpui::test]
+    fn project_panel_source_preview_seeks_and_cancels_on_close(cx: &mut TestAppContext) {
+        use pm_panel_media::{Effect, HostRequest, Stamp};
+
+        let fixture = real_controller_fixture(cx);
+        fixture.entity.update(cx, |controller, cx| {
+            let mut document = crate::linux::project::new_project();
+            document.as_object_mut().unwrap().insert(
+                "assets",
+                pm_model::json::parse(r#"{"clip":{"id":"clip","kind":"video","dur":4}}"#).unwrap(),
+            );
+            controller
+                .compile_open(
+                    "source-preview",
+                    pm_kernel::session::SessionSource::New(document),
+                    cx,
+                )
+                .unwrap();
+            controller
+                .media_base
+                .originals
+                .insert("clip".into(), fixture.profile.join("clip.mov"));
+            let published = controller.published.as_ref().unwrap();
+            let owner = Stamp {
+                project: published.project.clone(),
+                document: published.snapshot.doc_id,
+                revision: published.revision(),
+            };
+            let request = |effect| {
+                serde_json::to_value(HostRequest {
+                    owner: owner.clone(),
+                    effect,
+                })
+                .unwrap()
+            };
+            let show = request(Effect::ShowPreview("clip".into()));
+            let toggle = request(Effect::TogglePreview("clip".into()));
+            let seek = |id: &str, seconds| {
+                request(Effect::SeekSource {
+                    id: id.into(),
+                    seconds,
+                })
+            };
+            let cursor = |controller: &crate::session::Controller| {
+                controller
+                    .builtins
+                    .project_preview
+                    .as_ref()
+                    .map(|p| p.seconds)
+            };
+            controller.project_panel_effect(&show, cx).unwrap();
+            assert_eq!(cursor(controller), Some(0.));
+            controller
+                .project_panel_effect(&seek("clip", 2.), cx)
+                .unwrap();
+            controller
+                .project_panel_effect(&seek("other", 3.), cx)
+                .unwrap();
+            assert_eq!(cursor(controller), Some(2.));
+            controller
+                .project_panel_effect(&seek("clip", 6.), cx)
+                .unwrap();
+            assert_eq!(cursor(controller), Some(4.));
+            controller.project_panel_effect(&toggle, cx).unwrap();
+            assert_eq!(cursor(controller), None);
+            controller.project_panel_effect(&toggle, cx).unwrap();
+            assert!(controller.project_preview_element(cx).is_some());
+            controller
+                .project_panel_effect(&request(Effect::ClearPreview), cx)
+                .unwrap();
+            controller
+                .project_panel_effect(&seek("clip", 1.), cx)
+                .unwrap();
+            assert_eq!(cursor(controller), None);
+        });
+        cx.run_until_parked();
+        fixture.entity.update(cx, |controller, _| {
+            assert!(controller.builtins.project_preview.is_none());
+        });
+    }
+
+    #[gpui::test]
     fn project_panel_effects_open_composition_ui_and_refuse_stale_stamps(cx: &mut TestAppContext) {
         use crate::seams::modal::ModalHost as _;
         use crate::seams::sheet::{SheetEvent, SheetHost as _};
@@ -2039,8 +2201,16 @@ mod tests {
         assert!(send_integration(&fixture, cx, "settings", vec![]));
         cx.run_until_parked();
         cx.update(|cx| {
-            assert!(fixture.entity.read(cx).settings_sheet_open());
+            let controller = fixture.entity.read(cx);
+            assert!(controller.settings_sheet_open());
             assert!(fixture.integration.modal_active(cx));
+            let storage = controller.storage_settings_fact();
+            let rows = storage["rows"].as_array().expect("storage rows");
+            assert!(rows.iter().any(|row| row["action"] == "storage.clean.cache"));
+            assert!(rows.iter().any(|row| {
+                row["action"] == "storage.reveal.native" && row["actionLabel"] == "Open Folder"
+            }));
+            assert!(!rows.iter().any(|row| row["group"] == "Original App"));
         });
         assert!(send_integration(&fixture, cx, "settings", vec![]));
         cx.run_until_parked();
@@ -2124,6 +2294,38 @@ mod tests {
                 .expect("the controller starts its panel runtime");
             assert!(runtime.agent_accounts().is_some());
         });
+    }
+
+    #[gpui::test]
+    fn agent_commands_target_the_current_document_and_turn(cx: &mut TestAppContext) {
+        use pm_kernel::{Call, Caller, CompCommand, Origin, Request};
+        let fixture = open_transport_fixture(cx, "agent-undo");
+        let (project, document, host) = cx.update(|cx| {
+            let c = fixture.entity.read(cx);
+            (c.session.as_ref().unwrap().project.clone(),
+             c.published.as_ref().unwrap().snapshot.doc_id, c.mcp.clone())
+        });
+        assert!(send_integration(&fixture, cx, "agent.steer", vec![]));
+        assert!(cx.update(|cx| fixture.entity.read(cx).message.contains("no active agent")));
+        let caller = Caller::realm(1200, 1, Origin::Mcp);
+        let edit = Request::new(caller, Call::Transact {
+            label: Some("Width".into()),
+            body: vec![CompCommand::Set {
+                patch: Box::new(pm_kernel::commands::comps::CompPatch {
+                    width: Some(640.),
+                    ..Default::default()
+                }),
+            }.into()].into(),
+            expected_revision: None,
+        });
+        let original = fixture.kernel.published(&project).unwrap().snapshot.document.clone();
+        fixture.kernel.call_blocking(&project, edit).unwrap();
+        assert_ne!(fixture.kernel.published(&project).unwrap().snapshot.document.to_value(), original.to_value());
+        host.record_turn(&project, document, None, caller.writer, "Width");
+        assert!(send_integration(&fixture, cx, "agent.undoTurn", vec![]));
+        wait_for_controller(&fixture, cx, "finish agent undo", |c| c.builtins.undoing_turn.is_none());
+        assert!(host.latest_turn(&project, document).is_none());
+        assert_eq!(fixture.kernel.published(&project).unwrap().snapshot.document.to_value(), original.to_value());
     }
 
     fn open_transport_fixture(cx: &mut TestAppContext, name: &str) -> RealControllerFixture {
@@ -2226,6 +2428,7 @@ mod tests {
         ));
         let (time, rate) = cx.update(|cx| {
             let controller = fixture.entity.read(cx);
+            assert!(controller.running(), "a transport seek should preserve playback");
             (controller.time(), controller.rate)
         });
         let expected = crate::session::frame_start_at(rate, 1.25).unwrap() as f64
@@ -2239,6 +2442,76 @@ mod tests {
         assert!(!cx.update(|cx| fixture.entity.read(cx).running()));
         let project = cx.update(|cx| fixture.entity.read(cx).session.clone().unwrap().project);
         assert!(fixture.kernel.published(&project).is_some());
+    }
+
+    #[gpui::test]
+    fn offline_status_matches_the_project_missing_filter_after_resolution(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "offline-status");
+        wait_for_controller(&fixture, cx, "project media observation did not settle", |v| {
+            v.builtins.media_observation_current
+        });
+        cx.update(|cx| {
+            let controller = fixture.entity.read(cx);
+            assert_eq!(controller.builtins.media_runtime.missing(["linked"]), 1);
+            assert_eq!(fixture.integration.status_alert(cx), "1 file offline");
+        });
+        fixture.entity.update(cx, |controller, _| {
+            controller.builtins.media_observation_current = false;
+            controller.builtins.media_observed += 1;
+        });
+        cx.update(|cx| assert!(fixture.integration.status_alert(cx).is_empty()));
+    }
+
+    #[gpui::test]
+    fn timeline_layer_menu_targets_the_pressed_row_and_opens_its_precomp(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "timeline-precomp");
+        let timeline = fixture.entity.update(cx, |controller, cx| {
+            controller.ensure_builtins_runtime(cx).unwrap();
+            controller.builtins.timeline.clone().unwrap()
+        });
+        timeline.update(cx, |timeline, cx| {
+            let delegate = timeline.delegate_for_test();
+            let rows = delegate.layer_menu_rows("nested", cx);
+            let copy = rows.iter().position(|row| row["id"] == "copyLayers").unwrap();
+            assert_eq!(
+                crate::layer_commands::layer_menu_choice(&rows, copy),
+                Some(("copyLayers".to_owned(), vec![serde_json::json!("nested")]))
+            );
+            delegate.effect(pm_panel_timeline::HostEffect::OpenComposition("C2".into()), cx);
+        });
+        wait_for_controller(&fixture, cx, "timeline did not open the nested composition", |v| {
+            v.published.as_ref().is_some_and(|p| p.snapshot.open_comp().as_deref() == Some("C2"))
+        });
+    }
+
+    #[gpui::test]
+    fn studio_layer_and_split_commands_reach_the_controller(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "studio-menu");
+        fixture.entity.update(cx, |controller, cx| {
+            controller.ensure_builtins_runtime(cx).unwrap();
+        });
+        assert!(send_integration(&fixture, cx, "new3d", vec![serde_json::json!("box")]));
+        // Adding the first mesh also creates the scene's default lighting.
+        wait_for_controller(&fixture, cx, "Add 3D Layer did not create a cube", |v| {
+            v.published.as_ref().is_some_and(|p| {
+                p.snapshot.layers(None).iter().any(|layer| {
+                    layer.name == "Cube" && crate::gizmo::is_studio(p, &layer.id)
+                })
+            })
+        });
+        let revision = cx.update(|cx| fixture.entity.read(cx).published.as_ref().unwrap().revision());
+        for count in [2, 4, 1] {
+            assert!(send_integration(&fixture, cx, "studio.view",
+                vec![serde_json::json!("views"), serde_json::json!(count.to_string())]));
+            wait_for_controller(&fixture, cx, "Studio split did not follow View > 3D", |v| {
+                v.host.borrow().viewer_split.get() as usize == count && v.studio_panes.len() == count - 1
+            });
+            cx.update(|cx| {
+                let v = fixture.entity.read(cx);
+                assert_eq!(v.published.as_ref().unwrap().revision(), revision);
+                assert!(v.checked_commands(cx).contains(&format!("studio.view/views/{count}")));
+            });
+        }
     }
 
     #[gpui::test]
@@ -2283,17 +2556,24 @@ mod tests {
             w: 320.,
             h: 180.,
         };
-        fixture
-            .window
-            .update(cx, |_, window, cx| {
+        // Construct panel elements inside the same arena used by the test draw.
+        gpui::VisualTestContext::from_window(fixture.window.into(), cx).draw(
+            gpui::Point::default(),
+            gpui::size(gpui::px(320.), gpui::px(180.)),
+            |window, cx| {
                 assert!(integration.panel("viewer", bounds, window, cx).is_some());
+                assert!(integration.panel("captions", bounds, window, cx).is_some());
+                assert!(integration.panel("scopes", bounds, window, cx).is_some());
+                assert!(integration.header("scopes", bounds, false, window, cx).is_some());
+                integration.shown_panels(&["viewer"], cx);
                 assert!(
                     integration
                         .panel("workspaces", bounds, window, cx)
                         .is_some()
                 );
-            })
-            .unwrap();
+                gpui::div()
+            },
+        );
     }
 
     #[gpui::test]
@@ -2419,6 +2699,33 @@ mod tests {
             assert!(controller.builtins.gizmos.is_some());
             assert!(controller.builtins.timeline_place.is_some());
             assert!(controller.builtins.viewer_place.is_some());
+        });
+        let controls = |cx: &mut App| {
+            fixture
+                .entity
+                .read(cx)
+                .builtins
+                .gizmos
+                .as_ref()
+                .unwrap()
+                .read(cx)
+                .controls()
+        };
+        let visible = cx.update(controls);
+        assert!(send_integration(&fixture, cx, "toggleLayerControls", vec![]));
+        assert_ne!(cx.update(controls), visible);
+        assert!(send_integration(&fixture, cx, "toolHand", vec![]));
+        cx.update(|cx| assert_eq!(fixture.entity.read(cx).tool, "toolHand"));
+        assert!(send_integration(
+            &fixture,
+            cx,
+            "toolShape",
+            vec![serde_json::json!("ellipse")],
+        ));
+        cx.update(|cx| {
+            let controller = fixture.entity.read(cx);
+            assert_eq!(controller.tool, "toolShape");
+            assert_eq!(controller.shape_variant, "ellipse");
         });
         // Mounted SurfaceViews remain in the window's last element tree. Drop
         // the controller's handles and render once so the headless test does
@@ -2824,6 +3131,118 @@ mod tests {
     }
 
     #[gpui::test]
+    fn proxies_reach_the_runtime_and_survive_rebinding(cx: &mut TestAppContext) {
+        use pm_engine_service::MediaMode;
+        let fixture = open_transport_fixture(cx, "viewer-proxies");
+        let mode = || {
+            let viewer = fixture.engine.viewers.lock().unwrap().last().unwrap().upgrade().unwrap();
+            *viewer.media_mode.lock().unwrap()
+        };
+        assert!(send_integration(&fixture, cx, "viewer.toggleProxies", vec![]));
+        assert_eq!(mode(), MediaMode::ProxyPreferred);
+        fixture.entity.update(cx, |controller, cx| {
+            assert!(controller.checked_commands(cx).contains("viewer.toggleProxies"));
+            controller.bind_composition();
+        });
+        assert_eq!(mode(), MediaMode::ProxyPreferred);
+        assert!(send_integration(&fixture, cx, "viewer.toggleProxies", vec![]));
+        assert_eq!(mode(), MediaMode::Originals);
+    }
+
+    #[gpui::test]
+    fn linux_playback_stops_without_a_visible_viewer_and_refreshes_stills(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "viewer-clock");
+        assert!(send_integration(&fixture, cx, "transport.loop", vec![false.into()]));
+        assert!(send_integration(&fixture, cx, "shuttleForward", vec![]));
+        assert!(send_integration(&fixture, cx, "shuttleForward", vec![]));
+        fixture.entity.update(cx, |controller, cx| {
+            assert!(!controller.playback.looping);
+            let viewer = fixture.engine.viewers.lock().unwrap().last().unwrap().upgrade().unwrap();
+            assert_eq!(viewer.status.lock().unwrap().rate.num, 2);
+            controller.playback.stop = Some(1.);
+            viewer.status.lock().unwrap().time = pm_protocol::common::Ticks::from_whole_seconds(2);
+            assert!(!controller.linux_playback_tick(cx));
+            assert!(!controller.running());
+            assert!(controller.time() <= 1.);
+            controller.viewer_surface.take_invalidated();
+            controller.skim(Some(0.5), 0.);
+            assert!(controller.viewer_surface.take_invalidated());
+            controller.skim(None, 0.);
+            assert!(controller.viewer_surface.take_invalidated());
+        });
+        assert!(send_integration(&fixture, cx, "nextFrame", vec![]));
+        assert!(cx.update(|cx| fixture.entity.read(cx).viewer_surface.take_invalidated()));
+    }
+
+    #[gpui::test]
+    fn hdr_project_keeps_delivery_and_gates_both_viewers(cx: &mut TestAppContext) {
+        use crate::viewer2::OutputMode;
+        use pm_protocol::color::ProjectOutput;
+
+        let fixture = real_controller_fixture(cx);
+        let path = fixture.profile.join("hdr-project.pmv");
+        let mut json: serde_json::Value = serde_json::from_str(include_str!(
+            "../../kernel/src/project_io/fixtures/main-document.json"
+        ))
+        .unwrap();
+        json["proj"]["color"] = serde_json::json!({"mode": "hdr", "hdrTransfer": "pq"});
+        let document = pm_model::json::parse(&json["proj"].to_string()).unwrap();
+        save_fixture_document(&path, document, None);
+        fixture.entity.update(cx, |controller, cx| {
+            controller
+                .compile_open(
+                    "hdr-project",
+                    pm_kernel::session::SessionSource::File(path),
+                    cx,
+                )
+                .unwrap();
+            assert_eq!(controller.project_output, ProjectOutput::Pq);
+            assert_eq!(controller.output_mode, OutputMode::Sdr);
+            assert!(controller.message.contains(OutputMode::Pq.label()));
+            assert!(controller.message.contains("SDR"));
+            assert!(
+                controller
+                    .checked_commands(cx)
+                    .contains("viewer.output.sdr")
+            );
+            let disabled = controller.unavailable_commands();
+            assert!(!disabled.contains("viewer.output.sdr"));
+            for command in ["viewer.output.pq", "viewer.output.hlg", "viewer.output.edr"] {
+                assert!(disabled.contains(command));
+            }
+        });
+
+        assert!(send_integration(&fixture, cx, "viewer.popout", vec![]));
+        cx.run_until_parked();
+        for mode in [OutputMode::Hlg, OutputMode::Edr] {
+            assert!(send_integration(
+                &fixture,
+                cx,
+                "viewer.output",
+                vec![serde_json::json!(mode.name())],
+            ));
+            cx.update(|cx| {
+                let controller = fixture.entity.read(cx);
+                assert!(controller.message.contains(mode.label()));
+                assert_eq!(controller.output_mode, OutputMode::Sdr);
+                assert_eq!(controller.viewer_surface.output_mode(), OutputMode::Sdr);
+                let popout = controller.popout.as_ref().unwrap();
+                assert_eq!(popout.surface.output_mode(), OutputMode::Sdr);
+                let root = controller
+                    .published
+                    .as_ref()
+                    .unwrap()
+                    .snapshot
+                    .root()
+                    .unwrap();
+                assert_eq!(pm_kernel::model::project_output(root), ProjectOutput::Pq);
+            });
+        }
+        assert!(send_integration(&fixture, cx, "viewer.popout", vec![]));
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
     fn popout_creation_and_retargeting_are_controller_owned(cx: &mut TestAppContext) {
         let fixture = open_transport_fixture(cx, "compile-shell-popout");
         assert!(send_integration(&fixture, cx, "viewer.popout", vec![]));
@@ -2936,7 +3355,7 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert!(met, "{what}");
+        assert!(met, "{what} (last status: {})", cx.update(|cx| fixture.entity.read(cx).message.clone()));
     }
 
     fn finish_builtin_ticket(
@@ -3609,17 +4028,19 @@ status("done", 1.0, destination)
         );
     }
 
+    fn write_import_png(path: &std::path::Path) {
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([32, 144, 208, 255]))
+            .save(path)
+            .unwrap();
+    }
+
     #[gpui::test]
     fn parity_import_media_image_and_video(cx: &mut TestAppContext) {
         let fixture = open_transport_fixture(cx, "parity-media-import");
         let image = fixture.profile.join("pixel.png");
         let video = fixture.profile.join("broll.mp4");
         let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        std::fs::copy(
-            manifest.join("../aero-core/tests/support/pixel.png"),
-            &image,
-        )
-        .unwrap();
+        write_import_png(&image);
         std::fs::copy(
             manifest.join("../aero-eval/data/fixtures/media/broll.mp4"),
             &video,
@@ -3648,15 +4069,50 @@ status("done", 1.0, destination)
     }
 
     #[gpui::test]
+    fn save_as_switches_the_active_file_and_preserves_the_original(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "save-as");
+        let original = fixture.profile.join("original.pmv");
+        let copy = fixture.profile.join("copy.pmv");
+        for path in [&original, &copy] {
+            assert!(send_integration(&fixture, cx, "saveAs", vec![]));
+            answer_save_prompt(&fixture, cx, path.clone());
+            wait_for_controller(&fixture, cx, "save as", |c| c.path.as_ref() == Some(path));
+            assert!(path.is_file());
+        }
+        assert!(original.is_file());
+    }
+
+    #[gpui::test]
+    fn import_folder_and_sequence_commands_open_their_own_pickers(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "folder-and-sequence");
+        let dir = fixture.profile.join("frames");
+        std::fs::create_dir(&dir).unwrap();
+        let frames = ["frame001.png", "frame002.png"].map(|name| {
+            let file = dir.join(name);
+            write_import_png(&file);
+            file
+        });
+        let before = asset_count(&fixture, cx);
+        assert!(send_integration(&fixture, cx, "importFolder", vec![]));
+        assert!(cx.did_prompt_for_paths());
+        cx.simulate_path_prompt_response(move |_| Some(vec![dir]));
+        wait_for_controller(&fixture, cx, "folder import", |c| {
+            c.published.as_ref().and_then(|p| p.snapshot.root())
+                .and_then(|root| root.get("assets"))
+                .and_then(|a| a.to_value().as_object().map(|assets| assets.len()))
+                .is_some_and(|count| count > before)
+        });
+        assert!(send_integration(&fixture, cx, "importSequence", vec![]));
+        assert!(cx.did_prompt_for_paths());
+        cx.simulate_path_prompt_response(move |_| Some(frames.to_vec()));
+        wait_for_controller(&fixture, cx, "sequence options", |c| c.sequence_sheet.is_some());
+    }
+
+    #[gpui::test]
     fn parity_import_does_not_follow_a_replacement_project(cx: &mut TestAppContext) {
         let fixture = open_transport_fixture(cx, "parity-import-source");
         let image = fixture.profile.join("pixel.png");
-        std::fs::copy(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../aero-core/tests/support/pixel.png"),
-            &image,
-        )
-        .unwrap();
+        write_import_png(&image);
         assert!(send_integration(&fixture, cx, "import", vec![]));
         assert!(cx.did_prompt_for_paths());
         fixture.entity.update(cx, |controller, cx| {
@@ -3780,6 +4236,8 @@ status("done", 1.0, destination)
             },
         );
         assert!(caption_cue_count(&fixture, cx) > before);
+        assert!(send_integration(&fixture, cx, "exportCaptions", vec![]));
+        cx.update(|cx| assert!(fixture.integration.modal_active(cx)));
     }
 
     #[gpui::test]
@@ -4041,15 +4499,6 @@ status("done", 1.0, destination)
             "Render Selection never reached its settled-frame wait",
             |controller| controller.message == "Reading the composition to render",
         );
-    }
-
-    #[gpui::test]
-    fn parity_cli_export_remains_controller_independent(cx: &mut TestAppContext) {
-        let fixture = open_transport_fixture(cx, "parity-cli-independent");
-        assert!(cx.update(|cx| fixture.entity.read(cx).published.is_some()));
-        let entry = include_str!("linux/entry.rs");
-        assert!(entry.contains("\"--export\""));
-        assert!(entry.contains("engine::export_file"));
     }
 
     #[gpui::test]

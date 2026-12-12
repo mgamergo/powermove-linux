@@ -8,6 +8,10 @@ use pm_engine_service::runtime::{EngineHost, LinuxEngineHost};
 use pm_kernel::{KernelHandle, session::SessionDestination};
 use std::{cell::RefCell, ffi::OsString, path::PathBuf, rc::Rc, sync::Arc};
 
+#[cfg(debug_assertions)]
+#[path = "../linux/acceptance.rs"]
+pub(crate) mod acceptance;
+
 pub enum Pending {
     File(std::path::PathBuf),
     ReceivedFile(
@@ -29,6 +33,7 @@ pub enum Pending {
 struct Entries {
     editors: Vec<(WeakEntity<Controller>, AnyWindowHandle)>,
     engine: Option<Arc<LinuxEngineHost>>,
+    windows: Vec<crate::linux::session_store::StoredWindow>,
 }
 impl Global for Entries {}
 
@@ -83,7 +88,10 @@ pub fn install_close_guard(
     window: &mut Window,
     cx: &App,
 ) {
+    // The platform may retain its close callback past GPUI window teardown.
+    let host = Rc::downgrade(&host);
     window.on_window_should_close(cx, move |_, _| {
+        let Some(host) = host.upgrade() else { return true };
         host.borrow().request_close();
         false
     });
@@ -197,14 +205,8 @@ fn restored_window_bounds(
     }
 }
 
-fn open_controller_window(
-    parts: WindowParts,
-    opening: Option<Pending>,
-    geometry: Option<crate::linux::session_store::StoredWindowGeometry>,
-    cx: &mut App,
-) -> Result<AnyWindowHandle> {
-    let fallback = Bounds::centered(None, size(px(1190.), px(770.)), cx);
-    let displays: Vec<_> = cx
+fn display_frames(cx: &App) -> Vec<crate::linux::session_store::DisplayFrame> {
+    cx
         .displays()
         .iter()
         .map(|display| {
@@ -216,7 +218,23 @@ fn open_controller_window(
                 height: bounds.size.height.into(),
             }
         })
-        .collect();
+        .collect()
+}
+
+pub(crate) fn popout_bounds(controller: &Controller, cx: &App) -> WindowBounds {
+    let fallback = Bounds::centered(None, size(px(640.), px(360.)), cx);
+    let geometry = stored_window(controller, cx).and_then(|record| record.popout_geometry);
+    restored_window_bounds(geometry, fallback, &display_frames(cx))
+}
+
+fn open_controller_window(
+    parts: WindowParts,
+    opening: Option<Pending>,
+    geometry: Option<crate::linux::session_store::StoredWindowGeometry>,
+    cx: &mut App,
+) -> Result<AnyWindowHandle> {
+    let fallback = Bounds::centered(None, size(px(1190.), px(770.)), cx);
+    let displays = display_frames(cx);
     let bounds = restored_window_bounds(geometry, fallback, &displays);
     let options = WindowOptions {
         window_bounds: Some(bounds),
@@ -410,7 +428,7 @@ async fn route_forwarded_request(
     cx.update(|cx| route_forwarded_now(request, cx))
 }
 
-fn stored_window(controller: &Controller) -> Option<crate::linux::session_store::StoredWindow> {
+fn stored_window(controller: &Controller, cx: &App) -> Option<crate::linux::session_store::StoredWindow> {
     let published = controller.published.as_ref()?;
     let project = match &published.session.as_ref()?.destination {
         pm_kernel::session::SessionDestination::File(path) => {
@@ -441,9 +459,8 @@ fn stored_window(controller: &Controller) -> Option<crate::linux::session_store:
             maximized: host.is_maximized(),
         })
     };
-    let popout_geometry = crate::linux::session_store::load(&controller.profile)
-        .into_iter()
-        .find(|record| record.project == project)
+    let popout_geometry = cx.try_global::<Entries>()
+        .and_then(|entries| entries.windows.iter().find(|record| record.project == project))
         .and_then(|record| record.popout_geometry);
     Some(crate::linux::session_store::StoredWindow {
         project,
@@ -452,7 +469,7 @@ fn stored_window(controller: &Controller) -> Option<crate::linux::session_store:
     })
 }
 
-fn open_window_records(cx: &App) -> Option<Vec<crate::linux::session_store::StoredWindow>> {
+fn open_window_records(cx: &mut App) -> Option<Vec<crate::linux::session_store::StoredWindow>> {
     let controllers: Vec<_> = editor_windows(cx)
         .into_iter()
         .map(|(controller, _)| controller)
@@ -468,12 +485,32 @@ fn open_window_records(cx: &App) -> Option<Vec<crate::linux::session_store::Stor
     }) {
         return None;
     }
-    Some(
-        controllers
-            .into_iter()
-            .filter_map(|controller| stored_window(controller.read(cx)))
-            .collect(),
-    )
+    let mut records = Vec::new();
+    for controller in controllers {
+        let Some(mut record) = stored_window(controller.read(cx), cx) else { continue };
+        let popout = controller.read(cx).popout.as_ref().map(|p| p.window);
+        if let Some(handle) = popout
+            && let Ok(geometry) = handle.update(cx, |_, window, _| {
+                let bounds = window.window_bounds();
+                let frame = match bounds {
+                    WindowBounds::Windowed(frame) | WindowBounds::Maximized(frame) | WindowBounds::Fullscreen(frame) => frame,
+                };
+                let positioned = std::env::var_os("WAYLAND_DISPLAY").is_none();
+                crate::linux::session_store::StoredWindowGeometry {
+                    x: positioned.then(|| f32::from(frame.origin.x) as f64),
+                    y: positioned.then(|| f32::from(frame.origin.y) as f64),
+                    width: f32::from(frame.size.width) as f64,
+                    height: f32::from(frame.size.height) as f64,
+                    fullscreen: matches!(bounds, WindowBounds::Fullscreen(_)),
+                    maximized: matches!(bounds, WindowBounds::Maximized(_)),
+                }
+            })
+        {
+            record.popout_geometry = Some(geometry);
+        }
+        records.push(record);
+    }
+    Some(records)
 }
 
 fn launch_openings(
@@ -530,12 +567,24 @@ fn parse_args(args: &[OsString]) -> Result<(Option<PathBuf>, Option<PathBuf>)> {
     Ok((profile, path))
 }
 
+fn should_onboard(
+    profile: &std::path::Path,
+    custom_profile: bool,
+    opening: Option<&Pending>,
+) -> bool {
+    !custom_profile && opening.is_none() && !pm_first_launch::onboarding_completed(profile)
+}
+
 /// Starts the shipping Linux application on the real session controller.
 /// Argument handling, profile isolation, kernel/MCP startup and the instance
 /// socket remain the Linux platform seam; project windows themselves are the
 /// same controller/shell integration the compile closure proved.
 pub fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(debug_assertions)]
+    if args.len() == 1 && args[0] == "--acceptance-keyboard" {
+        return acceptance::run();
+    }
     if args.first().is_some_and(|arg| arg == "--engine-job") {
         return pm_engine_service::jobs::run_child();
     }
@@ -544,7 +593,7 @@ pub fn run() -> Result<()> {
     }
     if args.first().is_some_and(|arg| arg == "--help") {
         println!(
-            "Usage: powermove-native [--profile DIRECTORY] [PROJECT.pmv]\n       powermove-native --export PROJECT.pmv OUTPUT.mp4|OUTPUT.png"
+            "Usage: powermove-native [--profile DIRECTORY] [PROJECT.pmv]\n       powermove-native --export PROJECT.pmv OUTPUT.mp4|OUTPUT.png\n       powermove-native --powermove-mcp [--profile ABSOLUTE_DIRECTORY]"
         );
         return Ok(());
     }
@@ -559,6 +608,7 @@ pub fn run() -> Result<()> {
     }
 
     let (profile, path) = parse_args(&args)?;
+    let custom_profile = profile.is_some();
     let profile = crate::linux::project::resolve(profile)?;
     std::fs::create_dir_all(&profile)?;
     crate::transcription::install(&profile);
@@ -585,8 +635,7 @@ pub fn run() -> Result<()> {
     let audio = pm_engine_service::linux_audio::Audio::new()?;
     let controller_audio = audio.clone();
     let mut host = LinuxEngineHost::transport_with_audio(fonts.render(), audio)?;
-    host.share_activity(crate::linux::render_cache::activity());
-    host.share_render_cache(crate::linux::render_cache::disk());
+    host.share_activity(Default::default());
     let gpu_engine = Arc::new(host);
     let engine: Arc<dyn EngineHost> = gpu_engine.clone();
     let bootstrap = crate::bootstrap::finish(
@@ -646,10 +695,12 @@ pub fn run() -> Result<()> {
             ));
             crate::error_log::persist(&profile, cx);
             crate::notifications::install(cx);
+            crate::storage::install_cleanup(profile.clone(), cx);
             {
+                cx.default_global::<Entries>().windows = window_records.clone();
                 let session_profile = profile.clone();
+                let mut last = window_records.clone();
                 cx.spawn(async move |cx| {
-                    let mut last = Vec::new();
                     loop {
                         cx.background_executor()
                             .timer(std::time::Duration::from_millis(500))
@@ -657,11 +708,16 @@ pub fn run() -> Result<()> {
                         if let Some(records) = cx.update(|cx| open_window_records(cx))
                             && records != last
                         {
-                            if let Err(error) =
-                                crate::linux::session_store::save(&session_profile, &records)
-                            {
+                            let profile = session_profile.clone();
+                            let pending = records.clone();
+                            let saved = cx.background_spawn(async move {
+                                crate::linux::session_store::save(&profile, &pending)
+                            }).await;
+                            if let Err(error) = saved {
                                 eprintln!("powermove: could not persist window session: {error:#}");
+                                continue;
                             }
+                            cx.update(|cx| cx.default_global::<Entries>().windows = records.clone());
                             last = records;
                         }
                     }
@@ -700,10 +756,29 @@ pub fn run() -> Result<()> {
                 Some((opening, geometry)) => (Some(opening), geometry),
                 None => (None, None),
             };
-            if let Err(problem) = open_controller_window(parts.clone(), opening, geometry, cx) {
-                *error_out.borrow_mut() = Some(problem);
-                cx.quit();
-                return;
+            let onboard = should_onboard(&profile, custom_profile, opening.as_ref());
+            match open_controller_window(parts.clone(), opening, geometry, cx) {
+                Ok(handle) => {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        crate::telemetry::install(&profile, custom_profile, window, cx);
+                    });
+                    if onboard {
+                        let flow = crate::first_run::Flow::new(profile.clone(), true);
+                        if let Err(error) = crate::first_run::open(
+                            Rc::new(RefCell::new(flow)),
+                            pm_shell::scale().clone(),
+                            kernel.clone(),
+                            cx,
+                        ) {
+                            push_open_error(&format!("Could not open Welcome: {error:#}"), cx);
+                        }
+                    }
+                }
+                Err(problem) => {
+                    *error_out.borrow_mut() = Some(problem);
+                    cx.quit();
+                    return;
+                }
             }
             for (opening, geometry) in openings {
                 if let Err(error) =
@@ -720,6 +795,7 @@ pub fn run() -> Result<()> {
     drop(primary);
     pollster::block_on(crate::error_log::session_ended(false));
     actor.shutdown();
+    pm_telemetry::quit(launch.is_ok() && window_error.borrow().is_none());
     launch?;
     if let Some(error) = window_error.borrow_mut().take() {
         return Err(error);
@@ -730,6 +806,22 @@ pub fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn welcome_only_on_normal_launch_before_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path();
+        assert!(super::should_onboard(profile, false, None));
+        assert!(!super::should_onboard(profile, true, None));
+        for opening in [
+            super::Pending::File(profile.join("source.pmv")),
+            super::Pending::Library("restored".into()),
+        ] {
+            assert!(!super::should_onboard(profile, false, Some(&opening)));
+        }
+        crate::first_run_plan::write_marker(profile, &serde_json::json!({})).unwrap();
+        assert!(!super::should_onboard(profile, false, None));
+    }
 
     #[test]
     fn launch_restore_deduplicates_the_launched_file_and_keeps_its_geometry() {

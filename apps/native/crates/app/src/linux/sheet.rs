@@ -2390,3 +2390,74 @@ mod tests {
         assert!(fps.origin.y < duration.origin.y);
     }
 }
+
+/// A controller-owned form whose actions are consumed by the shared desktop
+/// workflow. Keep only a weak host so closing the window ends the receiver.
+pub(crate) struct ActionSheet {
+    host: std::rc::Weak<std::cell::RefCell<LinuxSheetHost>>,
+    app: gpui::AsyncApp,
+    id: SheetId,
+    pub actions: async_channel::Receiver<String>,
+}
+
+impl ActionSheet {
+    pub fn present(
+        controller: &mut crate::session::Controller,
+        surface: crate::surfaces::dialog_model::Surface,
+        cx: &mut gpui::Context<crate::session::Controller>,
+    ) -> Option<Self> {
+        let owner = crate::seams::window::WindowRef::new(controller.shell_window_id(cx));
+        let host = &controller.compile_sheet_host;
+        let result = host.borrow_mut().open_surface(&owner, surface, None);
+        let open = match result {
+            Ok(open) => open,
+            Err(error) => {
+                controller.note(error.to_string(), cx);
+                return None;
+            }
+        };
+        host.borrow().notify(cx);
+        cx.notify();
+        let (tx, actions) = async_channel::unbounded();
+        cx.spawn(async move |_, _| {
+            while let Ok(event) = open.events.recv().await {
+                let action = match event {
+                    SheetEvent::Action(action) => action,
+                    SheetEvent::Cancelled => "cancel".into(),
+                    _ => continue,
+                };
+                if tx.try_send(action).is_err() {
+                    break;
+                }
+            }
+        }).detach();
+        Some(Self { host: std::rc::Rc::downgrade(host), app: cx.to_async(), id: open.id, actions })
+    }
+
+    pub fn text(&self, id: &str) -> Option<String> {
+        Some(self.host.upgrade()?.borrow().text(self.id, id))
+    }
+
+    pub fn popup(&self, id: &str) -> Option<usize> {
+        self.host.upgrade()?.borrow().popup(self.id, id)
+    }
+
+    fn change(&self, change: impl FnOnce(&mut LinuxSheetHost)) {
+        if let Some(host) = self.host.upgrade() {
+            change(&mut host.borrow_mut());
+            self.app.clone().update(|cx| host.borrow().notify(cx));
+        }
+    }
+
+    pub fn close(&self) {
+        self.change(|host| host.close(self.id));
+    }
+
+    pub fn enable(&self, id: &str, enabled: bool) {
+        self.change(|host| host.enable(self.id, id, enabled));
+    }
+
+    pub fn describe(&self, id: &str, text: &str, color: u32) {
+        self.change(|host| host.describe(self.id, id, text, color));
+    }
+}

@@ -12,17 +12,19 @@ use pm_store_host::artifact::{FileArtifacts, SignedRelease, TrustStore};
 use serde_json::json;
 use std::{fs, path::Path};
 
-pub const ORIGIN: &str = "https://cloud.trypowermove.com";
+#[path = "store_origin.rs"]
+mod store_origin;
+pub use store_origin::{LOCAL_CLOUD, OFFLINE_ORIGIN, ORIGIN, lane_launch};
+use store_origin::{choose_origin, local_cloud};
+#[cfg(test)]
+use store_origin::local_cloud_from;
+
 const MAX_ENVELOPE: usize = 8 * 1024 * 1024;
 const MAX_ARCHIVE: usize = 64 * 1024 * 1024;
 
 /// `(publisher, key id, Ed25519 public key)`. Empty until the Store signs
 /// releases; extension or catalog input can never add to this list.
 const PINNED_KEYS: &[(&str, &str, [u8; 32])] = &[];
-
-/// Where Powermove Cloud is for a build that must never reach it: a
-/// loopback port nothing listens on (every request fails as offline).
-pub const OFFLINE_ORIGIN: &str = "http://127.0.0.1:9";
 
 /// The Powermove Cloud this build talks to (the Store, the account, its
 /// sessions and Aero's usage all use it). Development builds started with
@@ -40,44 +42,6 @@ pub fn origin() -> &'static str {
         cfg!(debug_assertions),
         lane_launch(),
     )
-}
-/// Whether this build may run on a local development cloud.
-pub const LOCAL_CLOUD: bool = cfg!(debug_assertions) || cfg!(feature = "dev-cloud-origin");
-/// The local development cloud `PM_CLOUD_ORIGIN` names, when this build may
-/// use one and it is plain HTTP on this Mac with a port, nothing else.
-fn local_cloud() -> Option<&'static str> {
-    static LOCAL: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
-    *LOCAL.get_or_init(|| {
-        local_cloud_from(
-            LOCAL_CLOUD,
-            std::env::var("PM_CLOUD_ORIGIN").ok().as_deref(),
-        )
-        .map(|origin| &*Box::leak(origin.into_boxed_str()))
-    })
-}
-fn local_cloud_from(allowed: bool, raw: Option<&str>) -> Option<String> {
-    let url = url::Url::parse(raw.filter(|_| allowed)?).ok()?;
-    (url.scheme() == "http"
-        && matches!(url.host_str(), Some("127.0.0.1" | "localhost"))
-        && url.port().is_some()
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.path() == "/"
-        && url.query().is_none()
-        && url.fragment().is_none())
-    .then(|| url.as_str().trim_end_matches('/').to_owned())
-}
-/// Launched by a lane (`pm-gui` and the lane launchers set this on every
-/// lane app), whatever the build.
-pub fn lane_launch() -> bool {
-    std::env::var_os("PM_NATIVE_NO_ORIGINAL").is_some()
-}
-fn choose_origin(dev: Option<&'static str>, debug: bool, lane: bool) -> &'static str {
-    match dev {
-        Some(origin) => origin,
-        None if debug || lane => OFFLINE_ORIGIN,
-        None => ORIGIN,
-    }
 }
 /// Whether this development build reads a fixture Store (`--dev-store-origin`).
 pub fn is_dev() -> bool {

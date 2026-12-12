@@ -649,49 +649,6 @@ impl Controller {
         })
         .detach();
     }
-
-    /// Follows the project's Output in the viewer's default view: a view
-    /// still on the old output's default moves to the new one's; a view the
-    /// person chose stays.
-    pub fn follow_project_output(&mut self) {
-        let output = self
-            .published
-            .as_ref()
-            .and_then(|p| p.snapshot.root())
-            .map_or(pm_protocol::color::ProjectOutput::Sdr, |root| {
-                pm_kernel::model::project_output(root)
-            });
-        if output == self.project_output {
-            return;
-        }
-        self.output_mode = next_view(self.project_output, output, self.output_mode);
-        self.project_output = output;
-        self.apply_viewer_options();
-    }
-}
-
-/// The viewer's default view for a project's Output: what its delivery shows.
-pub fn default_view(output: pm_protocol::color::ProjectOutput) -> crate::viewer2::OutputMode {
-    use crate::viewer2::OutputMode;
-    use pm_protocol::color::ProjectOutput;
-    match output {
-        ProjectOutput::Sdr => OutputMode::Sdr,
-        ProjectOutput::Pq => OutputMode::Pq,
-        ProjectOutput::Hlg => OutputMode::Hlg,
-    }
-}
-
-/// The view after the Output changes from `was` to `now`.
-fn next_view(
-    was: pm_protocol::color::ProjectOutput,
-    now: pm_protocol::color::ProjectOutput,
-    view: crate::viewer2::OutputMode,
-) -> crate::viewer2::OutputMode {
-    if view == default_view(was) {
-        default_view(now)
-    } else {
-        view
-    }
 }
 
 #[cfg(test)]

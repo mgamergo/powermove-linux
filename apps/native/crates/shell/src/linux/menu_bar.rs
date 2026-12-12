@@ -1,5 +1,5 @@
 //! GPUI presentation of the shared desktop menu model.
-use crate::{keymap, menu};
+use crate::{host_contract::MenuState, keymap, menu};
 use gpui::{prelude::*, *};
 use pm_design::Tokens;
 use std::{rc::Rc, time::Duration};
@@ -17,6 +17,7 @@ pub struct MenuBar {
     checked: Option<Rc<Checked>>,
     dispatch: Rc<Dispatch>,
     recent: Rc<Recent>,
+    state: Option<Rc<std::cell::RefCell<MenuState>>>,
     clipboard_state: Option<(bool, u64)>,
     clipboard_watch: u64,
 }
@@ -31,27 +32,86 @@ fn menu_has_paste(items: &[menu::Item]) -> bool {
         .any(|item| matches!(item.command.as_str(), "pasteLayers" | "contextPaste"))
 }
 
-fn flat_rows(items: &[menu::Item], recent: Vec<(String, String)>) -> Vec<menu::Item> {
+fn flat_rows(
+    items: &[menu::Item],
+    recent: Vec<(String, String)>,
+    state: &MenuState,
+) -> Vec<menu::Item> {
+    let named = |label: &str, command: String| menu::Item {
+        label: label.into(),
+        command,
+        chord: String::new(),
+        role: None,
+        args: Vec::new(),
+    };
     let mut rows = Vec::new();
     for item in items {
-        rows.push(item.clone());
-        if item.command == "openRecent" {
-            rows.extend(recent.iter().map(|(id, name)| menu::Item {
-                label: format!("  {name}"),
-                command: format!("openRecentProject:{id}"),
-                chord: String::new(),
-                role: None,
-                args: Vec::new(),
-            }));
+        let mut row = item.clone();
+        let history = match item.command.as_str() {
+            "contextUndo" => Some(0),
+            "contextRedo" => Some(1),
+            _ => None,
+        };
+        if let Some(i) = history {
+            let detail = if state.workspace_history[i] {
+                Some("Move Panel")
+            } else {
+                state.project_history[i].as_deref()
+            };
+            if let Some(detail) = detail {
+                row.label = format!("{} {detail}", row.label);
+            }
         }
-        if item.command == "new3d" && item.args.is_empty() {
-            rows.extend(menu::new3d().into_iter().map(|mut child| {
-                if !child.label.is_empty() {
-                    child.label = format!("  {}", child.label);
-                }
-                child
-            }));
+        rows.push(row);
+        if !item.args.is_empty() {
+            continue;
         }
+        let children = match item.command.as_str() {
+            "openRecent" => recent
+                .iter()
+                .map(|(id, name)| named(name, format!("openRecentProject:{id}")))
+                .collect(),
+            "newFile" => menu::new_file(),
+            "tools" => menu::tools(),
+            "timelineTools" => menu::timeline_tools(),
+            "newLayers" => menu::new_layers(),
+            "view3d" => menu::view3d(),
+            "new3d" => menu::new3d(),
+            "panels" => state
+                .panels
+                .iter()
+                .map(|(id, title)| named(title, format!("panel:toggle:{id}")))
+                .collect(),
+            "workspaces" => {
+                let mut choices: Vec<_> = state
+                    .workspaces
+                    .iter()
+                    .map(|(id, title, _)| named(title, format!("workspace:{id}")))
+                    .collect();
+                choices.push(named("Save Workspace Copy", "layout:save".into()));
+                choices.extend(
+                    state
+                        .workspaces
+                        .iter()
+                        .filter(|(_, _, builtin)| !*builtin)
+                        .map(|(id, title, _)| {
+                            named(
+                                &format!("Delete Workspace “{title}”"),
+                                format!("layout:delete:{id}"),
+                            )
+                        }),
+                );
+                choices.push(named("Reset Workspace", "layout:reset".into()));
+                choices
+            }
+            _ => continue,
+        };
+        rows.extend(children.into_iter().map(|mut child| {
+            if !child.label.is_empty() {
+                child.label = format!("  {}", child.label);
+            }
+            child
+        }));
     }
     rows
 }
@@ -77,9 +137,14 @@ impl MenuBar {
             checked: None,
             dispatch: Rc::new(dispatch),
             recent: Rc::new(recent),
+            state: None,
             clipboard_state: None,
             clipboard_watch: 0,
         }
+    }
+
+    pub(crate) fn set_state(&mut self, state: Rc<std::cell::RefCell<MenuState>>) {
+        self.state = Some(state);
     }
 
     /// Re-read menu shortcuts after Settings changes the person's keymap.
@@ -155,7 +220,8 @@ impl MenuBar {
     }
 
     fn item_enabled(&self, item: &menu::Item, cx: &App) -> bool {
-        (self.available)(item, cx) && !(item.command == "new3d" && item.args.is_empty())
+        (self.available)(item, cx)
+            && !(menu::SUBMENUS.contains(&item.command.as_str()) && item.args.is_empty())
     }
 
     /// Resolve only commands the host can actually handle. Control is GPUI's
@@ -199,7 +265,12 @@ impl MenuBar {
         let inset = t.space.xs;
         let radius = t.radius.lg;
         let dispatch = &self.dispatch;
-        let rows = flat_rows(items, (self.recent)(cx));
+        let state = self.state.as_ref().map(|state| state.borrow());
+        let rows = flat_rows(
+            items,
+            (self.recent)(cx),
+            state.as_deref().unwrap_or(&MenuState::default()),
+        );
         div()
             .id("desktop-menu")
             .role(Role::Menu)
@@ -228,7 +299,7 @@ impl MenuBar {
                     .as_ref()
                     .is_some_and(|checked| checked(item, cx));
                 let key = linux_chord(&item.chord).map_or_else(String::new, shortcut_label);
-                let hint = if item.command == "checkForUpdates"
+                let hint = if matches!(item.command.as_str(), "checkForUpdates" | "newExtension")
                     || (!enabled
                         && matches!(
                             item.command.as_str(),
@@ -384,6 +455,50 @@ mod tests {
     }
 
     #[test]
+    fn studio_views_keep_their_group_and_value() {
+        let menus = crate::menu::menus();
+        let view = menus
+            .iter()
+            .find(|(_, items)| items.iter().any(|item| item.command == "view3d"))
+            .unwrap();
+        let rows = flat_rows(&view.1, vec![], &Default::default());
+        for (group, value) in [
+            ("views", "4"),
+            ("look", "free"),
+            ("tool", "light"),
+            ("tier", "refine"),
+        ] {
+            assert!(rows.iter().any(|item| item.command == "studio.view"
+                && item.args == [serde_json::json!(group), serde_json::json!(value)]));
+        }
+    }
+
+    #[test]
+    fn editor_menus_use_current_panels_workspaces_and_local_history() {
+        let state = super::MenuState {
+            panels: vec![("agent".into(), "Agent".into())],
+            workspaces: vec![
+                ("base".into(), "Base".into(), true),
+                ("saved".into(), "Saved".into(), false),
+            ],
+            project_history: [Some("Trim".into()), None],
+            workspace_history: [false, true],
+            ..Default::default()
+        };
+        let items: Vec<_> = menu::menus()
+            .into_iter()
+            .flat_map(|(_, items)| items)
+            .collect();
+        let rows = flat_rows(&items, vec![], &state);
+        let has = |command: &str| rows.iter().any(|row| row.command == command);
+        assert!(has("panel:toggle:agent") && has("workspace:base"));
+        assert!(has("layout:delete:saved") && !has("layout:delete:base"));
+        assert!(has("toolSelect") && has("newCamera"));
+        assert!(rows.iter().any(|row| row.label == "Undo Trim"));
+        assert!(rows.iter().any(|row| row.label == "Redo Move Panel"));
+    }
+
+    #[test]
     fn add_3d_layer_expands_to_argument_bearing_rows() {
         let parent = menu::Item {
             label: "Add 3D Layer".into(),
@@ -392,7 +507,7 @@ mod tests {
             role: None,
             args: Vec::new(),
         };
-        let rows = flat_rows(&[parent], Vec::new());
+        let rows = flat_rows(&[parent], Vec::new(), &Default::default());
         let cube = rows
             .iter()
             .find(|row| row.label == "  Cube")

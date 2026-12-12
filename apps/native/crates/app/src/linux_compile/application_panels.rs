@@ -297,6 +297,7 @@ impl Controller {
             "skimming": self.skimming.on,
             "shortcuts": self.shortcuts_page,
             "mediaSettings": crate::pro_media::linux_settings_fact(&self.pro_media),
+            "storageSettings": self.storage_settings_fact(),
             "settingsHeader": Value::Null,
             "settingsVersion": crate::version::current_version(),
             "agentPopover": false,
@@ -503,6 +504,8 @@ impl Controller {
             .reserve(ModalPlacement::Sheet(owner));
         self.builtins.settings_modal = Some(modal);
         self.builtins.settings_sheet_application = application;
+        self.pro_media.refresh_usage();
+        self.refresh_storage(cx);
         self.present_settings_sheet(view, runtime, cx);
         cx.notify();
     }
@@ -623,9 +626,10 @@ impl Controller {
                 self.media_settings(&request.input, cx);
                 Some(Ok(Value::Null))
             }
-            "storage.settings" => Some(Err(
-                "Storage settings are unavailable in the Linux workspace".into(),
-            )),
+            "storage.settings" => {
+                self.storage_settings(&request.input, cx);
+                Some(Ok(Value::Null))
+            }
             _ => {
                 let _ = runtime;
                 None
@@ -651,6 +655,12 @@ impl Controller {
                 continue;
             }
             let result = match request.operation.as_str() {
+                "announce" => {
+                    if let Some(message) = request.input.as_str() {
+                        self.note(message.to_owned(), cx);
+                    }
+                    Ok(Value::Null)
+                }
                 "command" => {
                     let name = request.input["name"].as_str().unwrap_or("").to_owned();
                     let args = request.input["args"].as_array().cloned().unwrap_or_default();
@@ -718,11 +728,18 @@ impl Controller {
         request: &PlatformRequest,
         cx: &mut Context<Self>,
     ) {
-        let options = request.input.as_array().cloned().unwrap_or_default();
+        let (options, answer) = match request.operation.as_str() {
+            "project.menu" => (
+                request.input["entries"].as_array().cloned().unwrap_or_default(),
+                PanelMenuAnswer::Index,
+            ),
+            "partMenu" => (crate::studio_panes::part_menu_rows(&request.input), PanelMenuAnswer::Id),
+            _ => (request.input.as_array().cloned().unwrap_or_default(), PanelMenuAnswer::Id),
+        };
         let token = format!("{}:{}:{}", request.panel, request.generation, request.id);
         let mut index = 0;
         let entries = panel_menu_rows(&options, &token, &mut index);
-        self.present_compile_menu(runtime, request, options, entries, PanelMenuAnswer::Id, cx);
+        self.present_compile_menu(runtime, request, options, entries, answer, cx);
     }
 
     pub(crate) fn compile_agent_menu(
@@ -800,13 +817,12 @@ impl Controller {
         let Some(menu) = self.builtins.panel_menus.remove(token) else {
             return true;
         };
-        let key = match menu.answer {
-            PanelMenuAnswer::Id => "id",
-            PanelMenuAnswer::AgentValue => "value",
-        };
         let value = panel_menu_item(&menu.options, index)
-            .and_then(|item| item.get(key))
-            .cloned()
+            .map(|item| match menu.answer {
+                PanelMenuAnswer::Index => json!(index),
+                PanelMenuAnswer::Id => item["id"].clone(),
+                PanelMenuAnswer::AgentValue => item["value"].clone(),
+            })
             .unwrap_or(Value::Null);
         menu.runtime.platform_reply(menu.request, Ok(value));
         cx.notify();

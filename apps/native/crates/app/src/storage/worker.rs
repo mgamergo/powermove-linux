@@ -58,6 +58,13 @@ pub(super) fn action_state(bucket: Bucket, used: u64) -> (String, bool) {
     ("Clean Up Now".into(), used == 0)
 }
 
+fn settings_open(controller: &crate::session::Controller) -> bool {
+    #[cfg(target_os = "macos")]
+    return controller.builtins.windows.contains_key("settings");
+    #[cfg(target_os = "linux")]
+    return controller.settings_sheet_open();
+}
+
 fn exports_clear() -> bool {
     !pm_engine_service::jobs::exports_running()
         && !crate::export_coordinator::holding_export_inputs()
@@ -177,7 +184,7 @@ pub(crate) fn start(profile: PathBuf, cx: &mut gpui::App) {
                 cx.update(|cx| {
                     if let Some(editor) = crate::entry::editors(cx)
                         .into_iter()
-                        .find(|editor| editor.read(cx).builtins.windows.contains_key("settings"))
+                        .find(|editor| settings_open(editor.read(cx)))
                     {
                         editor.update(cx, |controller, cx| controller.update_builtins(cx));
                     }
@@ -270,7 +277,7 @@ pub(crate) fn start(profile: PathBuf, cx: &mut gpui::App) {
                 }
                 if let Some(editor) = editors
                     .into_iter()
-                    .find(|editor| editor.read(cx).builtins.windows.contains_key("settings"))
+                    .find(|editor| settings_open(editor.read(cx)))
                 {
                     editor.update(cx, |controller, cx| controller.refresh_storage(cx));
                 }
@@ -281,7 +288,7 @@ pub(crate) fn start(profile: PathBuf, cx: &mut gpui::App) {
                     let _ = cx.update(|cx| {
                         if let Some(editor) = crate::entry::editors(cx)
                             .into_iter()
-                            .find(|editor| editor.read(cx).builtins.windows.contains_key("settings"))
+                            .find(|editor| settings_open(editor.read(cx)))
                         {
                             editor.update(cx, |controller, cx| controller.update_builtins(cx));
                         }

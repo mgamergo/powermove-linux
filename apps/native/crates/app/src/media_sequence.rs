@@ -1,36 +1,30 @@
 //! File ▸ Import Image Sequence… and numbered stills picked or dropped as
 //! media: today's `chooseSequence` sheet, then an import that reads the
 //! frames into one clip on the import worker (`pm_builtins::media_import`).
-#[cfg(any(
-    target_os = "macos",
-    all(target_os = "linux", feature = "linux-compile-shell")
-))]
-use crate::seams::file_drop::FileDrops;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 use crate::platform::PlatformIo;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::seams::file_drop::FileDrops;
+#[cfg(target_os = "linux")]
 use crate::seams::file_drop::lease_as_media;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 use crate::seams::modal::ModalHost;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 use crate::seams::sheet::{
     EditPolicy, SheetBlueprint, SheetButtonSpec, SheetEvent, SheetHost, SheetId, SheetNumberRow,
     SheetRowNote, SheetRowSpec,
 };
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 use crate::session::Controller;
 #[cfg(target_os = "macos")]
 use crate::{platform, session::Controller, sheets::OpenSheet};
-#[cfg(any(
-    target_os = "macos",
-    all(target_os = "linux", feature = "linux-compile-shell")
-))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use gpui::Context;
 use pm_builtins::media_import::{ImportRequest, SequenceImport, order_sequence};
 use std::path::PathBuf;
 #[cfg(target_os = "macos")]
 use std::rc::Rc;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 use std::sync::Arc;
 
 /// The picker's filter: `IMAGE_SEQUENCE_ACCEPT`, and the film scan and
@@ -463,8 +457,9 @@ impl Controller {
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 pub(crate) struct SequenceSheet {
+    document: u64,
     choice: Choice,
     place: Option<(f64, Option<usize>)>,
     folder: Option<String>,
@@ -473,7 +468,7 @@ pub(crate) struct SequenceSheet {
     sheet: SheetId,
 }
 
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 impl Controller {
     /// The shared sequence sheet, presented through the compile shell's sheet host.
     pub(crate) fn choose_sequence(
@@ -485,6 +480,9 @@ impl Controller {
         folder: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        let Some(document) = self.published.as_ref().map(|p| p.snapshot.doc_id) else {
+            return;
+        };
         if self.sequence_sheet.is_some() {
             return;
         }
@@ -521,6 +519,7 @@ impl Controller {
         let events = open.events.clone();
         let enabled = choice.can_import(&fps);
         self.sequence_sheet = Some(SequenceSheet {
+            document,
             choice,
             place,
             folder,
@@ -555,6 +554,14 @@ impl Controller {
         let Some(open) = self.sequence_sheet.as_ref() else {
             return true;
         };
+        if self
+            .published
+            .as_ref()
+            .is_none_or(|p| p.snapshot.doc_id != open.document)
+        {
+            self.close_sequence_sheet(cx);
+            return true;
+        }
         let sheet = open.sheet;
         if matches!(event, SheetEvent::Cancelled)
             || matches!(event, SheetEvent::Action(id) if id == "cancel")
@@ -609,7 +616,7 @@ impl Controller {
     }
 
     /// Reimport…: pick frames again, then return to the same sheet.
-    fn pick_sequence_again(
+    pub(crate) fn pick_sequence_again(
         &mut self,
         required: bool,
         place: Option<(f64, Option<usize>)>,
@@ -621,20 +628,9 @@ impl Controller {
             multiple: true,
             folders: false,
         };
-        let owner = crate::seams::window::WindowRef::new(self.shell_window_id(cx));
-        let chosen = {
-            let mut platform = crate::platform::linux::io(cx);
-            platform.pick(&owner, kind)
-        };
-        cx.spawn(async move |this, cx| {
-            let paths = chosen.recv().await.ok().and_then(Result::ok).flatten();
-            let _ = this.update(cx, |controller, cx| {
-                if let Some(paths) = paths.filter(|paths| !paths.is_empty()) {
-                    controller.choose_sequence(paths, None, required, place, folder, cx);
-                }
-            });
-        })
-        .detach();
+        self.pick_import_paths(kind, cx, move |v, paths, _, cx| {
+            v.choose_sequence(paths, None, required, place, folder, cx);
+        });
     }
 }
 

@@ -76,7 +76,7 @@ impl StudioEligibility {
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 fn initial_skimming(profile: &std::path::Path) -> crate::skimming::Skimming {
     crate::skimming::load(profile)
         .map(|(on, audio)| crate::skimming::Skimming {
@@ -86,7 +86,7 @@ fn initial_skimming(profile: &std::path::Path) -> crate::skimming::Skimming {
         })
         .unwrap_or_default()
 }
-#[cfg(not(all(target_os = "linux", feature = "linux-compile-shell")))]
+#[cfg(not(target_os = "linux"))]
 fn initial_skimming(_profile: &std::path::Path) -> crate::skimming::Skimming {
     Default::default()
 }
@@ -243,26 +243,26 @@ pub struct Controller {
     /// Linux compile-shell modal presenters shared by Home, generated panels
     /// and product sheets. They are real GPUI SheetHost/AlertHost instances,
     /// mounted by the shell through the Integration modal seam.
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     pub(crate) compile_sheet_host: Rc<RefCell<crate::linux::sheet::LinuxSheetHost>>,
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     pub(crate) compile_alert_host: Rc<RefCell<crate::linux::alert::LinuxAlertHost>>,
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     pub(crate) sequence_sheet: Option<crate::media_sequence::SequenceSheet>,
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     pub(crate) composition_sheet: Option<crate::composition_sheet::CompositionSheet>,
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     pub(crate) precompose_sheet: Option<crate::editing_sheets::PrecomposeSheet>,
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     pub(crate) keyframe_sheet: Option<crate::editing_sheets::KeyframeSheet>,
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     pub(crate) speed_sheet: Option<crate::editing_sheets::SpeedSheet>,
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     pub(crate) expression_sheet: Option<crate::editing_sheets::ExpressionSheet>,
     pub(crate) interpret_opening: bool,
     /// Linux playback's process-wide audio mirror. The mixer uses it for
     /// meters and scoped monitor solo without reaching through engine internals.
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     pub(crate) linux_audio: Option<pm_engine_service::linux_audio::Audio>,
     pub profile: PathBuf,
     /// The original app's profile, when this Mac has one. A file it might hold
@@ -283,6 +283,8 @@ pub struct Controller {
     /// One caller-driven frame request at a time for the compile-shell canvas.
     #[cfg(target_os = "linux")]
     pub(crate) viewer_draw_in_flight: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(target_os = "linux")]
+    pub(crate) preview_error: Option<String>,
     /// The viewer last told whether its window can be seen, and what.
     viewer_shown: Option<(u64, bool)>,
     /// The extension host last told whether the window can be seen, and what.
@@ -407,10 +409,8 @@ pub struct Controller {
     pub cloud: crate::cloud_media::State,
     #[cfg(target_os = "macos")]
     pub captions: crate::captions_panel::State,
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     pub captions: crate::captions_panel::State,
-    #[cfg(all(target_os = "linux", not(feature = "linux-compile-shell")))]
-    pub captions: (),
     pub shader: crate::shader_panel::State,
     pub takes: crate::takes_panel::State,
     pub notes: crate::notes_panel::State,
@@ -436,6 +436,7 @@ pub struct Controller {
     pub studio_panes: Vec<crate::studio_panes::Pane>,
     #[cfg(target_os = "macos")]
     pub studio_pane_targets: Vec<objc2::rc::Retained<objc2_foundation::NSObject>>,
+    #[cfg(target_os = "macos")]
     pub studio_pane_sender: Option<async_channel::Sender<(usize, isize)>>,
     pub(crate) studio_pane_scenes: crate::studio_panes::PaneScenes,
     /// The Render Selection waiting to start, by count: asking again
@@ -747,7 +748,7 @@ fn earlier_copy_alert(file: &str, copies: &[String]) -> crate::alert::Alert<bool
 pub struct Bridge(pub Entity<Controller>);
 #[cfg(any(
     target_os = "macos",
-    all(target_os = "linux", feature = "linux-compile-shell")
+    target_os = "linux"
 ))]
 impl pm_shell::integration::Integration for Bridge {
     fn observe(&self, cx: &mut gpui::Context<pm_shell::view::Editor>) {
@@ -759,13 +760,82 @@ impl pm_shell::integration::Integration for Bridge {
     fn command(&self, cmd: &ShellCommand, w: &mut Window, cx: &mut App) -> bool {
         self.0.update(cx, |v, cx| v.command(cmd, w, cx))
     }
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     fn command(&self, cmd: &ShellCommand, window: &mut Window, cx: &mut App) -> bool {
+        #[cfg(debug_assertions)]
+        crate::entry::acceptance::record(cmd, cx);
         self.0.update(cx, |v, cx| {
-            v.surface_command(&cmd.name, &cmd.args, window, cx)
+            crate::telemetry::note_editor(
+                if v.session.is_some() { pm_telemetry::Surface::Editor } else { pm_telemetry::Surface::Home },
+                &v.kernel,
+                v.session.as_ref().map(|session| session.project.as_str()),
+            );
+            if crate::v4_native::answer(v, &cmd.name, cx) {
+                return true;
+            }
+            if cmd.name == "openTelemetryDocs" {
+                return crate::platform::open_url(pm_telemetry::DOCS_URL);
+            }
+            if let Some(key) = crate::shuttle::key(&cmd.name, &cmd.args) {
+                return v.linux_shuttle(key, &cmd.name, &cmd.args, cmd.token.is_some(), cx);
+            }
+            if cmd.name.starts_with("vector.") && v.panel_vector_command(
+                &cmd.name, &cmd.args, cmd.token.is_some(), window, cx,
+            ) {
+                return true;
+            }
+            if v.studio_pane_command(&cmd.name, cx) {
+                return true;
+            }
+            if let Some(handled) = v.studio_command(cmd, window, cx) {
+                return handled;
+            }
+            if cmd.name.starts_with("tool") && cmd.name.len() > 4 {
+                if cmd.name == "toolShape" {
+                    let variants = pm_shell::SHAPES.map(|(variant, _, _)| variant);
+                    if let Some(variant) = cmd.args.first().and_then(|arg| arg.as_str())
+                        && variants.contains(&variant)
+                    {
+                        v.shape_variant = variant.into();
+                    } else if cmd.token.is_some() && v.tool == "toolShape" {
+                        let index = variants.iter().position(|key| *key == v.shape_variant).unwrap_or(0);
+                        v.shape_variant = variants[(index + 1) % variants.len()].into();
+                    }
+                }
+                if cmd.name == "toolSelect" && let Some(timeline) = v.builtins.timeline.clone() {
+                    let time = v.time();
+                    timeline.update(cx, |t, cx| {
+                        t.command("timeline.tool:selection", time, None, false, cx)
+                    });
+                }
+                crate::telemetry::tool_selected(&cmd.name);
+                v.tool.clone_from(&cmd.name);
+                if let Some(gizmos) = v.builtins.gizmos.clone() {
+                    gizmos.update(cx, |g, cx| g.refresh(cx));
+                }
+                cx.notify();
+                return true;
+            }
+            if cmd.name == "toggleLayerControls" && let Some(gizmos) = v.builtins.gizmos.clone() {
+                gizmos.update(cx, |g, cx| g.toggle_controls(cx));
+                return true;
+            }
+            crate::scopes_panel::command(v, &cmd.name, cx)
+                || v.surface_command(&cmd.name, &cmd.args, window, cx)
         })
     }
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
+    fn key_up(&self, key: &str, cx: &mut App) {
+        use pm_engine_service::transport::ShuttleKey;
+        let key = match key {
+            "j" => ShuttleKey::J,
+            "k" => ShuttleKey::K,
+            "l" => ShuttleKey::L,
+            _ => return,
+        };
+        self.0.update(cx, |v, cx| v.linux_shuttle_release(key, cx));
+    }
+    #[cfg(target_os = "linux")]
     fn shortcut_key(&self, event: &KeyDownEvent, cx: &mut App) -> bool {
         self.0.update(cx, |v, cx| v.capture_compile_shortcut_key(event, cx))
     }
@@ -786,6 +856,17 @@ impl pm_shell::integration::Integration for Bridge {
     fn disabled(&self, cx: &App) -> std::collections::BTreeSet<String> {
         self.0.read(cx).unavailable_commands_at(cx)
     }
+    #[cfg(target_os = "linux")]
+    fn project_history(&self, cx: &App) -> [Option<String>; 2] {
+        let Some(published) = self.0.read(cx).published.as_ref() else {
+            return [None, None];
+        };
+        let history = &published.history;
+        [
+            history.undo_label.clone().filter(|_| history.can_undo),
+            history.redo_label.clone().filter(|_| history.can_redo),
+        ]
+    }
     fn transition_refusal(&self, cx: &App) -> Option<String> {
         self.0.read(cx).transition_refusal().map(str::to_owned)
     }
@@ -800,16 +881,32 @@ impl pm_shell::integration::Integration for Bridge {
         let height = view.natural_body_height();
         (height > 0.).then(|| height + controller.host.borrow().tokens.metrics.header)
     }
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
+    fn shown_panels(&self, shown: &[&str], cx: &mut App) {
+        self.0.update(cx, |v, _| {
+            v.builtins.agent_shown = shown.contains(&"agent");
+            if !shown.contains(&"scopes") {
+                crate::scopes_panel::hide_scopes(v);
+            }
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    fn header(&self, id: &str, _: pm_shell::layout::Rect, _: bool, _: &mut Window, cx: &mut App) -> Option<AnyElement> {
+        (id == "scopes").then(|| self.0.update(cx, crate::scopes_panel::header))
+    }
+
+    #[cfg(target_os = "linux")]
     fn open_panels(&self, open: &[&str], cx: &mut App) {
         self.0.update(cx, |v, cx| {
             v.builtins.timeline_place = None;
             v.builtins.viewer_place = None;
+            crate::telemetry::panels_shown(&mut v.telemetry_panels, open, |_| None);
             v.sync_parking(open, cx);
         });
     }
 
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     fn panel(
         &self,
         id: &str,
@@ -818,30 +915,33 @@ impl pm_shell::integration::Integration for Bridge {
         cx: &mut App,
     ) -> Option<AnyElement> {
         self.0.update(cx, |v, cx| {
+            for picture in v.ghost_retired.drain(..) {
+                window.drop_image(picture).ok();
+            }
             if id == "viewer" {
                 // Build the chrome first: it records the shell's exact viewer
                 // body and fit scale for this frame, which the video canvas
                 // then uses. Layering still puts the video below the chrome.
                 let chrome = v.builtin_panel(id, bounds, window, cx);
                 let video = crate::viewer2::panel(v, id, bounds, cx);
-                return match (video, chrome) {
-                    (Some(video), Some(chrome)) => Some(
-                        div()
-                            .relative()
-                            .size_full()
-                            .child(video)
-                            .child(div().absolute().inset_0().child(chrome))
-                            .into_any_element(),
-                    ),
-                    (Some(video), None) => Some(video),
-                    (None, chrome) => chrome,
-                    (None, None) => None,
-                };
+                return Some(
+                    div()
+                        .relative()
+                        .size_full()
+                        .children(video)
+                        .children(chrome.map(|chrome| div().absolute().inset_0().child(chrome)))
+                        .children(v.studio_tiles(bounds, window, cx))
+                        .children(v.region_overlay(cx))
+                        .children(crate::viewer2::extension_warning(v))
+                        .into_any_element(),
+                );
             }
             if let Some(slot) = crate::generated_panel::agent_slot(v, id, bounds, window, cx) {
                 return Some(slot);
             }
-            let content = crate::perf_panel::panel(v, id, cx)
+            let content = crate::scopes_panel::panel(v, id, cx)
+                .or_else(|| crate::captions_panel::panel(v, id, bounds, window, cx))
+                .or_else(|| crate::perf_panel::panel(v, id, cx))
                 .or_else(|| crate::mixer_panel::panel(v, id, bounds, cx))
                 .or_else(|| crate::takes_panel::panel(v, id, bounds, cx))
                 .or_else(|| crate::notes_panel::panel(v, id, bounds, window, cx))
@@ -922,7 +1022,7 @@ impl pm_shell::integration::Integration for Bridge {
             v.page_element(w, cx).or_else(|| v.home_element(w, cx))
         })
     }
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     fn modal(&self, _window: &mut Window, cx: &mut App) -> Option<AnyElement> {
         let controller = self.0.read(cx);
         let owner = crate::seams::window::WindowRef::new(self.0.entity_id().as_u64());
@@ -931,7 +1031,7 @@ impl pm_shell::integration::Integration for Bridge {
             .borrow()
             .modal_element_for(&owner)
     }
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     fn modal_active(&self, cx: &App) -> bool {
         let controller = self.0.read(cx);
         let owner = crate::seams::window::WindowRef::new(self.0.entity_id().as_u64());
@@ -940,13 +1040,18 @@ impl pm_shell::integration::Integration for Bridge {
             .borrow()
             .has_active_modal_for(&owner)
     }
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     fn home(&self, w: &mut Window, cx: &mut App) -> Option<AnyElement> {
         self.0.update(cx, |v, cx| {
             v.page_element(w, cx).or_else(|| v.home_element(w, cx))
         })
     }
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
+    fn workspace_overlay(&self, cx: &mut App) -> Option<AnyElement> {
+        self.0.update(cx, |v, cx| v.project_preview_element(cx))
+    }
+
+    #[cfg(target_os = "linux")]
     fn action_toast(&self, cx: &mut App) -> Option<AnyElement> {
         self.0
             .read(cx)
@@ -1277,7 +1382,7 @@ impl pm_shell::integration::Integration for Bridge {
             panels::format_facts(c.dimensions, c.rate.to_f64())
         )
     }
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     fn status_trailing(&self, cx: &App) -> String {
         let c = self.0.read(cx);
         if c.published.is_none() {
@@ -1292,7 +1397,6 @@ impl pm_shell::integration::Integration for Bridge {
             panels::format_facts(c.dimensions, c.rate.to_f64())
         )
     }
-    #[cfg(target_os = "macos")]
     fn status_alert(&self, cx: &App) -> String {
         let c = self.0.read(cx);
         panels::offline_summary(c.frame_facts.offline(
@@ -1301,7 +1405,6 @@ impl pm_shell::integration::Integration for Bridge {
             || c.offline_count(),
         ))
     }
-    #[cfg(target_os = "macos")]
     fn status_alert_pressed(&self, _window: &mut Window, cx: &mut App) {
         self.0.update(cx, |v, cx| v.show_offline_media(cx));
     }
@@ -1309,7 +1412,7 @@ impl pm_shell::integration::Integration for Bridge {
     fn drop_paths(&self, paths: Vec<PathBuf>, cx: &mut App) {
         self.0.update(cx, |v, cx| v.import_dropped(paths, cx));
     }
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     fn drop_paths(&self, paths: Vec<PathBuf>, cx: &mut App) {
         self.0.update(cx, |v, cx| v.import_dropped(paths, cx));
     }
@@ -1335,9 +1438,91 @@ fn left_at(clock: Option<f64>, asked: Option<f64>) -> f64 {
 pub(crate) const UNDO_WAITING: &str = "Undo waits for the agent's edit to finish";
 #[cfg(any(
     target_os = "macos",
-    all(target_os = "linux", feature = "linux-compile-shell")
+    target_os = "linux"
 ))]
 impl Controller {
+    pub fn focus_builtin_group(
+        &mut self,
+        group: Option<String>,
+        clear_selection: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(p) = &self.published else {
+            return;
+        };
+        let Some(root) = p.snapshot.root() else {
+            return;
+        };
+        if let Some(id) = group.as_deref() {
+            let layers = pm_kernel::model::list_layers(root, None);
+            if !layers.iter().any(|l| l.id == id && l.kind == "group") {
+                return;
+            }
+        }
+        let current = pm_panel_timeline::focused_group_for_published(p);
+        if current == group {
+            return;
+        }
+        let Some(project) = self.session.as_ref().map(|s| s.project.clone()) else {
+            return;
+        };
+        let kernel = self.kernel.clone();
+        let document = p.snapshot.doc_id;
+        cx.background_executor().spawn(async move {
+            use pm_kernel::state::{STATE_CHANGED, StateOp, StateTransaction};
+            let mut state = kernel.state();
+            for attempt in 1..=8 {
+                let mut ui = state.ui.get(&project).cloned().unwrap_or_default();
+                let mut timeline = ui.timeline.as_object().cloned().unwrap_or_default();
+                let mut native = timeline
+                    .get("nativeModel")
+                    .and_then(pm_model::Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                native.insert(
+                    "focusedGroup",
+                    group
+                        .as_deref()
+                        .map(pm_model::Value::from)
+                        .unwrap_or(pm_model::Value::Null),
+                );
+                timeline.insert("nativeModel", pm_model::Value::Object(native));
+                ui.timeline = pm_model::Value::Object(timeline);
+                match kernel
+                    .state_transaction(StateTransaction {
+                        expected_revision: Some(state.revision),
+                        ops: vec![StateOp::UiDocument {
+                            document,
+                            project: project.clone(),
+                            next: ui,
+                        }],
+                    })
+                    .wait()
+                {
+                    Some(Ok(_)) | None => break,
+                    Some(Err(pm_kernel::KernelFailure::Storage(m)))
+                        if m == STATE_CHANGED && attempt < 8 =>
+                    {
+                        state = kernel.state();
+                    }
+                    Some(Err(_)) => break,
+                }
+            }
+        })
+        .detach();
+        if clear_selection {
+            self.call(
+                pm_kernel::SelectionCall::Layers {
+                    ids: Vec::new(),
+                    add: false,
+                }
+                .user()
+                .into(),
+                cx,
+            );
+        }
+    }
+
     /// Toggles that are on: menu checkmarks, and `list_commands` for agents.
     pub(crate) fn checked_commands(&self, cx: &App) -> std::collections::BTreeSet<String> {
         let v = self;
@@ -1351,8 +1536,28 @@ impl Controller {
         if v.skimming.audio {
             on.insert("toggleAudioSkimming".to_owned());
         }
+        #[cfg(target_os = "linux")]
+        on.insert(format!(
+            "viewer.output.{}",
+            v.viewer_surface.output_mode().name()
+        ));
+        #[cfg(target_os = "linux")]
+        if let Some(published) = &v.published {
+            for (group, key, default) in [
+                ("look", "studioLook", "camera"),
+                ("tool", "studioTool", "move"),
+                ("axes", "studioAxes", "scene"),
+                ("views", "studioViews", "1"),
+                ("tier", "studioTier", "fast"),
+            ] {
+                let value = published.ui_state.viewer.get(key)
+                    .and_then(pm_model::Value::as_str).unwrap_or(default);
+                on.insert(format!("studio.view/{group}/{value}"));
+            }
+        }
         // The viewer's overlays and the channel it shows.
         for (shown, command) in [
+            (crate::viewer_model::proxies_checked(v.media_mode), "viewer.toggleProxies"),
             (v.safe_areas, "viewer.safeAreas"),
             (v.guides, "viewer.guides"),
             (v.rulers, "viewer.rulers"),
@@ -1430,6 +1635,12 @@ impl Controller {
     ) -> std::collections::BTreeSet<String> {
         let v = self;
         let mut off = v.disabled.clone();
+        #[cfg(target_os = "linux")]
+        for mode in crate::viewer_model::OutputMode::ALL {
+            if v.viewer.is_none() || !crate::viewer_model::LINUX_OUTPUT_MODES.contains(&mode) {
+                off.insert(format!("viewer.output.{}", mode.name()));
+            }
+        }
         if !v.history_allows(true) {
             off.insert("undo".into());
             off.insert("contextUndo".into());
@@ -1441,13 +1652,13 @@ impl Controller {
         // Read at menu time so copies and pasteboard changes in another
         // window are visible without a fresh project publication here.
         let paste_ready = {
-            #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+            #[cfg(target_os = "linux")]
             {
                 crate::layer_commands::can_paste_per_frame()
                     || cx.is_some_and(|cx| self.compile_paste_available(cx))
                     || crate::compile_clipboard::cached_paste_available()
             }
-            #[cfg(not(all(target_os = "linux", feature = "linux-compile-shell")))]
+            #[cfg(not(target_os = "linux"))]
             {
                 let _ = cx;
                 crate::layer_commands::can_paste_per_frame()
@@ -1525,7 +1736,7 @@ mod first_save_tests {
 /// A background project has a question: the editor in front says so once.
 #[cfg(any(
     target_os = "macos",
-    all(target_os = "linux", feature = "linux-compile-shell")
+    target_os = "linux"
 ))]
 pub(crate) fn tell_front_waiting(asking: gpui::EntityId, name: &str, cx: &mut App) {
     let shown = crate::entry::editors(cx)
@@ -1632,7 +1843,7 @@ mod raw_error_tests {
 }
 #[cfg(any(
     target_os = "macos",
-    all(target_os = "linux", feature = "linux-compile-shell")
+    target_os = "linux"
 ))]
 impl Controller {
     /// A program's error value left in the status line goes to the Error Log
@@ -1686,6 +1897,7 @@ impl Controller {
         };
         let project = session.project.clone();
         let kernel = self.kernel.clone();
+        #[cfg(target_os = "macos")]
         crate::v4_native::announce(&self.host.borrow().window_handle(), &message);
         self.note(message.clone(), cx);
         let mut unique = Vec::new();
@@ -1828,6 +2040,13 @@ impl Controller {
         {
             return progress;
         }
+        #[cfg(target_os = "linux")]
+        if self.viewer.is_some()
+            && (self.message.is_empty() || self.message == "Saved")
+            && let Some(error) = &self.preview_error
+        {
+            return format!("Viewer: {error}");
+        }
         let preview_pause = self
             .session
             .as_ref()
@@ -1863,7 +2082,7 @@ impl Controller {
         profile: PathBuf,
         electron: Option<PathBuf>,
         mcp: Arc<crate::mcp::Host>,
-        #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+        #[cfg(target_os = "linux")]
         linux_audio: Option<pm_engine_service::linux_audio::Audio>,
         host: Rc<RefCell<Host>>,
         cx: &mut Context<Self>,
@@ -2044,14 +2263,14 @@ impl Controller {
         let viewer_surface_fanout = Arc::new(crate::linux::viewer::ViewerSurfaceFanout::new(
             viewer_surface.clone(),
         ));
-        #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+        #[cfg(target_os = "linux")]
         let compile_sheet_host = {
             let tokens = host.borrow().tokens.clone();
             Rc::new(RefCell::new(crate::linux::sheet::LinuxSheetHost::new(
                 tokens, cx,
             )))
         };
-        #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+        #[cfg(target_os = "linux")]
         let compile_alert_host = {
             let tokens = host.borrow().tokens.clone();
             Rc::new(RefCell::new(crate::linux::alert::LinuxAlertHost::new(
@@ -2079,24 +2298,24 @@ impl Controller {
             profile,
             electron,
             waiting_folders: vec![],
-            #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+            #[cfg(target_os = "linux")]
             compile_sheet_host,
-            #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+            #[cfg(target_os = "linux")]
             compile_alert_host,
-            #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+            #[cfg(target_os = "linux")]
             sequence_sheet: None,
-            #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+            #[cfg(target_os = "linux")]
             composition_sheet: None,
-            #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+            #[cfg(target_os = "linux")]
             precompose_sheet: None,
-            #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+            #[cfg(target_os = "linux")]
             keyframe_sheet: None,
-            #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+            #[cfg(target_os = "linux")]
             speed_sheet: None,
-            #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+            #[cfg(target_os = "linux")]
             expression_sheet: None,
             interpret_opening: false,
-            #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+            #[cfg(target_os = "linux")]
             linux_audio,
             host,
             session: None,
@@ -2108,6 +2327,8 @@ impl Controller {
             viewer_surface_fanout,
             #[cfg(target_os = "linux")]
             viewer_draw_in_flight: Arc::new(false.into()),
+            #[cfg(target_os = "linux")]
+            preview_error: None,
             viewer_shown: None,
             extensions_shown: None,
             media: MediaCatalog::default(),
@@ -2177,6 +2398,7 @@ impl Controller {
             studio_panes: vec![],
             #[cfg(target_os = "macos")]
             studio_pane_targets: vec![],
+            #[cfg(target_os = "macos")]
             studio_pane_sender: None,
             studio_pane_scenes: Default::default(),
             render_wait: 0,
@@ -2264,6 +2486,8 @@ impl Controller {
     }
 
     pub fn initialize(&mut self, opening: Option<crate::entry::Pending>, cx: &mut Context<Self>) {
+        #[cfg(target_os = "linux")]
+        self.install_linux_playback(cx);
         self.sync_export_toolbar();
         cx.spawn(async move |this, cx| {
             let mut sequence = None;
@@ -2288,7 +2512,7 @@ impl Controller {
             Some(pending) => self.apply_pending(pending, cx),
             None => self.reopen_restored(cx),
         }
-        #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+        #[cfg(target_os = "linux")]
         self.panels_ready_without_project();
     }
     /// Opens `pending` in this window, which shows no project.
@@ -2307,9 +2531,9 @@ impl Controller {
             crate::entry::Pending::Session(session) => {
                 // Gone before this window took it: nothing to show.
                 if self.kernel.published(&session.project).is_some() {
-                    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+                    #[cfg(target_os = "linux")]
                     self.adopt_compile_session(session, cx);
-                    #[cfg(not(all(target_os = "linux", feature = "linux-compile-shell")))]
+                    #[cfg(not(target_os = "linux"))]
                     self.adopt(session, pm_kernel::locks::OpenDecision::Writable, false, cx);
                     self.mcp.activate_window(self.window_key);
                 }
@@ -2343,7 +2567,7 @@ impl Controller {
             let kernel = self.kernel.clone();
             let profile = self.profile.clone();
             let closing = kernel.shell(ShellCall::Close(session));
-            #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+            #[cfg(target_os = "linux")]
             cx.background_executor()
                 .spawn(async move {
                     drop(closing.wait());
@@ -2353,7 +2577,7 @@ impl Controller {
                     }
                 })
                 .detach();
-            #[cfg(not(all(target_os = "linux", feature = "linux-compile-shell")))]
+            #[cfg(not(target_os = "linux"))]
             cx.spawn(async move |_, _| {
                 drop(closing.await);
                 if trash_created {
@@ -2760,7 +2984,7 @@ impl Controller {
             if let Err(e) = viewer.publish(&p) {
                 self.message = e.to_string();
             } else {
-                #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+                #[cfg(target_os = "linux")]
                 self.invalidate_viewer_frames();
             }
         }
@@ -2772,6 +2996,7 @@ impl Controller {
         {
             self.message = format!("Popout viewer: {e}");
         }
+        #[cfg(target_os = "macos")]
         if document_changed {
             self.publish_studio_panes(&p);
         }
@@ -2780,7 +3005,6 @@ impl Controller {
             self.stop_offered = Some(p.snapshot.doc_id);
             self.offer_reopen(&p, cx);
         }
-        self.follow_project_output();
         self.settle_message(p.revision());
         let saving = p.saving || (self.save_pending && !self.choosing_save_path);
         if let Some(note) = save_note(self.saving_note, saving, p.dirty, &self.message) {
@@ -2788,7 +3012,18 @@ impl Controller {
         }
         self.saving_note = saving;
         self.selected = p.selection.primary().map(str::to_owned);
-        let mut viewer_changed = false;
+        // Read the incoming publication. self.published still describes the
+        // prior revision until the workspace and selection have caught up.
+        let output = p.snapshot.root().map_or(
+            pm_protocol::color::ProjectOutput::Sdr,
+            pm_kernel::model::project_output,
+        );
+        let mut viewer_changed = output != self.project_output;
+        if viewer_changed {
+            self.output_mode =
+                crate::viewer_model::next_view(self.project_output, output, self.output_mode);
+            self.project_output = output;
+        }
         if let Ok(chrome) = pm_panel_viewerchrome::Chrome::read(&p.ui_state) {
             self.view.adopt(&chrome.navigation);
             // Preview Resolution in the viewer bar: the engine renders at it.
@@ -2811,7 +3046,8 @@ impl Controller {
             self.focus_group = focus_group;
             viewer_changed = true;
         }
-        if viewer_changed {
+        // On open, adopt() applies these options after binding the viewer.
+        if viewer_changed && self.viewer.is_some() {
             self.apply_viewer_options();
         }
         self.path = p.session.as_ref().and_then(|s| match &s.destination {
@@ -2845,6 +3081,7 @@ impl Controller {
         // The menu bar is the app's: only the editor last in front names
         // its Undo and Redo (a tab behind publishing its own history left
         // a bare "Undo" over the front project's, PM-396).
+        #[cfg(target_os = "macos")]
         if !view_only && menu_editor_is(cx.entity_id()) {
             history_menu(&p.history);
         }
@@ -2880,7 +3117,7 @@ impl Controller {
         }
         self.published = Some(p);
         self.watch_svg_sources(cx);
-        if document_changed {
+        if document_changed || switched {
             self.reconcile_missing_definitions();
         }
         if let Some(runtime) = &self.builtins.runtime {
@@ -3186,6 +3423,7 @@ impl Controller {
         }
         true
     }
+    #[cfg(target_os = "macos")]
     fn paste_clipboard(&mut self, cx: &mut Context<Self>) -> bool {
         use crate::layer_commands::Clipboard;
         // Figma's layers claim the paste ahead of the app's own clipboard.
@@ -3353,6 +3591,7 @@ impl Controller {
         message: String,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(target_os = "macos")]
         crate::v4_native::announce(&self.host.borrow().window_handle(), &message);
         let kernel = self.kernel.clone();
         self.action_toast = Some(cx.new(|cx| {
@@ -3564,8 +3803,8 @@ impl Controller {
         // that shows the time (PM-310), and the viewer, the playhead and
         // timecode layers, extensions and Properties follow the scrub as it
         // goes.
-        #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
-        self.invalidate_viewer_frames();
+        #[cfg(target_os = "linux")]
+        self.wake_linux_viewer();
         let time = target.unwrap_or_else(|| self.time());
         if self.builtins.scrubbing {
             self.builtins.scrub_time = Some(time);
@@ -3634,7 +3873,7 @@ impl Controller {
     /// and reduces its portable outcome to the action the product code asks
     /// for. Linux presents inside the owning GPUI window, so an unfocused
     /// window cannot steal the front; macOS keeps its sheet attachment rule.
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     fn background_alert_answer<A: Clone + 'static>(
         &mut self,
         alert: crate::alert::Alert<A>,
@@ -3674,7 +3913,7 @@ impl Controller {
     /// Asks for a project file destination. Linux uses the real portal-backed
     /// `PlatformIo` picker; picker failures are answers the caller can show,
     /// not cancellation. macOS keeps its established save panel.
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     fn pick_save_path(
         &mut self,
         name: &str,
@@ -4132,6 +4371,21 @@ impl Controller {
                     }
                 }
             }
+            #[cfg(target_os = "linux")]
+            if created
+                && let Some(Ok(ShellReply::Opened { session, .. })) = &result
+                && let Some(published) = kernel.published(&session.project)
+                && let Ok(profile) = this.update(cx, |v, _| v.profile.clone())
+            {
+                let kernel = kernel.clone();
+                let project = session.project.clone();
+                let document = published.snapshot.doc_id;
+                cx.background_executor()
+                    .spawn(async move {
+                        crate::first_run::apply_timeline_default(&kernel, &profile, &project, document);
+                    })
+                    .await;
+            }
             let mut extension_scope = None;
             let mut extension_failures = vec![];
             if let Some(Ok(ShellReply::Opened { session, info, .. })) = &result
@@ -4191,7 +4445,7 @@ impl Controller {
                     v.after_open.fail();
                     v.end_ghost(cx);
                     v.reset_extensions();
-                    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+                    #[cfg(target_os = "linux")]
                     v.panels_ready_without_project();
                     v.message = "Opening cancelled. Recovery data is kept.".into();
                     cx.notify();
@@ -4214,7 +4468,7 @@ impl Controller {
                         v.end_ghost(cx);
                         // The extensions started for it with the open go too.
                         v.reset_extensions();
-                        #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+                        #[cfg(target_os = "linux")]
                         v.panels_ready_without_project();
                     }
                 }
@@ -4255,6 +4509,8 @@ impl Controller {
                         v.tell_kept_beside(cx);
                         if !extension_failures.is_empty() {
                             v.message = extension_failures.join(" ");
+                            #[cfg(target_os = "linux")]
+                            v.show_extension_notice(v.message.clone(), cx);
                             v.errors.borrow_mut().push("Project extensions", &v.message);
                         }
                         // No lock reaches another computer through a sync
@@ -4618,8 +4874,8 @@ impl Controller {
                     let _ = viewer.retire();
                 }
                 v.session = None;
-                #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
-                v.media_refresh.stop_watching();
+                #[cfg(target_os = "linux")]
+                v.stop_watching_media();
                 v.published = None;
                 v.builtins.natives.published.replace(None);
                 v.mcp.bind_window(v.window_key, None);
@@ -4859,7 +5115,7 @@ impl Controller {
         history_rejected: bool,
         cx: &mut Context<Self>,
     ) {
-        #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+        #[cfg(target_os = "linux")]
         self.retire_project_builtins(cx);
         if let Some(g) = self.builtins.gizmos.clone() {
             // It draws, which reads the controller: after this update.
@@ -4882,6 +5138,10 @@ impl Controller {
         self.media_resolved = false;
         self.selected = None;
         self.refresh(cx);
+        #[cfg(target_os = "linux")]
+        if let Some(warning) = self.extensions.preview_warning.clone() {
+            self.show_extension_notice(warning, cx);
+        }
         // The status bar shows document state and counts; only exceptions get words.
         let notice = self.errors.borrow_mut().take_notice();
         self.message = [
@@ -5050,10 +5310,19 @@ impl Controller {
                 let _ = viewer.skim_audio(self.skimming.on && self.skimming.audio);
                 let _ = viewer.set_shown(true);
                 let _ = viewer.quality(self.quality);
+                #[cfg(target_os = "linux")]
+                if self.media_mode != pm_engine_service::MediaMode::Automatic
+                    && let Err(error) = viewer.media_mode(self.media_mode)
+                {
+                    self.message = format!("Viewer media: {error}");
+                }
                 self.skimming.at = None;
                 self.rebuild_popout_viewer();
-                #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
-                self.invalidate_viewer_frames();
+                #[cfg(target_os = "linux")]
+                {
+                    self.preview_error = None;
+                    self.invalidate_viewer_frames();
+                }
                 self.viewer = Some(viewer)
             }
             Err(e) => {
@@ -5591,7 +5860,7 @@ impl Controller {
     /// The launcher's task switch. The main thread never waits on the Agent
     /// panel's state (a launch can hold it while its completion waits behind
     /// an agent's project check): busy, it tries again on the next frame.
-    fn switch_agent_task(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn switch_agent_task(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         let busy = self
             .builtins
             .runtime
@@ -5605,6 +5874,127 @@ impl Controller {
             return;
         }
         self.open_agent_from_launcher(window, cx);
+    }
+
+    fn studio_command(&mut self, cmd: &ShellCommand, window: &mut Window, cx: &mut Context<Self>) -> Option<bool> {
+        // View ▸ 3D ▸ Frame and the viewer bar's Frame: Free View fits the
+        // selection, or everything.
+        // F reveals a mask's Feather in 2D (AE); with nothing or only 3D
+        // layers selected in a 3D composition it frames the view (§4).
+        if cmd.name == "timeline.revealProperty:f"
+            && cmd.args.is_empty()
+            && let (Some(g), Some(p)) = (self.builtins.gizmos.clone(), self.published.clone())
+            && g.read(cx).studio_active()
+            && p.selection
+                .layers()
+                .iter()
+                .all(|id| crate::gizmo::is_studio(&p, id))
+        {
+            cx.defer(move |cx| g.update(cx, |g, cx| g.studio_frame(cx)));
+            return Some(true);
+        }
+        // Blender-inspired Shift+A: opens the categorized 3D Add menu (meshes,
+        // lights, cameras, 3D null, environments & nature) when 3D mode is on.
+        if cmd.name == "timeline.revealProperty:a"
+            && cmd.args.first().and_then(|v| v.as_bool()) == Some(true)
+            && let Some(g) = self.builtins.gizmos.clone()
+            && g.read(cx).studio_active()
+        {
+            self.open_studio_add_menu();
+            return Some(true);
+        }
+        if cmd.name == "studio.addMenu" {
+            self.open_studio_add_menu();
+            return Some(true);
+        }
+        match cmd.name.as_str() {
+            // The Light panel's sliders: one Undo per pull ("Light Brightness").
+            "studio.light" => {
+                let Some(p) = self.published.clone() else {
+                    return Some(true);
+                };
+                let key = cmd.args.first().and_then(|a| a.as_str()).unwrap_or("");
+                let value = cmd.args.get(1).cloned().unwrap_or_default();
+                match pm_panel_studio3d::properties::command(
+                    &p,
+                    self.time(),
+                    &format!("light.adjust.{key}"),
+                    value,
+                ) {
+                    Ok((label, commands)) => self.run_layer_plan(
+                        crate::layer_commands::Plan {
+                            label,
+                            commands,
+                            select: None,
+                            count_keys: None,
+                        },
+                        cx,
+                    ),
+                    Err(e) => {
+                        self.message = e.to_string();
+                        cx.notify();
+                    }
+                }
+                return Some(true);
+            }
+            // View ▸ 3D: the viewer's 3D group as menu items.
+            "studio.view" => {
+                let arg = |i: usize| {
+                    cmd.args
+                        .get(i)
+                        .and_then(|a| a.as_str())
+                        .unwrap_or("")
+                        .to_owned()
+                };
+                let (group, value) = (arg(0), arg(1));
+                if cmd.token.is_some() {
+                    let canvas = self.host.borrow().canvas_focus.get();
+                    let takes = self
+                        .builtins
+                        .gizmos
+                        .as_ref()
+                        .is_some_and(|g| g.read(cx).studio_takes_key(&group, canvas, window));
+                    if !takes {
+                        return Some(false);
+                    }
+                }
+                if let Some(gizmos) = self.builtins.gizmos.clone() {
+                    let host = self.host.clone();
+                    let capture = host.borrow().studio_flying.clone();
+                    defer_studio_view(
+                        gizmos,
+                        group,
+                        value,
+                        capture,
+                        move || host.borrow_mut().focus_canvas(),
+                        window,
+                        cx,
+                    );
+                }
+                return Some(true);
+            }
+            _ => {}
+        }
+        if cmd.name == "studio.frame" {
+            // The gizmo reads the Controller, so it runs after this update.
+            if let Some(g) = self.builtins.gizmos.clone() {
+                cx.defer(move |cx| g.update(cx, |g, cx| g.studio_frame(cx)));
+            }
+            return Some(true);
+        }
+        // The viewer's context menu names its New 3D kind in the command.
+        if let Some(kind) = cmd.name.strip_prefix("new3d:") {
+            if kind == "import" {
+                self.pick_models(cx);
+                return Some(true);
+            }
+            return Some(self.run_plan("new3d", &[serde_json::json!(kind)], cx));
+        }
+        if cmd.name == "new3d" && cmd.args.first().and_then(|a| a.as_str()) == Some("import") {
+            self.pick_models(cx);
+            return Some(true);
+        }
+        None
     }
 
     #[cfg(target_os = "macos")]
@@ -5922,11 +6312,11 @@ impl Controller {
         // Escape on Home clears its search, then returns to the project (v1).
         if matches!(cmd.name.as_str(), "deselect" | "cancel") && self.home_visible {
             match self.library.clone() {
-                #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+                #[cfg(target_os = "linux")]
                 Some(library) if !library.read(cx).library_controller().query.text.is_empty() => {
                     library.update(cx, |v, cx| v.clear_search(cx));
                 }
-                #[cfg(not(all(target_os = "linux", feature = "linux-compile-shell")))]
+                #[cfg(not(target_os = "linux"))]
                 Some(library) if !library.read(cx).controller.query.text.is_empty() => {
                     library.update(cx, |v, cx| v.clear_search(cx));
                 }
@@ -6033,122 +6423,8 @@ impl Controller {
         if matches!(cmd.name.as_str(), "deselect" | "cancel") && self.cancel_gesture(cx) {
             return true;
         }
-        // View ▸ 3D ▸ Frame and the viewer bar's Frame: Free View fits the
-        // selection, or everything.
-        // F reveals a mask's Feather in 2D (AE); with nothing or only 3D
-        // layers selected in a 3D composition it frames the view (§4).
-        if cmd.name == "timeline.revealProperty:f"
-            && cmd.args.is_empty()
-            && let (Some(g), Some(p)) = (self.builtins.gizmos.clone(), self.published.clone())
-            && g.read(cx).studio_active()
-            && p.selection
-                .layers()
-                .iter()
-                .all(|id| crate::gizmo::is_studio(&p, id))
-        {
-            cx.defer(move |cx| g.update(cx, |g, cx| g.studio_frame(cx)));
-            return true;
-        }
-        // Blender-inspired Shift+A: opens the categorized 3D Add menu (meshes,
-        // lights, cameras, 3D null, environments & nature) when 3D mode is on.
-        if cmd.name == "timeline.revealProperty:a"
-            && cmd.args.first().and_then(|v| v.as_bool()) == Some(true)
-            && let Some(g) = self.builtins.gizmos.clone()
-            && g.read(cx).studio_active()
-        {
-            self.open_studio_add_menu();
-            return true;
-        }
-        if cmd.name == "studio.addMenu" {
-            self.open_studio_add_menu();
-            return true;
-        }
-        match cmd.name.as_str() {
-            // The Light panel's sliders: one Undo per pull ("Light Brightness").
-            "studio.light" => {
-                let Some(p) = self.published.clone() else {
-                    return true;
-                };
-                let key = cmd.args.first().and_then(|a| a.as_str()).unwrap_or("");
-                let value = cmd.args.get(1).cloned().unwrap_or_default();
-                match pm_panel_studio3d::properties::command(
-                    &p,
-                    self.time(),
-                    &format!("light.adjust.{key}"),
-                    value,
-                ) {
-                    Ok((label, commands)) => self.run_layer_plan(
-                        crate::layer_commands::Plan {
-                            label,
-                            commands,
-                            select: None,
-                            count_keys: None,
-                        },
-                        cx,
-                    ),
-                    Err(e) => {
-                        self.message = e.to_string();
-                        cx.notify();
-                    }
-                }
-                return true;
-            }
-            // View ▸ 3D: the viewer's 3D group as menu items.
-            "studio.view" => {
-                let arg = |i: usize| {
-                    cmd.args
-                        .get(i)
-                        .and_then(|a| a.as_str())
-                        .unwrap_or("")
-                        .to_owned()
-                };
-                let (group, value) = (arg(0), arg(1));
-                if cmd.token.is_some() {
-                    let canvas = self.host.borrow().canvas_focus.get();
-                    let takes = self
-                        .builtins
-                        .gizmos
-                        .as_ref()
-                        .is_some_and(|g| g.read(cx).studio_takes_key(&group, canvas, window));
-                    if !takes {
-                        return false;
-                    }
-                }
-                if let Some(gizmos) = self.builtins.gizmos.clone() {
-                    let host = self.host.clone();
-                    let capture = host.borrow().studio_flying.clone();
-                    defer_studio_view(
-                        gizmos,
-                        group,
-                        value,
-                        capture,
-                        move || host.borrow_mut().focus_canvas(),
-                        window,
-                        cx,
-                    );
-                }
-                return true;
-            }
-            _ => {}
-        }
-        if cmd.name == "studio.frame" {
-            // The gizmo reads the Controller, so it runs after this update.
-            if let Some(g) = self.builtins.gizmos.clone() {
-                cx.defer(move |cx| g.update(cx, |g, cx| g.studio_frame(cx)));
-            }
-            return true;
-        }
-        // The viewer's context menu names its New 3D kind in the command.
-        if let Some(kind) = cmd.name.strip_prefix("new3d:") {
-            if kind == "import" {
-                self.pick_models(cx);
-                return true;
-            }
-            return self.run_plan("new3d", &[serde_json::json!(kind)], cx);
-        }
-        if cmd.name == "new3d" && cmd.args.first().and_then(|a| a.as_str()) == Some("import") {
-            self.pick_models(cx);
-            return true;
+        if let Some(handled) = self.studio_command(cmd, window, cx) {
+            return handled;
         }
         if matches!(cmd.name.as_str(), "selectAll" | "contextSelectAll")
             && let Some(timeline) = self.builtins.timeline.clone()
@@ -6796,7 +7072,7 @@ impl Controller {
                 } else if let Some(library) = self.library(cx) {
                     self.workspace_after_open = true;
                     library.update(cx, |v, cx| {
-                        #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+                        #[cfg(target_os = "linux")]
                         {
                             let _ = v.library_controller_mut().refresh();
                             let _ = v.library_controller_mut().begin_new(
@@ -6806,7 +7082,7 @@ impl Controller {
                             );
                             let _ = v.library_controller_mut().create();
                         }
-                        #[cfg(not(all(target_os = "linux", feature = "linux-compile-shell")))]
+                        #[cfg(not(target_os = "linux"))]
                         {
                             let _ = v.controller.refresh();
                             let _ = v.controller.begin_new(
@@ -7068,7 +7344,7 @@ impl Controller {
 
     /// Binds a freshly opened compile-shell session and starts the workers
     /// whose inputs come from its first publication.
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     fn adopt_compile_session(&mut self, session: SessionHandle, cx: &mut Context<Self>) {
         self.adopt(session, pm_kernel::locks::OpenDecision::Writable, false, cx);
     }
@@ -7076,7 +7352,7 @@ impl Controller {
     /// Opens a project in this window through the product open path: recovery
     /// questions, copy notices, save replacement semantics and operation
     /// fencing are the same ones the desktop controller owns.
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     pub(crate) fn compile_open_in_window(
         &mut self,
         _id: String,
@@ -7089,7 +7365,7 @@ impl Controller {
     /// Adopts a project the project-library worker has already prepared. Home
     /// never re-prepares it here; the product adoption path owns replacement,
     /// recovery questions, operation fencing and lock cleanup.
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     pub(crate) fn adopt_compile_prepared(
         &mut self,
         open: crate::linux::home::PreparedOpen,
@@ -7184,7 +7460,7 @@ impl Controller {
         match reply {
             ShellReply::Closed { .. } => {
                 self.session = None;
-                self.media_refresh.stop_watching();
+                self.stop_watching_media();
                 if let Some(viewer) = self.viewer.take() {
                     let _ = viewer.retire();
                 }
@@ -7199,9 +7475,6 @@ impl Controller {
         self.viewer
             .as_ref()
             .is_some_and(|viewer| viewer.status().playing)
-    }
-    pub(crate) fn offline_count(&self) -> usize {
-        0
     }
     /// Sends one document call through the same kernel request path the product
     /// controller uses. Compile-shell command handling only routes calls whose
@@ -7270,7 +7543,7 @@ impl Controller {
     /// Opens the platform project picker, then sends the chosen file through
     /// the same replacement path as a launched file. Picker replies are polled
     /// on the GPUI executor rather than awaited directly.
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     pub(crate) fn compile_pick_project(&mut self, cx: &mut Context<Self>) -> bool {
         let chosen = {
             let owner = crate::seams::window::WindowRef::new(self.shell_window_id(cx));
@@ -7318,166 +7591,12 @@ impl Controller {
         true
     }
 
-    /// Opens the platform media picker and imports every selected file through
-    /// the real media-admission kernel request. Probing and archival stay on
-    /// the background executor; files are admitted serially because each
-    /// request is pinned to the publication current when it was prepared.
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
-    pub(crate) fn compile_pick_media(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(session) = self.session.clone() else {
-            return false;
-        };
-        if self.published.is_none() {
-            return false;
-        }
-        let project = session.project.clone();
-        let chosen = {
-            let owner = crate::seams::window::WindowRef::new(self.shell_window_id(cx));
-            let mut platform = crate::platform::linux::io(cx);
-            crate::platform::PlatformIo::pick(
-                &mut platform,
-                &owner,
-                crate::platform::PickKind::Files {
-                    extensions: pm_builtins::media_import::extensions()
-                        .into_iter()
-                        .map(str::to_owned)
-                        .collect(),
-                    multiple: true,
-                    folders: false,
-                },
-            )
-        };
-        cx.spawn(async move |this, cx| {
-            let result = loop {
-                match chosen.try_recv() {
-                    Ok(result) => break result,
-                    Err(async_channel::TryRecvError::Empty) => {
-                        cx.background_executor()
-                            .timer(std::time::Duration::from_millis(10))
-                            .await;
-                    }
-                    Err(async_channel::TryRecvError::Closed) => {
-                        break Err(crate::platform::PickError::Failed(
-                            "The file picker closed".into(),
-                        ));
-                    }
-                }
-            };
-            let _ = this.update(cx, |controller, cx| match result {
-                Ok(Some(paths)) if !paths.is_empty() => {
-                    controller.compile_import_media_paths(project, paths, cx);
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    controller.message = error.to_string();
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-        true
-    }
-
-    /// Imports picked media files one at a time. This deliberately uses the
-    /// same archive/probe/admission planning as the shipping Linux editor, but
-    /// ownership stays in the real controller: each committed admission causes
-    /// this controller's own publication refresh before the next file is read.
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
-    pub(crate) fn compile_import_media_paths(
-        &mut self,
-        project: String,
-        paths: Vec<PathBuf>,
-        cx: &mut Context<Self>,
-    ) {
-        if paths.is_empty() {
-            return;
-        }
-        cx.spawn(async move |this, cx| {
-            for path in paths {
-                let prepared = this
-                    .update(cx, |controller, _| {
-                        if controller.session.as_ref().map(|s| s.project.as_str())
-                            != Some(project.as_str())
-                        {
-                            return None;
-                        }
-                        let published = controller.published.clone()?;
-                        Some((controller.profile.clone(), published, controller.time()))
-                    })
-                    .ok()
-                    .flatten();
-                let Some((profile, published, time)) = prepared else {
-                    return;
-                };
-                let probe_path = path.clone();
-                let request = cx
-                    .background_executor()
-                    .spawn(async move {
-                        crate::linux::project::import(&profile, &published, &probe_path, time, None)
-                            .map(|(_, request)| request)
-                    })
-                    .await;
-                let request = match request {
-                    Ok(request) => request,
-                    Err(error) => {
-                        let message = error.to_string();
-                        let _ = this.update(cx, |controller, cx| {
-                            controller.message = message;
-                            cx.notify();
-                        });
-                        return;
-                    }
-                };
-                let pending = this
-                    .update(cx, |controller, _| {
-                        controller.kernel.call(&project, request)
-                    })
-                    .ok();
-                let Some(pending) = pending else {
-                    return;
-                };
-                let answer = cx
-                    .background_executor()
-                    .spawn(async move { pending.wait() })
-                    .await;
-                let admitted = this
-                    .update(cx, |controller, cx| {
-                        controller.refresh_compile_publication();
-                        let admitted = match answer {
-                            Some(Ok(ack)) => match ack.reply {
-                                Reply::Throw(error) => {
-                                    controller.message = error.to_string();
-                                    false
-                                }
-                                _ => true,
-                            },
-                            Some(Err(error)) => {
-                                controller.message = error.to_string();
-                                false
-                            }
-                            None => {
-                                controller.message = "kernel stopped".into();
-                                false
-                            }
-                        };
-                        cx.notify();
-                        admitted
-                    })
-                    .unwrap_or(false);
-                if !admitted {
-                    return;
-                }
-            }
-        })
-        .detach();
-    }
-
     /// The selection-based timing commands whose inputs are already owned by
     /// the controller. Planning still comes from the shared headless timeline
     /// model, but the resulting calls are sent here rather than through the
     /// timeline surface's async client; deterministic compile-shell tests
     /// therefore never register a GPUI waker with the kernel thread.
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     pub(crate) fn compile_simple_timing_command(
         &mut self,
         name: &str,
@@ -7528,7 +7647,7 @@ impl Controller {
         true
     }
 
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     fn compile_timeline_plan(
         &mut self,
         plan: pm_panel_timeline::Plan,
@@ -7593,7 +7712,7 @@ impl Controller {
         self.compile_timeline_calls(folded, document, effects, cx)
     }
 
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     fn compile_timeline_calls(
         &mut self,
         mut calls: Vec<Call>,
@@ -7619,7 +7738,7 @@ impl Controller {
         )
     }
 
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     fn apply_compile_timeline_effects(
         &mut self,
         effects: Vec<pm_panel_timeline::HostEffect>,
@@ -7641,7 +7760,7 @@ impl Controller {
     /// Runs one shared layer-command plan without borrowing GPUI across the
     /// pure planning work. The kernel receives the resulting ordinary document
     /// call; there is no compile-shell document mutation outside that path.
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     pub(crate) fn compile_run_plan(
         &mut self,
         name: &str,
@@ -7705,7 +7824,7 @@ impl Controller {
         true
     }
 
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     fn compile_defer_close(&mut self, intent: crate::lifecycle::Intent, cx: &mut Context<Self>) {
         let this = cx.entity().downgrade();
         cx.defer(move |cx| {
@@ -7725,9 +7844,59 @@ impl Controller {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if name == "vector.updateSvg" {
+            if let Some(layer) = args.first().and_then(serde_json::Value::as_str) {
+                self.update_linked_svg(layer.to_owned(), cx);
+            }
+            return true;
+        }
+        if matches!(name, "cancel" | "escape" | "vector.escape") && self.builtins.region_pick.is_some() {
+            self.cancel_region_pick(cx);
+            return true;
+        }
         if crate::seams::extensions::extension_route(name) {
             self.message = crate::seams::extensions::LINUX_UNAVAILABLE.into();
             return true;
+        }
+        if matches!(name, "color.importCdl" | "color.importCdlFile" | "color.exportCdl" | "color.exportCdlFile") {
+            let path = args.first().and_then(|v| v.as_str()).map(PathBuf::from);
+            if name.ends_with("File") && path.is_none() {
+                self.note("Give the CDL file’s path.".into(), cx);
+                return false;
+            }
+            self.colour_file(name, path, cx);
+            return true;
+        }
+        if name == "composition.flowchart" {
+            use pm_shell::MenuEntry;
+            let Some(published) = &self.published else { return false };
+            let Some(chart) = pm_kernel::navigation::Flowchart::read(&published.snapshot) else { return false };
+            let document = published.snapshot.doc_id;
+            let row = |item: pm_kernel::navigation::Composition| {
+                MenuEntry::item(item.name, format!("composition.navigate:{document}:{}", item.id))
+            };
+            let mut rows = vec![MenuEntry::header("Used In")];
+            rows.extend(chart.parents.into_iter().map(row));
+            rows.push(row(chart.current).checked(true));
+            rows.push(MenuEntry::header("Contains"));
+            rows.extend(chart.children.into_iter().map(row));
+            let at = window.mouse_position();
+            self.host.borrow().context_menu(&rows, at.x.into(), at.y.into());
+            return true;
+        }
+        if name == "composition.open" || name.starts_with("composition.navigate:") {
+            let target = if let Some(encoded) = name.strip_prefix("composition.navigate:") {
+                encoded.split_once(':').and_then(|(doc, id)| Some((id, doc.parse::<u64>().ok()?)))
+            } else {
+                args.first().and_then(|a| a.as_str()).zip(args.get(1).and_then(|a| a.as_u64()))
+            };
+            let Some((id, document)) = target else { return false };
+            let Some(p) = self.published.as_ref().filter(|p| p.snapshot.doc_id == document) else { return false };
+            if p.snapshot.open_comp().as_deref() == Some(id) { return true; }
+            if let Some(viewer) = &self.viewer {
+                let _ = viewer.command(TransportCommand::Pause);
+            }
+            return self.compile_kernel_call(Call::OpenComposition { comp_id: id.into(), document }, cx);
         }
         if name == "compileShell.ping" {
             self.message = "compile shell ping".into();
@@ -7827,7 +7996,9 @@ impl Controller {
                 });
                 return true;
             }
-            Some(Route::Copy { cut }) => return self.compile_copy_selection(cut, cx),
+            Some(Route::Copy { cut }) => {
+                return self.compile_copy_selection(cut, args.first().and_then(serde_json::Value::as_str), cx);
+            }
             Some(Route::Paste) => return self.compile_paste_clipboard(cx),
             None => {}
         }
@@ -7874,7 +8045,7 @@ impl Controller {
                 self.step_zoom(0.8, None, window, cx);
                 return true;
             }
-            "viewer.fit" => {
+            "viewer.fit" | "fitComposition" => {
                 self.view.zoom = None;
                 self.view.pan = [0., 0.];
                 self.write_view(None, cx);
@@ -7899,10 +8070,18 @@ impl Controller {
                 let Some(seconds) = args.first().and_then(|value| value.as_f64()) else {
                     return false;
                 };
-                if self.running() {
+                // Linux seeks pause the engine. A transport jump keeps the
+                // current play or shuttle rate, unlike a ruler scrub.
+                let resume = self.viewer.as_ref().map(|v| v.status())
+                    .filter(|s| s.playing || s.starting)
+                    .map(|s| s.rate);
+                if resume.is_some() {
                     self.end_run();
                 }
                 self.seek(seconds);
+                if let Some(rate) = resume {
+                    self.transport(TransportCommand::Play { rate });
+                }
                 self.tick_builtins(cx);
                 return true;
             }
@@ -7968,12 +8147,28 @@ impl Controller {
             "open" => {
                 return self.compile_pick_project(cx);
             }
+            "saveAs" => {
+                self.save_dialog(cx);
+                return true;
+            }
             "save" => {
                 self.save(None, cx);
                 return true;
             }
-            "import" => {
-                return self.compile_pick_media(cx);
+            "import" | "importFolder" | "importSequence" => {
+                if self.published.is_none() { return false; }
+                match name {
+                    "import" => self.pick_media(None, true, cx),
+                    "importFolder" => self.pick_media_folder(None, cx),
+                    _ => self.pick_sequence_again(true, Some((self.time(), None)), None, cx),
+                }
+                return true;
+            }
+            "cancelImport" | "cancel" | "escape" if self.importing.is_some() => {
+                if let Some(cancel) = &self.importing {
+                    cancel.store(true, std::sync::atomic::Ordering::Release);
+                }
+                return true;
             }
             "export" => {
                 self.show_builtin("export", window, cx);
@@ -8082,18 +8277,25 @@ impl Controller {
                 cx.notify();
                 return true;
             }
-            "agent.undoTurn" | "agent.steer" => {
-                self.message = if name == "agent.undoTurn" {
-                    "Agent turn undo is unavailable in the Linux workspace.".into()
-                } else {
-                    "Agent steering is unavailable in the Linux workspace.".into()
-                };
-                cx.notify();
+            "agent.undoTurn" => {
+                self.undo_agent_turn(cx);
+                return true;
+            }
+            "agent.steer" => {
+                self.steer_linux_agent(cx);
                 return true;
             }
             "copyText" => {
                 if let Some(text) = args.first().and_then(|value| value.as_str()) {
                     crate::platform::linux::io(cx).write_clipboard_text(text);
+                }
+                return true;
+            }
+            "toggleLoop" | "transport.loop" => {
+                let wanted = name == "toggleLoop"
+                    || self.playback.looping != args.first().and_then(|v| v.as_bool()).unwrap_or(true);
+                if wanted {
+                    self.toggle_loop(cx);
                 }
                 return true;
             }
@@ -8192,6 +8394,29 @@ impl Controller {
             }
             _ => {}
         }
+        let external = match name {
+            "contactSupport" => Some("https://support.trypowermove.com/support"),
+            "checkForUpdates" => Some("https://github.com/mgamergo/powermove-linux/releases"),
+            "openTelemetryDocs" => Some(pm_telemetry::DOCS_URL),
+            _ => None,
+        };
+        if let Some(url) = external {
+            if crate::platform::linux::io(cx).open_url(url) != crate::platform::OpenOutcome::HandedOff {
+                self.note("Couldn’t open the browser.".into(), cx);
+            }
+            return true;
+        }
+        if matches!(name, "cloudSignIn" | "cloudSignOut" | "cloudPortal" | "cloudBilling" | "cloudDeleteAccount") || name.starts_with("cloudCheckout") {
+            self.note(crate::first_run::ACCOUNT_UNAVAILABLE.into(), cx);
+            return true;
+        }
+        if name == "speechDelete" {
+            if let Some(id) = args.first().and_then(|value| value.as_str()) {
+                self.confirm_speech_delete(id, cx);
+                return true;
+            }
+            return false;
+        }
         if matches!(name, "providerKey.openai" | "providerKey.anthropic") {
             let kind = if name == "providerKey.openai" {
                 crate::compile_key_prompt::Kind::OpenAi
@@ -8202,6 +8427,7 @@ impl Controller {
                 .builtins
                 .runtime
                 .as_ref()
+                .or(self.builtins.application_runtime.as_ref())
                 .and_then(|runtime| runtime.agent_accounts());
             if let Some(accounts) = accounts {
                 crate::compile_key_prompt::open(kind, accounts, window, cx);
@@ -8372,8 +8598,8 @@ pub(crate) fn close_tab_target(page: bool, project: bool, tabs: bool, editors: u
 impl Drop for Controller {
     fn drop(&mut self) {
         crate::diag::EDITORS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-        #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
-        self.media_refresh.stop_watching();
+        #[cfg(target_os = "linux")]
+        self.stop_watching_media();
         #[cfg(target_os = "macos")]
         {
             self.end_region_pick();
@@ -8659,6 +8885,7 @@ pub(crate) fn set_menu_editor(editor: gpui::EntityId) {
     MENU_EDITOR.with(|m| m.set(Some(editor)));
 }
 /// Undo and Redo named by `history` (each disabled when there is none).
+#[cfg(target_os = "macos")]
 pub(crate) fn history_menu(history: &pm_kernel::actor::HistorySummary) {
     platform::history_labels(
         history.undo_label.as_deref().filter(|_| history.can_undo),

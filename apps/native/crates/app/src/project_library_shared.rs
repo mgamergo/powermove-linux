@@ -8,9 +8,8 @@ use crate::surfaces::library::model::Row;
 use crate::surfaces::new_project::Format;
 use serde_json::{Value, json};
 
-/// Poster frame rendering capability. The concrete renderer remains platform
-/// owned; Linux truthfully reports that no renderer exists before its engine
-/// runtime seam instead of pretending a poster can be drawn.
+/// The macOS renderer and its per-project factory.
+#[cfg(target_os = "macos")]
 #[derive(Clone)]
 pub enum PosterCapability {
     #[cfg(target_os = "macos")]
@@ -21,6 +20,7 @@ pub enum PosterCapability {
     Unavailable(&'static str),
 }
 
+#[cfg(target_os = "macos")]
 impl PosterCapability {
     #[cfg(target_os = "macos")]
     pub fn available(
@@ -28,11 +28,6 @@ impl PosterCapability {
         factory: Option<std::rc::Rc<dyn Fn(&str) -> Option<pm_compat_runner::FrameRenderer>>>,
     ) -> Self {
         Self::Available { renderer, factory }
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    pub fn platform() -> Self {
-        Self::Unavailable("poster rendering needs the Linux engine runtime seam")
     }
 
     pub fn unavailable_reason(&self) -> Option<&'static str> {
@@ -211,15 +206,5 @@ mod tests {
         assert_eq!(fit_title("Paper", &titles, 20), "Paper");
         let alone = ["A long title nobody else shares at all".to_owned()];
         assert_eq!(fit_title(&alone[0], &alone, 20), alone[0]);
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    #[test]
-    fn linux_posters_are_truthfully_unavailable() {
-        assert!(
-            super::PosterCapability::platform()
-                .unavailable_reason()
-                .is_some()
-        );
     }
 }

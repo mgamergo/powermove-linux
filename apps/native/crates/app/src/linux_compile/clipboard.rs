@@ -164,9 +164,46 @@ fn structured_clipboard_payload(metadata: &str) -> Option<(StructuredClipboardKi
     None
 }
 
-enum StructuredClipboardPaste {
+enum ClipboardPaste {
     Layers(Arc<crate::layer_commands::CopiedLayers>),
     Keys(Vec<pm_panel_timeline::ClipboardTrack>),
+    Media(crate::platform::PastedMedia),
+    Svg(String),
+    Figma(String, Option<Vec<u8>>),
+}
+
+fn external_paste(item: gpui::ClipboardItem) -> Option<ClipboardPaste> {
+    use crate::platform::{ClipboardMedia, PastedMedia};
+    if let Some(html) = item.entries().iter().find_map(|entry| match entry {
+        gpui::ClipboardEntry::String(text) => {
+            let html = text
+                .metadata
+                .as_deref()
+                .and_then(|metadata| metadata.strip_prefix(pm_shell::linux::HTML_METADATA))
+                .unwrap_or(&text.text);
+            (html.contains("(figma)") && html.contains("(/figma)")).then_some(html)
+        }
+        _ => None,
+    }) {
+        let png = item.entries().iter().find_map(|entry| match entry {
+            gpui::ClipboardEntry::Image(image) if image.format == gpui::ImageFormat::Png => {
+                Some(image.bytes.clone())
+            }
+            _ => None,
+        });
+        return Some(ClipboardPaste::Figma(html.to_owned(), png));
+    }
+    let paths = match crate::platform::linux::clipboard_media(item)? {
+        ClipboardMedia::Files(paths) => paths,
+        ClipboardMedia::Text(text) => crate::platform::clipboard_file_urls(&text)
+            .or_else(|| crate::media::agent_pasted_path(&text).map(|path| vec![path]))?,
+        ClipboardMedia::Image { data, png } => {
+            return Some(ClipboardPaste::Media(PastedMedia::Image { data, png }));
+        }
+        ClipboardMedia::Svg(text) => return Some(ClipboardPaste::Svg(text)),
+    };
+    crate::media_import::pasted_files_hold_media(&paths)
+        .then_some(ClipboardPaste::Media(PastedMedia::Files(paths)))
 }
 
 fn clipboard_metadata(item: &gpui::ClipboardItem) -> Option<&str> {
@@ -244,10 +281,16 @@ fn refresh_clipboard_availability(cx: &gpui::App) {
             .ok()
             .and_then(|read| read.ok())
             .flatten();
-        let structured = item
-            .as_ref()
-            .and_then(clipboard_metadata)
-            .is_some_and(|metadata| structured_clipboard_payload(metadata).is_some());
+        let structured = executor
+            .spawn(async move {
+                item.is_some_and(|item| {
+                    clipboard_metadata(&item)
+                        .and_then(structured_clipboard_payload)
+                        .is_some()
+                        || external_paste(item).is_some()
+                })
+            })
+            .await;
         if let Ok(mut cache) = CLIPBOARD_AVAILABILITY.lock() {
             finish_clipboard_probe(&mut cache, serial, generation, structured);
         }
@@ -288,6 +331,19 @@ pub(crate) fn cached_paste_available() -> bool {
         .unwrap_or(false)
 }
 
+pub(crate) fn copy_key_tracks(keys: Vec<pm_panel_timeline::ClipboardTrack>, cx: &gpui::App) {
+    let metadata = crate::layer_commands::encode_keys_clipboard(&keys)
+        .map(|payload| keys_clipboard_metadata(&payload))
+        .unwrap_or_else(|_| KEYS_CLIPBOARD_METADATA.to_owned());
+    crate::layer_commands::set_clipboard(crate::layer_commands::Clipboard::Keys(keys.clone()));
+    write_powermove_clipboard(
+        cx,
+        "Powermove keyframes".into(),
+        &metadata,
+        LinuxClipboard::Keys(keys),
+    );
+}
+
 fn layer_plan_request(
     plan: &crate::layer_commands::Plan,
     published: &pm_kernel::Published,
@@ -296,10 +352,12 @@ fn layer_plan_request(
         return Some(Request::new(Caller::native(), call).with_document(published.snapshot.doc_id));
     }
     let ids = plan.select.clone()?;
-    let call: pm_kernel::Call = pm_kernel::SelectionCall::User(Box::new(
-        pm_kernel::SelectionCall::Layers { ids, add: false },
-    ))
-    .into();
+    let call: pm_kernel::Call =
+        pm_kernel::SelectionCall::User(Box::new(pm_kernel::SelectionCall::Layers {
+            ids,
+            add: false,
+        }))
+        .into();
     Some(Request::new(Caller::native(), call).with_document(published.snapshot.doc_id))
 }
 
@@ -308,26 +366,27 @@ impl Controller {
     /// selected layers. Layer copies use the shared capture, including nested
     /// compositions and media references, and the system clipboard's string
     /// metadata carries that payload for another Powermove process.
-    pub(crate) fn compile_copy_selection(&mut self, cut: bool, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn compile_copy_selection(
+        &mut self,
+        cut: bool,
+        pressed: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(published) = self.published.clone() else {
             return false;
         };
-        if let Some(timeline) = self.builtins.timeline.clone() {
+        if pressed.is_none()
+            && let Some(timeline) = self.builtins.timeline.clone()
+        {
             let keys = timeline.read(cx).copied_keys();
             if !keys.is_empty() {
-                let metadata = crate::layer_commands::encode_keys_clipboard(&keys)
-                    .map(|payload| keys_clipboard_metadata(&payload))
-                    .unwrap_or_else(|_| KEYS_CLIPBOARD_METADATA.to_owned());
-                crate::layer_commands::set_clipboard(crate::layer_commands::Clipboard::Keys(
-                    keys.clone(),
-                ));
-                write_powermove_clipboard(
-                    cx,
-                    "Powermove keyframes".into(),
-                    &metadata,
-                    LinuxClipboard::Keys(keys),
-                );
-                self.message = if cut { "Cut keyframes" } else { "Copied keyframes" }.into();
+                copy_key_tracks(keys, cx);
+                self.message = if cut {
+                    "Cut keyframes"
+                } else {
+                    "Copied keyframes"
+                }
+                .into();
                 if cut {
                     let time = self.time();
                     timeline.update(cx, |timeline, cx| {
@@ -339,7 +398,7 @@ impl Controller {
             }
         }
         let Some((copied, captured_ids)) =
-            crate::layer_commands::copy_layers(&published, None, cut, &self.media.originals)
+            crate::layer_commands::copy_layers(&published, pressed, cut, &self.media.originals)
         else {
             return false;
         };
@@ -363,11 +422,13 @@ impl Controller {
             self.run_layer_plan(
                 crate::layer_commands::Plan {
                     label: "Cut".into(),
-                    commands: vec![pm_kernel::LayerCommand::DeleteAt {
-                        layer_ids: captured_ids,
-                        time,
-                    }
-                    .into()],
+                    commands: vec![
+                        pm_kernel::LayerCommand::DeleteAt {
+                            layer_ids: captured_ids,
+                            time,
+                        }
+                        .into(),
+                    ],
                     select: Some(Vec::new()),
                     count_keys: None,
                 },
@@ -386,6 +447,9 @@ impl Controller {
         let Some(published) = self.published.clone() else {
             return;
         };
+        if self.paste_shape_as_morph(&copied.layers, cx) {
+            return;
+        }
         let Some(plan) = copied.paste(&published, self.time()) else {
             return;
         };
@@ -460,20 +524,20 @@ impl Controller {
                             StructuredClipboardKind::Layers => {
                                 crate::layer_commands::decode_layers_clipboard(&payload)
                                     .ok()
-                                    .map(|copied| {
-                                        StructuredClipboardPaste::Layers(Arc::new(copied))
-                                    })
+                                    .map(|copied| ClipboardPaste::Layers(Arc::new(copied)))
                             }
                             StructuredClipboardKind::Keys => {
                                 crate::layer_commands::decode_keys_clipboard(&payload)
                                     .ok()
-                                    .map(StructuredClipboardPaste::Keys)
+                                    .map(ClipboardPaste::Keys)
                             }
                         }
                     })
                     .await
             } else {
-                None
+                executor
+                    .spawn(async move { item.and_then(external_paste) })
+                    .await
             };
             let _ = this.update(cx, |controller, cx| {
                 let current = controller
@@ -488,17 +552,29 @@ impl Controller {
                     return;
                 }
                 match copied {
-                    Some(StructuredClipboardPaste::Layers(copied)) => {
+                    Some(ClipboardPaste::Layers(copied)) => {
                         controller.paste_copied_layers(copied, cx);
                     }
-                    Some(StructuredClipboardPaste::Keys(tracks)) => {
+                    Some(ClipboardPaste::Keys(tracks)) => {
                         if let Some(timeline) = controller.builtins.timeline.clone() {
                             let time = controller.time();
                             timeline
                                 .update(cx, |timeline, cx| timeline.paste_keys(tracks, time, cx));
                         }
                     }
-                    None => {}
+                    Some(ClipboardPaste::Media(media)) => {
+                        controller.paste_pasted(media, cx);
+                    }
+                    Some(ClipboardPaste::Svg(text)) => {
+                        controller.paste_svg(text, cx);
+                    }
+                    Some(ClipboardPaste::Figma(html, png)) => {
+                        controller.paste_figma_html(html, png, cx);
+                    }
+                    None => {
+                        controller
+                            .note("The clipboard has no supported layers or media.".into(), cx);
+                    }
                 }
             });
         })
@@ -525,6 +601,35 @@ mod tests {
         );
         assert!(potential_clipboard_envelope(&payload, "keyframes").is_none());
         assert!(potential_clipboard_envelope("{}", "layers").is_none());
+    }
+
+    #[test]
+    fn external_paste_distinguishes_artwork_files_and_ordinary_prose() {
+        let paste = |s: &str| external_paste(gpui::ClipboardItem::new_string(s.into()));
+        assert!(matches!(
+            paste("<svg xmlns='http://www.w3.org/2000/svg'/>"),
+            Some(ClipboardPaste::Svg(_))
+        ));
+        assert!(matches!(
+            paste("<!--(figma)abc(/figma)-->"),
+            Some(ClipboardPaste::Figma(_, None))
+        ));
+        assert!(
+            matches!(paste("file:///tmp/one%20photo.png\r\nfile:///tmp/two.png"),
+                Some(ClipboardPaste::Media(crate::platform::PastedMedia::Files(paths)))
+                if paths == [std::path::Path::new("/tmp/one photo.png"), std::path::Path::new("/tmp/two.png")]
+            )
+        );
+        let rich = gpui::ClipboardItem::new_string_with_metadata(
+            "selection".into(),
+            "text/html\n<!--(figma)abc(/figma)-->".into(),
+        );
+        assert!(matches!(
+            external_paste(rich),
+            Some(ClipboardPaste::Figma(_, None))
+        ));
+        assert!(paste("look at file:///tmp/image.png").is_none());
+        assert!(paste("https://example.org/image.png").is_none());
     }
 
     #[test]

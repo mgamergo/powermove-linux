@@ -6,7 +6,7 @@
 //! engine's monitor solo, a listening aid that is never saved.
 #[cfg(any(
     target_os = "macos",
-    all(target_os = "linux", feature = "linux-compile-shell")
+    target_os = "linux"
 ))]
 use crate::session::Controller;
 use gpui::{prelude::*, *};
@@ -471,7 +471,7 @@ pub(crate) trait MixerPanelController: Sized + 'static {
 
 #[cfg(any(
     target_os = "macos",
-    all(target_os = "linux", feature = "linux-compile-shell")
+    target_os = "linux"
 ))]
 impl MixerPanelController for Controller {
     fn mixer_kernel(&self) -> pm_kernel::KernelHandle {
@@ -522,7 +522,7 @@ impl MixerPanelController for Controller {
         })
     }
 
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     fn mixer_levels(&self) -> Option<MixerLevels> {
         let tap = |levels: &[pm_audio::meter::Level]| ChannelTap {
             peak: levels.iter().map(|level| level.peak).collect(),
@@ -548,7 +548,7 @@ impl MixerPanelController for Controller {
         })
     }
 
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     fn mixer_playing(&self) -> bool {
         self.viewer.as_ref().is_some_and(|viewer| viewer.status().playing)
     }
@@ -560,7 +560,7 @@ impl MixerPanelController for Controller {
         }
     }
 
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     fn mixer_monitor_solo(&mut self, heard: Vec<String>) {
         let (Some(audio), Some(published)) = (&self.linux_audio, &self.published) else {
             return;
@@ -595,7 +595,7 @@ impl MixerPanelController for Controller {
 
 #[cfg(any(
     target_os = "macos",
-    all(target_os = "linux", feature = "linux-compile-shell")
+    target_os = "linux"
 ))]
 impl Controller {
     /// Escape during a fader drag restores through the kernel gesture that

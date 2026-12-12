@@ -571,7 +571,7 @@ fn read_shader_layers(p: &pm_kernel::Published) -> Vec<Layer> {
 
 #[cfg(any(
     target_os = "macos",
-    all(target_os = "linux", feature = "linux-compile-shell")
+    target_os = "linux"
 ))]
 impl ShaderPanelController for crate::session::Controller {
     fn shader_kernel(&self) -> pm_kernel::KernelHandle {

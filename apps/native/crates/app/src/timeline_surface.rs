@@ -6,7 +6,7 @@
 mod audio;
 #[cfg(target_os = "linux")]
 use crate::linux::panel_view::PanelDrag;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 use crate::v4_view::TimelineOutline;
 #[cfg(target_os = "macos")]
 use crate::v4_view::{Outline, PanelDrag, TimelineOutline};
@@ -840,13 +840,8 @@ impl TimelineSurface {
         // it grows (the channel keeps one report), and the panel draws again
         // only when the bar would draw other points at this zoom (PM-431: an
         // untouched app drew the timeline nine times a second).
-        #[cfg(any(target_os = "macos", feature = "linux-compile-shell"))]
         let changes = crate::render_frames::watch();
-        // The legacy editor's cache lane: never fed by the real controller's
-        // fills, so the compile closure must not read it.
-        #[cfg(all(target_os = "linux", not(feature = "linux-compile-shell")))]
-        let changes = crate::linux::render_cache::watch();
-        #[cfg(any(target_os = "macos", all(target_os = "linux", not(feature = "linux-compile-shell"))))]
+        #[cfg(target_os = "macos")]
         cx.spawn(async move |this, cx| {
             while changes.recv().await.is_ok() {
                 if this.update(cx, |s, cx| s.render_bars_changed(cx)).is_err() {
@@ -859,7 +854,7 @@ impl TimelineSurface {
         // The compile closure drains the cache notifications on the test
         // scheduler's clock: the cache reports from engine threads, and a
         // foreign thread waking this foreground task panics in tests.
-        #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+        #[cfg(target_os = "linux")]
         cx.spawn(async move |this, cx| {
             loop {
                 let mut closed = false;
@@ -1384,7 +1379,7 @@ impl TimelineSurface {
     }
     /// Fit Selected Curves: the span from the graph's first key to its last
     /// fills the time area, with a little room at both ends.
-    fn fit_span(&mut self, first: f64, last: f64, cx: &mut Context<Self>) {
+    pub(crate) fn fit_span(&mut self, first: f64, last: f64, cx: &mut Context<Self>) {
         const ROOM: f64 = 24.;
         let width = f32::from(self.bounds.size.width) as f64 - self.view.layer_column - 2. * ROOM;
         let frame = 1. / self.model.index.fps.max(1.);
@@ -1780,20 +1775,7 @@ impl TimelineSurface {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn render_bars_changed(&mut self, cx: &mut Context<Self>) {
         let Some(scene) = &self.scene else { return };
-        #[cfg(any(target_os = "macos", feature = "linux-compile-shell"))]
         let bars = crate::render_frames::bars(self.model.index.comp_id.as_deref());
-        #[cfg(all(target_os = "linux", not(feature = "linux-compile-shell")))]
-        let bars = self
-            .kernel
-            .published(&self.project)
-            .map(|published| {
-                let composition = published.snapshot.render_comp();
-                crate::linux::render_cache::bars(
-                    published.snapshot.doc_id,
-                    Some(composition.as_str()),
-                )
-            })
-            .unwrap_or_default();
         let seen = self.drawn_bars(&bars) != self.drawn_bars(&scene.bars);
         let mut next = Scene::clone(scene);
         next.bars = bars;
@@ -2293,7 +2275,7 @@ impl TimelineSurface {
 
     #[cfg(any(
         target_os = "macos",
-        all(target_os = "linux", feature = "linux-compile-shell")
+        target_os = "linux"
     ))]
     pub(crate) fn can_show_outline(&self, outline: &TimelineOutline) -> bool {
         if !self
@@ -3908,6 +3890,11 @@ impl TimelineSurface {
             Gesture::LayerPress { .. } | Gesture::Reorder { .. }
         )
     }
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn delegate_for_test(&self) -> &dyn Delegate {
+        self.delegate.as_ref()
+    }
+
     #[cfg(test)]
     pub fn invalidate_row_frame_for_test(&mut self) {
         self.frame = None;
@@ -5600,6 +5587,45 @@ impl TimelineSurface {
             (MenuContext::Graph { .. }, _) => at("graph", None),
             _ => at("empty", None),
         };
+        self.context_menu(context, locations, window, cx);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn gather_menu(
+        &mut self,
+        kind: &'static str,
+        layer_id: Option<String>,
+        time: f64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(layer) = layer_id {
+            if self.model.index.layer(&layer).is_some() {
+                self.layer_menu(layer, window, cx);
+            }
+            return;
+        }
+        let context = match kind {
+            "ruler" => MenuContext::Ruler { time },
+            "graph" => MenuContext::Graph {
+                series: usize::from(self.graph.is_some()),
+            },
+            _ => MenuContext::Empty,
+        };
+        let locations = vec![(
+            "timeline:context",
+            serde_json::json!({"kind":kind, "time":time}),
+        )];
+        self.context_menu(context, locations, window, cx);
+    }
+
+    fn context_menu(
+        &mut self,
+        context: MenuContext,
+        locations: Vec<(&'static str, serde_json::Value)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let items = self.model.menu(&context);
         let ids: Vec<&'static str> = items.iter().map(|i| i.id).collect();
         let mut rows: Vec<serde_json::Value> = items
@@ -5767,12 +5793,7 @@ impl TimelineSurface {
             window,
             cx,
             Box::new(move |index, cx| {
-                if let Some((command, args)) = index.and_then(|i| {
-                    #[cfg(target_os = "macos")]
-                    return crate::layer_commands::layer_menu_choice(&rows, i);
-                    #[cfg(target_os = "linux")]
-                    return crate::linux::timeline::layer_menu_choice(&rows, i);
-                }) {
+                if let Some((command, args)) = index.and_then(|i| crate::layer_commands::layer_menu_choice(&rows, i)) {
                     delegate.run(&command, args, cx);
                 }
             }),
@@ -5831,12 +5852,7 @@ impl TimelineSurface {
             window,
             cx,
             Box::new(move |index, cx| {
-                if let Some((command, args)) = index.and_then(|i| {
-                    #[cfg(target_os = "macos")]
-                    return crate::layer_commands::layer_menu_choice(&rows, i);
-                    #[cfg(target_os = "linux")]
-                    return crate::linux::timeline::layer_menu_choice(&rows, i);
-                }) {
+                if let Some((command, args)) = index.and_then(|i| crate::layer_commands::layer_menu_choice(&rows, i)) {
                     delegate.run(&command, args, cx);
                 }
             }),
@@ -7387,18 +7403,9 @@ fn build_with(
             return None;
         }
     };
-    #[cfg(target_os = "macos")]
     let scene = {
         let mut scene = scene;
         scene.bars = crate::render_frames::bars(model.index.comp_id.as_deref());
-        scene
-    };
-    #[cfg(target_os = "linux")]
-    let scene = {
-        let mut scene = scene;
-        let composition = published.snapshot.render_comp();
-        scene.bars =
-            crate::linux::render_cache::bars(published.snapshot.doc_id, Some(composition.as_str()));
         scene
     };
     let graph = build_graph(&model, &published, tokens);
@@ -8285,6 +8292,8 @@ impl Render for TimelineSurface {
                             );
                         }
                         if let Some(surface) = this.upgrade() {
+                            #[cfg(target_os = "linux")]
+                            surface.update(cx, |s, cx| s.paint_linux_transport(bounds.origin, window, cx));
                             let surface = surface.read(cx);
                             if surface.model.edit_tool == pm_panel_timeline::EditTool::Split && !surface.split_preview_hidden {
                                 if let Some(pointer) = surface.pointer {
@@ -8739,6 +8748,41 @@ impl TimelineSurface {
                 .into_any_element(),
         )
     }
+    #[cfg(target_os = "linux")]
+    fn paint_linux_transport(&self, origin: Point<Pixels>, window: &mut Window, cx: &mut App) {
+        let Some(frame) = &self.frame else { return };
+        let time = self.delegate.time(cx);
+        let marks = frame.playhead(time, &self.tokens).unwrap_or_default();
+        let skimmer = self.skimmer_at();
+        window.paint_layer(self.bounds, |window| {
+            if let Some((x, code)) = skimmer {
+                let at = origin + point(px(x as f32), px(0.));
+                let line = Bounds::new(at, size(px(self.tokens.metrics.border), self.bounds.size.height));
+                let ink = self.tokens.colors.text;
+                window.paint_quad(PaintQuad::new(line).background(rgb(ink)));
+                let run = TextRun {
+                    len: code.len(),
+                    font: window.text_style().font(),
+                    color: rgb_to_hsla(rgb(ink)),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                    letter_spacing: None,
+                };
+                let text = window.text_system().shape_line(
+                    code.into(),
+                    px(self.tokens.typography.minimum),
+                    &[run],
+                );
+                let start = at + point(px(self.tokens.metrics.border * 2.), px(0.));
+                let _ = text.paint(start, px(self.tokens.metrics.ruler), TextAlign::Left, None, window, cx);
+            }
+            for mark in marks {
+                paint(&mark, origin, &self.tokens, window, cx);
+            }
+        });
+    }
+
     /// The skimmer: a hairline of text ink across the ruler and tracks
     /// (the playhead is the accent), with its timecode on the ruler, drawn
     /// with the playhead (`crate::playhead::Skimmer`). Its x in the panel

@@ -1,10 +1,8 @@
 //! Explicit turn undo, with the user's changes retained after confirmation.
-#[cfg(target_os = "macos")]
 use crate::{
     alert::{Alert, Button},
     session::Controller,
 };
-#[cfg(target_os = "macos")]
 use gpui::Context;
 use pm_kernel::{Caller, HistoryCall, KernelError, KernelHandle, Reply, Request, Writer};
 #[cfg(target_os = "macos")]
@@ -62,8 +60,8 @@ fn undo_result(reply: Option<Reply>) -> UndoResult {
     }
 }
 
-#[cfg(target_os = "macos")]
 async fn undo_turn(
+    cx: &gpui::AsyncApp,
     kernel: &KernelHandle,
     project: &str,
     document: u64,
@@ -71,13 +69,14 @@ async fn undo_turn(
     label: &str,
     keep_mine: bool,
 ) -> UndoResult {
-    let ack = kernel
-        .call(project, undo_request(document, writers, label, keep_mine))
+    let pending = kernel.call(project, undo_request(document, writers, label, keep_mine));
+    let ack = cx
+        .background_executor()
+        .spawn(async move { pending.wait() })
         .await;
     undo_result(ack.and_then(Result::ok).map(|ack| ack.reply))
 }
 
-#[cfg(target_os = "macos")]
 impl Controller {
     pub(crate) fn undo_agent_turn(&mut self, cx: &mut Context<Self>) {
         let project = self.session.as_ref().map(|s| s.project.clone());
@@ -85,6 +84,15 @@ impl Controller {
             .as_deref()
             .and_then(|id| self.kernel.published(id))
             .map(|view| view.snapshot.doc_id);
+        #[cfg(target_os = "linux")]
+        let version = {
+            if document.is_some() && self.builtins.undoing_turn == document {
+                return;
+            }
+            self.builtins.undoing_turn = document;
+            document.unwrap_or_default()
+        };
+        #[cfg(target_os = "macos")]
         let Some(version) = self.host.borrow_mut().begin_agent_undo(document) else {
             return;
         };
@@ -117,27 +125,39 @@ impl Controller {
                     && s.kernel
                         .published(&project)
                         .is_some_and(|view| view.snapshot.doc_id == document)
-                    && s.host.borrow().agent_undo_pending(Some(document), version)
+                    && {
+                        #[cfg(target_os = "macos")]
+                        {
+                            s.host.borrow().agent_undo_pending(Some(document), version)
+                        }
+                        #[cfg(target_os = "linux")]
+                        {
+                            s.builtins.undoing_turn == Some(document)
+                        }
+                    }
             };
             let mut keep_mine = false;
-            let mut result = undo_turn(&kernel, &project, document, &writers, &label, false).await;
+            let mut result =
+                undo_turn(cx, &kernel, &project, document, &writers, &label, false).await;
             if result == UndoResult::Confirm {
                 let answer = this
-                    .update(cx, |s, _| {
+                    .update(cx, |s, _cx| {
                         if !is_pending(s) {
                             return None;
                         }
-                        Some(
-                            Alert::new(
-                                "You've changed things the agent edited.",
-                                "Undo the rest of this agent turn and keep your changes?",
-                                vec![
-                                    Button::new("Keep Mine and Undo Rest", true).default(),
-                                    Button::new("Cancel", false).cancel(),
-                                ],
-                            )
-                            .sheet(&s.host.borrow().window),
-                        )
+                        let alert = Alert::new(
+                            "You've changed things the agent edited.",
+                            "Undo the rest of this agent turn and keep your changes?",
+                            vec![
+                                Button::new("Keep Mine and Undo Rest", true).default(),
+                                Button::new("Cancel", false).cancel(),
+                            ],
+                        );
+                        #[cfg(target_os = "macos")]
+                        let answer = alert.sheet(&s.host.borrow().window);
+                        #[cfg(target_os = "linux")]
+                        let answer = alert.sheet(&s.host.borrow().window_handle(), _cx);
+                        Some(answer)
                     })
                     .ok()
                     .flatten();
@@ -163,8 +183,12 @@ impl Controller {
                 if this.update(cx, |s, _| is_pending(s)).ok() != Some(true) {
                     return;
                 }
-                result = undo_turn(&kernel, &project, document, &writers, &label, true).await;
+                result = undo_turn(cx, &kernel, &project, document, &writers, &label, true).await;
             }
+            #[cfg(target_os = "macos")]
+            const UNDONE: &str = AgentStatus::UNDONE;
+            #[cfg(target_os = "linux")]
+            const UNDONE: &str = "Undone";
             let (title, message, retry) = match result {
                 UndoResult::Applied { changed } => {
                     for writer in writers {
@@ -172,16 +196,12 @@ impl Controller {
                     }
                     if changed && keep_mine {
                         (
-                            AgentStatus::UNDONE,
+                            UNDONE,
                             "Undid the agent's project edits and kept your changes.".into(),
                             false,
                         )
                     } else if changed {
-                        (
-                            AgentStatus::UNDONE,
-                            "Undid the agent's project edits.".into(),
-                            false,
-                        )
+                        (UNDONE, "Undid the agent's project edits.".into(), false)
                     } else if keep_mine {
                         (
                             "Kept your changes",
@@ -221,6 +241,17 @@ impl Controller {
         retry: bool,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = (version, title, retry);
+            if self.builtins.undoing_turn == document {
+                self.builtins.undoing_turn = None;
+                self.refresh_compile_publication();
+                self.message = message;
+                cx.notify();
+            }
+        }
+        #[cfg(target_os = "macos")]
         if self
             .host
             .borrow_mut()
@@ -229,6 +260,92 @@ impl Controller {
             self.message = message;
             cx.notify();
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Controller {
+    pub(crate) fn steer_linux_agent(&mut self, cx: &mut Context<Self>) {
+        use crate::surfaces::dialog_model::{DialogId, Field, NativePiece, Surface, WindowId};
+        let Some((runtime, thread)) = self.builtins.runtime.clone().and_then(|runtime| {
+            runtime
+                .agent_current_thread()
+                .filter(|_| runtime.agent_status().0)
+                .map(|thread| (runtime, thread))
+        }) else {
+            self.note("There is no active agent turn to steer.".into(), cx);
+            return;
+        };
+        let mut form = Surface::sheet(
+            DialogId("agent.steer".into()),
+            WindowId(runtime.project_id().into()),
+            "Steer Agent",
+            vec![Field::new(
+                "message",
+                "Direction",
+                NativePiece::TextField,
+                vec![String::new()],
+            )],
+            "Send",
+        );
+        form.sheet_keys = true;
+        let Some(sheet) = crate::linux::sheet::ActionSheet::present(self, form, cx) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            while let Ok(action) = sheet.actions.recv().await {
+                if action != "apply" {
+                    break;
+                }
+                let message = sheet.text("message").unwrap_or_default();
+                if message.trim().is_empty() {
+                    sheet.describe("message", "Enter a direction.", 0xe08641);
+                    continue;
+                }
+                let current = |s: &Controller| {
+                    s.builtins
+                        .runtime
+                        .as_ref()
+                        .is_some_and(|r| std::sync::Arc::ptr_eq(r, &runtime))
+                };
+                if this.update(cx, |s, _| current(s)).ok() != Some(true)
+                    || runtime.agent_current_thread().as_ref() != Some(&thread)
+                    || !runtime.agent_status().0
+                {
+                    let _ = this.update(cx, |s, cx| {
+                        s.note("The agent turn has ended or changed.".into(), cx)
+                    });
+                    break;
+                }
+                sheet.enable("apply", false);
+                let worker = runtime.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let result = worker.agent_quick_prompt(&thread, message.trim());
+                        if result.is_ok() {
+                            pm_mcp::coedit::record_steer(worker.project_id());
+                        }
+                        result
+                    })
+                    .await;
+                let _ = this.update(cx, |s, cx| {
+                    if current(s) {
+                        s.note(
+                            match result {
+                                Ok(true) => "Queued for next step".into(),
+                                Ok(false) => "Direction submitted".into(),
+                                Err(error) => error,
+                            },
+                            cx,
+                        );
+                    }
+                });
+                break;
+            }
+            sheet.close();
+        })
+        .detach();
     }
 }
 
@@ -297,7 +414,8 @@ impl Render for Steer {
             self.height = desired;
             pm_shell::resize_from_top(window, desired, self.max_height, cx);
         }
-        let kit = pm_shell::kit::Kit::new(&self.tokens, &self.motion, |s| &mut s.motion, window, cx);
+        let kit =
+            pm_shell::kit::Kit::new(&self.tokens, &self.motion, |s| &mut s.motion, window, cx);
         div()
             .id("agent-steer-popover")
             .size_full()
@@ -382,9 +500,7 @@ impl Controller {
         let responder = native.firstResponder();
         let available_h =
             f32::from(bounds.size.height) - tokens.metrics.toolbar - tokens.metrics.gap - 24.;
-        let max_height = available_h
-            .min(STEER_MAX_HEIGHT)
-            .max(STEER_MIN_HEIGHT);
+        let max_height = available_h.min(STEER_MAX_HEIGHT).max(STEER_MIN_HEIGHT);
         let initial_height = steer_window_height(tokens.metrics.hit, max_height);
         let origin = bounds.origin
             + point(
@@ -477,9 +593,8 @@ impl Controller {
                         },
                     );
                     let owner_resign = owner.clone();
-                    let activation = cx.observe_window_activation(
-                        window,
-                        move |_: &mut Steer, window, cx| {
+                    let activation =
+                        cx.observe_window_activation(window, move |_: &mut Steer, window, cx| {
                             if window.is_window_active() {
                                 return;
                             }
@@ -488,12 +603,10 @@ impl Controller {
                                 cx.background_executor()
                                     .timer(std::time::Duration::from_millis(60))
                                     .await;
-                                let _ = owner
-                                    .update(cx, |v, cx| v.steer_resigned(window_id, cx));
+                                let _ = owner.update(cx, |v, cx| v.steer_resigned(window_id, cx));
                             })
                             .detach();
-                        },
-                    );
+                        });
                     let owner_release = owner.clone();
                     let restore_release = restore_focus.clone();
                     cx.on_release(move |_, cx| {

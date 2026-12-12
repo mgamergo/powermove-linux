@@ -448,26 +448,8 @@ fn linux_media_rows(tasks: &[pm_promedia::tasks::Task]) -> Vec<LinuxTaskRow> {
         .collect()
 }
 
+/// Export, captions and render-cache jobs use one task owner.
 #[cfg(target_os = "linux")]
-fn linux_caption_rows(tasks: &pm_promedia::tasks::BackgroundTasks) -> Vec<LinuxTaskRow> {
-    tasks
-        .iter()
-        .map(|task| linux_background_row(task, LinuxTaskSource::Captions))
-        .collect()
-}
-
-#[cfg(target_os = "linux")]
-fn linux_render_rows(tasks: &[pm_promedia::tasks::Task]) -> Vec<LinuxTaskRow> {
-    tasks
-        .iter()
-        .map(|task| linux_background_row(task, LinuxTaskSource::Render))
-        .collect()
-}
-
-/// Real-controller export, captions and render-cache rows share one
-/// `BackgroundTasks` owner in compile-shell builds. Shipping Linux builds
-/// have no shared owner yet: their rows all come from the legacy lanes.
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
 fn linux_shared_rows(tasks: &pm_promedia::tasks::BackgroundTasks) -> Vec<LinuxTaskRow> {
     tasks
         .iter()
@@ -522,21 +504,14 @@ pub struct LinuxTasksWindow {
     _watch: Option<gpui::Task<()>>,
 }
 
-/// Cancels a shared-owner export/render row where the real controller owns
-/// one. Shipping Linux builds have no shared owner, so this is a no-op there.
 #[cfg(target_os = "linux")]
 fn cancel_shared_export(id: u64) {
-    #[cfg(feature = "linux-compile-shell")]
-    {
         if !crate::export_coordinator::cancel_export(pm_promedia::tasks::TaskId(id)) {
             let _ = crate::export_coordinator::tasks()
                 .lock()
                 .unwrap()
                 .cancel(pm_promedia::tasks::TaskId(id));
         }
-    }
-    #[cfg(not(feature = "linux-compile-shell"))]
-    let _ = id;
 }
 
 #[cfg(target_os = "linux")]
@@ -548,11 +523,9 @@ impl LinuxTasksWindow {
     fn cancel(&self, id: u64, source: LinuxTaskSource, queue_row: bool, cx: &mut Context<Self>) {
         if queue_row {
             // The durable queue owns this id. Its cancellation reaches a
-            // running export through the queue's own cancellation watch; the
-            // legacy lane answers when the shipping editor owns the run.
+            // running export through the queue's own cancellation watch.
             // Never touch task-owner lanes: their overlapping ids are
             // different work.
-            let _ = crate::linux::cancel_running_export(id);
             let store = self.store.clone();
             let publish = self.publish.clone();
             cx.spawn(async move |_, cx| {
@@ -582,12 +555,6 @@ impl LinuxTasksWindow {
             );
             return;
         }
-        if source == LinuxTaskSource::Captions && crate::linux::caption_tasks::cancel(id) {
-            return;
-        }
-        if source == LinuxTaskSource::Render && crate::linux::render_tasks::cancel(id) {
-            return;
-        }
         cancel_shared_export(id);
     }
 
@@ -608,11 +575,6 @@ impl LinuxTasksWindow {
                     .await
                     .unwrap_or_else(|_| serde_json::json!([]));
                 let mut rows = linux_media_rows(&pro_media.snapshot());
-                rows.extend(linux_caption_rows(
-                    &crate::linux::caption_tasks::tasks().lock().unwrap(),
-                ));
-                rows.extend(linux_render_rows(&crate::linux::render_tasks::snapshot()));
-                #[cfg(feature = "linux-compile-shell")]
                 rows.extend(linux_shared_rows(
                     &crate::export_coordinator::tasks().lock().unwrap(),
                 ));
@@ -833,7 +795,7 @@ mod tests {
         assert_eq!(super::linux_detail(&rows[1]), "encoder stopped");
     }
 
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     #[test]
     fn queue_and_owner_rows_never_share_a_cancellation_identity() {
         // Both lanes allocate small integer ids independently; the row must
@@ -880,14 +842,14 @@ mod tests {
             .unwrap();
         let ticket = tasks.start_next().unwrap();
         tasks.progress(ticket, 4, 10).unwrap();
-        let rows = super::linux_caption_rows(&tasks);
+        let rows = super::linux_shared_rows(&tasks);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].source, super::LinuxTaskSource::Captions);
         assert_eq!(rows[0].name, "Interview");
         assert_eq!(rows[0].progress, 0.4);
         tasks.cancel(id).unwrap();
         tasks.settle_control(ticket).unwrap();
-        let rows = super::linux_caption_rows(&tasks);
+        let rows = super::linux_shared_rows(&tasks);
         assert_eq!(rows[0].status, "Cancelled");
     }
 

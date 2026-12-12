@@ -44,7 +44,7 @@ pub(crate) trait PerfPanelController: Sized + 'static {
 
 #[cfg(any(
     target_os = "macos",
-    all(target_os = "linux", feature = "linux-compile-shell")
+    target_os = "linux"
 ))]
 impl PerfPanelController for crate::session::Controller {
     fn perf_tokens(&self) -> pm_design::Tokens {
@@ -72,7 +72,7 @@ impl PerfPanelController for crate::session::Controller {
                 .and_then(|s| s.frame.as_ref())
                 .and_then(|f| f.worker_to_completion_ms),
         );
-        #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+        #[cfg(target_os = "linux")]
         let (playing, frame_ms) = (status.as_ref().is_some_and(|s| s.playing), None);
         PerfFacts {
             playing,

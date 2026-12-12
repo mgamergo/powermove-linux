@@ -1,10 +1,87 @@
-//! Linux compile-closure viewer implementation for the real controller. It
-//! reuses the shipping Linux presentation surface and fanout; the controller
-//! owns policy and transport while GPUI owns only painting.
+//! Linux viewer presentation. The controller owns output policy and transport.
+//! GPUI paints the main and popout surfaces from the same frame.
 use crate::session::Controller;
+use crate::viewer_model::LINUX_OUTPUT_MODES;
 pub use crate::viewer_model::{Action, CHANNELS, OutputMode, engine_quality};
 use gpui::{prelude::*, *};
 use pm_engine_service::{Channels, runtime::ViewerSurface};
+
+fn draw_with_scopes(
+    viewer: std::sync::Arc<dyn pm_engine_service::runtime::ViewerRuntime>,
+    request: pm_engine_service::runtime::ViewerDrawRequest,
+) -> anyhow::Result<pm_engine_service::runtime::ViewerDraw> {
+    let draw = viewer.draw(request)?;
+    // The attached surface has accepted this frame. Submit analysis on the
+    // same background executor before the next draw can replace its source.
+    let _ = viewer.scopes_presented(draw.frame.time, draw.frame.size);
+    Ok(draw)
+}
+
+/// Both windows consume one runtime frame. A draw started by either canvas
+/// satisfies the other one too, so always size it for the larger canvas.
+fn request_frame(
+    controller: &Entity<Controller>,
+    surface: &crate::linux::viewer::LinuxViewerSurface,
+    requested: [u32; 2],
+    cx: &mut App,
+) {
+    use std::sync::atomic::Ordering;
+    let view = controller.read(cx);
+    let Some(viewer) = view.viewer.clone() else { return };
+    if surface.requested_size() != Some(requested) {
+        surface.set_requested_size(requested);
+        surface.invalidate();
+    }
+    // A seek or resize during a draw stays pending until its completion
+    // wakes both windows. Nobody else writes this flag outside the UI thread.
+    let in_flight = view.viewer_draw_in_flight.clone();
+    if in_flight.load(Ordering::Acquire) {
+        return;
+    }
+    let mut dirty = view.viewer_surface.take_invalidated();
+    let mut size = view.viewer_surface.requested_size().unwrap_or(requested);
+    if let Some(popout) = &view.popout {
+        dirty |= popout.surface.take_invalidated();
+        if let Some(other) = popout.surface.requested_size() {
+            size = [size[0].max(other[0]), size[1].max(other[1])];
+        }
+    }
+    if !dirty {
+        return;
+    }
+    // Zoom can make the logical frame hundreds of times larger than the
+    // window. A display pass above 4K only upscales the preview texture.
+    let size = pm_export::render::still_size(size[0], size[1], 4096);
+    let request = pm_engine_service::runtime::ViewerDrawRequest {
+        snapshot: None,
+        presentation_size: [size.width, size.height],
+        channels: view.channels,
+        scrubbing: view.builtins.scrubbing,
+    };
+    let id = viewer.id();
+    let owner = controller.downgrade();
+    in_flight.store(true, Ordering::Release);
+    let draw = cx.background_executor().spawn(async move { draw_with_scopes(viewer, request) });
+    cx.spawn(async move |cx| {
+        let drawn = draw.await;
+        in_flight.store(false, Ordering::Release);
+        let _ = owner.update(cx, |v, cx| {
+            if v.viewer.as_ref().is_some_and(|current| current.id() == id) {
+                v.preview_error = match drawn {
+                    Ok(draw) => {
+                        if draw.quality_changed {
+                            v.invalidate_viewer_frames();
+                            v.tick_builtins(cx);
+                        }
+                        draw.frame.failure
+                    }
+                    Err(error) => Some(format!("{error:#}")),
+                };
+            }
+            cx.notify();
+        });
+    }).detach();
+}
 
 pub struct Popout {
     pub surface: crate::linux::viewer::LinuxViewerSurface,
@@ -52,18 +129,14 @@ impl Controller {
                 self.guides = !self.guides;
                 self.apply_viewer_options();
             }
-            Action::Media(mode) => {
-                self.media_mode = mode;
-                self.apply_viewer_options();
-            }
+            Action::Media(mode) => self.set_media_mode(mode, cx),
             Action::ToggleProxies => {
-                self.media_mode = match self.media_mode {
-                    pm_engine_service::MediaMode::ProxyOnly => {
-                        pm_engine_service::MediaMode::Automatic
-                    }
-                    _ => pm_engine_service::MediaMode::ProxyOnly,
+                let mode = if crate::viewer_model::proxies_checked(self.media_mode) {
+                    pm_engine_service::MediaMode::Originals
+                } else {
+                    pm_engine_service::MediaMode::ProxyPreferred
                 };
-                self.apply_viewer_options();
+                self.set_media_mode(mode, cx);
             }
             Action::Popout => {
                 self.toggle_popout(cx);
@@ -71,11 +144,35 @@ impl Controller {
             Action::RenderSelection => self.render_selection(cx),
             Action::KeepRendered => self.keep_rendered(cx),
             Action::DeleteRendered => self.delete_rendered(cx),
-            _ => {
-                self.message = format!("Viewer action {action:?} is outside this Linux closure");
+            Action::ApplyLut => self.colour_file("viewer.applyLut", None, cx),
+            Action::Interpret(_) | Action::InterpretFootage | Action::CleanAperture => self.interpret_selected(action, cx),
+            Action::Skimming => self.toggle_skimming(cx),
+            Action::AudioSkimming => self.toggle_audio_skimming(cx),
+            Action::Snapping | Action::LockGuides | Action::ClearGuides => {
+                if let Some(gizmos) = &self.builtins.gizmos {
+                    gizmos.update(cx, |g, cx| match action {
+                        Action::Snapping => g.toggle_snapping(cx),
+                        Action::LockGuides => g.toggle_guides_locked(cx),
+                        _ => g.clear_guides(cx),
+                    });
+                    self.apply_viewer_options();
+                }
             }
         }
         cx.notify();
+    }
+
+    fn set_media_mode(&mut self, mode: pm_engine_service::MediaMode, cx: &mut Context<Self>) {
+        if let Some(viewer) = &self.viewer
+            && let Err(error) = viewer.media_mode(mode)
+        {
+            self.message = format!("Viewer media: {error}");
+            return;
+        }
+        self.media_mode = mode;
+        self.publish_offline_media(cx);
+        self.invalidate_viewer_frames();
+        self.update_builtins(cx);
     }
 
     /// Forces one replacement frame on every surface while keeping the last
@@ -94,49 +191,45 @@ impl Controller {
     /// or export setting.
     pub fn apply_viewer_options(&mut self) {
         let previous_output = self.viewer_surface.output_mode();
-        if matches!(self.output_mode, OutputMode::Pq | OutputMode::Hlg) {
-            let requested_output = self.output_mode;
+        let requested = self.output_mode;
+        if matches!(requested, OutputMode::Pq | OutputMode::Hlg) {
             let probe = crate::linux_output::probe_wayland();
-            // No vendored GPUI/wgpu surface color-space policy exists yet.
-            // Keeping presenter support explicit here makes the missing seam
-            // visible instead of treating compositor support as end-to-end HDR.
-            let support = crate::viewer_model::linux_output_support(&probe, false, false);
-            if !support.supports(self.output_mode) {
+            let support = crate::viewer_model::linux_output_support(
+                &probe,
+                LINUX_OUTPUT_MODES.contains(&OutputMode::Pq),
+                LINUX_OUTPUT_MODES.contains(&OutputMode::Hlg),
+            );
+            if !support.supports(requested) {
                 self.output_mode = OutputMode::Sdr;
-                let system = crate::viewer_model::linux_gate_detail(&probe, requested_output);
+                let system = crate::viewer_model::linux_gate_detail(&probe, requested);
                 self.message = format!(
-                    "{}. Linux viewer output remains SDR because GPUI/wgpu HDR presentation wiring is missing.{system}",
-                    crate::viewer_model::OutputUnsupported(requested_output)
+                    "{}. The viewer uses SDR on this sRGB surface.{system}",
+                    crate::viewer_model::OutputUnsupported(requested)
                 );
             }
         }
         match self.viewer_surface.set_output_mode(self.output_mode) {
             Ok(_) => {
-                // LinearP3 is the runtime's existing output state; only HDR
-                // mastering, or returning from it, needs the runtime seam.
+                // A replacement runtime starts in SDR even when the surface
+                // kept its previous HDR mode. Reapply mastering in that case.
                 if (self.output_mode != OutputMode::Sdr || previous_output != OutputMode::Sdr)
                     && let Some(viewer) = &self.viewer
                     && let Err(error) = viewer.output_mastering(self.output_mode.mastering())
                 {
                     let _ = self.viewer_surface.set_output_mode(previous_output);
-                    self.output_mode = previous_output;
                     self.message = format!("Viewer output did not change: {error:#}");
                 }
             }
             Err(unsupported) => {
-                self.output_mode = self.viewer_surface.output_mode();
-                let system = match unsupported.0 {
-                    OutputMode::Pq | OutputMode::Hlg => {
-                        let probe = crate::linux_output::probe_wayland();
-                        crate::viewer_model::linux_gate_detail(&probe, unsupported.0)
-                    }
-                    _ => String::new(),
-                };
                 self.message = format!(
-                    "{unsupported}. Linux viewer output is SDR; GPUI/wgpu HDR presentation wiring is missing.{system}"
+                    "{unsupported}. The viewer uses {}.",
+                    previous_output.label()
                 );
             }
         }
+        // Both the menu and the popout must reflect the accepted mode even
+        // when the surface or the runtime refused a request.
+        self.output_mode = self.viewer_surface.output_mode();
         self.viewer_surface.set_grid(self.grid);
         self.viewer_surface
             .set_static_overlay(self.safe_areas, self.guides);
@@ -389,11 +482,7 @@ fn open_popout_deferred(
     let close_owner = controller.downgrade();
     let result = cx.open_window(
         WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(640.), px(360.)),
-                cx,
-            ))),
+            window_bounds: Some(crate::entry::popout_bounds(controller.read(cx), cx)),
             kind: WindowKind::Normal,
             parent,
             app_id: Some(pm_shell::linux::APP_ID.into()),
@@ -432,6 +521,28 @@ fn open_popout_deferred(
     });
 }
 
+/// Paint outside the render texture so the notice is never part of a frame.
+pub(crate) fn extension_warning(controller: &Controller) -> Option<AnyElement> {
+    controller.published.as_ref()?;
+    let message = controller.extensions.preview_warning.clone()?;
+    let tokens = pm_shell::scale();
+    Some(
+        div()
+            .absolute()
+            .top(px(40.))
+            .left(px(tokens.space.sm))
+            .right(px(tokens.space.sm))
+            .px(px(tokens.space.sm))
+            .py(px(tokens.space.xs))
+            .rounded(px(tokens.radius.sm))
+            .bg(rgb(tokens.colors.floating))
+            .text_size(px(tokens.typography.minimum))
+            .text_color(rgb(tokens.colors.warning))
+            .child(message)
+            .into_any_element(),
+    )
+}
+
 struct PopoutView {
     owner: WeakEntity<Controller>,
     surface: crate::linux::viewer::LinuxViewerSurface,
@@ -439,9 +550,14 @@ struct PopoutView {
 
 impl Render for PopoutView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let warning = self
+            .owner
+            .upgrade()
+            .and_then(|owner| extension_warning(owner.read(_cx)));
         let owner = self.owner.clone();
         let surface = self.surface.clone();
         div()
+            .relative()
             .size_full()
             .bg(rgb(pm_shell::scale().colors.viewer))
             .child(
@@ -455,60 +571,7 @@ impl Render for PopoutView {
                             ((composition[0] * scale) * factor).ceil().max(1.) as u32,
                             ((composition[1] * scale) * factor).ceil().max(1.) as u32,
                         ];
-                        let size_changed = surface.requested_size() != Some(requested);
-                        surface.set_requested_size(requested);
-                        let runtime = view.viewer.clone();
-                        let channels = view.channels;
-                        let draw_in_flight = view.viewer_draw_in_flight.clone();
-                        let invalidated = surface.take_invalidated();
-                        let should_draw = invalidated
-                            || size_changed
-                            || runtime.as_ref().is_some_and(|viewer| {
-                                viewer.status().playing
-                                    || surface
-                                        .latest_texture::<gpui_wgpu::wgpu::Texture>()
-                                        .is_none()
-                            });
-                        if should_draw && let Some(viewer) = runtime {
-                            if draw_in_flight
-                                .compare_exchange(
-                                    false,
-                                    true,
-                                    std::sync::atomic::Ordering::AcqRel,
-                                    std::sync::atomic::Ordering::Acquire,
-                                )
-                                .is_ok()
-                            {
-                                let request = pm_engine_service::runtime::ViewerDrawRequest {
-                                    snapshot: None,
-                                    presentation_size: requested,
-                                    channels,
-                                    scrubbing: false,
-                                };
-                                let draw = cx
-                                    .background_executor()
-                                    .spawn(async move { viewer.draw(request) });
-                                let in_flight = draw_in_flight.clone();
-                                let owner = owner.clone();
-                                let completion_surface = surface.clone();
-                                let completion_epoch = surface.invalidation_epoch();
-                                cx.spawn(async move |cx| {
-                                    let drawn = draw.await;
-                                    in_flight.store(false, std::sync::atomic::Ordering::Release);
-                                    if drawn.is_ok()
-                                        || completion_surface.invalidation_epoch()
-                                            != completion_epoch
-                                    {
-                                        let _ = owner.update(cx, |_, cx| cx.notify());
-                                    }
-                                })
-                                .detach();
-                            } else if invalidated || size_changed {
-                                // The frame in flight can predate this input or size. Keep the
-                                // invalidation pending; its completion repaint starts another.
-                                surface.invalidate();
-                            }
-                        }
+                        request_frame(&controller, &surface, requested, cx);
                         let (texture, _) = surface.latest_texture::<gpui_wgpu::wgpu::Texture>()?;
                         Some((origin, composition, scale, texture, surface.static_lines()))
                     },
@@ -541,12 +604,11 @@ impl Render for PopoutView {
                 )
                 .size_full(),
             )
+            .children(warning)
     }
 }
 
-/// The real viewer surface mounted in the compile-shell bridge. The canvas
-/// paints exactly the texture accepted by the Linux surface sink; no test or
-/// compatibility bitmap is substituted for it.
+/// Paints the texture accepted by the shared viewer surface.
 pub(crate) fn panel(
     controller: &mut Controller,
     id: &str,
@@ -557,19 +619,16 @@ pub(crate) fn panel(
         return None;
     }
     let surface = controller.viewer_surface.clone();
-    let draw_in_flight = controller.viewer_draw_in_flight.clone();
     let controller_entity = _cx.weak_entity();
     Some(
         canvas(
             move |bounds, window, cx| {
                 let controller = controller_entity.upgrade()?;
-                let (frame, runtime, channels, lines, marks) = {
+                let (frame, lines, marks) = {
                     let view = controller.read(cx);
                     let frame = view.composition_frame()?;
                     (
                         frame,
-                        view.viewer.clone(),
-                        view.channels,
                         view.gizmo_lines.clone(),
                         view.gizmo_marks.clone(),
                     )
@@ -584,56 +643,7 @@ pub(crate) fn panel(
                     (shown[0] * factor).ceil().max(1.) as u32,
                     (shown[1] * factor).ceil().max(1.) as u32,
                 ];
-                let size_changed = surface.requested_size() != Some(requested);
-                surface.set_requested_size(requested);
-                let invalidated = surface.take_invalidated();
-                let should_draw = invalidated
-                    || size_changed
-                    || runtime.as_ref().is_some_and(|viewer| {
-                        viewer.status().playing
-                            || surface
-                                .latest_texture::<gpui_wgpu::wgpu::Texture>()
-                                .is_none()
-                    });
-                if should_draw && let Some(viewer) = runtime.clone() {
-                    if draw_in_flight
-                        .compare_exchange(
-                            false,
-                            true,
-                            std::sync::atomic::Ordering::AcqRel,
-                            std::sync::atomic::Ordering::Acquire,
-                        )
-                        .is_ok()
-                    {
-                        let request = pm_engine_service::runtime::ViewerDrawRequest {
-                            snapshot: None,
-                            presentation_size: requested,
-                            channels,
-                            scrubbing: false,
-                        };
-                        let draw = cx
-                            .background_executor()
-                            .spawn(async move { viewer.draw(request) });
-                        let in_flight = draw_in_flight.clone();
-                        let controller_entity = controller_entity.clone();
-                        let completion_surface = surface.clone();
-                        let completion_epoch = surface.invalidation_epoch();
-                        cx.spawn(async move |cx| {
-                            let drawn = draw.await;
-                            in_flight.store(false, std::sync::atomic::Ordering::Release);
-                            if drawn.is_ok()
-                                || completion_surface.invalidation_epoch() != completion_epoch
-                            {
-                                let _ = controller_entity.update(cx, |_, cx| cx.notify());
-                            }
-                        })
-                        .detach();
-                    } else if invalidated || size_changed {
-                        // The frame in flight can predate this input or size. Keep the
-                        // invalidation pending; its completion repaint starts another.
-                        surface.invalidate();
-                    }
-                }
+                request_frame(&controller, &surface, requested, cx);
                 let (texture, _presented) = surface.latest_texture::<gpui_wgpu::wgpu::Texture>()?;
                 Some((
                     Bounds::new(frame.origin, size(px(shown[0] as f32), px(shown[1] as f32))),
@@ -652,14 +662,16 @@ pub(crate) fn panel(
                     DevicePixels(texture.width() as i32),
                     DevicePixels(texture.height() as i32),
                 );
-                window.paint_surface(
-                    frame,
-                    SurfaceSource::Texture {
-                        texture,
-                        size: texture_size,
-                    },
-                );
-                paint_viewer_overlay(window, frame, &static_lines, &lines, &marks);
+                window.with_content_mask(Some(ContentMask { bounds, ..Default::default() }), |window| {
+                    window.paint_surface(
+                        frame,
+                        SurfaceSource::Texture {
+                            texture,
+                            size: texture_size,
+                        },
+                    );
+                    paint_viewer_overlay(window, frame, &static_lines, &lines, &marks);
+                });
             },
         )
         .size_full()

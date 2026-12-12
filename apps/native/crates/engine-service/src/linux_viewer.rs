@@ -1,6 +1,6 @@
 //! SDR preview on the window renderer's wgpu device and queue; Auto's
 //! measured playback quality ([`PlaybackQuality`]).
-use crate::{Channels, Snapshot, policy, resources::ResourceSnapshot};
+use crate::{Channels, Snapshot, policy, resources::ResourceSnapshot, studio};
 use anyhow::{Context as _, Result, bail, ensure};
 use pm_export::gpu_time::GpuSpan;
 use pm_export::render::{self, MediaPaths};
@@ -23,7 +23,20 @@ struct PreviewTarget {
     texture: Arc<wgpu::Texture>,
 }
 
+struct StudioScene {
+    edition: u64,
+    composition: String,
+    media: MediaPaths,
+    fonts: u64,
+    resources: u64,
+    pane: studio::Pane,
+    source: Option<Arc<studio::ViewerSource>>,
+}
+
 pub struct Preview {
+    studio: Option<StudioScene>,
+    studio_resources: studio::StudioResourceCache,
+    pub(crate) pane: studio::Pane,
     renderer: Renderer,
     fonts: RenderFonts,
     installed_fonts: Option<u64>,
@@ -210,6 +223,12 @@ impl Preview {
         renderer.set_draw_reuse(true);
         Self {
             renderer,
+            studio: None,
+            studio_resources: Default::default(),
+            pane: studio::Pane {
+                camera: studio::ViewCamera::Active,
+                tier: studio::Preview::Fast,
+            },
             fonts,
             installed_fonts: None,
             prewarmed: None,
@@ -323,6 +342,13 @@ impl Preview {
             pm_protocol::common::Size::new(size[0], size[1]),
             Precision::Float16,
         );
+        self.sync_studio(
+            snapshot,
+            media,
+            resources,
+            time,
+            pm_protocol::common::Size::new(size[0], size[1]),
+        )?;
         request.output_kind = OutputKind::Final;
         request.viewer = true;
         request.read_ahead = false;
@@ -424,6 +450,111 @@ impl Preview {
         }))
     }
 
+    // A camera move changes projection without reparsing models. Changing an
+    // authored camera, tier, document or resource set needs a new scene source.
+    fn sync_studio(
+        &mut self,
+        snapshot: &Snapshot,
+        media: &MediaPaths,
+        resources: &ResourceSnapshot,
+        time: Ticks,
+        size: pm_protocol::common::Size,
+    ) -> Result<studio::SceneRequest> {
+        let composition = snapshot.render_comp();
+        let doc = &snapshot.document;
+        let camera = &self.pane.camera;
+        self.renderer
+            .set_plane_camera(studio::plane_camera(camera, doc, &composition, time.get()));
+        let request = studio::SceneRequest {
+            composition,
+            revision: doc.revision(),
+            ticks: time.get(),
+            width: size.width,
+            height: size.height,
+        };
+        let edition = doc.edition();
+        let fonts = self.fonts.generation();
+        if let Some(scene) = &mut self.studio
+            && scene.edition == edition
+            && scene.composition == request.composition
+            && scene.media == *media
+            && scene.fonts == fonts
+            && scene.resources == resources.generation
+            && scene.pane.tier == self.pane.tier
+            && (scene.pane.camera == *camera
+                || !matches!(
+                    (&scene.pane.camera, camera),
+                    (studio::ViewCamera::Layer { .. }, _) | (_, studio::ViewCamera::Layer { .. })
+                ))
+        {
+            if scene.pane.camera != *camera {
+                if let Some(source) = &scene.source {
+                    source
+                        .set_camera(&request.composition, camera.clone())
+                        .map_err(anyhow::Error::msg)?;
+                    source.attach(&mut self.renderer);
+                }
+                scene.pane.camera = camera.clone();
+            }
+            return Ok(request);
+        }
+        let source = if crate::draws_studio(doc, &request.composition) {
+            studio::ViewerSource::new(
+                &self.renderer,
+                doc.clone(),
+                media,
+                &request,
+                self.pane.tier,
+                camera.clone(),
+                Some(&self.fonts),
+                None,
+                self.studio_resources.clone(),
+            )
+            .map_err(anyhow::Error::msg)?
+        } else {
+            None
+        };
+        if let Some(source) = &source {
+            source.attach(&mut self.renderer);
+        } else {
+            self.renderer.set_studio_source(None, Default::default());
+        }
+        self.studio = Some(StudioScene {
+            edition,
+            composition: request.composition.clone(),
+            media: media.clone(),
+            fonts,
+            resources: resources.generation,
+            pane: self.pane.clone(),
+            source,
+        });
+        Ok(request)
+    }
+
+    pub(crate) fn definitions(&self) -> pm_protocol::definitions::DefinitionSetSnapshot {
+        self.renderer.definitions()
+    }
+
+    pub(crate) fn pick(
+        &mut self,
+        scene: &crate::runtime::StudioFrame,
+        media: &MediaPaths,
+        resources: &Arc<ResourceSnapshot>,
+        uv: [f32; 2],
+    ) -> Result<Option<pm_render::scene3d::provider::SurfaceHit>> {
+        ensure!(
+            uv.iter().all(|x| (0. ..=1.).contains(x)),
+            "pick outside the composition"
+        );
+        self.prewarm(&scene.snapshot, resources)?;
+        self.pane = scene.pane.clone();
+        let request =
+            self.sync_studio(&scene.snapshot, media, resources, scene.time, scene.size)?;
+        self.renderer
+            .pick_studio_surface(&request, uv[0], uv[1])
+            .map_err(anyhow::Error::msg)
+    }
+
     pub fn frame(
         &mut self,
         snapshot: &Snapshot,
@@ -454,6 +585,7 @@ impl Preview {
             presentation_size[1],
             quality_scale,
         );
+        self.sync_studio(snapshot, media, resources, time, size)?;
         let mut request = RenderRequest::sized(size, Precision::Float16);
         request.read_ahead = playing;
         request.viewer = true;

@@ -4,10 +4,8 @@
 //! remapping and split into readable cues, added as one captions layer in one
 //! Undo step. Runs off main as a Background Tasks row with Cancel; the agent's
 //! `generate_captions` runs the same [`generate`].
-#[cfg(target_os = "macos")]
 use crate::session::Controller;
 use crate::transcription::{self, Failure};
-#[cfg(target_os = "macos")]
 use gpui::Context;
 use pm_captions::{
     CaptionWord,
@@ -413,7 +411,6 @@ pub fn generate(
     })
 }
 
-#[cfg(target_os = "macos")]
 impl Controller {
     /// Generate Captions on `ids` (the selection when `None`).
     pub fn generate_captions(&mut self, ids: Option<Vec<String>>, cx: &mut Context<Self>) {
@@ -566,7 +563,7 @@ impl Controller {
             NativePiece::PopUpButton,
             offered.iter().map(|m| facts(&m.id)).collect(),
         );
-        field.description = Some("Runs on this Mac. Your audio is never uploaded.".into());
+        field.description = Some("Runs on this device. Your audio is never uploaded.".into());
         let project = self
             .session
             .as_ref()
@@ -582,11 +579,16 @@ impl Controller {
         surface.line = Some(reason.into());
         surface.buttons = vec![Button::cancel(false), Button::action("Download")];
         let tokens = self.host.borrow().tokens.clone();
+        #[cfg(target_os = "macos")]
         let open = std::rc::Rc::new(crate::sheets::OpenSheet::present(
             crate::sheets::from_surface(&surface, &tokens),
             &self.host.borrow().window,
             None,
         ));
+        #[cfg(target_os = "linux")]
+        let Some(open) = crate::linux::sheet::ActionSheet::present(self, surface, cx) else {
+            return;
+        };
         let actions = open.actions.clone();
         let ids_after = ids.clone();
         cx.spawn(async move |this, cx| {
@@ -691,6 +693,10 @@ impl Controller {
                 Button::new("Delete", true).destructive(),
             ],
         );
+        #[cfg(target_os = "linux")]
+        let answer = alert.sheet(&self.host.borrow().window_handle(), cx);
+        #[cfg(target_os = "macos")]
+        let answer = {
         let settings = self.builtins.windows.get("settings").copied();
         let window = settings
             .and_then(|h| {
@@ -699,7 +705,8 @@ impl Controller {
                     .flatten()
             })
             .unwrap_or_else(|| self.host.borrow().window.clone());
-        let answer = alert.sheet(&window);
+        alert.sheet(&window)
+        };
         let id = id.to_owned();
         cx.spawn(async move |this, cx| {
             if answer.recv().await == Ok(Some(true)) {

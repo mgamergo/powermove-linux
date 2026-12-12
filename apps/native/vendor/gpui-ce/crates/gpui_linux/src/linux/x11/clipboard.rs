@@ -81,8 +81,8 @@ x11rb::atom_manager! {
         TEXT_MIME_UNKNOWN: b"text/plain",
         GPUI_METADATA_MIME: b"application/x-gpui-clipboard-metadata",
 
-        // HTML: b"text/html",
-        // URI_LIST: b"text/uri-list",
+        HTML: b"text/html",
+        URI_LIST: b"text/uri-list",
 
         PNG__MIME: ImageFormat::mime_type(ImageFormat::Png ).as_bytes(),
         JPEG_MIME: ImageFormat::mime_type(ImageFormat::Jpeg).as_bytes(),
@@ -1293,6 +1293,7 @@ impl Clipboard {
         // image formats first, as they are more specific, and read will return the first
         // format that the contents can be converted to
         let mut format_atoms = Vec::with_capacity(image_entries.len() + text_format_atoms.len());
+        format_atoms.push(self.inner.atoms.URI_LIST);
         format_atoms.extend(image_entries.iter().map(|(atom, _)| *atom));
         format_atoms.extend_from_slice(text_format_atoms);
 
@@ -1360,7 +1361,18 @@ impl Clipboard {
             let item = if clipboard.is_owner(selection) {
                 owned_item
             } else {
-                clipboard.get_any(selection).ok()
+                let item = clipboard.get_any(selection).ok();
+                if item.as_ref().is_some_and(|item| item.metadata().is_some()) {
+                    return Ok(item);
+                }
+                let html = clipboard.inner.read::<Vec<u8>>(&[clipboard.inner.atoms.HTML], selection)
+                    .ok().and_then(|data| String::from_utf8(data.bytes).ok());
+                match html {
+                    Some(html) => Some(crate::with_html(
+                        item.unwrap_or_else(|| ClipboardItem::new_string(String::new())), html,
+                    )),
+                    None => item,
+                }
             };
             Ok(item)
         })

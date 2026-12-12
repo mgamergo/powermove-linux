@@ -220,7 +220,7 @@ impl Controller {
                 match result {
                     Ok(crate::linux::project::CloseOutcome::Closed) => {
                         controller.session = None;
-                        controller.media_refresh.stop_watching();
+                        controller.stop_watching_media();
                         if let Some(viewer) = controller.viewer.take() {
                             let _ = viewer.retire();
                         }
@@ -285,9 +285,9 @@ impl Controller {
 }
 
 impl Controller {
-    /// Region picking is macOS-only in the current shell; on Linux there is
-    /// never a region pick owned by the controller to end.
-    pub(crate) fn end_region_pick(&self) {}
+    pub(crate) fn end_region_pick(&mut self) {
+        self.builtins.region_pick = None;
+    }
 
     /// Cancels this window's pending close, any coordinated application quit
     /// waiting on it, and any replacement queued behind the close.
@@ -365,7 +365,7 @@ impl Controller {
                 match result {
                     Ok(crate::linux::project::CloseOutcome::Closed) => {
                         controller.session = None;
-                        controller.media_refresh.stop_watching();
+                        controller.stop_watching_media();
                         if let Some(viewer) = controller.viewer.take() {
                             let _ = viewer.retire();
                         }

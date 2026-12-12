@@ -481,10 +481,12 @@ pub(super) fn clean_with_manual(
     pinned: &BTreeSet<PathBuf>,
     idle: &impl Fn() -> bool,
 ) -> anyhow::Result<BTreeMap<Bucket, u64>> {
-    anyhow::ensure!(
-        objc2::MainThreadMarker::new().is_none(),
-        "Storage cleanup needs a worker"
-    );
+    #[cfg(target_os = "macos")]
+    let on_main_thread = objc2::MainThreadMarker::new().is_some();
+    #[cfg(target_os = "linux")]
+    // SAFETY: Both calls take no arguments and have no preconditions.
+    let on_main_thread = unsafe { libc::gettid() == libc::getpid() };
+    anyhow::ensure!(!on_main_thread, "Storage cleanup needs a worker");
     anyhow::ensure!(
         fs::symlink_metadata(profile).is_ok_and(|meta| meta.is_dir()),
         "Storage cleanup needs a real profile folder"

@@ -1,7 +1,26 @@
 # Linux input and layout test matrix
 
-Manual checks run in a Wayland session (niri, `wayland-1`) with Xwayland
-available on `:0`, using a debug build and throwaway profiles.
+## Shared controller
+
+Run the Linux app tests in [the build guide](linux.md#headless-checks).
+The following targeted tests passed with the shared controller. The GPUI
+tests send events to test windows and use a test viewer. They do not verify
+native input methods, graphical output or media playback on hardware.
+
+| Area | Test coverage |
+| --- | --- |
+| Setup | `welcome_only_on_normal_launch_before_completion` checks launch filtering. `first_run_presents_the_shared_welcome_and_completes_non_account_steps` checks keyboard navigation, saving and dismissal. |
+| Project window | `parity_open_new_project`, `parity_open_file_project`, `parity_open_from_library`, `parity_second_instance_handoff` `save_as_switches_the_active_file_and_preserves_the_original` and `parity_close_save_dont_save_and_cancel` |
+| Media | `parity_import_media_image_and_video`, `import_folder_and_sequence_commands_open_their_own_pickers` and `media_refresh_notices_a_modified_source_file` |
+| Source preview | `project_panel_source_preview_seeks_and_cancels_on_close` checks panel requests. `source_picture_seeks_sequence_frames_and_honours_cancellation` checks decoded frame colours and cancellation. |
+| Timeline | `parity_layer_edit_add_move_delete_and_undo_redo` and `parity_timeline_trim_split_and_move` |
+| Export | `parity_export_immediate` and `parity_export_queued` exercise the coordinator with a test engine. `portable_video_round_trips_picture_and_sound` embeds video, deletes its source, reopens the project through the CLI and checks the exported frames and audio. |
+
+## Earlier desktop checks
+
+These results predate the shared controller becoming the Linux entry point.
+Recheck them with a fresh profile. The original checks used
+a Wayland session with Xwayland available, a debug build and throwaway profiles.
 "Implemented" rows have code-level or targeted test coverage but still need a
 repeat manual pass with a pointer automation driver.
 
@@ -20,5 +39,5 @@ repeat manual pass with a pointer automation driver.
 | Clipboard | Text copy/paste in panel fields and to/from other apps | Existing implementation; smoke pending | `panel_input.rs` owns Ctrl+C/X/V and selection editing. |
 | IME | Real ibus/fcitx5 composition | Not run | `ibus-daemon` is installed but was not running in the test session. The existing Wayland input-method protocol implementation remains the covered path. |
 | Small layout | 1024×640 | Pass with notes | Project, viewer, timeline, Properties and Effects remain docked and scrollable; viewer transport controls are crowded. |
-| Small layout | 800×600 | Failure, out of this lane | The shell keeps panels docked, but the Viewer panel's transport/time controls overlap or clip. Viewer chrome is owned by the viewer-tools lane. |
+| Small layout | 800×600 | Failure | The shell keeps panels docked, but the Viewer panel's transport/time controls overlap or clip. |
 | Workspace layout | Store reads/writes | Implemented; manual restart pass pending | Linux now exposes the kernel workspace store to the shell and sends shell workspace writes back to the kernel, matching macOS. |

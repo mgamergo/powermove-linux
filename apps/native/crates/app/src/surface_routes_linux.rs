@@ -22,6 +22,7 @@ impl Controller {
                 &owner,
                 window_key,
                 self.kernel.clone(),
+                self.engine.clone(),
                 self.profile.clone(),
                 self.compile_sheet_host.clone(),
                 self.compile_alert_host.clone(),
@@ -97,22 +98,6 @@ impl Controller {
         }
         Some(library.into_any_element())
     }
-
-    /// Poster rendering requires the macOS render-cache worker, which is
-    /// outside this closure. No poster write is claimed.
-    pub(crate) fn write_poster(&mut self, _cx: &mut Context<Self>) {}
-
-    /// Settled-frame capture is not exposed by the neutral Linux runtime yet,
-    /// so there is no last-frame write to wait for.
-    pub(crate) fn keep_last_frame(
-        &mut self,
-        _deadline: Option<std::time::Duration>,
-        _cx: &mut Context<Self>,
-    ) -> Option<async_channel::Receiver<()>> {
-        None
-    }
-
-    pub(crate) fn keep_or_watch_last_frame(&mut self, _cx: &mut Context<Self>) {}
 
     /// Back to the project behind Home; a window without one keeps Home.
     pub(crate) fn hide_home(&mut self, cx: &mut Context<Self>) {

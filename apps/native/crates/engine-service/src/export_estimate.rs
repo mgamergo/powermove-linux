@@ -1,5 +1,7 @@
 //! Explicit, idle-worker Studio calibration. No document edits or UI policy.
-use crate::{Shared, Stamp, Viewer, render, studio};
+#[cfg(target_os = "macos")]
+use crate::{Shared, Stamp, Viewer};
+use crate::{render, studio};
 use pm_protocol::common::{Size, Ticks};
 #[cfg(feature = "kernel")]
 use pm_studio3d_engine::service::calibration::{DenoiseModel, DenoiseProbe, Measurement, Probe};
@@ -86,6 +88,7 @@ pub struct ExportEstimate {
     pub warnings: Vec<String>,
     pub excludes: Vec<String>,
 }
+#[cfg(target_os = "macos")]
 pub(crate) struct Pending {
     stamp: Stamp,
     content: u64,
@@ -99,6 +102,7 @@ pub(crate) struct Pending {
     #[cfg(feature = "kernel")]
     calibration: Option<Calibration>,
 }
+#[cfg(target_os = "macos")]
 impl Pending {
     pub(crate) fn runnable(&self) -> bool {
         #[cfg(feature = "kernel")]
@@ -111,6 +115,7 @@ impl Pending {
         }
     }
 }
+#[cfg(target_os = "macos")]
 impl Viewer {
     /// Measure the composition's shot camera at a bounded resolution when the
     /// worker is idle. Poll `status().export_estimate` or await this receiver
@@ -192,6 +197,7 @@ impl Viewer {
         Ok(receive)
     }
 }
+#[cfg(target_os = "macos")]
 impl Viewer {
     /// Drops this viewer's 3D estimate, queued or measuring: an export that
     /// starts needs the GPU it would measure, and the sheet shows the
@@ -402,7 +408,7 @@ pub(crate) struct Calibration {
 }
 #[cfg(feature = "kernel")]
 impl Calibration {
-    fn runnable(&self) -> bool {
+    pub(crate) fn runnable(&self) -> bool {
         self.service.is_some()
             || self.initialized.load(Ordering::Acquire)
             || (self.initializing.is_none() && !self.factory_busy.load(Ordering::Acquire))
@@ -482,7 +488,7 @@ impl Calibration {
         })
     }
     /// Exactly one bounded render; the main loop services input before the next.
-    fn advance(
+    pub(crate) fn advance(
         &mut self,
         cancel: &AtomicU64,
         epoch: u64,
@@ -678,6 +684,7 @@ impl Calibration {
         }))
     }
 }
+#[cfg(target_os = "macos")]
 pub(crate) fn cancel(view: &mut crate::View, reason: &str) {
     view.export_estimate_cancel.fetch_add(1, Ordering::Relaxed);
     if let Some(p) = view.export_estimate.take() {
@@ -686,6 +693,7 @@ pub(crate) fn cancel(view: &mut crate::View, reason: &str) {
     view.status.export_estimate = ExportEstimateState::Idle;
     view.export_estimate_stamp = None;
 }
+#[cfg(target_os = "macos")]
 fn abandon(shared: &Shared, id: u64, p: &Pending, reason: &str) {
     let mut state = shared.state.lock().unwrap();
     if let Some(v) = state.views.get_mut(&id) {
@@ -698,6 +706,7 @@ fn abandon(shared: &Shared, id: u64, p: &Pending, reason: &str) {
     }
     let _ = p.reply.try_send(Err(reason.into()));
 }
+#[cfg(target_os = "macos")]
 pub(crate) fn run_one(engine: &mut render::Engine, shared: &Arc<Shared>) {
     let work = {
         let mut state = shared.state.lock().unwrap();
@@ -891,6 +900,7 @@ mod tests {
         assert_eq!(receive.try_recv(), Ok(()));
     }
     #[cfg(feature = "kernel")]
+    #[cfg(target_os = "macos")]
     #[test]
     fn viewer_requests_coalesce_and_changed_frames_cancel_without_calibrating() {
         use crate::{EngineService, Output, Quality, ViewerConfig};

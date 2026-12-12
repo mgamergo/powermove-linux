@@ -648,6 +648,14 @@ struct Inner {
     wake: Mutex<Option<mpsc::Sender<()>>>,
 }
 
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if self.state.get_mut().is_ok_and(|state| !state.watched.is_empty()) {
+            pm_engine_service::sequence_watch::global().track(&format!("pro media {:p}", self), []);
+        }
+    }
+}
+
 pub struct ProMedia {
     inner: Arc<Inner>,
     pub event_receiver: async_channel::Receiver<Event>,
@@ -692,7 +700,7 @@ pub(crate) fn linux_settings_fact(media: &ProMedia) -> serde_json::Value {
         .filter(|row| LINUX_ROWS.contains(&row.0))
         .map(row)
         .collect();
-    let paused = crate::linux::render_cache::background_paused_note();
+    let paused = crate::render_frames::background_paused_note();
     rows.extend(prefs.playback_rows().into_iter().map(|r| {
         let switch = r.0 == "media.backgroundRender";
         let mut r = row(r);
@@ -1967,7 +1975,11 @@ impl Inner {
     fn identify(self: &Arc<Self>, project: &str, originals: &[(String, PathBuf)], all: bool) {
         let inner = self;
         let project = project.to_owned();
-        inner.watch(&project, originals, all);
+        // A partial re-identification came from the watch itself. It can
+        // land after the project closes and must never re-register a file.
+        if all {
+            inner.watch(&project, originals);
+        }
         let mut originals = originals.to_vec();
         if !inner.baseline.load(Ordering::Acquire) {
             let state = inner.state.lock().unwrap();
@@ -2120,13 +2132,11 @@ impl Inner {
     /// Follows `project`'s originals with the sequence watch: when a
     /// sequence's files change, its renditions are withdrawn and it is
     /// identified again ([`Inner::sequences_changed`]).
-    fn watch(self: &Arc<Self>, project: &str, originals: &[(String, PathBuf)], all: bool) {
+    fn watch(self: &Arc<Self>, project: &str, originals: &[(String, PathBuf)]) {
         let files: Vec<PathBuf> = {
             let mut state = self.state.lock().unwrap();
-            if all {
-                for owners in state.watched.values_mut() {
-                    owners.retain(|(p, _)| p != project);
-                }
+            for owners in state.watched.values_mut() {
+                owners.retain(|(p, _)| p != project);
             }
             for (asset, path) in originals {
                 state
@@ -2366,6 +2376,13 @@ impl ProMedia {
     pub fn identify(&self, project: String, originals: Vec<(String, PathBuf)>) {
         self.inner
             .io(move |inner| inner.identify(&project, &originals, true));
+    }
+
+    /// Retire in the same queue as identify so pending catalog changes
+    /// cannot restore this project's watches after close.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn unwatch(&self, project: String) {
+        self.inner.io(move |inner| inner.watch(&project, &[]));
     }
 
     /// Adds `project`'s renditions to `media` from memory: proxies (an
@@ -2743,7 +2760,7 @@ pub(crate) fn cold_playback_bench() -> anyhow::Result<()> {
     cold_playback_bench::run()
 }
 
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 impl crate::session::Controller {
     /// Linux has no per-folder privacy grants that keep originals out, so no
     /// folder is ever waiting.
@@ -2752,14 +2769,7 @@ impl crate::session::Controller {
     }
 }
 
-#[cfg(target_os = "macos")]
 impl crate::session::Controller {
-    /// Settings › Media, as this Mac keeps it.
-    pub(crate) fn pro_media_preferences(&self) -> Preferences {
-        self.pro_media.preferences()
-    }
-
-    /// The open project's asset ids.
     /// Project files that can't be played from here (the Project panel's
     /// Missing), for the status line.
     pub(crate) fn offline_count(&self) -> usize {
@@ -2786,6 +2796,16 @@ impl crate::session::Controller {
         self.builtins.show_missing = true;
         self.update_builtins(cx);
     }
+}
+
+#[cfg(target_os = "macos")]
+impl crate::session::Controller {
+    /// Settings › Media, as this Mac keeps it.
+    pub(crate) fn pro_media_preferences(&self) -> Preferences {
+        self.pro_media.preferences()
+    }
+
+    /// The open project's asset ids.
     pub(crate) fn project_assets(&self) -> Vec<String> {
         self.published
             .as_ref()

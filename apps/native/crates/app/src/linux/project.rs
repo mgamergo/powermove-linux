@@ -1,10 +1,9 @@
 use anyhow::{Context, Result, bail};
 use pm_kernel::{
-    Call, Caller, Command, KernelHandle, LayerCommand, MediaAdmission, MediaBinding, Published,
+    Call, Caller, Command, KernelHandle, LayerCommand, Published,
     Request, WriteBody,
     commands::layers::AddLayer,
     locks::OpenDecision,
-    media_archive::Archive,
     persistence::DiskFormat,
     session::{CloseExpectation, SessionHandle, SessionSource, ShellCall, ShellReply},
 };
@@ -12,7 +11,7 @@ use pm_model::{Map, Value};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, OnceLock, atomic::AtomicBool},
+    sync::{Arc, Condvar, Mutex, OnceLock},
 };
 
 pub fn resolve(override_profile: Option<PathBuf>) -> Result<PathBuf> {
@@ -543,103 +542,6 @@ pub fn add_layer(
         time,
     }));
     (id, command.into())
-}
-
-pub fn import(
-    profile: &Path,
-    published: &Published,
-    path: &Path,
-    time: f64,
-    index: Option<usize>,
-) -> Result<(String, Request)> {
-    let name = path
-        .file_name()
-        .context("Choose a media file")?
-        .to_string_lossy();
-    let extension = path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .context("The media file has no extension")?
-        .to_ascii_lowercase();
-    let still = matches!(
-        extension.as_str(),
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tif" | "tiff"
-    );
-    let mime_prefix = if still { "image" } else { "application" };
-    let mime = if still {
-        format!("{mime_prefix}/{extension}")
-    } else {
-        "application/octet-stream".into()
-    };
-    let original = Archive::open(profile)?.retain_path(path, &mime, &AtomicBool::new(false))?;
-    let probe = pm_media::probe::probe(&original.path())?.probe;
-    let kind = if still && probe.video.is_some() {
-        "image"
-    } else if probe.video.is_some() {
-        "video"
-    } else if probe.audio_stream.is_some() {
-        "audio"
-    } else {
-        bail!("Choose a supported image, video or audio file");
-    };
-    let duration = if still {
-        None
-    } else {
-        probe.duration().filter(|duration| *duration > 0.)
-    };
-    let width = probe.video.as_ref().map_or(0, |video| video.width);
-    let height = probe.video.as_ref().map_or(0, |video| video.height);
-    let id = pm_kernel::new_id("A");
-    let asset = pm_model::json::parse(
-        &serde_json::json!({
-            "id": id, "name": name, "kind": kind, "ext": extension, "type": mime,
-            "w": width, "h": height, "dur": duration.unwrap_or(0.),
-            "size": probe.size, "fingerprint": probe.sampled_fingerprint,
-            "hasAudio": probe.audio_stream.is_some(), "originalVersion": original.version()
-        })
-        .to_string(),
-    )?;
-    let mut project = published.snapshot.root().context("No project")?.to_value();
-    let Value::Object(root) = &mut project else {
-        bail!("Invalid project");
-    };
-    let mut assets = root
-        .get("assets")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    assets.insert(id.as_str(), asset);
-    root.insert("assets", Value::Object(assets));
-    let mut content = Map::new();
-    content.insert("asset", Value::from(id.as_str()));
-    if width > 0 && height > 0 {
-        content.insert("w", Value::Number(width.into()));
-        content.insert("h", Value::Number(height.into()));
-    }
-    if kind == "video" {
-        content.insert("embeddedAudio", Value::Bool(probe.audio_stream.is_some()));
-    }
-    let (layer, mut place) = add_layer(kind, Some(name.into_owned()), time, duration, content);
-    if let Command::Layer(LayerCommand::Add(layer)) = &mut place {
-        layer.index = index;
-    }
-    let request = Request::new(
-        Caller::native(),
-        Call::AdmitMedia(MediaAdmission {
-            expected_revision: published.revision(),
-            project,
-            label: "Import Media".into(),
-            bindings: vec![MediaBinding {
-                asset: id,
-                expected: None,
-                original,
-                previous: None,
-            }],
-            place: vec![place],
-        }),
-    )
-    .with_document(published.snapshot.doc_id);
-    Ok((layer, request))
 }
 
 #[cfg(test)]

@@ -168,7 +168,7 @@ pub(crate) trait NotesPanelController: Sized + 'static {
 
 #[cfg(any(
     target_os = "macos",
-    all(target_os = "linux", feature = "linux-compile-shell")
+    target_os = "linux"
 ))]
 impl NotesPanelController for crate::session::Controller {
     fn notes_kernel(&self) -> KernelHandle {

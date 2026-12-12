@@ -1005,6 +1005,7 @@ mod tests {
             "comps":{},"assets":{},"markers":[],"work":[0,1],"params":{}}"##,
         )
         .unwrap();
+        let project = Arc::new(pm_kernel::detached_publication("P", root.clone()));
         let snapshot = pm_engine_service::Snapshot {
             extension_bundle: Default::default(),
             doc_id: 1,
@@ -1086,6 +1087,18 @@ mod tests {
                     .as_str()
                     .is_some_and(|data| data.starts_with("data:image/png;base64,iVBORw")))
         );
+        // Home's separate viewer uses this host without disturbing the editor.
+        let profile = tempfile::tempdir().unwrap();
+        let poster = crate::poster::render_for_test(&host, profile.path(), project, Arc::default())
+            .unwrap();
+        let (width, height, pixels) = crate::region_attach::decode_png(&poster).unwrap();
+        assert_eq!((width, height), (640, 640));
+        let center = ((height / 2 * width + width / 2) * 4) as usize;
+        assert_eq!(&pixels[center..center + 4], &[255, 0, 0, 255]);
+        let (file, mark) = crate::poster::files(&profile.path().join("caches/thumbnails"), "P");
+        assert_eq!(std::fs::read(file).unwrap(), poster);
+        assert_eq!(crate::poster::blank(&mark), Some(false));
+        assert_eq!(runtime.status().time, pm_protocol::common::Ticks::ZERO);
         std::thread::sleep(Duration::from_secs(2));
     }
 

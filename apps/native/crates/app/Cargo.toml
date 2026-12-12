@@ -8,10 +8,8 @@ publish = false
 name = "powermove-native"
 path = "src/main.rs"
 [features]
-default = ["linux-compile-shell"]
-# The converged Linux controller closure. It is the shipping Linux shell; the
-# feature remains named for the internal convergence lanes and their invocations.
-linux-compile-shell = ["pm-telemetry"]
+# Kept for existing build scripts. Linux always uses the desktop controller.
+linux-compile-shell = []
 # Product telemetry (PostHog); the release/dist build turns it on.
 telemetry = ["pm-telemetry/telemetry"]
 # The owner's Aero trial (Sandbox builds only; shipping builds never set it): turns on the
@@ -30,6 +28,7 @@ dev-cloud-origin = [
 ]
 
 [dependencies]
+pm-native-migrate = { path = "../migrate" }
 pm-paths = { path = "../../../../engine/crates/pm-paths" }
 pm-surface = { path = "../surface" }
 pm-builtins = { path = "../builtins" }
@@ -66,7 +65,8 @@ pm-panel-studio3d = { path = "../panel-studio3d" }
 pm-scene3d = { path = "../scene3d" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-pm-telemetry = { path = "../telemetry", optional = true }
+rustix = { version = "1", features = ["fs"] }
+pm-telemetry = { path = "../telemetry" }
 libc = "0.2"
 base64 = "0.22"
 sha2 = "0.10"
@@ -124,7 +124,6 @@ pm-promedia = { path = "../promedia" }
 pm-proxy = { path = "../../../../engine/crates/pm-proxy" }
 gpui_macos = { package = "gpui_ce_macos", path = "../../vendor/gpui-ce/crates/gpui_macos", features = ["frame-capture"] }
 pm-panel-media = { path = "../panel-media" }
-pm-native-migrate = { path = "../migrate" }
 pm-services = { path = "../services" }
 pm-transcribe = { path = "../transcribe" }
 pm-panel-agentpanel = { path = "../panel-agentpanel" }

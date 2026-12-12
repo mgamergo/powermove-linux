@@ -3811,7 +3811,10 @@ mod tests {
             if !Arc::ptr_eq(&bars, &last) {
                 (last, heard) = (bars.clone(), Instant::now());
             }
-            assert!(heard.elapsed() < Duration::from_secs(30), "{bars:?}");
+            // A fresh software Vulkan device can spend over 30 seconds compiling
+            // the first media pipeline before its fill child reports progress.
+            let limit = if cfg!(target_os = "linux") && bars.running { 90 } else { 30 };
+            assert!(heard.elapsed() < Duration::from_secs(limit), "{bars:?}");
             std::thread::sleep(Duration::from_millis(5));
         }
     }

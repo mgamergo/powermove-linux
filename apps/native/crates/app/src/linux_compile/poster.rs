@@ -1,77 +1,336 @@
-//! Poster/last-frame state in the Linux compile closure. Storage layout is the
-//! product layout; engine-backed poster generation remains outside the closure.
-use std::path::{Path, PathBuf};
+//! Linux poster work runs on the background executor. One isolated viewer
+//! serves all sampled times for a card, without seeking the editor's viewer.
+use super::*;
+use crate::{session::Controller, surfaces::library::model::Row};
+use gpui::{Context, Image, ImageFormat};
+use pm_engine_service::{
+    policy::Output,
+    resources::{ResourceFeed, ResourceSnapshot},
+    runtime::{EngineHost, SettledFrame, SettledFrameRequest, ViewerRequest, ViewerRuntime},
+};
+use pm_protocol::common::{TICKS_PER_SECOND, Ticks};
+use std::time::{Duration, Instant};
 
-#[derive(Default)]
-pub struct StillWatch {
-    pub shown: Option<((u64, i64), std::time::Instant)>,
-    pub watching: bool,
-    pub writing: bool,
-    pub stored: Option<std::time::Instant>,
+pub(crate) struct FrameRequest {
+    pub time: f64,
+    pub width: u32,
+    pub height: u32,
 }
+pub(crate) type FrameRenderer = Arc<dyn Fn(&FrameRequest) -> Result<Vec<u8>, String> + Send + Sync>;
 
-impl StillWatch {
-    pub(crate) fn saw(&mut self, revision: u64, time: i64, now: std::time::Instant) -> bool {
-        let shown = (revision, time);
-        if self.shown.is_some_and(|(was, _)| was == shown) {
-            return false;
+// A second Home window and the editor's save callback share the same cache
+// and GPU. Keep at most one poster viewer alive across them.
+static POSTERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn encode(mut frame: SettledFrame) -> Result<Vec<u8>, String> {
+    frame.validate().map_err(|e| e.to_string())?;
+    for rgba in frame.pixels.chunks_exact_mut(4) {
+        let alpha = u32::from(rgba[3]);
+        if alpha != 0 && alpha != 255 {
+            for c in &mut rgba[..3] {
+                *c = ((u32::from(*c) * 255 + alpha / 2) / alpha).min(255) as u8;
+            }
         }
-        self.shown = Some((shown, now));
-        !std::mem::replace(&mut self.watching, true)
     }
-
-    pub(crate) fn held(&self, now: std::time::Instant) -> std::time::Duration {
-        self.shown.map_or(Default::default(), |(_, at)| now - at)
-    }
+    crate::region_attach::encode_png(frame.size[0], frame.size[1], &frame.pixels)
 }
 
-fn stem(id: &str) -> String {
-    id.chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect()
+fn capture(
+    viewer: &dyn ViewerRuntime,
+    time: Ticks,
+    size: [u32; 2],
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    let frame = viewer
+        .capture_settled_frame(SettledFrameRequest {
+            time,
+            size,
+            timeout,
+        })
+        .map_err(|e| e.to_string())?;
+    encode(frame)
 }
 
-fn files(dir: &Path, id: &str) -> (PathBuf, PathBuf) {
-    let stem = stem(id);
-    (
-        dir.join(format!("{stem}.png")),
-        dir.join(format!("{stem}.stamp")),
+pub(crate) fn render(
+    engine: &dyn EngineHost,
+    profile: &Path,
+    p: Arc<pm_kernel::Published>,
+    resources: Arc<ResourceSnapshot>,
+) -> Option<Vec<u8>> {
+    if p.dirty || p.fault.is_some() {
+        return None;
+    }
+    let id = p.project.clone();
+    let dir = profile.join("caches/thumbnails");
+    let taken = now_ms();
+    let (size, duration) = frame_of(&p);
+    let media = crate::media::for_session(
+        &p.snapshot,
+        &p.media,
+        p.path.as_deref(),
+        &crate::media::cache_root(profile),
     )
+    .ok()?;
+    if !media.failed.is_empty() || !media.cloud.is_empty() {
+        return None;
+    }
+    let feed = ResourceFeed::new(resources);
+    let request = ViewerRequest {
+        composition: p.snapshot.render_comp(),
+        snapshot: p.snapshot.clone(),
+        media: media.catalog,
+        output: Output {
+            width: WIDTH,
+            height: ((WIDTH as f64 * size.1 as f64 / size.0 as f64).round() as u32)
+                .clamp(90, 2 * WIDTH),
+            display: 60,
+            headroom: 1.,
+            crop: None,
+        },
+        surface: None,
+        rate: crate::session::published_rate(&p),
+        end: None,
+        audio: false,
+    };
+    let (_, viewer) = engine.open_viewer_fed(request, feed).ok()?;
+    let reader = viewer.clone();
+    let start = Instant::now();
+    let renderer: FrameRenderer = Arc::new(move |r| {
+        let time =
+            Ticks::new((r.time * TICKS_PER_SECOND as f64).round() as i64).unwrap_or(Ticks::ZERO);
+        let timeout = Duration::from_secs(5)
+            .checked_sub(start.elapsed())
+            .ok_or("poster timeout")?;
+        capture(reader.as_ref(), time, [r.width, r.height], timeout)
+    });
+    let png = viewer
+        .capabilities()
+        .settled_frame_capture
+        .then(|| write(&renderer, Some(p), &dir, &id, taken, size, duration))
+        .flatten();
+    let _ = viewer.retire();
+    png
 }
 
-fn last_frame_files(profile: &Path, id: &str) -> (PathBuf, PathBuf) {
-    files(&profile.join("caches").join("last-frames"), id)
+fn embedded(source: &str) -> Option<Image> {
+    use base64::Engine as _;
+    let (kind, data) = source.strip_prefix("data:image/")?.split_once(";base64,")?;
+    let format = match kind {
+        "jpeg" | "jpg" => ImageFormat::Jpeg,
+        "png" => ImageFormat::Png,
+        "webp" => ImageFormat::Webp,
+        _ => return None,
+    };
+    Some(Image::from_bytes(
+        format,
+        base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .ok()?,
+    ))
 }
 
-pub(crate) fn opening_poster(profile: &Path, id: &str) -> Option<PathBuf> {
-    [
-        last_frame_files(profile, id).0,
-        files(&profile.join("caches").join("thumbnails"), id).0,
-    ]
-    .into_iter()
-    .find(|poster| poster.is_file())
+fn cached(dir: &Path, id: &str, modified: i64) -> Option<Vec<u8>> {
+    let (file, mark) = files(dir, id);
+    if stamp(&mark)?.0 < modified || missing_file(dir, id).exists() {
+        return None;
+    }
+    let png = std::fs::read(file).ok()?;
+    crate::region_attach::decode_png(&png).ok()?;
+    Some(png)
 }
 
-pub(crate) fn decode(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
-    let file = std::fs::File::open(path).ok()?;
-    let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = decoder.read_info().ok()?;
-    let mut data = vec![0; reader.output_buffer_size()?];
-    let info = reader.next_frame(&mut data).ok()?;
-    data.truncate(info.buffer_size());
-    Some((info.width, info.height, data))
+pub(crate) fn thumbnail(
+    engine: &dyn EngineHost,
+    kernel: &pm_kernel::KernelHandle,
+    profile: &Path,
+    row: &Row,
+) -> Option<Arc<Image>> {
+    if let Some(image) = row
+        .summary
+        .as_ref()
+        .and_then(|s| s.thumbnail.as_deref())
+        .and_then(embedded)
+    {
+        return Some(Arc::new(image));
+    }
+    let _guard = POSTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = profile.join("caches/thumbnails");
+    let png = cached(&dir, &row.id, row.modified_ms.unwrap_or_default()).or_else(|| {
+        if row.trashed {
+            return None;
+        }
+        let p = if let Some(live) = kernel.published(&row.id).filter(|p| !p.dirty) {
+            live
+        } else if let Some(path) = &row.file {
+            let opened = pm_kernel::project_io::open_project(path, Default::default()).ok()?;
+            let mut p = pm_kernel::detached_publication(&row.id, opened.document.to_value()?);
+            p.media = opened.file.media;
+            p.path = opened.file.path;
+            Arc::new(p)
+        } else {
+            let stored = pm_kernel::LibraryStore::open(profile)
+                .load(&row.id)
+                .ok()??;
+            Arc::new(pm_kernel::detached_publication(&row.id, stored.project))
+        };
+        render(engine, profile, p, Arc::default())
+    })?;
+    Some(Arc::new(Image::from_bytes(ImageFormat::Png, png)))
 }
 
-pub(crate) fn forget_last_frame(profile: &Path, id: &str) {
-    let (image, stamp) = last_frame_files(profile, id);
-    let _ = std::fs::remove_file(image);
-    let _ = std::fs::remove_file(stamp);
+impl Controller {
+    pub(crate) fn write_poster(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else { return };
+        let Some(p) = self.kernel.published(&session.project).filter(|p| !p.dirty) else {
+            return;
+        };
+        if self
+            .viewer
+            .as_ref()
+            .is_some_and(|viewer| !viewer.capabilities().settled_frame_capture)
+        {
+            return;
+        }
+        let resources = self.resource_feed.current();
+        let project = p.project.clone();
+        let revision = (project.clone(), p.revision());
+        if self
+            .poster_revision
+            .as_ref()
+            .is_some_and(|(prior, _)| prior == &revision)
+        {
+            return;
+        }
+        self.poster_revision = Some((revision.clone(), Instant::now()));
+        let (engine, profile, kernel) = (
+            self.engine.clone(),
+            self.profile.clone(),
+            self.kernel.clone(),
+        );
+        cx.spawn(async move |this, cx| {
+            let written = cx
+                .background_executor()
+                .spawn(async move {
+                    let _guard = POSTERS.lock().unwrap_or_else(|e| e.into_inner());
+                    if !kernel.published(&p.project).is_some_and(|current| {
+                        current.snapshot.doc_id == p.snapshot.doc_id
+                            && current.revision() == p.revision()
+                    }) {
+                        return false;
+                    }
+                    render(engine.as_ref(), &profile, p, resources).is_some()
+                })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                if written {
+                    if let Some(home) = &v.library {
+                        home.update(cx, |home, cx| home.poster_written(&project, cx));
+                    }
+                } else if v
+                    .poster_revision
+                    .as_ref()
+                    .is_some_and(|(prior, _)| prior == &revision)
+                {
+                    v.poster_revision = None;
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn keep_last_frame(
+        &mut self,
+        deadline: Option<Duration>,
+        cx: &mut Context<Self>,
+    ) -> Option<async_channel::Receiver<()>> {
+        if self.settling.is_some()
+            || self.awaiting_extension_effects()
+            || self.last_frame_watch.writing
+        {
+            return None;
+        }
+        let viewer = self
+            .viewer
+            .clone()
+            .filter(|v| v.capabilities().settled_frame_capture)?;
+        let p = self.kernel.published(&self.session.as_ref()?.project)?;
+        if p.dirty {
+            return None;
+        }
+        let time = viewer.status().time;
+        let (size, _) = frame_of(&p);
+        let size = crate::region_attach::composition_capture_size([size.0 as f64, size.1 as f64])?;
+        let mark = last_frame_mark_for(
+            p.revision(),
+            time.get() as f64 / TICKS_PER_SECOND as f64,
+            false,
+        );
+        let (profile, kernel) = (self.profile.clone(), self.kernel.clone());
+        let (tx, rx) = async_channel::bounded(1);
+        self.last_frame_watch.writing = true;
+        cx.spawn(async move |this, cx| {
+            let stored = cx
+                .background_executor()
+                .spawn(async move {
+                    if last_frame_current(&profile, &p.project, &mark) {
+                        return true;
+                    }
+                    let Ok(png) = capture(
+                        viewer.as_ref(),
+                        time,
+                        size,
+                        deadline.unwrap_or(Duration::from_secs(4)),
+                    ) else {
+                        return false;
+                    };
+                    kernel.published(&p.project).is_some_and(|current| {
+                        !current.dirty
+                            && current.snapshot.doc_id == p.snapshot.doc_id
+                            && current.revision() == p.revision()
+                    }) && store_last_png(&profile, &p.project, &mark, &png)
+                })
+                .await;
+            let _ = tx.try_send(());
+            let _ = this.update(cx, |v, _| {
+                v.last_frame_watch.writing = false;
+                if stored {
+                    v.last_frame_watch.stored = Some(Instant::now());
+                }
+            });
+        })
+        .detach();
+        Some(rx)
+    }
+
+    pub(crate) fn keep_or_watch_last_frame(&mut self, cx: &mut Context<Self>) {
+        self.keep_last_frame(None, cx);
+    }
 }
 
-pub(crate) fn forget_all(profile: &Path, id: &str) {
-    let (image, stamp) = files(&profile.join("caches").join("thumbnails"), id);
-    let _ = std::fs::remove_file(image);
-    let _ = std::fs::remove_file(stamp);
-    forget_last_frame(profile, id);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux_poster_readback_is_straight_alpha_and_respects_cache_age() {
+        let png = encode(SettledFrame {
+            time: Ticks::ZERO,
+            size: [1, 1],
+            format: pm_engine_service::runtime::SettledPixelFormat::Srgb8RgbaPremultiplied,
+            pixels: vec![64, 32, 0, 128],
+        })
+        .unwrap();
+        assert_eq!(
+            crate::region_attach::decode_png(&png).unwrap().2,
+            [128, 64, 0, 128]
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let (file, mark) = files(dir.path(), "P");
+        std::fs::write(file, &png).unwrap();
+        std::fs::write(mark, format!("42\n0\n{}\nlayers", identity())).unwrap();
+        assert_eq!(cached(dir.path(), "P", 42), Some(png));
+        assert!(cached(dir.path(), "P", 43).is_none());
+        std::fs::write(missing_file(dir.path(), "P"), "").unwrap();
+        assert!(cached(dir.path(), "P", 42).is_none());
+    }
 }

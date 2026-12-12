@@ -352,7 +352,7 @@ pub(crate) trait TakesPanelController: Sized + 'static {
 
 #[cfg(any(
     target_os = "macos",
-    all(target_os = "linux", feature = "linux-compile-shell")
+    target_os = "linux"
 ))]
 impl TakesPanelController for crate::session::Controller {
     fn takes_kernel(&self) -> KernelHandle {

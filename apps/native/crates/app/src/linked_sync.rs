@@ -1,4 +1,4 @@
-//! One cancellable worker per open document. FSEvents callbacks only enqueue.
+//! One cancellable worker per open document. Filesystem notifications are coalesced off the UI thread.
 use pm_builtins::linked_folders::{self as linked, Tree};
 use std::{
     collections::BTreeMap,
@@ -68,14 +68,18 @@ impl Sync {
             }
             if !roots.is_empty() {
                 std::thread::spawn(move || {
+                    #[cfg(target_os = "macos")]
                     let (tx, rx) = std::sync::mpsc::channel();
+                    #[cfg(target_os = "macos")]
                     let paths: Vec<_> = roots.iter().map(|(_, p)| p.clone()).collect();
+                    #[cfg(target_os = "macos")]
                     let attach = || {
                         let tx = tx.clone();
                         linked::watch::Watch::new(&paths, 0.3, move |events| {
                             let _ = tx.send(events);
                         })
                     };
+                    #[cfg(target_os = "macos")]
                     let mut watcher = attach();
                     let handles: BTreeMap<_, _> = roots
                         .iter()
@@ -85,7 +89,7 @@ impl Sync {
                         .collect();
                     let mut trees: BTreeMap<String, Tree> = BTreeMap::new();
                     let mut reported = std::collections::BTreeSet::new();
-                    let mut events: Option<Vec<linked::watch::Event>> = None;
+                    let mut events: Option<Vec<(std::path::PathBuf, u32)>> = None;
                     loop {
                         if cancel.load(Ordering::Acquire) {
                             break;
@@ -97,10 +101,16 @@ impl Sync {
                         }
                         changed.fetch_add(1, Ordering::Release);
                         runtime.update_folder_sync(states);
+                        #[cfg(target_os = "macos")]
                         if watcher.is_none() {
                             watcher = attach();
                         }
+                        #[cfg(target_os = "macos")]
                         let mut retry = watcher.is_none();
+                        #[cfg(target_os = "linux")]
+                        let mut retry = false;
+                        #[cfg(target_os = "linux")]
+                        let mut watch = LinuxWatch::new();
                         let mut states = BTreeMap::new();
                         for (id, original_path) in &roots {
                             let relocated = handles
@@ -108,6 +118,12 @@ impl Sync {
                                 .and_then(directory_path)
                                 .filter(|p| p.is_dir());
                             let path = relocated.as_ref().unwrap_or(original_path);
+                            #[cfg(target_os = "linux")]
+                            if let Some(previous) = trees.get(id) {
+                                for directory in previous.dirs.keys() {
+                                    watch.add(directory);
+                                }
+                            }
                             let tree = match (&events, trees.get_mut(id)) {
                                 (Some(events), Some(tree)) if tree.root == *path => {
                                     match linked::dirty_dirs(path, events) {
@@ -123,6 +139,12 @@ impl Sync {
                             let found = tree.as_ref().is_some_and(|t| t.dirs.contains_key(path));
                             let mut busy = false;
                             if let Some(tree) = tree {
+                                #[cfg(target_os = "linux")]
+                                for directory in tree.dirs.keys() {
+                                    // Files created between scanning and adding a new watch
+                                    // are picked up by the follow-up scan.
+                                    retry |= watch.add(directory);
+                                }
                                 match runtime.sync_linked(document, id, &tree, &cancel) {
                                     Ok(done) => {
                                         for (file, error) in done.failed {
@@ -156,26 +178,39 @@ impl Sync {
                         }
                         changed.fetch_add(1, Ordering::Release);
                         runtime.update_folder_sync(states);
-                        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-                        let first = loop {
-                            if cancel.load(Ordering::Acquire) {
+                        #[cfg(target_os = "linux")]
+                        {
+                            if !watch.wait(&cancel, retry) {
                                 return;
                             }
-                            if retry && std::time::Instant::now() >= deadline {
-                                break vec![(std::path::PathBuf::new(), linked::watch::MUST_SCAN)];
-                            }
-                            if let Ok(e) = rx.recv_timeout(Duration::from_millis(100)) {
-                                break e;
-                            }
-                        };
-                        let mut batch = first;
-                        while let Ok(e) = rx.recv_timeout(Duration::from_millis(300)) {
-                            batch.extend(e);
-                            if cancel.load(Ordering::Acquire) {
-                                return;
-                            }
+                            events = None;
                         }
-                        events = Some(batch);
+                        #[cfg(target_os = "macos")]
+                        {
+                            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                            let first = loop {
+                                if cancel.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                if retry && std::time::Instant::now() >= deadline {
+                                    break vec![(
+                                        std::path::PathBuf::new(),
+                                        linked::watch::MUST_SCAN,
+                                    )];
+                                }
+                                if let Ok(e) = rx.recv_timeout(Duration::from_millis(100)) {
+                                    break e;
+                                }
+                            };
+                            let mut batch = first;
+                            while let Ok(e) = rx.recv_timeout(Duration::from_millis(300)) {
+                                batch.extend(e);
+                                if cancel.load(Ordering::Acquire) {
+                                    return;
+                                }
+                            }
+                            events = Some(batch);
+                        }
                     }
                 });
             }
@@ -187,6 +222,75 @@ impl Sync {
     }
 }
 
+#[cfg(target_os = "linux")]
+struct LinuxWatch {
+    fd: Option<std::os::fd::OwnedFd>,
+    dirs: std::collections::BTreeSet<std::path::PathBuf>,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxWatch {
+    fn new() -> Self {
+        use rustix::fs::inotify::{CreateFlags, init};
+        Self {
+            fd: init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).ok(),
+            dirs: Default::default(),
+        }
+    }
+
+    fn add(&mut self, dir: &std::path::Path) -> bool {
+        use rustix::fs::inotify::{WatchFlags as F, add_watch};
+        let Some(fd) = &self.fd else { return false };
+        if !self.dirs.insert(dir.to_owned()) {
+            return false;
+        }
+        let flags = F::ONLYDIR
+            | F::DONT_FOLLOW
+            | F::CLOSE_WRITE
+            | F::MOVE
+            | F::MOVE_SELF
+            | F::CREATE
+            | F::DELETE
+            | F::DELETE_SELF
+            | F::ATTRIB;
+        if add_watch(fd, dir, flags).is_err() {
+            // Missing directories and exhausted inotify quotas use bounded polling.
+            self.fd = None;
+        }
+        true
+    }
+
+    fn wait(self, cancel: &AtomicBool, retry: bool) -> bool {
+        use rustix::fs::inotify::Reader;
+        let start = std::time::Instant::now();
+        let mut buf = [std::mem::MaybeUninit::uninit(); 4096];
+        let mut reader = self.fd.map(|fd| Reader::new(fd, &mut buf));
+        while !cancel.load(Ordering::Acquire) {
+            if (retry || reader.is_none()) && start.elapsed() >= Duration::from_secs(2) {
+                return true;
+            }
+            if let Some(reader) = &mut reader {
+                match reader.next() {
+                    Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => (),
+                    _ => {
+                        std::thread::sleep(Duration::from_millis(300));
+                        return !cancel.load(Ordering::Acquire);
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn directory_path(file: &std::fs::File) -> Option<std::path::PathBuf> {
+    use std::os::fd::AsRawFd;
+    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
+}
+
+#[cfg(target_os = "macos")]
 /// An open directory descriptor follows Finder renames and moves on its volume.
 fn directory_path(file: &std::fs::File) -> Option<std::path::PathBuf> {
     use std::os::fd::AsRawFd;
@@ -203,7 +307,22 @@ fn directory_path(file: &std::fs::File) -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn directory_handle_follows_a_finder_move() {
+    #[cfg(target_os = "linux")]
+    fn linux_watch_sees_a_new_file_and_honours_cancellation() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let mut watch = LinuxWatch::new();
+        assert!(watch.add(dir.path()));
+        assert!(!watch.add(dir.path()));
+        std::fs::write(dir.path().join("still.png"), [1, 2]).unwrap();
+        let start = std::time::Instant::now();
+        assert!(watch.wait(&AtomicBool::new(false), true));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(!LinuxWatch::new().wait(&AtomicBool::new(true), false));
+    }
+
+    #[test]
+    fn directory_handle_follows_a_move() {
         let dir = tempfile::tempdir().unwrap();
         let before = dir.path().join("Before");
         std::fs::create_dir(&before).unwrap();
@@ -240,7 +359,7 @@ impl crate::session::Controller {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod worker_tests {
     use super::*;
     #[test]

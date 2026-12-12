@@ -41,10 +41,10 @@ pub enum FlowchartRow {
 
 pub const SHAPES: [(&str, &str, &str); 5] = [
     ("rect", "Rectangle", "rectangle"),
+    ("rounded", "Rounded Rectangle", "rounded-rectangle"),
     ("ellipse", "Ellipse", "ellipse"),
     ("polygon", "Polygon", "hexagon"),
     ("star", "Star", "star"),
-    ("line", "Line", "line"),
 ];
 
 fn window_registry() -> &'static std::sync::Mutex<BTreeMap<u64, async_channel::Sender<Command>>> {
@@ -86,6 +86,7 @@ pub struct Host {
     pub restored_name: Option<String>,
     export_activity: Option<ExportActivity>,
     attention: Cell<bool>,
+    pub studio_flying: Rc<Cell<bool>>,
     pub canvas_focus: Cell<bool>,
     pub keyboard_control_focus: Cell<bool>,
     pub splitter_focus: bool,
@@ -130,8 +131,13 @@ impl Host {
                     {
                         let state = state.clone();
                         move |item, _| {
-                            !state.borrow().disabled.contains(&item.command)
-                                && item.command != "checkForUpdates"
+                            let state = state.borrow();
+                            match item.command.as_str() {
+                                "checkForUpdates" | "newExtension" => false,
+                                "contextUndo" if state.workspace_history[0] => true,
+                                "contextRedo" if state.workspace_history[1] => true,
+                                _ => !state.disabled.contains(&item.command),
+                            }
                         }
                     },
                     move |item, _, _| {
@@ -146,9 +152,30 @@ impl Host {
                         move |_| state.borrow().recent.clone()
                     },
                 );
+                bar.set_state(state.clone());
                 bar.set_checked({
                     let state = state.clone();
-                    move |item, _| state.borrow().checked.contains(&item.command)
+                    move |item, _| {
+                        let state = state.borrow();
+                        if let Some(id) = item.command.strip_prefix("panel:toggle:") {
+                            return state.open.iter().any(|open| open == id);
+                        }
+                        if let Some(id) = item.command.strip_prefix("workspace:") {
+                            return state.workspace == id;
+                        }
+                        if item.command == state.tool {
+                            return true;
+                        }
+                        if item.command == "studio.view"
+                            && let [group, value] = item.args.as_slice()
+                            && let (Some(group), Some(value)) = (group.as_str(), value.as_str())
+                        {
+                            return state
+                                .checked
+                                .contains(&format!("studio.view/{group}/{value}"));
+                        }
+                        state.checked.contains(&item.command)
+                    }
                 });
                 bar
             }
@@ -183,6 +210,7 @@ impl Host {
             restored_name: None,
             export_activity: None,
             attention: Cell::new(false),
+            studio_flying: Rc::default(),
             canvas_focus: Cell::new(false),
             keyboard_control_focus: Cell::new(false),
             splitter_focus: false,

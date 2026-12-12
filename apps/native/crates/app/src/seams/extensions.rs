@@ -120,15 +120,19 @@ pub struct ExtensionPreflight {
     /// Render references whose definitions are extension-provided, in
     /// deterministic composition/layer/kind/definition order.
     pub missing: Vec<Usage>,
+    /// Authored placeholders are already bypassed on other platforms too.
+    pub placeholders: Vec<Usage>,
+    /// Some placeholders are stale because the engine now knows the definition.
+    pub reconcile_builtins: bool,
 }
 
 impl ExtensionPreflight {
     pub fn clean(&self) -> bool {
-        self.missing.is_empty()
+        self.missing.is_empty() && self.placeholders.is_empty()
     }
 
     pub fn preview_degraded(&self) -> bool {
-        !self.missing.is_empty()
+        !self.clean()
     }
 
     pub fn delivery_refused(&self) -> bool {
@@ -140,30 +144,38 @@ impl ExtensionPreflight {
             return None;
         }
         Some(format!(
-            "Preview is degraded: this composition uses extension behavior that can’t run in this Linux build yet ({}). The project’s extension data is preserved.",
-            summarize_missing(&self.missing)
+            "Preview is degraded. This build can’t draw {}. Saved definitions are preserved.",
+            summarize_missing(self.missing.iter().chain(&self.placeholders))
         ))
     }
 
     pub fn delivery_refusal(&self) -> Option<String> {
-        if self.clean() {
+        if !self.delivery_refused() {
             return None;
         }
         Some(format!(
-            "This export needs extension behavior that can’t run in this Linux build yet: {}. The project’s extension data is preserved.",
-            summarize_missing(&self.missing)
+            "This export needs extension behavior or effect versions unavailable on Linux. Check {}. Saved definitions are preserved.",
+            summarize_missing(self.missing.iter())
         ))
     }
 }
 
-fn summarize_missing(missing: &[Usage]) -> String {
-    let mut parts: Vec<String> = missing
-        .iter()
-        .take(3)
-        .map(|usage| format!("{} “{}”", usage.kind, usage.definition))
-        .collect();
-    if missing.len() > 3 {
-        parts.push(format!("and {} more", missing.len() - 3));
+fn summarize_missing<'a>(missing: impl Iterator<Item = &'a Usage>) -> String {
+    let mut unique = std::collections::BTreeSet::new();
+    let mut parts = Vec::new();
+    for usage in missing {
+        if unique.insert((&usage.kind, &usage.definition)) && parts.len() < 3 {
+            let name: String = usage
+                .definition
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(48)
+                .collect();
+            parts.push(format!("{} “{}”", usage.kind, name));
+        }
+    }
+    if unique.len() > 3 {
+        parts.push(format!("and {} more", unique.len() - 3));
     }
     parts.join(", ")
 }
@@ -193,7 +205,7 @@ fn composition_node<'a>(root: &'a pm_model::Node, id: &str) -> Option<&'a pm_mod
     root.get("comps")?.get(id)
 }
 
-fn builtin_definitions() -> &'static std::collections::BTreeSet<(String, String)> {
+pub(crate) fn builtin_definitions() -> &'static std::collections::BTreeSet<(String, String)> {
     use pm_protocol::definitions::DefinitionKind;
     static SET: std::sync::LazyLock<std::collections::BTreeSet<(String, String)>> =
         std::sync::LazyLock::new(|| {
@@ -246,7 +258,8 @@ fn scan_composition(
     root: &pm_model::Node,
     composition: &str,
     seen: &mut std::collections::BTreeSet<String>,
-    missing: &mut std::collections::BTreeSet<Usage>,
+    report: &mut ExtensionPreflight,
+    saving_version: Option<&str>,
 ) {
     if !seen.insert(composition.to_owned()) {
         return;
@@ -263,49 +276,58 @@ fn scan_composition(
         if text(layer, "type") == Some("precomp")
             && let Some(target) = layer.get("d").and_then(|d| text(d, "comp"))
         {
-            scan_composition(root, target, seen, missing);
+            scan_composition(root, target, seen, report, saving_version);
         }
+        let mut inspect = |kind: &str, node: &pm_model::Node| {
+            let Some(id) = text(node, "type").filter(|id| !id.is_empty()) else {
+                return;
+            };
+            let builtin = !extension_definition(kind, id);
+            let unsupported_revision = builtin
+                && kind == "effect"
+                && node.get("version").is_some_and(|version| {
+                    let raw = pm_model::json::to_canonical_string(&version.to_value());
+                    serde_json::from_str(&raw).ok().is_none_or(|v| {
+                        pm_fx_defs::catalog::definition_for_file(id, Some(&v), saving_version)
+                            .is_err()
+                    })
+                });
+            let placeholder = missing_flag(node);
+            if builtin && !unsupported_revision {
+                report.reconcile_builtins |= placeholder;
+                return;
+            }
+            if kind == "effect" && effect_switched_off(node) {
+                return;
+            }
+            let unavailable = if placeholder {
+                &mut report.placeholders
+            } else {
+                &mut report.missing
+            };
+            unavailable.push(Usage {
+                composition: composition.to_owned(),
+                layer: layer_id.clone(),
+                kind: kind.into(),
+                definition: id.into(),
+            });
+        };
         if let Some(pm_model::NodeKind::Array(effects)) = layer.get("fx").map(pm_model::Node::kind)
         {
             for effect in effects.iter() {
-                if missing_flag(effect) || effect_switched_off(effect) {
-                    continue;
-                }
-                if let Some(definition) = text(effect, "type")
-                    && extension_definition("effect", definition)
-                {
-                    missing.insert(Usage {
-                        composition: composition.to_owned(),
-                        layer: layer_id.clone(),
-                        kind: "effect".into(),
-                        definition: definition.to_owned(),
-                    });
-                }
+                inspect("effect", effect);
             }
         }
         for key in ["transitionIn", "transitionOut"] {
-            let Some(transition) = layer.get(key) else {
-                continue;
-            };
-            if missing_flag(transition) {
-                continue;
-            }
-            if let Some(definition) = text(transition, "type")
-                && extension_definition("transition", definition)
-            {
-                missing.insert(Usage {
-                    composition: composition.to_owned(),
-                    layer: layer_id.clone(),
-                    kind: "transition".into(),
-                    definition: definition.to_owned(),
-                });
+            if let Some(transition) = layer.get(key) {
+                inspect("transition", transition);
             }
         }
         if text(layer, "type") == Some("extension")
             && let Some(definition) = layer.get("d").and_then(|d| text(d, "definition"))
             && extension_definition("layer", definition)
         {
-            missing.insert(Usage {
+            report.missing.push(Usage {
                 composition: composition.to_owned(),
                 layer: layer_id,
                 kind: "layer".into(),
@@ -334,16 +356,19 @@ pub fn preflight(
     let Some(root) = document.root() else {
         return ExtensionPreflight::default();
     };
-    let mut missing = std::collections::BTreeSet::new();
+    let mut report = ExtensionPreflight::default();
     scan_composition(
         root,
         composition,
         &mut std::collections::BTreeSet::new(),
-        &mut missing,
+        &mut report,
+        document.saving_app_version(),
     );
-    ExtensionPreflight {
-        missing: missing.into_iter().collect(),
+    for items in [&mut report.missing, &mut report.placeholders] {
+        items.sort();
+        items.dedup();
     }
+    report
 }
 
 /// Whole-composition preview preflight.
@@ -623,6 +648,34 @@ mod tests {
         assert_eq!(report.missing.len(), 1, "{report:?}");
         assert_eq!(report.missing[0].kind, "layer");
         assert_eq!(report.missing[0].composition, "nested");
+    }
+
+    #[test]
+    fn saved_placeholders_warn_in_preview_but_do_not_block_delivery() {
+        let document = fixture(
+            r##"{"id":"A","type":"shape","fx":[{"type":"toy.unknown","missing":true},{"type":"blur","missing":true}],"transitionIn":{"type":"toy.transition","missing":true}}"##,
+            "",
+        );
+        let report = preview_preflight(&document, "main", &unavailable());
+        assert!(report.reconcile_builtins);
+        assert_eq!(report.placeholders.len(), 2);
+        let notice = report.preview_notice().unwrap();
+        assert!(notice.contains("toy.unknown") && notice.contains("toy.transition"));
+        assert!(!notice.contains("blur"));
+        assert!(!report.delivery_refused());
+        assert!(report.delivery_refusal().is_none());
+    }
+
+    #[test]
+    fn a_newer_builtin_revision_is_not_treated_as_supported() {
+        let document = fixture(
+            r##"{"id":"A","type":"shape","fx":[{"type":"blur","version":999999}]}"##,
+            "",
+        );
+        let report = preview_preflight(&document, "main", &unavailable());
+        assert!(report.preview_notice().unwrap().contains("blur"));
+        assert!(report.delivery_refused());
+        assert!(!report.reconcile_builtins);
     }
 
     #[test]

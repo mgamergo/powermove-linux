@@ -4,9 +4,9 @@
 //! playhead stays where it is. Clicking moves the playhead to the skimmer;
 //! Space plays from it. View ▸ Skimming (⌥S) and Audio Skimming (⌥⇧S)
 //! turn them off; the choice is the person's, kept in the profile.
-#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "linux-compile-shell")))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::session::Controller;
-#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "linux-compile-shell")))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use gpui::{App, Context};
 use std::path::{Path, PathBuf};
 
@@ -41,7 +41,7 @@ pub fn load(profile: &Path) -> Option<(bool, bool)> {
 pub(crate) fn save(profile: PathBuf, on: bool, audio: bool) {
     std::thread::spawn(move || save_now(&profile, on, audio));
 }
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 pub(crate) fn save(profile: PathBuf, on: bool, audio: bool) {
     save_now(&profile, on, audio);
 }
@@ -70,7 +70,7 @@ fn save_now(profile: &Path, on: bool, audio: bool) {
     );
 }
 
-#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "linux-compile-shell")))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl Controller {
     /// Reads the saved choice off the main thread and applies it.
     pub fn load_skimming(&mut self, cx: &mut Context<Self>) {
@@ -109,6 +109,8 @@ impl Controller {
                 .ok()
             });
             let _ = v.skim(time, input);
+            #[cfg(target_os = "linux")]
+            self.wake_linux_viewer();
         }
     }
     pub fn toggle_skimming(&mut self, cx: &mut Context<Self>) {
@@ -145,7 +147,7 @@ impl Controller {
 }
 
 /// Whether `cx`'s controller has skimming on (the timeline's delegate asks).
-#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "linux-compile-shell")))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn on(controller: &gpui::WeakEntity<Controller>, cx: &App) -> bool {
     controller.upgrade().is_some_and(|c| c.read(cx).skimming.on)
 }

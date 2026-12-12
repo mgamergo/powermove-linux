@@ -6,6 +6,16 @@
 //! of the open project, with the Media Offline card where media is missing.
 //! A project that was never saved or shown on Home from this app has none:
 //! there is no way yet to draw a project that is not open.
+#[cfg(target_os = "linux")]
+#[path = "linux_compile/poster.rs"]
+mod linux;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::thumbnail;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use linux::render as render_for_test;
+#[cfg(target_os = "linux")]
+use linux::{FrameRenderer, FrameRequest};
+#[cfg(target_os = "macos")]
 use pm_compat_runner::{FrameRenderer, FrameRequest};
 use std::{
     path::{Path, PathBuf},
@@ -169,6 +179,11 @@ pub(crate) const STALE: i64 = -1;
 /// What drew a poster: the app's version and build. A poster from another
 /// build may not be what this one's renderer draws (an effect fixed, a
 /// colour pipeline changed), so it is not fresh whatever its date.
+#[cfg(target_os = "linux")]
+fn identity() -> String {
+    format!("{} (linux) {FORMAT}", crate::version::current_version())
+}
+#[cfg(target_os = "macos")]
 fn identity() -> String {
     let build = objc2_foundation::NSBundle::mainBundle()
         .objectForInfoDictionaryKey(&objc2_foundation::NSString::from_str("CFBundleVersion"))
@@ -262,6 +277,7 @@ pub(crate) fn write(
     (w, h): (u32, u32),
     duration: Option<f64>,
 ) -> Option<Vec<u8>> {
+    #[cfg(target_os = "macos")]
     fn never() -> bool {
         false
     }
@@ -269,7 +285,10 @@ pub(crate) fn write(
     // What the person last saw of it, when the viewer kept a clean saved
     // picture with something in it, before any frame is drawn. A blank project
     // (no visible layers) never adopts a non-blank cached last frame.
-    if shows != Some(false)
+    // Linux captures a separate live frame on save. It may still belong to
+    // the previous revision until that asynchronous readback has finished.
+    if (cfg!(target_os = "macos") || published.is_none())
+        && shows != Some(false)
         && let Some(profile) = dir.parent().and_then(Path::parent)
         && let Some(png) = adopt_last_frame(profile, dir, id, stamp)
     {
@@ -286,8 +305,11 @@ pub(crate) fn write(
             time,
             width: WIDTH,
             height: height.clamp(90, 2 * WIDTH),
+            #[cfg(target_os = "macos")]
             motion_blur: false,
+            #[cfg(target_os = "macos")]
             stop: &never,
+            #[cfg(target_os = "macos")]
             published: published.clone(),
         }) {
             Ok(png) => png,
@@ -301,6 +323,9 @@ pub(crate) fn write(
             break;
         }
         first.get_or_insert((time, png));
+        if shows == Some(false) {
+            break;
+        }
     }
     // A composition that is blank wherever it was looked at keeps its
     // blank frame: that is what it looks like.
@@ -314,7 +339,12 @@ pub(crate) fn write(
     };
     std::fs::write(&stamp_file, format!("{stamp}\n{time}\n{}\n{what}", identity())).ok()?;
     let missing = missing_file(dir, id);
-    if crate::mcp_services::poster_missed_media(id) {
+    #[cfg(target_os = "macos")]
+    let missed = crate::mcp_services::poster_missed_media(id);
+    // Linux settled capture refuses frames with unresolved media.
+    #[cfg(target_os = "linux")]
+    let missed = false;
+    if missed {
         let _ = std::fs::write(&missing, "");
     } else {
         let _ = std::fs::remove_file(&missing);
@@ -449,6 +479,7 @@ pub(crate) fn last_frame_current(profile: &Path, id: &str, mark: &str) -> bool {
 /// Stores `picture`, what the viewer presented, as `id`'s last frame with
 /// `mark`: the engine's held picture read and written, no render. Blocking:
 /// call it off the main thread. Whether it was stored.
+#[cfg(target_os = "macos")]
 pub(crate) fn write_last_frame(
     picture: &pm_engine_service::Picture,
     profile: &Path,
@@ -470,6 +501,10 @@ pub(crate) fn write_last_frame(
             return false;
         }
     }
+    store_last_png(profile, id, mark, &png)
+}
+
+fn store_last_png(profile: &Path, id: &str, mark: &str, png: &[u8]) -> bool {
     let (image, stamp) = last_frame_files(profile, id);
     let Some(dir) = image.parent() else {
         return false;
@@ -477,7 +512,7 @@ pub(crate) fn write_last_frame(
     // Written beside and renamed over: a launch never reads half a picture.
     let partial = image.with_extension("png.partial");
     std::fs::create_dir_all(dir).is_ok()
-        && std::fs::write(&partial, &png).is_ok()
+        && std::fs::write(&partial, png).is_ok()
         && std::fs::rename(&partial, &image).is_ok()
         && std::fs::write(&stamp, mark).is_ok()
 }
@@ -723,10 +758,17 @@ mod tests {
         assert_eq!(blank(&files(&dir, "P1").1), Some(false));
         // A picture: taken as it is, nothing drawn.
         std::fs::write(&last, &picture).unwrap();
-        let png = write(&renderer, Some(Arc::new(published(text))), &dir, "P1", 10, (1920, 1080), None);
+        let png = write(&renderer, None, &dir, "P1", 10, (1920, 1080), None);
         assert_eq!(png.unwrap(), picture);
         assert_eq!(*drawn.lock().unwrap(), 1);
         assert_eq!(self::stamp(&files(&dir, "P1").1), Some((10, Some(12.))));
+        // A Linux save may still have the previous revision's cached picture.
+        #[cfg(target_os = "linux")]
+        {
+            let live = write(&renderer, Some(Arc::new(published(text))), &dir, "P1", 11, (1920, 1080), None);
+            assert_eq!(live.unwrap(), frame(|_, y| [0, y as u8 * 20, 0, 255]));
+            assert_eq!(*drawn.lock().unwrap(), 2);
+        }
         // An empty project's flat frame is its poster, and it is blank.
         std::fs::remove_file(&last).unwrap();
         let flat: FrameRenderer = Arc::new(|_| Ok(frame(|_, _| [35, 35, 35, 255])));

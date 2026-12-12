@@ -3,13 +3,13 @@ use crate::session::Controller;
 use gpui::{prelude::*, *};
 use pm_shell::layout::Rect;
 
-#[cfg(not(all(target_os = "linux", feature = "linux-compile-shell")))]
+#[cfg(not(target_os = "linux"))]
 /// The Scopes panel beside the viewer (Window ▸ Panels ▸ Scopes).
 pub fn scopes(v: &mut Controller, id: &str, cx: &mut Context<Controller>) -> Option<AnyElement> {
     (id == "scopes").then(|| v.scopes_panel(cx))
 }
 
-#[cfg(not(all(target_os = "linux", feature = "linux-compile-shell")))]
+#[cfg(not(target_os = "linux"))]
 /// Whether panel `id` shows its ghost now (`opening`).
 pub fn ghost_shows(v: &Controller, id: &str) -> bool {
     crate::ghost::shows(crate::ghost::Open {
@@ -28,7 +28,7 @@ pub fn ghost_shows(v: &Controller, id: &str) -> bool {
 /// has mounted for it, every panel shows its ghost (`crate::ghost`) in the
 /// shape of what it will show; a panel's real content replaces it when that
 /// panel is ready.
-#[cfg(not(all(target_os = "linux", feature = "linux-compile-shell")))]
+#[cfg(not(target_os = "linux"))]
 pub fn opening(v: &Controller, id: &str, bounds: Rect) -> Option<AnyElement> {
     if !ghost_shows(v, id) {
         return None;
@@ -43,7 +43,7 @@ pub fn opening(v: &Controller, id: &str, bounds: Rect) -> Option<AnyElement> {
     ))
 }
 
-#[cfg(not(all(target_os = "linux", feature = "linux-compile-shell")))]
+#[cfg(not(target_os = "linux"))]
 impl Controller {
     pub fn playing(&self) -> bool {
         self.viewer.as_ref().is_some_and(|v| v.desired_playing())

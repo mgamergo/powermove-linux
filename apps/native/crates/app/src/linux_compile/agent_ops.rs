@@ -18,92 +18,27 @@ fn report(controller: &mut Controller, message: String, cx: &mut Context<Control
     cx.notify();
 }
 
-/// The Agent panel's attachment records: images as data URLs, UTF-8 text as
-/// content, other bytes as base64; at most six files, each at most 20 MB.
-fn attachment_records(paths: &[PathBuf]) -> Result<Vec<Value>, String> {
-    use base64::Engine;
-    const LIMIT: u64 = 20 * 1024 * 1024;
-    if paths.len() > 6 {
-        return Err("A message can carry six attachments.".into());
+use crate::media::attachment_records;
+
+fn preview_document(
+    record: &Value,
+    cache: &std::sync::Mutex<Option<tempfile::TempDir>>,
+) -> Result<PathBuf, String> {
+    let path = crate::media::attachment_preview_with_cache(record, cache)?;
+    if let Ok(media) = media_document(&path) {
+        return Ok(media);
     }
-    let mut records = vec![];
-    for path in paths {
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Attachment".into());
-        let size = std::fs::metadata(path)
-            .map_err(|e| format!("“{name}” can’t be read: {e}"))?
-            .len();
-        if size > LIMIT {
-            return Err(format!("“{name}” is larger than 20 MB, too large to attach."));
+    use std::os::unix::fs::PermissionsExt;
+    let resolved = path.canonicalize().map_err(|error| error.to_string())?;
+    let metadata = resolved.metadata().map_err(|error| error.to_string())?;
+    if metadata.is_file() && metadata.permissions().mode() & 0o111 == 0 && metadata.len() <= 20 * 1024 * 1024 {
+        match resolved.extension().and_then(|ext| ext.to_str()) {
+            Some("txt" | "json" | "md" | "csv") if std::fs::read_to_string(&resolved).is_ok() => return Ok(resolved),
+            Some("pdf") if std::fs::read(&resolved).is_ok_and(|bytes| bytes.starts_with(b"%PDF-")) => return Ok(resolved),
+            _ => {}
         }
-        let bytes = std::fs::read(path).map_err(|e| format!("“{name}” can’t be read: {e}"))?;
-        let extension = path
-            .extension()
-            .map(|e| e.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
-        let image = match extension.as_str() {
-            "png" => Some("image/png"),
-            "jpg" | "jpeg" => Some("image/jpeg"),
-            "gif" => Some("image/gif"),
-            "webp" => Some("image/webp"),
-            "heic" => Some("image/heic"),
-            "svg" => Some("image/svg+xml"),
-            _ => None,
-        };
-        let mut record = json!({"id":pm_kernel::new_id("attachment"),"name":name,"size":size});
-        let encoded = || base64::engine::general_purpose::STANDARD.encode(&bytes);
-        match (image, std::str::from_utf8(&bytes)) {
-            (Some(mime), _) => {
-                record["type"] = mime.into();
-                record["dataUrl"] = format!("data:{mime};base64,{}", encoded()).into();
-            }
-            (None, Ok(text)) => {
-                record["type"] = "text/plain".into();
-                record["content"] = text.into();
-            }
-            (None, Err(_)) => {
-                record["type"] = "application/octet-stream".into();
-                record["dataBase64"] = encoded().into();
-            }
-        }
-        let kind = if image.is_some() {
-            "image"
-        } else if matches!(extension.as_str(), "mov" | "mp4" | "webm" | "m4v") {
-            "video"
-        } else if matches!(extension.as_str(), "wav" | "mp3" | "m4a" | "aiff" | "flac") {
-            "audio"
-        } else {
-            "document"
-        };
-        let mime = match extension.as_str() {
-            "mov" => Some("video/quicktime"),
-            "mp4" | "m4v" => Some("video/mp4"),
-            "webm" => Some("video/webm"),
-            "mp3" => Some("audio/mpeg"),
-            "wav" => Some("audio/wav"),
-            "m4a" => Some("audio/mp4"),
-            "aiff" => Some("audio/aiff"),
-            "flac" => Some("audio/flac"),
-            "pdf" => Some("application/pdf"),
-            _ => None,
-        };
-        if let Some(mime) = mime {
-            record["type"] = mime.into();
-        }
-        if kind == "audio" || kind == "video" {
-            if let Some(us) = pm_media::probe::probe(path)
-                .ok()
-                .and_then(|p| p.probe.duration_us)
-            {
-                let seconds = us.max(0) / 1_000_000;
-                record["duration"] = format!("{}:{:02}", seconds / 60, seconds % 60).into();
-            }
-        }
-        records.push(record);
     }
-    Ok(records)
+    Err("This attachment format cannot be previewed.".into())
 }
 
 fn iso_media_header(head: &[u8]) -> bool {
@@ -402,15 +337,208 @@ impl Controller {
                 Ok(Value::Null)
             }
             "agent.visual" => Err("Agent visualizations are unavailable in the Linux workspace".into()),
-            "agent.pickRegion" => Err(
-                "Viewer region attachment is unavailable while Linux viewer readback is unfinished"
-                    .into(),
-            ),
-            "agent.previewAttachment" => Err(
-                "Attachment preview is unavailable in the Linux workspace".into(),
-            ),
+            "agent.pickRegion" => {
+                let project = input["project"].as_str().ok_or("The attachment's project is unavailable.")?;
+                let thread = input["thread"].as_str().ok_or("The attachment's thread is unavailable.")?;
+                let published = self.published.as_ref().ok_or("Open a composition before selecting a viewer region.")?;
+                if self.builtins.viewer_place.is_none() || self.composition_frame().is_none() {
+                    return Err("Open the Viewer before selecting a region.".into());
+                }
+                if !self.viewer.as_ref().is_some_and(|v| v.capabilities().settled_frame_capture) {
+                    return Err("The viewer cannot capture a settled frame.".into());
+                }
+                self.builtins.region_pick = Some(RegionPick {
+                    runtime, project: project.to_owned(), thread: thread.to_owned(),
+                    document: published.snapshot.doc_id,
+                    composition: published.snapshot.render_comp().as_str().to_owned(),
+                    drag: None,
+                });
+                self.message = "Drag over the viewer or click for the whole frame. Right-click to cancel.".into();
+                cx.notify();
+                Ok(Value::Null)
+            }
+            "agent.previewAttachment" => {
+                let item = input["previewItems"].as_array()
+                    .and_then(|items| items.get(input["previewIndex"].as_u64().unwrap_or(0) as usize))
+                    .unwrap_or(input);
+                let record = item.clone();
+                let cache = self.builtins.agent_previews.clone();
+                let resolved = cx.background_spawn(async move { preview_document(&record, &cache) });
+                cx.spawn(async move |this, cx| {
+                    let result = resolved.await;
+                    let _ = this.update(cx, |controller, cx| match result {
+                        Ok(file) => {
+                            if crate::platform::linux::io(cx).open_document(&file) != OpenOutcome::HandedOff {
+                                report(controller, "No application opens this attachment.".into(), cx);
+                            }
+                        }
+                        Err(message) => report(controller, message, cx),
+                    });
+                }).detach();
+                Ok(Value::Null)
+            }
             "agent.subscribe" => Err("Subscriptions are unavailable in the Linux workspace".into()),
             _ => Err(format!("Native service unavailable: {operation}")),
         }
+    }
+}
+
+type Selection = (f64, f64, f64, f64);
+type Position = gpui::Point<gpui::Pixels>;
+
+pub(crate) struct RegionPick {
+    runtime: Arc<Builtins>,
+    project: String,
+    thread: String,
+    document: u64,
+    composition: String,
+    drag: Option<(Position, Position)>,
+}
+
+fn selection(start: Position, end: Position) -> Selection {
+    let [x, y, dx, dy] = [start.x, start.y, end.x - start.x, end.y - start.y]
+        .map(|n| f64::from(f32::from(n)));
+    if dx.abs().max(dy.abs()) < 3. {
+        return (x, y, 0., 0.);
+    }
+    (x + dx.min(0.), y + dy.min(0.), dx.abs(), dy.abs())
+}
+
+impl Controller {
+    pub(crate) fn cancel_region_pick(&mut self, cx: &mut Context<Self>) {
+        self.builtins.region_pick = None;
+        self.message = "Region selection cancelled.".into();
+        cx.notify();
+    }
+
+    pub(crate) fn region_overlay(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        use gpui::{prelude::*, *};
+        let pick = self.builtins.region_pick.as_ref()?;
+        let drag = pick.drag;
+        let finish = |controller: &mut Controller, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Controller>| {
+            if let Some((start, _)) = controller.builtins.region_pick.as_ref().and_then(|p| p.drag) {
+                let rect = selection(start, event.position);
+                if let Err(message) = controller.attach_viewer_region(rect, cx) {
+                    report(controller, message, cx);
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }
+        };
+        Some(div().id("agent-region").absolute().inset_0().occlude().cursor_crosshair()
+            .on_mouse_down(MouseButton::Right, cx.listener(|v, _, _, cx| {
+                v.cancel_region_pick(cx);
+                cx.stop_propagation();
+            }))
+            .on_mouse_down(MouseButton::Left, cx.listener(|v, e: &MouseDownEvent, _, cx| {
+                if let Some(pick) = &mut v.builtins.region_pick {
+                    pick.drag = Some((e.position, e.position));
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }))
+            .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, _, cx| {
+                if let Some((_, current)) = v.builtins.region_pick.as_mut().and_then(|p| p.drag.as_mut()) {
+                    *current = e.position;
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(finish))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(finish))
+            .child(canvas(|_, _, _| (), move |bounds, _, window, _| {
+                let selected = drag.map(|(a, b)| {
+                    let (x, y, w, h) = selection(a,b);
+                    Bounds::new(point(px(x as f32), px(y as f32)), size(px(w as f32), px(h as f32)))
+                }).unwrap_or(bounds);
+                window.paint_quad(PaintQuad::new(selected).border_widths(2f32)
+                    .border_color(rgb(0xffffff)).background(rgba(0x80bbff22)));
+            }).size_full())
+            .into_any_element())
+    }
+
+    fn attach_viewer_region(&mut self, rect: Selection, cx: &mut Context<Self>) -> Result<(), String> {
+        use crate::region_attach as capture;
+        let pick = self.builtins.region_pick.take().ok_or("The region selection ended.")?;
+        let published = self.published.clone().filter(|p| {
+            p.snapshot.doc_id == pick.document && p.snapshot.render_comp().as_str() == pick.composition
+        }).ok_or("The composition changed. Select the region again.")?;
+        let frame = self.composition_frame().ok_or("The viewer is unavailable.")?;
+        let slot = self.host.borrow().viewer_rect.get().or(self.builtins.viewer_place)
+            .ok_or("The viewer is unavailable.")?;
+        let visible = (slot.x as f64, slot.y as f64, slot.w as f64, slot.h as f64);
+        let region = capture::composition_region_in_visible(rect,
+            (f32::from(frame.origin.x) as f64, f32::from(frame.origin.y) as f64),
+            frame.scale, frame.size, visible).ok_or("Select a region of the viewer picture.")?;
+        let dimensions = frame.size;
+        let size = capture::composition_capture_size(dimensions).ok_or("The composition size is invalid.")?;
+        let viewer = self.viewer.clone().ok_or("The viewer is unavailable.")?;
+        let time = viewer.status().time;
+        let seconds = time.get() as f64 / pm_protocol::common::TICKS_PER_SECOND as f64;
+        let kernel = self.kernel.clone();
+        let window_key = self.window_key;
+        self.message = "Capturing viewer region…".into();
+        let task = cx.background_spawn(async move {
+            let current = || kernel.published(&published.project).is_some_and(|p| {
+                p.snapshot.doc_id == published.snapshot.doc_id && p.revision() == published.revision()
+                    && p.snapshot.render_comp() == published.snapshot.render_comp()
+            });
+            if !current() {
+                return Err("The composition changed before capture. Select the region again.".to_string());
+            }
+            let picture = viewer.capture_settled_frame(pm_engine_service::runtime::SettledFrameRequest {
+                time, size, timeout: std::time::Duration::from_secs(5),
+            }).map_err(|error| error.to_string())?;
+            let (layers, unavailable) = capture::region_layers(&published, Some(region), seconds);
+            let target = json!({
+                "projectId":published.project, "documentId":published.snapshot.doc_id,
+                "revision":published.revision(), "windowId":window_key,
+                "compositionId":pick.composition, "time":seconds, "compositionTime":seconds,
+                "panelId":"viewer", "coordinateSpace":"composition-pixels",
+                "area":region, "windowArea":rect,
+                "panels":[{"panelId":"viewer","title":"Viewer","area":visible}],
+                "selection":published.selection.layers(), "layersUnderBox":layers,
+                "layerHitMethod":"transformed-bounds intersection", "unavailableLayerBounds":unavailable
+            });
+            let caption = format!("Viewer · {}", capture::clock(seconds));
+            let record = capture::captured_region_record(&picture, dimensions, region, target, &caption, seconds)?;
+            if !current() {
+                return Err("The composition changed during capture. Select the region again.".to_string());
+            }
+            pick.runtime.agent_attach_for(&pick.project, &pick.thread, vec![record])
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |v, cx| {
+                match result {
+                    Ok(_) => v.message = "Viewer region attached.".into(),
+                    Err(message) => report(v, message, cx),
+                }
+                cx.notify();
+            });
+        }).detach();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[::core::prelude::v1::test]
+    fn region_pick_accepts_clicks_and_reverse_drags() {
+        let at = |x, y| gpui::point(gpui::px(x), gpui::px(y));
+        assert_eq!(selection(at(5., 8.), at(6., 7.)), (5., 8., 0., 0.));
+        assert_eq!(selection(at(5., 8.), at(1., 2.)), (1., 2., 4., 6.));
+    }
+
+    #[::core::prelude::v1::test]
+    fn previews_keep_bytes_reject_launchers_and_drop_scratch() {
+        let cache = std::sync::Mutex::default();
+        let file = preview_document(&json!({"type":"text/plain", "content":"notes"}), &cache).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"notes");
+        assert!(preview_document(&json!({"name":"app.desktop", "content":"[Desktop Entry]"}), &cache).is_err());
+        assert!(preview_document(&json!({"name":"fake.png", "content":"not a picture"}), &cache).is_err());
+        drop(cache);
+        assert!(!file.exists());
     }
 }

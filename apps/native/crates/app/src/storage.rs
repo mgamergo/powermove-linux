@@ -1,4 +1,4 @@
-//! Settings › Storage: what Powermove and the original app keep on this Mac,
+//! Settings › Storage: what Powermove and the original app keep on disk,
 //! measured off the main thread, and the parts of the original app's folder
 //! that can go. Nothing here touches the original app's library or media.
 mod maintenance;
@@ -250,9 +250,9 @@ pub(crate) fn measure(native: &Path, original: Option<&Path>) -> Report {
             "updates",
         ],
     ));
-    // Linked records name the original folder by its real (canonical) path.
-    let linked = pm_native_migrate::linked_summary(&native.join("Media Store")).ok();
     let original = original.filter(|p| p.is_dir()).map(|root| {
+        // Linked records name the original folder by its real (canonical) path.
+        let linked = pm_native_migrate::linked_summary(&native.join("Media Store")).ok();
         let real = root.canonicalize().unwrap_or_else(|_| root.to_owned());
         let inside = linked
             .as_ref()
@@ -417,7 +417,7 @@ fn build_rows(
     rows.push(
         json!({"id":"storage.native.reveal","section":"storage","group":"Powermove",
         "label":"Folder","control":"action","action":"storage.reveal.native",
-        "actionLabel":"Show in Finder"}),
+        "actionLabel":if cfg!(target_os = "macos") { "Show in Finder" } else { "Open Folder" }}),
     );
     let Some(original) = &report.original else {
         return rows;
@@ -553,7 +553,11 @@ impl crate::session::Controller {
             MEASUREMENT_DIRTY.store(true, Ordering::Release);
             return;
         }
-        let (native, original) = (self.profile.clone(), self.electron.clone());
+        let native = self.profile.clone();
+        #[cfg(target_os = "macos")]
+        let original = self.electron.clone();
+        #[cfg(target_os = "linux")]
+        let original: Option<PathBuf> = None;
         cx.spawn(async move |this, cx| {
             let report = cx
                 .background_executor()
@@ -583,26 +587,43 @@ impl crate::session::Controller {
             cache_limit: self.pro_media.preferences().cache_limit(),
         }
     }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn storage_settings_fact(&self) -> Value {
+        if !self.settings_sheet_open() {
+            return Value::Null;
+        }
+        let storage = self.storage_settings_io();
+        // Linux opens a native profile without an original Electron installation.
+        json!({"rows": rows(storage.generated, false, storage.cache_limit)})
+    }
+
     /// A Settings › Storage action (`storage.settings`).
     pub(crate) fn storage_settings(&mut self, input: &Value, cx: &mut gpui::Context<Self>) {
         let action = input["action"].as_str().unwrap_or_default();
         match action {
             "storage.reveal.native" => crate::platform::reveal(&self.profile),
+            #[cfg(target_os = "macos")]
             "storage.reveal.original" => {
                 if let Some(original) = &self.electron {
                     crate::platform::reveal(original);
                 }
             }
+            #[cfg(target_os = "macos")]
             "storage.adopt" => self.confirm_adopt(cx),
+            #[cfg(target_os = "macos")]
             "storage.extensions" => self.bring_in_extensions(cx),
+            #[cfg(target_os = "macos")]
             "storage.recent_work" => {
                 let window = self.settings_window(cx);
                 self.bring_in_recent_work(window, cx);
             }
             _ => {
+                #[cfg(target_os = "macos")]
                 if let Some(id) = action.strip_prefix("storage.delete.") {
                     self.confirm_storage_delete(id, cx);
-                } else if let Some(id) = action.strip_prefix("storage.clean.")
+                    return;
+                }
+                if let Some(id) = action.strip_prefix("storage.clean.")
                     && let Some(category) = CATEGORIES.iter().find(|category| category.id == id)
                 {
                     worker::request(category.bucket);
@@ -613,6 +634,7 @@ impl crate::session::Controller {
     }
     /// Bring In Extensions…: the startup step in its own window. Afterwards
     /// every open window rescans its extensions, and Storage measures again.
+    #[cfg(target_os = "macos")]
     fn bring_in_extensions(&mut self, cx: &mut gpui::Context<Self>) {
         let Some(original) = self.electron.clone() else {
             return;
@@ -630,6 +652,7 @@ impl crate::session::Controller {
         );
     }
     /// The Settings window, for sheets about rows pressed there.
+    #[cfg(target_os = "macos")]
     fn settings_window(
         &self,
         cx: &mut gpui::Context<Self>,
@@ -647,6 +670,7 @@ impl crate::session::Controller {
     }
     /// Move Into Library: copies media the library reads from elsewhere into
     /// Powermove's own Media Store (clones on this volume), verified, resumable.
+    #[cfg(target_os = "macos")]
     fn confirm_adopt(&mut self, cx: &mut gpui::Context<Self>) {
         if ADOPTING.lock().unwrap().is_some() {
             return;
@@ -721,6 +745,7 @@ impl crate::session::Controller {
         })
         .detach();
     }
+    #[cfg(target_os = "macos")]
     fn confirm_storage_delete(&mut self, id: &str, cx: &mut gpui::Context<Self>) {
         let (Some(original), Some(part)) =
             (self.electron.clone(), REMOVABLE.iter().find(|r| r.id == id))
@@ -777,7 +802,7 @@ mod tests {
     }
     #[test]
     fn media_read_from_the_original_folder_offers_move_into_library() {
-        *LATEST.lock().unwrap() = Some(Report {
+        let mut report = Report {
             original: Some(Original {
                 path: PathBuf::from("/synthetic/Powermove"),
                 total: 50_000_000_000,
@@ -788,8 +813,8 @@ mod tests {
                 recent: None,
             }),
             ..Report::default()
-        });
-        let rows = rows(None, false, retention::CACHE_DEFAULT);
+        };
+        let rows = build_rows(Some(&report), None, false, retention::CACHE_DEFAULT);
         // After Not Now at startup, Storage offers the extensions again,
         // with a button, even while the original app runs.
         let offer = |rows: &[Value]| {
@@ -803,7 +828,13 @@ mod tests {
         assert_eq!(extensions["value"], "45 not in Powermove");
         assert_eq!(extensions["group"], "Original App");
         assert!(
-            offer(&super::rows(None, true, retention::CACHE_DEFAULT)).unwrap()["disabled"]
+            offer(&build_rows(
+                Some(&report),
+                None,
+                true,
+                retention::CACHE_DEFAULT
+            ))
+            .unwrap()["disabled"]
                 .is_null()
         );
         let linked = rows
@@ -819,7 +850,7 @@ mod tests {
                 .contains("1161 media files")
         );
         *ADOPTING.lock().unwrap() = Some((5_000_000_000, 20_000_000_000));
-        let rows = super::rows(None, false, retention::CACHE_DEFAULT);
+        let rows = build_rows(Some(&report), None, false, retention::CACHE_DEFAULT);
         let moving = rows
             .iter()
             .find(|r| r["id"] == "storage.original.linked")
@@ -828,20 +859,17 @@ mod tests {
         assert_eq!(moving["disabled"], true);
         // Everything brought in: a status, no button. Unreadable: no row.
         for (extensions, expected) in [(Some((0, 46)), Some("All in Powermove")), (None, None)] {
-            if let Some(original) = LATEST
-                .lock()
-                .unwrap()
-                .as_mut()
-                .and_then(|r| r.original.as_mut())
-            {
-                original.extensions = extensions;
-            }
-            let row = offer(&super::rows(None, false, retention::CACHE_DEFAULT));
+            report.original.as_mut().unwrap().extensions = extensions;
+            let row = offer(&build_rows(
+                Some(&report),
+                None,
+                false,
+                retention::CACHE_DEFAULT,
+            ));
             assert_eq!(row.as_ref().and_then(|r| r["value"].as_str()), expected);
             assert!(row.is_none_or(|r| r["control"] == "status"));
         }
         *ADOPTING.lock().unwrap() = None;
-        *LATEST.lock().unwrap() = None;
     }
     #[test]
     fn recent_work_is_offered_only_when_there_is_some_and_says_why_it_stopped() {

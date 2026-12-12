@@ -4,9 +4,9 @@ pub mod clock;
 pub mod color;
 #[cfg(target_os = "macos")]
 pub mod compat;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "kernel")))]
 pub mod export_estimate;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "kernel")))]
 pub use export_estimate::{ExportEstimate, ExportEstimateState, PresetEstimate};
 #[cfg(target_os = "macos")]
 mod font_warm;

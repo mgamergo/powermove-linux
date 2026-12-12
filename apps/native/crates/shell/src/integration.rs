@@ -118,6 +118,10 @@ pub trait Integration {
     fn disabled(&self, _cx: &App) -> std::collections::BTreeSet<String> {
         Default::default()
     }
+    #[cfg(target_os = "linux")]
+    fn project_history(&self, _cx: &App) -> [Option<String>; 2] {
+        [None, None]
+    }
     /// Why the selected cut cannot accept the default transition, when refused.
     fn transition_refusal(&self, _cx: &App) -> Option<String> {
         None

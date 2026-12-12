@@ -27,6 +27,8 @@ pub struct MenuState {
     pub disabled: std::collections::BTreeSet<String>,
     /// Local workspace history (undo, redo) while the shell owns focus.
     pub workspace_history: [bool; 2],
+    #[cfg(target_os = "linux")]
+    pub project_history: [Option<String>; 2],
     /// Why Add Default Transition is disabled at the current cut.
     pub transition_refusal: Option<String>,
     /// Toggles that are on: their menu rows carry a checkmark.

@@ -206,7 +206,7 @@ fn report_activation() {
 /// must go (stability soak).
 #[cfg(any(
     target_os = "macos",
-    all(target_os = "linux", feature = "linux-compile-shell")
+    target_os = "linux"
 ))]
 pub static EDITORS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -341,10 +341,10 @@ pub fn trace_unhide() {
 }
 
 /// Compile-shell open milestones; tracing itself remains a macOS launch concern.
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 #[derive(Default)]
 pub struct OpenTimer;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 impl OpenTimer {
     pub fn begin(&mut self) {}
     pub fn mark(&self, _stage: &str, _extra: serde_json::Value) {}

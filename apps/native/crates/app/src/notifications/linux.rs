@@ -241,14 +241,24 @@ pub(super) fn frontmost(cx: &App) -> bool {
 }
 
 pub(super) fn agent_visible(window: u64, cx: &App) -> bool {
-    crate::linux::agent_panel_visible(window, cx)
+    crate::entry::editor(window, cx).is_some_and(|editor| editor.read(cx).builtins.agent_shown)
 }
 
 pub(super) fn activate_notice_window(notice: &CompletionNotice, cx: &mut App) {
     let Ok(window) = notice.window_id.parse::<u64>() else {
         return;
     };
-    crate::linux::activate_agent_panel_window(window, &notice.thread_id, cx);
+    if let Some((editor, handle)) = crate::entry::editor_windows(cx)
+        .into_iter()
+        .find(|(_, handle)| handle.window_id().as_u64() == window)
+    {
+        let _ = handle.update(cx, |_, window, cx| {
+            window.activate();
+            editor.update(cx, |editor, cx| {
+                editor.switch_agent_task(notice.thread_id.clone(), window, cx);
+            });
+        });
+    }
 }
 
 #[cfg(test)]

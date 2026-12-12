@@ -1,6 +1,6 @@
 //! Linux Home/project library surface over the shared library controller.
 
-use super::{Editor, project, routing};
+use super::project;
 use crate::platform::{PickKind, PlatformIo};
 use crate::seams::alert::{AlertHost, AlertOutcome};
 use crate::seams::sheet::{
@@ -71,143 +71,6 @@ pub(crate) struct PreparedOpen {
     pub created: bool,
 }
 
-/// Linux owner adapter: the Home surface never sees or fakes macOS's
-/// `session::Controller`; it sees this narrow editor-backed contract.
-#[derive(Clone)]
-pub(crate) struct EditorHomeOwner {
-    editor: WeakEntity<Editor>,
-    window_key: u64,
-}
-
-impl EditorHomeOwner {
-    pub(crate) fn new(editor: WeakEntity<Editor>, window_key: u64) -> Self {
-        Self { editor, window_key }
-    }
-
-    fn update<R>(
-        &self,
-        cx: &mut App,
-        f: impl FnOnce(&mut Editor, &mut Context<Editor>) -> R,
-    ) -> Option<R> {
-        let editor = self.editor.upgrade()?;
-        Some(editor.update(cx, f))
-    }
-
-    fn read<R>(&self, cx: &App, f: impl FnOnce(&Editor) -> R) -> Option<R> {
-        let editor = self.editor.upgrade()?;
-        Some(f(editor.read(cx)))
-    }
-}
-
-impl HomeOwner for EditorHomeOwner {
-    fn window_key(&self) -> u64 {
-        self.window_key
-    }
-
-    fn open_prepared(&self, open: PreparedOpen, cx: &mut App) {
-        match &open.reply {
-            ShellReply::Opened { session, .. } => {
-                routing::adopt_opened_session(self.window_key, session.clone(), open.new_window, cx)
-            }
-            ShellReply::RecoveryRequired { .. } => {
-                let _ = self.update(cx, |editor, cx| {
-                    editor.answer_prepared_recovery(open.clone(), cx)
-                });
-            }
-            _ => self.message("The project could not be opened".into(), cx),
-        }
-    }
-
-    fn focus_project(&self, project: &str, cx: &mut App) {
-        if !routing::focus_project(project, cx) {
-            self.message("The project window is no longer open".into(), cx);
-        }
-    }
-
-    fn reveal(&self, path: &Path, cx: &mut App) {
-        crate::project_actions::reveal(&crate::platform::linux::io(cx), path);
-    }
-
-    fn open_project_file(&self, path: PathBuf, cx: &mut App) {
-        let path = project::absolute_file_path(&path);
-        cx.defer(move |cx| {
-            let _ = routing::open_external(path, None, cx);
-        });
-    }
-
-    fn open_sheet(
-        &self,
-        blueprint: SheetBlueprint,
-        first: Option<&str>,
-        cx: &mut App,
-    ) -> Result<OpenSheetHandle, SheetError> {
-        self.update(cx, |editor, _| {
-            let owner = editor.window_ref();
-            editor.sheet_host.open_blueprint(&owner, blueprint, first)
-        })
-        .unwrap_or(Err(SheetError::OwnerUnavailable))
-    }
-
-    fn sheet_text(&self, sheet: SheetId, id: &str, cx: &mut App) -> String {
-        self.read(cx, |editor| editor.sheet_host.text(sheet, id))
-            .unwrap_or_default()
-    }
-
-    fn sheet_popup(&self, sheet: SheetId, id: &str, cx: &mut App) -> Option<usize> {
-        self.read(cx, |editor| editor.sheet_host.popup(sheet, id))
-            .flatten()
-    }
-
-    fn sheet_swatch(&self, sheet: SheetId, id: &str, cx: &mut App) -> Option<String> {
-        self.read(cx, |editor| editor.sheet_host.swatch(sheet, id))
-            .flatten()
-    }
-
-    fn sheet_changed_colour(&self, sheet: SheetId, id: &str, cx: &mut App) -> Option<String> {
-        self.read(cx, |editor| editor.sheet_host.changed_colour(sheet, id))
-            .flatten()
-    }
-
-    fn sheet_set_text(&self, sheet: SheetId, id: &str, value: &str, cx: &mut App) {
-        let _ = self.update(cx, |editor, _| editor.sheet_host.set_text(sheet, id, value));
-    }
-
-    fn sheet_select(&self, sheet: SheetId, id: &str, index: usize, cx: &mut App) {
-        let _ = self.update(cx, |editor, _| editor.sheet_host.select(sheet, id, index));
-    }
-
-    fn sheet_enable(&self, sheet: SheetId, id: &str, enabled: bool, cx: &mut App) {
-        let _ = self.update(cx, |editor, _| editor.sheet_host.enable(sheet, id, enabled));
-    }
-
-    fn sheet_close(&self, sheet: SheetId, cx: &mut App) {
-        let _ = self.update(cx, |editor, _| editor.sheet_host.close(sheet));
-    }
-
-    fn sheets_notify(&self, cx: &mut App) {
-        let _ = self.update(cx, |editor, sheet_cx| editor.sheet_host.notify(sheet_cx));
-    }
-
-    fn refresh_other_homes(&self, cx: &mut App) {
-        routing::refresh_homes(self.window_key, cx);
-    }
-
-    fn alert_bool(
-        &self,
-        alert: crate::seams::alert::Alert<bool>,
-        cx: &mut App,
-    ) -> Option<async_channel::Receiver<Option<AlertOutcome<bool>>>> {
-        self.update(cx, |editor, cx| {
-            let owner = editor.window_ref();
-            editor.alert_host.show(&owner, alert, cx).answer
-        })
-    }
-
-    fn message(&self, message: String, cx: &mut App) {
-        let _ = self.update(cx, |editor, cx| editor.message(message, cx));
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct HomePreferences {
     section: Section,
@@ -275,6 +138,9 @@ pub(crate) struct LinuxHome {
     library_started: bool,
     library_waiting: bool,
     home_visible: bool,
+    pub(crate) poster_engine: Option<Arc<dyn pm_engine_service::runtime::EngineHost>>,
+    posters: std::collections::HashMap<String, (Option<i64>, Option<Arc<Image>>)>,
+    poster_pending: Option<(String, bool)>,
 }
 
 impl LinuxHome {
@@ -310,6 +176,7 @@ impl LinuxHome {
         owner: Rc<dyn HomeOwner>,
         cx: &mut Context<Self>,
     ) -> Self {
+        cx.on_release(|home, cx| home.release_posters(cx)).detach();
         let mut controller = LibraryController::new(port);
         let preferences = load_preferences(&profile);
         controller.query = Query {
@@ -353,6 +220,9 @@ impl LinuxHome {
             library_started: false,
             library_waiting: false,
             home_visible: false,
+            poster_engine: None,
+            posters: Default::default(),
+            poster_pending: None,
         }
     }
 
@@ -367,7 +237,6 @@ impl LinuxHome {
         let Some(kernel) = self.kernel.clone() else {
             return;
         };
-        #[cfg(feature = "linux-compile-shell")]
         let (wake, wake_rx): (Arc<dyn Fn() + Send + Sync>, std::sync::mpsc::Receiver<()>) = {
             // The compile shell's worker is a foreign thread. It writes into
             // a synchronous queue and the foreground polls on the executor's
@@ -379,30 +248,6 @@ impl LinuxHome {
                 }),
                 wake_rx,
             )
-        };
-        #[cfg(not(feature = "linux-compile-shell"))]
-        let (wake, wake_rx): (
-            Arc<dyn Fn() + Send + Sync>,
-            Option<async_channel::Receiver<()>>,
-        ) = {
-            #[cfg(not(test))]
-            {
-                let (wake_tx, wake_rx) = async_channel::unbounded();
-                (
-                    Arc::new(move || {
-                        let _ = wake_tx.try_send(());
-                    }),
-                    Some(wake_rx),
-                )
-            }
-            // GPUI's deterministic test scheduler forbids a library worker
-            // thread waking foreground tasks. Tests ordinarily inject a queued
-            // port; if a production home is rendered in one, its completions
-            // are still picked up by the render-time poll.
-            #[cfg(test)]
-            {
-                (Arc::new(|| {}), None)
-            }
         };
         if let Err(error) =
             self.controller
@@ -427,7 +272,6 @@ impl LinuxHome {
             });
         })
         .detach();
-        #[cfg(feature = "linux-compile-shell")]
         cx.spawn(async move |this, cx| {
             loop {
                 match wake_rx.try_recv() {
@@ -452,17 +296,6 @@ impl LinuxHome {
             }
         })
         .detach();
-        #[cfg(not(feature = "linux-compile-shell"))]
-        if let Some(wake_rx) = wake_rx {
-            cx.spawn(async move |this, cx| {
-                while wake_rx.recv().await.is_ok() {
-                    let _ = this.update(cx, |home, cx| {
-                        home.poll_and_pump(cx);
-                    });
-                }
-            })
-            .detach();
-        }
     }
 
     #[cfg(test)]
@@ -618,6 +451,9 @@ impl LinuxHome {
 
     pub(crate) fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         let reappeared = visible && !self.home_visible;
+        if !visible && self.home_visible {
+            self.release_posters(cx);
+        }
         self.home_visible = visible;
         if reappeared && self.library_started {
             let _ = self.controller.refresh();
@@ -964,6 +800,74 @@ impl LinuxHome {
             .into_any_element()
     }
 
+    fn release_posters(&mut self, cx: &mut App) {
+        for (_, (_, image)) in self.posters.drain() {
+            if let Some(image) = image {
+                ImageSource::from(image).remove_asset(cx);
+            }
+        }
+        if let Some((_, invalidated)) = &mut self.poster_pending {
+            *invalidated = true;
+        }
+    }
+
+    pub fn poster_written(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some((_, Some(image))) = self.posters.remove(id) {
+            ImageSource::from(image).remove_asset(cx);
+        }
+        if let Some((pending, invalidated)) = &mut self.poster_pending
+            && pending == id
+        {
+            *invalidated = true;
+        }
+        cx.notify();
+    }
+
+    pub fn poster_forgotten(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.poster_written(id, cx);
+    }
+
+    fn load_next_poster(&mut self, rows: &[Row], cx: &mut Context<Self>) {
+        if !self.home_visible || self.poster_pending.is_some() {
+            return;
+        }
+        let (Some(engine), Some(kernel)) = (self.poster_engine.clone(), self.kernel.clone()) else {
+            return;
+        };
+        let Some(row) = rows
+            .iter()
+            .find(|row| {
+                self.posters
+                    .get(&row.id)
+                    .is_none_or(|(stamp, _)| *stamp != row.modified_ms)
+            })
+            .cloned()
+        else {
+            return;
+        };
+        let profile = self.profile.clone();
+        let id = row.id.clone();
+        let modified = row.modified_ms;
+        self.poster_pending = Some((id.clone(), false));
+        cx.spawn(async move |this, cx| {
+            let image =
+                cx.background_executor()
+                    .spawn(async move {
+                        crate::poster::thumbnail(engine.as_ref(), &kernel, &profile, &row)
+                    })
+                    .await;
+            let _ = this.update(cx, |home, cx| {
+                if let Some((_, false)) = home.poster_pending.take()
+                    && let Some((_, Some(previous))) = home.posters.insert(id, (modified, image))
+                {
+                    ImageSource::from(previous).remove_asset(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn card(
         &self,
         row: Row,
@@ -976,6 +880,29 @@ impl LinuxHome {
         let card_radius = tokens.radius.lg;
         let poster_radius = tokens.radius.nested(card_radius, tokens.space.sm);
         let title = row.title();
+        let preview = match self.posters.get(&row.id) {
+            Some((_, Some(image))) => div()
+                .debug_selector({
+                    let id = row.id.clone();
+                    move || format!("home-poster-{id}").into()
+                })
+                .size_full()
+                .child(
+                    img(image.clone())
+                        .size_full()
+                        .object_fit(ObjectFit::Contain),
+                )
+                .into_any_element(),
+            state => div()
+                .text_size(px(10.))
+                .text_color(rgb(c.faint))
+                .child(if state.is_some() {
+                    "No preview"
+                } else {
+                    "Loading preview…"
+                })
+                .into_any_element(),
+        };
         let facts = self.facts(&row, now);
         let open_id = row.id.clone();
         let menu_items = crate::surfaces::library::model::context_menu(&row)
@@ -1049,12 +976,8 @@ impl LinuxHome {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(
-                        div()
-                            .text_size(px(10.))
-                            .text_color(rgb(c.faint))
-                            .child("Poster unavailable on Linux"),
-                    ),
+                    .overflow_hidden()
+                    .child(preview),
             )
             .child(
                 div()
@@ -1190,13 +1113,6 @@ impl LinuxHome {
                 cx,
             ))
             .child(div().flex_1())
-            .child(div().text_size(px(11.)).text_color(rgb(c.faint)).child(
-                if poster_capability().unavailable_reason().is_some() {
-                    "Posters unavailable on Linux"
-                } else {
-                    "Posters unavailable"
-                },
-            ))
             .into_any_element()
     }
 
@@ -1452,6 +1368,7 @@ impl Render for LinuxHome {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |duration| duration.as_millis() as i64);
         let rows = self.controller.rows.clone();
+        self.load_next_poster(&rows, cx);
         let sidebar = self.sidebar(&tokens, cx);
         let content = self.content(rows, &tokens, now, cx);
         div()
@@ -1464,50 +1381,6 @@ impl Render for LinuxHome {
             .text_color(rgb(c.text))
             .child(sidebar)
             .child(content)
-    }
-}
-
-pub(crate) fn poster_capability() -> crate::project_library_shared::PosterCapability {
-    crate::project_library_shared::PosterCapability::platform()
-}
-
-impl Editor {
-    pub(super) fn refresh_home_library(&mut self, cx: &mut Context<Self>) {
-        if let Some(home) = self.home.as_ref().and_then(|home| home.upgrade()) {
-            home.update(cx, |home, cx| home.refresh_if_visible(cx));
-        }
-    }
-
-    /// Answer a prepared open's recovery question through Linux AlertHost. A
-    /// dismissal forgets the prepared open; it never chooses recovery silently.
-    pub(super) fn answer_prepared_recovery(&mut self, open: PreparedOpen, cx: &mut Context<Self>) {
-        let Some(prepared) = crate::surfaces::recovery::PreparedRecovery::from_reply(
-            &open.reply,
-            &open.name,
-            false,
-            open.file.as_ref().map_or(true, |path| path.is_file()),
-        ) else {
-            self.message("The project could not be opened", cx);
-            return;
-        };
-        let owner = self.window_ref();
-        let handle = self.alert_host.show(&owner, prepared.alert.clone(), cx);
-        let kernel = self.kernel.clone();
-        let window_key = self.window_key;
-        cx.spawn(async move |_this, cx| {
-            let outcome = handle.answer.recv().await.ok().flatten();
-            let call = outcome
-                .map(|outcome| outcome.action)
-                .and_then(|action| prepared.decision(action))
-                .unwrap_or_else(|| prepared.forget());
-            let reply = project::shell(&kernel, call).await;
-            let _ = cx.update(|cx| {
-                if let Ok(ShellReply::Opened { session, .. }) = reply {
-                    routing::adopt_opened_session(window_key, session, open.new_window, cx);
-                }
-            });
-        })
-        .detach();
     }
 }
 
@@ -1811,11 +1684,6 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn linux_home_host_flows_layout_and_capabilities() {
-        assert!(matches!(
-            poster_capability(),
-            crate::project_library_shared::PosterCapability::Unavailable(_)
-        ));
-        assert!(poster_capability().unavailable_reason().is_some());
         let tokens = pm_shell::scale().clone();
         let card = tokens.radius.lg;
         let poster = tokens.radius.nested(card, tokens.space.sm);
@@ -1830,7 +1698,6 @@ mod tests {
         run_gpui(cancel_during_new_project_submission_keeps_the_sheet_case);
         run_gpui(empty_search_uses_the_controller_empty_state_case);
         run_gpui(home_refreshes_when_it_reappears_case);
-        run_gpui(owner_adapter_delegates_sheets_window_key_and_alerts_case);
         run_gpui(production_home_starts_its_library_only_when_drawn_case);
         run_gpui(home_lays_out_sidebar_header_search_and_cards_headlessly_case);
     }
@@ -2019,80 +1886,6 @@ mod tests {
         ));
     }
 
-    fn owner_adapter_delegates_sheets_window_key_and_alerts_case(cx: &mut TestAppContext) {
-        cx.executor().allow_parking();
-        let temporary = tempfile::tempdir().unwrap();
-        let actor = pm_kernel::KernelActor::spawn(Default::default());
-        let kernel = actor.handle();
-        let profile = temporary.path().join("profile");
-        let fonts = pm_render::text::host::RenderFonts::new(pm_text::host::FontBroker::new());
-        let audio = crate::linux::audio::Audio::new().unwrap();
-        let editor = cx.new(|cx| crate::linux::Editor::new(kernel, profile, fonts, audio, cx));
-        let owner = EditorHomeOwner::new(editor.downgrade(), 7);
-        assert_eq!(owner.window_key(), 7);
-
-        let blueprint = SheetBlueprint {
-            title: "Rename Project".into(),
-            line: None,
-            warning: None,
-            wide: false,
-            rows: vec![
-                SheetRowSpec::Text(SheetTextRow {
-                    id: "name".into(),
-                    label: "Name".into(),
-                    value: "Before".into(),
-                    secure: false,
-                    enabled: true,
-                    edit: crate::seams::sheet::EditPolicy::CONTINUOUS,
-                    note: None,
-                }),
-                SheetRowSpec::Button(SheetButtonSpec::action("apply", "Rename", true, false)),
-            ],
-            footer: vec!["apply".into()],
-            footer_leading: None,
-            sheet_keys: true,
-        };
-        let (sheet, text) = cx.update(|cx| {
-            let open = owner.open_sheet(blueprint, Some("name"), cx).unwrap();
-            owner.sheet_set_text(open.id, "name", "After", cx);
-            let text = owner.sheet_text(open.id, "name", cx);
-            owner.sheet_close(open.id, cx);
-            (open.id, text)
-        });
-        assert_eq!(text, "After");
-        let reopened = cx.update(|cx| {
-            owner
-                .open_sheet(
-                    SheetBlueprint {
-                        rows: vec![SheetRowSpec::Button(SheetButtonSpec::action(
-                            "close", "Close", true, false,
-                        ))],
-                        footer: vec!["close".into()],
-                        ..rename_blueprint_for_test()
-                    },
-                    None,
-                    cx,
-                )
-                .unwrap()
-                .id
-        });
-        assert_ne!(sheet, reopened);
-        cx.update(|cx| {
-            owner.sheet_close(reopened, cx);
-            let alert = crate::seams::alert::Alert::new(
-                "Move project to Trash?",
-                "You can put it back later.",
-                vec![
-                    crate::seams::alert::Button::new("Cancel", false).cancel(),
-                    crate::seams::alert::Button::new("Move to Trash", true).default(),
-                ],
-            );
-            let answer = owner.alert_bool(alert, cx).unwrap();
-            drop(answer);
-        });
-        actor.shutdown();
-    }
-
     fn rename_blueprint_for_test() -> SheetBlueprint {
         SheetBlueprint {
             title: "Adapter".into(),
@@ -2149,6 +1942,9 @@ mod tests {
         seed(cx, &home, vec![row("p1", "Launch Film", None)]);
         vcx.update(|_, cx| {
             let _ = home.update(cx, |home, cx| {
+                let png = crate::region_attach::encode_png(1, 1, &[255, 0, 0, 255]).unwrap();
+                let image = Arc::new(Image::from_bytes(ImageFormat::Png, png));
+                home.posters.insert("p1".into(), (None, Some(image)));
                 home.pump(cx);
             });
         });
@@ -2159,6 +1955,9 @@ mod tests {
         let search = vcx.debug_bounds("home-search").expect("search painted");
         let grid = vcx.debug_bounds("home-project-grid").expect("grid painted");
         let card = vcx.debug_bounds("home-card-p1").expect("card painted");
+        let poster = vcx.debug_bounds("home-poster-p1").expect("poster painted");
+        assert!(f32::from(poster.size.width) > 0.);
+        assert!(f32::from(poster.size.width) < f32::from(card.size.width));
         assert!((f32::from(sidebar.size.width) - 188.).abs() < 1.);
         assert!(f32::from(search.size.width) >= 319.);
         assert!(

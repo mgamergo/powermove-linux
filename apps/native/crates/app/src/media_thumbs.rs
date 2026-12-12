@@ -460,22 +460,24 @@ fn svg_rgba(path: &Path, max_edge: u32) -> Option<(usize, usize, Vec<u8>)> {
 /// A still through resvg (SVG), ImageIO's thumbnail reader (every format the
 /// app reads there), else FFmpeg (DPX).
 fn still(path: &Path, ffmpeg: Option<&Path>, cancel: Option<&AtomicBool>) -> Option<Picture> {
-    if let Some((w, h, rgba)) = svg_rgba(path, WIDTH) {
-        return Some(fitted(w, h, &rgba));
+    still_rgba(path, WIDTH)
+        .map(|(w, h, rgba)| fitted(w as usize, h as usize, &rgba))
+        .or_else(|| frame(path, 0., ffmpeg, cancel))
+}
+
+fn still_rgba(path: &Path, edge: u32) -> Option<(u32, u32, Picture)> {
+    if let Some((w, h, rgba)) = svg_rgba(path, edge) {
+        return Some((w as u32, h as u32, rgba));
     }
     let pool = pm_media::pool::FramePool::new(0);
-    match pm_media::image::imageio::read_preview(path, &pool, WIDTH) {
-        Ok(still) => {
-            let (w, h) = (still.frame.format.width, still.frame.format.height);
-            let unit = pm_media::image::imageio::rgba_unit(&still.frame).ok()?;
-            let rgba: Vec<u8> = unit
-                .iter()
-                .map(|v| (v.clamp(0., 1.) * 255.).round() as u8)
-                .collect();
-            Some(fitted(w, h, &rgba))
-        }
-        Err(_) => frame(path, 0., ffmpeg, cancel),
-    }
+    let still = pm_media::image::imageio::read_preview(path, &pool, edge).ok()?;
+    let (w, h) = (still.frame.format.width, still.frame.format.height);
+    let unit = pm_media::image::imageio::rgba_unit(&still.frame).ok()?;
+    let rgba = unit
+        .iter()
+        .map(|v| (v.clamp(0., 1.) * 255.).round() as u8)
+        .collect();
+    Some((w.try_into().ok()?, h.try_into().ok()?, rgba))
 }
 
 fn frame_picture(path: &Path, stdout: &[u8]) -> Option<Picture> {
@@ -506,12 +508,74 @@ fn frame(
             "scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease"
         ))
         .args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"]);
+    frame_picture(path, &decode_pixels(command, cancel)?)
+}
+
+/// Source seeks bypass the poster cache, whose key deliberately omits time.
+#[cfg(target_os = "linux")]
+pub(crate) fn source_picture(
+    item: &Item,
+    seconds: f64,
+    cancel: &AtomicBool,
+) -> Option<gpui::RenderImage> {
+    if cancel.load(Ordering::Acquire) {
+        return None;
+    }
+    let mut path = item.path.clone();
+    let mut at = seconds;
+    if item.kind == "video"
+        && let Some(sequence) = pm_media::image::sequence::Manifest::read(&path).ok()?
+    {
+        let number = sequence.number_at(seconds, sequence.rate()?.to_f64());
+        path = sequence.file(number);
+        if seconds == 0. && !path.is_file() {
+            path = sequence.file(*sequence.present_numbers(cancel).ok()??.first()?);
+        }
+        at = 0.;
+    }
+    let (width, height, pixels) = match item.kind.as_str() {
+        "audio" => (WIDTH, HEIGHT, waveform(&path)?),
+        "image" | "video" => {
+            if (item.kind == "image" || path != item.path)
+                && let Some((w, h, rgba)) = still_rgba(&path, 640)
+            {
+                return render_rgba(w, h, rgba);
+            }
+            let (ffmpeg, _) = crate::pro_media::ffmpeg()?;
+            let mut command = std::process::Command::new(ffmpeg);
+            command
+                .args(["-v", "error", "-ss", &format!("{at:.6}"), "-i"])
+                .arg(path)
+                .args(["-frames:v", "1", "-vf",
+                    "scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2",
+                    "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"]);
+            (640, 360, decode_pixels(command, Some(cancel))?)
+        }
+        _ => return None,
+    };
+    render_rgba(width, height, pixels)
+}
+
+#[cfg(target_os = "linux")]
+fn render_rgba(width: u32, height: u32, mut pixels: Picture) -> Option<gpui::RenderImage> {
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    Some(gpui::RenderImage::new(vec![image::Frame::new(
+        image::RgbaImage::from_raw(width, height, pixels)?,
+    )]))
+}
+
+fn decode_pixels(
+    mut command: std::process::Command,
+    cancel: Option<&AtomicBool>,
+) -> Option<Vec<u8>> {
     if cancel.is_none() {
         let out = command.output().ok()?;
         if !out.status.success() || out.stdout.is_empty() {
             return None;
         }
-        return frame_picture(path, &out.stdout);
+        return Some(out.stdout);
     }
     if is_cancelled(cancel) {
         return None;
@@ -551,7 +615,7 @@ fn frame(
     if !status.success() || stdout.is_empty() {
         return None;
     }
-    frame_picture(path, &stdout)
+    Some(stdout)
 }
 
 /// The first frame with two edges of the frames behind it (a sequence).
@@ -662,6 +726,42 @@ fn write_png(path: &Path, rgba: &[u8]) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn source_picture_seeks_sequence_frames_and_honours_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let sequence = pm_media::image::sequence::Manifest {
+            powermove_image_sequence: 1,
+            dir: dir.path().to_path_buf(),
+            prefix: "frame".into(),
+            suffix: ".png".into(),
+            padding: 3,
+            first: 1,
+            last: 2,
+            rate: [2, 1],
+        };
+        let item = Item {
+            asset: "clip".into(),
+            kind: "video".into(),
+            path: dir.path().join("clip.json"),
+            at: None,
+        };
+        std::fs::write(&item.path, sequence.to_bytes()).unwrap();
+        for (number, pixel) in [(1, [255, 0, 0]), (2, [0, 0, 255])] {
+            image::RgbImage::from_pixel(8, 8, image::Rgb(pixel))
+                .save(sequence.file(number))
+                .unwrap();
+        }
+        let cancel = AtomicBool::new(false);
+        let first = source_picture(&item, 0., &cancel).unwrap();
+        let second = source_picture(&item, 0.5, &cancel).unwrap();
+        // GPUI consumes BGRA.
+        assert_eq!(&first.as_bytes(0).unwrap()[..4], &[0, 0, 255, 255]);
+        assert_eq!(&second.as_bytes(0).unwrap()[..4], &[255, 0, 0, 255]);
+        cancel.store(true, Ordering::Release);
+        assert!(source_picture(&item, 0., &cancel).is_none());
+    }
 
     /// A still, a sequence and an audio file get a thumbnail at thumbnail
     /// size under the cache; a second ask finds the same file; the panel's
@@ -809,7 +909,6 @@ mod item_tests {
     }
 }
 
-#[cfg(target_os = "macos")]
 impl crate::session::Controller {
     /// The grid is shown (or the person chose it): make the open project's
     /// thumbnails from here on.

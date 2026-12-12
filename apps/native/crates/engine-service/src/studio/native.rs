@@ -1513,6 +1513,7 @@ mod immutable_mesh_cache_tests {
     use super::*;
     #[test]
     fn unavailable_live_video_keeps_the_receiving_model() {
+        let _gpu = pm_gpu::test_admission::acquire();
         use pm_studio3d_engine::compositor::Source;
         use serde_json::json;
 

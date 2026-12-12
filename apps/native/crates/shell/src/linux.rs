@@ -25,6 +25,7 @@ pub fn run(launch: impl FnOnce(&mut App) + 'static) -> anyhow::Result<()> {
 }
 
 pub use gpui_linux::current_headless_renderer;
+pub use gpui_linux::HTML_METADATA;
 
 #[cfg(test)]
 mod tests {

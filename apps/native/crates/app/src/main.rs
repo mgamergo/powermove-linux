@@ -51,12 +51,12 @@ mod takes_panel;
 mod v4_compile;
 mod v4_control;
 mod v4_menu;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 #[path = "linux_compile/v4_native.rs"]
 mod v4_native;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 mod v4_quote;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 mod v4_view;
 mod viewer_model;
 
@@ -73,7 +73,7 @@ fn node_string(node: &pm_model::Node) -> Option<&str> {
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 mod access;
 #[cfg(target_os = "linux")]
 mod action_toast;
@@ -83,133 +83,133 @@ mod after_open;
 mod agent_coedit;
 #[cfg(target_os = "linux")]
 mod agent_speech;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 #[path = "linux_compile/alert.rs"]
 mod alert;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 #[path = "linux_compile/agents.rs"]
 mod compile_agents;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 #[path = "linux/key_prompt.rs"]
 mod compile_key_prompt;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 mod appearance;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 #[path = "builtins_linux.rs"]
 mod builtins;
 #[cfg(target_os = "linux")]
 mod captions_generate;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 mod cloud_media;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 #[path = "linux_compile/colour.rs"]
 mod colour;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(all(test, target_os = "linux"))]
 mod compile_shell;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 #[path = "linux_compile/composition_sheet.rs"]
 mod composition_sheet;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 #[path = "linux_compile/agent_ops.rs"]
 mod compile_agent_ops;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 #[path = "linux_compile/interpret_sheet.rs"]
 mod interpret_sheet;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 #[path = "linux_compile/clipboard.rs"]
 mod compile_clipboard;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 #[path = "linux_compile/canvas_text.rs"]
 mod compile_canvas_text;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 #[path = "linux_compile/editing_sheets.rs"]
 mod editing_sheets;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 #[path = "linux_compile/application_panels.rs"]
 mod application_panels;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 #[path = "linux_compile/agent_clients.rs"]
 mod compile_agent_clients;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 #[path = "linux_compile/settings.rs"]
 mod compile_settings;
 #[cfg(target_os = "linux")]
 mod diag;
 #[cfg(target_os = "linux")]
 mod document_paths;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 #[path = "linux_compile/entry.rs"]
 mod entry;
 #[cfg(target_os = "linux")]
 mod error_log;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 mod export_coordinator;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 #[path = "linux_compile/extensions.rs"]
 mod extensions;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 #[path = "linux_compile/first_run.rs"]
 mod first_run;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 mod first_run_plan;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 mod frame_facts;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 mod generated_panel;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 mod ghost;
 #[cfg(target_os = "linux")]
 mod infinite_drag;
 #[cfg(target_os = "linux")]
 mod interaction_work;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 #[path = "linux_compile/library_surface.rs"]
 mod library_surface;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 #[path = "lifecycle_linux.rs"]
 mod lifecycle;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
-#[path = "linux_compile/linked_sync.rs"]
+#[cfg(target_os = "linux")]
 mod linked_sync;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 mod media;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 mod media_refresh;
 #[cfg(target_os = "linux")]
 mod media_thumbs;
 #[cfg(target_os = "linux")]
 mod notifications;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 mod pages;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 mod panels;
 mod platform;
 #[cfg(target_os = "linux")]
 mod play_range;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
-#[path = "linux_compile/poster.rs"]
+#[cfg(target_os = "linux")]
 mod poster;
 #[cfg(target_os = "linux")]
 mod pro_media;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
+mod storage;
+#[cfg(target_os = "linux")]
 #[path = "linux_compile/project_extensions.rs"]
 mod project_extensions;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 #[path = "linux_compile/project_library.rs"]
 mod project_library;
 mod project_library_shared;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 #[path = "linux_compile/raster_overrides.rs"]
 mod raster_overrides;
 #[cfg(target_os = "linux")]
 mod recent_work;
 #[cfg(target_os = "linux")]
 mod region_attach;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 mod render_frames;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 mod rows;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 mod session;
 #[cfg(target_os = "linux")]
 #[path = "settings_window/model.rs"]
@@ -219,22 +219,20 @@ mod shortcuts;
 mod shuttle;
 #[cfg(target_os = "linux")]
 mod skimming;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 #[path = "linux_compile/store_window.rs"]
 mod store_window;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 #[path = "linux_compile/studio_panes.rs"]
 mod studio_panes;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 #[path = "surface_routes_linux.rs"]
 mod surface_routes;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
-#[path = "linux_compile/svg_source.rs"]
+#[cfg(target_os = "linux")]
 mod svg_source;
 #[cfg(target_os = "linux")]
 mod tasks_window;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
-#[path = "linux_compile/telemetry.rs"]
+#[cfg(target_os = "linux")]
 mod telemetry;
 #[cfg(target_os = "linux")]
 mod text_host;
@@ -245,14 +243,18 @@ mod timeline_surface;
 mod transcription;
 #[cfg(target_os = "linux")]
 mod transitions;
+#[cfg(target_os = "linux")]
+mod figma_paste;
+#[cfg(target_os = "linux")]
+mod vector_panels;
 mod vector_thumbnail;
 mod version;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 #[path = "viewer2_linux.rs"]
 mod viewer2;
 #[cfg(target_os = "linux")]
 mod waveforms;
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 mod workspaces;
 
 #[cfg(target_os = "macos")]
@@ -277,12 +279,5 @@ mod surfaces;
 
 #[cfg(target_os = "linux")]
 fn main() -> anyhow::Result<()> {
-    #[cfg(feature = "linux-compile-shell")]
-    {
-        entry::run()
-    }
-    #[cfg(not(feature = "linux-compile-shell"))]
-    {
-        linux::entry::run()
-    }
+    entry::run()
 }

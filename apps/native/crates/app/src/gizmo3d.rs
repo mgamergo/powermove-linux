@@ -520,7 +520,7 @@ impl GizmoSurface {
                                 next: ui,
                             }],
                         })
-                        .await;
+                        .wait();
                 }
             })
             .detach();
