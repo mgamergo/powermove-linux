@@ -2208,6 +2208,39 @@ impl Renderer {
             depth_id,
             SnapshotRows::TopDown,
             None,
+            None,
+        )
+    }
+
+    /// [`Self::render_into`], also writing the display-encoded frame before
+    /// `request.output_tone` to `pre_tone`. Scope analysis needs that frame:
+    /// applying the same output tone to the already-toned presentation would
+    /// compress highlights twice. The extra write is only the final color
+    /// pass, not another composition render. `pre_tone` must match `target`'s
+    /// size and format.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_into_with_pre_tone(
+        &mut self,
+        document: &Document,
+        composition: &str,
+        time: Ticks,
+        request: &RenderRequest,
+        assets: &dyn AssetResolver,
+        target: &Target,
+        depth_id: Option<&Target>,
+        pre_tone: &Target,
+    ) -> Result<Rendered, RenderError> {
+        self.render_into_rows(
+            document,
+            composition,
+            time,
+            request,
+            assets,
+            target,
+            depth_id,
+            SnapshotRows::TopDown,
+            None,
+            Some(pre_tone),
         )
     }
 
@@ -2283,6 +2316,7 @@ impl Renderer {
             None,
             SnapshotRows::TopDown,
             Some(copy),
+            None,
         )
         .map(|rendered| (rendered, SnapshotRows::TopDown))
     }
@@ -2318,6 +2352,7 @@ impl Renderer {
             None,
             rows,
             copy,
+            None,
         )
         .map(|rendered| (rendered, rows))
     }
@@ -2334,6 +2369,7 @@ impl Renderer {
         depth_id: Option<&Target>,
         rows: SnapshotRows,
         copy: Option<&pm_gpu::readback::ReadbackCopy>,
+        pre_tone: Option<&Target>,
     ) -> Result<Rendered, RenderError> {
         self.check_device()?;
         if let Some(studio) = self.scene3d.provider.as_mut() {
@@ -2350,6 +2386,7 @@ impl Renderer {
                 depth_id,
                 rows,
                 copy,
+                pre_tone,
             );
         }
         self.effects.fallback.retries.clear();
@@ -2367,6 +2404,7 @@ impl Renderer {
                 depth_id,
                 rows,
                 copy,
+                pre_tone,
             );
             let Some(host) = self.fallback_host.clone() else {
                 break result;
@@ -2458,8 +2496,18 @@ impl Renderer {
         depth_id: Option<&Target>,
         rows: SnapshotRows,
         copy: Option<&pm_gpu::readback::ReadbackCopy>,
+        pre_tone: Option<&Target>,
     ) -> Result<Rendered, RenderError> {
         request.validate()?;
+        if let Some(pre_tone) = pre_tone {
+            if (pre_tone.width(), pre_tone.height(), pre_tone.format())
+                != (target.width(), target.height(), target.format())
+            {
+                return Err(RenderError::Request(
+                    "the pre-tone target must match the render target's size and format".into(),
+                ));
+            }
+        }
         // One look at each media file per frame (`media::StampFrame`).
         let _stamps = crate::media::StampFrame::begin();
         if self.effects.versioned_builtins {
@@ -2779,6 +2827,15 @@ impl Renderer {
                 && !held
                 && !abandoned;
             if complete && pooled_gl_rows.is_some() {
+                if let Some(pre_tone) = pre_tone {
+                    exec.finish_color(
+                        &mut encoder,
+                        gl_rows,
+                        pre_tone,
+                        rows == SnapshotRows::TopDown,
+                        None,
+                    );
+                }
                 exec.finish_color(
                     &mut encoder,
                     gl_rows,
