@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 
 /// A generated rendition of an original.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -562,8 +562,33 @@ pub struct Usage {
     pub renders: u64,
 }
 
+/// One in-process index per profile. Windows sharing a profile see the same
+/// renditions and serialise the same records instead of overwriting each
+/// other with independently loaded snapshots.
+fn shared_index(profile: &Path, objects: &Path) -> Arc<Mutex<Index>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<Index>>>>> = OnceLock::new();
+    let key = std::fs::canonicalize(profile).unwrap_or_else(|_| profile.to_path_buf());
+    let mut registry = REGISTRY
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap();
+    registry.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(index) = registry.get(&key).and_then(Weak::upgrade) {
+        return index;
+    }
+    let index = Arc::new(Mutex::new(load(profile, objects)));
+    registry.insert(key, Arc::downgrade(&index));
+    index
+}
+
+impl State {
+    fn index(&self) -> std::sync::MutexGuard<'_, Index> {
+        self.index.lock().unwrap()
+    }
+}
+
 struct State {
-    index: Index,
+    index: Arc<Mutex<Index>>,
     /// Original path → content, as the last identification found it. The
     /// main thread reads this, never the disk.
     known: HashMap<PathBuf, String>,
@@ -839,7 +864,8 @@ fn load(profile: &Path, objects: &Path) -> Index {
 /// fitted into the former landscape HD box.
 fn earlier_recipe(inner: &Inner, content: &str, original: &Path) -> Vec<Rendition> {
     let stale = |state: &State| -> Vec<Rendition> {
-        let Some(record) = state.index.contents.get(content) else {
+        let index = state.index();
+        let Some(record) = index.contents.get(content) else {
             return vec![];
         };
         [Rendition::Proxy, Rendition::Optimized]
@@ -871,10 +897,11 @@ fn earlier_recipe(inner: &Inner, content: &str, original: &Path) -> Vec<Renditio
     if !affected {
         return vec![];
     }
-    let mut state = inner.state.lock().unwrap();
+    let state = inner.state.lock().unwrap();
     let kinds = stale(&state);
+    let mut index = state.index();
     for kind in &kinds {
-        state.index.take(content, *kind);
+        index.take(content, *kind);
     }
     kinds
 }
@@ -1199,7 +1226,8 @@ impl Inner {
         // Serialise snapshot + rename across the file thread and both encoders,
         // without holding the UI's state lock during filesystem writes.
         let _writing = self.index_write.lock().unwrap();
-        let bytes = serde_json::to_vec_pretty(&self.state.lock().unwrap().index);
+        let index = self.state.lock().unwrap().index.clone();
+        let bytes = serde_json::to_vec_pretty(&*index.lock().unwrap());
         if let Ok(bytes) = bytes {
             let _ = write_atomic(&index_path(&self.profile), &bytes);
         }
@@ -1224,7 +1252,7 @@ impl Inner {
             .state
             .lock()
             .unwrap()
-            .index
+            .index()
             .stamps
             .iter()
             .find(|(s, _)| *s == source)
@@ -1232,9 +1260,10 @@ impl Inner {
             return Ok(content.clone());
         }
         let content = format!("b3:{}", hash_file(path, stop)?);
-        let mut state = self.state.lock().unwrap();
-        state.index.stamps.retain(|(s, _)| s.path != source.path);
-        state.index.stamps.push((source, content.clone()));
+        let state = self.state.lock().unwrap();
+        let mut index = state.index();
+        index.stamps.retain(|(s, _)| s.path != source.path);
+        index.stamps.push((source, content.clone()));
         Ok(content)
     }
 
@@ -1270,7 +1299,7 @@ impl Inner {
             .state
             .lock()
             .unwrap()
-            .index
+            .index()
             .stamps
             .iter()
             .find(|(s, _)| *s == stamp)
@@ -1289,9 +1318,10 @@ impl Inner {
                 std::io::Error::new(std::io::ErrorKind::InvalidData, "not a sequence")
             })?;
         let content = format!("seq:{identity}");
-        let mut state = self.state.lock().unwrap();
-        state.index.stamps.retain(|(s, _)| s.path != stamp.path);
-        state.index.stamps.push((stamp, content.clone()));
+        let state = self.state.lock().unwrap();
+        let mut index = state.index();
+        index.stamps.retain(|(s, _)| s.path != stamp.path);
+        index.stamps.push((stamp, content.clone()));
         Ok(Some(content))
     }
 
@@ -1300,7 +1330,8 @@ impl Inner {
         let mut state = self.state.lock().unwrap();
         let fresh =
             state.known.insert(path.to_path_buf(), content.to_owned()) != Some(content.to_owned());
-        let assets = state.index.assets.entry(project.to_owned()).or_default();
+        let mut index = state.index();
+        let assets = index.assets.entry(project.to_owned()).or_default();
         fresh | (assets.insert(asset.to_owned(), content.to_owned()) != Some(content.to_owned()))
     }
 
@@ -1309,7 +1340,7 @@ impl Inner {
         let files: Vec<PathBuf> = {
             let state = self.state.lock().unwrap();
             state
-                .index
+                .index()
                 .contents
                 .values()
                 .flat_map(|r| [r.proxy.as_ref(), r.optimized.as_ref()])
@@ -1328,14 +1359,14 @@ impl Inner {
     /// offline) the last one identified.
     fn content_for(
         state: &State,
+        index: &Index,
         project: &str,
         asset: &str,
         original: Option<&Path>,
     ) -> Option<String> {
         match original {
             Some(path) => state.known.get(path).cloned(),
-            None => state
-                .index
+            None => index
                 .assets
                 .get(project)
                 .and_then(|a| a.get(asset))
@@ -1429,16 +1460,18 @@ impl Inner {
         assets: &[(String, Option<PathBuf>)],
     ) -> usize {
         let mut removed = 0;
-        let mut state = self.state.lock().unwrap();
+        let state = self.state.lock().unwrap();
         for (asset, original) in assets {
             if original.is_none() && kind == Rendition::Proxy {
                 continue;
             }
-            let Some(content) = Self::content_for(&state, project, asset, original.as_deref())
+            let mut index = state.index();
+            let Some(content) =
+                Self::content_for(&state, &index, project, asset, original.as_deref())
             else {
                 continue;
             };
-            state.index.take(&content, kind);
+            index.take(&content, kind);
             removed += 1;
         }
         drop(state);
@@ -1459,7 +1492,7 @@ impl Inner {
             .map_err(|_| "The original can't be read.".to_owned())?;
         self.note(project, asset, original, &content);
         let mut state = self.state.lock().unwrap();
-        state.index.put(
+        state.index().put(
             &content,
             Rendition::Proxy,
             File {
@@ -1480,7 +1513,7 @@ impl Inner {
     /// bytes freed.
     fn clear(&self, pinned: &BTreeSet<String>) -> u64 {
         let mut freed = 0;
-        let mut state = self.state.lock().unwrap();
+        let state = self.state.lock().unwrap();
         let busy: BTreeSet<PathBuf> = state.jobs.values().map(|j| j.source.clone()).collect();
         let busy_contents: BTreeSet<String> = state
             .known
@@ -1490,37 +1523,39 @@ impl Inner {
             .collect();
         // Where each content's bytes can still be read.
         let mut online: BTreeSet<String> = BTreeSet::new();
-        for (source, content) in &state.index.stamps {
+        let mut index = state.index();
+        for (source, content) in &index.stamps {
             if source.path.is_file() {
                 online.insert(content.clone());
             }
         }
-        for content in state.index.contents.keys() {
+        for content in index.contents.keys() {
             if let Some(name) = content.strip_prefix("obj:")
                 && self.objects.join(name).is_file()
             {
                 online.insert(content.clone());
             }
         }
-        let contents: Vec<String> = state.index.contents.keys().cloned().collect();
+        let contents: Vec<String> = index.contents.keys().cloned().collect();
         for content in contents {
             if pinned.contains(&content) || busy_contents.contains(&content) {
                 continue;
             }
             for kind in [Rendition::Proxy, Rendition::Optimized] {
                 // An attached record is the person's: never forgotten here.
-                let generated = state.index.contents[&content]
+                let generated = index.contents[&content]
                     .get(kind)
                     .is_some_and(|f| !f.attached);
                 // A proxy of bytes nowhere on disk is the only playable copy.
                 if generated && (kind == Rendition::Optimized || online.contains(&content)) {
-                    freed += state.index.take(&content, kind);
+                    freed += index.take(&content, kind);
                 }
-                if !state.index.contents.contains_key(&content) {
+                if !index.contents.contains_key(&content) {
                     break;
                 }
             }
         }
+        drop(index);
         drop(state);
         #[cfg(target_os = "macos")]
         if let Ok(storage) = self.storage(&self.preferences())
@@ -1674,7 +1709,7 @@ impl Inner {
             .state
             .lock()
             .unwrap()
-            .index
+            .index()
             .contents
             .get(&content)
             .and_then(|r| r.get(kind))
@@ -1796,18 +1831,19 @@ impl Inner {
     /// it was published.
     fn publish(&self, content: &str, kind: Rendition, before: Option<&File>, made: File) -> bool {
         let mut state = self.state.lock().unwrap();
-        let now = state
-            .index
+        let shared = state.index.clone();
+        let mut index = shared.lock().unwrap();
+        let now = index
             .contents
             .get(content)
             .and_then(|r| r.get(kind))
             .cloned();
         if now.as_ref() == before {
-            state.index.put(content, kind, made.clone());
+            index.put(content, kind, made.clone());
             state.present.insert(made.path);
             true
         } else {
-            state.index.retire_file(&made);
+            index.retire_file(&made);
             false
         }
     }
@@ -1952,18 +1988,20 @@ impl Inner {
                 // are made again of these.
                 {
                     let state = inner.state.lock().unwrap();
-                    let earlier = state
-                        .index
+                    let index = state.index();
+                    let earlier = index
                         .assets
                         .get(&project)
                         .and_then(|a| a.get(asset))
                         .filter(|earlier| **earlier != content)
-                        .and_then(|earlier| state.index.contents.get(earlier));
+                        .and_then(|earlier| index.contents.get(earlier))
+                        .cloned();
                     for (kind, title) in [
                         (Rendition::Proxy, "Update proxy"),
                         (Rendition::Optimized, "Update optimized media"),
                     ] {
                         if earlier
+                            .as_ref()
                             .and_then(|r| r.get(kind))
                             .is_some_and(|f| !f.attached)
                         {
@@ -1983,13 +2021,13 @@ impl Inner {
                 }
                 // Retired at load: an earlier sequence pipeline made it.
                 {
-                    let mut state = inner.state.lock().unwrap();
+                    let state = inner.state.lock().unwrap();
                     for (kind, title) in [
                         (Rendition::Proxy, "Update proxy"),
                         (Rendition::Optimized, "Update optimized media"),
                     ] {
                         let key = (project.clone(), asset.clone(), kind);
-                        if state.index.regenerate.remove(&key) {
+                        if state.index().regenerate.remove(&key) {
                             renew.push((kind, (asset.clone(), title.into(), path.clone())));
                             changed = true;
                         }
@@ -2013,12 +2051,12 @@ impl Inner {
                 }
                 let state = inner.state.lock().unwrap();
                 let original_only = state
-                    .index
+                    .index()
                     .play_original
                     .get(&project)
                     .is_some_and(|ids| ids.contains(asset));
                 let ready = state
-                    .index
+                    .index()
                     .contents
                     .get(&content)
                     .and_then(|r| r.proxy.as_ref())
@@ -2133,7 +2171,7 @@ impl ProMedia {
         let media = Self {
             inner: Arc::new(Inner {
                 state: Mutex::new(State {
-                    index: load(&profile, &objects),
+                    index: shared_index(&profile, &objects),
                     known: HashMap::new(),
                     present: HashSet::new(),
                     jobs: BTreeMap::new(),
@@ -2331,13 +2369,16 @@ impl ProMedia {
         };
         for asset in assets {
             let original = media.originals.get(asset).cloned();
-            let Some(content) = Inner::content_for(&state, project, asset, original.as_deref())
+            let index = state.index();
+            let Some(content) =
+                Inner::content_for(&state, &index, project, asset, original.as_deref())
             else {
                 continue;
             };
-            let Some(r) = state.index.contents.get(&content) else {
+            let Some(r) = index.contents.get(&content).cloned() else {
                 continue;
             };
+            drop(index);
             if state.preview_large.contains(&content) {
                 media.automatic_proxies.insert(asset.clone());
             }
@@ -2349,7 +2390,7 @@ impl ProMedia {
             }
         }
         media.play_original = state
-            .index
+            .index()
             .play_original
             .get(project)
             .cloned()
@@ -2361,9 +2402,12 @@ impl ProMedia {
         let tasks = self.inner.tasks.lock().unwrap();
         let state = self.inner.state.lock().unwrap();
         let mut out = [Status::Absent, Status::Absent];
-        if let Some(r) = Inner::content_for(&state, project, asset, original)
-            .and_then(|c| state.index.contents.get(&c))
-        {
+        let record = {
+            let index = state.index();
+            Inner::content_for(&state, &index, project, asset, original)
+                .and_then(|c| index.contents.get(&c).cloned())
+        };
+        if let Some(r) = record {
             for (i, kind) in [Rendition::Proxy, Rendition::Optimized]
                 .into_iter()
                 .enumerate()
@@ -2399,7 +2443,7 @@ impl ProMedia {
             .state
             .lock()
             .unwrap()
-            .index
+            .index()
             .play_original
             .get(project)
             .is_some_and(|s| s.contains(asset))
@@ -2408,21 +2452,21 @@ impl ProMedia {
     /// Always Play Original on or off for `assets` (saved on the file thread).
     pub fn set_play_original(&self, project: &str, assets: &[String], on: bool) {
         {
-            let mut state = self.inner.state.lock().unwrap();
-            let set = state
-                .index
-                .play_original
-                .entry(project.to_owned())
-                .or_default();
-            for a in assets {
-                if on {
-                    set.insert(a.clone());
-                } else {
-                    set.remove(a);
+            let state = self.inner.state.lock().unwrap();
+            let mut index = state.index();
+            let empty = {
+                let set = index.play_original.entry(project.to_owned()).or_default();
+                for a in assets {
+                    if on {
+                        set.insert(a.clone());
+                    } else {
+                        set.remove(a);
+                    }
                 }
-            }
-            if set.is_empty() {
-                state.index.play_original.remove(project);
+                set.is_empty()
+            };
+            if empty {
+                index.play_original.remove(project);
             }
         }
         self.inner.io(|inner| inner.save());
@@ -2484,7 +2528,8 @@ impl ProMedia {
         self.io_answer(move |inner| {
             let contents: BTreeSet<String> = {
                 let state = inner.state.lock().unwrap();
-                let assets = state.index.assets.get(&project);
+                let index = state.index();
+                let assets = index.assets.get(&project);
                 pinned
                     .iter()
                     .filter_map(|a| assets.and_then(|m| m.get(a)).cloned())
@@ -3281,7 +3326,7 @@ mod tests {
             .state
             .lock()
             .unwrap()
-            .index
+            .index()
             .put(&c, Rendition::Proxy, f);
         let freed = media
             .clear("pb".into(), vec!["y".into()])
@@ -3299,7 +3344,7 @@ mod tests {
         std::fs::write(&elsewhere, b"other bytes").unwrap();
         identify(&media, "pc", &[("z", &elsewhere)]);
         let other = media.inner.state.lock().unwrap().known[&elsewhere].clone();
-        media.inner.state.lock().unwrap().index.put(
+        media.inner.state.lock().unwrap().index().put(
             &other,
             Rendition::Proxy,
             File {
@@ -3314,7 +3359,7 @@ mod tests {
         let state = media.inner.state.lock().unwrap();
         assert!(
             state
-                .index
+                .index()
                 .contents
                 .get(&other)
                 .is_some_and(|r| r.proxy.is_some())
@@ -3341,7 +3386,7 @@ mod tests {
             .state
             .lock()
             .unwrap()
-            .index
+            .index()
             .put(&c, Rendition::Proxy, f);
         identify(&media, "p", &[("a", &object)]);
         // The resolver touches reused objects.
@@ -3404,13 +3449,13 @@ mod tests {
             .state
             .lock()
             .unwrap()
-            .index
+            .index()
             .put("b3:c", Rendition::Proxy, mine.clone());
         let made = generated("b3:c", &files[1]).1;
         assert!(!inner.publish("b3:c", Rendition::Proxy, None, made));
         assert!(!files[1].exists(), "the late file is retired");
         assert!(files[0].exists());
-        let r = inner.state.lock().unwrap().index.contents["b3:c"].clone();
+        let r = inner.state.lock().unwrap().index().contents["b3:c"].clone();
         assert_eq!(r.proxy, Some(mine.clone()));
         // Unchanged since it began: published; the replaced attached file
         // stays on disk, a replaced generated one goes.
@@ -3829,13 +3874,13 @@ mod tests {
                 .state
                 .lock()
                 .unwrap()
-                .index
+                .index()
                 .regenerate
                 .contains(&("p".to_owned(), "c".to_owned(), Rendition::Proxy)),
             "it is not made again"
         );
         assert_eq!(
-            media.inner.state.lock().unwrap().index.contents[&other]
+            media.inner.state.lock().unwrap().index().contents[&other]
                 .proxy
                 .as_ref()
                 .map(|f| &f.path),
@@ -3921,7 +3966,7 @@ mod tests {
             content(&media, &mine),
         );
         let proxy = |media: &ProMedia, content: &str| {
-            media.inner.state.lock().unwrap().index.contents[content]
+            media.inner.state.lock().unwrap().index().contents[content]
                 .proxy
                 .clone()
                 .unwrap()
@@ -4353,7 +4398,7 @@ mod tests {
                             .state
                             .lock()
                             .unwrap()
-                            .index
+                            .index()
                             .assets
                             .entry("p".into())
                             .or_default()
@@ -4370,6 +4415,45 @@ mod tests {
             serde_json::from_slice(&std::fs::read(index_path(&media.inner.profile)).unwrap())
                 .unwrap();
         assert_eq!(saved.assets["p"].len(), 80);
+    }
+
+    #[test]
+    fn same_profile_windows_share_renditions_through_persist_and_reload() {
+        let (_dir, first) = service();
+        let profile = first.inner.profile.clone();
+        let objects = first.inner.objects.clone();
+        let second = ProMedia::new(
+            profile.clone(),
+            objects.clone(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let proxy_a = _dir.path().join("window-a-proxy.mov");
+        let proxy_b = _dir.path().join("window-b-proxy.mov");
+        std::fs::write(&proxy_a, b"window a rendition").unwrap();
+        std::fs::write(&proxy_b, b"window b rendition").unwrap();
+        let (content_a, file_a) = generated("b3:window-a", &proxy_a);
+        let (content_b, file_b) = generated("b3:window-b", &proxy_b);
+        first
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .index()
+            .put(&content_a, Rendition::Proxy, file_a.clone());
+        second.inner.state.lock().unwrap().index().put(
+            &content_b,
+            Rendition::Proxy,
+            file_b.clone(),
+        );
+        first.inner.save();
+        drop(first);
+        drop(second);
+
+        let reopened = ProMedia::new(profile, objects, Arc::new(AtomicBool::new(false)));
+        let state = reopened.inner.state.lock().unwrap();
+        let index = state.index();
+        assert_eq!(index.contents[&content_a].proxy, Some(file_a));
+        assert_eq!(index.contents[&content_b].proxy, Some(file_b));
     }
 
     #[test]
@@ -4593,11 +4677,15 @@ mod tests {
         {
             let state = reopened.inner.state.lock().unwrap();
             assert_eq!(
-                state.index.assets.get("existing").and_then(|a| a.get("a")),
+                state
+                    .index()
+                    .assets
+                    .get("existing")
+                    .and_then(|a| a.get("a")),
                 Some(&content)
             );
             assert!(
-                state.index.contents.is_empty(),
+                state.index().contents.is_empty(),
                 "the persisted project has no preview yet"
             );
         }
