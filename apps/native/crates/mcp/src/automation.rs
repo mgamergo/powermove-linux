@@ -1351,6 +1351,12 @@ impl Automation {
                 )
             })
             .unwrap_or_default();
+        #[cfg(target_os = "linux")]
+        let bundle = {
+            let mut bundle = bundle;
+            bundle.preserve_project_records(&view.snapshot);
+            bundle
+        };
         bundle.add_to(&mut plan).map_err(Error::invalid)?;
         let receipt = plan.run().map_err(Error::kernel)?;
         if !receipt.unavailable_links.is_empty() {

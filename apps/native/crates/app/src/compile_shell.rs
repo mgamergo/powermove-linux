@@ -1576,6 +1576,65 @@ mod tests {
     }
 
     #[gpui::test]
+    fn portable_exports_keep_inert_extension_records_only_when_requested(cx: &mut TestAppContext) {
+        use pm_kernel::project_io::{OpenOptions, open_project};
+        use pm_mcp::project_extensions::Bundle;
+        let fixture = real_controller_fixture(cx);
+        let path = fixture.profile.join("source.pmv");
+        let manifest =
+            pm_model::json::parse(r#"{"version":1,"entries":[],"vendorField":"preserved"}"#)
+                .unwrap();
+        let files =
+            pm_model::json::parse(r#"{"toy":{"manifest.json":"eyJ0b3kiOiB0cnVlfQ=="}}"#).unwrap();
+        let document = pm_model::json::parse(
+            r#"{"id":"demo","name":"Demo","compId":"main","w":320,"h":180,"fps":24,"dur":1,"layers":[],"assets":{},"comps":{}}"#,
+        )
+        .unwrap();
+        save_fixture_document(&path, document, Some((manifest.clone(), files.clone())));
+        let (snapshot, inventory) = fixture.entity.update(cx, |controller, cx| {
+            controller
+                .compile_open(
+                    "portable",
+                    pm_kernel::session::SessionSource::File(path),
+                    cx,
+                )
+                .unwrap();
+            let snapshot = controller.published.as_ref().unwrap().snapshot.clone();
+            let inventory = crate::project_extensions::Inventory::new(controller, &snapshot);
+            (snapshot, inventory)
+        });
+        let direct = inventory.collect(&snapshot, true);
+        let queued = Bundle::from_queue(&direct.queued()).unwrap();
+        let excluded = inventory.collect(&snapshot, false);
+        for (name, bundle, include) in [
+            ("direct", direct, true),
+            ("queued", queued, true),
+            ("excluded", excluded, false),
+        ] {
+            let path = fixture.profile.join(format!("{name}.pmv"));
+            pm_builtins::delivery::portable_with_extensions(
+                &snapshot,
+                &Default::default(),
+                &path,
+                false,
+                &std::sync::atomic::AtomicBool::new(false),
+                |plan| bundle.add_to(plan),
+            )
+            .unwrap();
+            let extra = open_project(&path, OpenOptions::default())
+                .unwrap()
+                .file
+                .envelope
+                .extra;
+            assert_eq!(
+                extra.get("extensions/manifest"),
+                include.then_some(&manifest)
+            );
+            assert_eq!(extra.get("extensions/files"), include.then_some(&files));
+        }
+    }
+
+    #[gpui::test]
     fn extension_entries_round_trip_through_the_real_controller(cx: &mut TestAppContext) {
         use pm_kernel::project_io::{OpenOptions, open_project};
         let fixture = real_controller_fixture(cx);

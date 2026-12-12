@@ -4,6 +4,7 @@ import ts from "typescript";
 import { createRoot, type Commit, type SnapshotNode } from "../../src/index";
 import type { SurfaceRoot } from "../../src/renderer";
 import { SettingsPanel } from "./index";
+import { withGeneralFieldBindings } from "./mount";
 import { fixture, publication, extension, bindings } from "./fixtures";
 import type { SettingsModel } from "./model";
 import { accessibility } from "./validation";
@@ -486,8 +487,50 @@ test("an extension's row turns it on or off with its own switch, without opening
   root.dispose();
   f.model.dispose();
 });
+test("Linux privacy override keeps its switch binding for opt-in and revocation", async () => {
+  const mounted = withGeneralFieldBindings(
+    publication({
+      rows: [
+        {
+          id: "share-usage-data",
+          section: "privacy",
+          group: "Usage Data",
+          label: "Share Usage and Error Reports",
+          control: "switch",
+          profileKey: "shareUsageData",
+          value: false,
+          hidden: false,
+        },
+      ],
+    }),
+    (names) => Object.fromEntries(names.map((name) => [name, `lease:${name}`])),
+  );
+  const { model, settings } = fixture({ rows: mounted.rows });
+  await model.hydrate();
+  expect(model.rows.find((row) => row.id === "share-usage-data")).toMatchObject({
+    binding: "lease:share-usage-data",
+    value: false,
+  });
+  model.show("privacy");
+  const { root, commits } = recorder();
+  for (const value of [true, false]) {
+    await root.render(<SettingsPanel model={model} bindings={bindings} />);
+    const toggle = find(root, "Share Usage and Error Reports", "switch");
+    expect(toggle.props["aria-checked"]).toBe(!value);
+    expect(toggle.props.disabled).not.toBe(true);
+    await event(root, toggle.id, "change", { value });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(settings.get("shareUsageData")).toBe(value);
+  }
+  replay(commits);
+  root.dispose();
+  model.dispose();
+});
+
 test("AX contract has labelled groups, native sidebar, search/list first focus and no secrets", async () => {
-  const f = fixture();
+  const f = fixture(withGeneralFieldBindings(publication(), (names) =>
+    Object.fromEntries(names.map((name) => [name, `lease:${name}`])),
+  ));
   f.model.show();
   const { root, commits } = recorder();
   await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
@@ -565,7 +608,9 @@ test("panel browser bundle mounts without Node, Chromium or DOM globals", async 
 });
 
 test("actual AccessKit projection contains every node, group labels, selection and ordered focus", async () => {
-  const f = fixture();
+  const f = fixture(withGeneralFieldBindings(publication(), (names) =>
+    Object.fromEntries(names.map((name) => [name, `lease:${name}`])),
+  ));
   f.model.show();
   const { root, commits } = recorder();
   await root.render(<SettingsPanel model={f.model} bindings={bindings} />);

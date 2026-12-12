@@ -47,14 +47,18 @@ impl Inventory {
         let Some(root) = snapshot.root() else {
             return pm_mcp::project_extensions::Bundle::default();
         };
-        pm_mcp::project_extensions::Bundle::collect(
+        let mut bundle = pm_mcp::project_extensions::Bundle::collect(
             pm_mcp::project_extensions::references(root),
             &std::collections::BTreeMap::new(),
             &self.owners,
             crate::seams::extensions::builtin_definitions(),
             &self.unavailable,
             include,
-        )
+        );
+        if include {
+            bundle.preserve_project_records(snapshot);
+        }
+        bundle
     }
 }
 
