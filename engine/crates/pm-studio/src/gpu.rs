@@ -82,6 +82,8 @@ pub const DISPLAY_TONE_WGSL: &str = include_str!("shaders/display-tone.wgsl");
 pub struct PresentTarget<'a> {
     pub view: &'a wgpu::TextureView,
     pub format: wgpu::TextureFormat,
+    /// Output texture size. Live may have traced at a lower internal size.
+    pub size: [u32; 2],
     pub layer: Option<u32>,
     pub include_void: bool,
     pub flip_y: bool,
@@ -1804,6 +1806,10 @@ impl Renderer {
                 self.height,
                 target.layer.map_or(0, |l| l + 1),
                 flags,
+                target.size[0],
+                target.size[1],
+                0,
+                0,
             ]),
         );
         let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1869,7 +1875,7 @@ impl Renderer {
             });
             let params = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("present params"),
-                size: 16,
+                size: 32,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -2296,7 +2302,16 @@ impl Renderer {
             self.queue.write_buffer(
                 &p.params,
                 0,
-                bytemuck::cast_slice(&[w, h, t.layer.map_or(0, |l| l + 1), flags]),
+                bytemuck::cast_slice(&[
+                    w,
+                    h,
+                    t.layer.map_or(0, |l| l + 1),
+                    flags,
+                    t.size[0],
+                    t.size[1],
+                    0,
+                    0,
+                ]),
             );
             let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("present"),

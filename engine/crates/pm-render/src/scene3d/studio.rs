@@ -347,6 +347,7 @@ impl StudioPass {
             PresentTarget {
                 view: &target.view,
                 format: wgpu::TextureFormat::Rgba8Unorm,
+                size: [w, h],
                 layer: Some(object as u32),
                 include_void: background,
                 flip_y: true,

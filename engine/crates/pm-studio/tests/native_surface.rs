@@ -79,6 +79,7 @@ fn prepared_layers_share_one_filter_and_preserve_their_masks() {
         r.present_frame(PresentTarget {
             view: &view,
             format: t.format(),
+            size: [128, 72],
             layer: Some(layer),
             include_void: false,
             flip_y: false,

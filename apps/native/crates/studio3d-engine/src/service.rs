@@ -603,6 +603,8 @@ impl StudioService {
             failures,
             ..
         } = self.prepare_scene(source, request.clone(), tier)?;
+        #[cfg(not(feature = "oidn"))]
+        let _ = (width, height);
         let r = self.renderer.as_mut().unwrap();
         r.live = tier == Tier::QualityLive;
         r.sampling_policy = quality.map_or(Default::default(), |q| q.sampling);
@@ -743,8 +745,8 @@ impl StudioService {
             let texture = r.device().create_texture(&wgpu::TextureDescriptor {
                 label: Some("studio compositor layer"),
                 size: wgpu::Extent3d {
-                    width,
-                    height,
+                    width: request.width,
+                    height: request.height,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
@@ -760,6 +762,7 @@ impl StudioService {
             let target = PresentTarget {
                 view: &view,
                 format: wgpu::TextureFormat::Rgba8Unorm,
+                size: [request.width, request.height],
                 layer: Some(*mask),
                 include_void: *include_void,
                 flip_y,

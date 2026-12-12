@@ -1,9 +1,11 @@
 // Present one layer's pixels from a shared trace: a full-screen triangle that
 // reads the composed display buffer and the first-hit object ids (gbuf.z), keeping
 // only `object` (0 keeps everything). Output is premultiplied RGBA, upright.
+// Live may trace below the output size, so presentation resamples into it.
 
-// dims: width, height, object id + 1 (0: all), flags (1: flip y, 2: include the void)
-struct Present { dims: vec4u }
+// dims: source width, height, object id + 1 (0: all), flags (1: flip y,
+// 2: include the void); target_size: output width, height.
+struct Present { dims: vec4u, target_size: vec4u }
 
 @group(0) @binding(0) var<uniform> Q: Present;
 @group(0) @binding(1) var<storage, read> display: array<vec4f>;
@@ -15,17 +17,36 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
   return vec4f(p * 2.0 - 1.0, 0.0, 1.0);
 }
 
+fn source_index(x: i32, y: i32) -> u32 {
+  let sx = clamp(x, 0, i32(Q.dims.x) - 1);
+  let sy = clamp(y, 0, i32(Q.dims.y) - 1);
+  return u32(sy) * Q.dims.x + u32(sx);
+}
+
+fn source_visible(id: u32) -> bool {
+  if (Q.dims.z == 0u) { return true; }
+  if (id == Q.dims.z) { return true; }
+  return id == 0u && (Q.dims.w & 2u) != 0u;
+}
+
 @fragment
 fn fs(@builtin(position) frag: vec4f) -> @location(0) vec4f {
-  let x = min(u32(frag.x), Q.dims.x - 1u);
-  var y = min(u32(frag.y), Q.dims.y - 1u);
-  if ((Q.dims.w & 1u) != 0u) { y = Q.dims.y - 1u - y; }
-  let i = y * Q.dims.x + x;
-  let c = display[i];
-  let id = u32(gbuf[i].z + 0.5);
-  if (Q.dims.z != 0u && id != Q.dims.z) {
-    // Another layer's object; the void only for the layer that owns the backdrop.
-    if (id != 0u || (Q.dims.w & 2u) == 0u) { return vec4f(0.0); }
+  var out_pos = frag.xy;
+  if ((Q.dims.w & 1u) != 0u) { out_pos.y = f32(Q.target_size.y) - out_pos.y; }
+  let scale = vec2f(f32(Q.dims.x), f32(Q.dims.y)) / vec2f(f32(Q.target_size.x), f32(Q.target_size.y));
+  let source_pos = out_pos * scale - vec2f(0.5);
+  let base = vec2i(floor(source_pos));
+  let fraction = fract(source_pos);
+  var color = vec4f(0.0);
+  for (var tap = 0u; tap < 4u; tap += 1u) {
+    let ox = i32(tap & 1u);
+    let oy = i32(tap >> 1u);
+    let wx = select(1.0 - fraction.x, fraction.x, ox != 0);
+    let wy = select(1.0 - fraction.y, fraction.y, oy != 0);
+    let i = source_index(base.x + ox, base.y + oy);
+    if (source_visible(u32(gbuf[i].z + 0.5))) {
+      color += (wx * wy) * display[i];
+    }
   }
-  return c;
+  return color;
 }

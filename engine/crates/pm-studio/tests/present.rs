@@ -66,6 +66,7 @@ fn each_layer_receives_only_its_own_pixels() {
             PresentTarget {
                 view: &view,
                 format: wgpu::TextureFormat::Rgba8Unorm,
+                size: [256, 144],
                 layer: Some(layer),
                 include_void: false,
                 flip_y: true,
