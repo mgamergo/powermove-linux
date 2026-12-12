@@ -1649,6 +1649,15 @@ pub(crate) fn cloud_rows(cloud: &Value) -> Vec<Value> {
         json!({"id":format!("account.{id}"),"section":"account","group":"Powermove Account",
             "label":label,"control":control,"disabled":busy})
     };
+    if cloud["unverified"] == true {
+        let mut retry = row("sign-in", "Couldn’t verify the saved session", "action");
+        retry["action"] = json!("account.billing-refresh");
+        retry["actionLabel"] = json!("Try Again");
+        let mut sign_out = row("sign-out", "Saved session", "action");
+        sign_out["action"] = json!("account.sign-out");
+        sign_out["actionLabel"] = json!("Sign Out");
+        return vec![retry, sign_out];
+    }
     if cloud["signedIn"] != true {
         let mut sign_in = row("sign-in", "Powermove Account", "action");
         sign_in["action"] = json!("account.sign-in");
@@ -2328,6 +2337,9 @@ mod cloud_tests {
     #[test]
     fn powermove_account_rows_follow_the_session() {
         assert!(cloud_rows(&serde_json::Value::Null).is_empty());
+        let saved = cloud_rows(&json!({"revision":1,"signedIn":false,"unverified":true}));
+        assert_eq!(saved[0]["action"], "account.billing-refresh");
+        assert_eq!(saved[1]["action"], "account.sign-out");
         let ended = cloud_rows(&json!({"revision":2,"signedIn":false,"sessionEnded":true}));
         assert_eq!(ended[0]["detail"], "Your session ended. Sign in again.");
         assert_eq!(ended[0]["reading"], true);

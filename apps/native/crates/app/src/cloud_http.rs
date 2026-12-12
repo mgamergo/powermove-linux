@@ -86,8 +86,8 @@ impl Http {
     /// Powermove refused the stored session (401): forgotten, as Sign Out
     /// does, and the app is told, so every surface shows signed out. Never a
     /// dead account left on screen.
-    pub(crate) fn session_ended(&mut self) {
-        if !self.signed_in() {
+    fn session_ended(&mut self, rejected: pm_agents::inference::Session) {
+        if self.session() != Some(rejected) {
             return;
         }
         let _ = self.forget();
@@ -134,24 +134,25 @@ impl Http {
         kind: Option<String>,
         auth: bool,
     ) -> pm_services::Result<Value> {
-        let bearer = if auth {
+        let session = if auth {
             Some(
-                stored_token(self.vault.as_ref(), self.origin).ok_or_else(|| {
+                self.session().ok_or_else(|| {
                     ServiceError::message(ServiceErrorCode::PermissionDenied, "api:unauthorized")
                 })?,
             )
         } else {
             None
         };
+        let bearer = session.as_ref().map(|s| s.token.as_str());
         let sent = self.send_as(method, path, body, kind, bearer, REQUEST_DEADLINE);
         // The stored session refused (Sign Out's own revoke never comes
         // through here: it sends the token it already forgot).
-        if auth
+        if let Some(rejected) = session
             && let Err(error) = &sent
             && error.code == ServiceErrorCode::PermissionDenied
             && error.to_string() == "api:unauthorized"
         {
-            self.session_ended();
+            self.session_ended(rejected);
         }
         sent
     }
@@ -162,14 +163,14 @@ impl Http {
         path: &str,
         body: Vec<u8>,
         kind: Option<String>,
-        bearer: Option<Secret>,
+        bearer: Option<&str>,
         deadline: std::time::Duration,
     ) -> pm_services::Result<Value> {
         #[cfg(all(target_os = "macos", debug_assertions))]
         if review_cloud() {
             return review::answer(method, path, &body);
         }
-        let response = self.fetch(method, path, &body, &kind, bearer.as_ref(), None, deadline)?;
+        let response = self.fetch(method, path, &body, &kind, bearer, None, deadline)?;
         // A protected route asks for a human: the browser check once, then
         // the request once more with its clearance (never a loop).
         let response = match cloud_human::challenge(response.status, &response.body) {
@@ -187,7 +188,7 @@ impl Http {
                     path,
                     &body,
                     &kind,
-                    bearer.as_ref(),
+                    bearer,
                     Some(&clearance),
                     deadline,
                 )?;
@@ -225,7 +226,7 @@ impl Http {
         path: &str,
         body: &[u8],
         kind: &Option<String>,
-        bearer: Option<&Secret>,
+        bearer: Option<&str>,
         human: Option<&str>,
         deadline: std::time::Duration,
     ) -> pm_services::Result<pm_runtime_v8::FetchResponse> {
@@ -237,7 +238,7 @@ impl Http {
             headers.push(("Content-Type".into(), kind.clone()));
         }
         if let Some(token) = bearer {
-            headers.push(("Authorization".into(), format!("Bearer {}", token.expose())));
+            headers.push(("Authorization".into(), format!("Bearer {token}")));
         }
         if let Some(clearance) = human {
             headers.push(("X-Powermove-Human".into(), clearance.to_owned()));
@@ -484,10 +485,7 @@ impl CloudHost for Http {
         let me = match self.call("GET", "/v1/me", None, true) {
             Ok(me) => me,
             // The registry ended the session.
-            Err(error) if error.to_string() == "api:unauthorized" => {
-                self.forget()?;
-                return Ok(None);
-            }
+            Err(error) if error.to_string() == "api:unauthorized" => return Ok(None),
             Err(error) => return Err(error),
         };
         // Telemetry joins this install to the account's others by its
@@ -546,7 +544,7 @@ impl CloudHost for Http {
                 "/v1/auth/sign-out",
                 Vec::new(),
                 None,
-                Some(token),
+                Some(token.expose()),
                 REVOKE_DEADLINE,
             );
         }
@@ -629,9 +627,7 @@ impl pm_agents::inference::PowermoveAccount for AeroAccount {
     fn ended(&self, rejected: pm_agents::inference::Session) {
         // Compare and forget on the same worker that signs in and signs out.
         let _ = self.0.submit(move |host| {
-            if host.session() == Some(rejected) {
-                host.session_ended();
-            }
+            host.session_ended(rejected);
             Ok(())
         });
     }

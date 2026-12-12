@@ -242,13 +242,25 @@ impl Net for ReqwestNet {
         stop: &AtomicBool,
         on: &mut dyn FnMut(Chunk<'_>) -> Result<(), String>,
     ) -> Result<(), String> {
+        Self::stream_with_timeout(request, stop, on, std::time::Duration::from_secs(30))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl ReqwestNet {
+    pub fn stream_with_timeout(
+        request: &NetRequest<'_>,
+        stop: &AtomicBool,
+        on: &mut dyn FnMut(Chunk<'_>) -> Result<(), String>,
+        timeout: std::time::Duration,
+    ) -> Result<(), String> {
         use reqwest::blocking::Client;
         use reqwest::header::{HeaderName, HeaderValue};
-        use std::time::Duration;
 
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(30))
+            .connect_timeout(timeout)
+            .timeout(timeout)
             .build()
             .map_err(|e| e.to_string())?;
         let method =

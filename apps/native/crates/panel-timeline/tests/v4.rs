@@ -1787,20 +1787,24 @@ fn detached_audio_only_relinks_in_sync() {
     assert!(toggle(&mut c, "a").is_err());
     assert_eq!(c.model.index.layer(&id).unwrap().fade_in, 0.5);
     change(&mut c, &id, "fadeIn", 0.);
-    // Loaded projects can animate visibility even when the audio UI only
-    // offers a switch. Relinking must leave those channels intact.
-    for (solo, on) in [
-        (true, json!(true)),
-        (false, json!({"v":true,"kf":[{"i":"hide","t":1,"v":false}]})),
-        (false, json!({"v":true,"kf":[],"expr":"time > 1"})),
+    // Loaded projects may carry processing or animated visibility that
+    // cannot be represented by a linked clip.
+    for (detached, edits) in [
+        (true, json!({"solo":true})),
+        (true, json!({"on":{"v":true,"kf":[{"i":"hide","t":1,"v":false}]}})),
+        (true, json!({"on":{"v":true,"kf":[],"expr":"time > 1"}})),
+        (true, json!({"audioFx":[{"id":"eq","type":"eq","p":{}}]})),
+        (false, json!({"audioFx":[{"id":"eq","type":"eq","p":{}}]})),
     ] {
-        let project = json!({"id":"P","compId":"C","fps":30,"dur":4,"w":100,"h":100,"layers":[
+        let mut project = json!({"id":"P","compId":"C","fps":30,"dur":4,"w":100,"h":100,"layers":[
             {"id":"a","type":"video","from":0,"dur":4,"on":true,"p":{},
-             "d":{"asset":"A1","embeddedAudio":true,"audioMuted":true,"detachedAudio":"sound"}},
-            {"id":"sound","type":"audio","from":0,"dur":4,"on":on,"solo":solo,"p":{},"d":{"asset":"A1"}}
+             "d":{"asset":"A1","embeddedAudio":true,"audioMuted":detached,"detachedAudio":detached.then_some("sound")}},
+            {"id":"sound","type":"audio","from":0,"dur":4,"on":true,"p":{},"d":{"asset":"A1"}}
         ]});
+        project["layers"][usize::from(detached)].as_object_mut().unwrap()
+            .extend(edits.as_object().unwrap().clone());
         let (_actor, mut loaded) = open_storyline(parse(&project.to_string()).unwrap(), false);
-        assert!(toggle(&mut loaded, "a").is_err(), "solo={solo}, on={on}");
+        assert!(toggle(&mut loaded, "a").is_err(), "{edits}");
         assert!(loaded.model.index.layer("sound").is_some());
     }
     toggle(&mut c, &id).unwrap();

@@ -126,6 +126,7 @@ pub struct Layer {
     pub gain: f64,
     /// The level has keys or an expression.
     pub gain_animated: bool,
+    pub(crate) has_audio_effects: bool,
     pub fade_in: f64,
     pub fade_out: f64,
     /// Effects whose extension is missing (`fx[].missing`): the layer draws
@@ -1014,6 +1015,7 @@ impl TimelineIndex {
                 .filter(|g| *g >= 0.)
                 .unwrap_or(1.),
             gain_animated: field(gain_key).is_some_and(animated),
+            has_audio_effects: !array(layer.get("audioFx")).is_empty(),
             fade_in: fade(if audio { "fadeIn" } else { "audioFadeIn" }),
             fade_out: fade(if audio { "fadeOut" } else { "audioFadeOut" }),
             pitch_follows_speed: base("pitch").and_then(as_str) == Some("follow"),

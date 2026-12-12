@@ -293,6 +293,11 @@ impl TimelineModel {
             let Some(asset) = video.asset.as_ref() else {
                 continue;
             };
+            if video.has_audio_effects {
+                return Err(ModelError::KernelPlan(
+                    "Remove the video’s audio effects before changing the audio link.".into(),
+                ));
+            }
             if video.visibility_animated {
                 return Err(ModelError::KernelPlan(
                     "Link Clips requires constant video visibility.".into(),
@@ -342,6 +347,7 @@ impl TimelineModel {
                         || a.fade_in != video.fade_in
                         || a.fade_out != video.fade_out
                         || a.has_authored_transition
+                        || a.has_audio_effects
                         || !a.effects.is_empty()
                         || a.gain > 4.
                     {

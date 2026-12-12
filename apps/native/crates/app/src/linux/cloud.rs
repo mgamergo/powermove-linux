@@ -3,7 +3,7 @@
 use crate::cloud_human::{self, HumanGate};
 use crate::session::Controller;
 use crate::store_window::store_origin;
-use gpui::{App, AppContext, Context, Global};
+use gpui::{App, Context, Global};
 use pm_agents::inference::{Billing, BillingAnswer};
 use pm_services::{
     ServiceError, ServiceErrorCode,
@@ -53,7 +53,7 @@ fn fetch(
     body: &[u8],
     deadline: Duration,
 ) -> pm_services::Result<pm_runtime_v8::FetchResponse> {
-    use pm_agents::edge::{Chunk, Net, NetRequest, ReqwestNet};
+    use pm_agents::edge::{Chunk, NetRequest, ReqwestNet};
     let url = format!("{}{}", origin.trim_end_matches('/'), path);
     let headers: Vec<_> = headers
         .iter()
@@ -67,40 +67,55 @@ fn fetch(
     };
     let until = Instant::now() + deadline;
     // ReqwestNet rejects redirects. The bearer never follows a Location header.
-    ReqwestNet
-        .stream(
-            &NetRequest {
-                method,
-                url: &url,
-                headers: &headers,
-                body,
-            },
-            &Default::default(),
-            &mut |chunk| {
-                if Instant::now() > until {
-                    return Err("deadline".into());
+    ReqwestNet::stream_with_timeout(
+        &NetRequest {
+            method,
+            url: &url,
+            headers: &headers,
+            body,
+        },
+        &Default::default(),
+        &mut |chunk| {
+            if Instant::now() > until {
+                return Err("deadline".into());
+            }
+            match chunk {
+                Chunk::Status(code) => reply.status = code,
+                Chunk::Data(bytes) if reply.body.len() + bytes.len() <= 1 << 20 => {
+                    reply.body.extend_from_slice(bytes)
                 }
-                match chunk {
-                    Chunk::Status(code) => reply.status = code,
-                    Chunk::Data(bytes) if reply.body.len() + bytes.len() <= 1 << 20 => {
-                        reply.body.extend_from_slice(bytes)
-                    }
-                    Chunk::Data(_) => return Err("response too large".into()),
-                }
-                Ok(())
-            },
-        )
-        .map_err(|_| ServiceError::message(ServiceErrorCode::Offline, "network"))?;
+                Chunk::Data(_) => return Err("response too large".into()),
+            }
+            Ok(())
+        },
+        deadline,
+    )
+    .map_err(|_| ServiceError::message(ServiceErrorCode::Offline, "network"))?;
     Ok(reply)
+}
+
+enum SessionState {
+    SignedOut,
+    Ended,
+    Unverified,
+    Verified(Account),
+}
+
+impl SessionState {
+    fn account(&self) -> Option<&Account> {
+        match self {
+            Self::Verified(account) => Some(account),
+            _ => None,
+        }
+    }
 }
 
 struct Cloud {
     worker: ServiceWorker<Http>,
-    account: Option<Account>,
+    session: SessionState,
     billing: Billed,
     busy: bool,
     revision: u64,
-    ended: bool,
 }
 impl Global for Cloud {}
 
@@ -130,11 +145,10 @@ fn service(profile: &Path) -> Option<(Cloud, async_channel::Receiver<()>)> {
     Some((
         Cloud {
             worker,
-            account: None,
+            session: SessionState::SignedOut,
             billing: Billed::default(),
             busy: false,
             revision: 0,
-            ended: false,
         },
         rx,
     ))
@@ -194,9 +208,8 @@ pub fn init(profile: &Path, cx: &mut App) {
         while ended.recv().await.is_ok() {
             cx.update(|cx| {
                 let cloud = cx.global_mut::<Cloud>();
-                cloud.account = None;
+                cloud.session = SessionState::Ended;
                 cloud.billing = Billed::default();
-                cloud.ended = true;
                 changed(cx);
             });
         }
@@ -215,17 +228,18 @@ pub fn fact(cx: &App) -> Value {
     let Some(cloud) = cx.try_global::<Cloud>() else {
         return Value::Null;
     };
-    let account = cloud.account.as_ref();
+    let account = cloud.session.account();
     json!({"revision":cloud.revision, "signedIn":account.is_some(),
         "identity":account.map(Account::identity),"email":account.map(|a| &a.email),
         "rememberInstalls":account.map(|a| a.remember_installs),"busy":cloud.busy,
-        "sessionEnded":account.is_none() && cloud.ended,
+        "sessionEnded":matches!(cloud.session, SessionState::Ended),
+        "unverified":matches!(cloud.session, SessionState::Unverified),
         "billing":account.map(|_| billing_fact(&cloud.billing))})
 }
 fn changed(cx: &mut App) {
     let cloud = cx.global_mut::<Cloud>();
     cloud.revision += 1;
-    publish_plan(cloud.account.as_ref(), &cloud.billing);
+    publish_plan(cloud.session.account(), &cloud.billing);
     if !cloud.busy {
         pm_builtins::speech::migrate(true);
     }
@@ -244,10 +258,26 @@ enum Action {
 }
 enum Reply {
     Session(Option<Account>, Billed),
+    Unverified,
     Code(String),
     Browser(String),
 }
 fn perform(host: &mut Http, action: Action) -> pm_services::Result<Reply> {
+    // Verification stores the session before requesting the profile. Keep
+    // sign-out available even if that request or a startup refresh fails.
+    let checking = matches!(
+        action,
+        Action::Refresh | Action::Auth(CloudWork::VerifyEmail { .. })
+    );
+    match request(host, action) {
+        Err(_) | Ok(Reply::Session(None, _)) if checking && host.signed_in() => {
+            Ok(Reply::Unverified)
+        }
+        result => result,
+    }
+}
+
+fn request(host: &mut Http, action: Action) -> pm_services::Result<Reply> {
     let account = match action {
         Action::Refresh => host.refresh_account()?,
         Action::Auth(work) => {
@@ -297,6 +327,7 @@ fn run(action: Action, owner: Option<gpui::WeakEntity<Controller>>, cx: &mut App
         _ => None,
     };
     let sending = matches!(action, Action::Auth(CloudWork::SendEmail { .. }));
+    let signing_out = matches!(action, Action::Auth(CloudWork::SignOut) | Action::Delete(_));
     let pending = cloud.worker.submit(move |host| perform(host, action));
     cx.global_mut::<Cloud>().busy = true;
     changed(cx);
@@ -318,9 +349,17 @@ fn run(action: Action, owner: Option<gpui::WeakEntity<Controller>>, cx: &mut App
             let mut prompt = None;
             match result {
                 Ok(Reply::Session(account, billing)) => {
-                    cloud.account = account;
+                    cloud.session = match account {
+                        Some(account) => SessionState::Verified(account),
+                        None if !signing_out && matches!(cloud.session, SessionState::Ended) => SessionState::Ended,
+                        None => SessionState::SignedOut,
+                    };
                     cloud.billing = billing;
-                    cloud.ended = false;
+                }
+                Ok(Reply::Unverified) => {
+                    cloud.session = SessionState::Unverified;
+                    cloud.billing = Billed::default();
+                    message = Some("Couldn’t verify the saved session. Retry or sign out in Settings › Account.".into());
                 }
                 Ok(Reply::Code(email)) => prompt = Some(Prompt::Code(email)),
                 Ok(Reply::Browser(url)) => {
@@ -368,10 +407,10 @@ enum Prompt {
 }
 
 pub fn sign_in(cx: &mut App) {
-    if available(cx) {
-        if let Some(editor) = crate::entry::editors(cx).first() {
-            editor.update(cx, |v, cx| Prompt::Email.present(v, cx));
-        }
+    if available(cx)
+        && let Some(editor) = crate::entry::editors(cx).first()
+    {
+        editor.update(cx, |v, cx| Prompt::Email.present(v, cx));
     }
 }
 
@@ -399,6 +438,7 @@ impl Prompt {
         );
         surface.line = Some(line);
         surface.buttons = vec![Button::cancel(false), Button::action(button)];
+        editor.close_settings_sheet(cx);
         let Some(open) = crate::linux::sheet::ActionSheet::present(editor, surface, cx) else {
             return;
         };
@@ -474,7 +514,7 @@ impl Controller {
             }
             "cloudSignOut" => Action::Auth(CloudWork::SignOut),
             "cloudDeleteAccount" => {
-                if let Some(account) = &cloud.account {
+                if let Some(account) = cloud.session.account() {
                     Prompt::Delete(account.email.clone()).present(self, cx);
                 }
                 return true;
@@ -482,7 +522,7 @@ impl Controller {
             "cloudBilling" | "cloudCheckoutCancel" => Action::Refresh,
             "cloudPortal" => Action::Billing("portal", None),
             "cloudExtraUsage" => Action::Billing("extra-usage/checkout", None),
-            _ if cloud.account.is_none() => {
+            _ if cloud.session.account().is_none() => {
                 Prompt::Email.present(self, cx);
                 return true;
             }
