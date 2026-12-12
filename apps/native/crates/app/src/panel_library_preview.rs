@@ -96,9 +96,12 @@ fn capture_covers(
     cancel: Arc<std::sync::atomic::AtomicBool>,
     mut on_image: impl FnMut(String, Vec<u8>),
 ) {
-    // Key disk cache on panel bundle version + visual theme (scheme & contrast),
-    // not the full serialized project document, so opening Panel Library on a
-    // large comp never serializes megabytes of JSON or busts covers on every edit.
+    // Separate paths prevent concurrent project windows from pairing one
+    // project's stamp with another project's image.
+    let dir = match &project {
+        Some(id) => dir.join(blake3::hash(id.as_bytes()).to_hex().as_str()),
+        None => dir.join("empty"),
+    };
     let theme_key = format!(
         "{:?}:{}",
         tokens.scheme, tokens.accessibility.increase_contrast

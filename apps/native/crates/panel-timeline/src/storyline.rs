@@ -2,24 +2,10 @@
 use crate::{Layer, ModelError, Plan, TimelineModel, interaction::finite, tracks};
 use pm_kernel::{
     Command, ContentCommand, LayerCommand,
-    commands::{
-        layers::{AddLayer, LayerPatch},
-        timing::TimingCommand,
-    },
+    commands::{layers::AddLayer, timing::TimingCommand},
 };
 use pm_model::{Map, Value};
 use std::collections::{HashMap, HashSet};
-
-fn move_to(id: &str, from: f64) -> Command {
-    LayerCommand::Set {
-        layer_id: id.into(),
-        patch: LayerPatch {
-            from: Some(from),
-            ..Default::default()
-        },
-    }
-    .into()
-}
 
 impl TimelineModel {
     fn named_edit(&self, label: &str, commands: Vec<Command>) -> Plan {
@@ -42,7 +28,8 @@ impl TimelineModel {
     pub fn storyline_end(&self) -> f64 {
         self.primary_clips()
             .iter()
-            .map(|l| l.from + l.duration)
+            .map(|l| self.index.strip_span(l))
+            .map(|(from, duration)| from + duration)
             .fold(0., f64::max)
     }
 
@@ -70,10 +57,10 @@ impl TimelineModel {
             .map_or(0, |(_, lane)| *lane);
         let mut commands = vec![TimingCommand::PinTracks { lanes }.into()];
         let mut overwritten = Vec::new();
+        let mut moving = Vec::new();
         for clip in primary {
-            if clip.from + clip.duration <= time + eps
-                || (!insert && clip.from >= time + duration - eps)
-            {
+            let (from, length) = self.index.strip_span(clip);
+            if from + length <= time + eps || (!insert && from >= time + duration - eps) {
                 continue;
             }
             if clip.effectively_locked {
@@ -83,7 +70,7 @@ impl TimelineModel {
             }
             if !insert {
                 overwritten.push(clip.id.clone());
-            } else if clip.from < time - eps {
+            } else if from < time - eps {
                 let tail = pm_kernel::new_id("L");
                 commands.push(
                     TimingCommand::Split {
@@ -93,14 +80,26 @@ impl TimelineModel {
                     }
                     .into(),
                 );
-                commands.push(move_to(&tail, time + duration));
+                moving.push(tail);
             }
         }
         if insert {
             for l in &self.index.layers {
-                if l.group.is_none() && !l.effectively_locked && l.from >= time - eps {
-                    commands.push(move_to(&l.id, l.from + duration));
+                if l.group.is_none()
+                    && !l.effectively_locked
+                    && self.index.strip_span(l).0 >= time - eps
+                {
+                    moving.push(l.id.clone());
                 }
+            }
+            if !moving.is_empty() {
+                commands.push(
+                    TimingCommand::Move {
+                        layer_ids: moving,
+                        delta: duration,
+                    }
+                    .into(),
+                );
             }
         } else if !overwritten.is_empty() {
             commands.push(
@@ -118,13 +117,18 @@ impl TimelineModel {
 
     pub(crate) fn magnetic_delete(&self, ids: &[String], time: f64) -> Option<Plan> {
         let mut clips = self.primary_clips();
-        clips.sort_by(|a, b| a.from.total_cmp(&b.from));
+        clips.sort_by(|a, b| {
+            self.index
+                .strip_span(a)
+                .0
+                .total_cmp(&self.index.strip_span(b).0)
+        });
         let deleted: HashSet<_> = ids.iter().map(String::as_str).collect();
         let mut shifts = HashMap::new();
         let mut shift = 0.;
         for l in clips {
             if deleted.contains(l.id.as_str()) {
-                shift += l.duration;
+                shift += self.index.strip_span(l).1;
             } else if shift > 0. && !l.effectively_locked {
                 shifts.insert(l.id.as_str(), shift);
                 if let Some(audio) = l.detached_audio.as_deref()
@@ -150,14 +154,20 @@ impl TimelineModel {
             .into(),
         ];
         for l in &self.index.layers {
-            if l.effectively_locked || deleted.contains(l.id.as_str()) {
+            if l.group.is_some() || l.effectively_locked || deleted.contains(l.id.as_str()) {
                 continue;
             }
             if let Some(delta) = shifts
                 .get(l.id.as_str())
                 .or_else(|| shifts.get(l.parent.as_deref()?))
             {
-                commands.push(move_to(&l.id, l.from - delta));
+                commands.push(
+                    TimingCommand::Move {
+                        layer_ids: vec![l.id.clone()],
+                        delta: -delta,
+                    }
+                    .into(),
+                );
             }
         }
         Some(self.named_edit("Delete", commands))
@@ -187,16 +197,30 @@ impl TimelineModel {
             let Some(asset) = video.asset.as_ref() else {
                 continue;
             };
+            if video.complex_timing || (video.speed - 1.).abs() > 1e-6 || video.gain_animated {
+                return Err(ModelError::KernelPlan(
+                    "Link Clips requires 100% speed, no time remapping and a constant audio level."
+                        .into(),
+                ));
+            }
             let mut patch = Map::new();
             if let Some(id) = &video.detached_audio {
                 let audio = self.index.layer(id);
                 if let Some(a) = audio {
                     // A project can contain a stale or unrelated layer id.
                     // Never delete another layer to satisfy such a reference.
+                    if self.index.layers.iter().any(|other| {
+                        other.id != video.id && other.detached_audio.as_ref() == Some(id)
+                    }) {
+                        return Err(ModelError::KernelPlan(
+                            "Another clip uses this detached audio. Keep it separate.".into(),
+                        ));
+                    }
                     let close = |x: f64, y: f64| (x - y).abs() < 1e-3;
                     if a.kind != "audio"
                         || a.asset != video.asset
                         || a.effectively_locked
+                        || a.complex_timing
                         || !close(a.from, video.from)
                         || !close(a.duration, video.duration)
                         || !close(a.trim, video.trim)
@@ -207,6 +231,19 @@ impl TimelineModel {
                             video.name.to_string_lossy()
                         )));
                     }
+                    if a.gain_animated
+                        || a.has_keyframed_channels()
+                        || a.fade_in > 0.
+                        || a.fade_out > 0.
+                        || a.has_authored_transition
+                        || !a.effects.is_empty()
+                        || a.gain > 4.
+                    {
+                        return Err(ModelError::KernelPlan(
+                            "Keep the audio separate to preserve its edits.".into(),
+                        ));
+                    }
+                    patch.insert("audioGain", Value::from(a.gain));
                     commands.push(
                         LayerCommand::Delete {
                             layer_ids: vec![id.clone()],
@@ -220,15 +257,11 @@ impl TimelineModel {
                 );
                 patch.insert("detachedAudio", Value::Null);
             } else {
-                if (video.speed - 1.).abs() > 1e-6 {
-                    return Err(ModelError::KernelPlan(
-                        "Set the clip to 100% speed before unlinking audio.".into(),
-                    ));
-                }
                 let id = pm_kernel::new_id("L");
                 let mut content = Map::new();
                 content.insert("asset", Value::from(asset.as_str()));
                 content.insert("trim", Value::from(video.trim));
+                content.insert("gain", Value::from(video.gain));
                 commands.push(
                     LayerCommand::Add(Box::new(AddLayer {
                         id: id.clone(),

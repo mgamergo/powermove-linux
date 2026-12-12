@@ -1687,6 +1687,13 @@ mod tests {
                 "assets",
                 pm_model::json::parse(r#"{"clip":{"id":"clip","kind":"video","name":"Clip","dur":4,"hasAudio":true,"w":128,"h":72}}"#).unwrap(),
             );
+            document.as_object_mut().unwrap().insert(
+                "layers",
+                pm_model::json::parse(r#"[
+                    {"id":"title","type":"shape","from":0,"dur":3,"track":1,"on":true,"p":{},"d":{}},
+                    {"id":"original","type":"video","from":0,"dur":4,"on":true,"p":{},"d":{"asset":"clip"}}
+                ]"#).unwrap(),
+            );
             controller
                 .compile_open(
                     "source-preview",
@@ -1778,12 +1785,33 @@ mod tests {
         )
         .unwrap();
         assert_eq!(runtime.project_timeline_items(false).0, ["clip"]);
+        assert!(send_integration(
+            &fixture,
+            cx,
+            "timeline.overwriteClip",
+            vec![]
+        ));
+        wait_for_controller(&fixture, cx, "overwrite", |v| {
+            v.published
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .layers(None)
+                .iter()
+                .all(|l| l.id != "original")
+        });
+        let layers = project_layers(&fixture, cx);
+        assert_eq!(
+            layers[0].id, "title",
+            "the V2 title stays above the replacement"
+        );
+        assert_eq!(layers[1].kind, "video");
         for (command, count) in [
-            ("timeline.insertClip", 1),
+            ("timeline.toggleLink", 3),
             ("timeline.toggleLink", 2),
-            ("timeline.toggleLink", 1),
-            ("timeline.appendClip", 2),
-            ("undo", 1),
+            ("timeline.appendClip", 3),
+            ("undo", 2),
+            ("timeline.insertClip", 3),
         ] {
             assert!(send_integration(&fixture, cx, command, vec![]));
             wait_for_controller(&fixture, cx, command, |v| {
@@ -1791,7 +1819,7 @@ mod tests {
             });
             if command == "timeline.appendClip" {
                 let layers = project_layers(&fixture, cx);
-                assert!(layers.iter().all(|l| l.kind == "video"));
+                assert_eq!(layers.iter().filter(|l| l.kind == "video").count(), 2);
                 assert!(layers.iter().any(|l| l.in_time == 4.));
             }
         }

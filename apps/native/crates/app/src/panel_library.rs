@@ -1407,6 +1407,9 @@ pub mod linux_library {
                 return;
             }
             state.preview_stamp = Some(stamp);
+            for (_, image) in state.previews.drain() {
+                ImageSource::from(image).remove_asset(cx);
+            }
             state
                 .preview_cancel
                 .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1445,9 +1448,6 @@ pub mod linux_library {
                 let _ = this.update(cx, |v, cx| {
                     if !Arc::ptr_eq(&generation, &v.panel_library.preview_cancel) {
                         return;
-                    }
-                    for (_, image) in v.panel_library.previews.drain() {
-                        ImageSource::from(image).remove_asset(cx);
                     }
                     v.panel_library.previews = images
                         .into_iter()

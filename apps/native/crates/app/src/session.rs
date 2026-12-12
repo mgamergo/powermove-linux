@@ -3572,6 +3572,9 @@ impl Controller {
             for command in &mut adds {
                 if let pm_kernel::Command::Layer(pm_kernel::LayerCommand::Add(add)) = command {
                     add.track = Some(track);
+                    // V1 sits below overlays. AddLayer clamps to the stack length
+                    // after the preceding split or overwrite has changed it.
+                    add.index = Some(usize::MAX);
                 }
             }
             commands.extend(adds);

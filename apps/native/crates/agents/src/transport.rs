@@ -647,8 +647,11 @@ impl Outbox {
                     self.backlog.push_front(event);
                     let since = *self.blocked.get_or_insert_with(Instant::now);
                     if since.elapsed() >= SUBSCRIBER_STALL {
-                        // Only the final status is still worth waiting to deliver.
-                        self.backlog.clear();
+                        // The protocol already marked these runs complete. stopped()
+                        // cannot reconstruct their results when the reader resumes.
+                        self.backlog.retain(|event| {
+                            matches!(event, Event::Completed { .. } | Event::Stopped(_))
+                        });
                         return Err(crate::error(
                             "Agent event subscriber is not draining events",
                         ));
@@ -708,9 +711,17 @@ mod outbox_tests {
         out.flush().unwrap();
         assert!(out.blocked.is_none());
         out.push(Event::Warning("third".into())).unwrap();
+        out.push(Event::Completed {
+            run: "done".into(),
+            result: crate::RunResult::success("saved".into(), crate::Access::Editor),
+        })
+        .unwrap();
         out.blocked = Some(Instant::now() - SUBSCRIBER_STALL);
         assert!(out.flush().is_err());
-        assert!(!out.waiting());
+        rx.try_recv().unwrap();
+        assert_eq!(out.backlog.len(), 1);
+        drop(out.finish());
+        assert!(matches!(rx.try_recv(), Ok(Event::Completed { run, .. }) if run == "done"));
     }
 }
 

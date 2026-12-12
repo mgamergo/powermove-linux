@@ -1509,11 +1509,12 @@ fn open_layer_opens_precomp_and_focuses_nested_groups_like_compositions() {
 
 fn storyline_client(magnetic: bool) -> (KernelActor, TimelineClient) {
     let value = parse(r#"{"id":"P","compId":"C","w":100,"h":100,"fps":30,"dur":20,"work":[0,20],"comps":{},"assets":{},"layers":[
-    {"id":"caption","name":"Caption","type":"shape","from":9,"dur":1,"on":true,"p":{},"parent":"c"},
+    {"id":"caption","name":"Caption","type":"shape","from":9,"dur":1,"on":true,"p":{},"parent":"group"},
     {"id":"title","name":"Title","type":"shape","from":5,"dur":2,"on":true,"p":{}},
-    {"id":"a","name":"Interview","type":"video","from":0,"dur":4,"on":true,"p":{},"d":{"asset":"A1","trim":2,"speed":1,"embeddedAudio":true}},
+    {"id":"a","name":"Interview","type":"video","from":0,"dur":4,"on":true,"p":{},"d":{"asset":"A1","trim":{"v":2,"kf":[]},"speed":{"v":1,"kf":[]},"audioGain":0.5,"embeddedAudio":true}},
     {"id":"b","name":"B","type":"video","from":4,"dur":4,"on":true,"p":{},"d":{"asset":"A2","trim":0}},
-    {"id":"c","name":"C","type":"video","from":8,"dur":4,"on":true,"p":{},"d":{"asset":"A3","trim":0}},
+    {"id":"group","name":"Group","type":"group","from":0,"dur":20,"collapsed":true,"on":true,"p":{},"d":{}},
+    {"id":"c","name":"C","type":"video","group":"group","from":8,"dur":4,"on":true,"p":{},"d":{"asset":"A3","trim":0}},
     {"id":"music","name":"Music","type":"audio","from":0,"dur":12,"on":true,"p":{}}
     ]}"#).unwrap();
     let actor = KernelActor::spawn(KernelConfig::default());
@@ -1589,14 +1590,52 @@ fn detached_audio_only_relinks_in_sync() {
     );
     assert_eq!((audio.from, audio.duration, audio.trim), (0., 4., 2.));
     assert_eq!(audio.name.to_string_lossy(), "Interview");
-
+    assert_eq!(audio.gain, 0.5);
+    let change = |c: &mut TimelineClient, layer: &str, key: &str, value: f64| {
+        let mut patch = pm_model::Map::new();
+        patch.insert(key, pm_model::Value::from(value));
+        let edit = pm_kernel::ContentCommand::Set {
+            layer_id: layer.into(),
+            patch,
+            time: 0.,
+        };
+        apply_storyline(c, vec![edit.into()]);
+    };
+    change(&mut c, &id, "gain", 0.75);
+    change(&mut c, &id, "fadeIn", 0.5);
+    assert!(toggle(&mut c, "a").is_err());
+    assert_eq!(c.model.index.layer(&id).unwrap().fade_in, 0.5);
+    change(&mut c, &id, "fadeIn", 0.);
     toggle(&mut c, &id).unwrap();
     assert!(c.model.index.layer(&id).is_none());
     let video = c.model.index.layer("a").unwrap();
     assert!(!video.audio_muted && video.detached_audio.is_none());
+    assert_eq!(video.gain, 0.75);
+    change(&mut c, "a", "speed", 2.);
+    assert!(toggle(&mut c, "a").is_err());
+    change(&mut c, "a", "speed", 1.);
+    change(&mut c, "a", "timeRemap", 1.);
+    assert!(toggle(&mut c, "a").is_err());
+    change(&mut c, "a", "timeRemap", 0.);
 
     toggle(&mut c, "a").unwrap();
     let id = sound(&c);
+    let duplicate = LayerCommand::Duplicate {
+        layer_ids: vec!["a".into()],
+        new_ids: vec!["copy".into()],
+    };
+    apply_storyline(&mut c, vec![duplicate.into()]);
+    assert!(toggle(&mut c, "copy").is_err());
+    assert!(c.model.index.layer(&id).is_some());
+    apply_storyline(
+        &mut c,
+        vec![
+            LayerCommand::Delete {
+                layer_ids: vec!["copy".into()],
+            }
+            .into(),
+        ],
+    );
     let moved = LayerCommand::Set {
         layer_id: id.clone(),
         patch: LayerPatch {
@@ -1629,6 +1668,18 @@ fn insert_moves_the_tail_and_later_clips_but_overwrite_only_replaces_its_span() 
         (from_of(&c, "c"), from_of(&c, "title"), from_of(&c, "music")),
         (10., 5., 0.)
     );
+
+    // The group starts at 10s even though its stored header starts at zero.
+    let (commands, _) = c.model.storyline_room(12., 1., true).unwrap();
+    apply_storyline(&mut c, commands);
+    let tail = c
+        .model
+        .index
+        .layers
+        .iter()
+        .find(|l| l.asset.as_deref() == Some("A3") && l.id != "c")
+        .unwrap();
+    assert_eq!((tail.from, tail.duration), (13., 2.));
 
     let (_actor, mut c) = storyline_client(false);
     let (commands, _) = c.model.storyline_room(3., 2., false).unwrap();

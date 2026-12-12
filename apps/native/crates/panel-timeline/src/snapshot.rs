@@ -96,6 +96,7 @@ pub struct Layer {
     pub embedded_audio: bool,
     pub detached_audio: Option<String>,
     pub speed: f64,
+    pub(crate) complex_timing: bool,
     pub collapsed: bool,
     pub group_collapsed: bool,
     pub preferred_track: usize,
@@ -112,10 +113,9 @@ pub struct Layer {
     pub asset: Option<String>,
     /// Seconds of the media skipped before the layer starts (`d.trim`).
     pub trim: f64,
-    /// An audio layer's level (`d.gain`, 1 = 0 dB; its base value when
-    /// animated), and its fades in seconds (`d.fadeIn`, `d.fadeOut`).
+    /// Base level (`d.gain` on audio or `d.audioGain` on video, 1 = 0 dB).
     pub gain: f64,
-    /// `d.gain` has keys or an expression: the level line shows the base.
+    /// The level has keys or an expression.
     pub gain_animated: bool,
     pub fade_in: f64,
     pub fade_out: f64,
@@ -991,24 +991,36 @@ impl TimelineIndex {
             .iter()
             .filter_map(|m| string(m.get("id")))
             .collect();
-        let field = |key: &str| layer.get("d").and_then(|d| d.get(key));
+        let field = |key: &str| content.and_then(|d| d.get(key));
         let channel_value =
             |n: Option<&Node>| number(n).or_else(|| number(n.and_then(|n| n.get("v"))));
-        let gain_node = field("gain");
-        let gain_animated = gain_node.is_some_and(|g| {
+        let gain_key = if audio { "gain" } else { "audioGain" };
+        let animated = |key| field(key).is_some_and(|g| {
             matches!(g.get("kf").map(Node::kind), Some(NodeKind::Array(k)) if !k.is_empty())
                 || string(g.get("expr")).is_some_and(|e| !e.is_empty())
         });
         let fade = |key: &str| channel_value(field(key)).filter(|f| *f > 0.).unwrap_or(0.);
         let mut read = Layer {
-            gain: channel_value(gain_node).filter(|g| *g >= 0.).unwrap_or(1.),
-            gain_animated,
+            gain: channel_value(field(gain_key))
+                .filter(|g| *g >= 0.)
+                .unwrap_or(1.),
+            gain_animated: animated(gain_key),
             fade_in: fade("fadeIn"),
             fade_out: fade("fadeOut"),
-            trim: number(layer.get("d").and_then(|d| d.get("trim")))
-                .filter(|t| t.is_finite())
-                .unwrap_or(0.)
-                .max(0.),
+            trim: channel_value(field("trim")).unwrap_or(0.).max(0.),
+            speed: channel_value(field("speed")).unwrap_or(1.),
+            complex_timing: [
+                "trim",
+                "speed",
+                "timeRemap",
+                "sourceTime",
+                "fadeIn",
+                "fadeOut",
+            ]
+            .into_iter()
+            .any(animated)
+                || channel_value(field("timeRemap")).unwrap_or(0.) != 0.
+                || boolean(field("timeRemap")),
             asset,
             missing_effects,
             transitions,
@@ -1042,7 +1054,6 @@ impl TimelineIndex {
             audio_muted: boolean(content.and_then(|d| d.get("audioMuted"))),
             embedded_audio: boolean(content.and_then(|d| d.get("embeddedAudio"))),
             detached_audio: string(content.and_then(|d| d.get("detachedAudio"))),
-            speed: number(content.and_then(|d| d.get("speed"))).unwrap_or(1.),
             collapsed: string(layer.get("type")).as_deref() == Some("group")
                 || !matches!(
                     layer.get("collapsed").map(Node::kind),
