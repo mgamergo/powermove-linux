@@ -568,7 +568,52 @@ pub trait EngineHost: Send + Sync {
     fn render_cache(&self) -> crate::render_cache::DiskFrames;
 }
 
+/// The scene and projection belonging to a displayed Linux Studio tile.
+/// Picking replays this exact frame even while transport is advancing.
+#[cfg(all(target_os = "linux", feature = "kernel"))]
+#[derive(Clone)]
+pub struct StudioFrame {
+    pub snapshot: Snapshot,
+    pub pane: crate::studio::Pane,
+    pub time: Ticks,
+    pub size: pm_protocol::common::Size,
+}
+
 pub trait ViewerRuntime: Send + Sync {
+    #[cfg(all(target_os = "linux", feature = "kernel"))]
+    fn estimate_studio_export(
+        &self,
+        _size: pm_protocol::common::Size,
+        _frames: u64,
+        _scale: f32,
+        _cancel: &std::sync::atomic::AtomicU64,
+        _epoch: u64,
+    ) -> Result<crate::ExportEstimate> {
+        bail!("this viewer does not support Studio calibration")
+    }
+
+    #[cfg(all(target_os = "linux", feature = "kernel"))]
+    fn studio_pane(&self, _pane: crate::studio::Pane) -> Result<bool> {
+        bail!("this viewer does not support Studio cameras")
+    }
+
+    #[cfg(all(target_os = "linux", feature = "kernel"))]
+    fn studio_frame(&self) -> Option<StudioFrame> {
+        None
+    }
+
+    /// Worker-only. Extra panes share the main renderer's GPU and media, but
+    /// never enqueue into its presentation surface or touch its audio clock.
+    #[cfg(all(target_os = "linux", feature = "kernel"))]
+    fn draw_studio(&self, _frame: &StudioFrame) -> Result<ViewerTexture> {
+        bail!("this viewer does not support Studio tiles")
+    }
+
+    #[cfg(all(target_os = "linux", feature = "kernel"))]
+    fn pick_studio(&self, _frame: &StudioFrame, _uv: [f32; 2]) -> Result<crate::SurfaceReply> {
+        bail!("this viewer does not support Studio picking")
+    }
+
     fn id(&self) -> ViewerId;
     /// Explicitly retire the engine-owned view. Dropping this handle alone is
     /// not lifetime management, matching the existing macOS Viewer::retire.
@@ -1259,6 +1304,8 @@ pub mod linux_adapter {
     }
 
     struct State {
+        pane: crate::studio::Pane,
+        studio_frame: Option<StudioFrame>,
         snapshot: Snapshot,
         composition: String,
         catalog: MediaCatalog,
@@ -2031,6 +2078,11 @@ pub mod linux_adapter {
             disk: crate::render_cache::DiskFrames,
         ) -> Result<Self> {
             let state = State {
+                pane: crate::studio::Pane {
+                    camera: Default::default(),
+                    tier: crate::studio::Preview::Fast,
+                },
+                studio_frame: None,
                 snapshot: request.snapshot,
                 composition: request.composition,
                 catalog: request.media,
@@ -2427,6 +2479,7 @@ pub mod linux_adapter {
             ViewerCapabilities {
                 atomic_replace: true,
                 scopes: true,
+                studio_navigation: true,
                 caller_driven_frames: true,
                 popout_retargeting: true,
                 settled_frame_capture: true,
@@ -2568,6 +2621,171 @@ pub mod linux_adapter {
             }
         }
 
+        fn studio_pane(&self, pane: crate::studio::Pane) -> Result<bool> {
+            pane.camera.validate().map_err(anyhow::Error::msg)?;
+            let mut state = self.inner.state.lock().unwrap();
+            ensure!(!state.retired, "viewer runtime is retired");
+            if state.pane == pane {
+                return Ok(false);
+            }
+            state.pane = pane;
+            Inner::bump(&mut state);
+            drop(state);
+            self.inner.notify();
+            Ok(true)
+        }
+
+        fn studio_frame(&self) -> Option<StudioFrame> {
+            let state = self.inner.state.lock().unwrap();
+            state.studio_frame.clone().filter(|frame| {
+                !state.retired
+                    && frame.snapshot.doc_id == state.snapshot.doc_id
+                    && frame.snapshot.document.edition() == state.snapshot.document.edition()
+            })
+        }
+
+        fn estimate_studio_export(
+            &self,
+            size: pm_protocol::common::Size,
+            frames: u64,
+            scale: f32,
+            cancel: &AtomicU64,
+            epoch: u64,
+        ) -> Result<crate::ExportEstimate> {
+            // Keep one calibration across project windows. The interactive
+            // preview lock is held only while copying its effect definitions.
+            static CALIBRATION: Mutex<()> = Mutex::new(());
+            let _slot = CALIBRATION.lock().unwrap();
+            self.inner.live()?;
+            ensure!(
+                cancel.load(Ordering::Acquire) == epoch,
+                "calibration cancelled"
+            );
+            let media = self.inner.resolve_media()?;
+            let resources = self.inner.consumer.latest();
+            let (snapshot, time) = {
+                let state = self.inner.state.lock().unwrap();
+                (
+                    state.snapshot.clone(),
+                    state
+                        .studio_frame
+                        .as_ref()
+                        .map_or(Ticks::ZERO, |frame| frame.time),
+                )
+            };
+            let scene = Inner::rendered_scene(
+                &snapshot,
+                &snapshot.render_comp(),
+                &media.rendered,
+                &resources,
+            );
+            let (device, queue) = self
+                .inner
+                .gpu
+                .lock()
+                .unwrap()
+                .1
+                .clone()
+                .context("viewer has no GPU")?;
+            let definitions = {
+                let mut guard = self.inner.preview.lock().unwrap();
+                let (_, preview) = guard.as_mut().context("waiting for a preview")?;
+                preview.prewarm(&snapshot, &resources)?;
+                preview.definitions()
+            };
+            let (wake, ready) = std::sync::mpsc::sync_channel(1);
+            let mut calibration = crate::export_estimate::Calibration::new(
+                device,
+                queue,
+                &scene,
+                time,
+                size,
+                frames,
+                scale,
+                definitions,
+                Some(&self.inner.fonts),
+                wake,
+            )
+            .map_err(anyhow::Error::msg)?;
+            loop {
+                {
+                    let state = self.inner.state.lock().unwrap();
+                    ensure!(
+                        !state.retired
+                            && state.playback.is_none()
+                            && state.snapshot.document.edition() == snapshot.document.edition()
+                            && cancel.load(Ordering::Acquire) == epoch,
+                        "calibration cancelled"
+                    );
+                }
+                if !calibration.runnable() {
+                    let _ = ready.recv_timeout(Duration::from_millis(50));
+                    continue;
+                }
+                if let Some(estimate) = calibration
+                    .advance(cancel, epoch)
+                    .map_err(anyhow::Error::msg)?
+                {
+                    return Ok(estimate);
+                }
+            }
+        }
+
+        fn draw_studio(&self, frame: &StudioFrame) -> Result<ViewerTexture> {
+            self.inner.live()?;
+            let media = self.inner.resolve_media()?;
+            let mut guard = self.inner.preview.lock().unwrap();
+            let (_, preview) = guard.as_mut().context("waiting for the main viewer")?;
+            let resources = self.inner.consumer.latest();
+            let hdr = self.inner.scope_hdr_view(
+                &frame.snapshot,
+                &frame.snapshot.render_comp(),
+                &media.paths,
+            );
+            let mastering = crate::color::Mastering::LinearP3;
+            preview.pane = frame.pane.clone();
+            let drawn = preview.frame(
+                &frame.snapshot,
+                &media.paths,
+                &resources,
+                frame.time,
+                false,
+                1.,
+                crate::Channels::Rgb,
+                hdr.map_or(mastering, |view| view.mastering(mastering)),
+                hdr.and_then(|view| view.tone(mastering)),
+                false,
+                [frame.size.width, frame.size.height],
+            )?;
+            Ok(ViewerTexture::from_arc(drawn.texture))
+        }
+
+        fn pick_studio(&self, frame: &StudioFrame, uv: [f32; 2]) -> Result<crate::SurfaceReply> {
+            self.inner.live()?;
+            let media = self.inner.resolve_media()?;
+            let mut guard = self.inner.preview.lock().unwrap();
+            let (generation, preview) = guard.as_mut().context("no presented viewer frame")?;
+            let hit = preview.pick(frame, &media.paths, &self.inner.consumer.latest(), uv)?;
+            let state = self.inner.state.lock().unwrap();
+            ensure!(
+                !state.retired
+                    && state.snapshot.doc_id == frame.snapshot.doc_id
+                    && state.snapshot.revision == frame.snapshot.revision
+                    && state.composition == frame.snapshot.render_comp(),
+                "Studio scene changed while picking"
+            );
+            Ok(crate::SurfaceReply {
+                stamp: policy::Stamp {
+                    generation: *generation,
+                    doc_id: frame.snapshot.doc_id,
+                    revision: frame.snapshot.revision,
+                    sequence: state.applied_sequence,
+                },
+                time: frame.time,
+                hit,
+            })
+        }
+
         fn draw(&self, request: ViewerDrawRequest) -> Result<ViewerDraw> {
             self.inner.live()?;
             ensure!(
@@ -2588,6 +2806,7 @@ pub mod linux_adapter {
                 quality_scale,
                 run,
                 requested_mastering,
+                pane,
             ) = loop {
                 if media.is_none() {
                     media = Some(self.inner.resolve_media()?);
@@ -2632,6 +2851,7 @@ pub mod linux_adapter {
                     quality_scale,
                     state.playback.as_ref().map(|play| play.run),
                     state.mastering,
+                    state.pane.clone(),
                 );
             };
             let frame_ms = {
@@ -2705,7 +2925,13 @@ pub mod linux_adapter {
             // A disk-cache frame already carries `output_tone`; scopes must
             // read the pre-tone frame instead of applying or omitting tone
             // around an already-toned source. Fresh renders write both.
-            let cached = if resources.pending || (scope_request.is_some() && output_tone.is_some())
+            // Render-cache frames are from the authored shot. A transient
+            // camera or viewer preview tier must never inherit that picture.
+            preview.pane = pane.clone();
+            let cached = if pane.camera != crate::studio::ViewCamera::Active
+                || disk.draws_studio(&scene)
+                || resources.pending
+                || (scope_request.is_some() && output_tone.is_some())
             {
                 None
             } else {
@@ -2817,6 +3043,15 @@ pub mod linux_adapter {
             };
             let mut state = self.inner.state.lock().unwrap();
             ensure!(!state.retired, "viewer runtime is retired");
+            state.studio_frame = Some(StudioFrame {
+                snapshot,
+                pane,
+                time: frame_time,
+                size: pm_protocol::common::Size::new(
+                    preview_frame.source.width(),
+                    preview_frame.source.height(),
+                ),
+            });
             if let Some(surface) = &state.surface {
                 surface.enqueue_present(frame.clone());
                 state.presented = state.presented.saturating_add(1);
@@ -2964,14 +3199,16 @@ pub mod linux_adapter {
             }
         }
 
-        fn host() -> LinuxEngineHost {
+        fn host() -> (pm_gpu::test_admission::Guard, LinuxEngineHost) {
+            let gpu_slot = pm_gpu::test_admission::acquire();
             let gpu = pm_gpu::Gpu::new("pm-engine-service runtime test").unwrap();
-            LinuxEngineHost::new(
+            let host = LinuxEngineHost::new(
                 gpu.device.clone(),
                 gpu.queue.clone(),
                 RenderFonts::new(pm_text::host::FontBroker::new()),
             )
-            .unwrap()
+            .unwrap();
+            (gpu_slot, host)
         }
 
         fn assert_send_sync<T: Send + Sync>() {}
@@ -3198,7 +3435,7 @@ pub mod linux_adapter {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("fixture.png");
             write_png(&path, 16, 16, pixels);
-            let host = host();
+            let (_gpu, host) = host();
             let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
             let mut initial = request(image_snapshot());
             initial.media.originals.insert("pic".into(), path);
@@ -3312,7 +3549,7 @@ pub mod linux_adapter {
             assert_send_sync::<ViewerTexture>();
             assert_send_sync::<ViewerFrame>();
 
-            let host = host();
+            let (_gpu, host) = host();
             let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
             let mut opening = request(snapshot());
             opening.surface = Some(Arc::new(NullViewerSurface));
@@ -3413,7 +3650,7 @@ pub mod linux_adapter {
 
         #[test]
         fn playback_reads_the_disk_cache_only_for_current_inputs() {
-            let mut host = host();
+            let (_gpu, mut host) = host();
             let disk = crate::render_cache::DiskFrames::default();
             let dir = tempfile::tempdir().unwrap();
             disk.set_storage(Some((dir.path().join("frames"), 1 << 30)))
@@ -3528,7 +3765,7 @@ pub mod linux_adapter {
 
         #[test]
         fn cancelling_a_gain_preview_clears_it_instead_of_reapplying_it() {
-            let host = host();
+            let (_gpu, host) = host();
             let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
             let (_id, runtime) = host.open(request(snapshot()), &feed).unwrap();
             let gesture = crate::audio::GainPreview::gesture();
@@ -3555,7 +3792,7 @@ pub mod linux_adapter {
 
         #[test]
         fn hidden_linux_runtime_refuses_caller_driven_frames_until_shown() {
-            let host = host();
+            let (_gpu, host) = host();
             let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
             let (_id, runtime) = host.open(request(snapshot()), &feed).unwrap();
             let draw = || {
@@ -3589,7 +3826,7 @@ pub mod linux_adapter {
 
         #[test]
         fn linux_scopes_count_reference_values_from_the_presented_frame() {
-            let host = host();
+            let (_gpu, host) = host();
             let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
             let (_id, runtime) = host.open(request(solid_snapshot()), &feed).unwrap();
             assert!(runtime.capabilities().scopes);
@@ -3651,7 +3888,7 @@ pub mod linux_adapter {
 
         #[test]
         fn linux_output_mastering_is_validated_and_carried_to_frames() {
-            let host = host();
+            let (_gpu, host) = host();
             let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
             let (_id, runtime) = host.open(request(hdr_solid_snapshot()), &feed).unwrap();
 
@@ -3701,7 +3938,7 @@ pub mod linux_adapter {
 
         #[test]
         fn linux_attached_surfaces_refuse_encoded_mastering() {
-            let host = host();
+            let (_gpu, host) = host();
             let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
             let mut attached = request(hdr_solid_snapshot());
             attached.surface = Some(Arc::new(NullViewerSurface));
@@ -3734,7 +3971,7 @@ pub mod linux_adapter {
 
         #[test]
         fn linux_output_scopes_apply_the_projects_output_tone() {
-            let host = host();
+            let (_gpu, host) = host();
             let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
             let (_id, runtime) = host.open(request(hdr_solid_snapshot()), &feed).unwrap();
             let config = pm_render::scopes::ScopeConfig {
@@ -3781,7 +4018,7 @@ pub mod linux_adapter {
 
         #[test]
         fn linux_scopes_ignore_drawn_frames_the_editor_never_accepted() {
-            let host = host();
+            let (_gpu, host) = host();
             let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
             let (_id, runtime) = host.open(request(solid_snapshot()), &feed).unwrap();
             let config = pm_render::scopes::ScopeConfig {
@@ -3825,7 +4062,7 @@ pub mod linux_adapter {
 
         #[test]
         fn removing_the_linux_scope_tap_stops_analysis_and_readback() {
-            let host = host();
+            let (_gpu, host) = host();
             let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
             let (_id, runtime) = host.open(request(solid_snapshot()), &feed).unwrap();
             let config = pm_render::scopes::ScopeConfig {
@@ -3856,7 +4093,7 @@ pub mod linux_adapter {
 
         #[test]
         fn a_retired_linux_runtime_rejects_caller_driven_frames() {
-            let host = host();
+            let (_gpu, host) = host();
             let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
             let (_id, runtime) = host.open(request(snapshot()), &feed).unwrap();
             runtime.retire().unwrap();
@@ -3877,12 +4114,13 @@ pub mod linux_adapter {
 
         #[test]
         fn capability_bits_exactly_match_the_implemented_runtime_operations() {
-            let host = host();
+            let (_gpu, host) = host();
             let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
             let (id, runtime) = host.open(request(snapshot()), &feed).unwrap();
             let expected = ViewerCapabilities {
                 atomic_replace: true,
                 scopes: true,
+                studio_navigation: true,
                 caller_driven_frames: true,
                 popout_retargeting: true,
                 settled_frame_capture: true,
@@ -3900,7 +4138,7 @@ pub mod linux_adapter {
             assert!(successor.capabilities().caller_driven_frames);
             assert!(successor.capabilities().scopes);
             assert!(!successor.capabilities().hdr_output);
-            assert!(!successor.capabilities().studio_navigation);
+            assert!(successor.capabilities().studio_navigation);
             assert!(!successor.capabilities().display_link_pacing);
             assert!(successor.capabilities().popout_retargeting);
             assert!(successor.capabilities().settled_frame_capture);
@@ -3908,7 +4146,7 @@ pub mod linux_adapter {
 
         #[test]
         fn settled_frame_readback_returns_the_compositions_expected_pixels() {
-            let host = host();
+            let (_gpu, host) = host();
             let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
             let (_id, runtime) = host.open(request(solid_snapshot()), &feed).unwrap();
             assert!(runtime.capabilities().settled_frame_capture);
@@ -3940,7 +4178,7 @@ pub mod linux_adapter {
 
         #[test]
         fn settled_frame_capture_refuses_offline_media_instead_of_a_placeholder_card() {
-            let host = host();
+            let (_gpu, host) = host();
             let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
             let (_id, runtime) = host.open(request(image_snapshot()), &feed).unwrap();
             let error = capture(runtime.as_ref(), [16, 16], Duration::from_secs(5)).unwrap_err();
@@ -3969,14 +4207,16 @@ pub mod linux_adapter {
             }
             std::fs::write(&path, png).unwrap();
 
-            let host = host();
+            let (_gpu, host) = host();
             let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
             let mut initial = request(image_snapshot());
             initial.media.resolving.insert("pic".into());
             let (_id, runtime) = host.open(initial, &feed).unwrap();
             let capturing = runtime.clone();
             let capture_thread = std::thread::spawn(move || {
-                capture(capturing.as_ref(), [16, 16], Duration::from_secs(5))
+                // Cold Vulkan shader compilation on a software device can take
+                // seconds. This test exercises path refresh, not a latency target.
+                capture(capturing.as_ref(), [16, 16], Duration::from_secs(60))
             });
             std::thread::sleep(Duration::from_millis(20));
             let mut ready = MediaCatalog::default();
@@ -3995,7 +4235,7 @@ pub mod linux_adapter {
 
         #[test]
         fn settled_frame_readback_times_out_instead_of_using_unsettled_resources() {
-            let host = host();
+            let (_gpu, host) = host();
             let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
             let (_id, runtime) = host.open(request(solid_snapshot()), &feed).unwrap();
             // Build the capture renderer outside the short timeout below; the
@@ -4017,7 +4257,7 @@ pub mod linux_adapter {
 
         #[test]
         fn public_replacement_uses_a_live_predecessor_only_once() {
-            let host = host();
+            let (_gpu, host) = host();
             let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
             let (old_id, _old) = host.open(request(snapshot()), &feed).unwrap();
             let (_new_id, _successor) =
@@ -4038,7 +4278,7 @@ pub mod linux_adapter {
 
         #[test]
         fn replace_attaches_the_successor_to_the_same_feed_before_retiring() {
-            let host = host();
+            let (_gpu, host) = host();
             let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
             let (old_id, old) = host.open(request(snapshot()), &feed).unwrap();
             assert_eq!(old.consumer_resource_generation(), 0);
@@ -4074,7 +4314,7 @@ pub mod linux_adapter {
 
         #[test]
         fn fractional_rates_open_and_step_on_exact_frame_boundaries() {
-            let host = host();
+            let (_gpu, host) = host();
             let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
             let mut request = request(snapshot());
             request.rate = pm_time::Rate::FPS_29_97;

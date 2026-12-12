@@ -2,15 +2,15 @@
 //! Playback is on (the shipped app always looped it), once to its end when
 //! off. The loop belongs to a run: a stopped playhead steps and seeks
 //! through the work area's ends like anywhere else.
-#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "linux-compile-shell")))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::session::Controller;
-#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "linux-compile-shell")))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use gpui::Context;
-#[cfg(any(test, target_os = "macos", all(target_os = "linux", feature = "linux-compile-shell")))]
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 use pm_protocol::clock::TransportCommand;
-#[cfg(any(test, target_os = "macos", all(target_os = "linux", feature = "linux-compile-shell")))]
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 use pm_protocol::common::PlaybackRate;
-#[cfg(any(test, target_os = "macos", all(target_os = "linux", feature = "linux-compile-shell")))]
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 use pm_protocol::common::{TICKS_PER_SECOND, TickRange, Ticks};
 use std::path::{Path, PathBuf};
 
@@ -50,12 +50,12 @@ pub fn work_area(p: &pm_kernel::Published) -> Option<[f64; 2]> {
     let number = |i| work.at(i).and_then(|n| n.to_value().as_f64());
     Some([number(0)?, number(1)?])
 }
-#[cfg(any(test, target_os = "macos", all(target_os = "linux", feature = "linux-compile-shell")))]
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 fn ticks(seconds: f64) -> Ticks {
     Ticks::new((seconds * TICKS_PER_SECOND as f64).round() as i64).unwrap_or(Ticks::ZERO)
 }
 /// The engine's loop for a run.
-#[cfg(any(test, target_os = "macos", all(target_os = "linux", feature = "linux-compile-shell")))]
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 pub fn loop_command(run: &Run) -> TransportCommand {
     TransportCommand::SetLoop {
         range: run.repeat.map(|[start, end]| TickRange {
@@ -83,7 +83,7 @@ pub fn save(profile: &Path, looping: bool) -> std::io::Result<()> {
 }
 
 /// Loop Playback and the run it shaped.
-#[cfg(any(test, target_os = "macos", all(target_os = "linux", feature = "linux-compile-shell")))]
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 pub struct Playback {
     pub looping: bool,
     /// A loop is set in the engine for the run in progress.
@@ -91,7 +91,7 @@ pub struct Playback {
     /// Where the run in progress stops (Loop off).
     pub stop: Option<f64>,
 }
-#[cfg(any(test, target_os = "macos", all(target_os = "linux", feature = "linux-compile-shell")))]
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 impl Default for Playback {
     fn default() -> Self {
         Self {
@@ -102,7 +102,7 @@ impl Default for Playback {
     }
 }
 
-#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "linux-compile-shell")))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl Controller {
     /// Reads the saved choice off the main thread and applies it.
     pub fn load_playback(&mut self, cx: &mut Context<Self>) {
@@ -184,6 +184,15 @@ impl Controller {
         match command {
             TransportCommand::Play { rate } if rate != PlaybackRate::STOPPED => {
                 if !self.running() {
+                    #[cfg(target_os = "linux")]
+                    {
+                        let frame = 1. / self.rate.to_f64();
+                        if rate.num < 0 && self.time() <= frame / 2. {
+                            self.seek((self.duration() - frame).max(0.));
+                        } else if rate.num > 0 && self.time() >= self.duration() - frame / 2. {
+                            self.seek(0.);
+                        }
+                    }
                     self.shape_run();
                 }
             }
@@ -213,7 +222,13 @@ impl Controller {
         {
             self.end_run();
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(target_os = "linux")]
+        if accepted {
+            self.wake_linux_viewer();
+            if matches!(command, TransportCommand::Pause | TransportCommand::Step { .. }) {
+                self.persist_ui();
+            }
+        }
         pm_telemetry::note_playing(self.running());
         accepted
     }
@@ -241,6 +256,123 @@ impl Controller {
         {
             self.transport(TransportCommand::Pause);
             self.seek(stop);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Controller {
+    pub(crate) fn wake_linux_viewer(&self) {
+        self.invalidate_viewer_frames();
+        if let Some(wake) = &self.playback_wake {
+            let _ = wake.try_send(());
+        }
+    }
+
+    /// The runtime owns the audio clock. Keep following it when the viewer
+    /// panel is hidden, so playback still stops at the work area's end.
+    pub(crate) fn install_linux_playback(&mut self, cx: &mut Context<Self>) {
+        self.load_playback(cx);
+        let (wake, events) = async_channel::bounded(1);
+        self.playback_wake = Some(wake);
+        cx.spawn(async move |this, cx| {
+            while events.recv().await.is_ok() {
+                loop {
+                    let running = this.update(cx, |v, cx| v.linux_playback_tick(cx));
+                    if !matches!(running, Ok(true)) {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(16))
+                        .await;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn linux_playback_tick(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(viewer) = &self.viewer else { return false };
+        let status = viewer.status();
+        let mut running = status.playing || status.starting;
+        let mut time = status.time.get() as f64 / TICKS_PER_SECOND as f64;
+        if running && !status.starting && !self.playback.armed {
+            let duration = self.duration();
+            let stop = self.playback.stop.unwrap_or(duration);
+            if status.rate.num > 0 && time >= stop || status.rate.num < 0 && time <= 0. {
+                time = if status.rate.num < 0 {
+                    0.
+                } else if stop < duration {
+                    stop
+                } else {
+                    (duration - 1. / self.rate.to_f64()).max(0.)
+                };
+                self.end_run();
+                self.seek(time);
+                self.tick_builtins(cx);
+                running = false;
+            }
+        } else if !running && (self.playback.armed || self.playback.stop.is_some()) {
+            self.end_run();
+            self.invalidate_viewer_frames();
+            self.tick_builtins(cx);
+        }
+        if running {
+            self.invalidate_viewer_frames();
+        }
+        if let Some(timeline) = self.builtins.timeline.clone() {
+            timeline.update(cx, |timeline, cx| {
+                if running {
+                    timeline.follow_playhead(time, cx);
+                }
+                cx.notify();
+            });
+        }
+        cx.notify();
+        running
+    }
+
+    pub(crate) fn linux_shuttle(
+        &mut self,
+        key: pm_engine_service::transport::ShuttleKey,
+        name: &str,
+        args: &[serde_json::Value],
+        keyboard: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use crate::shuttle::Press;
+        use pm_engine_service::transport::{ShuttleKey, shuttle};
+        if name == "shuttleRelease" {
+            self.linux_shuttle_release(key, cx);
+            return true;
+        }
+        let Some(viewer) = &self.viewer else { return false };
+        let from_pause = !keyboard || args.first().and_then(|v| v.as_bool()) == Some(true);
+        let handled = match self.shuttle.press(key) {
+            Press::Speeds => match shuttle(key, viewer.status().rate, from_pause) {
+                Some(command) => self.transport(command),
+                None => key == ShuttleKey::K && from_pause,
+            },
+            Press::Send(command) => self.transport(command),
+            Press::Held => return true,
+        };
+        if handled {
+            if keyboard {
+                self.shuttle.hold(key);
+            }
+            self.tick_builtins(cx);
+        }
+        handled
+    }
+
+    pub(crate) fn linux_shuttle_release(
+        &mut self,
+        key: pm_engine_service::transport::ShuttleKey,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(command) = self.shuttle.release(key) {
+            self.transport(command);
+            self.tick_builtins(cx);
         }
     }
 }

@@ -1,26 +1,28 @@
 //! Import Media from the UI. Pickers and drops land here on the main thread;
 //! probing, byte retention and the kernel's reply all wait on a worker.
+use crate::platform;
 use crate::seams::file_drop::{FileDrops, lease_as_media, system_file_drops};
-#[cfg(target_os = "macos")]
-use crate::{platform, session::Controller};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::session::Controller;
 use gpui::{App, Context};
+#[cfg(target_os = "macos")]
+use pm_builtins::media_import::extensions;
+use pm_builtins::media_import::{ImportProgress, Outcome};
 use pm_builtins::media_import::{ImportRequest, SvgPlacement};
 #[cfg(target_os = "macos")]
-use pm_builtins::media_import::{ImportProgress, Outcome, extensions};
-#[cfg(target_os = "macos")]
 use serde_json::json;
-use std::{path::PathBuf, sync::Arc};
-#[cfg(target_os = "macos")]
 use std::sync::atomic::AtomicBool;
+use std::{path::PathBuf, sync::Arc};
 
 pub(crate) fn lookup_received_drop(
     paths: &[PathBuf],
 ) -> Option<Arc<dyn pm_builtins::media_import::ReceivedMedia>> {
-    system_file_drops().lease_for_paths(paths).map(lease_as_media)
+    system_file_drops()
+        .lease_for_paths(paths)
+        .map(lease_as_media)
 }
 
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 /// An extension import token, preserved as data while execution is gated off.
 pub(crate) struct ExtensionImport {
     pub answer: u64,
@@ -34,12 +36,13 @@ pub(crate) struct ExtensionImport {
     pub file: u64,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl Controller {
     /// File ▸ Import…, Project panel Import and Replace. `place` adds a layer
     /// per file at the playhead, as `PM.pickFiles` does. Import takes files
     /// and folders: a folder of numbered frames, or one numbered frame with
     /// its run beside it, is offered as an image sequence (`plan_import`).
+    #[cfg(target_os = "macos")]
     pub(crate) fn pick_media(
         &mut self,
         replace: Option<String>,
@@ -103,8 +106,165 @@ impl Controller {
         })
         .detach();
     }
+    /// A portal can reply long after the editor has switched documents.
+    /// Poll on GPUI's executor so the portal thread never wakes a UI task.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn pick_import_paths(
+        &mut self,
+        kind: crate::platform::PickKind,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, Vec<PathBuf>, u64, &mut Context<Self>) + 'static,
+    ) {
+        use crate::platform::PlatformIo;
+        let Some(document) = self.published.as_ref().map(|p| p.snapshot.doc_id) else {
+            self.note("Open a project before importing media".into(), cx);
+            return;
+        };
+        let owner = crate::seams::window::WindowRef::new(self.shell_window_id(cx));
+        let rx = crate::platform::linux::io(cx).pick(&owner, kind);
+        cx.spawn(async move |this, cx| {
+            let result = loop {
+                match rx.try_recv() {
+                    Ok(result) => break result,
+                    Err(async_channel::TryRecvError::Empty) => {
+                        if this.upgrade().is_none() {
+                            return;
+                        }
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(10))
+                            .await;
+                    }
+                    Err(async_channel::TryRecvError::Closed) => return,
+                }
+            };
+            let _ = this.update(cx, |v, cx| {
+                if v.published
+                    .as_ref()
+                    .is_none_or(|p| p.snapshot.doc_id != document)
+                {
+                    return;
+                }
+                match result {
+                    Ok(Some(paths)) if !paths.is_empty() => then(v, paths, document, cx),
+                    Err(error) => v.note(error.to_string(), cx),
+                    _ => {}
+                }
+            });
+        })
+        .detach();
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn pick_media(
+        &mut self,
+        replace: Option<String>,
+        place: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.pick_import_paths(
+            crate::platform::PickKind::Files {
+                extensions: pm_builtins::media_import::extensions()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                multiple: replace.is_none(),
+                folders: false,
+            },
+            cx,
+            move |v, paths, document, cx| {
+                if replace.is_some() {
+                    v.import(
+                        ImportRequest {
+                            paths,
+                            replace,
+                            ..Default::default()
+                        },
+                        cx,
+                    );
+                    return;
+                }
+                cx.spawn(async move |this, cx| {
+                    let mut plan = cx
+                        .background_executor()
+                        .spawn(async move { plan_import(paths, false) })
+                        .await;
+                    let _ = this.update(cx, |v, cx| {
+                        if v.published
+                            .as_ref()
+                            .is_none_or(|p| p.snapshot.doc_id != document)
+                        {
+                            return;
+                        }
+                        let place_at = (place && v.places_imports()).then(|| v.time());
+                        if place && place_at.is_none() {
+                            v.place_svg_files(&mut plan.files, cx);
+                        }
+                        v.bring(
+                            plan,
+                            place_at.map(|at| (at, None)),
+                            None,
+                            SvgPlacement::default(),
+                            cx,
+                        );
+                    });
+                })
+                .detach();
+            },
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn pick_media_folder(&mut self, folder: Option<String>, cx: &mut Context<Self>) {
+        self.pick_import_paths(
+            crate::platform::PickKind::Files {
+                extensions: vec![],
+                multiple: false,
+                folders: true,
+            },
+            cx,
+            move |v, paths, _, cx| {
+                v.import(
+                    ImportRequest {
+                        paths,
+                        folder,
+                        keep_folders: true,
+                        ..Default::default()
+                    },
+                    cx,
+                );
+            },
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn pick_models(&mut self, cx: &mut Context<Self>) {
+        self.pick_import_paths(
+            crate::platform::PickKind::Files {
+                extensions: pm_scene3d::import::path::EXTENSIONS
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+                multiple: true,
+                folders: false,
+            },
+            cx,
+            |v, paths, _, cx| {
+                v.import(
+                    ImportRequest {
+                        paths,
+                        models: true,
+                        add_3d: true,
+                        ..Default::default()
+                    },
+                    cx,
+                );
+            },
+        );
+    }
+
     /// Layer ▸ Add 3D Layer ▸ Import 3D Model…: the open panel for models,
     /// then a 3D layer for each one once its asset lands (`add_3d`).
+    #[cfg(target_os = "macos")]
     pub(crate) fn pick_models(&mut self, cx: &mut Context<Self>) {
         if self.session.is_none() {
             self.message = "Open a project before importing a 3D model".into();
@@ -164,6 +324,7 @@ impl Controller {
         }
     }
     /// File ▸ Import Folder…, Project panel Import Folder.
+    #[cfg(target_os = "macos")]
     pub(crate) fn pick_media_folder(&mut self, folder: Option<String>, cx: &mut Context<Self>) {
         if self.session.is_none() {
             self.message = "Open a project before importing media".into();
@@ -195,13 +356,14 @@ impl Controller {
     /// Paste with media on the pasteboard (`pasteMedia`): files copied in
     /// Finder, or a copied picture such as a screenshot, become layers at the
     /// playhead, stored with the project as an import stores them.
+    #[cfg(target_os = "macos")]
     pub(crate) fn paste_media(&mut self, cx: &mut Context<Self>) -> bool {
         if let Some(svg) = platform::pasteboard_svg() {
             return self.paste_svg(svg, cx);
         }
         platform::pasteboard_media().is_some_and(|media| self.paste_pasted(media, cx))
     }
-    fn paste_svg(&mut self, text: String, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn paste_svg(&mut self, text: String, cx: &mut Context<Self>) -> bool {
         let Some(published) = self.published.as_ref() else {
             return false;
         };
@@ -273,6 +435,10 @@ impl Controller {
                 );
             }
             platform::PastedMedia::Image { data, png } => {
+                let destination = self
+                    .published
+                    .as_ref()
+                    .map(|p| (p.snapshot.doc_id, p.snapshot.open_comp()));
                 // Converting and writing a large screenshot is worker work.
                 let staged = cx
                     .background_executor()
@@ -280,6 +446,11 @@ impl Controller {
                 cx.spawn(async move |this, cx| {
                     let staged = staged.await;
                     let _ = this.update(cx, |v, cx| match staged {
+                        _ if destination.is_none()
+                            || v.published
+                                .as_ref()
+                                .map(|p| (p.snapshot.doc_id, p.snapshot.open_comp()))
+                                != destination => {}
                         Some((dir, path)) => v.import(
                             ImportRequest {
                                 paths: vec![path],
@@ -340,7 +511,14 @@ impl Controller {
             .items
             .iter()
             .filter(|i| i.area != Area::Captions)
-            .map(|i| (i.area == Area::Audio, i.lane as u32, i.from, i.from + i.duration))
+            .map(|i| {
+                (
+                    i.area == Area::Audio,
+                    i.lane as u32,
+                    i.from,
+                    i.from + i.duration,
+                )
+            })
             .collect();
         Some(pm_builtins::media_import::TrackRun { occupied })
     }
@@ -658,12 +836,15 @@ impl Controller {
                     unreachable!("add_transition returns a single-edge transition");
                 };
                 return Ok(crate::transitions::Placed {
-                    commands: vec![EffectCommand::SetPairedTransition {
-                        left: outgoing.to_owned(),
-                        right: incoming.to_owned(),
-                        transition,
-                        offset: None,
-                    }.into()],
+                    commands: vec![
+                        EffectCommand::SetPairedTransition {
+                            left: outgoing.to_owned(),
+                            right: incoming.to_owned(),
+                            transition,
+                            offset: None,
+                        }
+                        .into(),
+                    ],
                     notice: None,
                 });
             }
@@ -681,11 +862,21 @@ impl Controller {
         }
         let kind = published.snapshot.root().and_then(|root| {
             let at = pm_kernel::model::find_layer(root, layer)?;
-            Some(pm_kernel::model::layer_at(root, &at)?.get("type")?.to_value().as_str()?.to_owned())
+            Some(
+                pm_kernel::model::layer_at(root, &at)?
+                    .get("type")?
+                    .to_value()
+                    .as_str()?
+                    .to_owned(),
+            )
         });
         let command: pm_kernel::Command = if kind.as_deref() == Some("audio") {
             let mut patch = pm_model::Map::new();
-            let field = if edge == Edge::In { "fadeIn" } else { "fadeOut" };
+            let field = if edge == Edge::In {
+                "fadeIn"
+            } else {
+                "fadeOut"
+            };
             patch.insert(field, pm_model::Value::Number(0.5));
             pm_kernel::ContentCommand::Set {
                 layer_id: layer.to_owned(),
@@ -830,6 +1021,7 @@ impl Controller {
         }
         // Keep drag-and-drop promised/temp files alive across the background
         // directory scan (`plan_import`) until `bring` hands them to imports.
+        let document = self.published.as_ref().map(|p| p.snapshot.doc_id);
         let received = lookup_received_drop(&media);
         cx.spawn(async move |this, cx| {
             let plan = cx
@@ -837,7 +1029,8 @@ impl Controller {
                 .spawn(async move { plan_import(media, alt) })
                 .await;
             let _ = this.update(cx, |v, cx| {
-                if v.session.is_none() {
+                if document.is_none() || v.published.as_ref().map(|p| p.snapshot.doc_id) != document
+                {
                     return;
                 }
                 v.bring(plan, place, folder, svg, cx);
@@ -917,6 +1110,7 @@ impl Controller {
     /// no layer, answering the realm with the new asset's id.
     /// `assets.importUrl`: main's media download (public HTTPS, five
     /// redirects, 512 MiB, type from the bytes) on a worker, then the import.
+    #[cfg(target_os = "macos")]
     pub(crate) fn download_for_extension(
         &mut self,
         answer: u64,
@@ -947,6 +1141,7 @@ impl Controller {
         })
         .detach();
     }
+    #[cfg(target_os = "macos")]
     pub(crate) fn import_for_extension(
         &mut self,
         answer: u64,
@@ -979,6 +1174,7 @@ impl Controller {
             .push_back((request, Some(ExtensionImport { answer, file })));
         self.next_import(cx);
     }
+    #[cfg(target_os = "macos")]
     fn answer_import(&self, import: &ExtensionImport, result: Result<&Outcome, &str>) {
         let value = match result {
             Ok(outcome) => match outcome.assets.first() {
@@ -994,6 +1190,9 @@ impl Controller {
             host.answer(import.answer, value);
         }
     }
+
+    #[cfg(target_os = "linux")]
+    fn answer_import(&self, _import: &ExtensionImport, _result: Result<&Outcome, &str>) {}
     /// Abandons queued batches; an extension waiting on one hears why.
     fn drop_imports(&mut self, reason: &str) {
         for (_, extension) in std::mem::take(&mut self.imports) {
@@ -1003,6 +1202,7 @@ impl Controller {
         }
     }
     /// `assets.pick`: the open panel, the chosen files held for the realm.
+    #[cfg(target_os = "macos")]
     pub(crate) fn pick_for_extension(
         &mut self,
         answer: u64,
@@ -1043,6 +1243,7 @@ impl Controller {
     }
     /// `PM.MediaStore.get`: the original file of a project asset, held like a
     /// picked file (read only when the extension reads it), or null.
+    #[cfg(target_os = "macos")]
     pub(crate) fn media_file_for_extension(
         &mut self,
         answer: u64,
@@ -1107,6 +1308,7 @@ impl Controller {
     /// The toolbar's task pill while this import runs (v1's TaskPill):
     /// files read of the total, the file, Cancel; "Done" a moment after it
     /// ends, then the pill hides unless the next import has taken it.
+    #[cfg(target_os = "macos")]
     fn show_import_task(
         &mut self,
         progress: ImportProgress,
@@ -1161,14 +1363,67 @@ impl Controller {
         })
         .detach();
     }
-    fn next_import(&mut self, cx: &mut Context<Self>) {
-        if self.importing.is_some() {
+    #[cfg(target_os = "linux")]
+    fn show_import_task(
+        &mut self,
+        progress: ImportProgress,
+        sequence: Option<Arc<std::sync::Mutex<String>>>,
+        cancel: Arc<AtomicBool>,
+        cx: &mut Context<Self>,
+    ) {
+        if sequence.is_some() {
             return;
         }
-        let (Some(published), Some(runtime)) =
-            (self.published.clone(), self.builtins.runtime.clone())
-        else {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(200))
+                    .await;
+                let (done, total, file) = progress.read();
+                if this
+                    .update(cx, |v, cx| {
+                        if !v
+                            .importing
+                            .as_ref()
+                            .is_some_and(|c| Arc::ptr_eq(c, &cancel))
+                        {
+                            return false;
+                        }
+                        if total > 0 {
+                            let line = format!(
+                                "Importing {} of {total} · {file} · Esc to cancel",
+                                (done + 1).min(total)
+                            );
+                            if v.message != line {
+                                v.message = line;
+                                cx.notify();
+                            }
+                        }
+                        true
+                    })
+                    .ok()
+                    != Some(true)
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn next_import(&mut self, cx: &mut Context<Self>) {
+        if self.importing.is_some() || self.imports.is_empty() {
+            return;
+        }
+        // File commands can arrive before the first docked panel mounts.
+        #[cfg(target_os = "linux")]
+        let runtime = self.ensure_builtins_runtime(cx);
+        #[cfg(target_os = "macos")]
+        let runtime = self.builtins.runtime.clone();
+        let (Some(published), Some(runtime)) = (self.published.clone(), runtime) else {
+            self.message = "Open a project before importing media".into();
             self.drop_imports("Open a project before importing media");
+            cx.notify();
             return;
         };
         let Some((mut request, extension)) = self.imports.pop_front() else {
@@ -1276,7 +1531,6 @@ pub(crate) fn svg_drop_placement(
     }
 }
 
-#[cfg(target_os = "macos")]
 fn stage_pasted_svg(text: &str) -> Result<(tempfile::TempDir, PathBuf), String> {
     let dir = tempfile::Builder::new()
         .prefix("powermove-paste-")
@@ -1311,8 +1565,7 @@ pub(crate) fn import_task(
     if queued > 0 {
         title.push_str(&format!(" · {queued} more waiting"));
     }
-    let progress =
-        (sequence.is_none() && total > 0).then(|| done.min(total) as f32 / total as f32);
+    let progress = (sequence.is_none() && total > 0).then(|| done.min(total) as f32 / total as f32);
     pm_shell::TaskStatus {
         title,
         detail: sequence.filter(|s| !s.is_empty()).unwrap_or(file),
@@ -1331,7 +1584,10 @@ mod task_tests {
         assert_eq!(t.detail, "clip.mov");
         assert_eq!(t.progress, Some(0.25));
         assert_eq!(t.pill(), "25%");
-        assert_eq!(t.cancel.as_ref().map(|c| c.1.as_str()), Some("cancelImport"));
+        assert_eq!(
+            t.cancel.as_ref().map(|c| c.1.as_str()),
+            Some("cancelImport")
+        );
         // Every file read: full, before the project takes them.
         assert_eq!(import_task((8, 8, String::new()), None, 0).pill(), "100%");
     }
@@ -1341,9 +1597,19 @@ mod task_tests {
         assert_eq!(starting.progress, None);
         assert_eq!(starting.pill(), "");
         assert_eq!(starting.title, "Importing… · 2 more waiting");
-        let encode = import_task((0, 1, "a_0001.png".into()), Some("Frame 40 of 300".into()), 0);
-        assert_eq!((encode.progress, encode.detail.as_str()), (None, "Frame 40 of 300"));
-        assert_eq!(import_task((0, 1, "a.mov".into()), None, 0).title, "Importing 1 file");
+        let encode = import_task(
+            (0, 1, "a_0001.png".into()),
+            Some("Frame 40 of 300".into()),
+            0,
+        );
+        assert_eq!(
+            (encode.progress, encode.detail.as_str()),
+            (None, "Frame 40 of 300")
+        );
+        assert_eq!(
+            import_task((0, 1, "a.mov".into()), None, 0).title,
+            "Importing 1 file"
+        );
     }
 }
 /// Whether copied files give the importer anything: a media file, or a
@@ -1353,6 +1619,27 @@ pub(crate) fn pasted_files_hold_media(paths: &[PathBuf]) -> bool {
         .iter()
         .any(|p| pm_builtins::media_import::classify(p).is_some() || p.is_dir())
 }
+#[cfg(target_os = "linux")]
+pub(crate) fn stage_pasted_image(data: Vec<u8>, png: bool) -> Option<(tempfile::TempDir, PathBuf)> {
+    let extension = crate::media::image_signature_extension(&data)
+        .or_else(|| pm_media::image::svg::sniff(&data).then_some("svg"))
+        .or_else(|| match pm_media::image::sniff(&data) {
+            pm_media::image::ImageFormat::Bmp => Some("bmp"),
+            pm_media::image::ImageFormat::Tiff => Some("tiff"),
+            _ => None,
+        })?;
+    if png && extension != "png" {
+        return None;
+    }
+    let dir = tempfile::Builder::new()
+        .prefix("powermove-paste-")
+        .tempdir()
+        .ok()?;
+    let path = dir.path().join(format!("Pasted Image.{extension}"));
+    std::fs::write(&path, data).ok()?;
+    Some((dir, path))
+}
+
 /// A copied picture as a PNG file in scratch that lasts until its import is done.
 #[cfg(target_os = "macos")]
 pub(crate) fn stage_pasted_image(data: Vec<u8>, png: bool) -> Option<(tempfile::TempDir, PathBuf)> {

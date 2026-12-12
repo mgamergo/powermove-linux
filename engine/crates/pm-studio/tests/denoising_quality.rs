@@ -106,6 +106,7 @@ fn tile_ssim(a: &[u8], b: &[u8], width: usize, height: usize) -> f64 {
 
 #[test]
 fn guides_describe_the_wall_through_glass_in_both_traversal_paths() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let scene = glass_detail();
     let mut renderer = Renderer::new(48, 32).expect("GPU");
     for hardware in [false, true] {
@@ -130,6 +131,7 @@ fn guides_describe_the_wall_through_glass_in_both_traversal_paths() {
 
 #[test]
 fn denoised_glass_preserves_refracted_detail_against_2048_spp() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let scene = glass_detail();
     let (w, h) = (96, 64);
     let mut r = Renderer::new(w, h).expect("GPU");
@@ -158,6 +160,7 @@ fn denoised_glass_preserves_refracted_detail_against_2048_spp() {
 
 #[test]
 fn temporal_export_never_reuses_front_surface_motion_for_glass() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let scene = glass_detail();
     let mut r = Renderer::new(48, 32).expect("GPU");
     r.set_scene(&scene, &scene.prepare());
@@ -186,6 +189,7 @@ fn temporal_export_never_reuses_front_surface_motion_for_glass() {
 
 #[test]
 fn temporal_export_stabilizes_shadow_catcher_caustics_too() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut scene = glass_detail();
     scene.objects.clear();
     scene.shadow_catcher = true;
@@ -226,6 +230,7 @@ fn temporal_export_stabilizes_shadow_catcher_caustics_too() {
 
 #[test]
 fn oidn_guides_include_the_diffuse_shadow_catcher() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut scene = glass_detail();
     scene.objects.clear();
     scene.shadow_catcher = true;
@@ -246,6 +251,7 @@ fn oidn_guides_include_the_diffuse_shadow_catcher() {
 
 #[test]
 fn adaptive_caustics_preserve_the_fixed_budget_image() {
+    let _gpu = pm_gpu::test_admission::acquire();
     // A partially filled photon map can look locally quiet while its estimate
     // is still changing. Early per-pixel stopping used to freeze bright floor
     // patches here, even though the frame continued to its sample ceiling.
@@ -272,6 +278,7 @@ fn adaptive_caustics_preserve_the_fixed_budget_image() {
 
 #[test]
 fn quiet_pixels_stop_at_the_requested_floor_and_end_the_frame_early() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut scene = glass_detail();
     scene.objects.clear();
     scene.shadow_catcher = false;
@@ -339,6 +346,7 @@ fn quiet_pixels_stop_at_the_requested_floor_and_end_the_frame_early() {
 
 #[test]
 fn adaptive_glass_observations_keep_a_floor_for_rare_specular_paths() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let scene = glass_detail();
     let mut r = Renderer::new(64, 48).unwrap();
     for hardware in [false, true] {
@@ -385,6 +393,7 @@ fn adaptive_glass_observations_keep_a_floor_for_rare_specular_paths() {
 
 #[test]
 fn adaptive_polished_and_catcher_pixels_keep_enough_observations() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut mirror = glass_detail();
     mirror.materials[0] = Material::metal(Vec3::splat(0.95), 0.02);
     let mut floor = mirror.clone();
@@ -433,6 +442,7 @@ fn adaptive_polished_and_catcher_pixels_keep_enough_observations() {
 
 #[test]
 fn a_far_clipped_catcher_miss_never_shades_an_invalid_surface_at_the_horizon() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut scene = glass_detail();
     scene.world = World::default();
     scene.objects = vec![Object {
@@ -469,6 +479,7 @@ fn a_far_clipped_catcher_miss_never_shades_an_invalid_surface_at_the_horizon() {
 
 #[test]
 fn a_front_facing_polygon_never_goes_black_when_its_smooth_normal_faces_away() {
+    let _gpu = pm_gpu::test_admission::acquire();
     // A low camera sees a terrain ridge's front polygon while its averaged
     // vertex normal can point behind the view. Rejecting that BSDF creates
     // black triangles along the hilltop, even under a uniform white sky.
@@ -509,6 +520,7 @@ fn a_front_facing_polygon_never_goes_black_when_its_smooth_normal_faces_away() {
 
 #[test]
 fn adaptive_matte_caustic_receivers_preserve_reference_policy_and_sample_ceiling() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut scene = glass_detail();
     scene.lights.push(pm_studio::scene::Softbox::aimed(
         Vec3::ZERO,

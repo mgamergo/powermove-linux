@@ -171,6 +171,7 @@ impl Controller {
     }
 
     fn pick_svg_morph(&mut self, document: u64, target: PathKeyTarget, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
         let picked = crate::platform::choose_paths(
             &self.host.borrow().window,
             false,
@@ -178,7 +179,20 @@ impl Controller {
             &["svg"],
             "Use as Morph Target",
         );
+        #[cfg(target_os = "linux")]
+        let picked = {
+            use crate::platform::PlatformIo;
+            let owner = crate::seams::window::WindowRef::new(self.shell_window_id(cx));
+            crate::platform::linux::io(cx).pick(&owner, crate::platform::PickKind::Files {
+                extensions: vec!["svg".into()], multiple: false, folders: false,
+            })
+        };
         cx.spawn(async move |owner, cx| {
+            #[cfg(target_os = "linux")]
+            let Ok(Ok(Some(paths))) = picked.recv().await else { return };
+            #[cfg(target_os = "linux")]
+            let Some(path) = paths.into_iter().next() else { return };
+            #[cfg(target_os = "macos")]
             let Some(path) = picked
                 .recv()
                 .await

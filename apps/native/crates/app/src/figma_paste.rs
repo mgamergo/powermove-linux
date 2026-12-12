@@ -22,6 +22,7 @@ enum Choice {
 
 impl Controller {
     /// Claims the paste when the pasteboard holds Figma layers.
+    #[cfg(target_os = "macos")]
     pub(crate) fn paste_figma(&mut self, cx: &mut Context<Self>) -> bool {
         let Some((html, png)) = crate::platform::pasteboard_figma() else {
             return false;
@@ -58,7 +59,10 @@ impl Controller {
         };
         let source = (published.snapshot.doc_id, open);
         let at = self.time();
+        #[cfg(target_os = "macos")]
         let fonts = crate::colour_panel::font_families();
+        #[cfg(target_os = "linux")]
+        let fonts = cx.text_system().all_font_names();
         // Private-format bytes from another app: never on the main thread.
         let work = cx.background_executor().spawn(async move {
             let planned = figma::decode(&html).and_then(|s| figma::plan(&s, target, at, &fonts));
@@ -127,7 +131,10 @@ impl Controller {
         at: f64,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(target_os = "macos")]
         let window = self.host.borrow().window.clone();
+        #[cfg(target_os = "linux")]
+        let window = self.host.borrow().window_handle();
         let Some(image) = image else {
             let alert = Alert::new(
                 "These Figma layers need an image fallback",
@@ -138,7 +145,10 @@ impl Controller {
                 ),
                 vec![Button::new("OK", Choice::Ok).default()],
             );
+            #[cfg(target_os = "macos")]
             let _ = alert.sheet(&window);
+            #[cfg(target_os = "linux")]
+            let _ = alert.sheet(&window, cx);
             return;
         };
         let fit = plan.map(|p| (p.width, p.height));
@@ -154,7 +164,10 @@ impl Controller {
                 Button::new("Cancel", Choice::Cancel).cancel(),
             ],
         );
+        #[cfg(target_os = "macos")]
         let answer = alert.sheet(&window);
+        #[cfg(target_os = "linux")]
+        let answer = alert.sheet(&window, cx);
         cx.spawn(async move |this, cx| {
             if answer.recv().await.ok().flatten() != Some(Choice::PasteImage) {
                 return;

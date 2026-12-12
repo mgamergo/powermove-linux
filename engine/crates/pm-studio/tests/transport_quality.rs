@@ -47,6 +47,7 @@ fn receiver() -> Scene {
 }
 #[test]
 fn zero_normals_and_degenerate_triangles_keep_healthy_pixels_lit() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let original = receiver();
     let mut broken = original.clone();
     broken.objects[0].mesh.normals.fill(Vec3::ZERO);
@@ -76,6 +77,7 @@ fn zero_normals_and_degenerate_triangles_keep_healthy_pixels_lit() {
 }
 #[test]
 fn analytic_fog_shadows_do_not_add_null_collision_noise() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut scene = receiver();
     scene.world.volumes.push(Volume {
         shape: VolumeShape::Box,
@@ -111,6 +113,7 @@ fn analytic_fog_shadows_do_not_add_null_collision_noise() {
 
 #[test]
 fn opaque_dielectric_reflections_follow_the_material_ior() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut scene = receiver();
     scene.objects[0].mesh = pm_studio::mesh::sphere(Vec3::ZERO, 1., 32, 64);
     scene.camera = Camera::lens(v3(0., 0., 5.), Vec3::ZERO, 70., 0.);
@@ -147,6 +150,7 @@ fn opaque_dielectric_reflections_follow_the_material_ior() {
 
 #[test]
 fn emission_is_attenuated_by_the_coat_it_passes_through() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut scene = receiver();
     scene.extra_lights.clear();
     scene.camera = Camera::lens(v3(0., 2., 5.), Vec3::ZERO, 120., 0.);
@@ -177,6 +181,7 @@ fn emission_is_attenuated_by_the_coat_it_passes_through() {
 
 #[test]
 fn rough_white_metal_preserves_white_furnace_energy() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut scene = receiver();
     scene.extra_lights.clear();
     scene.objects[0].mesh = pm_studio::mesh::sphere(Vec3::ZERO, 1., 32, 64);
@@ -207,6 +212,7 @@ fn rough_white_metal_preserves_white_furnace_energy() {
 
 #[test]
 fn rough_white_dielectric_preserves_layer_energy() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut scene = receiver();
     scene.extra_lights.clear();
     scene.objects[0].mesh = pm_studio::mesh::sphere(Vec3::ZERO, 1., 32, 64);
@@ -237,6 +243,7 @@ fn rough_white_dielectric_preserves_layer_energy() {
 
 #[test]
 fn photon_irradiance_is_unchanged_by_an_index_matched_sheet() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut scene = receiver();
     // The camera stays below the transparent sheet. IOR=1 cannot focus, tint,
     // or reflect light: photon and direct estimators must give the same energy.
@@ -287,6 +294,7 @@ fn photon_irradiance_is_unchanged_by_an_index_matched_sheet() {
 
 #[test]
 fn small_colored_light_rigs_keep_low_sample_direct_light_stable() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut scene = receiver();
     let unit = std::f32::consts::PI * 0.00465f32.sin().powi(2);
     scene.extra_lights = [v3(1., 0., 0.), v3(0., 2., 0.), v3(0., 0., 4.)]
@@ -316,6 +324,7 @@ fn small_colored_light_rigs_keep_low_sample_direct_light_stable() {
 
 #[test]
 fn rgb_dispersion_does_not_add_channel_count_noise_in_a_white_furnace() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut scene = receiver();
     scene.extra_lights.clear();
     scene.objects[0].mesh = pm_studio::mesh::sphere(Vec3::ZERO, 1., 32, 64);
@@ -350,6 +359,7 @@ fn rgb_dispersion_does_not_add_channel_count_noise_in_a_white_furnace() {
 
 #[test]
 fn a_lossless_filmed_metal_cannot_absorb_a_white_furnace() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut scene = receiver();
     scene.extra_lights.clear();
     scene.objects[0].mesh = pm_studio::mesh::sphere(Vec3::ZERO, 1., 32, 64);
@@ -385,6 +395,7 @@ fn a_lossless_filmed_metal_cannot_absorb_a_white_furnace() {
 
 #[test]
 fn finite_global_fog_has_the_same_boundary_for_camera_and_shadow_rays() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut scene = receiver();
     scene.camera = Camera::lens(v3(0., 0.5, 3.), Vec3::ZERO, 5000., 0.);
     scene.world.atmosphere.density = 0.2;
@@ -409,6 +420,7 @@ fn finite_global_fog_has_the_same_boundary_for_camera_and_shadow_rays() {
 
 #[test]
 fn live_fog_does_not_invent_ambient_light_inside_an_opaque_atmosphere() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut scene = receiver();
     scene.extra_lights.clear();
     scene.environment = (Vec3::splat(1.), Vec3::splat(1.));
@@ -440,6 +452,7 @@ fn live_fog_does_not_invent_ambient_light_inside_an_opaque_atmosphere() {
 
 #[test]
 fn local_volumes_keep_their_bounds_outside_the_global_fog_radius() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut scene = receiver();
     scene.objects.clear();
     scene.extra_lights.clear();
@@ -474,6 +487,7 @@ fn local_volumes_keep_their_bounds_outside_the_global_fog_radius() {
 
 #[test]
 fn glossy_coat_samples_converge_in_a_small_bright_environment() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut scene = receiver();
     scene.extra_lights.clear();
     scene.objects[0].mesh = pm_studio::mesh::sphere(Vec3::ZERO, 1., 32, 64);
@@ -531,6 +545,7 @@ fn glossy_coat_samples_converge_in_a_small_bright_environment() {
 
 #[test]
 fn conservative_subsurface_walk_preserves_a_white_furnace() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut scene = receiver();
     scene.extra_lights.clear();
     scene.objects[0].mesh = pm_studio::mesh::sphere(Vec3::ZERO, 1., 32, 64);
@@ -565,6 +580,7 @@ fn conservative_subsurface_walk_preserves_a_white_furnace() {
 
 #[test]
 fn advanced_materials_agree_in_native_and_portable_traversal() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let scene = pm_studio::scene::preset("materials", "starlight", 0.).unwrap();
     let mut r = Renderer::new(64, 36).expect("GPU");
     if !r.has_hardware_rt() {
@@ -601,6 +617,7 @@ fn advanced_materials_agree_in_native_and_portable_traversal() {
 
 #[test]
 fn nearly_nondispersive_glass_keeps_achromatic_lighting_neutral() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut scene = receiver();
     scene.extra_lights.clear();
     scene.objects[0].mesh = pm_studio::mesh::sphere(Vec3::ZERO, 1., 32, 64);
@@ -670,6 +687,7 @@ fn nearly_nondispersive_glass_keeps_achromatic_lighting_neutral() {
 
 #[test]
 fn sheen_layers_cannot_create_energy_in_a_white_furnace() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut scene = receiver();
     scene.extra_lights.clear();
     scene.objects[0].mesh = pm_studio::mesh::sphere(Vec3::ZERO, 1., 32, 64);
@@ -703,6 +721,7 @@ fn sheen_layers_cannot_create_energy_in_a_white_furnace() {
 
 #[test]
 fn sheen_reserves_the_same_energy_for_reflection_and_emission() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut scene = receiver();
     scene.extra_lights.clear();
     scene.camera = Camera::lens(v3(0., 0.5, 3.), Vec3::ZERO, 5000., 0.);
@@ -737,6 +756,7 @@ fn sheen_reserves_the_same_energy_for_reflection_and_emission() {
 
 #[test]
 fn near_mirror_bsdf_sampling_preserves_finite_emitter_energy() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut scene = receiver();
     scene.extra_lights.clear();
     scene.environment = (Vec3::ZERO, Vec3::ZERO);

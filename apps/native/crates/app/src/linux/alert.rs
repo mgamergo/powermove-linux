@@ -265,6 +265,19 @@ fn owner_window(owner: u64, cx: &App) -> Option<AnyWindowHandle> {
     cx.windows()
         .into_iter()
         .find(|handle| handle.window_id().as_u64() == owner)
+        .or_else(|| {
+            #[cfg(target_os = "linux")]
+            {
+                crate::entry::editor_windows(cx)
+                    .into_iter()
+                    .find(|(editor, _)| editor.entity_id().as_u64() == owner)
+                    .map(|(_, window)| window)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                None
+            }
+        })
 }
 
 fn owner_is_front(owner: &WindowRef, cx: &App) -> bool {

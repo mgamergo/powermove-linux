@@ -1,7 +1,6 @@
 //! Portable colour-file grading operations: LUT validation/retention and
 //! kernel command construction for LUT and CDL import/export. Presentation
 //! and scopes stay in the host shell.
-#[cfg(any(target_os = "macos", test))]
 use pm_kernel::{Call, Caller, Request, WriteBody};
 use pm_kernel::{Command, Published};
 use pm_model::{Map, Value};
@@ -11,7 +10,6 @@ use std::{
 };
 
 /// A camera's log curve with the gamut it records.
-#[cfg(target_os = "macos")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CameraLog {
     pub label: &'static str,
@@ -20,7 +18,6 @@ pub struct CameraLog {
 }
 
 /// Interpret Footage's camera readings, in menu order.
-#[cfg(target_os = "macos")]
 pub const CAMERA_LOGS: [CameraLog; 7] = [
     CameraLog {
         label: "Apple Log",
@@ -61,7 +58,6 @@ pub const CAMERA_LOGS: [CameraLog; 7] = [
 ];
 
 /// The video or image asset a layer shows.
-#[cfg(target_os = "macos")]
 pub(crate) fn layer_asset(p: &Published, layer: &str) -> Option<String> {
     let root = p.snapshot.root()?;
     let at = pm_kernel::model::find_layer(root, layer)?;
@@ -71,7 +67,6 @@ pub(crate) fn layer_asset(p: &Published, layer: &str) -> Option<String> {
 }
 
 /// Edits the Interpret Footage overrides of the asset `layer` shows.
-#[cfg(target_os = "macos")]
 pub(crate) fn edit_interpretation(
     p: &Published,
     layer: &str,
@@ -82,7 +77,6 @@ pub(crate) fn edit_interpretation(
 }
 
 /// [`edit_interpretation`] of media `asset_id` itself (a Project panel item).
-#[cfg(target_os = "macos")]
 pub(crate) fn edit_asset_interpretation(
     p: &Published,
     asset_id: &str,
@@ -107,7 +101,6 @@ pub(crate) fn edit_asset_interpretation(
 }
 
 /// Reads the selected clip's asset with `log`, or as the file says with `None`.
-#[cfg(target_os = "macos")]
 pub fn interpret_command(
     p: &Published,
     layer: &str,
@@ -127,7 +120,6 @@ pub fn interpret_command(
 
 /// Switches the selected clip between its full encoded frame, the default, and
 /// the file's clean aperture. A file without one stays full.
-#[cfg(target_os = "macos")]
 pub fn clean_aperture_command(p: &Published, layer: &str) -> Result<Command, String> {
     edit_interpretation(p, layer, |interpret| {
         if interpret.get("cleanAperture").is_some() {
@@ -422,7 +414,6 @@ pub(crate) fn retain_lut(profile: &Path, path: &Path) -> Result<PathBuf, String>
     Ok(original.path())
 }
 
-#[cfg(any(target_os = "macos", test))]
 pub(crate) fn transact(p: &Published, label: &str, commands: Vec<Command>) -> Request {
     Request::new(
         Caller::native(),

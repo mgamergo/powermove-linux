@@ -559,6 +559,7 @@ mod tests {
 
     #[test]
     fn gpu_pass_runs_every_mode_and_reads_back_pixels() {
+        let _gpu = pm_gpu::test_admission::acquire();
         let Some(gpu) = gpu("viewer channel display test") else {
             return;
         };
@@ -673,6 +674,7 @@ mod tests {
 
     #[test]
     fn gpu_sdr_output_is_byte_exact_and_hdr_encodes_reference_pixels() {
+        let _gpu = pm_gpu::test_admission::acquire();
         let Some(gpu) = gpu("viewer display regression test") else {
             return;
         };

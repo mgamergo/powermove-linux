@@ -1083,7 +1083,7 @@ impl Controller {
             })
             .detach();
         }
-        #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+        #[cfg(target_os = "linux")]
         {
             use crate::seams::sheet::{
                 EditPolicy, SheetBlueprint, SheetButtonSpec, SheetEvent, SheetHost, SheetRowSpec,

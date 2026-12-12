@@ -1005,6 +1005,9 @@ impl Editor {
                 .map(|i| i.disabled(cx))
                 .unwrap_or_default(),
             workspace_history: [false; 2],
+            #[cfg(target_os = "linux")]
+            project_history: self.integration.as_ref()
+                .map(|i| i.project_history(cx)).unwrap_or_default(),
             transition_refusal: self
                 .integration
                 .as_ref()
@@ -1425,8 +1428,13 @@ impl Editor {
                     _ => Err(anyhow::anyhow!("Unknown group")),
                 }
             }
+            #[cfg(target_os = "linux")]
             ("layout", "save") if rest.is_empty() => {
-                #[cfg(target_os = "macos")]
+                let name = workspace::save_name(workspace::record_name(&self.record), &self.workspace_names());
+                return self.shell_command(&format!("layout:save:{name}"), cx);
+            }
+            #[cfg(target_os = "macos")]
+            ("layout", "save") if rest.is_empty() => {
                 if let Some(h) = &self.host {
                     h.borrow().prompt_workspace_name(&workspace::save_name(
                         workspace::record_name(&self.record),
@@ -1507,6 +1515,10 @@ impl Editor {
         let Some(host) = self.host.clone() else {
             return false;
         };
+        // Fly navigation owns movement and Escape until the gizmo releases focus.
+        if host.borrow().studio_flying.get() {
+            return false;
+        }
         if window.has_active_prompt() {
             return false;
         }
@@ -5952,6 +5964,7 @@ impl Editor {
             })
             .accessibility_id("shell.status")
             .role(Role::Status)
+                .when(cfg!(target_os = "linux"), |d| d.aria_live(gpui::accesskit::Live::Polite))
             .aria_label("Status")
             .aria_value(left.clone().unwrap_or_default())
             .flex()

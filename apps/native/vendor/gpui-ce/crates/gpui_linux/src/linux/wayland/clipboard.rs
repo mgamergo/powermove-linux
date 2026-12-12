@@ -43,11 +43,14 @@ pub(crate) enum PendingReadKind {
         metadata: Option<filedescriptor::FileDescriptor>,
     },
     Image(ImageFormat),
+    Html,
 }
 
 pub(crate) struct PendingClipboardRead {
     pub(crate) content: filedescriptor::FileDescriptor,
     pub(crate) kind: PendingReadKind,
+    html: Option<filedescriptor::FileDescriptor>,
+    preview: Option<filedescriptor::FileDescriptor>,
 }
 
 pub(crate) struct Clipboard {
@@ -383,85 +386,77 @@ impl Clipboard {
     /// no clipboard owner round trip is involved.
     pub fn start_read(&mut self) -> Option<Result<PendingClipboardRead, ClipboardItem>> {
         let offer = self.current_offer.as_ref()?;
-        if let Some(cached) = self.cached_read.clone() {
+        let rich = offer.has_mime_type("text/html");
+        let files = offer.has_mime_type(FILE_LIST_MIME_TYPE);
+        if !rich && !files && let Some(cached) = self.cached_read.clone() {
             return Some(Err(cached));
         }
         if self.owns_clipboard() && offer.has_mime_type(&self.self_mime) {
             return self.contents.clone().map(Err);
         }
 
-        let text_mime = offer.mime_types.iter().find(|mime_type| {
-            ALLOWED_TEXT_MIME_TYPES
-                .iter()
-                .any(|allowed| allowed == *mime_type)
-        });
-        if let Some(text_mime) = text_mime {
-            let content_pipe = Pipe::new().unwrap();
-            offer.inner.receive_data(text_mime.clone(), unsafe {
-                BorrowedFd::borrow_raw(content_pipe.write.as_raw_fd())
-            });
-            let metadata = if offer.has_mime_type(METADATA_MIME_TYPE) {
-                let pipe = Pipe::new().unwrap();
-                offer.inner.receive_data(METADATA_MIME_TYPE.to_string(), unsafe {
-                    BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
-                });
-                Some(pipe.read)
-            } else {
-                None
-            };
-            self.connection.flush().ok()?;
-            return Some(Ok(PendingClipboardRead {
-                content: content_pipe.read,
-                kind: PendingReadKind::Text { metadata },
-            }));
-        }
-
-        for format in ImageFormat::iter() {
-            let mime_type = format.mime_type();
-            if !offer.has_mime_type(mime_type) {
-                continue;
-            }
-            let pipe = Pipe::new().unwrap();
-            offer.inner.receive_data(mime_type.to_string(), unsafe {
+        let receive = |mime: &str| {
+            let pipe = Pipe::new().ok()?;
+            offer.inner.receive_data(mime.to_string(), unsafe {
                 BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
             });
-            self.connection.flush().ok()?;
-            return Some(Ok(PendingClipboardRead {
-                content: pipe.read,
-                kind: PendingReadKind::Image(format),
-            }));
-        }
-        None
+            Some(pipe.read)
+        };
+        let text = ALLOWED_TEXT_MIME_TYPES.iter().copied().find(|mime| offer.has_mime_type(mime));
+        let image = ImageFormat::iter().find(|format| offer.has_mime_type(format.mime_type()));
+        let (content, kind) = if files {
+            (receive(FILE_LIST_MIME_TYPE)?, PendingReadKind::Text { metadata: None })
+        } else if let Some(mime) = text {
+            let content = receive(mime)?;
+            let metadata = offer.has_mime_type(METADATA_MIME_TYPE)
+                .then(|| receive(METADATA_MIME_TYPE)).flatten();
+            (content, PendingReadKind::Text { metadata })
+        } else if let Some(format) = image {
+            (receive(format.mime_type())?, PendingReadKind::Image(format))
+        } else if rich {
+            (receive("text/html")?, PendingReadKind::Html)
+        } else {
+            return None;
+        };
+        let html = (rich && !files && !matches!(kind, PendingReadKind::Html))
+            .then(|| receive("text/html")).flatten();
+        // Some browsers offer a plain label alongside editable HTML and a
+        // raster fallback. Text fields still need the label on ordinary paste.
+        let preview = (html.is_some() && matches!(kind, PendingReadKind::Text { .. })
+            && offer.has_mime_type("image/png"))
+            .then(|| receive("image/png")).flatten();
+        self.connection.flush().ok()?;
+        Some(Ok(PendingClipboardRead { content, kind, html, preview }))
     }
 
     pub fn finish_read(pending: PendingClipboardRead) -> Option<ClipboardItem> {
-        let bytes = read_fd_with_timeout_limit(
-            pending.content,
-            PIPE_READ_TIMEOUT,
-            CLIPBOARD_READ_LIMIT,
-        )
-        .ok()?;
-        match pending.kind {
+        let read = |fd| read_fd_with_timeout_limit(fd, PIPE_READ_TIMEOUT, CLIPBOARD_READ_LIMIT).ok();
+        let bytes = read(pending.content)?;
+        let item = match pending.kind {
             PendingReadKind::Image(format) => {
                 let id = hash(&bytes);
-                Some(ClipboardItem {
-                    entries: vec![ClipboardEntry::Image(Image { format, bytes, id })],
-                })
+                ClipboardItem { entries: vec![ClipboardEntry::Image(Image { format, bytes, id })] }
             }
             PendingReadKind::Text { metadata } => {
-                let text_content = String::from_utf8(bytes).ok()?;
-                let text = text_content.replace("\r\n", "\n");
-                let metadata = metadata.and_then(|fd| {
-                    read_fd_with_timeout_limit(fd, PIPE_READ_TIMEOUT, CLIPBOARD_READ_LIMIT)
-                        .ok()
-                        .and_then(|bytes| String::from_utf8(bytes).ok())
-                });
-                Some(match metadata {
+                let text = String::from_utf8(bytes).ok()?.replace("\r\n", "\n");
+                match metadata.and_then(read).and_then(|bytes| String::from_utf8(bytes).ok()) {
                     Some(metadata) => ClipboardItem::new_string_with_metadata(text, metadata),
                     None => ClipboardItem::new_string(text),
-                })
+                }
             }
+            PendingReadKind::Html => return Some(crate::with_html(
+                ClipboardItem::new_string(String::new()), String::from_utf8(bytes).ok()?,
+            )),
+        };
+        let mut item = match pending.html.and_then(read).and_then(|bytes| String::from_utf8(bytes).ok()) {
+            Some(html) => crate::with_html(item, html),
+            None => item,
+        };
+        if let Some(bytes) = pending.preview.and_then(read).filter(|bytes| !bytes.is_empty()) {
+            let id = hash(&bytes);
+            item.entries.push(ClipboardEntry::Image(Image { format: ImageFormat::Png, bytes, id }));
         }
+        Some(item)
     }
 
     pub fn read_async(

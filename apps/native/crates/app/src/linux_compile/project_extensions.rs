@@ -1,4 +1,4 @@
-//! Project-extension consent and installation in the Linux compile closure.
+//! Project-extension consent and installation on Linux.
 //! Extension execution and installation are capability-gated off; packages are
 //! preserved in the document, but this closure never silently installs or runs
 //! them.
@@ -47,40 +47,19 @@ impl Inventory {
         let Some(root) = snapshot.root() else {
             return pm_mcp::project_extensions::Bundle::default();
         };
-        pm_mcp::project_extensions::Bundle::collect(
+        let mut bundle = pm_mcp::project_extensions::Bundle::collect(
             pm_mcp::project_extensions::references(root),
             &std::collections::BTreeMap::new(),
             &self.owners,
-            builtin_definitions(),
+            crate::seams::extensions::builtin_definitions(),
             &self.unavailable,
             include,
-        )
+        );
+        if include {
+            bundle.preserve_project_records(snapshot);
+        }
+        bundle
     }
-}
-
-fn builtin_definitions() -> &'static std::collections::BTreeSet<(String, String)> {
-    use pm_protocol::definitions::DefinitionKind;
-    static SET: std::sync::LazyLock<std::collections::BTreeSet<(String, String)>> =
-        std::sync::LazyLock::new(|| {
-            pm_render::effects::versions::builtin_snapshot()
-                .definitions
-                .into_iter()
-                .map(|item| {
-                    let kind = match item.kind {
-                        DefinitionKind::Effect => "effect",
-                        DefinitionKind::Transition => "transition",
-                        DefinitionKind::Layer => "layer",
-                    };
-                    (kind.into(), item.id.as_str().into())
-                })
-                .chain(
-                    pm_protocol::definitions::BUILTIN_3D_IDS
-                        .into_iter()
-                        .map(|id| ("layer".into(), id.into())),
-                )
-                .collect()
-        });
-    &SET
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -125,13 +104,12 @@ impl Open {
         let mut failures = Vec::new();
         if self.unreadable {
             failures.push(
-                "The bundled extension manifest couldn’t be read in this Linux compile closure."
-                    .into(),
+                "The bundled extension manifest couldn’t be read in this Linux build.".into(),
             );
         }
         if self.needed > 0 {
             failures.push(format!(
-                "{} bundled extension{} could not be installed: extension installation is outside the Linux compile closure.",
+                "{} bundled extension{} could not be installed: this Linux build cannot run extensions. The project still contains the original extension data.",
                 self.needed,
                 if self.needed == 1 { "" } else { "s" }
             ));

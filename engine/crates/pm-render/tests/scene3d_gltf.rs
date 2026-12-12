@@ -281,6 +281,7 @@ fn selected() -> Option<(PathBuf, Vec<Case>)> {
 
 #[test]
 fn gltf_sweep_resolves_finite_linear_color() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let Some((_, cases)) = selected() else {
         eprintln!("NOT RUN: no private corpus glTF capture");
         return;
@@ -334,6 +335,7 @@ fn gltf_sweep_resolves_finite_linear_color() {
 #[test]
 #[ignore = "external evidence: bun examples/scene3d_float_reference.ts --gltf --capture <capture> --out <dir>, then PM_GLTF_FLOAT_REF=<dir> cargo test -p pm-render --test scene3d_gltf -- --ignored gltf_displayed_pixels_prefer_supersampled_float_reference"]
 fn gltf_displayed_pixels_prefer_supersampled_float_reference() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let (capture, cases) = selected().expect("G-D1 needs a private corpus glTF capture");
     let path = std::env::var_os("PM_GLTF_FLOAT_REF")
         .map(PathBuf::from)
@@ -1227,6 +1229,7 @@ fn content_keys_follow_the_pose() {
 #[test]
 #[ignore]
 fn frame_time_gltf_at_1080p() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let Some((dir, _)) = selected() else {
         eprintln!("NOT RUN: no private corpus glTF capture");
         return;

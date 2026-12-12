@@ -24,6 +24,9 @@ wgpu = { version = "30", default-features = false, features = ["metal"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 wgpu = { version = "30", default-features = false, features = ["vulkan"] }
 
+[dev-dependencies]
+pm-gpu = { path = "../pm-gpu", default-features = false, features = ["test-admission"] }
+
 [features]
 yardstick = []
 # Final-frame denoising with Intel Open Image Denoise (Apache-2.0), linked

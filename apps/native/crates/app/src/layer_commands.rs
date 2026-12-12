@@ -1501,6 +1501,37 @@ fn shown(published: &Published, info: &LayerInfo, time: f64) -> bool {
         .and_then(|v| v.as_bool())
         .unwrap_or(info.visible)
 }
+/// The viewer canvas menu's closing rows (viewer.ts): the composition's
+/// Paste and Select All Layers, then its view and settings.
+pub(crate) fn canvas_menu_tail(has_layers: bool, can_paste: bool) -> Vec<pm_shell::MenuEntry> {
+    let mut select = pm_shell::MenuEntry::item("Select All Layers", "selectAll");
+    select.enabled = has_layers;
+    let mut paste = pm_shell::MenuEntry::item("Paste", "pasteLayers");
+    paste.enabled = can_paste;
+    vec![
+        paste,
+        select,
+        pm_shell::MenuEntry::separator(),
+        pm_shell::MenuEntry::item("Fit Composition in View", "fitComposition"),
+        pm_shell::MenuEntry::item("Composition Settings…", "compositionSettings"),
+    ]
+}
+
+pub(crate) fn viewer_new_menu() -> pm_shell::MenuEntry {
+    pm_shell::MenuEntry::submenu(
+        "New",
+        vec![
+            pm_shell::MenuEntry::item("Solid", "newSolid"),
+            pm_shell::MenuEntry::item("Camera", "newCamera"),
+            pm_shell::MenuEntry::item("Shape Layer", "newShape"),
+            pm_shell::MenuEntry::item("Adjustment Layer", "newAdjustment"),
+            pm_shell::MenuEntry::item("Null Object", "newNull"),
+            pm_shell::MenuEntry::separator(),
+            pm_shell::MenuEntry::item("Composition…", "newComposition"),
+        ],
+    )
+}
+
 /// The layer menu on a timeline row and in the viewer, as the shipped app's
 /// (`layer-menu.ts`): the same rows in the same order, shown and enabled by
 /// the same rules. Each row is a command with its arguments; `null` is a
@@ -1688,7 +1719,6 @@ pub fn layer_menu(
     rows
 }
 /// The command and arguments of the menu row at preorder position `index`.
-#[cfg(target_os = "macos")]
 pub fn layer_menu_choice(
     rows: &[serde_json::Value],
     index: usize,

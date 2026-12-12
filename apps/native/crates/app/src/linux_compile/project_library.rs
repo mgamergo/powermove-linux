@@ -22,14 +22,6 @@ pub use crate::project_library_shared::{current_format, default_format};
 pub type ProjectLibrary = LinuxHome;
 
 impl LinuxHome {
-    /// Poster cache notifications belong to the render-cache closure (M4).
-    /// Linux Home already draws the truthful poster-unavailable state.
-    pub fn poster_written(&mut self, _project: &str, cx: &mut Context<Self>) {
-        cx.notify();
-    }
-    pub fn poster_forgotten(&mut self, _project: &str, cx: &mut Context<Self>) {
-        cx.notify();
-    }
     pub fn clear_search(&mut self, cx: &mut Context<Self>) {
         let mut query = self.library_controller().query.clone();
         query.text.clear();
@@ -206,6 +198,7 @@ pub(crate) fn mount(
     controller: &Entity<crate::session::Controller>,
     window_key: u64,
     kernel: pm_kernel::KernelHandle,
+    engine: std::sync::Arc<dyn pm_engine_service::runtime::EngineHost>,
     profile: PathBuf,
     sheets: Rc<RefCell<LinuxSheetHost>>,
     alerts: Rc<RefCell<LinuxAlertHost>>,
@@ -217,5 +210,9 @@ pub(crate) fn mount(
         sheets,
         alerts,
     ));
-    cx.new(|cx| LinuxHome::new(kernel, profile, owner, cx))
+    cx.new(|cx| {
+        let mut home = LinuxHome::new(kernel, profile, owner, cx);
+        home.poster_engine = Some(engine);
+        home
+    })
 }

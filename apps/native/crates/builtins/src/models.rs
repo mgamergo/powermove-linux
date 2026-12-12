@@ -1182,8 +1182,6 @@ impl Backend {
                 ("appearance", "general"),
                 ("preview-memory", "general"),
                 ("cloud-media", "media"),
-                ("share-usage-data", "privacy"),
-                ("what-we-collect", "privacy"),
                 ("open-projects-in", "general"),
                 ("restore-windows", "general"),
                 ("about.check-updates", "about"),
@@ -1194,6 +1192,15 @@ impl Backend {
                 } else {
                     rows.push(json!({"id":id,"section":section,"hidden":true}));
                 }
+            }
+            rows.push(json!({
+                "id":"share-usage-data","section":"privacy","group":"Usage Data",
+                "label":"Share Usage and Error Reports","control":"switch",
+                "value":false,"profileKey":"shareUsageData","hidden":!pm_telemetry::running(),
+                "detail":"Send usage counts, performance and error reports to PostHog. Excludes project content, filenames and prompts."
+            }));
+            if !pm_telemetry::running() {
+                rows.push(json!({"id":"what-we-collect","section":"privacy","hidden":true}));
             }
             if !rows.iter().any(|row| row["section"] == "storage") {
                 rows.push(json!({"id":"storage.unsupported","section":"storage","hidden":true}));

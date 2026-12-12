@@ -58,6 +58,9 @@ pub enum Status {
 pub struct Bundle {
     pub entries: Vec<Entry>,
     packages: BTreeMap<String, Files>,
+    // Export-only PMV records. Kept separate from verified, installable packages.
+    #[cfg(target_os = "linux")]
+    inert: Option<std::sync::Arc<pm_model::json::Map>>,
 }
 
 type Files = BTreeMap<String, Vec<u8>>;
@@ -318,7 +321,31 @@ impl Bundle {
         )
     }
 
+    /// Keep opaque PMV data even when its manifest cannot be reported.
+    /// Return whether the resulting inventory is readable.
+    #[cfg(target_os = "linux")]
+    pub fn preserve_project_records(&mut self, snapshot: &pm_kernel::Snapshot) -> bool {
+        let records = &snapshot.extension_bundle;
+        if records.is_empty() {
+            return true;
+        }
+        self.inert = Some(records.clone());
+        self.packages.clear();
+        self.entries.clear();
+        if records.get(MANIFEST).is_some() && let Ok(bundle) = Self::read(records) {
+            self.entries = bundle.entries;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn add_to(&self, plan: &mut pm_kernel::SavePlan) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        if let Some(records) = &self.inert {
+            plan.set_export_extension_bundle(records.get(MANIFEST).cloned(), records.get(FILES).cloned());
+            return Ok(());
+        }
         let (manifest, files) = self.encoded_parts();
         plan.set_export_extension_bundle(
             manifest.map(model_value).transpose()?,
@@ -329,6 +356,11 @@ impl Bundle {
 
     /// A pending export keeps the exact bundle selected at enqueue time.
     pub fn queued(&self) -> Value {
+        #[cfg(target_os = "linux")]
+        if let Some(records) = &self.inert {
+            let value = pm_model::Value::Object((**records).clone());
+            return json!({"inertPmv": pm_model::json::to_canonical_string(&value)});
+        }
         let (manifest, files) = self.encoded_parts();
         match manifest {
             Some(manifest) => json!({MANIFEST: manifest, FILES: files}),
@@ -337,6 +369,13 @@ impl Bundle {
     }
 
     pub fn from_queue(value: &Value) -> Result<Self, String> {
+        #[cfg(target_os = "linux")]
+        if let Some(raw) = value.get("inertPmv").and_then(Value::as_str) {
+            let pm_model::Value::Object(records) = pm_model::json::parse(raw).map_err(|e| e.to_string())? else {
+                return Err("Invalid queued project records.".into());
+            };
+            return Ok(Self { inert: Some(std::sync::Arc::new(records)), ..Self::default() });
+        }
         if value.is_null() {
             return Ok(Self::default());
         }
@@ -412,7 +451,12 @@ impl Bundle {
                 entry.status = Status::Invalid;
             }
         }
-        Ok(Self { entries, packages })
+        Ok(Self {
+            entries,
+            packages,
+            #[cfg(target_os = "linux")]
+            inert: None,
+        })
     }
 
     pub fn needs_install(&self, entry: &Entry, library: &BTreeMap<String, Installed>) -> bool {

@@ -4,7 +4,10 @@
 //! ballistics; they sample only while the panel is painted. Levels, mute and
 //! the level keyframe write the document as today's mixer does; Solo is the
 //! engine's monitor solo, a listening aid that is never saved.
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux"
+))]
 use crate::session::Controller;
 use gpui::{prelude::*, *};
 use pm_engine_service::audio::GainPreview;
@@ -466,7 +469,10 @@ pub(crate) trait MixerPanelController: Sized + 'static {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux"
+))]
 impl MixerPanelController for Controller {
     fn mixer_kernel(&self) -> pm_kernel::KernelHandle {
         self.kernel.clone()
@@ -492,6 +498,7 @@ impl MixerPanelController for Controller {
         &mut self.mixer
     }
 
+    #[cfg(target_os = "macos")]
     fn mixer_levels(&self) -> Option<MixerLevels> {
         let levels = self.viewer.as_ref()?.status().levels?;
         Some(MixerLevels {
@@ -515,6 +522,23 @@ impl MixerPanelController for Controller {
         })
     }
 
+    #[cfg(target_os = "linux")]
+    fn mixer_levels(&self) -> Option<MixerLevels> {
+        let tap = |levels: &[pm_audio::meter::Level]| ChannelTap {
+            peak: levels.iter().map(|level| level.peak).collect(),
+            rms: levels.iter().map(|level| level.rms).collect(),
+        };
+        self.linux_audio.as_ref()?.meters().map(|meters| MixerLevels {
+            master: tap(&meters.master),
+            strips: meters
+                .strips
+                .iter()
+                .map(|(id, levels)| (id.clone(), tap(levels)))
+                .collect(),
+        })
+    }
+
+    #[cfg(target_os = "macos")]
     fn mixer_playing(&self) -> bool {
         self.viewer.as_ref().is_some_and(|viewer| {
             viewer
@@ -524,10 +548,27 @@ impl MixerPanelController for Controller {
         })
     }
 
+    #[cfg(target_os = "linux")]
+    fn mixer_playing(&self) -> bool {
+        self.viewer.as_ref().is_some_and(|viewer| viewer.status().playing)
+    }
+
+    #[cfg(target_os = "macos")]
     fn mixer_monitor_solo(&mut self, heard: Vec<String>) {
         if let Some(viewer) = &self.viewer {
             let _ = viewer.monitor_solo(heard);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn mixer_monitor_solo(&mut self, heard: Vec<String>) {
+        let (Some(audio), Some(published)) = (&self.linux_audio, &self.published) else {
+            return;
+        };
+        audio.set_monitor_solo(
+            heard,
+            pm_engine_service::linux_audio::AudioScope::new(&published.snapshot),
+        );
     }
 
     fn mixer_gain_preview(&mut self, preview: GainPreview) {
@@ -552,7 +593,10 @@ impl MixerPanelController for Controller {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux"
+))]
 impl Controller {
     /// Escape during a fader drag restores through the kernel gesture that
     /// drag owns. Kept as an inherent method for the session shell's gesture

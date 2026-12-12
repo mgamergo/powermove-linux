@@ -156,26 +156,52 @@ pub(crate) fn open_url(url: &str) -> bool {
         .is_ok()
 }
 
-/// Agent paste on Linux is not yet connected to the compile-shell composer.
-/// Returning no paste is a truthful unavailable result; no attachment is
-/// silently dropped after the composer reports Paste handled.
 #[cfg(target_os = "linux")]
-pub(crate) enum AgentPaste {
-    Files(Vec<PathBuf>),
-}
-
-#[cfg(target_os = "linux")]
-impl AgentPaste {
-    pub(crate) fn into_media(self) -> Result<PastedMedia, String> {
-        match self {
-            Self::Files(paths) => Ok(PastedMedia::Files(paths)),
-        }
+impl PastedMedia {
+    pub(crate) fn into_media(self) -> Result<Self, String> {
+        Ok(self)
     }
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn agent_pasteboard() -> Option<AgentPaste> {
-    None
+pub(crate) fn agent_pasteboard(item: &gpui::ClipboardItem) -> Option<PastedMedia> {
+    use gpui::ClipboardEntry;
+    let files: Vec<_> = item.entries().iter().filter_map(|entry| match entry {
+        ClipboardEntry::ExternalPaths(paths) => Some(paths.paths()),
+        _ => None,
+    }).flatten().cloned().collect();
+    if !files.is_empty() {
+        return Some(PastedMedia::Files(files));
+    }
+    for entry in item.entries() {
+        if let ClipboardEntry::Image(image) = entry {
+            return Some(PastedMedia::Image {
+                data: image.bytes.clone(),
+                png: image.format == gpui::ImageFormat::Png,
+            });
+        }
+    }
+    let text = item.text()?;
+    if let Some(files) = clipboard_file_urls(&text) {
+        return Some(PastedMedia::Files(files));
+    }
+    crate::media::agent_pasted_path(&text).map(|path| PastedMedia::Files(vec![path]))
+}
+
+/// File managers can offer a URI list as plain text. Require the entire list
+/// to contain local files, so prose and remote URLs remain normal text.
+#[cfg(target_os = "linux")]
+pub(crate) fn clipboard_file_urls(text: &str) -> Option<Vec<PathBuf>> {
+    let files: Vec<_> = text.lines().map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| {
+            if !line.starts_with("file://") {
+                return None;
+            }
+            url::Url::parse(line).ok()?.to_file_path().ok()
+        })
+        .collect::<Option<_>>()?;
+    (!files.is_empty()).then_some(files)
 }
 
 #[cfg(target_os = "linux")]
@@ -185,10 +211,6 @@ pub enum PastedMedia {
     Image { data: Vec<u8>, png: bool },
 }
 
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
-pub(crate) fn history_labels(_undo: Option<&str>, _redo: Option<&str>) {
-    // linux_compile_shell_history_labels: the converged menu seam owns this later.
-}
 
 /// Process-activity token on Linux. GPUI/desktop portals expose no direct
 /// equivalent of AppKit's activity token in this compile closure; the value

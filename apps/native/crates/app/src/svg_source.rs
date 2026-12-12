@@ -170,6 +170,7 @@ impl Controller {
             "{} → a group of {} editable {shapes}{gradients}",
             svg.file, svg.shapes
         );
+        #[cfg(target_os = "macos")]
         crate::v4_native::announce(&self.host.borrow().window, &message);
         let controller = cx.entity().downgrade();
         self.action_toast = Some(cx.new(|cx| {

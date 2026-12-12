@@ -1,22 +1,27 @@
 # Build and run Powermove on Linux
 
 The Linux editor builds from `apps/native` for x86_64. It uses GPUI's Wayland
-and X11 backends with wgpu. The shared dock workspace opens by default.
-Its viewer uses `pm-engine-service` to render SDR preview frames on the
+and X11 backends with wgpu. A normal build runs the shared desktop controller
+and docked workspace. The legacy `linux-compile-shell` feature is accepted
+for compatibility and has no effect.
+The viewer uses `pm-engine-service` to render SDR preview frames on the
 window's GPU device.
 The viewer queues pipeline warm-up when a composition changes. Opening a
 project can take longer with a cold shader cache or large embedded media.
 
 ## Dependencies
 
-On Ubuntu 26.04, with Rustup installed:
+Install Rustup and Bun first. The Linux CI and Flatpak builds use Bun 1.4.4
+for the embedded panel sources. On Ubuntu 26.04 install the native dependencies
+with the following command.
 
 ```sh
 sudo apt install build-essential pkg-config clang libclang-dev cmake \
   libavcodec-dev libavformat-dev libavutil-dev libswscale-dev ffmpeg \
-  libasound2-dev fontconfig fonts-dejavu-core \
+  libdav1d-dev libopenexr-dev libturbojpeg0-dev libpipewire-0.3-dev \
+  libasound2-dev libfontconfig1-dev fontconfig fonts-dejavu-core \
   libwayland-dev libxcb1-dev libxcb-xkb-dev libxkbcommon-dev libxkbcommon-x11-dev \
-  libvulkan1 mesa-vulkan-drivers xdg-desktop-portal xdg-desktop-portal-gtk \
+  libvulkan1 mesa-vulkan-drivers vulkan-tools xdg-desktop-portal xdg-desktop-portal-gtk \
   libdbus-1-dev xdg-utils curl
 ```
 
@@ -33,9 +38,11 @@ Run these commands from the repository root:
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"
 rustup toolchain install 1.96.1 --profile minimal
-export CARGO_TARGET_DIR="$PWD/target/native"
-cargo +1.96.1 build --locked --manifest-path apps/native/Cargo.toml -p pm-native-app
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target/native}"
+export PM_FFMPEG_DIR="${PM_FFMPEG_DIR:-/usr}"
+(cd apps/native/js/v4 && bun install --frozen-lockfile)
 cargo +1.96.1 build --locked --manifest-path engine/Cargo.toml -p pm-glsl --bin pm-glsl-compiler
+cargo +1.96.1 build --locked --manifest-path apps/native/Cargo.toml -p pm-native-app
 
 "$CARGO_TARGET_DIR/debug/powermove-native"
 "$CARGO_TARGET_DIR/debug/powermove-native" --profile /tmp/powermove-test-profile /path/to/project.pmv
@@ -43,15 +50,23 @@ cargo +1.96.1 build --locked --manifest-path engine/Cargo.toml -p pm-glsl --bin 
 
 The editor stores its profile under
 `${XDG_DATA_HOME:-$HOME/.local/share}/powermove/native`. Use `--profile` to
-open an isolated profile. Launch without a project path to open Welcome or to
-restore the project windows open when the app last quit.
+open an isolated profile. On the first normal launch, Welcome opens above
+the editor. Choosing Finish setup saves your preferences and closes Welcome.
+Closing the window early leaves setup pending. File opens, restored windows,
+explicit profiles and headless exports skip Welcome.
+
+Choose Layers or Tracks as the starting layout for new projects. You can also
+choose a default assistant. Sign in separately in Settings › Providers. In
+Settings › Transcription, check the runtime status and download a local speech
+model. Welcome itself does not sign in or download models.
 
 One app instance owns a profile. A second `powermove-native` invocation with
 the same profile sends its project path or `file://` URI to the running app
 over a per-profile Unix socket and exits successfully. The running app focuses
 the project when it is already open, reuses an empty window, or opens another
-project window. Linux has one project per window; native tab groups and window
-geometry restoration are still pending. New Project, Open and Open Recent use
+project window. Linux has one project per window. The app restores window
+size, maximized or fullscreen state, and position where the compositor
+exposes it. Wayland controls placement. New Project, Open and Open Recent use
 the current window when it is empty and otherwise open a window. Each window's
 menus and shortcuts act on that window. Closing or quitting a dirty project
 asks whether to save, discard or cancel. Quitting keeps the open project list
@@ -126,16 +141,18 @@ places a layer. File drops use the shared import pipeline for batches,
 folders, image sequences and SVGs; a drop away from a more specific target
 places media at the playhead. You can also drag an asset from Project to the
 timeline. Project grid thumbnails are generated under the profile's media
-cache and drawn for image, video and audio assets. Ctrl+C/Ctrl+V copy and
-paste selected layers or keyframes inside the application; panel text fields
-use the system clipboard. Workspace arrangements are read from and written
-to the kernel workspace store, so a project's saved layout and named
+cache and drawn for image, video and audio assets. A Project source preview
+shows an image, a video frame or an audio waveform. Click its time bar to
+inspect another point without moving the composition playhead. The preview
+does not play sound. Ctrl+C/Ctrl+V copy and paste selected layers or keyframes
+inside the application. Panel text fields use the system clipboard. Workspace
+arrangements are read from and written to the kernel workspace store, so a project's saved layout and named
 workspace settings follow the same model as macOS. Drag the ruler to scrub,
 select a layer to edit it on canvas, and press Space to play or pause. Save
 writes a portable `.pmv` project.
 
-See [linux-test-matrix.md](linux-test-matrix.md) for the current manual
-input and layout matrix.
+See [the Linux test matrix](linux-test-matrix.md) for automated coverage and
+the earlier desktop input and layout results.
 
 Colour wells in Properties and Effect Controls open the shared colour
 popover anchored to the well. The popover edits the saturation/value plane,
@@ -146,19 +163,57 @@ eyedropper uses the xdg-desktop-portal colour picker when the desktop portal
 provides it. Double-clicking a gradient stop on the canvas opens the same
 popover for that stop, including its alpha.
 
-Settings, Agent and Export open in auxiliary GPUI windows. Ctrl+E opens
-Export. Destination pickers use the desktop portal. The Export panel renders
+Ctrl+E opens the Export sheet. Destination pickers use the desktop portal.
+The Export panel renders
 MP4/H.264, QuickTime/ProRes, WebM/VP9, PNG sequences, still PNGs and portable
 `.pmv` projects; it also supports overwrite confirmation with archiving,
 progress/cancel, queueing and queued rendering.
 
-The simple editor can still be launched through the environment.
+### Store and extension compatibility
 
-```sh
-POWERMOVE_LINUX_SIMPLE_EDITOR=1 "$CARGO_TARGET_DIR/debug/powermove-native"
-```
+In a release build, open **Window › Store** to browse public catalog shelves.
+Choose a category or submit a search with Enter or the Search button. Select
+Load more for another results page and Browse to clear the filters. Linux
+supports read-only browsing. Installation, execution and publishing are
+disabled.
 
-The `--workspace-preview` flag remains an alias for the dock workspace.
+The Store contacts `https://cloud.trypowermove.com` only when opened or when
+you request results. It sends public catalog requests, including your search
+terms and filters, without account credentials. It rejects redirects. Debug
+builds and launches with `PM_NATIVE_NO_ORIGINAL` stay offline by default.
+To use a local catalog fixture in a debug build, set
+`PM_CLOUD_ORIGIN=http://127.0.0.1:<port>`. The native Store tests use an
+in-memory fixture and need no network.
+
+Linux preserves project extension data but cannot execute extension packages.
+The viewer and popout warn when a composition needs unavailable effects,
+transitions, extension layers or effect versions. Rendered exports refuse
+active unsupported definitions. Explicit missing placeholders remain bypassed,
+as they are on other platforms. Built-in effects and transitions with stale
+missing markers are restored when their saved versions are supported.
+
+### Privacy
+
+Linux tarball and AppImage builds include the optional `telemetry` feature.
+Sharing starts off. Enable **Share Usage and Error Reports** in Settings → Privacy to opt in. The app
+discards events generated before consent and purges pending events when you
+turn sharing off. Debug builds, custom profiles and headless exports leave
+telemetry disabled. To build without the reporting client, omit
+`--features telemetry` from the Cargo build.
+
+## Command line
+
+Use `powermove-native --help` for the supported invocation forms. The
+installed `powermove` launcher accepts the same arguments. Headless export
+takes a project path followed by a new destination path. A `.png` captures
+the first frame and an `.mp4` encodes the full composition with audio.
+An existing output file is left untouched.
+
+For a local MCP client, configure the executable with the arguments
+`--powermove-mcp --profile /absolute/path/to/profile`. The process speaks
+MCP over standard input and output. It connects to the running editor for
+that profile or starts a headless host. Open projects through MCP. The command
+accepts no positional project argument.
 
 ## Project save safety
 
@@ -196,8 +251,7 @@ licences and supply the required notices and corresponding source. See
 
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"
-export CARGO_TARGET_DIR="$PWD/target/native"
-(cd apps/native/js/v4 && bun install --frozen-lockfile)
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target/native}"
 python3 apps/native/packaging/linux/package.py --output dist/linux
 ```
 
@@ -219,7 +273,7 @@ caches when the tools are present, and rewrites the desktop entry to the
 installed launcher.
 
 ```sh
-tar -xzf powermove-linux-x86_64.tar.gz
+tar -xzf dist/linux/powermove-linux-x86_64.tar.gz
 ./powermove-linux-x86_64/powermove
 ./powermove-linux-x86_64/install.sh
 xdg-mime default com.powermove.native.desktop application/vnd.powermove.project
@@ -276,8 +330,9 @@ from GPUI's Linux platform layer.
 
 Sparkle is not built or enabled on Linux. These packages have no automatic
 updater; replace the tarball/AppImage with a newer artifact or use a future
-distribution package. Flatpak packaging and publish/update automation remain
-out of scope.
+distribution package. The [Flatpak build guide](../../apps/native/packaging/linux/flatpak/README.md)
+covers sandbox permissions and the hardware encoder requirement for MP4
+in that package.
 
 ### GPU and playback diagnostics
 
@@ -290,14 +345,13 @@ the `deviceID` values. `ZED_DEVICE_ID` applies to the window and viewer. The
 headless exporter requests its own high-performance Vulkan adapter.
 
 ```sh
-ZED_DEVICE_ID=0x1114 PM_LINUX_PREVIEW_TRACE=1 \
+ZED_DEVICE_ID=0x1114 PM_NATIVE_MAIN_TRACE=1 \
   "$CARGO_TARGET_DIR/debug/powermove-native" --profile /tmp/powermove-test-profile /path/to/project.pmv
 ```
 
-`PM_LINUX_PREVIEW_TRACE` prints the selected adapter, preview render times
-in milliseconds, and the video and audio media times when each playback
-frame is ready. The viewer currently renders at up to 960 pixels on the
-longest edge.
+`PM_NATIVE_MAIN_TRACE` writes timestamped `PM_MAIN` diagnostic records to
+standard error. Use `PM_GPU_ADAPTER=amd` or `PM_GPU_ADAPTER=nvidia` to
+select a vendor for headless export.
 
 ### Hardware video acceleration
 
@@ -384,19 +438,33 @@ the requested video frame. Press Play to resume there.
 
 ## Headless checks
 
+Run these commands after building the editor and shader compiler above.
+The subshell removes its temporary output and isolated cache on exit.
+
 ```sh
+(
+set -eu
 scratch="$(mktemp -d)"
+trap 'rm -rf -- "$scratch"' EXIT
+export XDG_CACHE_HOME="$scratch/cache"
+export POWERMOVE_GLSL_COMPILER="$CARGO_TARGET_DIR/debug/pm-glsl-compiler"
 fixture=apps/native/crates/acceptance/data/fixtures/portable-media.pmv
 "$CARGO_TARGET_DIR/debug/powermove-native" --export "$fixture" "$scratch/frame.png"
 "$CARGO_TARGET_DIR/debug/powermove-native" --export "$fixture" "$scratch/clip.mp4"
 ffprobe -v error -count_frames -show_streams "$scratch/clip.mp4"
+cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-native-app --test linux_cli -- --include-ignored
+)
 
-cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-native-app --bins --tests
+cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-native-app --bins --tests -- --test-threads=1
 cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-shell --lib --tests
-cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-engine-service --lib --test av
+cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-engine-service --lib --test av -- --test-threads=1
 cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-acceptance
 ```
 
+The export checks need Vulkan but no desktop. For CPU-only systems, use
+Mesa lavapipe by pointing `VK_DRIVER_FILES` at the installed
+`/usr/share/vulkan/icd.d/lvp_icd*.json` file. Keep GPU-heavy test suites
+serial on memory-constrained machines. See the [engine test guide](../../engine/README.md#linux-gpu-tests).
 The app test command skips examples that depend on the macOS engine service
 or a migrated macOS profile. The macOS app's stdio MCP and bundle profile
 tests stay in the test inventory with platform-specific ignore reasons.
@@ -438,16 +506,24 @@ build.
 ```sh
 cargo +1.96.1 build --locked --manifest-path apps/native/Cargo.toml \
   -p pm-acceptance -p pm-acceptance-runtime -p pm-native-app
+(
+set -eu
+scratch="$(mktemp -d)"
+trap 'rm -rf -- "$scratch"' EXIT
 bun build apps/native/crates/acceptance/runtime/compat-probes.ts --target=browser \
-  --format=iife --outfile=/tmp/powermove-compat-probes.js
+  --format=iife --outfile="$scratch/compat-probes.js"
 "$CARGO_TARGET_DIR/debug/pm-acceptance" --reference main \
   --runtime-runner "$CARGO_TARGET_DIR/debug/pm-acceptance-runtime" \
   --desktop-runner "$CARGO_TARGET_DIR/debug/powermove-native" \
-  --compat-bundle /tmp/powermove-compat-probes.js --format json
+  --compat-bundle "$scratch/compat-probes.js" --format json
+)
 ```
 
-The desktop driver checks normal and held-key dispatch, command arguments,
-and the resulting state for a set of editing, transport and tool commands.
+The desktop driver opens an isolated temporary profile and submits events
+directly to its own GPUI window. The `--acceptance-keyboard` entry point is
+only present in builds with debug assertions. The driver checks normal and
+held-key dispatch, command arguments and the resulting state for editing,
+transport and tool commands.
 It also runs the pinned group-split end-to-end case over the same controller.
 The pinned inventory still records pending keyboard contexts and full
 workflow fixtures.
@@ -460,8 +536,8 @@ renders SDR video and a separate WGSL pass for selection geometry, transform
 handles and the anchor. The shared GPUI canvas draws vector and effect
 control details alongside it.
 
-Apple-specific onboarding, native project tab groups and window geometry
-restoration, HDR/EDR, scopes, the disk render cache, WebKit compatibility,
-some account services, updates, ScreenCaptureKit, Quick Look, haptics, and
-Seatbelt remain pending. The Linux build of Aero core reports that it is
-unavailable.
+Linux supports scopes, background render caching and queued exports through
+the shared controller. The [HDR guide](linux-hdr.md) describes SDR presentation
+and the current limits on live HDR output. Native tab groups, extension
+execution, Store installation and publishing, Powermove account sign-in,
+automatic updates and Aero core remain unavailable in this build.

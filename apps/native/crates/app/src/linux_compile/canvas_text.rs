@@ -8,7 +8,7 @@ use crate::platform::PlatformIo;
 use gpui::{prelude::*, *};
 use std::{cell::RefCell, ops::Range, rc::Rc, time::Instant};
 
-pub(super) struct CanvasTextInput {
+pub(crate) struct CanvasTextInput {
     state: Rc<RefCell<State>>,
     entity: Entity<CanvasText>,
     window: AnyWindowHandle,
@@ -48,7 +48,7 @@ enum UndoGroup {
     Delete,
 }
 
-pub(super) struct CanvasText {
+pub(crate) struct CanvasText {
     focus: FocusHandle,
     state: Rc<RefCell<State>>,
 }

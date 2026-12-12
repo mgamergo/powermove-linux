@@ -47,10 +47,6 @@ pub(crate) struct PanelView {
     ease_pending: EaseCurves,
     ease_seen: EaseCurves,
     grade_drag: Option<GradeDragState>,
-    pub viewer: Option<(
-        Entity<super::viewer::Canvas>,
-        Entity<super::viewer::Timecode>,
-    )>,
     #[cfg(test)]
     events: Vec<(Id, SharedString, Value)>,
 }
@@ -316,7 +312,6 @@ impl PanelView {
             ease_pending: Default::default(),
             ease_seen: Default::default(),
             grade_drag: None,
-            viewer: None,
             #[cfg(test)]
             events: vec![],
         }
@@ -2070,19 +2065,6 @@ impl PanelView {
                 tokens.colors.secondary,
                 window,
             ));
-        }
-        if let Some((canvas, clock)) = &self.viewer {
-            match node.semantic.as_deref() {
-                Some("viewer.canvas") => {
-                    return element
-                        .min_h_0()
-                        .overflow_hidden()
-                        .child(div().absolute().inset_0().child(canvas.clone()))
-                        .into_any_element();
-                }
-                Some("viewer.time") => return element.child(clock.clone()).into_any_element(),
-                _ => {}
-            }
         }
         if let Some(field) = field {
             return element.child(field).into_any_element();

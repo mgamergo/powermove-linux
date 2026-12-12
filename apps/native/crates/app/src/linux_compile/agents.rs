@@ -32,5 +32,14 @@ pub fn environment(
         KeychainMode::Fake(store) => Some(Arc::new(store)),
         KeychainMode::Refused(why) => Some(Arc::new(pm_agents::edge::RefusedKeychain(why))),
     };
+    #[cfg(test)]
+    {
+        // Unit tests never consult the desktop Secret Service. The fake store
+        // stays inside the test's temporary profile and uses the production
+        // Secrets boundary rather than bypassing account behavior.
+        environment.secrets = Some(Arc::new(pm_agents::edge::FakeKeychain(
+            profile.join("fake-agent-keychain.json"),
+        )));
+    }
     (environment, Arc::new(pm_agents::account::open_in_browser))
 }

@@ -2,6 +2,7 @@ use pm_studio::{gpu::Renderer, scene::preset};
 
 #[test]
 fn resized_targets_keep_the_scene_and_match_a_fresh_final_render() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let scene = preset("hero", "blue", 0.).unwrap();
     let prepared = scene.prepare();
     let Ok(mut resized) = Renderer::new(128, 72) else {

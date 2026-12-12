@@ -390,29 +390,6 @@ pub(crate) fn with_idle_cache<T>(task: impl FnOnce() -> T) -> T {
     task()
 }
 
-#[cfg(target_os = "macos")]
-fn storage_used(path: &Path) -> u64 {
-    crate::storage::used(path)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn storage_used(path: &Path) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return 0;
-    };
-    let own = meta.blocks() * 512;
-    if !meta.is_dir() {
-        return own;
-    }
-    fs::read_dir(path).map_or(own, |entries| {
-        own + entries
-            .flatten()
-            .map(|e| storage_used(&e.path()))
-            .sum::<u64>()
-    })
-}
-
 /// Remove what earlier builds left: one full copy of every project's media per
 /// open, plus partial objects from an interrupted run.
 pub fn sweep_cache(cache: &Path, idle: &impl Fn() -> bool) -> std::io::Result<u64> {
@@ -438,7 +415,7 @@ pub fn sweep_cache(cache: &Path, idle: &impl Fn() -> bool) -> std::io::Result<u6
                 })
             })
         {
-            let bytes = storage_used(&entry.path());
+            let bytes = crate::storage::used(&entry.path());
             if !idle() {
                 return Ok(reclaimed);
             }
@@ -456,32 +433,13 @@ pub fn sweep_cache(cache: &Path, idle: &impl Fn() -> bool) -> std::io::Result<u6
             if entry.file_name().to_string_lossy().ends_with(".part")
                 && entry.file_type()?.is_file()
             {
-                let bytes = storage_used(&entry.path());
+                let bytes = crate::storage::used(&entry.path());
                 fs::remove_file(entry.path())?;
                 reclaimed = reclaimed.saturating_add(bytes);
             }
         }
     }
     Ok(reclaimed)
-}
-
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
-impl crate::session::Controller {
-    /// Clipboard media import is outside the compile closure. Returning false
-    /// leaves paste unhandled rather than reporting an import succeeded.
-    pub(crate) fn paste_media(&mut self, _cx: &mut gpui::Context<Self>) -> bool {
-        false
-    }
-    pub(crate) fn paste_figma(&mut self, _cx: &mut gpui::Context<Self>) -> bool {
-        false
-    }
-    pub(crate) fn paste_shape_as_morph(
-        &mut self,
-        _layers: &[pm_model::Value],
-        _cx: &mut gpui::Context<Self>,
-    ) -> bool {
-        false
-    }
 }
 
 #[cfg(test)]
@@ -754,25 +712,27 @@ pub fn agent_pasted_records(
     match media {
         crate::platform::PastedMedia::Files(paths) => attachment_records(&paths),
         crate::platform::PastedMedia::Image { data, png } => {
-            #[cfg(not(target_os = "macos"))]
-            {
-                let _ = (data, png);
-                return Err("pasted image attachments are unavailable on Linux".into());
+            if data.len() > 20 * 1024 * 1024 {
+                return Err("The pasted image is larger than 20 MB.".into());
             }
-            #[cfg(target_os = "macos")]
-            {
-                let (hold, path) = crate::media_import::stage_pasted_image(data, png)
-                    .ok_or("The pasted image could not be read")?;
-                let result = attachment_records(&[path]);
-                drop(hold);
-                result
-            }
+            let (_hold, path) = crate::media_import::stage_pasted_image(data, png)
+                .ok_or("The pasted image could not be read")?;
+            attachment_records(&[path])
         }
     }
 }
 
 /// Quick Look's file, held in an app-lifetime temporary cache (never the user's project).
+#[cfg(any(test, target_os = "macos"))]
 pub fn attachment_preview_path(record: &serde_json::Value) -> Result<std::path::PathBuf, String> {
+    static CACHE: std::sync::Mutex<Option<tempfile::TempDir>> = std::sync::Mutex::new(None);
+    attachment_preview_with_cache(record, &CACHE)
+}
+
+pub(crate) fn attachment_preview_with_cache(
+    record: &serde_json::Value,
+    cache: &std::sync::Mutex<Option<tempfile::TempDir>>,
+) -> Result<std::path::PathBuf, String> {
     use base64::Engine;
     let name = record["name"].as_str().unwrap_or("Attachment");
     let read_error = || format!("“{name}” could not be opened.");
@@ -795,11 +755,7 @@ pub fn attachment_preview_path(record: &serde_json::Value) -> Result<std::path::
     } else {
         return Err(read_error());
     };
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<tempfile::TempDir>>> =
-        std::sync::OnceLock::new();
-    let mut cache = CACHE
-        .get_or_init(Default::default)
-        .lock()
+    let mut cache = cache.lock()
         .map_err(|_| read_error())?;
     if cache.is_none() {
         *cache = Some(tempfile::tempdir().map_err(|_| read_error())?);
@@ -850,7 +806,7 @@ fn preview_mime_extension(mime: &str) -> Option<&'static str> {
     }
 }
 
-fn image_signature_extension(bytes: &[u8]) -> Option<&'static str> {
+pub(crate) fn image_signature_extension(bytes: &[u8]) -> Option<&'static str> {
     match bytes {
         [0x89, b'P', b'N', b'G', ..] => Some("png"),
         [0xff, 0xd8, 0xff, ..] => Some("jpg"),
@@ -948,12 +904,8 @@ pub fn attachment_records(paths: &[std::path::PathBuf]) -> Result<Vec<serde_json
             }
         }
         if kind == "image" || kind == "video" {
-            #[cfg(target_os = "macos")]
-            let ffmpeg = crate::pro_media::ffmpeg()
-                .as_ref()
-                .map(|(p, _)| p.as_path());
-            #[cfg(not(target_os = "macos"))]
-            let ffmpeg = None;
+            let tools = (kind == "video").then(crate::pro_media::ffmpeg).flatten();
+            let ffmpeg = tools.as_ref().map(|(p, _)| p.as_path());
             if let Some((key, file)) =
                 crate::media_thumbs::make_attachment(path, kind == "video", ffmpeg)
             {
@@ -1092,7 +1044,6 @@ mod attachment_tests {
         );
         assert!(super::agent_pasted_path(dir.path().to_str().unwrap()).is_none());
     }
-    #[cfg(target_os = "macos")]
     #[test]
     fn agent_clipboard_image_and_file_drop_keep_bytes_and_make_a_thumbnail() {
         let png = crate::region_attach::encode_png(2, 2, &[255; 16]).unwrap();

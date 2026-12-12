@@ -91,6 +91,7 @@ impl Renderer {
 mod tests {
     #[test]
     fn stochastic_first_batch_variation_is_not_a_deterministic_detail_edge() {
+        let _gpu = pm_gpu::test_admission::acquire();
         let (w, h) = (9u32, 7u32);
         let pixels = (w * h) as usize;
         let mut r = super::Renderer::new(w, h).unwrap();

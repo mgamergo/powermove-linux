@@ -122,6 +122,7 @@ fn object_plans(r: &mut Renderer, doc: &Value, assets: &MapResolver) -> Vec<Obje
 
 #[test]
 fn maps_with_transparency_draw_and_missing_maps_draw_without_them() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let dir = Dir::new("3d-maps");
     let opaque = dir.0.join("opaque.png");
     let clear = dir.0.join("clear.png");
@@ -193,6 +194,7 @@ fn render_plan(
 
 #[test]
 fn equivalent_rebuilt_scene_reuses_depth_prepass_but_camera_change_records_again() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut planner = Renderer::headless().unwrap();
     let plan = object_plans(&mut planner, &textured(false), &MapResolver::default())
         .pop()
@@ -220,6 +222,7 @@ fn equivalent_rebuilt_scene_reuses_depth_prepass_but_camera_change_records_again
 
 #[test]
 fn maps_that_change_after_planning_route_or_drop() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let dir = Dir::new("3d-maps-late");
     let path = dir.0.join("tex.png");
     write_map(&path, [255, 40, 40], [40, 40, 255], 255);
@@ -285,6 +288,7 @@ fn obj_doc() -> Value {
 /// placement crosses that legacy limit and fails visibly at the layer.
 #[test]
 fn imported_model_above_inline_budget_keeps_all_placements() {
+    let _gpu = pm_gpu::test_admission::acquire();
     const VERTICES: usize = 600_001;
     let dir = Dir::new("3d-imported-budget");
     let path = dir.0.join("model.glb");
@@ -409,6 +413,7 @@ fn imported_model_above_inline_budget_keeps_all_placements() {
 
 #[test]
 fn obj_source_vertices_count_toward_the_legacy_imported_scene_limit() {
+    let _gpu = pm_gpu::test_admission::acquire();
     // The OBJ asset store reports sourceVertexCount, rather than the three
     // expanded draw vertices of this single face. SceneRuntime.sync sums that
     // asset.vertices field for every placement, including repeated assets.
@@ -448,6 +453,7 @@ fn obj_source_vertices_count_toward_the_legacy_imported_scene_limit() {
 
 #[test]
 fn obj_geometry_follows_the_file_version() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let dir = Dir::new("3d-obj-version");
     let path = dir.0.join("model.obj");
     let assets = resolver("model", &path);
@@ -483,6 +489,7 @@ fn obj_geometry_follows_the_file_version() {
 
 #[test]
 fn meshes_and_maps_no_recent_frame_draws_are_released() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let dir = Dir::new("3d-resident");
     let mut r = Renderer::headless().unwrap();
     // Every frame a new geometry (an edited box) and a new map file.
@@ -514,6 +521,7 @@ fn meshes_and_maps_no_recent_frame_draws_are_released() {
 
 #[test]
 fn shared_scene_maps_load_once_per_frame() {
+    let _gpu = pm_gpu::test_admission::acquire();
     // Two object layers share one scene: the maps are resolved once and
     // the layers' renders agree with a single-layer render of each.
     let dir = Dir::new("3d-maps-shared");
@@ -539,6 +547,7 @@ fn shared_scene_maps_load_once_per_frame() {
 /// and draws nothing, and the rest of the frame draws.
 #[test]
 fn unknown_primitives_fail_the_composition_scene_as_today() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut r = Renderer::headless().unwrap();
     let mut knot = textured(false);
     let i = knot["layers"]
@@ -572,6 +581,7 @@ fn unknown_primitives_fail_the_composition_scene_as_today() {
 
 #[test]
 fn foreign_schema_corruption_fails_the_composition_scene() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut renderer = Renderer::headless().unwrap();
     let cases: [(&str, Value); 4] = [
         (
@@ -619,6 +629,7 @@ fn foreign_schema_corruption_fails_the_composition_scene() {
 /// stay on the object layer rather than becoming a missing-model placeholder.
 #[test]
 fn normal_or_color_only_morph_fails_when_drawn_not_when_imported() {
+    let _gpu = pm_gpu::test_admission::acquire();
     fn glb(target: &str) -> Vec<u8> {
         let mut bin = Vec::new();
         for value in [-1.0_f32, -1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0, 0.0] {
@@ -695,6 +706,7 @@ fn normal_or_color_only_morph_fails_when_drawn_not_when_imported() {
 /// material no longer binds UV and the same mesh must draw normally.
 #[test]
 fn short_uv_model_draws_when_override_map_fails_after_planning() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let dir = Dir::new("3d-short-uv-late-map");
     let model_path = dir.0.join("short-uv.glb");
     let map_path = dir.0.join("map.png");
@@ -802,6 +814,7 @@ fn short_uv_model_draws_when_override_map_fails_after_planning() {
 /// to the shadow pass even though its own color pass cannot draw it.
 #[test]
 fn short_normal_model_still_casts_a_shadow() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let dir = Dir::new("3d-short-normal-shadow");
     let model_path = dir.0.join("short-normal.glb");
     let mut bin = Vec::new();

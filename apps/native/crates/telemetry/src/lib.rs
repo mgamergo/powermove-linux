@@ -10,7 +10,7 @@
 //! When it runs ([`decide`]): built with the feature, the person shares
 //! (Settings › Privacy), `PM_NO_TELEMETRY` is unset, the app has windows (not
 //! MCP or an engine job), was not started with `--profile` or as a lane or
-//! development bundle, and is the shipping bundle. `PM_TELEMETRY_DEV=1`
+//! development bundle, and is the shipping bundle. On macOS `PM_TELEMETRY_DEV=1`
 //! turns it on in any feature build, every event marked `is_internal`.
 pub mod events;
 pub mod main_thread;
@@ -85,7 +85,11 @@ pub fn decide(feature: bool, env: &dyn Fn(&str) -> Option<String>, config: &Conf
         return Mode::Off("headless");
     }
     if env("PM_TELEMETRY_DEV").as_deref() == Some("1") {
-        return Mode::Internal;
+        return if cfg!(target_os = "linux") {
+            Mode::Off("development telemetry is disabled on Linux")
+        } else {
+            Mode::Internal
+        };
     }
     if config.debug_build || config.development {
         return Mode::Off("development build");
@@ -94,6 +98,10 @@ pub fn decide(feature: bool, env: &dyn Fn(&str) -> Option<String>, config: &Conf
     if set("PM_NATIVE_NO_ORIGINAL") || set("PM_NATIVE_REQUIRE_PROFILE") || set("PM_NATIVE_PROFILE")
     {
         return Mode::Off("launched by a harness");
+    }
+    #[cfg(target_os = "linux")]
+    if config.bundle_id.as_deref() == Some("com.powermove.native") {
+        return Mode::Production { channel: "release" };
     }
     match SHIPPING
         .iter()
@@ -419,13 +427,32 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn the_dev_switch_sends_as_internal_but_never_headless_or_opted_out_by_env() {
+    fn linux_window_build_requires_feature_and_rejects_override_launches() {
+        let mut app = config("com.powermove.native");
+        let none = |_: &str| None;
+        assert!(matches!(decide(false, &none, &app), Mode::Off(_)));
+        assert!(matches!(decide(true, &none, &app), Mode::Production { .. }));
+        for key in ["PM_NO_TELEMETRY", "PM_TELEMETRY_DEV", "PM_NATIVE_PROFILE"] {
+            let env = |name: &str| (name == key).then(|| "1".to_owned());
+            assert!(matches!(decide(true, &env, &app), Mode::Off(_)));
+        }
+        app.development = true;
+        assert!(matches!(decide(true, &none, &app), Mode::Off(_)));
+    }
+
+    #[test]
+    fn development_telemetry_obeys_platform_and_headless_guards() {
         let dev = |name: &str| (name == "PM_TELEMETRY_DEV").then(|| "1".to_owned());
         let mut lane = config("com.powermove.native.dev.w99");
         lane.development = true;
         lane.debug_build = true;
-        assert_eq!(decide(true, &dev, &lane), Mode::Internal);
+        if cfg!(target_os = "linux") {
+            assert!(matches!(decide(true, &dev, &lane), Mode::Off(_)));
+        } else {
+            assert_eq!(decide(true, &dev, &lane), Mode::Internal);
+        }
         assert!(matches!(decide(false, &dev, &lane), Mode::Off(_)));
         lane.headless = true;
         assert!(matches!(decide(true, &dev, &lane), Mode::Off(_)));

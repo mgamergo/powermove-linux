@@ -115,13 +115,13 @@ pub struct Refresh {
     observation_epoch: u64,
     pending: Option<(u64, Inputs)>,
     retry_pending: bool,
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     watch_owner: String,
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     watch_started: bool,
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     watch_stop: Option<Arc<std::sync::atomic::AtomicBool>>,
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     watch_listener: Option<u64>,
 }
 pub struct Plan {
@@ -130,7 +130,7 @@ pub struct Plan {
     pub retire: Option<BTreeSet<String>>,
     pub job: Option<u64>,
 }
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 impl Drop for Refresh {
     fn drop(&mut self) {
         self.stop_watching();
@@ -146,7 +146,7 @@ impl Refresh {
         self.pending = None;
         self.retry_pending = false;
     }
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     fn watch_owner(&mut self) -> String {
         if self.watch_owner.is_empty() {
             static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -155,14 +155,14 @@ impl Refresh {
         }
         self.watch_owner.clone()
     }
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     fn begin_watch(&mut self) -> Arc<std::sync::atomic::AtomicBool> {
         self.watch_started = true;
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.watch_stop = Some(stop.clone());
         stop
     }
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     pub(crate) fn stop_watching(&mut self) {
         if !self.watch_owner.is_empty() {
             pm_engine_service::sequence_watch::global().track(&self.watch_owner, []);
@@ -175,7 +175,7 @@ impl Refresh {
         }
         self.watch_started = false;
     }
-    #[cfg(all(test, target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn watch_stop_for_test(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
         self.watch_stop.clone()
     }
@@ -253,7 +253,7 @@ impl Refresh {
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[cfg(target_os = "linux")]
 fn media_file_inputs(published: &Published) -> BTreeSet<PathBuf> {
     let mut files: BTreeSet<PathBuf> = published
         .media
@@ -306,7 +306,15 @@ fn retire_catalog(
 }
 
 impl Controller {
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
+    pub(crate) fn stop_watching_media(&mut self) {
+        self.media_refresh.stop_watching();
+        if let Some(published) = &self.published {
+            self.pro_media.unwatch(published.project.clone());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     fn ensure_media_watch(&mut self, cx: &mut Context<Self>) {
         if self.media_refresh.watch_started {
             return;
@@ -352,7 +360,7 @@ impl Controller {
         })
         .detach();
     }
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    #[cfg(target_os = "linux")]
     fn media_files_changed(&mut self, changed: &[PathBuf], cx: &mut Context<Self>) {
         let current = self
             .published
@@ -366,6 +374,8 @@ impl Controller {
         self.refresh_media(cx);
     }
     fn publish_media_catalog(&mut self) {
+        #[cfg(target_os = "linux")]
+        self.wake_linux_viewer();
         if let Some(viewer) = &self.viewer
             && let Err(error) = viewer.media(self.media.clone())
         {
@@ -396,7 +406,7 @@ impl Controller {
         if published.session.as_ref().map(|s| &s.handle) != Some(session) {
             return;
         }
-        #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+        #[cfg(target_os = "linux")]
         {
             self.ensure_media_watch(cx);
             let files = media_file_inputs(&published);
@@ -474,6 +484,13 @@ impl Controller {
         self.media_refresh.catalog_adopted();
         #[cfg(target_os = "macos")]
         self.identify_media();
+        #[cfg(target_os = "linux")]
+        if let Some(session) = &self.session {
+            let originals = self.media_base.originals.iter()
+                .map(|(id, path)| (id.clone(), path.clone()))
+                .collect();
+            self.pro_media.identify(session.project.clone(), originals);
+        }
         // The catalog compares paths, not bytes: a refresh that resolves to
         // the same paths can still carry rewritten media, and this call is
         // what retires the viewer's cached pixels for them.
@@ -491,20 +508,16 @@ impl Controller {
     /// The catalog the viewer reads: the resolver's, with the open
     /// project's proxies, optimized media and Always Play Original.
     pub(crate) fn decorate_media(&mut self, cx: &mut Context<Self>) {
-        #[cfg(target_os = "macos")]
         let mut media = self.media_base.clone();
-        #[cfg(not(target_os = "macos"))]
-        let media = self.media_base.clone();
-        #[cfg(target_os = "macos")]
-        if let Some(project) = self.session.as_ref().map(|s| s.project.clone()) {
+        if let Some(session) = &self.session {
             self.pro_media
-                .decorate(&project, &mut media, &self.project_assets());
+                .decorate(&session.project, &mut media, &self.project_assets());
         }
         self.media = media;
         self.publish_offline_media(cx);
     }
-    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
-    pub(crate) fn project_assets(&self) -> BTreeSet<String> {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn project_assets(&self) -> Vec<String> {
         self.published
             .as_ref()
             .and_then(|p| p.snapshot.root())
@@ -543,7 +556,7 @@ impl Controller {
     /// change redraws the Project panel's status and the tasks window.
     #[cfg(any(
         target_os = "macos",
-        all(target_os = "linux", feature = "linux-compile-shell")
+        target_os = "linux"
     ))]
     pub(crate) fn pro_media_changed(&mut self, renditions: bool, cx: &mut Context<Self>) {
         if let (Some(session), Some(p)) = (&self.session, &self.published) {
@@ -728,7 +741,6 @@ mod tests {
         assert_eq!(plan.retire, Some(BTreeSet::new()));
         assert!(plan.job.is_some(), "paths are still re-resolved");
     }
-    #[cfg(not(all(target_os = "linux", feature = "linux-compile-shell")))]
     fn probe_inputs(document: u64, asset: &str) -> crate::builtins::MediaProbeInputs {
         (
             inputs(document, asset),
@@ -737,14 +749,12 @@ mod tests {
             0,
         )
     }
-    #[cfg(not(all(target_os = "linux", feature = "linux-compile-shell")))]
     fn started(plan: crate::builtins::MediaProbePlan) -> u64 {
         match plan {
             crate::builtins::MediaProbePlan::Start(serial) => serial,
             other => panic!("expected a new probe, got {other:?}"),
         }
     }
-    #[cfg(not(all(target_os = "linux", feature = "linux-compile-shell")))]
     #[test]
     fn probe_import_bursts_run_one_read_then_only_the_latest() {
         use crate::builtins::{MediaProbePlan, MediaProbeRefresh};
@@ -773,7 +783,6 @@ mod tests {
         assert!(probe.finish(serial, Some(&latest)));
         assert_eq!(probe.plan(latest), MediaProbePlan::Reuse);
     }
-    #[cfg(not(all(target_os = "linux", feature = "linux-compile-shell")))]
     #[test]
     fn probe_path_changes_wait_and_undo_reuses_only_settled_inputs() {
         use crate::builtins::{MediaProbePlan, MediaProbeRefresh};
@@ -794,7 +803,6 @@ mod tests {
         assert!(!probe.finish(serial, Some(&original)));
         assert_eq!(probe.plan(original), MediaProbePlan::Reuse);
     }
-    #[cfg(not(all(target_os = "linux", feature = "linux-compile-shell")))]
     #[test]
     fn a_probe_from_a_retired_host_cannot_finish_the_new_hosts_read() {
         use crate::builtins::{MediaProbePlan, MediaProbeRefresh};
@@ -809,7 +817,6 @@ mod tests {
         assert!(next.finish(serial, Some(&current)));
         assert_eq!(next.plan(current), MediaProbePlan::Reuse);
     }
-    #[cfg(not(all(target_os = "linux", feature = "linux-compile-shell")))]
     #[test]
     fn a_restored_file_at_the_same_path_requires_a_fresh_observation() {
         use crate::builtins::{MediaProbePlan, MediaProbeRefresh};

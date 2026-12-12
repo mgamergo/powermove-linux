@@ -1,78 +1,47 @@
-//! Compile-shell telemetry surface. Product code keeps its event ownership;
-//! this non-shipping closure records no analytics. Open state remains real so
-//! control flow that waits for a first publication is unchanged.
+//! Linux telemetry starts only in a release window with the product profile.
+//! The kernel publishes consent from Settings after the profile has loaded.
+use std::{path::Path, time::Duration};
 
-#[derive(Debug)]
-pub struct Opening {
-    pub started: std::time::Instant,
-    pub source: pm_telemetry::OpenSource,
-    pub settled: bool,
-}
-
-pub fn project_created() {}
-
-pub fn home_source() -> pm_telemetry::OpenSource {
-    pm_telemetry::OpenSource::Recent
-}
-
-pub fn note_source(slot: &mut Option<Opening>, source: &pm_kernel::session::SessionSource) {
-    use pm_kernel::session::SessionSource;
-    let source = match source {
-        SessionSource::File(_) => pm_telemetry::OpenSource::File,
-        SessionSource::New(_) => pm_telemetry::OpenSource::New,
-        SessionSource::Library { .. } => home_source(),
-    };
-    match slot {
-        Some(opening) if !opening.settled => opening.source = source,
-        _ => *slot = opening(source),
+pub fn install(profile: &Path, development: bool, window: &mut gpui::Window, cx: &mut gpui::App) {
+    if cfg!(test) || cfg!(debug_assertions) || !cfg!(feature = "telemetry") {
+        return;
     }
-}
-
-pub fn opening(source: pm_telemetry::OpenSource) -> Option<Opening> {
-    Some(Opening {
-        started: std::time::Instant::now(),
-        source,
-        settled: false,
+    let commit = env!("PM_BUILD_COMMIT");
+    let build = if (7..=40).contains(&commit.len()) && commit.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        &commit[..commit.len().min(12)]
+    } else {
+        "unknown"
+    };
+    let mode = pm_telemetry::init(pm_telemetry::Config {
+        profile: profile.to_owned(),
+        app_version: env!("CARGO_PKG_VERSION").to_owned(),
+        build: build.to_owned(),
+        bundle_id: Some(pm_shell::linux::APP_ID.into()),
+        headless: false,
+        development: development || crate::platform::lane_launch(),
+        debug_build: cfg!(debug_assertions),
+        displays: (cx.displays().len() as u32, window.scale_factor()),
+        metal_bytes: None,
+    });
+    if matches!(mode, pm_telemetry::Mode::Off(_)) {
+        return;
+    }
+    pm_telemetry::main_thread::install();
+    let timer = cx.background_executor().clone();
+    cx.spawn(async move |cx| {
+        loop {
+            pm_telemetry::main_thread::beat();
+            cx.update(|app| pm_telemetry::set_active(app.active_window().is_some()));
+            timer.timer(Duration::from_millis(250)).await;
+        }
     })
-}
-
-pub fn project_opened(mut opening: Opening, _published: std::sync::Arc<pm_kernel::Published>) {
-    opening.settled = true;
-}
-
-pub fn project_saved(_ms: u64, _file: Option<std::path::PathBuf>) {}
-
-pub fn note_editor(
-    _surface: pm_telemetry::Surface,
-    _kernel: &pm_kernel::KernelHandle,
-    _project: Option<&str>,
-) {
-}
-
-pub fn tool_selected(_command: &str) {}
-
-pub fn panels_shown(
-    seen: &mut Option<std::collections::BTreeSet<String>>,
-    open: &[&str],
-    _store_owner: impl Fn(&str) -> Option<String>,
-) {
-    *seen = Some(open.iter().map(|id| (*id).to_owned()).collect());
-}
-
-pub struct ExportRun {
-    started: std::time::Instant,
-}
-
-pub fn export_started(
-    _options: &pm_promedia::export_panel::Options,
-    _frames: Option<u64>,
-) -> Option<ExportRun> {
-    None
-}
-
-pub fn export_finished(
-    _run: ExportRun,
-    _outcome: pm_telemetry::Outcome,
-    _error_kind: Option<&'static str>,
-) {
+    .detach();
+    let first = pm_telemetry::since_process_start_ms();
+    window.on_next_frame(move |window, _| {
+        window.on_next_frame(move |_, _| {
+            pm_telemetry::launched(first, pm_telemetry::since_process_start_ms());
+        });
+        window.refresh();
+    });
 }

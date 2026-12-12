@@ -216,7 +216,11 @@ struct EditSnapshot {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) type PasteHandler = Rc<dyn Fn(&ClipboardItem) -> bool>;
+
+#[cfg(target_os = "linux")]
 pub struct TextInputView {
+    pub(crate) paste_handler: Option<PasteHandler>,
     pub focus: FocusHandle,
     pub text: Zeroizing<String>,
     pub placeholder: String,
@@ -274,6 +278,7 @@ impl TextInputView {
         let len = text.len();
         let (events_tx, events_rx) = async_channel::unbounded();
         Self {
+            paste_handler: None,
             focus: cx.focus_handle().tab_stop(true),
             saved: Zeroizing::new(text.clone()),
             text: Zeroizing::new(text),
@@ -739,6 +744,13 @@ impl TextInputView {
         cx.notify();
     }
 
+    fn paste_text(&self, item: &ClipboardItem) -> Option<Zeroizing<String>> {
+        if self.paste_handler.as_ref().is_some_and(|handle| handle(item)) {
+            return None;
+        }
+        item.text().map(Zeroizing::new)
+    }
+
     fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let stroke = &event.keystroke;
         let modifiers = stroke.modifiers;
@@ -761,6 +773,26 @@ impl TextInputView {
                             }
                         }
                     }
+                }
+                "v" if !self.secure && self.paste_handler.is_some() => {
+                    let read = cx.read_from_clipboard_async();
+                    let cursor = (self.anchor, self.cursor, self.host_value);
+                    cx.spawn(async move |this, cx| {
+                        if let Ok(Some(item)) = read.await {
+                            let _ = this.update(cx, |field, cx| {
+                                if field.secure || field.disabled || field.marked.is_some()
+                                    || cursor != (field.anchor, field.cursor, field.host_value)
+                                {
+                                    return;
+                                }
+                                if let Some(text) = field.paste_text(&item) {
+                                    field.replace(field.selection(), &text);
+                                    field.edited(cx);
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    }).detach();
                 }
                 "v" => {
                     let text = if self.secure {
@@ -1012,7 +1044,7 @@ impl EntityInputHandler for TextInputView {
             let _ = item;
             cx.read_secure_text_from_clipboard()
         } else {
-            item.text().map(Zeroizing::new)
+            self.paste_text(&item)
         };
         if let Some(text) = text {
             self.replace_text_in_range(None, &text, window, cx);
@@ -1436,6 +1468,23 @@ mod tests {
             is_held: false,
             prefer_character_input: false,
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn composer_paste_consumes_attachments_and_keeps_ordinary_text() {
+        let mut app = TestAppContext::single();
+        let field = app.add_window(|_, cx| {
+            let mut field = TextInputView::with_kind(
+                TextInputKind::Composer, "", String::new(), pm_shell::scale().clone(), cx,
+            );
+            field.paste_handler = Some(Rc::new(|item| item.text().as_deref() == Some("attachment")));
+            field
+        });
+        field.update(&mut app, |field, window, cx| {
+            field.paste(ClipboardItem::new_string("attachment".into()), window, cx);
+            field.paste(ClipboardItem::new_string("ordinary".into()), window, cx);
+            assert_eq!(field.text.as_str(), "ordinary");
+        }).unwrap();
     }
 
     #[::core::prelude::v1::test]

@@ -5,7 +5,7 @@
 //! - frames in our own executable only: instruction address, the image's load
 //!   address and, when our binary names it, the function. Every other frame
 //!   is an anonymous placeholder (no address, no name, no binary);
-//! - one debug image, ours, by its validated Mach-O UUID, labelled
+//! - one debug image, ours, by its validated debug identifier, labelled
 //!   "powermove". No paths, file names, thread names or other binaries.
 use serde_json::{Map, Value, json};
 
@@ -22,7 +22,7 @@ pub struct Frame {
 pub struct Image {
     pub base: u64,
     pub size: u64,
-    /// Mach-O UUID, uppercase with dashes (validated).
+    /// Mach-O UUID or ELF debug identifier, uppercase with dashes.
     pub uuid: String,
 }
 
@@ -167,19 +167,19 @@ pub fn properties(kind: Kind<'_>, frames: &[Frame], main: Option<&Image>) -> Map
         props.insert(
             "$debug_images".into(),
             json!([{
-                "type": "macho",
+                "type": if cfg!(target_os = "linux") { "elf" } else { "macho" },
                 "debug_id": image.uuid,
                 "image_addr": format!("{:#x}", image.base),
                 "image_size": image.size,
                 "code_file": "powermove",
-                "arch": "arm64",
+                "arch": if cfg!(target_arch = "aarch64") { "arm64" } else { std::env::consts::ARCH },
             }]),
         );
     }
     props
 }
 
-/// A Mach-O UUID as `XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX`.
+/// A debug identifier as `XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX`.
 pub fn valid_uuid(uuid: &str) -> bool {
     uuid.len() == 36
         && uuid.char_indices().all(|(i, c)| match i {
@@ -200,14 +200,35 @@ fn symbol(name: &str) -> Option<String> {
     ok.then_some(name)
 }
 
+fn image_uuid(id: findshlibs::SharedLibraryId) -> Option<[u8; 16]> {
+    match id {
+        findshlibs::SharedLibraryId::Uuid(bytes) => Some(bytes),
+        #[cfg(target_os = "linux")]
+        findshlibs::SharedLibraryId::GnuBuildId(build) if !build.is_empty() => {
+            // Breakpad ELF identifiers use the first 16 build-id bytes,
+            // padded with zeroes and converted to UUID field byte order.
+            let mut bytes = [0; 16];
+            let count = build.len().min(bytes.len());
+            bytes[..count].copy_from_slice(&build[..count]);
+            if cfg!(target_endian = "little") {
+                bytes[..4].reverse();
+                bytes[4..6].reverse();
+                bytes[6..8].reverse();
+            }
+            Some(bytes)
+        }
+        _ => None,
+    }
+}
+
 /// Our executable in this process.
 pub fn main_image() -> Option<Image> {
-    use findshlibs::{IterationControl, SharedLibrary, SharedLibraryId, TargetSharedLibrary};
+    use findshlibs::{IterationControl, SharedLibrary, TargetSharedLibrary};
     let exe = std::env::current_exe().ok()?;
     let mut found = None;
     TargetSharedLibrary::each(|lib| {
         if std::path::Path::new(lib.name()) == exe.as_path()
-            && let Some(SharedLibraryId::Uuid(bytes)) = lib.id()
+            && let Some(bytes) = lib.id().and_then(image_uuid)
         {
             found = Some(Image {
                 base: lib.actual_load_addr().0 as u64,
@@ -502,6 +523,13 @@ mod tests {
 
         // Empty sample produces None.
         assert_eq!(hang_trace(&[], Some(&img)), (None, None, None));
+    }
+
+    #[cfg(all(target_os = "linux", target_endian = "little"))]
+    #[test]
+    fn elf_debug_id_uses_only_the_build_identifier() {
+        let id = findshlibs::SharedLibraryId::GnuBuildId((0..20).collect());
+        assert_eq!(image_uuid(id), Some([3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15]));
     }
 
     #[test]

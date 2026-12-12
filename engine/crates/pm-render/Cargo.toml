@@ -41,6 +41,7 @@ blake3 = "1.8"
 serde_json.workspace = true
 
 [dev-dependencies]
+pm-gpu = { path = "../pm-gpu", features = ["test-admission"] }
 pm-paths = { path = "../pm-paths" }
 # Parallel test fixtures wait for a compiler slot (pm-glsl `test-admission`).
 pm-glsl = { path = "../pm-glsl", features = ["test-admission"] }

@@ -71,6 +71,7 @@ fn layers(root: &mut Value) -> &mut Vec<Value> {
 
 #[test]
 fn a_cube_added_among_2d_layers_keeps_the_layers_below_and_above_it_visible() {
+    let _gpu = pm_gpu::test_admission::acquire();
     cube_between_2d_layers(false);
 }
 
@@ -78,6 +79,7 @@ fn a_cube_added_among_2d_layers_keeps_the_layers_below_and_above_it_visible() {
 /// below it: no studio floor or sky hides the layer below.
 #[test]
 fn a_cube_added_before_the_2d_layers_keeps_the_layers_below_and_above_it_visible() {
+    let _gpu = pm_gpu::test_admission::acquire();
     cube_between_2d_layers(true);
 }
 
@@ -241,6 +243,7 @@ fn pixel(p: [f64; 3], size: u32) -> (u32, u32) {
 /// fills it), and stays darker than the face the key lights.
 #[test]
 fn the_menu_cube_shadow_side_reads_against_its_lit_side() {
+    let _gpu = pm_gpu::test_admission::acquire();
     const FRAME: u32 = 128;
     let actor = KernelActor::spawn(KernelConfig::default());
     actor
@@ -350,4 +353,115 @@ fn the_menu_cube_shadow_side_reads_against_its_lit_side() {
             ratio * 100.
         );
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_viewer_picks_the_menu_cube_in_the_presented_camera_and_an_independent_tile() {
+    let _gpu = pm_gpu::test_admission::acquire();
+    use pm_engine_service::{
+        Channels,
+        policy::Output,
+        resources::{ResourceFeed, ResourceSnapshot},
+        runtime::{EngineHost, ViewerDrawRequest, ViewerRequest, linux_adapter::LinuxEngineHost},
+    };
+    use std::sync::Arc;
+
+    let actor = KernelActor::spawn(KernelConfig::default());
+    actor
+        .handle()
+        .open(
+            "p",
+            OpenSource::Untitled(to_model(&json!({
+                "id":"p","compId":"c","w":SIZE,"h":SIZE,"fps":30,"dur":1,
+                "layers":[],"assets":{},"comps":{}
+            }))),
+        )
+        .wait()
+        .unwrap()
+        .unwrap();
+    let before = actor.handle().published("p").unwrap();
+    let (_, commands, _) =
+        pm_panel_studio3d::properties::add_layer(&before, 0., "box", "cube").unwrap();
+    transact(&actor, commands);
+    let published = actor.handle().published("p").unwrap();
+    let gpu = pm_gpu::Gpu::new("Studio Linux viewer").unwrap();
+    let host = LinuxEngineHost::new(
+        gpu.device.clone(),
+        gpu.queue.clone(),
+        pm_render::text::host::RenderFonts::new(pm_text::host::FontBroker::new()),
+    )
+    .unwrap();
+    let (_, viewer) = host
+        .open_viewer_fed(
+            ViewerRequest {
+                snapshot: published.snapshot.clone(),
+                composition: published.snapshot.render_comp(),
+                media: Default::default(),
+                output: Output {
+                    width: SIZE,
+                    height: SIZE,
+                    display: 60,
+                    headroom: 1.,
+                    crop: None,
+                },
+                surface: None,
+                rate: pm_time::Rate::FPS_30,
+                end: None,
+                audio: false,
+            },
+            ResourceFeed::new(Arc::new(ResourceSnapshot::default())),
+        )
+        .unwrap();
+    let front = studio::Pane {
+        camera: studio::ViewCamera::Orthographic {
+            axis: studio::Axis::Front,
+            center: [0.; 3],
+            span: 4.,
+        },
+        tier: studio::Preview::Fast,
+    };
+    assert!(viewer.studio_pane(front.clone()).unwrap());
+    assert!(!viewer.studio_pane(front.clone()).unwrap());
+    let draw = viewer
+        .draw(ViewerDrawRequest {
+            snapshot: None,
+            presentation_size: [SIZE; 2],
+            channels: Channels::Rgb,
+            scrubbing: false,
+        })
+        .unwrap();
+    assert!(draw.frame.failure.is_none(), "{:?}", draw.frame.failure);
+    let mut tile = viewer.studio_frame().unwrap();
+    assert_eq!(tile.pane, front);
+    assert_eq!(
+        viewer
+            .pick_studio(&tile, [0.5; 2])
+            .unwrap()
+            .hit
+            .unwrap()
+            .layer,
+        "cube"
+    );
+    tile.pane.camera = studio::ViewCamera::Orthographic {
+        axis: studio::Axis::Top,
+        center: [0.; 3],
+        span: 4.,
+    };
+    viewer.draw_studio(&tile).unwrap();
+    assert_eq!(
+        viewer
+            .pick_studio(&tile, [0.5; 2])
+            .unwrap()
+            .hit
+            .unwrap()
+            .layer,
+        "cube"
+    );
+    assert_eq!(viewer.studio_frame().unwrap().pane, front);
+    assert!(viewer.pick_studio(&tile, [-0.1, 0.5]).is_err());
+    viewer.snapshot(before.snapshot.clone()).unwrap();
+    assert!(viewer.studio_frame().is_none());
+    assert!(viewer.pick_studio(&tile, [0.5; 2]).is_err());
+    viewer.retire().unwrap();
 }

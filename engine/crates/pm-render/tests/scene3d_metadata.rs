@@ -33,6 +33,7 @@ fn render(renderer: &mut Renderer, value: &Value) -> Frame {
 
 #[test]
 fn scene_warnings_are_grouped_and_clear_when_the_scene_recovers() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut renderer = Renderer::headless().unwrap();
     renderer.set_draw_reuse(true);
     let mut value = scene();
@@ -69,6 +70,7 @@ fn scene_warnings_are_grouped_and_clear_when_the_scene_recovers() {
 
 #[test]
 fn missing_models_warn_and_corrupt_composition_scenes_report_every_object() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut renderer = Renderer::headless().unwrap();
     let mut value = scene();
     value["layers"][1]["d"]["data"]["object"]["source"] = json!({"assetId":"absent"});
@@ -92,6 +94,7 @@ fn missing_models_warn_and_corrupt_composition_scenes_report_every_object() {
 
 #[test]
 fn corrupt_legacy_scene_checkerboard_carries_its_missing_metadata() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let captured: Value = serde_json::from_str(include_str!(
         "../../pm-model/tests/fixtures/corpus/3d-legacy-scene.json"
     ))

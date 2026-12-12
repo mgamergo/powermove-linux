@@ -310,6 +310,7 @@ mod tests {
 
     #[test]
     fn offscreen_line_overlay_matches_reference_pixels_within_tolerance() {
+        let _gpu = pm_gpu::test_admission::acquire();
         let gpu = match pm_gpu::Gpu::new("viewer overlay test") {
             Ok(gpu) => gpu,
             Err(error) => {

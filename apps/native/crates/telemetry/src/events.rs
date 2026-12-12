@@ -80,6 +80,7 @@ pub struct SuperProperties {
     /// "release", "beta" or "dev".
     pub channel: &'static str,
     /// e.g. "26.1".
+    #[cfg_attr(target_os = "linux", serde(rename = "linux_kernel_version"))]
     pub macos_version: String,
     /// e.g. "Apple M3 Max".
     pub chip: String,

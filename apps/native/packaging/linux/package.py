@@ -42,6 +42,8 @@ def cargo_build(target_dir, profile):
             ROOT / "apps/native/Cargo.toml",
             "-p",
             "pm-native-app",
+            "--features",
+            "telemetry",
         ],
         cwd=ROOT,
         env=env,
@@ -86,6 +88,13 @@ def write_executable(path, text):
     path.chmod(0o755)
 
 
+def write_payload_launcher(path):
+    write_executable(
+        path,
+        '#!/bin/sh\nhere=$(CDPATH= cd -- "$(dirname -- "$(readlink -f "$0")")" && pwd)\nexec "$here/usr/bin/powermove-native" "$@"\n',
+    )
+
+
 def stage_payload(stage, binary_dir):
     usr = stage / "usr"
     binaries = [APP_BINARY, *HELPERS]
@@ -104,10 +113,7 @@ def stage_payload(stage, binary_dir):
     copy_file(HERE / f"{APP_ID}.xml", usr / "share/mime/packages" / f"{APP_ID}.xml")
     copy_tree(HERE / "icons/hicolor", usr / "share/icons/hicolor")
     copy_file(ROOT / "LICENSE", usr / "share/doc/powermove/copyright")
-    write_executable(
-        stage / "powermove",
-        '#!/bin/sh\nhere=$(CDPATH= cd -- "$(dirname -- "$(readlink -f "$0")")" && pwd)\nexec "$here/usr/bin/powermove-native" "$@"\n',
-    )
+    write_payload_launcher(stage / "powermove")
     write_executable(
         stage / "install.sh",
         r'''#!/bin/sh
@@ -251,10 +257,7 @@ def write_appdir(appdir, staged):
     (appdir / "usr/share/metainfo" / f"{APP_ID}.appdata.xml").symlink_to(
         f"{APP_ID}.metainfo.xml"
     )
-    write_executable(
-        appdir / "AppRun",
-        '#!/bin/sh\nhere=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\nexec "$here/usr/bin/powermove-native" "$@"\n',
-    )
+    write_payload_launcher(appdir / "AppRun")
 
 
 def build_appimage(staged, output, tool, work, runtime=None):
@@ -277,7 +280,7 @@ def build_appimage(staged, output, tool, work, runtime=None):
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=ROOT / "dist/linux", help="artifact output directory")
-    parser.add_argument("--cargo-target-dir", type=Path, default=os.environ.get("CARGO_TARGET_DIR", ROOT / "target/linux-packaging"), help="Cargo target directory for the release build")
+    parser.add_argument("--cargo-target-dir", type=Path, default=os.environ.get("CARGO_TARGET_DIR", ROOT / "target/native"), help="Cargo target directory for the release build")
     parser.add_argument("--skip-build", action="store_true", help="reuse binaries already in the Cargo target directory")
     parser.add_argument("--appimagetool", type=Path, default=os.environ.get("APPIMAGETOOL"), help="appimagetool executable; otherwise PATH is searched")
     parser.add_argument("--appimage-runtime", type=Path, default=os.environ.get("APPIMAGETOOL_RUNTIME_FILE"), help="type2-runtime file for appimagetool; otherwise it downloads its runtime")

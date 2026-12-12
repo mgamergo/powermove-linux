@@ -21,8 +21,12 @@ HDR activation needs all of these gates at once:
 3. The presenter chooses a compatible swapchain format and color space and
    labels the surface truthfully for PQ or HLG.
 
-If any gate is missing, the viewer keeps SDR selected and reports the missing
-system gates. It never treats an HDR menu choice as a silent SDR success.
+The View menu marks the accepted output and disables unsupported modes.
+The controller checks project output changes, `PM_NATIVE_VIEWER_OUTPUT`
+and direct `viewer.output` requests against the same capabilities. A refused
+request leaves both the viewer and its popout in SDR and reports the missing
+capabilities in the status bar. An HDR project retains its authored output
+and export settings.
 
 ## What the stack exposes
 
@@ -102,10 +106,11 @@ the viewer texture.
 
 These parts remain outside the implemented path:
 
-1. `LINUX_OUTPUT_MODES` still contains only `OutputMode::Sdr`, and the Linux
-   viewer surface rejects PQ and HLG before the runtime is asked. The enforcing
-   implementation is in the legacy Linux viewer boundary, so this chunk does not
-   change it; the list must not expand before the presenter exists anyway.
+1. `LINUX_OUTPUT_MODES` contains only `OutputMode::Sdr`. The controller in
+   `viewer2_linux.rs` combines that list with the Wayland probe. The Linux
+   surface independently enforces the list before the controller asks the
+   runtime to change mastering. If the runtime refuses, the controller
+   restores the prior surface mode before updating the popout.
 2. GPUI needs a small, explicit surface policy instead of its current
    8-bit BGRA or RGBA preference. That policy must read
    `SurfaceCapabilities::format_capabilities`, choose a supported precision
@@ -136,5 +141,8 @@ The HDR implementation has tests that do not require an HDR display:
 - An SDR GPU fixture protects the existing presentation bytes.
 - Capability tests use fake compositor and presenter support and prove that
   unsupported systems expose only SDR.
+- A controller test opens a PQ project, checks the View menu, opens a popout,
+  and verifies that HLG and EDR requests leave both surfaces in SDR while
+  the project retains PQ delivery.
 - The live Wayland probe test is read-only and structured. It records what
   the current session advertises without changing compositor state.

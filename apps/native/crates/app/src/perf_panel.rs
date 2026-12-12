@@ -42,7 +42,10 @@ pub(crate) trait PerfPanelController: Sized + 'static {
     fn perf_facts(&self) -> PerfFacts;
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux"
+))]
 impl PerfPanelController for crate::session::Controller {
     fn perf_tokens(&self) -> pm_design::Tokens {
         self.host.borrow().tokens.clone()
@@ -58,16 +61,23 @@ impl PerfPanelController for crate::session::Controller {
 
     fn perf_facts(&self) -> PerfFacts {
         let status = self.viewer.as_ref().map(|viewer| viewer.status());
-        PerfFacts {
-            playing: status.as_ref().is_some_and(|s| {
+        #[cfg(target_os = "macos")]
+        let (playing, frame_ms) = (
+            status.as_ref().is_some_and(|s| {
                 s.clock
                     .is_some_and(|c| c.state == pm_protocol::clock::TransportState::Playing)
             }),
-            presented: status.as_ref().map_or(0, |s| s.presented),
-            frame_ms: status
+            status
                 .as_ref()
                 .and_then(|s| s.frame.as_ref())
                 .and_then(|f| f.worker_to_completion_ms),
+        );
+        #[cfg(target_os = "linux")]
+        let (playing, frame_ms) = (status.as_ref().is_some_and(|s| s.playing), None);
+        PerfFacts {
+            playing,
+            presented: status.as_ref().map_or(0, |s| s.presented),
+            frame_ms,
             layers: self.layers().len() as u64,
             keyframes: Some(self.keyframes as u64),
         }

@@ -49,6 +49,8 @@ objc2-foundation = "0.3.2"
 objc2-quartz-core = "0.3.2"
 
 [features]
+# Shared admission for GPU-intensive test fixtures.
+test-admission = []
 default = ["decode-in"]
 # The decode-in half of the interop trait. Hosts that only present (the
 # interactive engine's viewer presenter today) build without it, so they do

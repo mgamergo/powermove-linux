@@ -196,6 +196,7 @@ fn save_display_proofs(name: &str, w: u32, h: u32, pixels: &[u8]) {
     }
 }
 fn check_noise_at(names: &[&str], w: u32, h: u32) {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut renderer = Renderer::new(w, h).unwrap();
     let denoiser = Denoiser::new().unwrap();
     let mut failures = vec![];

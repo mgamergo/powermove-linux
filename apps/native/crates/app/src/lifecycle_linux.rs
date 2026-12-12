@@ -186,16 +186,10 @@ impl Controller {
                         controller.close_pending = true;
                         controller.close_after_answer(session, intent, true, Some(handle), cx);
                     }
-                    Some(0) => match controller.compile_save() {
-                        Ok(()) => {
-                            controller.close_pending = true;
-                            controller.close_after_answer(session, intent, false, Some(handle), cx);
-                        }
-                        Err(error) => {
-                            controller.message = error;
-                            controller.cancel_close(cx);
-                        }
-                    },
+                    Some(0) => {
+                        controller.close_after_save = Some(intent);
+                        controller.save(None, cx);
+                    }
                     _ => {
                         controller.message = "Close cancelled".into();
                         controller.cancel_close(cx);
@@ -226,7 +220,7 @@ impl Controller {
                 match result {
                     Ok(crate::linux::project::CloseOutcome::Closed) => {
                         controller.session = None;
-                        controller.media_refresh.stop_watching();
+                        controller.stop_watching_media();
                         if let Some(viewer) = controller.viewer.take() {
                             let _ = viewer.retire();
                         }
@@ -291,9 +285,9 @@ impl Controller {
 }
 
 impl Controller {
-    /// Region picking is macOS-only in the current shell; on Linux there is
-    /// never a region pick owned by the controller to end.
-    pub(crate) fn end_region_pick(&self) {}
+    pub(crate) fn end_region_pick(&mut self) {
+        self.builtins.region_pick = None;
+    }
 
     /// Cancels this window's pending close, any coordinated application quit
     /// waiting on it, and any replacement queued behind the close.
@@ -371,7 +365,7 @@ impl Controller {
                 match result {
                     Ok(crate::linux::project::CloseOutcome::Closed) => {
                         controller.session = None;
-                        controller.media_refresh.stop_watching();
+                        controller.stop_watching_media();
                         if let Some(viewer) = controller.viewer.take() {
                             let _ = viewer.retire();
                         }

@@ -104,6 +104,7 @@ impl Renderer {
 mod tests {
     #[test]
     fn reduction_matches_actual_film_counts_after_resize_and_refinement() {
+        let _gpu = pm_gpu::test_admission::acquire();
         let scene = crate::scene::preset("hero", "starlight", 0.).unwrap();
         let mut r = super::Renderer::new(33, 17).unwrap();
         r.set_scene(&scene, &scene.prepare());

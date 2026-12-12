@@ -14,7 +14,6 @@ const FILE_PICKER_PORTAL_MISSING: &str =
     "Couldn't open file picker due to missing xdg-desktop-portal implementation.";
 
 type PickReceiver = async_channel::Receiver<Result<Option<Vec<PathBuf>>, PickError>>;
-type SaveReceiver = async_channel::Receiver<Result<Option<PathBuf>, PickError>>;
 
 const FOLLOWUP_DIRECTORIES_CHOICE: &str = "powermove-followup-directories";
 
@@ -42,7 +41,7 @@ enum PickSpec {
 
 pub(crate) trait LinuxBackend {
     fn pick_open_sequence(&mut self, specs: Vec<OpenPickSpec>) -> PickReceiver;
-    fn pick_save(&mut self, spec: SavePickSpec) -> SaveReceiver;
+    fn pick_save(&mut self, spec: SavePickSpec) -> PickReceiver;
     fn can_select_mixed_files_and_dirs(&self) -> bool;
     fn read_clipboard_item(&self) -> Option<ClipboardItem>;
     fn read_clipboard_item_async(
@@ -274,7 +273,7 @@ impl<'a> LinuxBackend for GpuiBackend<'a> {
         rx
     }
 
-    fn pick_save(&mut self, spec: SavePickSpec) -> SaveReceiver {
+    fn pick_save(&mut self, spec: SavePickSpec) -> PickReceiver {
         let (tx, rx) = async_channel::bounded(1);
         let directory = spec.start.clone().unwrap_or_else(|| {
             std::env::var_os("HOME")
@@ -287,7 +286,7 @@ impl<'a> LinuxBackend for GpuiBackend<'a> {
         self.app
             .spawn(async move |_| {
                 let result = match picked.await {
-                    Ok(Ok(path)) => Ok(path),
+                    Ok(Ok(path)) => Ok(path.map(|path| vec![path])),
                     Ok(Err(error)) => Err(map_prompt_error(&error)),
                     Err(_) => Err(PickError::Failed("The save dialog closed".into())),
                 };
@@ -429,7 +428,7 @@ fn validate_pick(
     validated
 }
 
-fn clipboard_media(item: ClipboardItem) -> Option<ClipboardMedia> {
+pub(crate) fn clipboard_media(item: ClipboardItem) -> Option<ClipboardMedia> {
     let mut files = Vec::new();
     for entry in item.entries() {
         if let gpui::ClipboardEntry::ExternalPaths(paths) = entry {
@@ -488,18 +487,7 @@ impl<B: LinuxBackend> PlatformIo for LinuxPlatformIo<B> {
     fn pick(&mut self, _owner: &WindowRef, kind: PickKind) -> PickReceiver {
         match pick_spec(&kind, self.backend.can_select_mixed_files_and_dirs()) {
             PickSpec::Open(specs) => validate_pick(kind, self.backend.pick_open_sequence(specs)),
-            PickSpec::Save(spec) => {
-                let rx = self.backend.pick_save(spec);
-                let (tx, paths) = async_channel::bounded(1);
-                std::thread::spawn(move || {
-                    let result = rx.recv_blocking().unwrap_or_else(|_| {
-                        Err(PickError::Failed("The save dialog closed".into()))
-                    });
-                    let result = result.map(|path| path.map(|path| vec![path]));
-                    let _ = tx.send_blocking(result);
-                });
-                paths
-            }
+            PickSpec::Save(spec) => self.backend.pick_save(spec),
         }
     }
 
@@ -661,9 +649,10 @@ mod tests {
             finished(result)
         }
 
-        fn pick_save(&mut self, spec: SavePickSpec) -> SaveReceiver {
+        fn pick_save(&mut self, spec: SavePickSpec) -> PickReceiver {
             self.state().save_specs.push(spec);
-            finished(self.state().save_results.pop_front().unwrap_or(Ok(None)))
+            let result = self.state().save_results.pop_front().unwrap_or(Ok(None));
+            finished(result.map(|path| path.map(|path| vec![path])))
         }
 
         fn can_select_mixed_files_and_dirs(&self) -> bool {

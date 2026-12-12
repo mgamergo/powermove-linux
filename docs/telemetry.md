@@ -1,9 +1,13 @@
 # What Powermove collects
 
-Powermove sends anonymous usage, crash, hang and performance reports so we can
-see what people use, what breaks and what is slow, and fix it. You can turn
-this off at any time in **Settings › Privacy › Share Anonymous Usage and Crash
-Reports**. Off, nothing is sent, and anything waiting to be sent is deleted.
+**Linux sharing is off by default.** In release builds that include telemetry,
+you can opt in under **Settings › Privacy › Share Usage and Error Reports**.
+Linux discards events before you opt in. It generates an installation ID only
+after consent. Builds without telemetry omit this switch.
+
+On macOS the switch is **Settings › Privacy › Share Anonymous Usage and Crash
+Reports**. On either platform, turning sharing off stops further sends and
+deletes queued events. A request already in progress cannot be recalled.
 
 The complete list of events and properties is one file:
 [`apps/native/crates/telemetry/src/events.rs`](../apps/native/crates/telemetry/src/events.rs).
@@ -18,14 +22,19 @@ address is discarded by the server.
 
 ## Who you are
 
-A random install id made on your Mac. If you sign in to a Powermove Account,
+A random install ID made on your device. On macOS, if you sign in to a Powermove Account,
 that id is joined to the account's anonymous id (never the e-mail), so your
 Macs count as one person.
 
 ## With every event
 
-App version and build, release channel, macOS version, chip, memory (as a
-range), number of displays and their largest scale, language and region codes.
+App version and build, release channel, OS version, CPU, memory range, display
+count and scale, language and region codes. Linux reports the kernel major and
+minor version, CPU architecture and vendor, and the first window’s scale.
+
+Linux can report Rust panics and hangs. It does not import system crash dumps,
+sample a hung thread’s stack or report GPU memory. Process memory is measured
+as resident set size. Battery and thermal readings depend on the hardware.
 
 ## Events
 
@@ -57,5 +66,6 @@ Turning sharing off deletes that folder and everything waiting. Frame times are
 counted on the Mac and sent as one summary every 5 minutes. A crash is read
 from the macOS crash report at the next launch, and only if it is from a
 Powermove session that was sharing. `PM_NO_TELEMETRY=1` turns it off for a
-process; `PM_TELEMETRY_DEV=1` turns it on in a development build, where only
-events marked internal can leave.
+process. On macOS, `PM_TELEMETRY_DEV=1` enables development reporting with
+events marked internal. Linux blocks reporting with this flag, in debug builds,
+with custom profiles, in tests and in headless processes.

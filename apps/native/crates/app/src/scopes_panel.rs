@@ -102,6 +102,61 @@ pub(crate) trait ScopesPanelController: Sized + 'static {
     fn scopes_request_preview(&mut self, cx: &mut Context<Self>);
 }
 
+impl ScopesPanelController for crate::session::Controller {
+    fn scopes_tokens(&self) -> pm_design::Tokens {
+        pm_shell::scale().clone()
+    }
+
+    fn scopes_project_hdr(&self) -> bool {
+        self.published
+            .as_ref()
+            .and_then(|published| published.snapshot.root())
+            .is_some_and(|root| pm_kernel::model::project_output(root).hdr())
+    }
+
+    fn scopes_document(&self) -> Option<u64> {
+        self.published
+            .as_ref()
+            .map(|published| published.snapshot.doc_id)
+    }
+
+    fn scopes_depth8(&self) -> bool {
+        self.published
+            .as_ref()
+            .and_then(|published| published.snapshot.root())
+            .and_then(|root| root.get("colorDepth"))
+            .is_some_and(|depth| depth.to_value().as_f64() == Some(8.))
+    }
+
+    fn scopes_runtime(&self) -> Option<Arc<dyn pm_engine_service::runtime::ViewerRuntime>> {
+        self.viewer.clone()
+    }
+
+    fn scopes_state(&mut self) -> &mut crate::scopes_panel::State {
+        &mut self.scopes
+    }
+
+    fn scopes_message(&mut self, message: String, cx: &mut Context<Self>) {
+        self.note(message, cx);
+    }
+
+    fn scopes_context_menu(
+        &self,
+        entries: &[pm_shell::MenuEntry],
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.host.borrow().context_menu(entries, x, y);
+        cx.notify();
+    }
+
+    fn scopes_request_preview(&mut self, cx: &mut Context<Self>) {
+        self.viewer_surface.invalidate();
+        cx.notify();
+    }
+}
+
 pub(crate) fn panel<H: ScopesPanelController>(
     v: &mut H,
     id: &str,

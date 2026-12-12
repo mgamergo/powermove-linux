@@ -91,8 +91,6 @@ fn consent_offline_panic_and_opt_out_end_to_end() {
     let up = Arc::new(AtomicBool::new(true));
     serve(listener, seen.clone(), up.clone());
     TEST_HOST.set(format!("http://127.0.0.1:{port}")).unwrap();
-    // SAFETY: read only by `decide`, on this thread.
-    unsafe { std::env::set_var("PM_TELEMETRY_DEV", "1") };
     let profile = tempfile::tempdir().unwrap();
     let p = profile.path();
     // A stale file from an earlier build saying "sharing on" means nothing.
@@ -108,7 +106,8 @@ fn consent_offline_panic_and_opt_out_end_to_end() {
         displays: (2, 2.),
         metal_bytes: Some(Arc::new(|| 64 << 20)),
     };
-    assert_eq!(crate::init(config), Mode::Internal);
+    // Only the loopback fixture may receive test events.
+    start(config, Mode::Internal);
 
     // Sol P0: before Settings is read nothing leaves and nothing is written.
     for _ in 0..3 {
@@ -124,8 +123,21 @@ fn consent_offline_panic_and_opt_out_end_to_end() {
     assert_eq!(outbox_files(p), 0);
     assert!(!crate::sharing());
 
-    // Settings says on: what waited in memory goes, folded.
+    // Linux never buffers pre-consent events, and does not create an id.
+    #[cfg(target_os = "linux")]
+    assert!(prefs::load(p).install_id.is_none());
     crate::set_sharing(true);
+    #[cfg(target_os = "linux")]
+    {
+        for _ in 0..3 {
+            crate::capture(Event::CommandInvoked(CommandInvoked {
+                command_id: "timeline.split",
+                via: Via::Shortcut,
+                count: 1,
+            }));
+        }
+        crate::launched(800, 1200);
+    }
     flush();
     let events: Vec<Value> = seen.lock().unwrap().iter().flatten().cloned().collect();
     let command = events

@@ -1351,6 +1351,12 @@ impl Automation {
                 )
             })
             .unwrap_or_default();
+        #[cfg(target_os = "linux")]
+        let (bundle, readable) = {
+            let mut bundle = bundle;
+            let readable = bundle.preserve_project_records(&view.snapshot);
+            (bundle, readable)
+        };
         bundle.add_to(&mut plan).map_err(Error::invalid)?;
         let receipt = plan.run().map_err(Error::kernel)?;
         if !receipt.unavailable_links.is_empty() {
@@ -1359,6 +1365,10 @@ impl Automation {
             ));
         }
         let mut result = json!({"path":path,"projectId":id});
+        #[cfg(target_os = "linux")]
+        if !readable {
+            result["extensionNotice"] = json!("Bundled extension data was preserved, but its manifest could not be read.");
+        }
         if !bundle.entries.is_empty() {
             result["requiredExtensions"] = json!(bundle.entries);
         }
@@ -1447,6 +1457,18 @@ mod tests {
         assert_eq!(opened["extensionConsentRequired"], true);
         assert_eq!(opened["missingExtensions"].as_array().unwrap().len(), 2);
         assert!(!recipient.join("extensions").exists());
+        #[cfg(target_os = "linux")]
+        {
+            let copied = reader.export_project("received").unwrap();
+            let copy = pm_kernel::project_io::open_project(
+                std::path::Path::new(copied["path"].as_str().unwrap()),
+                Default::default(),
+            ).unwrap();
+            let preserved = Bundle::read(&copy.file.envelope.extra).unwrap();
+            assert_eq!(copied["requiredExtensions"], json!(preserved.entries));
+            assert_eq!(preserved.files("toy"), bundle.files("toy"));
+            assert!(!recipient.join("extensions").exists());
+        }
         let document = reader.read_document("received").unwrap();
         assert_eq!(document["layers"][0]["fx"][0]["type"], "toy.tint");
     }

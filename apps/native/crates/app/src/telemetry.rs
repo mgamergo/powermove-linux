@@ -3,10 +3,19 @@
 //! whether the app is active, and reports the launch once the first window
 //! has drawn. Release/dist builds compile it in (`--features telemetry`);
 //! elsewhere every call is empty.
+#[cfg(target_os = "linux")]
+#[path = "linux_compile/telemetry.rs"]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::install;
+
+#[cfg(target_os = "macos")]
 use std::path::Path;
+#[cfg(target_os = "macos")]
 use std::time::Duration;
 
 /// The mode telemetry runs in this session.
+#[cfg(target_os = "macos")]
 pub fn init(
     profile: &Path,
     info_plist: Option<&str>,
@@ -50,6 +59,7 @@ pub fn init(
 
 /// With the first window: the heartbeat, the app's activity, the launch
 /// report after the first frame, and the forced-failure checks.
+#[cfg(target_os = "macos")]
 pub fn install(window: &mut gpui::Window, cx: &mut gpui::App) {
     if !pm_telemetry::running() {
         return;
@@ -86,6 +96,7 @@ pub fn install(window: &mut gpui::Window, cx: &mut gpui::App) {
 
 /// `PM_TELEMETRY_DEV_FAIL` (only with `PM_TELEMETRY_DEV=1`): the failures
 /// the end-to-end check forces on the main thread.
+#[cfg(target_os = "macos")]
 fn force(failure: &str) {
     match failure {
         "panic" => panic!("PM_TELEMETRY_DEV_FAIL forced panic"),
@@ -103,6 +114,7 @@ fn force(failure: &str) {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn follow_activity() {
     use objc2_app_kit::{
         NSApplicationDidBecomeActiveNotification, NSApplicationDidResignActiveNotification,

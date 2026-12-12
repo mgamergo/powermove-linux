@@ -31,6 +31,8 @@ pub mod msl;
 pub mod pipeline_cache;
 pub mod readback;
 pub mod target;
+#[cfg(any(test, feature = "test-admission"))]
+pub mod test_admission;
 
 pub use device::{DeviceError, Gpu};
 pub use target::{Target, TargetPool, working_format};

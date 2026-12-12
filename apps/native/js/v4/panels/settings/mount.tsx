@@ -23,7 +23,12 @@ export function withGeneralFieldBindings(
       ...general
         .filter((row) => row.profileKey)
         .map((row) => ({ ...row, binding: leases[row.id] })),
-      ...(publication.rows ?? []),
+      ...(publication.rows ?? []).map((row) => {
+        const lease = leases[row.id];
+        return row.profileKey && !row.binding && typeof lease === "string"
+          ? { ...row, binding: lease }
+          : row;
+      }),
     ],
   };
 }

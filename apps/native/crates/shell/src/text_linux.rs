@@ -6,7 +6,7 @@
 //! text control.
 use crate::text_input::{TextInputKind, TextInputView};
 use gpui::{prelude::*, *};
-use std::rc::Rc;
+use crate::text_input::PasteHandler;
 
 pub use crate::text_input::TextEvent;
 
@@ -50,7 +50,7 @@ pub struct TextField {
     build: Option<crate::native_control::BuildSnapshot>,
     focus_pending: Option<FocusRequest>,
     escape_cancels: bool,
-    paste_handler: Option<Rc<dyn Fn() -> bool>>,
+    paste_handler: Option<PasteHandler>,
     composer_epoch: Option<u64>,
     composer_optimistic: bool,
     submitted: Option<String>,
@@ -177,7 +177,7 @@ impl TextField {
         true
     }
 
-    pub fn set_paste_handler(&mut self, handler: Rc<dyn Fn() -> bool>) {
+    pub fn set_paste_handler(&mut self, handler: PasteHandler) {
         self.paste_handler = Some(handler);
     }
 
@@ -309,6 +309,9 @@ impl TextField {
 
 impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(handler) = self.paste_handler.take() {
+            self.inner.update(cx, |input, _| input.paste_handler = Some(handler));
+        }
         if let Some(fill) = self.pending_fill.take() {
             self.inner.update(cx, |input, _| input.set_fill(fill));
         }
@@ -336,7 +339,8 @@ impl Render for TextField {
             .w_full()
             .filter(filters)
             .opacity(alpha)
+            .when(self.unit.is_some(), |row| row.flex().items_center())
             .child(self.inner.clone())
-            .children(self.unit.clone().map(|unit| div().child(unit)))
+            .children(self.unit.clone().map(|unit| div().flex_none().child(unit)))
     }
 }

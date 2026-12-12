@@ -156,6 +156,7 @@ fn names(root: &mut Value) -> Vec<String> {
 
 #[test]
 fn gaussian_blur_on_the_world_layer_exports_what_the_viewer_shows() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut root = scene();
     let plain_export = render(&root, true).expect("the plain export draws");
     let plain_viewer = render(&root, false).expect("the plain viewer draws");
@@ -191,6 +192,7 @@ fn gaussian_blur_on_the_world_layer_exports_what_the_viewer_shows() {
 
 #[test]
 fn every_effect_that_reads_layer_bounds_exports_on_every_3d_layer_kind() {
+    let _gpu = pm_gpu::test_admission::acquire();
     // Each built-in effect the app offers whose shader reads `u_layerUV`.
     let offered: Vec<String> = pm_render::all_builtin_definitions()
         .definitions
@@ -234,6 +236,7 @@ fn every_effect_that_reads_layer_bounds_exports_on_every_3d_layer_kind() {
 
 #[test]
 fn without_the_studio_an_object_layer_effect_reads_the_projected_object() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut root = scene();
     // The rasterized pass draws objects, lights and the camera, not the
     // studio's world.

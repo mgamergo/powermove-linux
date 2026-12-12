@@ -1160,11 +1160,11 @@ fn _paths(_: &Path) {}
 /// Settings › Privacy › Share Anonymous Usage and Crash Reports.
 pub(crate) const SHARE_USAGE: &str = "shareUsageData";
 
-/// Whether Settings' value shares: never set (absent from a store that
-/// loaded) is Settings' default, on; anything but a boolean is off.
+/// Linux requires explicit opt-in. Older macOS profiles keep the shipped
+/// default. A malformed setting always fails closed.
 pub(crate) fn share_usage(value: Option<&Value>) -> bool {
     match value {
-        None => true,
+        None => cfg!(target_os = "macos"),
         Some(value) => value.as_bool() == Some(true),
     }
 }
@@ -1197,7 +1197,7 @@ mod share_usage_tests {
     /// key never set reads as Settings' default.
     #[test]
     fn share_usage_setting_decides_consent() {
-        assert!(super::share_usage(None));
+        assert_eq!(super::share_usage(None), cfg!(target_os = "macos"));
         assert!(super::share_usage(Some(&Value::Bool(true))));
         assert!(!super::share_usage(Some(&Value::Bool(false))));
         assert!(!super::share_usage(Some(

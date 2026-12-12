@@ -4,7 +4,9 @@
 //! sample suspends the main thread for one frame-pointer walk (no allocation
 //! while it is suspended).
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+#[cfg(target_os = "macos")]
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 pub const DEPTH: usize = 48;
@@ -14,6 +16,7 @@ static STACK_LOW: AtomicU64 = AtomicU64::new(0);
 static STACK_HIGH: AtomicU64 = AtomicU64::new(0);
 static BEAT: AtomicU64 = AtomicU64::new(0);
 static QUEUE_BEAT: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "macos")]
 static QUEUE_POSTED: AtomicBool = AtomicBool::new(false);
 
 fn clock() -> Instant {
@@ -52,6 +55,8 @@ pub fn install() {
         STACK_HIGH.store(top, Ordering::Relaxed);
         MAIN.store(libc::pthread_mach_thread_np(me), Ordering::Relaxed);
     }
+    #[cfg(target_os = "linux")]
+    MAIN.store(std::process::id(), Ordering::Relaxed);
     beat();
     QUEUE_BEAT.store(now_ms(), Ordering::Relaxed);
     #[cfg(target_os = "macos")]

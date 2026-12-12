@@ -2499,14 +2499,13 @@ impl Renderer {
         pre_tone: Option<&Target>,
     ) -> Result<Rendered, RenderError> {
         request.validate()?;
-        if let Some(pre_tone) = pre_tone {
-            if (pre_tone.width(), pre_tone.height(), pre_tone.format())
+        if let Some(pre_tone) = pre_tone
+            && (pre_tone.width(), pre_tone.height(), pre_tone.format())
                 != (target.width(), target.height(), target.format())
-            {
-                return Err(RenderError::Request(
-                    "the pre-tone target must match the render target's size and format".into(),
-                ));
-            }
+        {
+            return Err(RenderError::Request(
+                "the pre-tone target must match the render target's size and format".into(),
+            ));
         }
         // One look at each media file per frame (`media::StampFrame`).
         let _stamps = crate::media::StampFrame::begin();

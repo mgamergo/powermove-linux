@@ -1483,7 +1483,7 @@ impl SurfaceView {
             {
                 self.focus.entry(id).or_insert_with(|| cx.focus_handle());
             }
-            if !self.appkit
+            if (!self.appkit && !cfg!(target_os = "linux"))
                 || !matches!(
                     view.component,
                     Some(Component::NumberField | Component::TextField)
@@ -1640,9 +1640,13 @@ impl SurfaceView {
     /// The rows a pop-up offers: the host's list when it has one (what its
     /// menu shows when opened), else the published options.
     pub(crate) fn offered_rows(&self, id: Id) -> Option<Value> {
-        if let Some((_, source)) = self.row_sources.get(&id)
+        // Linux popups have no AppKit control to register a row provider.
+        // Resolve the same descriptor lazily when the menu opens.
+        let source = self.row_sources.get(&id).map(|(_, source)| source.clone())
+            .or_else(|| host_rows_source(self.publication.surface.node(id)?));
+        if let Some(source) = source
             && let Some(p) = self.natives.published.borrow().clone()
-            && let Some(rows) = crate::layer_commands::host_rows(&p, source)
+            && let Some(rows) = crate::layer_commands::host_rows(&p, &source)
         {
             return Some(Value::Array(rows));
         }
@@ -2050,12 +2054,18 @@ impl SurfaceView {
                 .to_owned();
             let (tx, rx) = async_channel::unbounded();
             field.update(cx, |f, _| {
+                #[cfg(target_os = "linux")]
+                f.set_paste_handler(std::rc::Rc::new(move |item| {
+                    crate::platform::agent_pasteboard(item)
+                        .is_some_and(|media| tx.try_send(media).is_ok())
+                }));
+                #[cfg(target_os = "macos")]
                 f.set_paste_handler(std::rc::Rc::new(move || {
                     let Some(media) = crate::platform::agent_pasteboard() else {
                         return false;
                     };
                     tx.try_send(media).is_ok()
-                }))
+                }));
             });
             let runtime = self.runtime.clone();
             cx.spawn(async move |this, cx| {
@@ -3323,7 +3333,7 @@ impl SurfaceView {
             {
                 self.send(id, "click", detail, cx);
             }
-            Some(Component::PopUpButton) if self.appkit => {
+            Some(Component::PopUpButton) if self.appkit || cfg!(target_os = "linux") => {
                 let options = self
                     .offered_rows(id)
                     .and_then(|rows| rows.as_array().cloned())
@@ -3332,7 +3342,7 @@ impl SurfaceView {
                 let owner = cx.entity().downgrade();
                 crate::v4_native::menu(window, &options.clone(), cx, move |index, cx| {
                     if let Some(index) = index
-                        && let Some(option) = options.get(index)
+                        && let Some(option) = crate::v4_native::menu_item(&options, index)
                     {
                         let value = option.get("v").unwrap_or(option).clone();
                         let _ = owner.update(cx, |v, cx| v.change(id, value, cx));
@@ -6075,6 +6085,10 @@ impl SurfaceView {
         if let Some(ax) = &node.ax {
             if let Some(role) = ax.role {
                 element = element.role(role);
+                #[cfg(target_os = "linux")]
+                if role == Role::Status {
+                    element = element.aria_live(accesskit::Live::Polite);
+                }
             }
             if let Some(label) = &ax.label {
                 element = element.aria_label(label.clone());
