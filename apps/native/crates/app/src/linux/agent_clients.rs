@@ -231,7 +231,7 @@ impl ProfileConsent {
     /// A later explicit Settings approval supersedes an earlier Cancel. The
     /// file replacement itself remains atomic; Cancel still uses record_once
     /// and never overwrites an existing approval.
-    fn record_explicit_add(&mut self, key: &str) -> pm_services::Result<Recorded> {
+    pub(crate) fn record_explicit_add(&mut self, key: &str) -> pm_services::Result<Recorded> {
         self.record(key, Answer::Added, true)
     }
 }

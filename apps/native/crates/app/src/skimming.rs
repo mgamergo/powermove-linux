@@ -4,9 +4,9 @@
 //! playhead stays where it is. Clicking moves the playhead to the skimmer;
 //! Space plays from it. View ▸ Skimming (⌥S) and Audio Skimming (⌥⇧S)
 //! turn them off; the choice is the person's, kept in the profile.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "linux-compile-shell")))]
 use crate::session::Controller;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "linux-compile-shell")))]
 use gpui::{App, Context};
 use std::path::{Path, PathBuf};
 
@@ -41,6 +41,10 @@ pub fn load(profile: &Path) -> Option<(bool, bool)> {
 pub(crate) fn save(profile: PathBuf, on: bool, audio: bool) {
     std::thread::spawn(move || save_now(&profile, on, audio));
 }
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+pub(crate) fn save(profile: PathBuf, on: bool, audio: bool) {
+    save_now(&profile, on, audio);
+}
 /// The write itself. Linux persists synchronously: two toggles in one
 /// gesture must land in the order they were made.
 #[cfg(target_os = "linux")]
@@ -66,7 +70,7 @@ fn save_now(profile: &Path, on: bool, audio: bool) {
     );
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "linux-compile-shell")))]
 impl Controller {
     /// Reads the saved choice off the main thread and applies it.
     pub fn load_skimming(&mut self, cx: &mut Context<Self>) {
@@ -134,13 +138,14 @@ impl Controller {
             // The surface calls back into this controller: after this update.
             cx.defer(move |cx| timeline.update(cx, |t, cx| t.skimming_changed(cx)));
         }
+        #[cfg(target_os = "macos")]
         crate::viewer2::update_skim_checks(self.skimming.on, self.skimming.audio);
         cx.notify();
     }
 }
 
 /// Whether `cx`'s controller has skimming on (the timeline's delegate asks).
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "linux-compile-shell")))]
 pub fn on(controller: &gpui::WeakEntity<Controller>, cx: &App) -> bool {
     controller.upgrade().is_some_and(|c| c.read(cx).skimming.on)
 }

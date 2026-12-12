@@ -2,16 +2,20 @@
 //! probing, byte retention and the kernel's reply all wait on a worker.
 use crate::seams::file_drop::{FileDrops, lease_as_media, system_file_drops};
 #[cfg(target_os = "macos")]
-use crate::{platform, session::Controller};
-#[cfg(target_os = "macos")]
+use crate::platform;
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "linux-compile-shell")
+))]
+use crate::session::Controller;
 use gpui::{App, Context};
 use pm_builtins::media_import::{ImportRequest, SvgPlacement};
+use pm_builtins::media_import::{ImportProgress, Outcome};
 #[cfg(target_os = "macos")]
-use pm_builtins::media_import::{ImportProgress, Outcome, extensions};
+use pm_builtins::media_import::extensions;
 #[cfg(target_os = "macos")]
 use serde_json::json;
 use std::{path::PathBuf, sync::Arc};
-#[cfg(target_os = "macos")]
 use std::sync::atomic::AtomicBool;
 
 pub(crate) fn lookup_received_drop(
@@ -34,12 +38,16 @@ pub(crate) struct ExtensionImport {
     pub file: u64,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "linux-compile-shell")
+))]
 impl Controller {
     /// File ▸ Import…, Project panel Import and Replace. `place` adds a layer
     /// per file at the playhead, as `PM.pickFiles` does. Import takes files
     /// and folders: a folder of numbered frames, or one numbered frame with
     /// its run beside it, is offered as an image sequence (`plan_import`).
+    #[cfg(target_os = "macos")]
     pub(crate) fn pick_media(
         &mut self,
         replace: Option<String>,
@@ -103,8 +111,120 @@ impl Controller {
         })
         .detach();
     }
+    /// Linux File ▸ Import… and Project panel Import/Replace. The portal
+    /// picker is asynchronous; sequence planning and media probing stay off
+    /// the main thread exactly as on the native controller path.
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    pub(crate) fn pick_media(
+        &mut self,
+        replace: Option<String>,
+        place: bool,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::platform::PlatformIo;
+        if self.session.is_none() {
+            self.message = "Open a project before importing media".into();
+            cx.notify();
+            return;
+        }
+        let owner = crate::seams::window::WindowRef::new(self.shell_window_id(cx));
+        let rx = crate::platform::linux::io(cx).pick(
+            &owner,
+            crate::platform::PickKind::Files {
+                extensions: vec![],
+                multiple: replace.is_none(),
+                folders: false,
+            },
+        );
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.recv().await else {
+                return;
+            };
+            if paths.is_empty() {
+                return;
+            }
+            if replace.is_none() {
+                let plan = cx
+                    .background_executor()
+                    .spawn(async move { plan_import(paths, false) })
+                    .await;
+                let _ = this.update(cx, |v, cx| {
+                    if v.session.is_none() {
+                        return;
+                    }
+                    let place_at = (place && v.places_imports()).then(|| v.time());
+                    let mut plan = plan;
+                    if place && place_at.is_none() {
+                        v.place_svg_files(&mut plan.files, cx);
+                    }
+                    v.bring(
+                        plan,
+                        place_at.map(|at| (at, None)),
+                        None,
+                        SvgPlacement::default(),
+                        cx,
+                    );
+                });
+            } else {
+                let _ = this.update(cx, |v, cx| {
+                    v.import(
+                        ImportRequest {
+                            paths,
+                            replace,
+                            place_at: None,
+                            ..Default::default()
+                        },
+                        cx,
+                    );
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Linux File ▸ Import Folder… and Project panel Import Folder.
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    pub(crate) fn pick_media_folder(&mut self, folder: Option<String>, cx: &mut Context<Self>) {
+        use crate::platform::PlatformIo;
+        if self.session.is_none() {
+            self.message = "Open a project before importing media".into();
+            cx.notify();
+            return;
+        }
+        let owner = crate::seams::window::WindowRef::new(self.shell_window_id(cx));
+        let rx = crate::platform::linux::io(cx).pick(
+            &owner,
+            crate::platform::PickKind::Files {
+                extensions: vec![],
+                multiple: false,
+                folders: true,
+            },
+        );
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.recv().await else {
+                return;
+            };
+            if paths.is_empty() {
+                return;
+            }
+            let _ = this.update(cx, |v, cx| {
+                v.import(
+                    ImportRequest {
+                        paths,
+                        folder,
+                        keep_folders: true,
+                        ..Default::default()
+                    },
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
     /// Layer ▸ Add 3D Layer ▸ Import 3D Model…: the open panel for models,
     /// then a 3D layer for each one once its asset lands (`add_3d`).
+    #[cfg(target_os = "macos")]
     pub(crate) fn pick_models(&mut self, cx: &mut Context<Self>) {
         if self.session.is_none() {
             self.message = "Open a project before importing a 3D model".into();
@@ -164,6 +284,7 @@ impl Controller {
         }
     }
     /// File ▸ Import Folder…, Project panel Import Folder.
+    #[cfg(target_os = "macos")]
     pub(crate) fn pick_media_folder(&mut self, folder: Option<String>, cx: &mut Context<Self>) {
         if self.session.is_none() {
             self.message = "Open a project before importing media".into();
@@ -195,12 +316,14 @@ impl Controller {
     /// Paste with media on the pasteboard (`pasteMedia`): files copied in
     /// Finder, or a copied picture such as a screenshot, become layers at the
     /// playhead, stored with the project as an import stores them.
+    #[cfg(target_os = "macos")]
     pub(crate) fn paste_media(&mut self, cx: &mut Context<Self>) -> bool {
         if let Some(svg) = platform::pasteboard_svg() {
             return self.paste_svg(svg, cx);
         }
         platform::pasteboard_media().is_some_and(|media| self.paste_pasted(media, cx))
     }
+    #[cfg(target_os = "macos")]
     fn paste_svg(&mut self, text: String, cx: &mut Context<Self>) -> bool {
         let Some(published) = self.published.as_ref() else {
             return false;
@@ -241,6 +364,7 @@ impl Controller {
         true
     }
 
+    #[cfg(target_os = "macos")]
     pub(crate) fn paste_pasted(
         &mut self,
         media: platform::PastedMedia,
@@ -917,6 +1041,7 @@ impl Controller {
     /// no layer, answering the realm with the new asset's id.
     /// `assets.importUrl`: main's media download (public HTTPS, five
     /// redirects, 512 MiB, type from the bytes) on a worker, then the import.
+    #[cfg(target_os = "macos")]
     pub(crate) fn download_for_extension(
         &mut self,
         answer: u64,
@@ -947,6 +1072,7 @@ impl Controller {
         })
         .detach();
     }
+    #[cfg(target_os = "macos")]
     pub(crate) fn import_for_extension(
         &mut self,
         answer: u64,
@@ -979,6 +1105,7 @@ impl Controller {
             .push_back((request, Some(ExtensionImport { answer, file })));
         self.next_import(cx);
     }
+    #[cfg(target_os = "macos")]
     fn answer_import(&self, import: &ExtensionImport, result: Result<&Outcome, &str>) {
         let value = match result {
             Ok(outcome) => match outcome.assets.first() {
@@ -994,6 +1121,9 @@ impl Controller {
             host.answer(import.answer, value);
         }
     }
+
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    fn answer_import(&self, _import: &ExtensionImport, _result: Result<&Outcome, &str>) {}
     /// Abandons queued batches; an extension waiting on one hears why.
     fn drop_imports(&mut self, reason: &str) {
         for (_, extension) in std::mem::take(&mut self.imports) {
@@ -1003,6 +1133,7 @@ impl Controller {
         }
     }
     /// `assets.pick`: the open panel, the chosen files held for the realm.
+    #[cfg(target_os = "macos")]
     pub(crate) fn pick_for_extension(
         &mut self,
         answer: u64,
@@ -1043,6 +1174,7 @@ impl Controller {
     }
     /// `PM.MediaStore.get`: the original file of a project asset, held like a
     /// picked file (read only when the extension reads it), or null.
+    #[cfg(target_os = "macos")]
     pub(crate) fn media_file_for_extension(
         &mut self,
         answer: u64,
@@ -1107,6 +1239,7 @@ impl Controller {
     /// The toolbar's task pill while this import runs (v1's TaskPill):
     /// files read of the total, the file, Cancel; "Done" a moment after it
     /// ends, then the pill hides unless the next import has taken it.
+    #[cfg(target_os = "macos")]
     fn show_import_task(
         &mut self,
         progress: ImportProgress,
@@ -1161,6 +1294,16 @@ impl Controller {
         })
         .detach();
     }
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    fn show_import_task(
+        &mut self,
+        _progress: ImportProgress,
+        _sequence: Option<Arc<std::sync::Mutex<String>>>,
+        _cancel: Arc<AtomicBool>,
+        _cx: &mut Context<Self>,
+    ) {
+    }
+
     fn next_import(&mut self, cx: &mut Context<Self>) {
         if self.importing.is_some() {
             return;

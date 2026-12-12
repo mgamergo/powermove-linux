@@ -1,24 +1,20 @@
 //! C11 Project-panel actions on Linux. Product decisions reuse the shared
 //! panel/importer planners; this file owns only Linux presentation and routing.
 
-use crate::media_sequence::{self, Answer, Choice};
+use crate::media_sequence::{self, Answer, Choice, composition_fps, sequence_blueprint};
 use crate::platform::PlatformIo;
 use crate::seams::alert::AlertHost;
 use crate::seams::file_drop::{FileDrops, lease_as_media, system_file_drops};
 use crate::seams::modal::ModalHost;
-use crate::seams::sheet::{
-    EditPolicy, SheetBlueprint, SheetButtonSpec, SheetEvent, SheetHost, SheetId, SheetNumberRow,
-    SheetRowNote, SheetRowSpec,
-};
+use crate::seams::sheet::{SheetEvent, SheetHost, SheetId};
+#[cfg(test)]
+use crate::seams::sheet::SheetRowSpec;
 use gpui::{AnyElement, Context, ObjectFit, div, img, prelude::*, px, rgb};
 use pm_builtins::media_import::ImportRequest;
-use pm_kernel::{Call, Caller, Published, Reply, Request, SelectionCall};
+use pm_kernel::{Call, Caller, Reply, Request, SelectionCall};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, atomic::AtomicBool};
-
-const SEQUENCE_TITLE: &str = "Import Image Sequence";
-const SEQUENCE_INTRO: &str = "Turn your numbered images into one clip.";
 
 pub(super) struct SequenceSheet {
     choice: Choice,
@@ -35,81 +31,6 @@ pub(super) struct ProjectPreview {
     name: String,
     kind: String,
     image: Option<PathBuf>,
-}
-
-fn sequence_blueprint(choice: &Choice, fps: &str) -> SheetBlueprint {
-    let warning = choice
-        .warning()
-        .map(|(title, text)| format!("{title}\n{text}"));
-    let mut rows = vec![
-        SheetRowSpec::Heading(crate::seams::sheet::SheetHeadingRow {
-            title: format!("{}\n{}", choice.count(), choice.files()),
-        }),
-        SheetRowSpec::Number(SheetNumberRow {
-            id: "fps".into(),
-            label: "Frame rate".into(),
-            value: fps.into(),
-            unit: "fps".into(),
-            enabled: true,
-            edit: EditPolicy::CONTINUOUS,
-            note: Some(SheetRowNote {
-                text: choice.duration(fps),
-                reserve: Some("000.000 s".into()),
-                kind: crate::seams::sheet::SheetNoteKind::Muted,
-            }),
-        }),
-    ];
-    if warning.is_some() {
-        rows.push(SheetRowSpec::Button(SheetButtonSpec::action(
-            "reimport",
-            "Reimport…",
-            false,
-            false,
-        )));
-    }
-    if !choice.required {
-        rows.push(SheetRowSpec::Button(SheetButtonSpec::action(
-            "individual",
-            "Individual Images",
-            false,
-            false,
-        )));
-    }
-    rows.push(SheetRowSpec::Button(SheetButtonSpec::action(
-        "cancel", "Cancel", false, true,
-    )));
-    rows.push(SheetRowSpec::Button(SheetButtonSpec::action(
-        "import", "Import", true, false,
-    )));
-    let footer = if choice.required {
-        vec!["cancel".into(), "import".into()]
-    } else {
-        vec!["individual".into(), "cancel".into(), "import".into()]
-    };
-    SheetBlueprint {
-        title: SEQUENCE_TITLE.into(),
-        line: Some(SEQUENCE_INTRO.into()),
-        warning,
-        wide: false,
-        rows,
-        footer,
-        footer_leading: choice.warning().is_some().then(|| "reimport".into()),
-        sheet_keys: true,
-    }
-}
-
-fn composition_fps(published: Option<&Arc<Published>>) -> f64 {
-    published
-        .and_then(|p| {
-            let root = p.snapshot.root()?;
-            let open = p.snapshot.open_comp();
-            let comp = pm_kernel::model::comp_node(root, open.as_deref()).unwrap_or(root);
-            comp.get("fps")
-                .or_else(|| root.get("fps"))
-                .and_then(|n| n.to_value().as_f64())
-        })
-        .and_then(|fps| Choice::fps(&fps.to_string()))
-        .unwrap_or(30.)
 }
 
 pub(crate) fn import_requests_for_plan(
@@ -842,7 +763,7 @@ mod tests {
         }
         let choice = Choice::new(frames, false);
         let sheet = sequence_blueprint(&choice, "30");
-        assert_eq!(sheet.title, SEQUENCE_TITLE);
+        assert_eq!(sheet.title, "Import Image Sequence");
         assert_eq!(sheet.footer, ["individual", "cancel", "import"]);
         assert!(sheet.rows.iter().any(|row| matches!(
             row,

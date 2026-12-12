@@ -1,12 +1,12 @@
-//! Internal Linux compile shell (non-shipping).
+//! Linux real-controller compile closure.
 //!
-//! This harness is deliberately not a second editor and never delegates to
-//! `linux::Editor`. It is the smallest controller-accessor boundary the
-//! converged desktop modules compile against: named commands in, status/panel
-//! data out. The modules in [`inventory`] are portable code or explicitly marked
-//! non-shipping state shells compiled by the `linux-compile-shell` feature as
-//! compile evidence, never a second product shell or shipping UI. The real
-//! `session::Controller` type-checks and links inside this internal target.
+//! This is not a second editor and never delegates to `linux::Editor`: the
+//! converged desktop modules compile against the real `session::Controller`
+//! boundary. `linux-compile-shell` remains the feature/cfg name for that
+//! closure, but on Linux it is now a default shipping feature rather than a
+//! non-shipping harness. The modules in [`inventory`] are portable product
+//! code or explicitly capability-gated state shells compiled into that
+//! controller path.
 
 use gpui::{AnyElement, App, Window};
 use pm_shell::{Command, integration::Integration, layout::Rect};
@@ -21,10 +21,12 @@ pub fn inventory() -> &'static [&'static str] {
         "after_open",
         "agent_commands",
         "alert",
+        "compile_agent_ops",
         "builtins",
         "cloud_media",
         "colour",
         "command_matrix",
+        "composition_sheet",
         "entry",
         "export_coordinator",
         "extensions",
@@ -32,6 +34,7 @@ pub fn inventory() -> &'static [&'static str] {
         "frame_facts",
         "generated_panel",
         "ghost",
+        "interpret_sheet",
         "lifecycle",
         "linked_sync",
         "media",
@@ -130,6 +133,7 @@ pub fn real_controller_linkage() -> bool {
         std::path::PathBuf,
         Option<std::path::PathBuf>,
         std::sync::Arc<crate::mcp::Host>,
+        Option<pm_engine_service::linux_audio::Audio>,
         Rc<RefCell<pm_shell::Host>>,
         &mut gpui::Context<Controller>,
     ) -> Controller = Controller::new;
@@ -178,7 +182,6 @@ pub fn remaining_prefix_boundaries() -> &'static [&'static str] {
         "extensions execution: capability-gated refusal; inert project records and consent metadata are preserved but extension install/execution remains a pending product decision outside this closure",
         "store network browsing/install/publishing: store window state compiles and the page truthfully reports unavailable while store enablement remains a pending product decision",
         "first-run account/cloud steps: the non-account flow is driven and presented; sign-in, cloud and download steps truthfully report unavailable pending product decisions",
-        "second-instance launch forwarding: the compile closure proves real multi-window handoff, while the shipping instance forwarder in linux/entry.rs remains M4-owned legacy routing",
         "studio panes/native window lifecycle: platform-native objects remain outside Linux (M10)",
     ]
 }
@@ -788,6 +791,7 @@ mod tests {
                             profile.clone(),
                             None,
                             mcp.clone(),
+                            None,
                             host,
                             cx,
                         )
@@ -803,7 +807,14 @@ mod tests {
         });
         cx.run_until_parked();
         cx.update(|cx| {
-            crate::entry::register(entity_slot.borrow().as_ref().unwrap(), window.into(), cx);
+            let entity = entity_slot.borrow().as_ref().unwrap().clone();
+            let window: gpui::AnyWindowHandle = window.into();
+            crate::entry::register(&entity, window, cx);
+            crate::alert::register_host(
+                window.window_id().as_u64(),
+                entity.entity_id().as_u64(),
+                entity.read(cx).compile_alert_host.clone(),
+            );
         });
         RealControllerFixture {
             entity: entity_slot.borrow().clone().unwrap(),
@@ -1648,7 +1659,40 @@ mod tests {
     }
 
     #[gpui::test]
-    fn compile_open_refuses_recovery_without_replaying_it(cx: &mut TestAppContext) {
+    fn the_alert_compatibility_path_presents_a_real_linux_alert(cx: &mut TestAppContext) {
+        use crate::alert::{Alert, Button};
+        use crate::seams::alert::AlertHost as _;
+        let fixture = real_controller_fixture(cx);
+        let rx = cx.update(|cx| {
+            let window = fixture.entity.read(cx).host.borrow().window_handle();
+            Alert::new(
+                "Delete media?",
+                "This cannot be undone.",
+                vec![
+                    Button::new("Cancel", false).cancel(),
+                    Button::new("Delete", true).destructive(),
+                ],
+            )
+            .sheet(&window, cx)
+        });
+        assert!(rx.try_recv().is_err());
+        let owner_id = cx.update(|cx| fixture.entity.entity_id().as_u64());
+        fixture.entity.update(cx, |controller, cx| {
+            let owner = crate::seams::window::WindowRef::new(owner_id);
+            assert!(
+                controller
+                    .compile_alert_host
+                    .borrow_mut()
+                    .press_button(&owner, 1, cx),
+                "the compatibility alert did not reach the Linux host"
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(rx.try_recv(), Ok(Some(true)));
+    }
+
+    #[gpui::test]
+    fn the_shipping_open_path_recovers_after_the_alert_answer(cx: &mut TestAppContext) {
         use pm_kernel::{Call, Caller, CompCommand, Request};
         let fixture = real_controller_fixture(cx);
         let path = fixture.profile.join("recovery-fixture.pmv");
@@ -1698,18 +1742,388 @@ mod tests {
             controller.session = None;
             controller.published = None;
         });
-        let outcome = fixture.entity.update(cx, |controller, cx| {
-            controller.compile_open(
-                "compile-shell-recovery",
+
+        fixture.entity.update(cx, |controller, cx| {
+            controller.compile_open_in_window(
+                "compile-shell-recovery".into(),
                 pm_kernel::session::SessionSource::File(path.clone()),
                 cx,
-            )
+            );
+        });
+        let mut asked = false;
+        for _ in 0..120 {
+            cx.run_until_parked();
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(10));
+            asked = cx.update(|cx| fixture.entity.read(cx).recovery_pending);
+            if asked {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(asked, "the recovery question did not reach the controller");
+
+        let owner_id = cx.update(|cx| fixture.entity.entity_id().as_u64());
+        fixture.entity.update(cx, |controller, cx| {
+            let owner = crate::seams::window::WindowRef::new(owner_id);
+            assert!(
+                controller
+                    .compile_alert_host
+                    .borrow_mut()
+                    .press_button(&owner, 0, cx),
+                "the recovery alert had no Recover button"
+            );
+        });
+        settle_kernel_events(&fixture, cx);
+        let mut opened = false;
+        for _ in 0..120 {
+            cx.run_until_parked();
+            opened = cx.update(|cx| {
+                let controller = fixture.entity.read(cx);
+                controller.session.is_some() && !controller.opening && !controller.recovery_pending
+            });
+            if opened {
+                break;
+            }
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(10));
+        }
+        assert!(opened, "Recover did not finish opening the project");
+        let width = cx.update(|cx| {
+            fixture
+                .entity
+                .read(cx)
+                .published
+                .as_ref()
+                .and_then(|published| {
+                    let root = published.snapshot.root()?;
+                    pm_kernel::model::comp_node(root, Some(&published.snapshot.render_comp()))
+                        .and_then(|comp| comp.get("w"))
+                        .and_then(crate::node_number)
+                })
+        });
+        assert_eq!(width, Some(640.));
+    }
+
+    #[gpui::test]
+    fn composition_settings_sheet_writes_through_the_shared_dialog_model(cx: &mut TestAppContext) {
+        use crate::seams::sheet::SheetHost as _;
+        let fixture = open_transport_fixture(cx, "compile-shell-composition-settings");
+        let project = cx.update(|cx| fixture.entity.read(cx).session.clone().unwrap().project);
+        fixture.entity.update(cx, |controller, cx| {
+            controller.composition_sheet(true, None, cx);
+            assert!(controller.composition_sheet.is_some());
+            let sheet = controller.composition_sheet.as_ref().unwrap().sheet;
+            controller
+                .compile_sheet_host
+                .borrow_mut()
+                .set_text(sheet, "size.0", "640");
+            assert!(
+                controller.composition_action(
+                    &crate::seams::sheet::SheetEvent::Action("apply".into()),
+                    cx,
+                )
+            );
+            assert!(controller.composition_sheet.is_none());
+        });
+        fixture.kernel.sync().wait().unwrap();
+        for _ in 0..20 {
+            cx.run_until_parked();
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(10));
+        }
+        let width = fixture.kernel.published(&project).and_then(|published| {
+            let root = published.snapshot.root()?;
+            pm_kernel::model::comp_node(root, Some(&published.snapshot.render_comp()))
+                .and_then(|comp| comp.get("w"))
+                .and_then(crate::node_number)
+        });
+        assert_eq!(width, Some(640.));
+    }
+
+    #[gpui::test]
+    fn precompose_command_presents_sheet_and_cancel_writes_nothing(cx: &mut TestAppContext) {
+        use crate::seams::modal::ModalHost as _;
+        use crate::seams::sheet::SheetEvent;
+        let fixture = open_transport_fixture(cx, "compile-shell-precompose");
+        let project = cx.update(|cx| fixture.entity.read(cx).session.clone().unwrap().project);
+        make_dirty_with_solid(&fixture, cx);
+        let revision = cx.update(|cx| {
+            fixture
+                .entity
+                .read(cx)
+                .published
+                .as_ref()
+                .unwrap()
+                .revision()
+        });
+        assert!(send_integration(&fixture, cx, "precompose", vec![]));
+        cx.run_until_parked();
+        fixture.entity.update(cx, |controller, cx| {
+            assert!(controller.precompose_sheet.is_some());
+            assert!(
+                controller
+                    .compile_sheet_host
+                    .borrow()
+                    .modal()
+                    .active(&crate::seams::window::WindowRef::new(
+                        controller.shell_window_id(cx)
+                    ))
+                    .is_some()
+            );
+            assert!(controller.precompose_action(&SheetEvent::Cancelled, cx));
+            assert!(controller.precompose_sheet.is_none());
+            assert!(
+                controller
+                    .compile_sheet_host
+                    .borrow()
+                    .modal()
+                    .active(&crate::seams::window::WindowRef::new(
+                        controller.shell_window_id(cx)
+                    ))
+                    .is_none()
+            );
         });
         assert_eq!(
-            outcome.err().as_deref(),
-            Some("recovery requires a product shell decision")
+            fixture.kernel.published(&project).unwrap().revision(),
+            revision,
+            "cancel writes no precompose"
         );
-        assert!(cx.update(|cx| fixture.entity.read(cx).session.is_none()));
+    }
+
+    #[gpui::test]
+    fn copy_and_paste_layers_use_the_compile_clipboard(cx: &mut TestAppContext) {
+        // Clipboard availability probing and kernel publication wake GPUI from
+        // real platform threads; this integration test opts into that I/O.
+        cx.executor().allow_parking();
+        let fixture = open_transport_fixture(cx, "compile-shell-clipboard");
+        let source = make_dirty_with_solid(&fixture, cx);
+        let before = project_layers(&fixture, cx).len();
+        assert!(send_integration(&fixture, cx, "copyLayers", vec![]));
+        assert!(send_integration(&fixture, cx, "pasteLayers", vec![]));
+        wait_for_controller(
+            &fixture,
+            cx,
+            "the copied layer never pasted",
+            |controller| {
+                controller.published.as_ref().is_some_and(|published| {
+                    published.snapshot.layers(None).len() == before + 1
+                        && published
+                            .selection
+                            .layers()
+                            .first()
+                            .is_some_and(|id| id != &source)
+                })
+            },
+        );
+    }
+
+    #[gpui::test]
+    fn return_edits_a_selected_text_layer_in_the_compile_shell(cx: &mut TestAppContext) {
+        // The kernel and the hidden canvas input wake GPUI from real platform
+        // threads; this test explicitly opts into that non-deterministic I/O.
+        cx.executor().allow_parking();
+        let fixture = open_transport_fixture(cx, "compile-shell-text-edit");
+        assert!(send_integration(&fixture, cx, "newText", vec![]));
+        wait_for_controller(
+            &fixture,
+            cx,
+            "the new text layer never published",
+            |controller| {
+                controller.published.as_ref().is_some_and(|published| {
+                    published
+                        .snapshot
+                        .layers(None)
+                        .iter()
+                        .any(|layer| layer.kind == "text")
+                })
+            },
+        );
+        let text = project_layers(&fixture, cx)
+            .into_iter()
+            .find(|layer| layer.kind == "text")
+            .expect("text layer");
+        wait_for_controller(
+            &fixture,
+            cx,
+            "the new text layer was never selected",
+            |controller| {
+                controller
+                    .published
+                    .as_ref()
+                    .is_some_and(|published| published.selection.layers().contains(&text.id))
+            },
+        );
+        assert!(send_integration(&fixture, cx, "text.editSelected", vec![]));
+        let mut editing = false;
+        for _ in 0..100 {
+            cx.run_until_parked();
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(10));
+            editing = cx.update(|cx| {
+                fixture
+                    .entity
+                    .read(cx)
+                    .builtins
+                    .gizmos
+                    .as_ref()
+                    .is_some_and(|gizmos| gizmos.read(cx).text_input_value_for_test().is_some())
+            });
+            if editing {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            editing,
+            "the compile-shell gizmo host never created a text input"
+        );
+    }
+
+    #[gpui::test]
+    fn project_panel_effects_open_composition_ui_and_refuse_stale_stamps(cx: &mut TestAppContext) {
+        use crate::seams::modal::ModalHost as _;
+        use crate::seams::sheet::{SheetEvent, SheetHost as _};
+        let fixture = open_transport_fixture(cx, "compile-shell-project-effects");
+        fixture.entity.update(cx, |controller, cx| {
+            let published = controller
+                .published
+                .clone()
+                .expect("fixture project published");
+            let owner = pm_panel_media::Stamp {
+                project: published.project.clone(),
+                document: published.snapshot.doc_id,
+                revision: published.revision(),
+            };
+            let request = pm_panel_media::HostRequest {
+                owner: owner.clone(),
+                effect: pm_panel_media::Effect::NewComposition,
+            };
+            let value = serde_json::to_value(request).unwrap();
+            controller
+                .project_panel_effect(&value, cx)
+                .expect("current project effect is accepted");
+            assert!(controller.composition_sheet.is_some());
+            let sheet = controller.composition_sheet.as_ref().unwrap().sheet;
+            assert!(controller.composition_action(&SheetEvent::Cancelled, cx));
+            assert!(controller.composition_sheet.is_none());
+            assert!(
+                controller
+                    .compile_sheet_host
+                    .borrow()
+                    .modal()
+                    .active(&crate::seams::window::WindowRef::new(
+                        controller.shell_window_id(cx)
+                    ))
+                    .is_none()
+            );
+
+            let stale = pm_panel_media::HostRequest {
+                owner: pm_panel_media::Stamp {
+                    revision: owner.revision + 1,
+                    ..owner
+                },
+                effect: pm_panel_media::Effect::NewComposition,
+            };
+            let value = serde_json::to_value(stale).unwrap();
+            assert_eq!(
+                controller.project_panel_effect(&value, cx),
+                Err("Project panel action belongs to an earlier publication".into())
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn settings_command_presents_and_closes_the_linux_settings_sheet(cx: &mut TestAppContext) {
+        let fixture = real_controller_fixture(cx);
+        assert!(send_integration(&fixture, cx, "settings", vec![]));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(fixture.entity.read(cx).settings_sheet_open());
+            assert!(fixture.integration.modal_active(cx));
+        });
+        assert!(send_integration(&fixture, cx, "settings", vec![]));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(!fixture.entity.read(cx).settings_sheet_open());
+            assert!(!fixture.integration.modal_active(cx));
+        });
+    }
+
+    #[gpui::test]
+    fn skimming_commands_toggle_and_persist_the_linux_choice(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "compile-shell-skimming");
+        assert!(cx.update(|cx| fixture.entity.read(cx).skimming.on));
+        assert!(send_integration(&fixture, cx, "toggleSkimming", vec![]));
+        cx.run_until_parked();
+        cx.update(|cx| assert!(!fixture.entity.read(cx).skimming.on));
+        let saved: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(fixture.profile.join("Viewer").join("skimming.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved["skimming"], false);
+        assert!(send_integration(
+            &fixture,
+            cx,
+            "toggleAudioSkimming",
+            vec![]
+        ));
+        cx.run_until_parked();
+        let saved: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(fixture.profile.join("Viewer").join("skimming.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved["audioSkimming"], false);
+    }
+
+    #[gpui::test]
+    fn provider_key_command_opens_the_secure_linux_prompt(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "compile-shell-provider-key");
+        fixture.entity.update(cx, |controller, cx| {
+            controller
+                .ensure_builtins_runtime(cx)
+                .expect("the controller starts its panel runtime");
+        });
+        let before = cx.update(|cx| cx.windows().len());
+        let accepted = fixture
+            .window
+            .update(cx, |_, window, cx| {
+                fixture.integration.command(
+                    &Command {
+                        name: "providerKey.openai".into(),
+                        args: vec![],
+                        token: None,
+                    },
+                    window,
+                    cx,
+                )
+            })
+            .unwrap();
+        assert!(accepted);
+        cx.run_until_parked();
+        let (after, prompt_windows) = cx.update(|cx| {
+            let windows = cx.windows();
+            (
+                windows.len(),
+                windows
+                    .iter()
+                    .filter(|window| window.root_entity_type_name().contains("KeyPrompt"))
+                    .count(),
+            )
+        });
+        assert_eq!(after, before + 1);
+        assert_eq!(prompt_windows, 1);
+    }
+
+    #[gpui::test]
+    fn the_builtins_runtime_receives_the_linux_agent_environment(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "compile-shell-agent-environment");
+        fixture.entity.update(cx, |controller, cx| {
+            let runtime = controller
+                .ensure_builtins_runtime(cx)
+                .expect("the controller starts its panel runtime");
+            assert!(runtime.agent_accounts().is_some());
+        });
     }
 
     fn open_transport_fixture(cx: &mut TestAppContext, name: &str) -> RealControllerFixture {
@@ -2212,14 +2626,21 @@ mod tests {
             );
             assert!(controller.builtins.export_modal.is_some());
         });
-        let first_runtime = cx.update(|cx| {
-            fixture
-                .entity
-                .read(cx)
-                .builtins
-                .runtime
-                .clone()
-                .expect("the first project did not mount its builtins runtime")
+        let (first_runtime, first_views) = cx.update(|cx| {
+            let controller = fixture.entity.read(cx);
+            (
+                controller
+                    .builtins
+                    .runtime
+                    .clone()
+                    .expect("the first project did not mount its builtins runtime"),
+                controller
+                    .builtins
+                    .views
+                    .values()
+                    .map(|view| view.entity_id())
+                    .collect::<std::collections::BTreeSet<_>>(),
+            )
         });
         fixture.entity.update(cx, |controller, cx| {
             controller.replace_project(crate::entry::Pending::File(second_path.clone()), cx);
@@ -2262,10 +2683,19 @@ mod tests {
             if let Some(runtime) = &controller.builtins.runtime {
                 assert!(!std::sync::Arc::ptr_eq(&first_runtime, runtime));
             }
-            assert!(controller.builtins.views.is_empty());
+            assert!(
+                controller
+                    .builtins
+                    .views
+                    .values()
+                    .all(|view| !first_views.contains(&view.entity_id())),
+                "replacement retained a project panel view"
+            );
             assert!(controller.builtins.export_modal.is_none());
         });
-        fixture.entity.update(cx, |controller, cx| controller.update_builtins(cx));
+        fixture
+            .entity
+            .update(cx, |controller, cx| controller.update_builtins(cx));
         cx.update(|cx| {
             let replacement_runtime = fixture
                 .entity
@@ -2274,7 +2704,10 @@ mod tests {
                 .runtime
                 .clone()
                 .expect("the replacement project did not rebuild its builtins runtime");
-            assert!(!std::sync::Arc::ptr_eq(&first_runtime, &replacement_runtime));
+            assert!(!std::sync::Arc::ptr_eq(
+                &first_runtime,
+                &replacement_runtime
+            ));
         });
     }
 
@@ -2290,6 +2723,10 @@ mod tests {
         cx.run_until_parked();
         let before = cx.update(|cx| fixture.entity.read(cx).builtins.publications);
         fixture.entity.update(cx, |controller, cx| {
+            // An unchanged fact set truthfully needs no new panel publication;
+            // move the playhead so this test proves the drain rather than a
+            // mount-timing accident.
+            controller.seek(1.25);
             controller.update_builtins(cx);
         });
         let mut after = before;
@@ -2306,6 +2743,26 @@ mod tests {
         assert!(
             after > before,
             "publications remained queued after the initial builtin mount"
+        );
+    }
+
+    #[gpui::test]
+    fn project_open_settles_after_initial_panels_mount(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "compile-shell-settles");
+        let mut settled = false;
+        for _ in 0..250 {
+            cx.run_until_parked();
+            settled = cx.update(|cx| fixture.entity.read(cx).settling.is_none());
+            if settled {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            settled,
+            "the project open never settled after its initial panels mounted"
         );
     }
 
@@ -3668,5 +4125,26 @@ status("done", 1.0, destination)
                 .count()
         });
         assert!(open_sessions >= 2, "handoff did not open its project");
+    }
+
+    #[gpui::test]
+    fn a_forwarded_launch_reuses_its_open_project_window(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "forwarded-instance");
+        let path = fixture.profile.join("forwarded-instance.pmv");
+        cx.run_until_parked();
+        let before = cx.update(|cx| cx.windows().len());
+        cx.update(|cx| {
+            crate::entry::route_forwarded_now(
+                crate::linux::instance::Request {
+                    path: Some(path),
+                    activation_token: None,
+                    deadline_ms: u64::MAX,
+                },
+                cx,
+            )
+            .unwrap();
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.windows().len()), before);
     }
 }

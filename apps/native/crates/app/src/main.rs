@@ -87,6 +87,12 @@ mod agent_speech;
 #[path = "linux_compile/alert.rs"]
 mod alert;
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[path = "linux_compile/agents.rs"]
+mod compile_agents;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[path = "linux/key_prompt.rs"]
+mod compile_key_prompt;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
 mod appearance;
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
 #[path = "builtins_linux.rs"]
@@ -100,6 +106,33 @@ mod cloud_media;
 mod colour;
 #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
 mod compile_shell;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[path = "linux_compile/composition_sheet.rs"]
+mod composition_sheet;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[path = "linux_compile/agent_ops.rs"]
+mod compile_agent_ops;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[path = "linux_compile/interpret_sheet.rs"]
+mod interpret_sheet;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[path = "linux_compile/clipboard.rs"]
+mod compile_clipboard;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[path = "linux_compile/canvas_text.rs"]
+mod compile_canvas_text;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[path = "linux_compile/editing_sheets.rs"]
+mod editing_sheets;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[path = "linux_compile/application_panels.rs"]
+mod application_panels;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[path = "linux_compile/agent_clients.rs"]
+mod compile_agent_clients;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+#[path = "linux_compile/settings.rs"]
+mod compile_settings;
 #[cfg(target_os = "linux")]
 mod diag;
 #[cfg(target_os = "linux")]
@@ -245,6 +278,11 @@ mod surfaces;
 #[cfg(target_os = "linux")]
 fn main() -> anyhow::Result<()> {
     #[cfg(feature = "linux-compile-shell")]
-    std::hint::black_box(compile_shell::real_controller_linkage());
-    linux::entry::run()
+    {
+        entry::run()
+    }
+    #[cfg(not(feature = "linux-compile-shell"))]
+    {
+        linux::entry::run()
+    }
 }

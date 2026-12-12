@@ -186,16 +186,10 @@ impl Controller {
                         controller.close_pending = true;
                         controller.close_after_answer(session, intent, true, Some(handle), cx);
                     }
-                    Some(0) => match controller.compile_save() {
-                        Ok(()) => {
-                            controller.close_pending = true;
-                            controller.close_after_answer(session, intent, false, Some(handle), cx);
-                        }
-                        Err(error) => {
-                            controller.message = error;
-                            controller.cancel_close(cx);
-                        }
-                    },
+                    Some(0) => {
+                        controller.close_after_save = Some(intent);
+                        controller.save(None, cx);
+                    }
                     _ => {
                         controller.message = "Close cancelled".into();
                         controller.cancel_close(cx);
