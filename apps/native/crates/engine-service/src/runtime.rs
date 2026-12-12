@@ -2383,6 +2383,14 @@ pub mod linux_adapter {
             );
             let mut state = self.inner.state.lock().unwrap();
             ensure!(!state.retired, "viewer runtime is retired");
+            // An attached surface presents through GPUI's 8-bit sRGB
+            // swapchain: BT.2100-encoded pixels there are wrong output, not
+            // HDR. Offscreen runtimes keep the seam for capture and tests
+            // until a presenter can label the signal.
+            ensure!(
+                state.surface.is_none() || matches!(mastering, crate::color::Mastering::LinearP3),
+                "encoded HDR mastering needs a presenter the attached Linux surface is not"
+            );
             state.mastering = mastering;
             Inner::bump(&mut state);
             drop(state);
@@ -3687,6 +3695,39 @@ pub mod linux_adapter {
                 scope_draw(&runtime).mastering,
                 crate::color::Mastering::LinearP3
             );
+            // See the teardown note in the caller-driven frame test.
+            std::thread::sleep(Duration::from_secs(2));
+        }
+
+        #[test]
+        fn linux_attached_surfaces_refuse_encoded_mastering() {
+            let host = host();
+            let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
+            let mut attached = request(hdr_solid_snapshot());
+            attached.surface = Some(Arc::new(NullViewerSurface));
+            let (_id, runtime) = host.open(attached, &feed).unwrap();
+
+            assert!(
+                runtime
+                    .output_mastering(crate::color::Mastering::Pq {
+                        source_peak: 1000.,
+                        target_peak: 1000.,
+                    })
+                    .is_err(),
+                "GPUI's 8-bit sRGB swapchain cannot carry BT.2100-encoded pixels"
+            );
+            assert!(
+                runtime
+                    .output_mastering(crate::color::Mastering::Hlg {
+                        source_peak: 1000.,
+                        target_peak: 1000.,
+                    })
+                    .is_err(),
+                "the same refusal covers HLG mastering"
+            );
+            runtime
+                .output_mastering(crate::color::Mastering::LinearP3)
+                .unwrap();
             // See the teardown note in the caller-driven frame test.
             std::thread::sleep(Duration::from_secs(2));
         }
