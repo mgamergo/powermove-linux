@@ -655,6 +655,15 @@ describe("markdown images", () => {
     ]);
   });
 
+  test("decodes local preview paths once and preserves web addresses", () => {
+    expect(markdown(
+      "![Still](/My%20Exports/Frame%20%2520.png)\n\n![Web](https://example.test/Frame%201.png)",
+    )).toEqual([
+      { kind: "image", alt: "Still", path: "/My Exports/Frame %20.png", remote: false },
+      { kind: "image", alt: "Web", path: "https://example.test/Frame%201.png", remote: true },
+    ]);
+  });
+
   test("inline strips raw markdown image syntax inside list items", () => {
     const blocks = markdown(
       "- ![Resolve shot](/Users/chike/Library/Application Support/shot.png)",

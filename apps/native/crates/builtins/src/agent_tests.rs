@@ -2170,7 +2170,11 @@ fn media_a_reply_names_gets_a_card_that_opens_only_that_file() {
     let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
     panel.connected(Provider::Chatgpt);
     // The fake provider answers "Saw: <last line>".
-    panel.send("![Before](/tmp/before.png) and https://example.com/a.png and /tmp/take.wav");
+    panel.send(
+        "![Before](/Movies/before.png) and https://example.com/a.png and /tmp/take.wav \
+         [First](/My%20Exports/01%20-%20First.mp4) [Second](/My%20Exports/02%20-%20Second.mp4) \
+         [Third](/My%20Exports/03%20-%20Third.mp4)",
+    );
     panel.wait(idle);
     let text = panel.text();
     assert!(
@@ -2205,7 +2209,7 @@ fn media_a_reply_names_gets_a_card_that_opens_only_that_file() {
         .expect("open request");
     assert_eq!(
         request.input,
-        json!({"path":"/tmp/before.png","remote":false,"reveal":false})
+        json!({"path":"/Movies/before.png","remote":false,"reveal":false})
     );
     let requests = open(&mut panel, "-media-1-reveal");
     assert_eq!(
@@ -2216,6 +2220,23 @@ fn media_a_reply_names_gets_a_card_that_opens_only_that_file() {
             .input,
         json!({"path":"/tmp/take.wav","remote":false,"reveal":true})
     );
+    for (index, name) in ["01 - First.mp4", "02 - Second.mp4", "03 - Third.mp4"]
+        .iter()
+        .enumerate()
+    {
+        assert!(text.contains(name), "{text}");
+        for (suffix, reveal) in [("", false), ("-reveal", true)] {
+            let requests = open(&mut panel, &format!("-media-{}{suffix}", index + 2));
+            let request = requests
+                .iter()
+                .find(|r| r.operation == "agent.media")
+                .unwrap();
+            assert_eq!(
+                request.input,
+                json!({"path":format!("/My Exports/{name}"),"remote":false,"reveal":reveal})
+            );
+        }
+    }
     // Only a file a reply names: anything else is refused, nothing opens.
     let refused = {
         let backend = panel
