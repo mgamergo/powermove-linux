@@ -339,7 +339,8 @@ impl Render for TextField {
             .w_full()
             .filter(filters)
             .opacity(alpha)
+            .when(self.unit.is_some(), |row| row.flex().items_center())
             .child(self.inner.clone())
-            .children(self.unit.clone().map(|unit| div().child(unit)))
+            .children(self.unit.clone().map(|unit| div().flex_none().child(unit)))
     }
 }

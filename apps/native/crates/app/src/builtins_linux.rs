@@ -793,6 +793,7 @@ impl Controller {
                 project.clone(),
                 tokens.clone(),
                 delegate,
+                self.builtins.natives.outline.clone(),
                 Default::default(),
                 cx,
             )

@@ -7,7 +7,7 @@ mod audio;
 #[cfg(target_os = "linux")]
 use crate::linux::panel_view::PanelDrag;
 #[cfg(target_os = "linux")]
-use crate::v4_view::TimelineOutline;
+use crate::v4_view::{Outline, TimelineOutline};
 #[cfg(target_os = "macos")]
 use crate::v4_view::{Outline, PanelDrag, TimelineOutline};
 use gpui::{prelude::*, *};
@@ -512,7 +512,6 @@ pub struct TimelineSurface {
     project: String,
     tokens: Tokens,
     delegate: Rc<dyn Delegate>,
-    #[cfg(target_os = "macos")]
     outline: Rc<Outline>,
     client: Option<TimelineClient>,
     queue: VecDeque<Job>,
@@ -693,7 +692,7 @@ impl TimelineSurface {
         project: String,
         tokens: Tokens,
         delegate: Rc<dyn Delegate>,
-        #[cfg(target_os = "macos")] outline: Rc<Outline>,
+        outline: Rc<Outline>,
         offline: BTreeSet<String>,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -722,7 +721,6 @@ impl TimelineSurface {
             project: project.clone(),
             tokens: tokens.clone(),
             delegate,
-            #[cfg(target_os = "macos")]
             outline,
             client: None,
             queue: VecDeque::new(),
@@ -2205,7 +2203,6 @@ impl TimelineSurface {
     /// Keep a project timeline usable while its richer outline mounts, or if
     /// that worker was retired. The names use the very same scene as the bars.
     fn fallback_outline(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        #[cfg(target_os = "macos")]
         if self.outline.has_view() {
             return None;
         }
