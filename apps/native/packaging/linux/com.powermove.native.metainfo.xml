@@ -20,8 +20,8 @@
   </categories>
   <url type="homepage">https://trypowermove.com</url>
   <url type="bugtracker">https://github.com/mgamergo/powermove-linux/issues</url>
-  <developer id="com.zellzoi">
-    <name>Powermove contributors</name>
+  <developer id="io.github.mgamergo">
+    <name>Chaitanya Swaroop</name>
   </developer>
   <content_rating type="oars-1.1"/>
   <supports>
