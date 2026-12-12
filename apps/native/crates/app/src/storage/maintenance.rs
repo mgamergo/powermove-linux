@@ -11,6 +11,7 @@ const CACHE_FOLDERS: &[&str] = &[
     "media-cache/objects",
     "media-cache/media-thumbnails",
     "media-cache/panel-covers-v1",
+    "caches/panel-covers",
     "caches/thumbnails",
     "caches/last-frame",
     "caches/agent-thumbnails",
@@ -73,6 +74,7 @@ pub(super) const CATEGORIES: &[Category] = &[
             "caches/thumbnails",
             "caches/last-frame",
             "caches/agent-thumbnails",
+            "caches/panel-covers",
             "Media Storage/Proxies/store",
             "Media Storage/Optimized/store",
         ],
@@ -120,14 +122,16 @@ pub(super) const CATEGORIES: &[Category] = &[
     },
 ];
 
+fn hash_name(name: &str, length: usize) -> bool {
+    name.len() == length && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 fn cached_file(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
     let stemmed = |length| {
-        name.strip_suffix(".png").is_some_and(|name| {
-            name.len() == length && name.bytes().all(|byte| byte.is_ascii_hexdigit())
-        })
+        name.strip_suffix(".png").is_some_and(|name| hash_name(name, length))
     };
     match path
         .parent()
@@ -135,8 +139,22 @@ fn cached_file(path: &Path) -> bool {
         .and_then(|name| name.to_str())
     {
         Some("objects") => content_named(name),
-        Some("agent-thumbnails" | "media-thumbnails") => stemmed(32),
-        Some("panel-covers-v1") => stemmed(64),
+        Some("agent-thumbnails") => stemmed(32),
+        Some("media-thumbnails") => {
+            stemmed(32)
+                || name.strip_suffix(".png")
+                    .and_then(|stem| stem.split_once('-'))
+                    .is_some_and(|(digest, suffix)| {
+                        hash_name(digest, 32) && crate::media_thumbs::is_preview_suffix(suffix)
+                    })
+        }
+        Some("panel-covers-v1" | "panel-covers") => stemmed(64),
+        Some(project) if project == "empty" || hash_name(project, 64) => {
+            stemmed(64) && matches!(
+                path.parent().and_then(Path::parent).and_then(Path::file_name).and_then(|n| n.to_str()),
+                Some("panel-covers-v1" | "panel-covers")
+            )
+        }
         Some("thumbnails" | "last-frame") if name.ends_with(".png") => {
             let stamp = path.with_extension("stamp");
             if !fs::symlink_metadata(&stamp).is_ok_and(|meta| meta.is_file() && meta.len() <= 2048)
@@ -205,15 +223,29 @@ fn clean_cache(
         let mut list = Vec::new();
         for folder in CACHE_FOLDERS {
             if let Some(root) = owned_dir(profile, folder) {
-                for entry in children(&root) {
-                    if !idle() {
-                        return Ok(0);
-                    }
-                    let path = entry.path();
-                    if cached_file(&path)
-                        && let Some(file) = File::read(path)
-                    {
-                        list.push(file);
+                let covers = matches!(*folder, "media-cache/panel-covers-v1" | "caches/panel-covers");
+                let mut directories = vec![root.clone()];
+                while let Some(directory) = directories.pop() {
+                    for entry in children(&directory) {
+                        if !idle() {
+                            return Ok(0);
+                        }
+                        let path = entry.path();
+                        if covers && directory == root && entry.file_type().is_ok_and(|kind| kind.is_dir())
+                            && entry.file_name().to_str().is_some_and(|n| n == "empty" || hash_name(n, 64))
+                        {
+                            directories.push(path);
+                        } else if cached_file(&path) && let Some(file) = File::read(path) {
+                            let stamp = if covers {
+                                File::read(file.path.with_extension("stamp")).filter(|stamp| {
+                                    stamp.len() == 64 && !pinned.contains(&stamp.path)
+                                        && fs::read_to_string(&stamp.path).is_ok_and(|s| hash_name(&s, 64))
+                                })
+                            } else {
+                                None
+                            };
+                            list.push(file.with_stamp(stamp));
+                        }
                     }
                 }
             }
@@ -660,6 +692,17 @@ mod tests {
             "1\n0\nfixture (1) posters 3\n",
         )
         .unwrap();
+        let media = root.path().join("media-cache/media-thumbnails");
+        fs::create_dir_all(&media).unwrap();
+        let frame = |suffix: &str| media.join(format!("{}-{suffix}.png", "a".repeat(32)));
+        for suffix in ["strip", "f7", "s239", "s240", "f01", "poster"] {
+            fs::write(frame(suffix), "frame").unwrap();
+        }
+        let covers = root.path().join("caches/panel-covers").join("b".repeat(64));
+        fs::create_dir_all(&covers).unwrap();
+        let cover = covers.join(format!("{}.png", "c".repeat(64)));
+        fs::write(&cover, "cover").unwrap();
+        fs::write(cover.with_extension("stamp"), "d".repeat(64)).unwrap();
         clean_cache(
             root.path(),
             0,
@@ -671,6 +714,13 @@ mod tests {
         .unwrap();
         assert!(authored.is_file());
         assert!(!generated.exists());
+        assert!(!cover.exists() && !cover.with_extension("stamp").exists());
+        for suffix in ["strip", "f7", "s239"] {
+            assert!(!frame(suffix).exists());
+        }
+        for suffix in ["s240", "f01", "poster"] {
+            assert!(frame(suffix).is_file());
+        }
     }
 
     #[test]

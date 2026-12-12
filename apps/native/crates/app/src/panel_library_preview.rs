@@ -38,6 +38,7 @@ fn cover_text_system() -> Arc<gpui_parley::ParleyTextSystem> {
     .clone()
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(super) fn capture(
     kernel: pm_kernel::KernelHandle,
     project: Option<String>,
@@ -47,6 +48,18 @@ pub(super) fn capture(
     dir: PathBuf,
     cancel: Arc<std::sync::atomic::AtomicBool>,
 ) -> HashMap<String, Vec<u8>> {
+    try_capture(kernel, project, cards, live, tokens, dir, cancel).unwrap_or_default()
+}
+
+pub(super) fn try_capture(
+    kernel: pm_kernel::KernelHandle,
+    project: Option<String>,
+    cards: Vec<PanelCard>,
+    live: HashMap<String, Publication>,
+    tokens: pm_design::Tokens,
+    dir: PathBuf,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+) -> Option<HashMap<String, Vec<u8>>> {
     let (tx, rx) = std::sync::mpsc::channel();
     capture_streaming(
         kernel,
@@ -59,8 +72,8 @@ pub(super) fn capture(
         move |id, png| {
             let _ = tx.send((id, png));
         },
-    );
-    rx.into_iter().collect()
+    )?;
+    Some(rx.into_iter().collect())
 }
 
 /// Captures covers for `cards`, invoking `on_image` as soon as each cover is
@@ -76,13 +89,13 @@ pub(super) fn capture_streaming(
     dir: PathBuf,
     cancel: Arc<std::sync::atomic::AtomicBool>,
     on_image: impl FnMut(String, Vec<u8>) + Send + 'static,
-) {
-    let _ = std::thread::Builder::new()
+) -> Option<()> {
+    std::thread::Builder::new()
         .name("panel-library-covers".into())
         .stack_size(COVER_STACK)
         .spawn(move || capture_covers(kernel, project, cards, live, tokens, dir, cancel, on_image))
         .ok()
-        .and_then(|thread| thread.join().ok());
+        .and_then(|thread| thread.join().ok())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -142,7 +155,7 @@ fn capture_covers(
     // ONE HeadlessAppContext across all cold panels instead of recreating
     // fonts, GPU resources, and JS for every card.
     with_pool(|| {
-        let Some(mut rt) = (match project.as_deref() {
+        let Some(rt) = (match project.as_deref() {
             Some(project) => Builtins::new(kernel.clone(), project, || {}).ok(),
             None => Builtins::application(kernel.clone(), || {}, None).ok(),
         }) else {

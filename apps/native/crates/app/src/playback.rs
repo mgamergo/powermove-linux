@@ -6,21 +6,7 @@ use objc2::{rc::Retained, runtime::AnyObject};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use pm_engine_service::layers::PlaybackLayers;
 use std::{cell::RefCell, rc::Rc};
-/// When panels hear about the transport: every paused time change, and only
-/// the start and end of playback (S3: no GPUI repaint while playing).
-#[derive(Default)]
-pub struct PanelClock {
-    time: f64,
-    playing: bool,
-}
-impl PanelClock {
-    pub fn due(&mut self, time: f64, playing: bool) -> bool {
-        let due = playing != self.playing || (!playing && time != self.time);
-        self.time = time;
-        self.playing = playing;
-        due
-    }
-}
+pub use crate::builtins::PanelClock;
 
 /// The clock the head and timecode show: paused during a ruler scrub, the
 /// time the scrub last asked for (`asked`, seconds), not yet the viewer's.
@@ -62,24 +48,39 @@ pub struct Slot {
     pub w: f32,
     pub h: f32,
 }
+/// The viewer's header readout stands in for the timeline's head while
+/// playing: none while a timeline shows the time, and none over the picture
+/// when an extension hides the viewer's header (`panelHeader.modify`).
+pub(crate) fn viewer_readout_shown(placed: bool, header_hidden: bool, playing: bool, timeline: bool) -> bool {
+    placed && !header_hidden && playing && !timeline
+}
 /// The native timecode layer's box: exactly the width of `00:00:00:00` in the
 /// timecode font (tabular digits, so every time fits), the slot the timeline's
 /// readout keeps for it, never over the frame rate beside it.
 pub fn timecode_slot(t: &pm_design::Tokens) -> Slot {
-    let font = objc2_app_kit::NSFont::monospacedDigitSystemFontOfSize_weight(
-        t.typography.timecode as f64,
-        unsafe { objc2_app_kit::NSFontWeightMedium },
-    );
+    styled_timecode_slot(t, t.typography.timecode, 500.)
+}
+fn timecode_font(size: f32, weight: f32) -> objc2::rc::Retained<objc2_app_kit::NSFont> {
+    use objc2_app_kit::*;
+    let weight = unsafe { match (weight / 100.).round() as u32 {
+        1 => NSFontWeightUltraLight, 2 => NSFontWeightThin, 3 => NSFontWeightLight,
+        4 => NSFontWeightRegular, 5 => NSFontWeightMedium, 6 => NSFontWeightSemibold,
+        7 => NSFontWeightBold, 8 => NSFontWeightHeavy, _ => NSFontWeightBlack,
+    }};
+    NSFont::monospacedDigitSystemFontOfSize_weight(size as f64, weight)
+}
+pub(crate) fn styled_timecode_slot(t: &pm_design::Tokens, size: f32, weight: f32) -> Slot {
+    let font = timecode_font(size, weight);
     let sample = objc2_foundation::NSString::from_str("00:00:00:00");
     let key: &objc2_foundation::NSString = unsafe { objc2_app_kit::NSFontAttributeName };
     let attributes = objc2_foundation::NSDictionary::<
         objc2_foundation::NSString,
         objc2::runtime::AnyObject,
     >::from_slices(&[key], &[&*font as &objc2::runtime::AnyObject]);
-    let size: NSSize = unsafe { msg_send![&*sample, sizeWithAttributes: &*attributes] };
+    let measured: NSSize = unsafe { msg_send![&*sample, sizeWithAttributes: &*attributes] };
     Slot {
-        w: size.width.ceil() as f32 + t.metrics.border,
-        h: (t.typography.timecode * t.typography.dense_leading).ceil(),
+        w: measured.width.ceil() as f32 + t.metrics.border,
+        h: (size * t.typography.dense_leading).ceil(),
     }
 }
 
@@ -311,10 +312,9 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
     let mut shown = None::<String>;
     let mut extension_notice = ExtensionNotice::default();
     let mut studio_status = None;
-    let mut measured = None::<(f32, Slot)>;
-    let mut last_playhead_style = None::<(u32, u32, f32, u64)>;
-    let mut last_timecode_style = None::<(u64, u32, u32, u32)>;
-    let mut last_playing_event = None::<bool>;
+    let mut measured = None::<((f32, f32), Slot)>;
+    let mut last_playhead_style = None::<(pm_design::Playhead, u32, u64)>;
+    let mut last_timecode_style = None::<(u64, u32, u32, u32, Option<u32>)>;
     // The display link's next vsync (host seconds): where a playing playhead
     // and timecode will be seen, rather than where the last sample stood.
     let mut vsync = None::<f64>;
@@ -380,6 +380,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                     v.update_builtins(cx);
                 }
                 v.tell_presented(status.frame.as_ref());
+                v.settle_gizmos(status.frame.as_ref());
                 v.watch_still(status.frame.as_ref(), cx);
                 // The front window's restored project is on screen: the
                 // other restored windows open theirs now.
@@ -426,21 +427,9 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                     // Shuttling is a run too: the live timecode shows at every speed.
                     let playing=status.wants_display && clock.state!=pm_protocol::clock::TransportState::Stopped;
                     let playing_now = v.playing();
-                    if last_playing_event != Some(playing_now) {
-                        last_playing_event = Some(playing_now);
-                        if let Some(runtime) = &v.builtins.runtime {
-                            let seconds = clock.media_time.get() as f64
-                                / pm_protocol::common::TICKS_PER_SECOND as f64;
-                            runtime.emit_event(
-                                "playback",
-                                &serde_json::json!({
-                                    "playing": playing_now,
-                                    "time": seconds,
-                                    "rate": clock.rate.num as f64 / clock.rate.den.max(1) as f64,
-                                }),
-                            );
-                        }
-                    }
+                    let seconds = clock.media_time.get() as f64
+                        / pm_protocol::common::TICKS_PER_SECOND as f64;
+                    v.emit_transport(seconds, playing_now, clock.rate);
                     // Playing, the head and timecode show the time at the vsync this
                     // tick lands on. A sample's own time only moves when a new one
                     // arrives, so a late sample held the head a frame, then jumped two.
@@ -465,17 +454,26 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                     let metrics=host.tokens.metrics;
                     unsafe {
                         let colors=&host.tokens.colors;
-                        let timecode_style_key = (
-                            scale.to_bits(),
-                            host.tokens.typography.timecode.to_bits(),
-                            colors.text,
-                            colors.panel,
-                        );
+                        let style = if v.published.as_ref().is_some_and(|p|
+                            v.builtins.timeline_style_scope.as_ref().is_some_and(|(doc, _)| *doc == p.snapshot.doc_id)) {
+                            v.builtins.timecode_style
+                        } else { Default::default() };
+                        let size = style.size.unwrap_or_else(|| v.builtins.timeline_chrome.timecode_size
+                            .map(|n| n as f32).unwrap_or(host.tokens.typography.timecode));
+                        let weight = style.weight.unwrap_or(500.);
+                        let foreground = style.color.unwrap_or(colors.text);
+                        let timecode_style_key = (scale.to_bits(), size.to_bits(), weight.to_bits(),
+                            foreground, style.background);
                         if last_timecode_style != Some(timecode_style_key) {
                             last_timecode_style = Some(timecode_style_key);
-                            let fg = cg!(colors.text);
-                            let bg = crate::playhead::colour(colors.panel, 0.);
-                            let font_size = host.tokens.typography.timecode as f64;
+                            let fg = cg!(foreground);
+                            let bg = crate::playhead::colour(style.background.unwrap_or(colors.panel),
+                                if style.background.is_some() { 1. } else { 0. });
+                            let font_size = size as f64;
+                            let font = timecode_font(size, weight);
+                            let font_ref = objc2::rc::Retained::as_ptr(&font) as *const std::ffi::c_void;
+                            let _:()=msg_send![&*layers.timecode,setFont:font_ref];
+                            let _:()=msg_send![&*viewer_time,setFont:font_ref];
                             let _:()=msg_send![&*layers.timecode,setContentsScale:scale];
                             let _:()=msg_send![&*layers.timecode,setFontSize:font_size];
                             // The text ink, as the paused readout (the accent marks the playhead alone).
@@ -488,16 +486,23 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                             let _:()=msg_send![&*viewer_time,setContentsScale:scale];
                             let _:()=msg_send![&*viewer_time,setFontSize:font_size];
                             let _:()=msg_send![&*viewer_time,setForegroundColor:&*fg];
+                            let _:()=msg_send![&*viewer_time,setBackgroundColor:&*bg];
                         }
+                        // The head draws in the timeline's own tokens (its scopes, a
+                        // look's playhead and the timeline chrome), as paused.
+                        let scoped;
+                        let timeline_tokens = match &v.builtins.timeline_tokens {
+                            Some(t) => t,
+                            None => { scoped = host.tokens.panel("timeline"); &scoped }
+                        };
                         let style_key = (
-                            host.tokens.playhead().color,
-                            host.tokens.playhead().halo.0,
-                            host.tokens.metrics.border,
+                            timeline_tokens.playhead(),
+                            timeline_tokens.metrics.border.to_bits(),
                             scale.to_bits(),
                         );
                         if last_playhead_style != Some(style_key) {
                             last_playhead_style = Some(style_key);
-                            if let Some(p)=&playhead { p.style(&host.tokens, scale); }
+                            if let Some(p)=&playhead { p.style(timeline_tokens, scale); }
                         }
                         let geometry=v.builtins.timeline_place;
                         let seconds=head_time.get()as f64/pm_protocol::common::TICKS_PER_SECOND as f64;
@@ -506,28 +511,37 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                         let (pps,scroll_time,column)=v.builtins.timeline.as_ref().map_or((100.,0.,0.),|t|t.read(cx).time_mapping());
                         // The playhead ends where the tracks do, above the bottom bar.
                         let bar=v.builtins.timeline.as_ref().map_or(0.,|t|t.read(cx).bar_height()) as f32;
-                        let offset=column+(seconds-scroll_time)*pps;
-                        let viewer_bar=v.builtins.viewer_place;
+                        // Through an open ghost's room, as the tracks draw.
+                        let offset=v.builtins.timeline.as_ref().map_or(column+(seconds-scroll_time)*pps,|t|t.read(cx).shown_x(seconds));
+                        let viewer_header_hidden = v.builtins.hidden_panel_headers.contains("viewer")
+                            || pm_shell::view::panel_header_hidden(&v.extensions.v4_header_mods, "viewer");
+                        let viewer_bar=v.builtins.viewer_place.filter(|_| !viewer_header_hidden);
                         let text:*mut AnyObject=msg_send![&*layers.timecode,string];
                         let _:()=msg_send![&*viewer_time,setString:text];
                         // With a timeline on screen its head shows the time: the viewer shows none.
-                        let _:()=msg_send![&*viewer_time,setHidden:viewer_bar.is_none()||!playing||geometry.is_some()||v.timeline_shown==Some(true)];
+                        let _:()=msg_send![&*viewer_time,setHidden:!viewer_readout_shown(viewer_bar.is_some(),viewer_header_hidden,playing,geometry.is_some()||v.timeline_shown==Some(true))];
                         let head_shown=geometry.is_some_and(|(r,_)|offset>=column&&offset<=r.w as f64);
                         let _:()=msg_send![&*layers.playhead,setHidden:!head_shown];
                         // Measured once per timecode size, never per tick.
-                        if measured.as_ref().is_none_or(|(size,_)|*size!=host.tokens.typography.timecode) {
-                            measured=Some((host.tokens.typography.timecode,timecode_slot(&host.tokens)));
+                        if measured.as_ref().is_none_or(|(key,_)|*key!=(size,weight)) {
+                            measured=Some(((size,weight),styled_timecode_slot(&host.tokens, size, weight)));
                         }
                         let slot=&measured.as_ref().unwrap().1;
-                        let timecode = geometry.and_then(|(r, _)| {
-                            v.builtins.views.get("timeline")?.read(cx)
-                                .timeline_timecode_bounds(gpui::px(r.x + r.w), gpui::px(slot.w))
-                        });
+                        let timecode = if column <= 0.5 {
+                            None
+                        } else {
+                            geometry.and_then(|(r, _)| {
+                                v.builtins.views.get("timeline")?.read(cx)
+                                    .timeline_timecode_bounds(gpui::px(r.x + r.w), gpui::px(slot.w))
+                            })
+                        };
                         let _:()=msg_send![&*layers.timecode,setHidden:timecode.is_none()];
                         if let Some(bounds) = timecode {
+                            let left = (f32::from(bounds.center().x) - slot.w / 2.)
+                                .max(f32::from(bounds.left()));
                             let top = f32::from(bounds.center().y) - slot.h / 2.;
                             let _:()=msg_send![&*layers.timecode,setFrame:NSRect::new(
-                                NSPoint::new(f32::from(bounds.left()) as f64,height-(top+slot.h) as f64),
+                                NSPoint::new(left as f64,height-(top+slot.h) as f64),
                                 NSSize::new(slot.w as f64,slot.h as f64))];
                         }
                         if let Some(b)=viewer_bar {
@@ -540,7 +554,7 @@ pub fn install(entity: &Entity<Controller>, cx: &mut App) {
                             let tall=(r.h-y-foot).max(0.) as f64;
                             if let Some(p)=&mut playhead {
                                 if head_shown {
-                                    p.place(r.x as f64+offset,seconds*pps,r.x as f64+column,height-(r.y+r.h-foot)as f64,metrics.playhead as f64,tall,metrics.ruler as f64,playing,&host.tokens);
+                                    p.place(r.x as f64+offset,seconds*pps,r.x as f64+column,height-(r.y+r.h-foot)as f64,tall,timeline_tokens.metrics.ruler as f64,playing,timeline_tokens);
                                     // The Value Graph's readouts ride on the head (v1).
                                     let marks=v.builtins.timeline.as_ref().map(|t|t.read(cx).graph_marks(seconds)).unwrap_or_default();
                                     p.marks(&marks,height,scale,&host.tokens);
@@ -855,5 +869,40 @@ mod extension_notice_tests {
         assert_eq!(notice.line(&status).as_deref(), Some("Acceptance Tint is turned off"));
         status.unavailable.pop();
         assert!(notice.line(&status).is_none());
+    }
+}
+
+#[cfg(test)]
+mod viewer_readout_tests {
+    use pm_shell::view::{panel_header_hidden, PanelHeaderMod};
+    /// An extension hides the viewer's header during playback with the
+    /// timeline closed: the readout does not draw over the picture, and
+    /// comes back when the header is shown again.
+    #[test]
+    fn an_extension_hidden_viewer_header_hides_the_playing_readout() {
+        let patch = |hidden| PanelHeaderMod {
+            panel_id: "viewer".into(),
+            hidden: Some(hidden),
+            ..Default::default()
+        };
+        let mut mods = vec![patch(true)];
+        let shown = |mods: &[PanelHeaderMod]| {
+            super::viewer_readout_shown(true, panel_header_hidden(mods, "viewer"), true, false)
+        };
+        assert!(!shown(&mods));
+        // A later title-only patch leaves it hidden.
+        mods.push(PanelHeaderMod {
+            panel_id: "viewer".into(),
+            title: Some("Picture".into()),
+            ..Default::default()
+        });
+        assert!(!shown(&mods));
+        mods.push(patch(false));
+        assert!(shown(&mods));
+        assert!(shown(&[]));
+        // Another panel's hide is not the viewer's.
+        assert!(shown(&[PanelHeaderMod { panel_id: "timeline".into(), hidden: Some(true), ..Default::default() }]));
+        // A timeline on screen keeps the time: the viewer shows none.
+        assert!(!super::viewer_readout_shown(true, false, true, true));
     }
 }

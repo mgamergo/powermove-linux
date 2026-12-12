@@ -338,8 +338,9 @@ fn spawn_process(
         }
         let start = Instant::now();
         let now = || start.elapsed().as_millis().min(u64::MAX as u128) as u64;
-        let mut lines = Lines::new(1024 * 1024);
+        let mut lines = Lines::new(crate::protocol::EVENT_LINE_LIMIT);
         let mut closing = None;
+        let mut cancel_deadline = None;
         let mut reason = crate::RUNTIME_STOPPED.to_owned();
         let mut eof = false;
         if let Machine::Codex(c) = &mut machine {
@@ -382,8 +383,12 @@ fn spawn_process(
                         _ => {}
                     }
                 }
+                let cancelling = matches!(action.action, Action::Cancel(_));
                 let (effects, accepted) = machine.action(action.action, now());
                 let applied = apply(surface, effects, &wtx, &mut out, &mut closing);
+                if cancelling && accepted && closing.is_some() {
+                    cancel_deadline.get_or_insert(Instant::now() + EXIT_GRACE);
+                }
                 if let Some(reply) = action.reply {
                     let _ = reply.try_send(accepted && applied.is_ok());
                 }
@@ -475,7 +480,7 @@ fn spawn_process(
             if matches!(&machine, Machine::Claude(c) if c.awaiting_steered_exit()) {
                 closing = None;
             }
-            if closing.is_some_and(|end| Instant::now() >= end) {
+            if cancel_deadline.or(closing).is_some_and(|end| Instant::now() >= end) {
                 reason = "Agent runtime did not exit after its turn ended.".into();
                 stop = true;
             }
@@ -623,6 +628,7 @@ struct Outbox {
     tx: SyncSender<Event>,
     backlog: VecDeque<Event>,
     blocked: Option<Instant>,
+    stall: Duration,
 }
 impl Outbox {
     fn new(tx: SyncSender<Event>) -> Self {
@@ -630,6 +636,7 @@ impl Outbox {
             tx,
             backlog: VecDeque::new(),
             blocked: None,
+            stall: SUBSCRIBER_STALL,
         }
     }
     fn push(&mut self, event: Event) -> io::Result<()> {
@@ -646,9 +653,8 @@ impl Outbox {
                 Err(TrySendError::Full(event)) => {
                     self.backlog.push_front(event);
                     let since = *self.blocked.get_or_insert_with(Instant::now);
-                    if since.elapsed() >= SUBSCRIBER_STALL {
-                        // The protocol already marked these runs complete. stopped()
-                        // cannot reconstruct their results when the reader resumes.
+                    if since.elapsed() >= self.stall {
+                        // stopped() cannot reconstruct results already acknowledged by the runtime.
                         self.backlog.retain(|event| {
                             matches!(event, Event::Completed { .. } | Event::Stopped(_))
                         });

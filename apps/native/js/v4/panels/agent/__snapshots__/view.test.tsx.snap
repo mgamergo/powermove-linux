@@ -10,6 +10,7 @@ exports[`spec §4 empty: op-tree snapshot and Rust wire/accessibility validator 
     24,
     28,
     33,
+    50,
   ],
   "nodes": {
     "0": {
@@ -102,7 +103,7 @@ exports[`spec §4 empty: op-tree snapshot and Rust wire/accessibility validator 
             0,
           ],
           "scrollAnchor": "start",
-          "scrollCompactBelow": 120,
+          "scrollCompactBelow": 240,
           "scrollToken": "thread",
         },
         "role": "group",
@@ -909,6 +910,7 @@ exports[`spec §4 empty: op-tree snapshot and Rust wire/accessibility validator 
         46,
         50,
         51,
+        52,
       ],
       "id": 34,
       "input": null,
@@ -1012,7 +1014,7 @@ exports[`spec §4 empty: op-tree snapshot and Rust wire/accessibility validator 
           },
         },
         "tabIndex": 0,
-        "title": "Add files or part of the screen",
+        "title": "Add files",
       },
       "text": "",
       "type": "button",
@@ -1538,6 +1540,77 @@ exports[`spec §4 empty: op-tree snapshot and Rust wire/accessibility validator 
       "children": [],
       "id": 50,
       "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+        "keydown": {
+          "bubble": true,
+          "capture": false,
+          "keys": [
+            "Enter",
+            " ",
+          ],
+          "preventDefault": true,
+        },
+      },
+      "parent": 34,
+      "props": {
+        "disabled": false,
+        "id": "agent-capture",
+        "label": "Capture Window",
+        "metadata": {
+          "symbol": "composer.capture",
+          "userGestureOnly": true,
+        },
+        "preventDefault": {
+          "keydown": [
+            "Enter",
+            " ",
+          ],
+        },
+        "role": "button",
+        "style": {
+          "alignItems": "center",
+          "borderRadius": {
+            "token": "metrics.hit",
+          },
+          "color": {
+            "token": "colors.muted",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 0,
+          "height": {
+            "token": "metrics.hit",
+          },
+          "justifyContent": "center",
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "symbolSize": {
+            "token": "metrics.composer_symbol",
+          },
+          "width": {
+            "token": "metrics.hit",
+          },
+        },
+        "tabIndex": 0,
+        "title": "Capture the window or drag over part of it, then mark it up",
+      },
+      "text": "",
+      "type": "button",
+    },
+    "51": {
+      "children": [],
+      "id": 51,
+      "input": null,
       "listeners": {},
       "parent": 34,
       "props": {
@@ -1551,11 +1624,11 @@ exports[`spec §4 empty: op-tree snapshot and Rust wire/accessibility validator 
       "text": "",
       "type": "div",
     },
-    "51": {
+    "52": {
       "children": [
-        52,
+        53,
       ],
-      "id": 51,
+      "id": 52,
       "input": null,
       "listeners": {
         "click": {
@@ -1599,12 +1672,12 @@ exports[`spec §4 empty: op-tree snapshot and Rust wire/accessibility validator 
       "text": "",
       "type": "button",
     },
-    "52": {
+    "53": {
       "children": [],
-      "id": 52,
+      "id": 53,
       "input": null,
       "listeners": {},
-      "parent": 51,
+      "parent": 52,
       "props": {
         "metadata": {
           "symbol": "composer.send",
@@ -2042,6 +2115,20 @@ exports[`spec §4 empty: op-tree snapshot and Rust wire/accessibility validator 
     "insertBefore",
     "create",
     "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "create",
+    "setProps",
     "insertBefore",
     "create",
     "setProps",
@@ -2074,6 +2161,7 @@ exports[`spec §4 empty-other-access: op-tree snapshot and Rust wire/accessibili
     24,
     28,
     33,
+    50,
   ],
   "nodes": {
     "0": {
@@ -2166,7 +2254,7 @@ exports[`spec §4 empty-other-access: op-tree snapshot and Rust wire/accessibili
             0,
           ],
           "scrollAnchor": "start",
-          "scrollCompactBelow": 120,
+          "scrollCompactBelow": 240,
           "scrollToken": "thread",
         },
         "role": "group",
@@ -2973,6 +3061,7 @@ exports[`spec §4 empty-other-access: op-tree snapshot and Rust wire/accessibili
         46,
         50,
         51,
+        52,
       ],
       "id": 34,
       "input": null,
@@ -3076,7 +3165,7 @@ exports[`spec §4 empty-other-access: op-tree snapshot and Rust wire/accessibili
           },
         },
         "tabIndex": 0,
-        "title": "Add files or part of the screen",
+        "title": "Add files",
       },
       "text": "",
       "type": "button",
@@ -3602,6 +3691,77 @@ exports[`spec §4 empty-other-access: op-tree snapshot and Rust wire/accessibili
       "children": [],
       "id": 50,
       "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+        "keydown": {
+          "bubble": true,
+          "capture": false,
+          "keys": [
+            "Enter",
+            " ",
+          ],
+          "preventDefault": true,
+        },
+      },
+      "parent": 34,
+      "props": {
+        "disabled": false,
+        "id": "agent-capture",
+        "label": "Capture Window",
+        "metadata": {
+          "symbol": "composer.capture",
+          "userGestureOnly": true,
+        },
+        "preventDefault": {
+          "keydown": [
+            "Enter",
+            " ",
+          ],
+        },
+        "role": "button",
+        "style": {
+          "alignItems": "center",
+          "borderRadius": {
+            "token": "metrics.hit",
+          },
+          "color": {
+            "token": "colors.muted",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 0,
+          "height": {
+            "token": "metrics.hit",
+          },
+          "justifyContent": "center",
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "symbolSize": {
+            "token": "metrics.composer_symbol",
+          },
+          "width": {
+            "token": "metrics.hit",
+          },
+        },
+        "tabIndex": 0,
+        "title": "Capture the window or drag over part of it, then mark it up",
+      },
+      "text": "",
+      "type": "button",
+    },
+    "51": {
+      "children": [],
+      "id": 51,
+      "input": null,
       "listeners": {},
       "parent": 34,
       "props": {
@@ -3615,11 +3775,11 @@ exports[`spec §4 empty-other-access: op-tree snapshot and Rust wire/accessibili
       "text": "",
       "type": "div",
     },
-    "51": {
+    "52": {
       "children": [
-        52,
+        53,
       ],
-      "id": 51,
+      "id": 52,
       "input": null,
       "listeners": {
         "click": {
@@ -3663,12 +3823,12 @@ exports[`spec §4 empty-other-access: op-tree snapshot and Rust wire/accessibili
       "text": "",
       "type": "button",
     },
-    "52": {
+    "53": {
       "children": [],
-      "id": 52,
+      "id": 53,
       "input": null,
       "listeners": {},
-      "parent": 51,
+      "parent": 52,
       "props": {
         "metadata": {
           "symbol": "composer.send",
@@ -4106,6 +4266,20 @@ exports[`spec §4 empty-other-access: op-tree snapshot and Rust wire/accessibili
     "insertBefore",
     "create",
     "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "create",
+    "setProps",
     "insertBefore",
     "create",
     "setProps",
@@ -4138,6 +4312,7 @@ exports[`spec §4 empty-extension: op-tree snapshot and Rust wire/accessibility 
     24,
     28,
     33,
+    50,
   ],
   "nodes": {
     "0": {
@@ -4230,7 +4405,7 @@ exports[`spec §4 empty-extension: op-tree snapshot and Rust wire/accessibility 
             0,
           ],
           "scrollAnchor": "start",
-          "scrollCompactBelow": 120,
+          "scrollCompactBelow": 240,
           "scrollToken": "thread",
         },
         "role": "group",
@@ -5037,6 +5212,7 @@ exports[`spec §4 empty-extension: op-tree snapshot and Rust wire/accessibility 
         46,
         50,
         51,
+        52,
       ],
       "id": 34,
       "input": null,
@@ -5140,7 +5316,7 @@ exports[`spec §4 empty-extension: op-tree snapshot and Rust wire/accessibility 
           },
         },
         "tabIndex": 0,
-        "title": "Add files or part of the screen",
+        "title": "Add files",
       },
       "text": "",
       "type": "button",
@@ -5666,6 +5842,77 @@ exports[`spec §4 empty-extension: op-tree snapshot and Rust wire/accessibility 
       "children": [],
       "id": 50,
       "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+        "keydown": {
+          "bubble": true,
+          "capture": false,
+          "keys": [
+            "Enter",
+            " ",
+          ],
+          "preventDefault": true,
+        },
+      },
+      "parent": 34,
+      "props": {
+        "disabled": false,
+        "id": "agent-capture",
+        "label": "Capture Window",
+        "metadata": {
+          "symbol": "composer.capture",
+          "userGestureOnly": true,
+        },
+        "preventDefault": {
+          "keydown": [
+            "Enter",
+            " ",
+          ],
+        },
+        "role": "button",
+        "style": {
+          "alignItems": "center",
+          "borderRadius": {
+            "token": "metrics.hit",
+          },
+          "color": {
+            "token": "colors.muted",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 0,
+          "height": {
+            "token": "metrics.hit",
+          },
+          "justifyContent": "center",
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "symbolSize": {
+            "token": "metrics.composer_symbol",
+          },
+          "width": {
+            "token": "metrics.hit",
+          },
+        },
+        "tabIndex": 0,
+        "title": "Capture the window or drag over part of it, then mark it up",
+      },
+      "text": "",
+      "type": "button",
+    },
+    "51": {
+      "children": [],
+      "id": 51,
+      "input": null,
       "listeners": {},
       "parent": 34,
       "props": {
@@ -5679,11 +5926,11 @@ exports[`spec §4 empty-extension: op-tree snapshot and Rust wire/accessibility 
       "text": "",
       "type": "div",
     },
-    "51": {
+    "52": {
       "children": [
-        52,
+        53,
       ],
-      "id": 51,
+      "id": 52,
       "input": null,
       "listeners": {
         "click": {
@@ -5727,12 +5974,12 @@ exports[`spec §4 empty-extension: op-tree snapshot and Rust wire/accessibility 
       "text": "",
       "type": "button",
     },
-    "52": {
+    "53": {
       "children": [],
-      "id": 52,
+      "id": 53,
       "input": null,
       "listeners": {},
-      "parent": 51,
+      "parent": 52,
       "props": {
         "metadata": {
           "symbol": "composer.send",
@@ -6170,6 +6417,20 @@ exports[`spec §4 empty-extension: op-tree snapshot and Rust wire/accessibility 
     "insertBefore",
     "create",
     "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "create",
+    "setProps",
     "insertBefore",
     "create",
     "setProps",
@@ -6293,7 +6554,7 @@ exports[`spec §4 checking: op-tree snapshot and Rust wire/accessibility validat
             0,
           ],
           "scrollAnchor": "start",
-          "scrollCompactBelow": 120,
+          "scrollCompactBelow": 240,
           "scrollToken": "thread",
         },
         "role": "group",
@@ -7100,6 +7361,7 @@ exports[`spec §4 checking: op-tree snapshot and Rust wire/accessibility validat
         46,
         50,
         51,
+        52,
       ],
       "id": 34,
       "input": null,
@@ -7203,7 +7465,7 @@ exports[`spec §4 checking: op-tree snapshot and Rust wire/accessibility validat
           },
         },
         "tabIndex": 0,
-        "title": "Add files or part of the screen",
+        "title": "Add files",
       },
       "text": "",
       "type": "button",
@@ -7729,6 +7991,77 @@ exports[`spec §4 checking: op-tree snapshot and Rust wire/accessibility validat
       "children": [],
       "id": 50,
       "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+        "keydown": {
+          "bubble": true,
+          "capture": false,
+          "keys": [
+            "Enter",
+            " ",
+          ],
+          "preventDefault": true,
+        },
+      },
+      "parent": 34,
+      "props": {
+        "disabled": true,
+        "id": "agent-capture",
+        "label": "Capture Window",
+        "metadata": {
+          "symbol": "composer.capture",
+          "userGestureOnly": true,
+        },
+        "preventDefault": {
+          "keydown": [
+            "Enter",
+            " ",
+          ],
+        },
+        "role": "button",
+        "style": {
+          "alignItems": "center",
+          "borderRadius": {
+            "token": "metrics.hit",
+          },
+          "color": {
+            "token": "colors.faint",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 0,
+          "height": {
+            "token": "metrics.hit",
+          },
+          "justifyContent": "center",
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "symbolSize": {
+            "token": "metrics.composer_symbol",
+          },
+          "width": {
+            "token": "metrics.hit",
+          },
+        },
+        "tabIndex": 0,
+        "title": "Capture the window or drag over part of it, then mark it up",
+      },
+      "text": "",
+      "type": "button",
+    },
+    "51": {
+      "children": [],
+      "id": 51,
+      "input": null,
       "listeners": {},
       "parent": 34,
       "props": {
@@ -7742,11 +8075,11 @@ exports[`spec §4 checking: op-tree snapshot and Rust wire/accessibility validat
       "text": "",
       "type": "div",
     },
-    "51": {
+    "52": {
       "children": [
-        52,
+        53,
       ],
-      "id": 51,
+      "id": 52,
       "input": null,
       "listeners": {
         "click": {
@@ -7790,12 +8123,12 @@ exports[`spec §4 checking: op-tree snapshot and Rust wire/accessibility validat
       "text": "",
       "type": "button",
     },
-    "52": {
+    "53": {
       "children": [],
-      "id": 52,
+      "id": 53,
       "input": null,
       "listeners": {},
-      "parent": 51,
+      "parent": 52,
       "props": {
         "metadata": {
           "symbol": "composer.send",
@@ -8230,6 +8563,20 @@ exports[`spec §4 checking: op-tree snapshot and Rust wire/accessibility validat
     "setProps",
     "setProps",
     "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "setProps",
     "insertBefore",
     "create",
     "setProps",
@@ -10470,6 +10817,7 @@ exports[`spec §4 loading: op-tree snapshot and Rust wire/accessibility validato
     18,
     24,
     28,
+    45,
   ],
   "nodes": {
     "0": {
@@ -11176,6 +11524,7 @@ exports[`spec §4 loading: op-tree snapshot and Rust wire/accessibility validato
         41,
         45,
         46,
+        47,
       ],
       "id": 29,
       "input": null,
@@ -11336,7 +11685,7 @@ exports[`spec §4 loading: op-tree snapshot and Rust wire/accessibility validato
           },
         },
         "tabIndex": 0,
-        "title": "Add files or part of the screen",
+        "title": "Add files",
       },
       "text": "",
       "type": "button",
@@ -11852,6 +12201,77 @@ exports[`spec §4 loading: op-tree snapshot and Rust wire/accessibility validato
       "children": [],
       "id": 45,
       "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+        "keydown": {
+          "bubble": true,
+          "capture": false,
+          "keys": [
+            "Enter",
+            " ",
+          ],
+          "preventDefault": true,
+        },
+      },
+      "parent": 29,
+      "props": {
+        "disabled": false,
+        "id": "agent-capture",
+        "label": "Capture Window",
+        "metadata": {
+          "symbol": "composer.capture",
+          "userGestureOnly": true,
+        },
+        "preventDefault": {
+          "keydown": [
+            "Enter",
+            " ",
+          ],
+        },
+        "role": "button",
+        "style": {
+          "alignItems": "center",
+          "borderRadius": {
+            "token": "metrics.hit",
+          },
+          "color": {
+            "token": "colors.muted",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 0,
+          "height": {
+            "token": "metrics.hit",
+          },
+          "justifyContent": "center",
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "symbolSize": {
+            "token": "metrics.composer_symbol",
+          },
+          "width": {
+            "token": "metrics.hit",
+          },
+        },
+        "tabIndex": 0,
+        "title": "Capture the window or drag over part of it, then mark it up",
+      },
+      "text": "",
+      "type": "button",
+    },
+    "46": {
+      "children": [],
+      "id": 46,
+      "input": null,
       "listeners": {},
       "parent": 29,
       "props": {
@@ -11865,11 +12285,11 @@ exports[`spec §4 loading: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "div",
     },
-    "46": {
+    "47": {
       "children": [
-        47,
+        48,
       ],
-      "id": 46,
+      "id": 47,
       "input": null,
       "listeners": {
         "click": {
@@ -11913,12 +12333,12 @@ exports[`spec §4 loading: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "button",
     },
-    "47": {
+    "48": {
       "children": [],
-      "id": 47,
+      "id": 48,
       "input": null,
       "listeners": {},
-      "parent": 46,
+      "parent": 47,
       "props": {
         "metadata": {
           "symbol": "composer.send",
@@ -12353,6 +12773,20 @@ exports[`spec §4 loading: op-tree snapshot and Rust wire/accessibility validato
     "insertBefore",
     "create",
     "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "create",
+    "setProps",
     "insertBefore",
     "create",
     "setProps",
@@ -12381,8 +12815,9 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
     8,
     9,
     11,
-    17,
-    35,
+    19,
+    36,
+    38,
   ],
   "nodes": {
     "0": {
@@ -12401,7 +12836,7 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
       "children": [
         2,
         10,
-        16,
+        18,
       ],
       "id": 1,
       "input": null,
@@ -12534,6 +12969,7 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
     "13": {
       "children": [
         14,
+        16,
       ],
       "id": 13,
       "input": null,
@@ -12543,14 +12979,11 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
         "label": "Working for 1m 2s",
         "role": "status",
         "style": {
-          "borderBottomWidth": {
-            "token": "metrics.border",
-          },
-          "borderColor": {
-            "token": "colors.separator",
-          },
-          "paddingBottom": {
-            "token": "metrics.inset",
+          "alignItems": "center",
+          "display": "flex",
+          "flexDirection": "row",
+          "height": {
+            "token": "metrics.hit",
           },
         },
       },
@@ -12567,8 +13000,57 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
       "parent": 13,
       "props": {
         "style": {
+          "alignItems": "center",
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 0,
+          "width": {
+            "token": "metrics.hit",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "15": {
+      "children": [],
+      "id": 15,
+      "input": null,
+      "listeners": {},
+      "parent": 14,
+      "props": {
+        "data-pm-component": "progress-row",
+        "data-pm-indeterminate": true,
+        "label": "Working for 1m 2s",
+        "role": "progressbar",
+        "style": {
           "color": {
-            "token": "colors.muted",
+            "token": "colors.text",
+          },
+          "fontSize": {
+            "token": "typography.body",
+          },
+          "fontVariantNumeric": "tabular-nums",
+          "height": {
+            "token": "metrics.row",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "16": {
+      "children": [
+        17,
+      ],
+      "id": 16,
+      "input": null,
+      "listeners": {},
+      "parent": 13,
+      "props": {
+        "style": {
+          "color": {
+            "token": "colors.secondary",
           },
           "fontSize": {
             "token": "typography.body",
@@ -12582,22 +13064,22 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "text",
     },
-    "15": {
+    "17": {
       "children": [],
-      "id": 15,
+      "id": 17,
       "input": null,
       "listeners": {},
-      "parent": 14,
+      "parent": 16,
       "props": {},
       "text": "Working for 1m 2s",
       "type": "text",
     },
-    "16": {
+    "18": {
       "children": [
-        17,
-        18,
+        19,
+        20,
       ],
-      "id": 16,
+      "id": 18,
       "input": null,
       "listeners": {
         "dragleave": {
@@ -12661,9 +13143,9 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "div",
     },
-    "17": {
+    "19": {
       "children": [],
-      "id": 17,
+      "id": 19,
       "input": {
         "composing": false,
         "composition": null,
@@ -12695,7 +13177,7 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
           "preventDefault": false,
         },
       },
-      "parent": 16,
+      "parent": 18,
       "props": {
         "control": "text",
         "data-pm-component": "text-field",
@@ -12741,18 +13223,57 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "textarea",
     },
-    "18": {
+    "2": {
       "children": [
-        19,
-        20,
-        30,
-        34,
-        35,
+        3,
+        7,
+        8,
+        9,
       ],
-      "id": 18,
+      "id": 2,
       "input": null,
       "listeners": {},
-      "parent": 16,
+      "parent": 1,
+      "props": {
+        "data-pm-slot": "header",
+        "id": "agent-header",
+        "label": "Agent threads",
+        "role": "group",
+        "style": {
+          "alignItems": "center",
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 0,
+          "gap": {
+            "token": "metrics.pill_inset",
+          },
+          "height": {
+            "token": "metrics.header",
+          },
+          "paddingLeft": {
+            "token": "metrics.gap",
+          },
+          "paddingRight": {
+            "token": "metrics.gap",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "20": {
+      "children": [
+        21,
+        22,
+        32,
+        36,
+        37,
+        38,
+      ],
+      "id": 20,
+      "input": null,
+      "listeners": {},
+      "parent": 18,
       "props": {
         "id": "agent-options",
         "style": {
@@ -12782,9 +13303,9 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "div",
     },
-    "19": {
+    "21": {
       "children": [],
-      "id": 19,
+      "id": 21,
       "input": null,
       "listeners": {
         "click": {
@@ -12803,7 +13324,7 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
           "preventDefault": true,
         },
       },
-      "parent": 18,
+      "parent": 20,
       "props": {
         "aria-expanded": false,
         "aria-haspopup": "menu",
@@ -12851,58 +13372,20 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
           },
         },
         "tabIndex": 0,
-        "title": "Add files or part of the screen",
+        "title": "Add files",
       },
       "text": "",
       "type": "button",
     },
-    "2": {
+    "22": {
       "children": [
-        3,
-        7,
-        8,
-        9,
+        23,
+        28,
       ],
-      "id": 2,
+      "id": 22,
       "input": null,
       "listeners": {},
-      "parent": 1,
-      "props": {
-        "data-pm-slot": "header",
-        "id": "agent-header",
-        "label": "Agent threads",
-        "role": "group",
-        "style": {
-          "alignItems": "center",
-          "display": "flex",
-          "flexDirection": "row",
-          "flexShrink": 0,
-          "gap": {
-            "token": "metrics.pill_inset",
-          },
-          "height": {
-            "token": "metrics.header",
-          },
-          "paddingLeft": {
-            "token": "metrics.gap",
-          },
-          "paddingRight": {
-            "token": "metrics.gap",
-          },
-        },
-      },
-      "text": "",
-      "type": "div",
-    },
-    "20": {
-      "children": [
-        21,
-        26,
-      ],
-      "id": 20,
-      "input": null,
-      "listeners": {},
-      "parent": 18,
+      "parent": 20,
       "props": {
         "id": "agent-chooser",
         "metadata": {
@@ -12919,13 +13402,13 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "div",
     },
-    "21": {
+    "23": {
       "children": [
-        22,
-        23,
+        24,
         25,
+        27,
       ],
-      "id": 21,
+      "id": 23,
       "input": null,
       "listeners": {
         "click": {
@@ -12944,7 +13427,7 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
           "preventDefault": true,
         },
       },
-      "parent": 20,
+      "parent": 22,
       "props": {
         "aria-expanded": false,
         "aria-haspopup": "menu",
@@ -12993,12 +13476,12 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "button",
     },
-    "22": {
+    "24": {
       "children": [],
-      "id": 22,
+      "id": 24,
       "input": null,
       "listeners": {},
-      "parent": 21,
+      "parent": 23,
       "props": {
         "metadata": {
           "symbol": "provider.chatgpt",
@@ -13025,14 +13508,14 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "div",
     },
-    "23": {
+    "25": {
       "children": [
-        24,
+        26,
       ],
-      "id": 23,
+      "id": 25,
       "input": null,
       "listeners": {},
-      "parent": 21,
+      "parent": 23,
       "props": {
         "style": {
           "color": {
@@ -13050,22 +13533,22 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "text",
     },
-    "24": {
+    "26": {
       "children": [],
-      "id": 24,
+      "id": 26,
       "input": null,
       "listeners": {},
-      "parent": 23,
+      "parent": 25,
       "props": {},
       "text": "GPT-6.1",
       "type": "text",
     },
-    "25": {
+    "27": {
       "children": [],
-      "id": 25,
+      "id": 27,
       "input": null,
       "listeners": {},
-      "parent": 21,
+      "parent": 23,
       "props": {
         "metadata": {
           "pill": "reveal",
@@ -13094,12 +13577,12 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "div",
     },
-    "26": {
+    "28": {
       "children": [
-        27,
         29,
+        31,
       ],
-      "id": 26,
+      "id": 28,
       "input": null,
       "listeners": {
         "click": {
@@ -13118,7 +13601,7 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
           "preventDefault": true,
         },
       },
-      "parent": 20,
+      "parent": 22,
       "props": {
         "aria-expanded": false,
         "aria-haspopup": "menu",
@@ -13166,14 +13649,14 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "button",
     },
-    "27": {
+    "29": {
       "children": [
-        28,
+        30,
       ],
-      "id": 27,
+      "id": 29,
       "input": null,
       "listeners": {},
-      "parent": 26,
+      "parent": 28,
       "props": {
         "style": {
           "color": {
@@ -13188,49 +13671,6 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
       },
       "text": "",
       "type": "text",
-    },
-    "28": {
-      "children": [],
-      "id": 28,
-      "input": null,
-      "listeners": {},
-      "parent": 27,
-      "props": {},
-      "text": "High",
-      "type": "text",
-    },
-    "29": {
-      "children": [],
-      "id": 29,
-      "input": null,
-      "listeners": {},
-      "parent": 26,
-      "props": {
-        "metadata": {
-          "symbol": "composer.chevron",
-          "turn": false,
-        },
-        "style": {
-          "color": {
-            "token": "colors.faint",
-          },
-          "flexShrink": 0,
-          "height": {
-            "token": "metrics.composer_symbol",
-          },
-          "marginLeft": {
-            "token": "space.xs",
-          },
-          "symbolSize": {
-            "token": "metrics.composer_symbol",
-          },
-          "width": {
-            "token": "metrics.composer_symbol",
-          },
-        },
-      },
-      "text": "",
-      "type": "div",
     },
     "3": {
       "children": [
@@ -13290,11 +13730,54 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
       "type": "button",
     },
     "30": {
-      "children": [
-        31,
-        33,
-      ],
+      "children": [],
       "id": 30,
+      "input": null,
+      "listeners": {},
+      "parent": 29,
+      "props": {},
+      "text": "High",
+      "type": "text",
+    },
+    "31": {
+      "children": [],
+      "id": 31,
+      "input": null,
+      "listeners": {},
+      "parent": 28,
+      "props": {
+        "metadata": {
+          "symbol": "composer.chevron",
+          "turn": false,
+        },
+        "style": {
+          "color": {
+            "token": "colors.faint",
+          },
+          "flexShrink": 0,
+          "height": {
+            "token": "metrics.composer_symbol",
+          },
+          "marginLeft": {
+            "token": "space.xs",
+          },
+          "symbolSize": {
+            "token": "metrics.composer_symbol",
+          },
+          "width": {
+            "token": "metrics.composer_symbol",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "32": {
+      "children": [
+        33,
+        35,
+      ],
+      "id": 32,
       "input": null,
       "listeners": {
         "click": {
@@ -13313,7 +13796,7 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
           "preventDefault": true,
         },
       },
-      "parent": 18,
+      "parent": 20,
       "props": {
         "aria-expanded": false,
         "aria-haspopup": "menu",
@@ -13362,14 +13845,14 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "button",
     },
-    "31": {
+    "33": {
       "children": [
-        32,
+        34,
       ],
-      "id": 31,
+      "id": 33,
       "input": null,
       "listeners": {},
-      "parent": 30,
+      "parent": 32,
       "props": {
         "style": {
           "color": {
@@ -13387,22 +13870,22 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "text",
     },
-    "32": {
+    "34": {
       "children": [],
-      "id": 32,
+      "id": 34,
       "input": null,
       "listeners": {},
-      "parent": 31,
+      "parent": 33,
       "props": {},
       "text": "Composition only",
       "type": "text",
     },
-    "33": {
+    "35": {
       "children": [],
-      "id": 33,
+      "id": 35,
       "input": null,
       "listeners": {},
-      "parent": 30,
+      "parent": 32,
       "props": {
         "metadata": {
           "symbol": "composer.chevron",
@@ -13430,12 +13913,83 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "div",
     },
-    "34": {
+    "36": {
       "children": [],
-      "id": 34,
+      "id": 36,
+      "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+        "keydown": {
+          "bubble": true,
+          "capture": false,
+          "keys": [
+            "Enter",
+            " ",
+          ],
+          "preventDefault": true,
+        },
+      },
+      "parent": 20,
+      "props": {
+        "disabled": false,
+        "id": "agent-capture",
+        "label": "Capture Window",
+        "metadata": {
+          "symbol": "composer.capture",
+          "userGestureOnly": true,
+        },
+        "preventDefault": {
+          "keydown": [
+            "Enter",
+            " ",
+          ],
+        },
+        "role": "button",
+        "style": {
+          "alignItems": "center",
+          "borderRadius": {
+            "token": "metrics.hit",
+          },
+          "color": {
+            "token": "colors.muted",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 0,
+          "height": {
+            "token": "metrics.hit",
+          },
+          "justifyContent": "center",
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "symbolSize": {
+            "token": "metrics.composer_symbol",
+          },
+          "width": {
+            "token": "metrics.hit",
+          },
+        },
+        "tabIndex": 0,
+        "title": "Capture the window or drag over part of it, then mark it up",
+      },
+      "text": "",
+      "type": "button",
+    },
+    "37": {
+      "children": [],
+      "id": 37,
       "input": null,
       "listeners": {},
-      "parent": 18,
+      "parent": 20,
       "props": {
         "style": {
           "flexGrow": 1,
@@ -13447,11 +14001,11 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "div",
     },
-    "35": {
+    "38": {
       "children": [
-        36,
+        39,
       ],
-      "id": 35,
+      "id": 38,
       "input": null,
       "listeners": {
         "click": {
@@ -13461,7 +14015,7 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
           "preventDefault": false,
         },
       },
-      "parent": 18,
+      "parent": 20,
       "props": {
         "disabled": false,
         "id": "agent-stop",
@@ -13495,12 +14049,12 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
       "text": "",
       "type": "button",
     },
-    "36": {
+    "39": {
       "children": [],
-      "id": 36,
+      "id": 39,
       "input": null,
       "listeners": {},
-      "parent": 35,
+      "parent": 38,
       "props": {
         "metadata": {
           "symbol": "composer.stop",
@@ -13765,82 +14319,12 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
     "create",
     "setProps",
     "create",
-    "setText",
-    "insertBefore",
-    "insertBefore",
-    "insertBefore",
-    "insertBefore",
-    "insertBefore",
-    "insertBefore",
-    "create",
     "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setListeners",
-    "setListeners",
-    "setListeners",
-    "setProps",
-    "create",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setListeners",
-    "setListeners",
-    "setListeners",
     "setProps",
     "setProps",
     "setProps",
     "setProps",
     "insertBefore",
-    "create",
-    "setProps",
-    "setProps",
-    "create",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setListeners",
-    "setListeners",
-    "setListeners",
-    "setProps",
-    "insertBefore",
-    "create",
-    "setProps",
-    "setProps",
-    "setProps",
-    "create",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setListeners",
-    "setListeners",
-    "setListeners",
-    "setProps",
-    "create",
-    "setProps",
-    "setProps",
     "insertBefore",
     "create",
     "setProps",
@@ -13848,9 +14332,8 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
     "setText",
     "insertBefore",
     "insertBefore",
-    "create",
-    "setProps",
-    "setProps",
+    "insertBefore",
+    "insertBefore",
     "insertBefore",
     "insertBefore",
     "create",
@@ -13860,6 +14343,14 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
     "setProps",
     "setProps",
     "setProps",
+    "setListeners",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
     "setProps",
     "setProps",
     "setProps",
@@ -13868,6 +14359,53 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
     "setListeners",
     "setListeners",
     "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "insertBefore",
     "create",
     "setProps",
     "create",
@@ -13879,9 +14417,7 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
     "setProps",
     "insertBefore",
     "insertBefore",
-    "insertBefore",
     "create",
-    "setProps",
     "setProps",
     "setProps",
     "setProps",
@@ -13906,6 +14442,48 @@ exports[`spec §4 working: op-tree snapshot and Rust wire/accessibility validato
     "setProps",
     "setProps",
     "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "create",
+    "setProps",
+    "create",
+    "setText",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "setProps",
     "insertBefore",
     "create",
     "setProps",
@@ -13937,7 +14515,8 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
     8,
     9,
     11,
-    17,
+    19,
+    36,
   ],
   "nodes": {
     "0": {
@@ -13956,7 +14535,7 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
       "children": [
         2,
         10,
-        16,
+        18,
       ],
       "id": 1,
       "input": null,
@@ -14089,6 +14668,7 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
     "13": {
       "children": [
         14,
+        16,
       ],
       "id": 13,
       "input": null,
@@ -14098,14 +14678,11 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
         "label": "Stopping…",
         "role": "status",
         "style": {
-          "borderBottomWidth": {
-            "token": "metrics.border",
-          },
-          "borderColor": {
-            "token": "colors.separator",
-          },
-          "paddingBottom": {
-            "token": "metrics.inset",
+          "alignItems": "center",
+          "display": "flex",
+          "flexDirection": "row",
+          "height": {
+            "token": "metrics.hit",
           },
         },
       },
@@ -14122,8 +14699,57 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
       "parent": 13,
       "props": {
         "style": {
+          "alignItems": "center",
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 0,
+          "width": {
+            "token": "metrics.hit",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "15": {
+      "children": [],
+      "id": 15,
+      "input": null,
+      "listeners": {},
+      "parent": 14,
+      "props": {
+        "data-pm-component": "progress-row",
+        "data-pm-indeterminate": true,
+        "label": "Stopping…",
+        "role": "progressbar",
+        "style": {
           "color": {
-            "token": "colors.muted",
+            "token": "colors.text",
+          },
+          "fontSize": {
+            "token": "typography.body",
+          },
+          "fontVariantNumeric": "tabular-nums",
+          "height": {
+            "token": "metrics.row",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "16": {
+      "children": [
+        17,
+      ],
+      "id": 16,
+      "input": null,
+      "listeners": {},
+      "parent": 13,
+      "props": {
+        "style": {
+          "color": {
+            "token": "colors.secondary",
           },
           "fontSize": {
             "token": "typography.body",
@@ -14137,22 +14763,22 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
       "text": "",
       "type": "text",
     },
-    "15": {
+    "17": {
       "children": [],
-      "id": 15,
+      "id": 17,
       "input": null,
       "listeners": {},
-      "parent": 14,
+      "parent": 16,
       "props": {},
       "text": "Stopping…",
       "type": "text",
     },
-    "16": {
+    "18": {
       "children": [
-        17,
-        18,
+        19,
+        20,
       ],
-      "id": 16,
+      "id": 18,
       "input": null,
       "listeners": {
         "dragleave": {
@@ -14216,9 +14842,9 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
       "text": "",
       "type": "div",
     },
-    "17": {
+    "19": {
       "children": [],
-      "id": 17,
+      "id": 19,
       "input": {
         "composing": false,
         "composition": null,
@@ -14250,7 +14876,7 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
           "preventDefault": false,
         },
       },
-      "parent": 16,
+      "parent": 18,
       "props": {
         "control": "text",
         "data-pm-component": "text-field",
@@ -14296,18 +14922,57 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
       "text": "",
       "type": "textarea",
     },
-    "18": {
+    "2": {
       "children": [
-        19,
-        20,
-        30,
-        34,
-        35,
+        3,
+        7,
+        8,
+        9,
       ],
-      "id": 18,
+      "id": 2,
       "input": null,
       "listeners": {},
-      "parent": 16,
+      "parent": 1,
+      "props": {
+        "data-pm-slot": "header",
+        "id": "agent-header",
+        "label": "Agent threads",
+        "role": "group",
+        "style": {
+          "alignItems": "center",
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 0,
+          "gap": {
+            "token": "metrics.pill_inset",
+          },
+          "height": {
+            "token": "metrics.header",
+          },
+          "paddingLeft": {
+            "token": "metrics.gap",
+          },
+          "paddingRight": {
+            "token": "metrics.gap",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "20": {
+      "children": [
+        21,
+        22,
+        32,
+        36,
+        37,
+        38,
+      ],
+      "id": 20,
+      "input": null,
+      "listeners": {},
+      "parent": 18,
       "props": {
         "id": "agent-options",
         "style": {
@@ -14337,9 +15002,9 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
       "text": "",
       "type": "div",
     },
-    "19": {
+    "21": {
       "children": [],
-      "id": 19,
+      "id": 21,
       "input": null,
       "listeners": {
         "click": {
@@ -14358,7 +15023,7 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
           "preventDefault": true,
         },
       },
-      "parent": 18,
+      "parent": 20,
       "props": {
         "aria-expanded": false,
         "aria-haspopup": "menu",
@@ -14406,58 +15071,20 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
           },
         },
         "tabIndex": 0,
-        "title": "Add files or part of the screen",
+        "title": "Add files",
       },
       "text": "",
       "type": "button",
     },
-    "2": {
+    "22": {
       "children": [
-        3,
-        7,
-        8,
-        9,
+        23,
+        28,
       ],
-      "id": 2,
+      "id": 22,
       "input": null,
       "listeners": {},
-      "parent": 1,
-      "props": {
-        "data-pm-slot": "header",
-        "id": "agent-header",
-        "label": "Agent threads",
-        "role": "group",
-        "style": {
-          "alignItems": "center",
-          "display": "flex",
-          "flexDirection": "row",
-          "flexShrink": 0,
-          "gap": {
-            "token": "metrics.pill_inset",
-          },
-          "height": {
-            "token": "metrics.header",
-          },
-          "paddingLeft": {
-            "token": "metrics.gap",
-          },
-          "paddingRight": {
-            "token": "metrics.gap",
-          },
-        },
-      },
-      "text": "",
-      "type": "div",
-    },
-    "20": {
-      "children": [
-        21,
-        26,
-      ],
-      "id": 20,
-      "input": null,
-      "listeners": {},
-      "parent": 18,
+      "parent": 20,
       "props": {
         "id": "agent-chooser",
         "metadata": {
@@ -14474,13 +15101,13 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
       "text": "",
       "type": "div",
     },
-    "21": {
+    "23": {
       "children": [
-        22,
-        23,
+        24,
         25,
+        27,
       ],
-      "id": 21,
+      "id": 23,
       "input": null,
       "listeners": {
         "click": {
@@ -14499,7 +15126,7 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
           "preventDefault": true,
         },
       },
-      "parent": 20,
+      "parent": 22,
       "props": {
         "aria-expanded": false,
         "aria-haspopup": "menu",
@@ -14548,12 +15175,12 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
       "text": "",
       "type": "button",
     },
-    "22": {
+    "24": {
       "children": [],
-      "id": 22,
+      "id": 24,
       "input": null,
       "listeners": {},
-      "parent": 21,
+      "parent": 23,
       "props": {
         "metadata": {
           "symbol": "provider.chatgpt",
@@ -14580,14 +15207,14 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
       "text": "",
       "type": "div",
     },
-    "23": {
+    "25": {
       "children": [
-        24,
+        26,
       ],
-      "id": 23,
+      "id": 25,
       "input": null,
       "listeners": {},
-      "parent": 21,
+      "parent": 23,
       "props": {
         "style": {
           "color": {
@@ -14605,22 +15232,22 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
       "text": "",
       "type": "text",
     },
-    "24": {
+    "26": {
       "children": [],
-      "id": 24,
+      "id": 26,
       "input": null,
       "listeners": {},
-      "parent": 23,
+      "parent": 25,
       "props": {},
       "text": "GPT-6.1",
       "type": "text",
     },
-    "25": {
+    "27": {
       "children": [],
-      "id": 25,
+      "id": 27,
       "input": null,
       "listeners": {},
-      "parent": 21,
+      "parent": 23,
       "props": {
         "metadata": {
           "pill": "reveal",
@@ -14649,12 +15276,12 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
       "text": "",
       "type": "div",
     },
-    "26": {
+    "28": {
       "children": [
-        27,
         29,
+        31,
       ],
-      "id": 26,
+      "id": 28,
       "input": null,
       "listeners": {
         "click": {
@@ -14673,7 +15300,7 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
           "preventDefault": true,
         },
       },
-      "parent": 20,
+      "parent": 22,
       "props": {
         "aria-expanded": false,
         "aria-haspopup": "menu",
@@ -14721,14 +15348,14 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
       "text": "",
       "type": "button",
     },
-    "27": {
+    "29": {
       "children": [
-        28,
+        30,
       ],
-      "id": 27,
+      "id": 29,
       "input": null,
       "listeners": {},
-      "parent": 26,
+      "parent": 28,
       "props": {
         "style": {
           "color": {
@@ -14743,49 +15370,6 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
       },
       "text": "",
       "type": "text",
-    },
-    "28": {
-      "children": [],
-      "id": 28,
-      "input": null,
-      "listeners": {},
-      "parent": 27,
-      "props": {},
-      "text": "High",
-      "type": "text",
-    },
-    "29": {
-      "children": [],
-      "id": 29,
-      "input": null,
-      "listeners": {},
-      "parent": 26,
-      "props": {
-        "metadata": {
-          "symbol": "composer.chevron",
-          "turn": false,
-        },
-        "style": {
-          "color": {
-            "token": "colors.faint",
-          },
-          "flexShrink": 0,
-          "height": {
-            "token": "metrics.composer_symbol",
-          },
-          "marginLeft": {
-            "token": "space.xs",
-          },
-          "symbolSize": {
-            "token": "metrics.composer_symbol",
-          },
-          "width": {
-            "token": "metrics.composer_symbol",
-          },
-        },
-      },
-      "text": "",
-      "type": "div",
     },
     "3": {
       "children": [
@@ -14845,11 +15429,54 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
       "type": "button",
     },
     "30": {
-      "children": [
-        31,
-        33,
-      ],
+      "children": [],
       "id": 30,
+      "input": null,
+      "listeners": {},
+      "parent": 29,
+      "props": {},
+      "text": "High",
+      "type": "text",
+    },
+    "31": {
+      "children": [],
+      "id": 31,
+      "input": null,
+      "listeners": {},
+      "parent": 28,
+      "props": {
+        "metadata": {
+          "symbol": "composer.chevron",
+          "turn": false,
+        },
+        "style": {
+          "color": {
+            "token": "colors.faint",
+          },
+          "flexShrink": 0,
+          "height": {
+            "token": "metrics.composer_symbol",
+          },
+          "marginLeft": {
+            "token": "space.xs",
+          },
+          "symbolSize": {
+            "token": "metrics.composer_symbol",
+          },
+          "width": {
+            "token": "metrics.composer_symbol",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "32": {
+      "children": [
+        33,
+        35,
+      ],
+      "id": 32,
       "input": null,
       "listeners": {
         "click": {
@@ -14868,7 +15495,7 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
           "preventDefault": true,
         },
       },
-      "parent": 18,
+      "parent": 20,
       "props": {
         "aria-expanded": false,
         "aria-haspopup": "menu",
@@ -14917,14 +15544,14 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
       "text": "",
       "type": "button",
     },
-    "31": {
+    "33": {
       "children": [
-        32,
+        34,
       ],
-      "id": 31,
+      "id": 33,
       "input": null,
       "listeners": {},
-      "parent": 30,
+      "parent": 32,
       "props": {
         "style": {
           "color": {
@@ -14942,22 +15569,22 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
       "text": "",
       "type": "text",
     },
-    "32": {
+    "34": {
       "children": [],
-      "id": 32,
+      "id": 34,
       "input": null,
       "listeners": {},
-      "parent": 31,
+      "parent": 33,
       "props": {},
       "text": "Composition only",
       "type": "text",
     },
-    "33": {
+    "35": {
       "children": [],
-      "id": 33,
+      "id": 35,
       "input": null,
       "listeners": {},
-      "parent": 30,
+      "parent": 32,
       "props": {
         "metadata": {
           "symbol": "composer.chevron",
@@ -14985,12 +15612,83 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
       "text": "",
       "type": "div",
     },
-    "34": {
+    "36": {
       "children": [],
-      "id": 34,
+      "id": 36,
+      "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+        "keydown": {
+          "bubble": true,
+          "capture": false,
+          "keys": [
+            "Enter",
+            " ",
+          ],
+          "preventDefault": true,
+        },
+      },
+      "parent": 20,
+      "props": {
+        "disabled": false,
+        "id": "agent-capture",
+        "label": "Capture Window",
+        "metadata": {
+          "symbol": "composer.capture",
+          "userGestureOnly": true,
+        },
+        "preventDefault": {
+          "keydown": [
+            "Enter",
+            " ",
+          ],
+        },
+        "role": "button",
+        "style": {
+          "alignItems": "center",
+          "borderRadius": {
+            "token": "metrics.hit",
+          },
+          "color": {
+            "token": "colors.muted",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 0,
+          "height": {
+            "token": "metrics.hit",
+          },
+          "justifyContent": "center",
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "symbolSize": {
+            "token": "metrics.composer_symbol",
+          },
+          "width": {
+            "token": "metrics.hit",
+          },
+        },
+        "tabIndex": 0,
+        "title": "Capture the window or drag over part of it, then mark it up",
+      },
+      "text": "",
+      "type": "button",
+    },
+    "37": {
+      "children": [],
+      "id": 37,
       "input": null,
       "listeners": {},
-      "parent": 18,
+      "parent": 20,
       "props": {
         "style": {
           "flexGrow": 1,
@@ -15002,11 +15700,11 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
       "text": "",
       "type": "div",
     },
-    "35": {
+    "38": {
       "children": [
-        36,
+        39,
       ],
-      "id": 35,
+      "id": 38,
       "input": null,
       "listeners": {
         "click": {
@@ -15016,7 +15714,7 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
           "preventDefault": false,
         },
       },
-      "parent": 18,
+      "parent": 20,
       "props": {
         "disabled": true,
         "id": "agent-stop",
@@ -15050,12 +15748,12 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
       "text": "",
       "type": "button",
     },
-    "36": {
+    "39": {
       "children": [],
-      "id": 36,
+      "id": 39,
       "input": null,
       "listeners": {},
-      "parent": 35,
+      "parent": 38,
       "props": {
         "metadata": {
           "symbol": "composer.stop",
@@ -15320,82 +16018,12 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
     "create",
     "setProps",
     "create",
-    "setText",
-    "insertBefore",
-    "insertBefore",
-    "insertBefore",
-    "insertBefore",
-    "insertBefore",
-    "insertBefore",
-    "create",
     "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setListeners",
-    "setListeners",
-    "setListeners",
-    "setProps",
-    "create",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setListeners",
-    "setListeners",
-    "setListeners",
     "setProps",
     "setProps",
     "setProps",
     "setProps",
     "insertBefore",
-    "create",
-    "setProps",
-    "setProps",
-    "create",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setListeners",
-    "setListeners",
-    "setListeners",
-    "setProps",
-    "insertBefore",
-    "create",
-    "setProps",
-    "setProps",
-    "setProps",
-    "create",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setListeners",
-    "setListeners",
-    "setListeners",
-    "setProps",
-    "create",
-    "setProps",
-    "setProps",
     "insertBefore",
     "create",
     "setProps",
@@ -15403,9 +16031,8 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
     "setText",
     "insertBefore",
     "insertBefore",
-    "create",
-    "setProps",
-    "setProps",
+    "insertBefore",
+    "insertBefore",
     "insertBefore",
     "insertBefore",
     "create",
@@ -15415,6 +16042,14 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
     "setProps",
     "setProps",
     "setProps",
+    "setListeners",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
     "setProps",
     "setProps",
     "setProps",
@@ -15423,6 +16058,53 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
     "setListeners",
     "setListeners",
     "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "insertBefore",
     "create",
     "setProps",
     "create",
@@ -15434,9 +16116,7 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
     "setProps",
     "insertBefore",
     "insertBefore",
-    "insertBefore",
     "create",
-    "setProps",
     "setProps",
     "setProps",
     "setProps",
@@ -15461,6 +16141,48 @@ exports[`spec §4 stopping: op-tree snapshot and Rust wire/accessibility validat
     "setProps",
     "setProps",
     "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "create",
+    "setProps",
+    "create",
+    "setText",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "setProps",
     "insertBefore",
     "create",
     "setProps",
@@ -15497,6 +16219,7 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
     33,
     35,
     40,
+    57,
   ],
   "nodes": {
     "0": {
@@ -16599,6 +17322,7 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
         53,
         57,
         58,
+        59,
       ],
       "id": 41,
       "input": null,
@@ -16702,7 +17426,7 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
           },
         },
         "tabIndex": 0,
-        "title": "Add files or part of the screen",
+        "title": "Add files",
       },
       "text": "",
       "type": "button",
@@ -17200,6 +17924,77 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
       "children": [],
       "id": 57,
       "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+        "keydown": {
+          "bubble": true,
+          "capture": false,
+          "keys": [
+            "Enter",
+            " ",
+          ],
+          "preventDefault": true,
+        },
+      },
+      "parent": 41,
+      "props": {
+        "disabled": false,
+        "id": "agent-capture",
+        "label": "Capture Window",
+        "metadata": {
+          "symbol": "composer.capture",
+          "userGestureOnly": true,
+        },
+        "preventDefault": {
+          "keydown": [
+            "Enter",
+            " ",
+          ],
+        },
+        "role": "button",
+        "style": {
+          "alignItems": "center",
+          "borderRadius": {
+            "token": "metrics.hit",
+          },
+          "color": {
+            "token": "colors.muted",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 0,
+          "height": {
+            "token": "metrics.hit",
+          },
+          "justifyContent": "center",
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "symbolSize": {
+            "token": "metrics.composer_symbol",
+          },
+          "width": {
+            "token": "metrics.hit",
+          },
+        },
+        "tabIndex": 0,
+        "title": "Capture the window or drag over part of it, then mark it up",
+      },
+      "text": "",
+      "type": "button",
+    },
+    "58": {
+      "children": [],
+      "id": 58,
+      "input": null,
       "listeners": {},
       "parent": 41,
       "props": {
@@ -17213,11 +18008,11 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
       "text": "",
       "type": "div",
     },
-    "58": {
+    "59": {
       "children": [
-        59,
+        60,
       ],
-      "id": 58,
+      "id": 59,
       "input": null,
       "listeners": {
         "click": {
@@ -17261,12 +18056,35 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
       "text": "",
       "type": "button",
     },
-    "59": {
+    "6": {
       "children": [],
-      "id": 59,
+      "id": 6,
       "input": null,
       "listeners": {},
-      "parent": 58,
+      "parent": 3,
+      "props": {
+        "metadata": {
+          "symbol": "chevron.up.chevron.down",
+        },
+        "style": {
+          "color": {
+            "token": "colors.muted",
+          },
+          "flexShrink": 0,
+          "symbolSize": {
+            "token": "metrics.symbol_inline",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "60": {
+      "children": [],
+      "id": 60,
+      "input": null,
+      "listeners": {},
+      "parent": 59,
       "props": {
         "metadata": {
           "symbol": "composer.send",
@@ -17293,29 +18111,6 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
           },
           "width": {
             "token": "metrics.hit",
-          },
-        },
-      },
-      "text": "",
-      "type": "div",
-    },
-    "6": {
-      "children": [],
-      "id": 6,
-      "input": null,
-      "listeners": {},
-      "parent": 3,
-      "props": {
-        "metadata": {
-          "symbol": "chevron.up.chevron.down",
-        },
-        "style": {
-          "color": {
-            "token": "colors.muted",
-          },
-          "flexShrink": 0,
-          "symbolSize": {
-            "token": "metrics.symbol_inline",
           },
         },
       },
@@ -17744,6 +18539,20 @@ exports[`spec §4 awaiting-answer: op-tree snapshot and Rust wire/accessibility 
     "insertBefore",
     "create",
     "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "create",
+    "setProps",
     "insertBefore",
     "create",
     "setProps",
@@ -17772,8 +18581,9 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
     8,
     9,
     11,
-    16,
-    22,
+    15,
+    23,
+    40,
   ],
   "nodes": {
     "0": {
@@ -17792,7 +18602,7 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "children": [
         2,
         10,
-        21,
+        22,
       ],
       "id": 1,
       "input": null,
@@ -17951,14 +18761,11 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "listeners": {},
       "parent": 13,
       "props": {
-        "label": "Edited the composition",
+        "label": "1 tool call",
         "role": "group",
         "style": {
           "display": "flex",
           "flexDirection": "column",
-          "gap": {
-            "token": "metrics.gap",
-          },
         },
       },
       "text": "",
@@ -17967,28 +18774,11 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
     "15": {
       "children": [
         16,
-      ],
-      "id": 15,
-      "input": null,
-      "listeners": {},
-      "parent": 14,
-      "props": {
-        "style": {
-          "alignItems": "center",
-          "display": "flex",
-          "flexDirection": "row",
-        },
-      },
-      "text": "",
-      "type": "div",
-    },
-    "16": {
-      "children": [
-        17,
         18,
         20,
+        21,
       ],
-      "id": 16,
+      "id": 15,
       "input": null,
       "listeners": {
         "click": {
@@ -17998,11 +18788,19 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
           "preventDefault": false,
         },
       },
-      "parent": 15,
+      "parent": 14,
       "props": {
         "aria-expanded": false,
         "id": "tools-live:tool-work",
-        "label": "1 tool call",
+        "label": "Editing the composition",
+        "metadata": {
+          "hoverGroup": true,
+          "hoverStyle": {
+            "background": {
+              "token": "colors.hover",
+            },
+          },
+        },
         "role": "button",
         "style": {
           "alignItems": "center",
@@ -18011,9 +18809,6 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
           },
           "display": "flex",
           "flexDirection": "row",
-          "gap": {
-            "token": "metrics.gap",
-          },
           "height": {
             "token": "metrics.hit",
           },
@@ -18033,6 +18828,28 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "text": "",
       "type": "button",
     },
+    "16": {
+      "children": [
+        17,
+      ],
+      "id": 16,
+      "input": null,
+      "listeners": {},
+      "parent": 15,
+      "props": {
+        "style": {
+          "alignItems": "center",
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 0,
+          "width": {
+            "token": "metrics.hit",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
     "17": {
       "children": [],
       "id": 17,
@@ -18041,6 +18858,7 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "parent": 16,
       "props": {
         "metadata": {
+          "disclose": false,
           "symbol": "chevron.right",
         },
         "style": {
@@ -18063,18 +18881,22 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "id": 18,
       "input": null,
       "listeners": {},
-      "parent": 16,
+      "parent": 15,
       "props": {
         "style": {
           "color": {
             "token": "colors.text",
           },
+          "flexShrink": 1,
           "fontSize": {
             "token": "typography.body",
           },
           "lineHeight": {
             "token": "typography.reading_leading",
           },
+          "overflow": "hidden",
+          "textOverflow": "ellipsis",
+          "whiteSpace": "nowrap",
         },
       },
       "text": "",
@@ -18087,7 +18909,7 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "listeners": {},
       "parent": 18,
       "props": {},
-      "text": "1 tool call…",
+      "text": "Editing the composition…",
       "type": "text",
     },
     "2": {
@@ -18133,17 +18955,31 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "id": 20,
       "input": null,
       "listeners": {},
-      "parent": 16,
+      "parent": 15,
+      "props": {
+        "style": {
+          "flexGrow": 1,
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "21": {
+      "children": [],
+      "id": 21,
+      "input": null,
+      "listeners": {},
+      "parent": 15,
       "props": {},
       "text": "",
       "type": "text",
     },
-    "21": {
+    "22": {
       "children": [
-        22,
         23,
+        24,
       ],
-      "id": 21,
+      "id": 22,
       "input": null,
       "listeners": {
         "dragleave": {
@@ -18207,9 +19043,9 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "text": "",
       "type": "div",
     },
-    "22": {
+    "23": {
       "children": [],
-      "id": 22,
+      "id": 23,
       "input": {
         "composing": false,
         "composition": null,
@@ -18241,7 +19077,7 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
           "preventDefault": false,
         },
       },
-      "parent": 21,
+      "parent": 22,
       "props": {
         "control": "text",
         "data-pm-component": "text-field",
@@ -18287,18 +19123,19 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "text": "",
       "type": "textarea",
     },
-    "23": {
+    "24": {
       "children": [
-        24,
         25,
-        35,
-        39,
+        26,
+        36,
         40,
+        41,
+        42,
       ],
-      "id": 23,
+      "id": 24,
       "input": null,
       "listeners": {},
-      "parent": 21,
+      "parent": 22,
       "props": {
         "id": "agent-options",
         "style": {
@@ -18328,9 +19165,9 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "text": "",
       "type": "div",
     },
-    "24": {
+    "25": {
       "children": [],
-      "id": 24,
+      "id": 25,
       "input": null,
       "listeners": {
         "click": {
@@ -18349,7 +19186,7 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
           "preventDefault": true,
         },
       },
-      "parent": 23,
+      "parent": 24,
       "props": {
         "aria-expanded": false,
         "aria-haspopup": "menu",
@@ -18397,20 +19234,20 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
           },
         },
         "tabIndex": 0,
-        "title": "Add files or part of the screen",
+        "title": "Add files",
       },
       "text": "",
       "type": "button",
     },
-    "25": {
+    "26": {
       "children": [
-        26,
-        31,
+        27,
+        32,
       ],
-      "id": 25,
+      "id": 26,
       "input": null,
       "listeners": {},
-      "parent": 23,
+      "parent": 24,
       "props": {
         "id": "agent-chooser",
         "metadata": {
@@ -18427,13 +19264,13 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "text": "",
       "type": "div",
     },
-    "26": {
+    "27": {
       "children": [
-        27,
         28,
-        30,
+        29,
+        31,
       ],
-      "id": 26,
+      "id": 27,
       "input": null,
       "listeners": {
         "click": {
@@ -18452,7 +19289,7 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
           "preventDefault": true,
         },
       },
-      "parent": 25,
+      "parent": 26,
       "props": {
         "aria-expanded": false,
         "aria-haspopup": "menu",
@@ -18501,12 +19338,12 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "text": "",
       "type": "button",
     },
-    "27": {
+    "28": {
       "children": [],
-      "id": 27,
+      "id": 28,
       "input": null,
       "listeners": {},
-      "parent": 26,
+      "parent": 27,
       "props": {
         "metadata": {
           "symbol": "provider.chatgpt",
@@ -18533,14 +19370,14 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "text": "",
       "type": "div",
     },
-    "28": {
+    "29": {
       "children": [
-        29,
+        30,
       ],
-      "id": 28,
+      "id": 29,
       "input": null,
       "listeners": {},
-      "parent": 26,
+      "parent": 27,
       "props": {
         "style": {
           "color": {
@@ -18556,16 +19393,6 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
         },
       },
       "text": "",
-      "type": "text",
-    },
-    "29": {
-      "children": [],
-      "id": 29,
-      "input": null,
-      "listeners": {},
-      "parent": 28,
-      "props": {},
-      "text": "GPT-6.1",
       "type": "text",
     },
     "3": {
@@ -18630,7 +19457,17 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "id": 30,
       "input": null,
       "listeners": {},
-      "parent": 26,
+      "parent": 29,
+      "props": {},
+      "text": "GPT-6.1",
+      "type": "text",
+    },
+    "31": {
+      "children": [],
+      "id": 31,
+      "input": null,
+      "listeners": {},
+      "parent": 27,
       "props": {
         "metadata": {
           "pill": "reveal",
@@ -18659,12 +19496,12 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "text": "",
       "type": "div",
     },
-    "31": {
+    "32": {
       "children": [
-        32,
-        34,
+        33,
+        35,
       ],
-      "id": 31,
+      "id": 32,
       "input": null,
       "listeners": {
         "click": {
@@ -18683,7 +19520,7 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
           "preventDefault": true,
         },
       },
-      "parent": 25,
+      "parent": 26,
       "props": {
         "aria-expanded": false,
         "aria-haspopup": "menu",
@@ -18731,14 +19568,14 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "text": "",
       "type": "button",
     },
-    "32": {
+    "33": {
       "children": [
-        33,
+        34,
       ],
-      "id": 32,
+      "id": 33,
       "input": null,
       "listeners": {},
-      "parent": 31,
+      "parent": 32,
       "props": {
         "style": {
           "color": {
@@ -18754,22 +19591,22 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "text": "",
       "type": "text",
     },
-    "33": {
-      "children": [],
-      "id": 33,
-      "input": null,
-      "listeners": {},
-      "parent": 32,
-      "props": {},
-      "text": "High",
-      "type": "text",
-    },
     "34": {
       "children": [],
       "id": 34,
       "input": null,
       "listeners": {},
-      "parent": 31,
+      "parent": 33,
+      "props": {},
+      "text": "High",
+      "type": "text",
+    },
+    "35": {
+      "children": [],
+      "id": 35,
+      "input": null,
+      "listeners": {},
+      "parent": 32,
       "props": {
         "metadata": {
           "symbol": "composer.chevron",
@@ -18797,12 +19634,12 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "text": "",
       "type": "div",
     },
-    "35": {
+    "36": {
       "children": [
-        36,
-        38,
+        37,
+        39,
       ],
-      "id": 35,
+      "id": 36,
       "input": null,
       "listeners": {
         "click": {
@@ -18821,7 +19658,7 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
           "preventDefault": true,
         },
       },
-      "parent": 23,
+      "parent": 24,
       "props": {
         "aria-expanded": false,
         "aria-haspopup": "menu",
@@ -18870,14 +19707,14 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "text": "",
       "type": "button",
     },
-    "36": {
+    "37": {
       "children": [
-        37,
+        38,
       ],
-      "id": 36,
+      "id": 37,
       "input": null,
       "listeners": {},
-      "parent": 35,
+      "parent": 36,
       "props": {
         "style": {
           "color": {
@@ -18895,22 +19732,22 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "text": "",
       "type": "text",
     },
-    "37": {
-      "children": [],
-      "id": 37,
-      "input": null,
-      "listeners": {},
-      "parent": 36,
-      "props": {},
-      "text": "Composition only",
-      "type": "text",
-    },
     "38": {
       "children": [],
       "id": 38,
       "input": null,
       "listeners": {},
-      "parent": 35,
+      "parent": 37,
+      "props": {},
+      "text": "Composition only",
+      "type": "text",
+    },
+    "39": {
+      "children": [],
+      "id": 39,
+      "input": null,
+      "listeners": {},
+      "parent": 36,
       "props": {
         "metadata": {
           "symbol": "composer.chevron",
@@ -18932,23 +19769,6 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
           },
           "width": {
             "token": "metrics.composer_symbol",
-          },
-        },
-      },
-      "text": "",
-      "type": "div",
-    },
-    "39": {
-      "children": [],
-      "id": 39,
-      "input": null,
-      "listeners": {},
-      "parent": 23,
-      "props": {
-        "style": {
-          "flexGrow": 1,
-          "minWidth": {
-            "token": "space.xs",
           },
         },
       },
@@ -18984,9 +19804,7 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "type": "text",
     },
     "40": {
-      "children": [
-        41,
-      ],
+      "children": [],
       "id": 40,
       "input": null,
       "listeners": {
@@ -18996,8 +19814,98 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
           "keys": [],
           "preventDefault": false,
         },
+        "keydown": {
+          "bubble": true,
+          "capture": false,
+          "keys": [
+            "Enter",
+            " ",
+          ],
+          "preventDefault": true,
+        },
       },
-      "parent": 23,
+      "parent": 24,
+      "props": {
+        "disabled": false,
+        "id": "agent-capture",
+        "label": "Capture Window",
+        "metadata": {
+          "symbol": "composer.capture",
+          "userGestureOnly": true,
+        },
+        "preventDefault": {
+          "keydown": [
+            "Enter",
+            " ",
+          ],
+        },
+        "role": "button",
+        "style": {
+          "alignItems": "center",
+          "borderRadius": {
+            "token": "metrics.hit",
+          },
+          "color": {
+            "token": "colors.muted",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 0,
+          "height": {
+            "token": "metrics.hit",
+          },
+          "justifyContent": "center",
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "symbolSize": {
+            "token": "metrics.composer_symbol",
+          },
+          "width": {
+            "token": "metrics.hit",
+          },
+        },
+        "tabIndex": 0,
+        "title": "Capture the window or drag over part of it, then mark it up",
+      },
+      "text": "",
+      "type": "button",
+    },
+    "41": {
+      "children": [],
+      "id": 41,
+      "input": null,
+      "listeners": {},
+      "parent": 24,
+      "props": {
+        "style": {
+          "flexGrow": 1,
+          "minWidth": {
+            "token": "space.xs",
+          },
+        },
+      },
+      "text": "",
+      "type": "div",
+    },
+    "42": {
+      "children": [
+        43,
+      ],
+      "id": 42,
+      "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+      },
+      "parent": 24,
       "props": {
         "disabled": true,
         "id": "agent-send",
@@ -19031,12 +19939,12 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
       "text": "",
       "type": "button",
     },
-    "41": {
+    "43": {
       "children": [],
-      "id": 41,
+      "id": 43,
       "input": null,
       "listeners": {},
-      "parent": 40,
+      "parent": 42,
       "props": {
         "metadata": {
           "symbol": "composer.send",
@@ -19274,6 +20182,38 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
     "setProps",
     "create",
     "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setProps",
+    "setProps",
+    "create",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "create",
+    "setText",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "insertBefore",
+    "create",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "insertBefore",
     "create",
     "setProps",
     "setProps",
@@ -19281,6 +20221,63 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
     "setProps",
     "setProps",
     "setProps",
+    "setListeners",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
     "setListeners",
     "setProps",
     "create",
@@ -19294,124 +20291,11 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
     "insertBefore",
     "insertBefore",
     "create",
-    "insertBefore",
-    "insertBefore",
-    "insertBefore",
-    "insertBefore",
-    "insertBefore",
-    "insertBefore",
-    "insertBefore",
-    "insertBefore",
-    "create",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setListeners",
-    "setListeners",
-    "setListeners",
-    "setProps",
-    "create",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setListeners",
-    "setListeners",
-    "setListeners",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "insertBefore",
-    "create",
-    "setProps",
-    "setProps",
-    "create",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setListeners",
-    "setListeners",
-    "setListeners",
-    "setProps",
-    "insertBefore",
-    "create",
-    "setProps",
-    "setProps",
-    "setProps",
-    "create",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setListeners",
-    "setListeners",
-    "setListeners",
-    "setProps",
-    "create",
-    "setProps",
-    "setProps",
-    "insertBefore",
-    "create",
-    "setProps",
-    "create",
-    "setText",
-    "insertBefore",
-    "insertBefore",
-    "create",
     "setProps",
     "setProps",
     "insertBefore",
     "insertBefore",
     "create",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setProps",
-    "setListeners",
-    "setListeners",
-    "setListeners",
-    "setProps",
-    "create",
-    "setProps",
-    "create",
-    "setText",
-    "insertBefore",
-    "insertBefore",
-    "create",
-    "setProps",
-    "setProps",
-    "insertBefore",
-    "insertBefore",
-    "insertBefore",
-    "create",
-    "setProps",
     "setProps",
     "setProps",
     "setProps",
@@ -19436,6 +20320,48 @@ exports[`spec §4 hover: op-tree snapshot and Rust wire/accessibility validator 
     "setProps",
     "setProps",
     "insertBefore",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "create",
+    "setProps",
+    "create",
+    "setText",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "setProps",
     "insertBefore",
     "create",
     "setProps",
@@ -19470,6 +20396,7 @@ exports[`spec §4 focus: op-tree snapshot and Rust wire/accessibility validator 
     16,
     22,
     26,
+    43,
   ],
   "nodes": {
     "0": {
@@ -20136,6 +21063,7 @@ exports[`spec §4 focus: op-tree snapshot and Rust wire/accessibility validator 
         39,
         43,
         44,
+        45,
       ],
       "id": 27,
       "input": null,
@@ -20239,7 +21167,7 @@ exports[`spec §4 focus: op-tree snapshot and Rust wire/accessibility validator 
           },
         },
         "tabIndex": 0,
-        "title": "Add files or part of the screen",
+        "title": "Add files",
       },
       "text": "",
       "type": "button",
@@ -20812,6 +21740,77 @@ exports[`spec §4 focus: op-tree snapshot and Rust wire/accessibility validator 
       "children": [],
       "id": 43,
       "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+        "keydown": {
+          "bubble": true,
+          "capture": false,
+          "keys": [
+            "Enter",
+            " ",
+          ],
+          "preventDefault": true,
+        },
+      },
+      "parent": 27,
+      "props": {
+        "disabled": false,
+        "id": "agent-capture",
+        "label": "Capture Window",
+        "metadata": {
+          "symbol": "composer.capture",
+          "userGestureOnly": true,
+        },
+        "preventDefault": {
+          "keydown": [
+            "Enter",
+            " ",
+          ],
+        },
+        "role": "button",
+        "style": {
+          "alignItems": "center",
+          "borderRadius": {
+            "token": "metrics.hit",
+          },
+          "color": {
+            "token": "colors.muted",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 0,
+          "height": {
+            "token": "metrics.hit",
+          },
+          "justifyContent": "center",
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "symbolSize": {
+            "token": "metrics.composer_symbol",
+          },
+          "width": {
+            "token": "metrics.hit",
+          },
+        },
+        "tabIndex": 0,
+        "title": "Capture the window or drag over part of it, then mark it up",
+      },
+      "text": "",
+      "type": "button",
+    },
+    "44": {
+      "children": [],
+      "id": 44,
+      "input": null,
       "listeners": {},
       "parent": 27,
       "props": {
@@ -20825,11 +21824,11 @@ exports[`spec §4 focus: op-tree snapshot and Rust wire/accessibility validator 
       "text": "",
       "type": "div",
     },
-    "44": {
+    "45": {
       "children": [
-        45,
+        46,
       ],
-      "id": 44,
+      "id": 45,
       "input": null,
       "listeners": {
         "click": {
@@ -20873,12 +21872,12 @@ exports[`spec §4 focus: op-tree snapshot and Rust wire/accessibility validator 
       "text": "",
       "type": "button",
     },
-    "45": {
+    "46": {
       "children": [],
-      "id": 45,
+      "id": 46,
       "input": null,
       "listeners": {},
-      "parent": 44,
+      "parent": 45,
       "props": {
         "metadata": {
           "symbol": "composer.send",
@@ -21303,6 +22302,20 @@ exports[`spec §4 focus: op-tree snapshot and Rust wire/accessibility validator 
     "insertBefore",
     "create",
     "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "create",
+    "setProps",
     "insertBefore",
     "create",
     "setProps",
@@ -21334,6 +22347,7 @@ exports[`spec §4 selected: op-tree snapshot and Rust wire/accessibility validat
     16,
     22,
     26,
+    43,
   ],
   "nodes": {
     "0": {
@@ -22000,6 +23014,7 @@ exports[`spec §4 selected: op-tree snapshot and Rust wire/accessibility validat
         39,
         43,
         44,
+        45,
       ],
       "id": 27,
       "input": null,
@@ -22103,7 +23118,7 @@ exports[`spec §4 selected: op-tree snapshot and Rust wire/accessibility validat
           },
         },
         "tabIndex": 0,
-        "title": "Add files or part of the screen",
+        "title": "Add files",
       },
       "text": "",
       "type": "button",
@@ -22676,6 +23691,77 @@ exports[`spec §4 selected: op-tree snapshot and Rust wire/accessibility validat
       "children": [],
       "id": 43,
       "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+        "keydown": {
+          "bubble": true,
+          "capture": false,
+          "keys": [
+            "Enter",
+            " ",
+          ],
+          "preventDefault": true,
+        },
+      },
+      "parent": 27,
+      "props": {
+        "disabled": false,
+        "id": "agent-capture",
+        "label": "Capture Window",
+        "metadata": {
+          "symbol": "composer.capture",
+          "userGestureOnly": true,
+        },
+        "preventDefault": {
+          "keydown": [
+            "Enter",
+            " ",
+          ],
+        },
+        "role": "button",
+        "style": {
+          "alignItems": "center",
+          "borderRadius": {
+            "token": "metrics.hit",
+          },
+          "color": {
+            "token": "colors.muted",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 0,
+          "height": {
+            "token": "metrics.hit",
+          },
+          "justifyContent": "center",
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "symbolSize": {
+            "token": "metrics.composer_symbol",
+          },
+          "width": {
+            "token": "metrics.hit",
+          },
+        },
+        "tabIndex": 0,
+        "title": "Capture the window or drag over part of it, then mark it up",
+      },
+      "text": "",
+      "type": "button",
+    },
+    "44": {
+      "children": [],
+      "id": 44,
+      "input": null,
       "listeners": {},
       "parent": 27,
       "props": {
@@ -22689,11 +23775,11 @@ exports[`spec §4 selected: op-tree snapshot and Rust wire/accessibility validat
       "text": "",
       "type": "div",
     },
-    "44": {
+    "45": {
       "children": [
-        45,
+        46,
       ],
-      "id": 44,
+      "id": 45,
       "input": null,
       "listeners": {
         "click": {
@@ -22737,12 +23823,12 @@ exports[`spec §4 selected: op-tree snapshot and Rust wire/accessibility validat
       "text": "",
       "type": "button",
     },
-    "45": {
+    "46": {
       "children": [],
-      "id": 45,
+      "id": 46,
       "input": null,
       "listeners": {},
-      "parent": 44,
+      "parent": 45,
       "props": {
         "metadata": {
           "symbol": "composer.send",
@@ -23167,6 +24253,20 @@ exports[`spec §4 selected: op-tree snapshot and Rust wire/accessibility validat
     "insertBefore",
     "create",
     "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "create",
+    "setProps",
     "insertBefore",
     "create",
     "setProps",
@@ -23289,7 +24389,7 @@ exports[`spec §4 disabled: op-tree snapshot and Rust wire/accessibility validat
             0,
           ],
           "scrollAnchor": "start",
-          "scrollCompactBelow": 120,
+          "scrollCompactBelow": 240,
           "scrollToken": "thread",
         },
         "role": "group",
@@ -24096,6 +25196,7 @@ exports[`spec §4 disabled: op-tree snapshot and Rust wire/accessibility validat
         46,
         50,
         51,
+        52,
       ],
       "id": 34,
       "input": null,
@@ -24199,7 +25300,7 @@ exports[`spec §4 disabled: op-tree snapshot and Rust wire/accessibility validat
           },
         },
         "tabIndex": 0,
-        "title": "Add files or part of the screen",
+        "title": "Add files",
       },
       "text": "",
       "type": "button",
@@ -24725,6 +25826,77 @@ exports[`spec §4 disabled: op-tree snapshot and Rust wire/accessibility validat
       "children": [],
       "id": 50,
       "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+        "keydown": {
+          "bubble": true,
+          "capture": false,
+          "keys": [
+            "Enter",
+            " ",
+          ],
+          "preventDefault": true,
+        },
+      },
+      "parent": 34,
+      "props": {
+        "disabled": true,
+        "id": "agent-capture",
+        "label": "Capture Window",
+        "metadata": {
+          "symbol": "composer.capture",
+          "userGestureOnly": true,
+        },
+        "preventDefault": {
+          "keydown": [
+            "Enter",
+            " ",
+          ],
+        },
+        "role": "button",
+        "style": {
+          "alignItems": "center",
+          "borderRadius": {
+            "token": "metrics.hit",
+          },
+          "color": {
+            "token": "colors.faint",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 0,
+          "height": {
+            "token": "metrics.hit",
+          },
+          "justifyContent": "center",
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "symbolSize": {
+            "token": "metrics.composer_symbol",
+          },
+          "width": {
+            "token": "metrics.hit",
+          },
+        },
+        "tabIndex": 0,
+        "title": "Capture the window or drag over part of it, then mark it up",
+      },
+      "text": "",
+      "type": "button",
+    },
+    "51": {
+      "children": [],
+      "id": 51,
+      "input": null,
       "listeners": {},
       "parent": 34,
       "props": {
@@ -24738,11 +25910,11 @@ exports[`spec §4 disabled: op-tree snapshot and Rust wire/accessibility validat
       "text": "",
       "type": "div",
     },
-    "51": {
+    "52": {
       "children": [
-        52,
+        53,
       ],
-      "id": 51,
+      "id": 52,
       "input": null,
       "listeners": {
         "click": {
@@ -24786,12 +25958,12 @@ exports[`spec §4 disabled: op-tree snapshot and Rust wire/accessibility validat
       "text": "",
       "type": "button",
     },
-    "52": {
+    "53": {
       "children": [],
-      "id": 52,
+      "id": 53,
       "input": null,
       "listeners": {},
-      "parent": 51,
+      "parent": 52,
       "props": {
         "metadata": {
           "symbol": "composer.send",
@@ -25229,6 +26401,20 @@ exports[`spec §4 disabled: op-tree snapshot and Rust wire/accessibility validat
     "insertBefore",
     "create",
     "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "create",
+    "setProps",
     "insertBefore",
     "create",
     "setProps",
@@ -25259,6 +26445,7 @@ exports[`spec §4 error: op-tree snapshot and Rust wire/accessibility validator 
     11,
     27,
     37,
+    54,
   ],
   "nodes": {
     "0": {
@@ -26157,6 +27344,7 @@ exports[`spec §4 error: op-tree snapshot and Rust wire/accessibility validator 
         50,
         54,
         55,
+        56,
       ],
       "id": 38,
       "input": null,
@@ -26260,7 +27448,7 @@ exports[`spec §4 error: op-tree snapshot and Rust wire/accessibility validator 
           },
         },
         "tabIndex": 0,
-        "title": "Add files or part of the screen",
+        "title": "Add files",
       },
       "text": "",
       "type": "button",
@@ -26786,6 +27974,77 @@ exports[`spec §4 error: op-tree snapshot and Rust wire/accessibility validator 
       "children": [],
       "id": 54,
       "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+        "keydown": {
+          "bubble": true,
+          "capture": false,
+          "keys": [
+            "Enter",
+            " ",
+          ],
+          "preventDefault": true,
+        },
+      },
+      "parent": 38,
+      "props": {
+        "disabled": false,
+        "id": "agent-capture",
+        "label": "Capture Window",
+        "metadata": {
+          "symbol": "composer.capture",
+          "userGestureOnly": true,
+        },
+        "preventDefault": {
+          "keydown": [
+            "Enter",
+            " ",
+          ],
+        },
+        "role": "button",
+        "style": {
+          "alignItems": "center",
+          "borderRadius": {
+            "token": "metrics.hit",
+          },
+          "color": {
+            "token": "colors.muted",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 0,
+          "height": {
+            "token": "metrics.hit",
+          },
+          "justifyContent": "center",
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "symbolSize": {
+            "token": "metrics.composer_symbol",
+          },
+          "width": {
+            "token": "metrics.hit",
+          },
+        },
+        "tabIndex": 0,
+        "title": "Capture the window or drag over part of it, then mark it up",
+      },
+      "text": "",
+      "type": "button",
+    },
+    "55": {
+      "children": [],
+      "id": 55,
+      "input": null,
       "listeners": {},
       "parent": 38,
       "props": {
@@ -26799,11 +28058,11 @@ exports[`spec §4 error: op-tree snapshot and Rust wire/accessibility validator 
       "text": "",
       "type": "div",
     },
-    "55": {
+    "56": {
       "children": [
-        56,
+        57,
       ],
-      "id": 55,
+      "id": 56,
       "input": null,
       "listeners": {
         "click": {
@@ -26847,12 +28106,12 @@ exports[`spec §4 error: op-tree snapshot and Rust wire/accessibility validator 
       "text": "",
       "type": "button",
     },
-    "56": {
+    "57": {
       "children": [],
-      "id": 56,
+      "id": 57,
       "input": null,
       "listeners": {},
-      "parent": 55,
+      "parent": 56,
       "props": {
         "metadata": {
           "symbol": "composer.send",
@@ -27298,6 +28557,20 @@ exports[`spec §4 error: op-tree snapshot and Rust wire/accessibility validator 
     "insertBefore",
     "create",
     "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "create",
+    "setProps",
     "insertBefore",
     "create",
     "setProps",
@@ -27330,6 +28603,7 @@ exports[`spec §4 drag-drop: op-tree snapshot and Rust wire/accessibility valida
     24,
     28,
     36,
+    53,
   ],
   "nodes": {
     "0": {
@@ -27422,7 +28696,7 @@ exports[`spec §4 drag-drop: op-tree snapshot and Rust wire/accessibility valida
             0,
           ],
           "scrollAnchor": "start",
-          "scrollCompactBelow": 120,
+          "scrollCompactBelow": 240,
           "scrollToken": "thread",
         },
         "role": "group",
@@ -28293,6 +29567,7 @@ exports[`spec §4 drag-drop: op-tree snapshot and Rust wire/accessibility valida
         49,
         53,
         54,
+        55,
       ],
       "id": 37,
       "input": null,
@@ -28396,7 +29671,7 @@ exports[`spec §4 drag-drop: op-tree snapshot and Rust wire/accessibility valida
           },
         },
         "tabIndex": 0,
-        "title": "Add files or part of the screen",
+        "title": "Add files",
       },
       "text": "",
       "type": "button",
@@ -28922,6 +30197,77 @@ exports[`spec §4 drag-drop: op-tree snapshot and Rust wire/accessibility valida
       "children": [],
       "id": 53,
       "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+        "keydown": {
+          "bubble": true,
+          "capture": false,
+          "keys": [
+            "Enter",
+            " ",
+          ],
+          "preventDefault": true,
+        },
+      },
+      "parent": 37,
+      "props": {
+        "disabled": false,
+        "id": "agent-capture",
+        "label": "Capture Window",
+        "metadata": {
+          "symbol": "composer.capture",
+          "userGestureOnly": true,
+        },
+        "preventDefault": {
+          "keydown": [
+            "Enter",
+            " ",
+          ],
+        },
+        "role": "button",
+        "style": {
+          "alignItems": "center",
+          "borderRadius": {
+            "token": "metrics.hit",
+          },
+          "color": {
+            "token": "colors.muted",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 0,
+          "height": {
+            "token": "metrics.hit",
+          },
+          "justifyContent": "center",
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "symbolSize": {
+            "token": "metrics.composer_symbol",
+          },
+          "width": {
+            "token": "metrics.hit",
+          },
+        },
+        "tabIndex": 0,
+        "title": "Capture the window or drag over part of it, then mark it up",
+      },
+      "text": "",
+      "type": "button",
+    },
+    "54": {
+      "children": [],
+      "id": 54,
+      "input": null,
       "listeners": {},
       "parent": 37,
       "props": {
@@ -28935,11 +30281,11 @@ exports[`spec §4 drag-drop: op-tree snapshot and Rust wire/accessibility valida
       "text": "",
       "type": "div",
     },
-    "54": {
+    "55": {
       "children": [
-        55,
+        56,
       ],
-      "id": 54,
+      "id": 55,
       "input": null,
       "listeners": {
         "click": {
@@ -28983,12 +30329,12 @@ exports[`spec §4 drag-drop: op-tree snapshot and Rust wire/accessibility valida
       "text": "",
       "type": "button",
     },
-    "55": {
+    "56": {
       "children": [],
-      "id": 55,
+      "id": 56,
       "input": null,
       "listeners": {},
-      "parent": 54,
+      "parent": 55,
       "props": {
         "metadata": {
           "symbol": "composer.send",
@@ -29435,6 +30781,20 @@ exports[`spec §4 drag-drop: op-tree snapshot and Rust wire/accessibility valida
     "insertBefore",
     "create",
     "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "create",
+    "setProps",
     "insertBefore",
     "create",
     "setProps",
@@ -29466,6 +30826,7 @@ exports[`spec §4 multi-select-na: op-tree snapshot and Rust wire/accessibility 
     16,
     22,
     26,
+    43,
   ],
   "nodes": {
     "0": {
@@ -30132,6 +31493,7 @@ exports[`spec §4 multi-select-na: op-tree snapshot and Rust wire/accessibility 
         39,
         43,
         44,
+        45,
       ],
       "id": 27,
       "input": null,
@@ -30235,7 +31597,7 @@ exports[`spec §4 multi-select-na: op-tree snapshot and Rust wire/accessibility 
           },
         },
         "tabIndex": 0,
-        "title": "Add files or part of the screen",
+        "title": "Add files",
       },
       "text": "",
       "type": "button",
@@ -30808,6 +32170,77 @@ exports[`spec §4 multi-select-na: op-tree snapshot and Rust wire/accessibility 
       "children": [],
       "id": 43,
       "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+        "keydown": {
+          "bubble": true,
+          "capture": false,
+          "keys": [
+            "Enter",
+            " ",
+          ],
+          "preventDefault": true,
+        },
+      },
+      "parent": 27,
+      "props": {
+        "disabled": false,
+        "id": "agent-capture",
+        "label": "Capture Window",
+        "metadata": {
+          "symbol": "composer.capture",
+          "userGestureOnly": true,
+        },
+        "preventDefault": {
+          "keydown": [
+            "Enter",
+            " ",
+          ],
+        },
+        "role": "button",
+        "style": {
+          "alignItems": "center",
+          "borderRadius": {
+            "token": "metrics.hit",
+          },
+          "color": {
+            "token": "colors.muted",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 0,
+          "height": {
+            "token": "metrics.hit",
+          },
+          "justifyContent": "center",
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "symbolSize": {
+            "token": "metrics.composer_symbol",
+          },
+          "width": {
+            "token": "metrics.hit",
+          },
+        },
+        "tabIndex": 0,
+        "title": "Capture the window or drag over part of it, then mark it up",
+      },
+      "text": "",
+      "type": "button",
+    },
+    "44": {
+      "children": [],
+      "id": 44,
+      "input": null,
       "listeners": {},
       "parent": 27,
       "props": {
@@ -30821,11 +32254,11 @@ exports[`spec §4 multi-select-na: op-tree snapshot and Rust wire/accessibility 
       "text": "",
       "type": "div",
     },
-    "44": {
+    "45": {
       "children": [
-        45,
+        46,
       ],
-      "id": 44,
+      "id": 45,
       "input": null,
       "listeners": {
         "click": {
@@ -30869,12 +32302,12 @@ exports[`spec §4 multi-select-na: op-tree snapshot and Rust wire/accessibility 
       "text": "",
       "type": "button",
     },
-    "45": {
+    "46": {
       "children": [],
-      "id": 45,
+      "id": 46,
       "input": null,
       "listeners": {},
-      "parent": 44,
+      "parent": 45,
       "props": {
         "metadata": {
           "symbol": "composer.send",
@@ -31299,6 +32732,20 @@ exports[`spec §4 multi-select-na: op-tree snapshot and Rust wire/accessibility 
     "insertBefore",
     "create",
     "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "create",
+    "setProps",
     "insertBefore",
     "create",
     "setProps",
@@ -31330,6 +32777,7 @@ exports[`spec §4 60k: op-tree snapshot and Rust wire/accessibility validator 1`
     16,
     22,
     26,
+    43,
   ],
   "nodes": {
     "0": {
@@ -31996,6 +33444,7 @@ exports[`spec §4 60k: op-tree snapshot and Rust wire/accessibility validator 1`
         39,
         43,
         44,
+        45,
       ],
       "id": 27,
       "input": null,
@@ -32099,7 +33548,7 @@ exports[`spec §4 60k: op-tree snapshot and Rust wire/accessibility validator 1`
           },
         },
         "tabIndex": 0,
-        "title": "Add files or part of the screen",
+        "title": "Add files",
       },
       "text": "",
       "type": "button",
@@ -32672,6 +34121,77 @@ exports[`spec §4 60k: op-tree snapshot and Rust wire/accessibility validator 1`
       "children": [],
       "id": 43,
       "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+        "keydown": {
+          "bubble": true,
+          "capture": false,
+          "keys": [
+            "Enter",
+            " ",
+          ],
+          "preventDefault": true,
+        },
+      },
+      "parent": 27,
+      "props": {
+        "disabled": false,
+        "id": "agent-capture",
+        "label": "Capture Window",
+        "metadata": {
+          "symbol": "composer.capture",
+          "userGestureOnly": true,
+        },
+        "preventDefault": {
+          "keydown": [
+            "Enter",
+            " ",
+          ],
+        },
+        "role": "button",
+        "style": {
+          "alignItems": "center",
+          "borderRadius": {
+            "token": "metrics.hit",
+          },
+          "color": {
+            "token": "colors.muted",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 0,
+          "height": {
+            "token": "metrics.hit",
+          },
+          "justifyContent": "center",
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "symbolSize": {
+            "token": "metrics.composer_symbol",
+          },
+          "width": {
+            "token": "metrics.hit",
+          },
+        },
+        "tabIndex": 0,
+        "title": "Capture the window or drag over part of it, then mark it up",
+      },
+      "text": "",
+      "type": "button",
+    },
+    "44": {
+      "children": [],
+      "id": 44,
+      "input": null,
       "listeners": {},
       "parent": 27,
       "props": {
@@ -32685,11 +34205,11 @@ exports[`spec §4 60k: op-tree snapshot and Rust wire/accessibility validator 1`
       "text": "",
       "type": "div",
     },
-    "44": {
+    "45": {
       "children": [
-        45,
+        46,
       ],
-      "id": 44,
+      "id": 45,
       "input": null,
       "listeners": {
         "click": {
@@ -32733,12 +34253,12 @@ exports[`spec §4 60k: op-tree snapshot and Rust wire/accessibility validator 1`
       "text": "",
       "type": "button",
     },
-    "45": {
+    "46": {
       "children": [],
-      "id": 45,
+      "id": 46,
       "input": null,
       "listeners": {},
-      "parent": 44,
+      "parent": 45,
       "props": {
         "metadata": {
           "symbol": "composer.send",
@@ -33163,6 +34683,20 @@ exports[`spec §4 60k: op-tree snapshot and Rust wire/accessibility validator 1`
     "insertBefore",
     "create",
     "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "setProps",
+    "insertBefore",
+    "create",
+    "setProps",
     "insertBefore",
     "create",
     "setProps",
@@ -33193,6 +34727,7 @@ exports[`spec §4 narrow: op-tree snapshot and Rust wire/accessibility validator
     14,
     20,
     24,
+    41,
   ],
   "nodes": {
     "0": {
@@ -33774,6 +35309,7 @@ exports[`spec §4 narrow: op-tree snapshot and Rust wire/accessibility validator
         37,
         41,
         42,
+        43,
       ],
       "id": 25,
       "input": null,
@@ -33877,7 +35413,7 @@ exports[`spec §4 narrow: op-tree snapshot and Rust wire/accessibility validator
           },
         },
         "tabIndex": 0,
-        "title": "Add files or part of the screen",
+        "title": "Add files",
       },
       "text": "",
       "type": "button",
@@ -34449,6 +35985,77 @@ exports[`spec §4 narrow: op-tree snapshot and Rust wire/accessibility validator
       "children": [],
       "id": 41,
       "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+        "keydown": {
+          "bubble": true,
+          "capture": false,
+          "keys": [
+            "Enter",
+            " ",
+          ],
+          "preventDefault": true,
+        },
+      },
+      "parent": 25,
+      "props": {
+        "disabled": false,
+        "id": "agent-capture",
+        "label": "Capture Window",
+        "metadata": {
+          "symbol": "composer.capture",
+          "userGestureOnly": true,
+        },
+        "preventDefault": {
+          "keydown": [
+            "Enter",
+            " ",
+          ],
+        },
+        "role": "button",
+        "style": {
+          "alignItems": "center",
+          "borderRadius": {
+            "token": "metrics.hit",
+          },
+          "color": {
+            "token": "colors.muted",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 0,
+          "height": {
+            "token": "metrics.hit",
+          },
+          "justifyContent": "center",
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "symbolSize": {
+            "token": "metrics.composer_symbol",
+          },
+          "width": {
+            "token": "metrics.hit",
+          },
+        },
+        "tabIndex": 0,
+        "title": "Capture the window or drag over part of it, then mark it up",
+      },
+      "text": "",
+      "type": "button",
+    },
+    "42": {
+      "children": [],
+      "id": 42,
+      "input": null,
       "listeners": {},
       "parent": 25,
       "props": {
@@ -34462,11 +36069,11 @@ exports[`spec §4 narrow: op-tree snapshot and Rust wire/accessibility validator
       "text": "",
       "type": "div",
     },
-    "42": {
+    "43": {
       "children": [
-        43,
+        44,
       ],
-      "id": 42,
+      "id": 43,
       "input": null,
       "listeners": {
         "click": {
@@ -34510,12 +36117,12 @@ exports[`spec §4 narrow: op-tree snapshot and Rust wire/accessibility validator
       "text": "",
       "type": "button",
     },
-    "43": {
+    "44": {
       "children": [],
-      "id": 43,
+      "id": 44,
       "input": null,
       "listeners": {},
-      "parent": 42,
+      "parent": 43,
       "props": {
         "metadata": {
           "symbol": "composer.send",
@@ -34945,6 +36552,20 @@ exports[`spec §4 narrow: op-tree snapshot and Rust wire/accessibility validator
     "setProps",
     "setProps",
     "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "setProps",
     "insertBefore",
     "create",
     "setProps",
@@ -34978,6 +36599,7 @@ exports[`spec §4 docked: op-tree snapshot and Rust wire/accessibility validator
     14,
     20,
     24,
+    41,
   ],
   "nodes": {
     "0": {
@@ -35559,6 +37181,7 @@ exports[`spec §4 docked: op-tree snapshot and Rust wire/accessibility validator
         37,
         41,
         42,
+        43,
       ],
       "id": 25,
       "input": null,
@@ -35662,7 +37285,7 @@ exports[`spec §4 docked: op-tree snapshot and Rust wire/accessibility validator
           },
         },
         "tabIndex": 0,
-        "title": "Add files or part of the screen",
+        "title": "Add files",
       },
       "text": "",
       "type": "button",
@@ -36234,6 +37857,77 @@ exports[`spec §4 docked: op-tree snapshot and Rust wire/accessibility validator
       "children": [],
       "id": 41,
       "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+        "keydown": {
+          "bubble": true,
+          "capture": false,
+          "keys": [
+            "Enter",
+            " ",
+          ],
+          "preventDefault": true,
+        },
+      },
+      "parent": 25,
+      "props": {
+        "disabled": false,
+        "id": "agent-capture",
+        "label": "Capture Window",
+        "metadata": {
+          "symbol": "composer.capture",
+          "userGestureOnly": true,
+        },
+        "preventDefault": {
+          "keydown": [
+            "Enter",
+            " ",
+          ],
+        },
+        "role": "button",
+        "style": {
+          "alignItems": "center",
+          "borderRadius": {
+            "token": "metrics.hit",
+          },
+          "color": {
+            "token": "colors.muted",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 0,
+          "height": {
+            "token": "metrics.hit",
+          },
+          "justifyContent": "center",
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "symbolSize": {
+            "token": "metrics.composer_symbol",
+          },
+          "width": {
+            "token": "metrics.hit",
+          },
+        },
+        "tabIndex": 0,
+        "title": "Capture the window or drag over part of it, then mark it up",
+      },
+      "text": "",
+      "type": "button",
+    },
+    "42": {
+      "children": [],
+      "id": 42,
+      "input": null,
       "listeners": {},
       "parent": 25,
       "props": {
@@ -36247,11 +37941,11 @@ exports[`spec §4 docked: op-tree snapshot and Rust wire/accessibility validator
       "text": "",
       "type": "div",
     },
-    "42": {
+    "43": {
       "children": [
-        43,
+        44,
       ],
-      "id": 42,
+      "id": 43,
       "input": null,
       "listeners": {
         "click": {
@@ -36295,12 +37989,12 @@ exports[`spec §4 docked: op-tree snapshot and Rust wire/accessibility validator
       "text": "",
       "type": "button",
     },
-    "43": {
+    "44": {
       "children": [],
-      "id": 43,
+      "id": 44,
       "input": null,
       "listeners": {},
-      "parent": 42,
+      "parent": 43,
       "props": {
         "metadata": {
           "symbol": "composer.send",
@@ -36730,6 +38424,20 @@ exports[`spec §4 docked: op-tree snapshot and Rust wire/accessibility validator
     "setProps",
     "setProps",
     "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "setProps",
     "insertBefore",
     "create",
     "setProps",
@@ -36765,6 +38473,7 @@ exports[`spec §4 increase-contrast: op-tree snapshot and Rust wire/accessibilit
     24,
     28,
     33,
+    50,
   ],
   "nodes": {
     "0": {
@@ -36857,7 +38566,7 @@ exports[`spec §4 increase-contrast: op-tree snapshot and Rust wire/accessibilit
             0,
           ],
           "scrollAnchor": "start",
-          "scrollCompactBelow": 120,
+          "scrollCompactBelow": 240,
           "scrollToken": "thread",
         },
         "role": "group",
@@ -37664,6 +39373,7 @@ exports[`spec §4 increase-contrast: op-tree snapshot and Rust wire/accessibilit
         46,
         50,
         51,
+        52,
       ],
       "id": 34,
       "input": null,
@@ -37767,7 +39477,7 @@ exports[`spec §4 increase-contrast: op-tree snapshot and Rust wire/accessibilit
           },
         },
         "tabIndex": 0,
-        "title": "Add files or part of the screen",
+        "title": "Add files",
       },
       "text": "",
       "type": "button",
@@ -38293,6 +40003,77 @@ exports[`spec §4 increase-contrast: op-tree snapshot and Rust wire/accessibilit
       "children": [],
       "id": 50,
       "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+        "keydown": {
+          "bubble": true,
+          "capture": false,
+          "keys": [
+            "Enter",
+            " ",
+          ],
+          "preventDefault": true,
+        },
+      },
+      "parent": 34,
+      "props": {
+        "disabled": false,
+        "id": "agent-capture",
+        "label": "Capture Window",
+        "metadata": {
+          "symbol": "composer.capture",
+          "userGestureOnly": true,
+        },
+        "preventDefault": {
+          "keydown": [
+            "Enter",
+            " ",
+          ],
+        },
+        "role": "button",
+        "style": {
+          "alignItems": "center",
+          "borderRadius": {
+            "token": "metrics.hit",
+          },
+          "color": {
+            "token": "colors.muted",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 0,
+          "height": {
+            "token": "metrics.hit",
+          },
+          "justifyContent": "center",
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "symbolSize": {
+            "token": "metrics.composer_symbol",
+          },
+          "width": {
+            "token": "metrics.hit",
+          },
+        },
+        "tabIndex": 0,
+        "title": "Capture the window or drag over part of it, then mark it up",
+      },
+      "text": "",
+      "type": "button",
+    },
+    "51": {
+      "children": [],
+      "id": 51,
+      "input": null,
       "listeners": {},
       "parent": 34,
       "props": {
@@ -38306,11 +40087,11 @@ exports[`spec §4 increase-contrast: op-tree snapshot and Rust wire/accessibilit
       "text": "",
       "type": "div",
     },
-    "51": {
+    "52": {
       "children": [
-        52,
+        53,
       ],
-      "id": 51,
+      "id": 52,
       "input": null,
       "listeners": {
         "click": {
@@ -38354,12 +40135,12 @@ exports[`spec §4 increase-contrast: op-tree snapshot and Rust wire/accessibilit
       "text": "",
       "type": "button",
     },
-    "52": {
+    "53": {
       "children": [],
-      "id": 52,
+      "id": 53,
       "input": null,
       "listeners": {},
-      "parent": 51,
+      "parent": 52,
       "props": {
         "metadata": {
           "symbol": "composer.send",
@@ -38794,6 +40575,20 @@ exports[`spec §4 increase-contrast: op-tree snapshot and Rust wire/accessibilit
     "setProps",
     "setProps",
     "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "setProps",
     "insertBefore",
     "create",
     "setProps",
@@ -38829,6 +40624,7 @@ exports[`spec §4 reduce-transparency: op-tree snapshot and Rust wire/accessibil
     24,
     28,
     33,
+    50,
   ],
   "nodes": {
     "0": {
@@ -38921,7 +40717,7 @@ exports[`spec §4 reduce-transparency: op-tree snapshot and Rust wire/accessibil
             0,
           ],
           "scrollAnchor": "start",
-          "scrollCompactBelow": 120,
+          "scrollCompactBelow": 240,
           "scrollToken": "thread",
         },
         "role": "group",
@@ -39728,6 +41524,7 @@ exports[`spec §4 reduce-transparency: op-tree snapshot and Rust wire/accessibil
         46,
         50,
         51,
+        52,
       ],
       "id": 34,
       "input": null,
@@ -39831,7 +41628,7 @@ exports[`spec §4 reduce-transparency: op-tree snapshot and Rust wire/accessibil
           },
         },
         "tabIndex": 0,
-        "title": "Add files or part of the screen",
+        "title": "Add files",
       },
       "text": "",
       "type": "button",
@@ -40357,6 +42154,77 @@ exports[`spec §4 reduce-transparency: op-tree snapshot and Rust wire/accessibil
       "children": [],
       "id": 50,
       "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+        "keydown": {
+          "bubble": true,
+          "capture": false,
+          "keys": [
+            "Enter",
+            " ",
+          ],
+          "preventDefault": true,
+        },
+      },
+      "parent": 34,
+      "props": {
+        "disabled": false,
+        "id": "agent-capture",
+        "label": "Capture Window",
+        "metadata": {
+          "symbol": "composer.capture",
+          "userGestureOnly": true,
+        },
+        "preventDefault": {
+          "keydown": [
+            "Enter",
+            " ",
+          ],
+        },
+        "role": "button",
+        "style": {
+          "alignItems": "center",
+          "borderRadius": {
+            "token": "metrics.hit",
+          },
+          "color": {
+            "token": "colors.muted",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 0,
+          "height": {
+            "token": "metrics.hit",
+          },
+          "justifyContent": "center",
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "symbolSize": {
+            "token": "metrics.composer_symbol",
+          },
+          "width": {
+            "token": "metrics.hit",
+          },
+        },
+        "tabIndex": 0,
+        "title": "Capture the window or drag over part of it, then mark it up",
+      },
+      "text": "",
+      "type": "button",
+    },
+    "51": {
+      "children": [],
+      "id": 51,
+      "input": null,
       "listeners": {},
       "parent": 34,
       "props": {
@@ -40370,11 +42238,11 @@ exports[`spec §4 reduce-transparency: op-tree snapshot and Rust wire/accessibil
       "text": "",
       "type": "div",
     },
-    "51": {
+    "52": {
       "children": [
-        52,
+        53,
       ],
-      "id": 51,
+      "id": 52,
       "input": null,
       "listeners": {
         "click": {
@@ -40418,12 +42286,12 @@ exports[`spec §4 reduce-transparency: op-tree snapshot and Rust wire/accessibil
       "text": "",
       "type": "button",
     },
-    "52": {
+    "53": {
       "children": [],
-      "id": 52,
+      "id": 53,
       "input": null,
       "listeners": {},
-      "parent": 51,
+      "parent": 52,
       "props": {
         "metadata": {
           "symbol": "composer.send",
@@ -40858,6 +42726,20 @@ exports[`spec §4 reduce-transparency: op-tree snapshot and Rust wire/accessibil
     "setProps",
     "setProps",
     "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "setProps",
     "insertBefore",
     "create",
     "setProps",
@@ -40893,6 +42775,7 @@ exports[`spec §4 reduce-motion: op-tree snapshot and Rust wire/accessibility va
     24,
     28,
     33,
+    50,
   ],
   "nodes": {
     "0": {
@@ -40985,7 +42868,7 @@ exports[`spec §4 reduce-motion: op-tree snapshot and Rust wire/accessibility va
             0,
           ],
           "scrollAnchor": "start",
-          "scrollCompactBelow": 120,
+          "scrollCompactBelow": 240,
           "scrollToken": "thread",
         },
         "role": "group",
@@ -41792,6 +43675,7 @@ exports[`spec §4 reduce-motion: op-tree snapshot and Rust wire/accessibility va
         46,
         50,
         51,
+        52,
       ],
       "id": 34,
       "input": null,
@@ -41895,7 +43779,7 @@ exports[`spec §4 reduce-motion: op-tree snapshot and Rust wire/accessibility va
           },
         },
         "tabIndex": 0,
-        "title": "Add files or part of the screen",
+        "title": "Add files",
       },
       "text": "",
       "type": "button",
@@ -42421,6 +44305,77 @@ exports[`spec §4 reduce-motion: op-tree snapshot and Rust wire/accessibility va
       "children": [],
       "id": 50,
       "input": null,
+      "listeners": {
+        "click": {
+          "bubble": true,
+          "capture": false,
+          "keys": [],
+          "preventDefault": false,
+        },
+        "keydown": {
+          "bubble": true,
+          "capture": false,
+          "keys": [
+            "Enter",
+            " ",
+          ],
+          "preventDefault": true,
+        },
+      },
+      "parent": 34,
+      "props": {
+        "disabled": false,
+        "id": "agent-capture",
+        "label": "Capture Window",
+        "metadata": {
+          "symbol": "composer.capture",
+          "userGestureOnly": true,
+        },
+        "preventDefault": {
+          "keydown": [
+            "Enter",
+            " ",
+          ],
+        },
+        "role": "button",
+        "style": {
+          "alignItems": "center",
+          "borderRadius": {
+            "token": "metrics.hit",
+          },
+          "color": {
+            "token": "colors.muted",
+          },
+          "display": "flex",
+          "flexDirection": "row",
+          "flexShrink": 0,
+          "height": {
+            "token": "metrics.hit",
+          },
+          "justifyContent": "center",
+          "minHeight": {
+            "token": "metrics.hit",
+          },
+          "minWidth": {
+            "token": "metrics.hit",
+          },
+          "symbolSize": {
+            "token": "metrics.composer_symbol",
+          },
+          "width": {
+            "token": "metrics.hit",
+          },
+        },
+        "tabIndex": 0,
+        "title": "Capture the window or drag over part of it, then mark it up",
+      },
+      "text": "",
+      "type": "button",
+    },
+    "51": {
+      "children": [],
+      "id": 51,
+      "input": null,
       "listeners": {},
       "parent": 34,
       "props": {
@@ -42434,11 +44389,11 @@ exports[`spec §4 reduce-motion: op-tree snapshot and Rust wire/accessibility va
       "text": "",
       "type": "div",
     },
-    "51": {
+    "52": {
       "children": [
-        52,
+        53,
       ],
-      "id": 51,
+      "id": 52,
       "input": null,
       "listeners": {
         "click": {
@@ -42482,12 +44437,12 @@ exports[`spec §4 reduce-motion: op-tree snapshot and Rust wire/accessibility va
       "text": "",
       "type": "button",
     },
-    "52": {
+    "53": {
       "children": [],
-      "id": 52,
+      "id": 53,
       "input": null,
       "listeners": {},
-      "parent": 51,
+      "parent": 52,
       "props": {
         "metadata": {
           "symbol": "composer.send",
@@ -42922,6 +44877,20 @@ exports[`spec §4 reduce-motion: op-tree snapshot and Rust wire/accessibility va
     "setProps",
     "setProps",
     "insertBefore",
+    "insertBefore",
+    "create",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setProps",
+    "setListeners",
+    "setListeners",
+    "setListeners",
+    "setProps",
+    "setProps",
     "insertBefore",
     "create",
     "setProps",

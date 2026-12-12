@@ -62,6 +62,10 @@ impl Options {
         }
         a.extend(self.mcp_config.clone());
         a.extend([
+            "--config".into(),
+            format!("tool_output_token_limit={}", crate::launch::MCP_OUTPUT_TOKENS),
+        ]);
+        a.extend([
             "--output-schema".into(),
             self.schema_path.clone(),
             "--output-last-message".into(),
@@ -96,6 +100,7 @@ pub struct Client {
     access: Access,
     session: Option<String>,
     final_text: String,
+    has_answered: bool,
     observed_work: bool,
     reconnecting: bool,
     done: bool,
@@ -112,6 +117,7 @@ impl Client {
             access: authority.access,
             session: None,
             final_text: String::new(),
+            has_answered: false,
             observed_work: false,
             reconnecting: false,
             done: false,
@@ -188,6 +194,12 @@ impl Client {
                 Err(_) => raw,
             };
             if !display.is_empty() {
+                if kind == "agent_message" {
+                    if self.has_answered {
+                        e.trace(&self.run, json!({"kind":"answer-end"}));
+                    }
+                    self.has_answered = true;
+                }
                 e.progress(
                     &self.run,
                     display.split_whitespace().collect::<Vec<_>>().join(" "),
@@ -269,4 +281,32 @@ impl Client {
         }
         e
     }
+}
+
+#[cfg(test)]
+#[test]
+fn multiple_agent_messages_emit_answer_end_between_blocks() {
+    let mut c = Client::new(
+        "r1".into(),
+        Authority::new(Access::Project, ApprovalMode::Auto, false).unwrap(),
+        0,
+    );
+    let e1 = c.receive(json!({"type":"item.completed","item":{"id":"1","type":"agent_message","text":"First done."}}));
+    assert!(e1.events.iter().any(|ev| matches!(ev, Event::Trace { value, .. } if value == &json!({"kind":"answer","text":"First done."}))));
+    let e2 = c.receive(json!({"type":"item.completed","item":{"id":"2","type":"agent_message","text":"Next step."}}));
+    let traces: Vec<Value> = e2
+        .events
+        .into_iter()
+        .filter_map(|ev| match ev {
+            Event::Trace { value, .. } => Some(value),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        traces,
+        vec![
+            json!({"kind":"answer-end"}),
+            json!({"kind":"answer","text":"Next step."}),
+        ]
+    );
 }

@@ -1,23 +1,16 @@
 //! Production hosts behind MCP's service traits. Everything here runs on MCP or
 //! export workers. Exports and frames use the same child job as the Export panel.
 use crate::mcp::Tools;
+#[cfg(test)]
+use pm_mcp::services::{MediaImport, MediaImporter, MediaRequest};
 use crate::raster_overrides::OverrideWindows;
 use anyhow::{Context, Result as AnyResult};
-use pm_engine_service::jobs::{ExportHandle, ExportRequest, JobSession};
-use pm_kernel::media_archive::Archive;
 use pm_kernel::{KernelHandle, Published};
 use pm_mcp::{
     CaptureRequest, EngineHook, Error, Result,
     export_jobs::Progress,
-    media::{MediaRegistry, MediaState},
-    media_tools::{
-        FrameRequest, MediaSource, Probe, SheetOutput, SheetPlan, SheetRequest, Waveform,
-        WaveformRequest,
-    },
-    services::{
-        ExportChild, FrozenProject, Image, ImportedMedia, MediaImport, MediaImporter, MediaRequest,
-        ThreadArchive, VideoExportRequest,
-    },
+    media_tools::{FrameRequest, SheetRequest},
+    services::{FrozenProject, McpServices},
     transport::ToolConnection,
 };
 use pm_model::json::to_canonical_string;
@@ -220,11 +213,95 @@ pub(crate) fn connect_engine_with_executable(
     if let Err(error) = pm_mcp::extensions::recover_all(&extensions) {
         eprintln!("Extension change recovery failed: {error}");
     }
+    // Forks of built-in panels follow the shipped built-ins quietly: only a
+    // launch after an update that changed one does any work, and only a clean
+    // merge that builds replaces the fork (no prompt either way).
+    {
+        let profile = tools.host.profile.clone();
+        std::thread::spawn(move || {
+            let extensions = crate::extension_authoring::AppExtensions::new(profile);
+            match pm_mcp::extensions::follow_shipped(&extensions) {
+                Ok(outcomes) => {
+                    for outcome in outcomes {
+                        eprintln!("Fork follows the shipped built-in: {outcome}");
+                    }
+                }
+                Err(error) => eprintln!("Following the shipped built-ins failed: {error}"),
+            }
+        });
+    }
     // Then every extension's history: first versions, then the person's saves.
     crate::extension_history::start(tools.host.profile.clone());
     automation.extensions = Some(Arc::new(extensions));
     automation.store_reads = Some(Arc::new(StoreHttp));
+    automation.services = Some(jobs.clone());
     Ok(jobs)
+}
+
+#[cfg(test)]
+pub(crate) use crate::mcp::LiveBridgeServices;
+
+impl McpServices for EngineJobs {
+    fn control_call(
+        &self,
+        project: Option<&str>,
+        op: &str,
+        args: &serde_json::Value,
+    ) -> Option<Result<serde_json::Value>> {
+        crate::panel_bridge::live_bridge().and_then(|bridge| bridge.control_call(project, op, args))
+    }
+
+    fn capture_ui_snapshot(&self, project: Option<&str>) -> Option<Result<serde_json::Value>> {
+        crate::panel_bridge::live_bridge().and_then(|bridge| bridge.capture_ui_snapshot(project))
+    }
+
+    fn record_ui_history(&self, project: Option<&str>, before: &serde_json::Value, after: &serde_json::Value) -> Option<Result<()>> {
+        crate::panel_bridge::live_bridge().and_then(|bridge| {
+            bridge.control_call(project, "ui.history.record", &serde_json::json!({"before":before,"after":after}))
+                .map(|result|result.map(|_| ()))
+        })
+    }
+
+    fn restore_ui_snapshot(
+        &self,
+        project: Option<&str>,
+        snapshot: &serde_json::Value,
+    ) -> Option<Result<()>> {
+        crate::panel_bridge::live_bridge()
+            .and_then(|bridge| bridge.restore_ui_snapshot(project, snapshot))
+    }
+
+    fn extension_ready_health(
+        &self,
+        project: Option<&str>,
+        ids: &[String],
+    ) -> Option<Result<serde_json::Value>> {
+        let project_name = project?;
+        let published = self.kernel.published(project_name)?;
+        let _ = self.resources(&published, true, &|| false);
+        let live_diag = crate::panel_bridge::live_bridge()
+            .and_then(|bridge| bridge.extension_ready_health(Some(project_name), ids))
+            .and_then(std::result::Result::ok);
+        let roots = crate::extensions::roots(&self.profile);
+        let Ok(mut rows) = pm_compat_runner::host::extension_health(&roots, Duration::from_secs(10))
+        else {
+            return None;
+        };
+        if let Some(diag) = live_diag {
+            for row in &mut rows {
+                let id_matches = row
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|id| ids.iter().any(|target| target == id));
+                if id_matches {
+                    if let Some(obj) = row.as_object_mut() {
+                        obj.insert("nativeDiagnostics".to_string(), diag.clone());
+                    }
+                }
+            }
+        }
+        Some(Ok(serde_json::Value::Array(rows)))
+    }
 }
 /// The Store's public read routes over the system HTTP stack, for
 /// `store_search`, `store_extension` and `store_source` (runs on MCP workers).
@@ -523,6 +600,21 @@ impl pm_mcp::transport::ToolConnection for AdaptiveSession {
         }
     }
 
+    /// A call's progress lines: through the bridge to a running host (the
+    /// headless host in this process has no channel back mid-call).
+    fn invoke_progress(&mut self, name: &str, args: Value, on: &mut dyn FnMut(Value)) -> Result<Value> {
+        let mode_arc = self.mode.clone();
+        let mut mode = mode_arc.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_attached(&mut mode)?;
+        match &mut *mode {
+            HeadlessMode::Proxy(bridge) => bridge.invoke_progress(name, args, on),
+            HeadlessMode::Headless(runtime) => runtime.connection.invoke(name, args),
+            HeadlessMode::Idle | HeadlessMode::HandedOff => {
+                Err(Error::unavailable("MCP host failed to attach"))
+            }
+        }
+    }
+
     fn disconnect(&mut self) -> Result<()> {
         for mut server in self.owned_servers.drain(..) {
             server.shutdown();
@@ -589,7 +681,7 @@ pub fn headless(
                 shared.connect()
             })?;
             let result = pm_mcp::aero_rpc::serve(
-                std::io::BufReader::new(std::io::stdin()),
+                crate::headless_input::stdin(),
                 std::io::stdout().lock(),
                 tools.automation.clone(),
                 profile,
@@ -605,8 +697,12 @@ pub fn headless(
         if launch.is_some() {
             session.start_eager(launch)?;
         }
-        pm_mcp::transport::serve_stdio(std::io::stdin().lock(), std::io::stdout().lock(), session)
-            .map_err(Into::into)
+        pm_mcp::transport::serve_stdio(
+            crate::headless_input::stdin(),
+            std::io::stdout().lock(),
+            session,
+        )
+        .map_err(Into::into)
     })
 }
 struct ProjectExtensions {
@@ -921,286 +1017,13 @@ impl EngineJobs {
             .ok_or_else(|| Error::conflict("The composition changed during engine work"))
     }
 
-    fn start(
-        &self,
-        published: &Arc<Published>,
-        settings: ExportSettings,
-        destination: PathBuf,
-        replace: bool,
-        look: bool,
-        preview: bool,
-        offline_as_nothing: bool,
-        studio_quality: Option<serde_json::Value>,
-        studio_render_scale: Option<f32>,
-        resources: Resources,
-    ) -> AnyResult<ExportHandle> {
-        let media = crate::media::for_session(
-            &published.snapshot,
-            &published.media,
-            published.path.as_deref(),
-            &crate::media::cache_root(&self.profile),
-        )?
-        .catalog;
-        let mut request = ExportRequest::new(
-            pm_kernel::new_id("export").as_str().into(),
-            &published.snapshot,
-            JobSpec::Export {
-                session: SessionId::new(published.snapshot.doc_id)?,
-                composition: published.snapshot.render_comp().as_str().into(),
-                settings,
-            },
-            media,
-            destination,
-        )?;
-        request.preview = preview;
-        request.replace = replace;
-        request.studio_quality = studio_quality;
-        request.studio_render_scale = studio_render_scale;
-        // The definitions its caller pinned (`Self::resources`): the
-        // window's, or with no window the same host run without a page.
-        request.resources = (*resources).clone();
-        // A capture shows the project as the viewer does; a video is a delivery.
-        request.bypass_missing_effects = bypasses_missing(look, &request.resources);
-        // As the shipped app's agent exports: silent offline clips are left
-        // out, not asked about; missing audio still fails by name. Captures
-        // refuse offline media unless they draw the card (agent stills).
-        request.without_offline = !look || offline_as_nothing;
-        let mut session = JobSession::new(request);
-        if let Some(overrides) = self.overrides.of(published.snapshot.doc_id) {
-            // A look at the window's project now may ask its realm; a frame of
-            // a frozen publication (an export realm's capture) is that realm's.
-            let current = self
-                .kernel
-                .published(&published.project)
-                .is_some_and(|now| Arc::ptr_eq(&now, published));
-            overrides.pin(&mut session, published, look && current);
-        }
-        ExportHandle::start_scheduled(&self.executable, session, self.activity.clone())
-    }
 }
-/// An agent's export as the Export sheet's options: today's defaults, with
-/// the sheet's options the agent gave laid over them, checked by the same
-/// planner as a person's export.
-fn sheet_options(
-    project: &serde_json::Value,
-    agent: &pm_mcp::services::VideoOptions,
-) -> Result<pm_promedia::export_panel::Options> {
-    let mut sheet = json!({
-        "format": agent.format,
-        "scale": 1,
-        "width": project["w"],
-        "height": project["h"],
-        "fps": project["fps"],
-        "range": agent.range,
-        "quality": "high",
-        "mblur": agent.motion_blur,
-        "audio": agent.audio,
-        "alpha": agent.alpha,
-        "captionsBurn": false,
-        "captionsSidecar": "none",
-    });
-    for (key, value) in &agent.sheet {
-        sheet[key] = value.clone();
-    }
-    pm_builtins::delivery::options(&sheet).map_err(Error::invalid)
-}
-fn failed(error: impl std::fmt::Display) -> Error {
-    Error {
-        code: "export_failed".into(),
-        message: error.to_string(),
-        backing: Some("pm-engine-service".into()),
-    }
-}
-fn finish(handle: ExportHandle) -> Result<PathBuf> {
-    finished(handle).map(|(path, _)| path)
-}
-/// A finished export's file and what the person is told with it.
-fn finished(handle: ExportHandle) -> Result<(PathBuf, Vec<String>)> {
-    let status = handle.wait().map_err(failed)?;
-    let notes = status.notes;
-    match status.state {
-        JobState::Done => status
-            .path
-            .map(|path| (PathBuf::from(path), notes))
-            .ok_or_else(|| failed("Export completed without an output path")),
-        _ => Err(failed(status.error.map(|e| e.message).unwrap_or_else(
-            || "Powermove lost contact with the export engine. Try again.".into(),
-        ))),
-    }
-}
-/// The published name made safe for a file: with a unique suffix, or as
-/// given to replace the last export of it (`replace`).
-fn file_name(name: &str, extension: &str, replace: bool) -> String {
-    let stem = name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == ' ' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(100)
-        .collect::<String>();
-    if replace {
-        return format!("{stem}.{extension}");
-    }
-    format!("{stem}-{}.{extension}", pm_kernel::new_id("export"))
-}
-impl ExportChild for EngineJobs {
-    fn video(&self, request: &VideoExportRequest) -> Result<pm_mcp::services::VideoDelivered> {
-        let frozen = &request.snapshot;
-        let cancelled = || Error {
-            code: "export_cancelled".into(),
-            message: "Export cancelled.".into(),
-            backing: None,
-        };
-        if request.cancel.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(cancelled());
-        }
-        let published = match &request.publication {
-            Some(publication) => publication.clone(),
-            None => self.published(frozen)?,
-        };
-        let project = &frozen.project;
-        let options = sheet_options(project, &request.options)?;
-        let time = project["time"].as_f64().unwrap_or(0.);
-        let plan = pm_builtins::delivery::plan(&published.snapshot, &options, time)
-            .map_err(Error::invalid)?;
-        let settings = plan
-            .settings
-            .clone()
-            .ok_or_else(|| Error::invalid("Missing render settings"))?;
-        // What the file is: the agent may have chosen its size and rate.
-        let (settings_size, settings_rate) = (settings.size, settings.frame_rate);
-        std::fs::create_dir_all(&request.directory)?;
-        let name = request
-            .options
-            .name
-            .clone()
-            .or_else(|| project["name"].as_str().map(str::to_owned))
-            .unwrap_or_else(|| "Untitled".into());
-        let replace = request.options.replace;
-        let destination =
-            request
-                .directory
-                .join(file_name(&name, options.format.extension(), replace));
-        // Caption files beside the video, as a person's export writes them.
-        let sidecar = match options.captions_sidecar.as_str() {
-            "srt" => Some(pm_captions::CaptionFormat::Srt),
-            "vtt" => Some(pm_captions::CaptionFormat::Vtt),
-            _ => None,
-        };
-        let sidecars = sidecar
-            .filter(|_| plan.captions > 0)
-            .map(|format| {
-                crate::export_coordinator::sidecar_files(
-                    &published,
-                    &options.range,
-                    format,
-                    &destination,
-                )
-            })
-            .unwrap_or_default();
-        // Told before the encode: nothing already there is replaced unless
-        // the agent asked to.
-        let existing = crate::export_coordinator::existing_outputs(&destination, &sidecars);
-        if !replace && let Some(first) = existing.first() {
-            return Err(Error::invalid(format!(
-                "“{}” is already in the export folder, and nothing there is replaced without replace true.",
-                crate::export_coordinator::shown_name(first)
-            )));
-        }
-        // Listed in Background Tasks beside the person's exports, where it can
-        // be watched and cancelled.
-        let task = crate::export_coordinator::AgentExport::start_with_cancel(
-            &name, &frozen.project_id, plan.frames, request.cancel.clone(),
-        )
-        .map_err(failed)?;
-        // Cancel in Background Tasks ends the wait for extensions too.
-        let resources = match self.resources(&published, true, &|| task.cancelled()) {
-            Ok(resources) => resources,
-            Err(_) if task.cancelled() => {
-                task.finish(Err("cancelled".into()));
-                return Err(cancelled());
-            }
-            Err(error) => {
-                task.finish(Err(error.to_string()));
-                return Err(failed(error));
-            }
-        };
-        if task.cancelled() {
-            task.finish(Err("cancelled".into()));
-            return Err(cancelled());
-        }
-        let handle = match self.start(
-            &published,
-            settings,
-            destination,
-            replace,
-            false,
-            false,
-            false,
-            request.options.studio_quality.clone(),
-            request.options.studio_render_scale,
-            resources,
-        ) {
-            Ok(handle) => handle,
-            Err(error) => {
-                task.finish(Err(error.to_string()));
-                return Err(failed(error));
-            }
-        };
-        let started = Instant::now();
-        while !matches!(
-            handle.status().state,
-            JobState::Done | JobState::Failed | JobState::Cancelled
-        ) {
-            if task.cancelled() {
-                handle.cancel();
-                break;
-            }
-            let frames = (handle.status().progress * plan.frames as f64).round() as u64;
-            task.progress(frames, plan.frames);
-            self.progress.lock().unwrap().insert(
-                frozen.document_id,
-                Progress {
-                    frames,
-                    total: Some(plan.frames),
-                    encoder: None,
-                    seconds: started.elapsed().as_secs_f64(),
-                },
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        self.progress.lock().unwrap().remove(&frozen.document_id);
-        if task.cancelled() && handle.status().state != JobState::Done {
-            let _ = handle.wait();
-            task.finish(Err("cancelled".into()));
-            return Err(cancelled());
-        }
-        let size = (settings_size.width, settings_size.height);
-        let fps = settings_rate.num as f64 / settings_rate.den as f64;
-        let result = finished(handle).and_then(|(path, notes)| {
-            crate::export_coordinator::write_sidecars(&sidecars, replace).map_err(failed)?;
-            Ok(pm_mcp::services::VideoDelivered {
-                path,
-                size: Some(size),
-                fps: Some(fps),
-                notes,
-            })
-        });
-        task.finish(result.as_ref().map(|_| ()).map_err(|e| e.message.clone()));
-        result
-    }
-    fn video_progress(&self, document: u64) -> Option<Progress> {
-        self.progress
-            .lock()
-            .unwrap()
-            .get(&document)
-            .cloned()
-    }
-}
+#[path = "mcp_export.rs"]
+mod export;
+use export::{failed, finished};
+#[cfg(test)]
+use export::sheet_options;
+
 /// One composition frame as PNG bytes, through the production export renderer.
 /// The extension realm's `render.renderFrameTo`/`snapshot`: the open
 /// composition of `project`, rendered by the engine as one PNG frame.
@@ -1406,6 +1229,51 @@ fn frame(
         resources,
     )
 }
+/// How many frames an agent's look renders at once: each is its own engine
+/// job (a child process that opens, seeks and decodes its media), so they
+/// run side by side instead of one after another.
+const FRAMES_AT_ONCE: usize = 4;
+/// Frames of `published` at `times` for an agent's look, in order, rendered
+/// [`FRAMES_AT_ONCE`] at a time. Past `budget` no new frames start and those
+/// finished are returned (at least one round).
+#[allow(clippy::too_many_arguments)]
+fn frames_side_by_side(
+    jobs: &EngineJobs,
+    published: &Arc<Published>,
+    fps: f64,
+    times: &[f64],
+    size: Size,
+    capture: Capture,
+    resources: &Resources,
+    budget: Option<Duration>,
+) -> AnyResult<Vec<Vec<u8>>> {
+    let started = Instant::now();
+    let mut out = Vec::with_capacity(times.len());
+    for round in times.chunks(FRAMES_AT_ONCE) {
+        if !out.is_empty() && budget.is_some_and(|b| started.elapsed() > b) {
+            break;
+        }
+        let rendered: Vec<AnyResult<Vec<u8>>> = std::thread::scope(|s| {
+            let running: Vec<_> = round
+                .iter()
+                .map(|&time| {
+                    let resources = resources.clone();
+                    s.spawn(move || {
+                        frame(jobs, published, fps, time, size, MCP_LOOK, &never, capture, resources)
+                    })
+                })
+                .collect();
+            running
+                .into_iter()
+                .map(|r| r.join().unwrap_or_else(|_| Err(anyhow::anyhow!("A frame render failed."))))
+                .collect()
+        });
+        for bytes in rendered {
+            out.push(bytes?);
+        }
+    }
+    Ok(out)
+}
 #[allow(clippy::too_many_arguments)]
 fn frame_with(
     jobs: &EngineJobs,
@@ -1506,676 +1374,16 @@ fn first_png(directory: &Path) -> AnyResult<Vec<u8>> {
         frames.first().context("Render produced no frame")?,
     )?)
 }
-fn base64(bytes: &[u8]) -> String {
-    use base64::Engine;
-    base64::engine::general_purpose::STANDARD.encode(bytes)
-}
-const IMPORT_LIMIT: u64 = 512 << 20;
 /// Import Media's kinds and types, plus the 3D models only agents import.
-fn media_type(path: &Path) -> Option<(&'static str, String)> {
-    if let Some(found) = pm_builtins::media_import::classify(path) {
-        return Some(found);
-    }
-    let extension = path.extension()?.to_str()?.to_lowercase();
-    let mime = match extension.as_str() {
-        "hdr" => return Some(("image", "image/vnd.radiance".into())),
-        "exr" => return Some(("image", "image/x-exr".into())),
-        "glb" => "model/gltf-binary",
-        "gltf" => "model/gltf+json",
-        "obj" => "model/obj",
-        "fbx" => "model/fbx",
-        _ => return None,
-    };
-    Some(("model", mime.into()))
-}
-use pm_kernel::media_archive::sampled_fingerprint as fingerprint;
-impl MediaImporter for EngineJobs {
-    fn update_svg(
-        &self,
-        frozen: &FrozenProject,
-        layer: &str,
-        writer: u32,
-    ) -> Result<pm_mcp::services::SvgUpdate> {
-        let published = self.published(frozen)?;
-        pm_builtins::svg_import::update_from_file(
-            &self.kernel,
-            &frozen.project_id,
-            &published,
-            &self.profile,
-            layer,
-            pm_kernel::Caller::realm(writer, 1, pm_kernel::Origin::Mcp),
-        )
-        .map(|outcome| pm_mcp::services::SvgUpdate {
-            revision: outcome.revision,
-            notes: outcome.notes,
-        })
-        .map_err(Error::invalid)
-    }
-
-    fn import(&self, request: &MediaImport) -> Result<ImportedMedia> {
-        let path = &request.path;
-        if !path.is_absolute() {
-            return Err(Error::invalid("Provide an absolute local media file path."));
-        }
-        if let Some(fps) = request.sequence {
-            return self.import_sequence(request, fps);
-        }
-        let size = std::fs::metadata(path)
-            .map_err(|_| {
-                Error::invalid(
-                    "The source is unavailable locally. Download cloud files first; no media was changed.",
-                )
-            })?
-            .len();
-        if size > IMPORT_LIMIT {
-            return Err(Error::invalid("Import local files up to 512 MiB."));
-        }
-        if crate::colour::lut_file(path).is_some() {
-            return self.import_lut(request, size);
-        }
-        if let Some(error) = pm_scene3d::import::path::unsupported(path) {
-            return Err(Error::invalid(error));
-        }
-        let (kind, mut mime) =
-            media_type(path).ok_or_else(|| Error::invalid("Unsupported media file."))?;
-        let fingerprint = fingerprint(path, size).map_err(failed)?;
-        if request
-            .expected_fingerprint
-            .as_ref()
-            .is_some_and(|expected| *expected != fingerprint)
-        {
-            return Err(Error::invalid(
-                "The chosen file does not match expectedFingerprint; no media was changed.",
-            ));
-        }
-        let project = &request.frozen.project;
-        if let Some(asset) = &request.replace
-            && project["assets"][asset]["kind"] != kind
-        {
-            return Err(Error::invalid(
-                "Replace media with a file of the same kind.",
-            ));
-        }
-        let environment = matches!(mime.as_str(), "image/vnd.radiance" | "image/x-exr");
-        let image_size = environment
-            .then(|| pm_engine_service::studio::probe_environment(path))
-            .transpose()
-            .map_err(|e| {
-                Error::invalid(format!("This environment image could not be read: {e}"))
-            })?;
-        // The clip's own length (first frame start to last frame end), as
-        // the Project panel's import records it.
-        // A relinked asset keeps reading its file's times as it did, so its
-        // lengths are measured that way.
-        let timing = match &request.replace {
-            Some(asset) => pm_builtins::media_import::asset_timing(project["assets"].get(asset)),
-            None => pm_media::clip::ClipTiming::Presentation,
-        };
-        let unreadable = |_| Error::invalid("This file could not be read as media.");
-        // A still is read as Import Media reads it (its displayed size), not
-        // by the container probe, which refuses stills it cannot address
-        // (TGA).
-        let still_size = (kind == "image" && !environment)
-            .then(|| pm_media::facts::media_facts_as(path, None, timing))
-            .transpose()
-            .map_err(unreadable)?
-            .and_then(|facts| facts.display_size);
-        let probe = (!matches!(kind, "model" | "image") && !environment)
-            .then(|| pm_media::probe::probe(path).map(|probed| probed.probe))
-            .transpose()
-            .map_err(unreadable)?;
-        let video = probe.as_ref().and_then(|probe| probe.video.as_ref());
-        let [width, height] = [0, 1].map(|i| {
-            image_size
-                .or(still_size)
-                .map(|d| f64::from(d[i]))
-                .or_else(|| video.map(|video| f64::from([video.width, video.height][i])))
-        });
-        let duration = probe
-            .as_ref()
-            .and_then(|probe| probe.duration_as(timing))
-            .filter(|_| kind != "image");
-        let has_audio = probe
-            .as_ref()
-            .is_some_and(|probe| probe.streams.iter().any(|stream| stream.audio.is_some()));
-        let archive = Archive::open(&self.profile).map_err(failed)?;
-        let prepared = (kind == "model")
-            .then(|| pm_scene3d::import::path::prepare(path))
-            .transpose()
-            .map_err(failed)?;
-        let staged = prepared
-            .as_ref()
-            .map(|model| {
-                let dir = tempfile::tempdir()?;
-                let file = dir.path().join(&model.name);
-                std::fs::write(&file, &model.bytes)?;
-                Ok::<_, std::io::Error>((dir, file))
-            })
-            .transpose()
-            .map_err(failed)?;
-        let retained_path = staged.as_ref().map_or(path.as_path(), |(_, p)| p.as_path());
-        if kind == "model" {
-            mime = media_type(retained_path)
-                .ok_or_else(|| Error::invalid("Unsupported model"))?
-                .1;
-        }
-        let original = archive
-            .retain_path(retained_path, &mime, &AtomicBool::new(false))
-            .map_err(failed)?;
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let imported = |status, asset: String, revision, layer, svg_report| ImportedMedia {
-            status,
-            asset,
-            name: name.clone(),
-            kind: kind.into(),
-            width,
-            height,
-            duration,
-            has_audio,
-            fingerprint: fingerprint.clone(),
-            revision,
-            note: None,
-            layer,
-            svg_report,
-        };
-        let published = self.published(&request.frozen)?;
-        let placement =
-            |asset: &str| -> Result<Option<(String, pm_kernel::Command, Option<Vec<String>>)>> {
-                let Some(options) = &request.svg else {
-                    return Ok(None);
-                };
-                if !pm_builtins::media_import::is_svg_path(path) {
-                    return Ok(None);
-                }
-                let root = published
-                    .snapshot
-                    .root()
-                    .ok_or_else(|| Error::invalid("Open a project first."))?;
-                let comp = options
-                    .comp
-                    .clone()
-                    .or_else(|| published.snapshot.open_comp());
-                let node = pm_kernel::model::comp_node(root, comp.as_deref())
-                    .ok_or_else(|| Error::invalid("The target composition was removed."))?;
-                let number = |key: &str, fallback| {
-                    node.get(key)
-                        .and_then(|n| n.to_value().as_f64())
-                        .unwrap_or(fallback)
-                };
-                let place = pm_builtins::svg_import::Placement {
-                    file: &name,
-                    source: Some(path),
-                    asset,
-                    at: options.at,
-                    duration: (number("dur", 5.) - options.at).max(1. / number("fps", 30.)),
-                    center: (number("w", 1920.) / 2., number("h", 1080.) / 2.),
-                    index: None,
-                    track: None,
-                    comp,
-                    update: None,
-                };
-                let bytes = std::fs::read(original.path()).map_err(failed)?;
-                if options.image {
-                    let size = pm_media::image::svg::SvgDocument::from_data(&bytes)
-                        .map_err(failed)?
-                        .size();
-                    pm_builtins::svg_import::flat_image(asset, &name, size, &place)
-                        .map(|(layer, command)| Some((layer, command, None)))
-                        .map_err(Error::invalid)
-                } else {
-                    pm_builtins::svg_import::plan(&bytes, place)
-                        .map(|(notice, command)| Some((notice.layer, command, Some(notice.notes))))
-                        .map_err(Error::invalid)
-                }
-            };
-        let same_bytes = |entry: &pm_kernel::project_io::MediaEntry| {
-            use pm_kernel::project_io::MediaSource::{Embedded, File, Memory};
-            match &entry.source {
-                File { sha256, .. } | Embedded { sha256, .. } => {
-                    sha256.as_deref() == Some(original.hash())
-                }
-                Memory(_) => false,
-            }
-        };
-        if request.replace.is_none()
-            && let Some(entry) = published.media.iter().find(|entry| {
-                same_bytes(entry) && project["assets"][entry.id.to_string()].is_object()
-            })
-        {
-            let asset = entry.id.to_string();
-            let Some((layer, command, report)) = placement(&asset)? else {
-                return Ok(imported(
-                    "already_imported",
-                    asset,
-                    request.frozen.revision,
-                    None,
-                    None,
-                ));
-            };
-            let reply = self
-                .kernel
-                .call(
-                    &request.frozen.project_id,
-                    pm_kernel::Request::new(
-                        pm_kernel::Caller::realm(request.writer, 1, pm_kernel::Origin::Mcp),
-                        pm_kernel::Call::Transact {
-                            label: Some("Import SVG".into()),
-                            expected_revision: Some(published.revision()),
-                            body: pm_kernel::WriteBody::Commands(vec![command]),
-                        },
-                    )
-                    .with_document(published.snapshot.doc_id),
-                )
-                .wait()
-                .ok_or_else(|| Error::unavailable("The app is closing."))?
-                .map_err(Error::kernel)?;
-            if let pm_kernel::Reply::Throw(error) = &reply.reply {
-                return Err(Error::kernel(error));
-            }
-            return Ok(imported(
-                "already_imported",
-                asset,
-                reply.revision,
-                Some(layer),
-                report,
-            ));
-        }
-        let id = request
-            .replace
-            .clone()
-            .unwrap_or_else(|| pm_kernel::new_id("asset"));
-        let previous = request
-            .replace
-            .as_ref()
-            .and_then(|asset| published.media.get(asset))
-            .map(|entry| archive.retain_entry(entry))
-            .transpose()
-            .map_err(failed)?;
-        let mut metadata = json!({"name":name,"kind":kind,"mimeType":mime,"fingerprint":fingerprint,
-            "sourcePath":path,"size":size,"w":width.unwrap_or(0.),"h":height.unwrap_or(0.),
-            "dur":duration.unwrap_or(0.),"hasAudio":has_audio,"persisted":true});
-        if kind == "model" {
-            metadata["format"] = json!(
-                retained_path
-                    .extension()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-            );
-        }
-        if kind == "video" {
-            metadata["audioDur"] = json!(
-                probe
-                    .as_ref()
-                    .and_then(|probe| pm_media::facts::audio_duration(probe, timing))
-                    .unwrap_or(0.)
-            );
-        }
-        // Every audio stream of a multi-track file is listed and heard, as
-        // when a person imports it; a relink keeps what was heard.
-        let streams = probe
-            .as_ref()
-            .map(pm_media::facts::audio_streams)
-            .unwrap_or_default();
-        if let Some(asset) = &request.replace {
-            let old = published
-                .snapshot
-                .root()
-                .and_then(|root| root.get("assets")?.get(asset)?.get("audioStreams"))
-                .and_then(|streams| {
-                    serde_json::from_str(&pm_model::json::to_canonical_string(&streams.to_value()))
-                        .ok()
-                });
-            pm_builtins::media_import::relink_streams(
-                &mut metadata,
-                old.as_ref(),
-                &streams,
-                previous.as_ref(),
-                &original,
-            );
-        } else if let Some(streams) = pm_media::facts::asset_audio_streams(&streams) {
-            metadata["audioStreams"] = streams;
-        }
-        // As a person's import: a new clip's times address the file's
-        // presentation; a replaced asset keeps the reading it was edited with.
-        if request.replace.is_none() && matches!(kind, "video" | "audio") {
-            metadata["timing"] = json!(pm_media::clip::ClipTiming::imported());
-        }
-        let (layer, place, report) = placement(&id)?
-            .map_or((None, vec![], None), |(layer, command, report)| {
-                (Some(layer), vec![command], report)
-            });
-        let revision = self.admit(
-            request, &published, &id, &metadata, original, previous, place,
-        )?;
-        let status = if request.replace.is_some() {
-            "replaced"
-        } else {
-            "imported"
-        };
-        Ok(imported(status, id, revision, layer, report))
-    }
-}
+#[path = "mcp_import.rs"]
+mod import;
+#[path = "mcp_media.rs"]
+mod media_io;
+pub(crate) use media_io::{Rgba, decode_png, fit, image, png};
+#[cfg(test)]
+use media_io::picture_shift;
 impl EngineJobs {
-    /// An image sequence, as File ▸ Import Image Sequence imports it
-    /// (`pm_builtins::media_import::choose_image_sequence`): one clip read in
-    /// place, its numbered files at `fps`, its manifest retained as its
-    /// original. Replacing an asset with one relinks it to these files.
-    fn import_sequence(&self, request: &MediaImport, fps: f64) -> Result<ImportedMedia> {
-        use pm_builtins::media_import::{SEQUENCE_MIME, choose_image_sequence};
-        let chosen = choose_image_sequence(&request.path, fps, &AtomicBool::new(false))
-            .map_err(Error::invalid)?
-            .ok_or_else(|| Error::unavailable("The import was cancelled."))?;
-        let project = &request.frozen.project;
-        if let Some(asset) = &request.replace
-            && project["assets"][asset]["kind"] != "video"
-        {
-            return Err(Error::invalid(
-                "Replace media with a file of the same kind.",
-            ));
-        }
-        let size = std::fs::metadata(&chosen.path).map_err(failed)?.len();
-        let fingerprint = fingerprint(&chosen.path, size).map_err(failed)?;
-        let archive = Archive::open(&self.profile).map_err(failed)?;
-        let original = archive
-            .retain_path(&chosen.path, SEQUENCE_MIME, &AtomicBool::new(false))
-            .map_err(failed)?;
-        let mut metadata = chosen.asset.clone();
-        metadata["mimeType"] = json!(SEQUENCE_MIME);
-        metadata["fingerprint"] = json!(fingerprint);
-        let number = |key: &str| metadata[key].as_f64();
-        let imported = |status, asset: String, revision| ImportedMedia {
-            status,
-            asset,
-            name: metadata["name"].as_str().unwrap_or_default().to_owned(),
-            kind: "video".into(),
-            width: number("w"),
-            height: number("h"),
-            duration: number("dur"),
-            has_audio: false,
-            fingerprint: fingerprint.clone(),
-            revision,
-            note: chosen.missing.clone(),
-            layer: None,
-            svg_report: None,
-        };
-        let published = self.published(&request.frozen)?;
-        // The same frames at the same rate are the same manifest bytes.
-        if request.replace.is_none()
-            && let Some(entry) = published.media.iter().find(|entry| {
-                use pm_kernel::project_io::MediaSource::{Embedded, File};
-                matches!(&entry.source, File { sha256, .. } | Embedded { sha256, .. }
-                    if sha256.as_deref() == Some(original.hash()))
-                    && project["assets"][entry.id.to_string()].is_object()
-            })
-        {
-            return Ok(imported(
-                "already_imported",
-                entry.id.to_string(),
-                request.frozen.revision,
-            ));
-        }
-        let id = request
-            .replace
-            .clone()
-            .unwrap_or_else(|| pm_kernel::new_id("asset"));
-        let previous = request
-            .replace
-            .as_ref()
-            .and_then(|asset| published.media.get(asset))
-            .map(|entry| archive.retain_entry(entry))
-            .transpose()
-            .map_err(failed)?;
-        let revision = self.admit(
-            request,
-            &published,
-            &id,
-            &metadata,
-            original,
-            previous,
-            vec![],
-        )?;
-        let status = if request.replace.is_some() {
-            "replaced"
-        } else {
-            "imported"
-        };
-        Ok(imported(status, id, revision))
-    }
-
-    /// Admits the asset `id` with `metadata` and its retained `original`
-    /// (replacing `previous`) into the project as one media edit; answers
-    /// the project's revision.
-    fn admit(
-        &self,
-        request: &MediaImport,
-        published: &Published,
-        id: &str,
-        metadata: &serde_json::Value,
-        original: pm_kernel::media_archive::Original,
-        previous: Option<pm_kernel::media_archive::Original>,
-        place: Vec<pm_kernel::Command>,
-    ) -> Result<u64> {
-        let catalog =
-            pm_panel_media::Catalog::published(published).map_err(|e| failed(format!("{e:?}")))?;
-        let edit = catalog
-            .prepare_import(
-                &catalog.stamp,
-                vec![pm_panel_media::StoredAsset {
-                    id: id.to_owned(),
-                    metadata: pm_model::json::parse(&metadata.to_string()).map_err(failed)?,
-                    original_version: original.version().into(),
-                }],
-                request.folder.clone(),
-                request.replace.clone(),
-                &[],
-            )
-            .map_err(|e| match e {
-                pm_panel_media::Error::MissingItem => {
-                    Error::invalid("Choose an existing media folder.")
-                }
-                other => failed(format!("{other:?}")),
-            })?;
-        let expected = published
-            .snapshot
-            .root()
-            .and_then(|root| root.get("assets"))
-            .and_then(|assets| assets.get(id))
-            .map(pm_model::Node::to_value);
-        let writer = pm_kernel::Caller::realm(request.writer, 1, pm_kernel::Origin::Mcp);
-        let ack = self
-            .kernel
-            .call(
-                &request.frozen.project_id,
-                edit.request_with_media(
-                    writer,
-                    vec![pm_kernel::MediaBinding {
-                        asset: id.to_owned(),
-                        expected,
-                        original,
-                        previous,
-                    }],
-                    place,
-                ),
-            )
-            .wait()
-            .ok_or_else(|| Error::unavailable("The app is closing."))?
-            .map_err(Error::kernel)?;
-        if let pm_kernel::Reply::Throw(error) = &ack.reply {
-            return Err(Error::kernel(error));
-        }
-        Ok(ack.revision)
-    }
-
-    /// A `.cube` or `.3dl` file, read as Apply LUT… reads it and kept in the
-    /// media archive, becomes a `lut` asset; `add_effect applyColorLut` with
-    /// `inputs: {lut: {kind: "asset", assetId}}` applies it.
-    fn import_lut(&self, request: &MediaImport, size: u64) -> Result<ImportedMedia> {
-        let path = &request.path;
-        if request.replace.is_some() {
-            return Err(Error::invalid(
-                "Relink a LUT by importing it, then set_effect on the existing effect with \
-                 patch {\"inputs\":{\"lut\":{\"kind\":\"asset\",\"assetId\":\"<new asset>\"}}}.",
-            ));
-        }
-        let retained = crate::colour::retain_lut(&self.profile, path).map_err(Error::invalid)?;
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let fingerprint = fingerprint(path, size).map_err(failed)?;
-        let id = pm_kernel::new_id("lut");
-        let asset = crate::colour::lut_asset(&name, &retained);
-        let writer = pm_kernel::Caller::realm(request.writer, 1, pm_kernel::Origin::Mcp);
-        let ack = self
-            .kernel
-            .call(
-                &request.frozen.project_id,
-                pm_kernel::Request::new(
-                    writer,
-                    pm_kernel::Call::Transact {
-                        label: Some("Import LUT".into()),
-                        body: pm_kernel::WriteBody::Commands(vec![
-                            pm_kernel::MediaCommand::AddAsset {
-                                asset_id: id.clone(),
-                                asset,
-                            }
-                            .into(),
-                        ]),
-                        expected_revision: Some(request.frozen.revision),
-                    },
-                )
-                .with_document(request.frozen.document_id),
-            )
-            .wait()
-            .ok_or_else(|| Error::unavailable("The app is closing."))?
-            .map_err(Error::kernel)?;
-        if let pm_kernel::Reply::Throw(error) = &ack.reply {
-            return Err(Error::kernel(error));
-        }
-        Ok(ImportedMedia {
-            status: "imported",
-            asset: id,
-            name,
-            kind: "lut".into(),
-            width: None,
-            height: None,
-            duration: None,
-            has_audio: false,
-            fingerprint,
-            revision: ack.revision,
-            note: None,
-            layer: None,
-            svg_report: None,
-        })
-    }
-}
-/// The last thing the agent said, which is what a caller wants at a glance.
-fn thread_summary(thread: &Value) -> Value {
-    let messages = thread["conversation"]
-        .as_array()
-        .map_or(&[][..], Vec::as_slice);
-    pm_agents::conversation::for_agent(messages)
-        .into_iter()
-        .rev()
-        .find(|message| message.role == "assistant")
-        .map_or(Value::Null, |message| json!(message.text))
-}
-fn describe_thread(thread: &Value) -> Value {
-    let settings = |key: &str| thread[key].clone();
-    let status = thread["lastRunStatus"].as_str().unwrap_or("idle");
-    json!({"threadId":thread["id"],"title":thread["title"],"updatedAt":thread["updatedAt"],
-        "provider":settings("provider"),"model":settings("model"),
-        "reasoningEffort":settings("reasoningEffort"),"access":thread["access"].as_str().unwrap_or("project"),
-        "busy":matches!(status, "queued" | "running" | "waiting"),"runId":thread["lastRunId"],
-        "status":status,"summary":thread_summary(thread)})
-}
-impl ThreadArchive for EngineJobs {
-    fn read(&self, tool: &str, project: Option<&str>, args: &Value) -> Result<Value> {
-        use pm_kernel::profile::{ProfileCall, ProfileReply};
-        let project_id = project.unwrap_or("builtin-application");
-        let reply = self
-            .kernel
-            .profile(ProfileCall::AgentGet {
-                application: project.is_none(),
-                key: format!("agentThreads.{project_id}"),
-            })
-            .wait()
-            .ok_or_else(|| Error::invalid("Agent storage is unavailable."))?
-            .map_err(|error| Error::invalid(error.to_string()))?;
-        let ProfileReply::AgentValue(archive) = reply else {
-            return Err(Error::invalid("Agent storage is unavailable."));
-        };
-        let archive = archive.unwrap_or_else(|| json!({"threads":[]}));
-        let threads = archive["threads"].as_array().map_or(&[][..], Vec::as_slice);
-        let count = |key: &str, default: usize| args[key].as_u64().map_or(default, |n| n as usize);
-        let offset = count("offset", 0);
-        if tool == "thread_list" {
-            let limit = count("limit", 30);
-            let page = threads.iter().skip(offset).take(limit);
-            return Ok(
-                json!({"threads":page.map(describe_thread).collect::<Vec<_>>(),
-                "total":threads.len(),
-                "nextOffset":(offset + limit < threads.len()).then_some(offset + limit)}),
-            );
-        }
-        let thread = threads
-            .iter()
-            .find(|thread| thread["id"] == args["threadId"])
-            .ok_or_else(|| Error::invalid("This thread does not exist in the current project."))?;
-        let conversation = thread["conversation"]
-            .as_array()
-            .map_or(&[][..], Vec::as_slice);
-        let limit = count("limit", 20);
-        let start = count("textOffset", 0);
-        let width = count("maxCharsPerMessage", 12_000).min(160_000 / limit);
-        let messages = conversation
-            .iter()
-            .enumerate()
-            .skip(offset)
-            .take(limit)
-            .map(|(position, message)| {
-                let source = pm_agents::conversation::message_text(message)
-                    .encode_utf16()
-                    .collect::<Vec<_>>();
-                let end = (start + width).min(source.len());
-                let text = String::from_utf16_lossy(source.get(start..end).unwrap_or_default());
-                let role = if message["role"] == "trace" {
-                    json!("assistant")
-                } else {
-                    message["role"].clone()
-                };
-                json!({"position":position,"role":role,"text":text,"truncated":end < source.len(),
-                "nextTextOffset":(end < source.len()).then_some(end)})
-            })
-            .collect::<Vec<_>>();
-        Ok(
-            json!({"thread":describe_thread(thread),"messages":messages,"activity":"","questions":[],
-            "nextOffset":(offset + limit < conversation.len()).then_some(offset + limit)}),
-        )
-    }
-}
-impl MediaRegistry for EngineJobs {
-    fn state(&self, project: &str, asset: &str) -> MediaState {
-        let Some(published) = self.kernel.published(project) else {
-            return MediaState::default();
-        };
-        let linked = || {
-            let root = published.snapshot.root()?;
-            let record = root.get("assets")?.get(asset)?.to_value();
-            let path = record.get("sourcePath").or_else(|| record.get("path"))?;
-            Some(Path::new(&*path.as_js_string()?.to_string_lossy()).is_file())
-        };
-        MediaState {
-            available: published.media.get(asset).is_some() || linked() == Some(true),
-            ..Default::default()
-        }
-    }
-}
-impl EngineHook for EngineJobs {
-    fn prepare_definitions(&self, project: &str, document: u64, revision: u64) -> Result<()> {
+    fn prepare_definitions_on_host(&self, project: &str, document: u64, revision: u64) -> Result<()> {
         let published = self
             .kernel
             .published(project)
@@ -2186,7 +1394,7 @@ impl EngineHook for EngineJobs {
             .map_err(|error| Error::invalid(error.to_string()))
     }
 
-    fn eval_registrations(&self, project: &str, document: u64, revision: u64) -> Result<Value> {
+    fn eval_registrations_on_host(&self, project: &str, document: u64, revision: u64) -> Result<Value> {
         use pm_protocol::definitions::DefinitionKind;
         let published = self.published_at(project, document, revision)?;
         let resources = self.resources(&published, true, &never).map_err(failed)?;
@@ -2230,7 +1438,7 @@ impl EngineHook for EngineJobs {
         )
     }
 
-    fn extension_probe(
+    fn extension_probe_on_host(
         &self,
         project: &str,
         document: u64,
@@ -2266,7 +1474,7 @@ impl EngineHook for EngineJobs {
         Ok(json!(probes))
     }
 
-    fn measure_frame_time(
+    fn measure_frame_time_on_host(
         &self,
         project: &str,
         document: u64,
@@ -2419,85 +1627,7 @@ impl EngineHook for EngineJobs {
         Ok(json!({"revision":revision,"enabledMs":enabled_ms,"disabledMs":disabled_ms}))
     }
 
-    fn render_effect_lab(
-        &self,
-        request: &pm_mcp::effect_lab::Request,
-        context: &pm_mcp::effect_lab::Context,
-        cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> Result<pm_mcp::services::ToolOutput> {
-        use pm_mcp::effect_lab::Backdrop;
-        let deadline = Instant::now() + EXTENSIONS_WAIT;
-        let stop = || cancelled() || Instant::now() >= deadline;
-
-        let backdrop = if let Backdrop::Composition {
-            composition_id,
-            time,
-        } = &request.backdrop
-        {
-            let frozen = context
-                .project
-                .as_ref()
-                .ok_or_else(|| Error::invalid("Open the backdrop's project first."))?;
-            let mut published =
-                (*self.published_at(&frozen.id, frozen.document, frozen.revision)?).clone();
-            published.snapshot =
-                pm_mcp::automation::composition_snapshot(&published.snapshot, composition_id)?;
-            let published = Arc::new(published);
-            let root = published
-                .snapshot
-                .root()
-                .ok_or_else(|| Error::invalid("No open project"))?;
-            let comp = pm_kernel::model::comp_node(root, Some(composition_id)).unwrap_or(root);
-            let number = |key| comp.get(key).and_then(|value| value.to_value().as_f64());
-            let duration = number("dur").unwrap_or(10.);
-            if *time >= duration {
-                return Err(Error::invalid(
-                    "Choose a time within the backdrop composition.",
-                ));
-            }
-            let resources = self.resources(&published, true, &stop).map_err(failed)?;
-            std::fs::create_dir_all(&self.cache)?;
-            Some(
-                frame(
-                    self,
-                    &published,
-                    number("fps").unwrap_or(30.),
-                    *time,
-                    Size::new(request.width, request.height),
-                    MCP_LOOK,
-                    &stop,
-                    Capture::AgentStill,
-                    resources,
-                )
-                .map_err(failed)?,
-            )
-        } else {
-            None
-        };
-        let definition = self.lab_definition(request, context, &stop)?;
-        crate::effect_lab::render(request, context, &definition, backdrop.as_deref(), &stop)
-            .map_err(|error| Error::invalid(error.to_string()))
-    }
-    fn capture(&self, _: &CaptureRequest) -> Result<Value> {
-        Err(Error::invalid("Frame capture needs a frozen project"))
-    }
-    fn scene3d_assets(
-        &self,
-        frozen: &FrozenProject,
-    ) -> Result<Arc<dyn pm_scene3d::geometry::AssetGeometry>> {
-        let published = self.published(frozen)?;
-        let media = crate::media::for_session(
-            &published.snapshot,
-            &published.media,
-            published.path.as_deref(),
-            &crate::media::cache_root(&self.profile),
-        )
-        .map_err(failed)?;
-        Ok(Arc::new(pm_scene3d::geometry::FileAssets::new(
-            media.catalog.originals.into_iter().collect(),
-        )))
-    }
-    fn capture_snapshot(&self, request: &CaptureRequest, frozen: &FrozenProject) -> Result<Value> {
+    fn snapshot_frames(&self, request: &CaptureRequest, frozen: &FrozenProject) -> Result<Vec<Vec<u8>>> {
         let published = self.published(frozen)?;
         let project = &frozen.project;
         let (w, h) = (
@@ -2511,253 +1641,62 @@ impl EngineHook for EngineJobs {
         let width = (w * scale).round().max(2.0) as u32;
         let height = (h * scale).round().max(2.0) as u32;
         std::fs::create_dir_all(&self.cache)?;
-        let mut images = vec![];
-        for time in &request.times {
-            let size = Size::new(width, height);
-            let bytes =
-                // render_frames is a look at the project: offline media draws
-                // the Media Offline card. Nothing caches these stills.
-                frame(
-                    self,
-                    &published,
-                    fps,
-                    *time,
-                    size,
-                    MCP_LOOK,
-                    &never,
-                    Capture::AgentStill,
-                    self.resources(&published, true, &never).map_err(failed)?,
-                )
-                .map_err(failed)?;
-            images.push(format!("data:image/png;base64,{}", base64(&bytes)));
-        }
-        Ok(json!({"times":request.times,"images":images}))
+        // render_frames is a look at the project: offline media draws the
+        // Media Offline card. Nothing caches these stills.
+        let resources = self.resources(&published, true, &never).map_err(failed)?;
+        let size = Size::new(width, height);
+        frames_side_by_side(
+            self,
+            &published,
+            fps,
+            &request.times,
+            size,
+            Capture::AgentStill,
+            &resources,
+            None,
+        )
+        .map_err(failed)
     }
-    fn resolve_media(&self, request: &MediaRequest) -> Result<MediaSource> {
-        let path = self.original(request)?;
-        let timing = pm_media::probe::probe_timing(&path).map_err(failed)?;
-        Ok(MediaSource {
-            asset: request.asset.clone().unwrap_or_default(),
-            duration: seconds(timing.duration_us),
-            proxy: false,
-            layer: None,
-        })
-    }
-    fn probe(&self, request: &MediaRequest, _: &MediaSource) -> Result<Probe> {
-        let probe = pm_media::probe::probe(&self.original(request)?)
-            .map_err(failed)?
-            .probe;
-        let fps = probe.video.as_ref().and_then(|video| {
-            video
-                .nominal_rate
-                .as_ref()
-                .map(|rate| rate.rate.num() as f64 / rate.rate.den() as f64)
-        });
-        let video = probe
-            .video
+    fn layout_on_host(&self, request: &FrameRequest) -> Result<pm_mcp::media_tools::Layout> {
+        let times: Vec<f64> = request.frames.iter().map(|f| f.source).collect();
+        let frames = self.source_frames(&request.request, &times, (request.width, request.height))?;
+        let frames_out = frames
             .iter()
-            .map(|video| {
-                json!({"index":probe.video_stream,"codec":video.codec.codec,"width":video.width,
-                    "height":video.height,"fps":fps,"alpha":video.alpha.is_some()})
+            .map(|(pixels, w, h)| pm_mcp::media_tools::FrameLayout {
+                faces: crate::faces::in_one(pixels, *w, *h),
+                bodies: crate::faces::bodies_in_one(pixels, *w, *h),
+                text: crate::overlays::text_lines(pixels, *w, *h),
             })
             .collect();
-        let mut audio = vec![];
-        let mut other = 0;
-        for stream in &probe.streams {
-            match &stream.audio {
-                Some(a) => audio.push(json!({"index":stream.index,"codec":a.codec,
-                    "sampleRate":a.sample_rate,"channels":a.channels})),
-                None if Some(stream.index) != probe.video_stream => other += 1,
-                None => {}
-            }
-        }
-        let duration = seconds(probe.duration_us);
-        Ok(Probe {
-            format: Some(probe.container.clone()),
-            duration,
-            start: seconds(probe.start_us).unwrap_or(0.),
-            bitrate_kbps: duration
-                .filter(|d| *d > 0.)
-                .map(|d| probe.size as f64 * 8. / d / 1000.),
-            video,
-            audio,
-            other_streams: other,
-        })
+        Ok(pm_mcp::media_tools::Layout { frames: frames_out, graphics: crate::overlays::graphics(&frames) })
     }
-    fn sample(&self, request: &FrameRequest) -> Result<Vec<Image>> {
+    fn faces_on_host(&self, request: &FrameRequest) -> Result<Vec<[f64; 4]>> {
         let times: Vec<f64> = request.frames.iter().map(|f| f.source).collect();
-        self.source_frames(&request.request, &times, (request.width, request.height))?
-            .iter()
-            .map(|(pixels, w, h)| image(pixels, *w, *h))
-            .collect()
-    }
-    fn sheet(&self, request: &SheetRequest) -> Result<Image> {
-        let times: Vec<f64> = request.cells.iter().map(|c| c.source).collect();
-        let size = (request.plan.cell_width, request.plan.cell_height);
-        let cells = self.source_frames(&request.request, &times, size)?;
-        sheet(&cells, &request.plan)
+        let frames = self.source_frames(&request.request, &times, (request.width, request.height))?;
+        Ok(crate::faces::detect(&frames))
     }
     /// Each cell is a full engine job, so a long sheet returns a finished prefix.
-    fn composition_sheet(&self, request: &SheetRequest) -> Result<SheetOutput> {
+    fn sheet_frames(&self, request: &SheetRequest, times: &[f64]) -> Result<Vec<Vec<u8>>> {
         let frozen = &request.request.snapshot;
         let published = self.published(frozen)?;
         let fps = frozen.project["fps"].as_f64().unwrap_or(30.);
         let size = Size::new(request.plan.cell_width, request.plan.cell_height);
         std::fs::create_dir_all(&self.cache)?;
-        let started = Instant::now();
-        let mut cells = vec![];
-        for cell in &request.cells {
-            if !cells.is_empty() && started.elapsed() > Duration::from_secs(45) {
-                break;
-            }
-            let bytes = frame(
-                self,
-                &published,
-                fps,
-                cell.source,
-                size,
-                MCP_LOOK,
-                &never,
-                Capture::Sheet,
-                self.resources(&published, true, &never).map_err(failed)?,
-            )
-            .map_err(failed)?;
-            cells.push(decode_png(&bytes).map_err(failed)?);
-        }
-        let aspect = request.plan.cell_width as f64 / request.plan.cell_height as f64;
-        let plan = pm_mcp::media_tools::plan_sheet(
-            cells.len(),
-            aspect,
-            Some(request.plan.columns).filter(|_| cells.len() == request.cells.len()),
-        );
-        Ok(SheetOutput {
-            image: sheet(&cells, &plan)?,
-            completed: cells.len(),
-        })
-    }
-    /// Loudness and silences of what the mix plays from the asset: its heard
-    /// streams on its clip's timeline (`pm_audio::waveform::clip_envelope`).
-    fn waveform(&self, request: &WaveformRequest) -> Result<Waveform> {
-        const BUCKETS_PER_SECOND: f64 = 100.;
-        let path = self.original(&request.request)?;
-        let published = self.published(&request.request.snapshot)?;
-        let record = request
-            .request
-            .asset
-            .as_ref()
-            .and_then(|asset| asset["id"].as_str())
-            .and_then(|id| published.snapshot.root()?.get("assets")?.get(id));
-        let streams = pm_audio::graph::selected_streams(record);
-        if streams.is_empty() {
-            return Err(Error::invalid("This media's audio streams are all off."));
-        }
-        let (envelope, rate) = pm_audio::waveform::clip_envelope(
-            &path,
-            &streams,
-            pm_audio::graph::clip_timing(record),
-            BUCKETS_PER_SECOND,
+        let resources = self.resources(&published, true, &never).map_err(failed)?;
+        frames_side_by_side(
+            self,
+            &published,
+            fps,
+            times,
+            size,
+            Capture::Sheet,
+            &resources,
+            Some(Duration::from_secs(45)),
         )
-        .map_err(|_| Error::invalid("This media has no audio."))?;
-        let envelope: Vec<f64> = envelope.into_iter().map(f64::from).collect();
-        let bucket_at = |time: f64| ((time * rate) as usize).min(envelope.len());
-        let span = &envelope[bucket_at(request.start)..bucket_at(request.end)];
-        let peak = span.iter().copied().fold(0., f64::max);
-        let threshold = 10f64.powf(request.threshold_db / 20.);
-        let mut silences = vec![];
-        let mut quiet = None;
-        for (index, level) in span.iter().chain([&f64::MAX]).enumerate() {
-            let time = request.start + index as f64 / rate;
-            match (quiet, *level < threshold) {
-                (None, true) => quiet = Some(time),
-                (Some(start), false) => {
-                    if time - start >= request.min_silence {
-                        silences.push([start, time.min(request.end)]);
-                    }
-                    quiet = None;
-                }
-                _ => {}
-            }
-        }
-        let picture = if request.image && !span.is_empty() {
-            const HEIGHT: u32 = 120;
-            let mut pixels = vec![0u8; (request.width * HEIGHT * 4) as usize];
-            for x in 0..request.width as usize {
-                let level = span[x * span.len() / request.width as usize].min(1.);
-                let reach = (level * HEIGHT as f64 / 2.) as i64;
-                for offset in -reach..=reach {
-                    let y = (HEIGHT as i64 / 2 + offset).clamp(0, HEIGHT as i64 - 1) as usize;
-                    let at = (y * request.width as usize + x) * 4;
-                    pixels[at..at + 4].copy_from_slice(&[255; 4]);
-                }
-            }
-            Some(image(&pixels, request.width, HEIGHT)?)
-        } else {
-            None
-        };
-        Ok(Waveform {
-            loudness: json!({"peakDb":decibels(peak),"clipping":peak >= 1.}),
-            silences,
-            image: picture,
-        })
+        .map_err(failed)
     }
 }
 
-pub(crate) type Rgba = (Vec<u8>, u32, u32);
-pub(crate) fn png(pixels: &[u8], width: u32, height: u32) -> AnyResult<Vec<u8>> {
-    let mut bytes = vec![];
-    let mut encoder = ::png::Encoder::new(&mut bytes, width, height);
-    encoder.set_color(::png::ColorType::Rgba);
-    encoder.set_depth(::png::BitDepth::Eight);
-    encoder.write_header()?.write_image_data(pixels)?;
-    Ok(bytes)
-}
-pub(crate) fn decode_png(bytes: &[u8]) -> AnyResult<Rgba> {
-    let mut decoder = ::png::Decoder::new(std::io::Cursor::new(bytes));
-    decoder.set_transformations(::png::Transformations::ALPHA | ::png::Transformations::STRIP_16);
-    let mut reader = decoder.read_info()?;
-    let mut pixels = vec![0; reader.output_buffer_size().context("Frame too large")?];
-    let info = reader.next_frame(&mut pixels)?;
-    pixels.truncate(info.buffer_size());
-    Ok((pixels, info.width, info.height))
-}
-/// Nearest-neighbour fit. These frames are for an agent to look at, not deliver.
-pub(crate) fn fit(source: &Rgba, width: u32, height: u32) -> Vec<u8> {
-    let (pixels, w, h) = source;
-    let mut out = Vec::with_capacity((width * height * 4) as usize);
-    for y in 0..height {
-        for x in 0..width {
-            let sx = (x as u64 * *w as u64 / width as u64) as usize;
-            let sy = (y as u64 * *h as u64 / height as u64) as usize;
-            let at = (sy * *w as usize + sx) * 4;
-            out.extend_from_slice(&pixels[at..at + 4]);
-        }
-    }
-    out
-}
-pub(crate) fn image(pixels: &[u8], width: u32, height: u32) -> Result<Image> {
-    let bytes = png(pixels, width, height).map_err(failed)?;
-    Ok(Image {
-        data: base64(&bytes),
-        mime_type: "image/png".into(),
-    })
-}
-fn sheet(cells: &[Rgba], plan: &SheetPlan) -> Result<Image> {
-    let (cell_w, cell_h) = (plan.cell_width, plan.cell_height);
-    let (width, height) = (cell_w * plan.columns as u32, cell_h * plan.rows as u32);
-    let mut canvas = vec![0u8; (width * height * 4) as usize];
-    for (index, cell) in cells.iter().enumerate() {
-        let (column, row) = (index % plan.columns, index / plan.columns);
-        let fitted = fit(cell, cell_w, cell_h);
-        for line in 0..cell_h as usize {
-            let start =
-                ((row * cell_h as usize + line) * width as usize + column * cell_w as usize) * 4;
-            let source = line * cell_w as usize * 4;
-            canvas[start..start + cell_w as usize * 4]
-                .copy_from_slice(&fitted[source..source + cell_w as usize * 4]);
-        }
-    }
-    image(&canvas, width, height)
-}
 impl EngineJobs {
     fn lab_definition(
         &self,
@@ -2873,91 +1812,31 @@ impl EngineJobs {
         let resources = jobs.resources(&published, true, stop).map_err(failed)?;
         Ok(resources.definitions.clone())
     }
-    fn original(&self, request: &MediaRequest) -> Result<PathBuf> {
-        let asset = request
-            .asset
-            .as_ref()
-            .and_then(|asset| asset["id"].as_str())
-            .ok_or_else(|| Error::invalid("Supply assetId or layerId."))?;
-        let published = self.published(&request.snapshot)?;
-        crate::media::for_session(
-            &published.snapshot,
-            &published.media,
-            published.path.as_deref(),
-            &crate::media::cache_root(&self.profile),
-        )
-        .map_err(failed)?
-        .catalog
-        .originals
-        .remove(asset)
-        .ok_or_else(|| Error::invalid("This media's original is offline. Relink it first."))
-    }
-    /// The asset's source frames at `times` (seconds of its source, as its
-    /// layers read them), `width` × `height`, drawn by the renderer the way
-    /// every other path reads the file: Interpret Footage, a v1 project's
-    /// video reading (`videoColor`), the asset's timing and the image
-    /// sequence rule (`pm_render::footage`). Straight RGBA8 for the PNG.
-    fn source_frames(
-        &self,
-        request: &MediaRequest,
-        times: &[f64],
-        (width, height): (u32, u32),
-    ) -> Result<Vec<Rgba>> {
-        let path = self.original(request)?;
-        let id = request
-            .asset
-            .as_ref()
-            .and_then(|a| a["id"].as_str())
-            .unwrap_or_default();
-        let published = self.published(&request.snapshot)?;
-        let record = published
-            .snapshot
-            .root()
-            .and_then(|root| root.get("assets"))
-            .and_then(|assets| assets.get(id));
-        let interpretation = record.and_then(pm_render::footage::interpretation);
-        let sequence = record.is_some_and(pm_render::footage::is_sequence);
-        let mut renderer = pm_render::Renderer::headless().map_err(failed)?;
-        times
-            .iter()
-            .map(|seconds| {
-                let time = Ticks::saturating_from_i128(
-                    (seconds * pm_protocol::common::TICKS_PER_SECOND as f64).round() as i128,
-                );
-                let mut pixels = renderer
-                    .source_rgba8_export(
-                        &path,
-                        time,
-                        Size::new(width, height),
-                        pm_protocol::snapshot::SourceFit::Stretch,
-                        interpretation.as_ref(),
-                        sequence,
-                    )
-                    .map_err(failed)?;
-                for px in pixels.chunks_exact_mut(4) {
-                    let a = u32::from(px[3]);
-                    if a > 0 && a < 255 {
-                        for c in &mut px[..3] {
-                            *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
-                        }
-                    }
-                }
-                Ok((pixels, width, height))
-            })
-            .collect()
-    }
-}
-fn seconds(micros: Option<i64>) -> Option<f64> {
-    micros.map(|us| us as f64 / 1_000_000.)
-}
-fn decibels(level: f64) -> f64 {
-    (20. * level.max(1e-9).log10() * 10.).round() / 10.
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use pm_engine_service::resources::ResourceSnapshot;
+
+    /// A picture slid 2 px right reads as a 2/64 slide; the same picture as 0 (w236).
+    #[test]
+    fn picture_shift_finds_the_slide_between_two_frames() {
+        let (w, h) = (64u32, 36u32);
+        let px = |dx: i64| -> Rgba {
+            let mut v = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h as i64 {
+                for x in 0..w as i64 {
+                    let at = ((y * w as i64 + x) * 4) as usize;
+                    let g = (((x - dx).rem_euclid(64) * 37 + y * 11) % 200) as u8;
+                    v[at..at + 3].copy_from_slice(&[g, g, g]);
+                }
+            }
+            (v, w, h)
+        };
+        assert_eq!(picture_shift(&px(0), &px(0)), 0.);
+        assert!((picture_shift(&px(0), &px(2)) - 2. / 64.).abs() < 1e-9);
+    }
 
     /// Every Export sheet option an agent gives reaches the export as the
     /// sheet sets it; absent ones keep today's defaults.
@@ -3009,7 +1888,7 @@ mod tests {
             (plain.quality.as_str(), plain.range.as_str()),
             ("high", "all")
         );
-        assert!(!plain.use_proxies && !plain.captions_burn);
+        assert!(!plain.use_proxies && plain.captions_burn);
         let prores = agent(json!({
             "format": "prores",
             "profile": "422hq",
@@ -3066,16 +1945,19 @@ mod tests {
         .unwrap_err();
         assert!(refused.message.contains("4444"), "{}", refused.message);
     }
-    /// An agent export takes a fresh name unless it asked to replace the
-    /// last export of its name.
+    /// An agent export takes the name it asked for while that file isn't
+    /// there (w242), a fresh name when it is, and replaces it only when it
+    /// asked to.
     #[test]
     fn an_agent_replaces_only_when_it_asks_to() {
-        assert_eq!(file_name("Film", "mp4", true), "Film.mp4");
-        let fresh = file_name("Film", "mp4", false);
-        assert!(
-            fresh.starts_with("Film-") && fresh.ends_with(".mp4"),
-            "{fresh}"
-        );
+        let dir = tempfile::tempdir().unwrap();
+        let file_name = pm_mcp::services::export_file_name;
+        assert_eq!(file_name(dir.path(), "Film", "mp4", false), "Film.mp4");
+        std::fs::write(dir.path().join("Film.mp4"), b"x").unwrap();
+        assert_eq!(file_name(dir.path(), "Film", "mp4", true), "Film.mp4");
+        assert_eq!(file_name(dir.path(), "Film", "mp4", false), "Film 2.mp4");
+        // Names are kept as asked (w262: "Ep. 3 — final" came back as Ep__3___final).
+        assert_eq!(file_name(dir.path(), "Ep. 3 — final", "mp4", false), "Ep. 3 — final.mp4");
         let parse = |args| {
             pm_mcp::services::VideoOptions::parse(&args)
                 .unwrap()
@@ -3366,7 +2248,7 @@ mod relink_tests {
                 project_id: "p".into(),
                 document_id: published.snapshot.doc_id,
                 revision: published.snapshot.revision,
-                project: project.clone(),
+                project: Arc::new(project.clone()),
             },
             asset: Some(project["assets"]["a"].clone()),
             layer: Some(project["layers"][0].clone()),
@@ -3543,7 +2425,7 @@ mod relink_tests {
                     project_id: "p".into(),
                     document_id: published.snapshot.doc_id,
                     revision: published.revision(),
-                    project,
+                    project: Arc::new(project),
                 },
                 arguments: json!({}),
                 asset: Some(json!({"id": id})),
@@ -3613,7 +2495,7 @@ mod relink_tests {
                     project_id: "p".into(),
                     document_id: published.snapshot.doc_id,
                     revision: published.revision(),
-                    project,
+                    project: Arc::new(project),
                 },
                 path: path.to_owned(),
                 folder: None,
@@ -3715,7 +2597,7 @@ mod relink_tests {
                         project_id: "p".into(),
                         document_id: published.snapshot.doc_id,
                         revision: published.revision(),
-                        project,
+                        project: Arc::new(project),
                     },
                     path: path.to_owned(),
                     folder: None,

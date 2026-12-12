@@ -227,6 +227,41 @@ async fn portal_pick_colour(
     }
 }
 
+/// macOS's own colour sampler: the pointer becomes the system's magnifying
+/// eyedropper over the whole screen (v1's Electron EyeDropper did the same).
+/// The receiver gets the picked colour in extended sRGB, or an error when the
+/// person cancels (Esc). `None` when the system has no sampler.
+#[cfg(target_os = "macos")]
+fn screen_sampler() -> Option<async_channel::Receiver<Result<[f32; 4], String>>> {
+    use objc2_app_kit::{NSColor, NSColorSampler, NSColorSpace};
+    objc2::runtime::AnyClass::get(c"NSColorSampler")?;
+    let (tx, rx) = async_channel::bounded(1);
+    let handler = block2::RcBlock::new(move |color: *mut NSColor| {
+        // SAFETY: AppKit passes a valid colour, or nil on cancel.
+        let picked = unsafe { color.as_ref() }
+            .and_then(|c| c.colorUsingColorSpace(&NSColorSpace::extendedSRGBColorSpace()))
+            .map(|c| {
+                [
+                    c.redComponent() as f32,
+                    c.greenComponent() as f32,
+                    c.blueComponent() as f32,
+                    c.alphaComponent() as f32,
+                ]
+            })
+            .ok_or_else(|| String::new());
+        let _ = tx.try_send(picked);
+    });
+    let sampler = NSColorSampler::new();
+    // SAFETY: the handler is called once, on the main thread; the sampler
+    // retains itself until the session ends.
+    unsafe { sampler.showSamplerWithSelectionHandler(&handler) };
+    Some(rx)
+}
+#[cfg(not(target_os = "macos"))]
+fn screen_sampler() -> Option<async_channel::Receiver<Result<[f32; 4], String>>> {
+    None
+}
+
 #[derive(Clone, Debug)]
 pub enum Edit {
     Begin,
@@ -257,6 +292,8 @@ pub struct Picker {
     previous: Color,
     hue: f32,
     pub sampling: bool,
+    /// The system sampler owns the pointer: clicks don't sample the viewer.
+    screen_sampling: bool,
     sample_source: Option<SampleSource>,
     sample_cancel: Option<Box<dyn FnOnce() -> Option<async_channel::Receiver<()>> + Send>>,
     sample_cleanup: Option<async_channel::Receiver<()>>,
@@ -306,6 +343,7 @@ impl Picker {
                 color.clipped().hsv()[0]
             },
             sampling: false,
+            screen_sampling: false,
             sample_source,
             sample_cancel: None,
             sample_cleanup: None,
@@ -570,8 +608,27 @@ impl Picker {
         self.status.clear();
         cx.emit(Edit::Sample);
         cx.notify();
+        if !cfg!(test) && let Some(rx) = screen_sampler() {
+            self.screen_sampling = true;
+            let generation = self.generation;
+            cx.spawn(async move |this, cx| {
+                let result = rx.recv().await;
+                let _ = this.update(cx, |p, cx| {
+                    if !p.sampling || p.generation != generation {
+                        return;
+                    }
+                    match result {
+                        // Esc: the sampler is gone; nothing changes.
+                        Ok(Err(e)) if e.is_empty() => p.cancel_sample(cx),
+                        other => p.resolve_sample(generation, other, cx),
+                    }
+                });
+            })
+            .detach();
+        }
         #[cfg(target_os = "linux")]
         if self.sample_source.is_some() {
+            self.screen_sampling = true;
             // The portal already asks the user to pick a pixel. Opening it
             // directly avoids a misleading extra click inside this window.
             self.request_sample(point(px(0.), px(0.)), cx);
@@ -582,6 +639,7 @@ impl Picker {
         if self.sample_closing {
             return;
         }
+        self.screen_sampling = false;
         let cleanup = self.sample_cancel.take().and_then(|cancel| cancel());
         self.generation += 1;
         if let Some(cleanup) = cleanup {
@@ -638,6 +696,7 @@ impl Picker {
         }
         self.sampling = false;
         self.sample_cancel = None;
+        self.screen_sampling = false;
         match result {
             Ok(Ok(mut c)) => {
                 // Electron's eyedropper changes RGB, retaining the chosen opacity.
@@ -1073,7 +1132,8 @@ impl Picker {
         let cleanup = if self.sample_closing {
             self.sample_cleanup.clone()
         } else {
-            let cleanup = self.sample_cancel.take().and_then(|cancel| cancel());
+            self.screen_sampling = false;
+        let cleanup = self.sample_cancel.take().and_then(|cancel| cancel());
             if let Some(receiver) = &cleanup {
                 self.sample_cleanup = Some(receiver.clone());
                 self.sample_closing = true;
@@ -1527,7 +1587,7 @@ impl Render for Picker {
                                 return;
                             }
                             #[cfg(target_os = "macos")]
-                            if p.sampling {
+                            if p.sampling && !p.screen_sampling {
                                 cx.stop_propagation();
                                 p.request_sample(e.position, cx);
                             }
@@ -1964,7 +2024,11 @@ impl Render for Picker {
                     ),
             )
             .when(self.sampling, |d| {
-                d.child("Click a composition pixel · Esc to cancel")
+                d.child(if self.screen_sampling {
+                    "Click any pixel on screen · Esc to cancel"
+                } else {
+                    "Click a composition pixel · Esc to cancel"
+                })
             })
             .child(
                 div()

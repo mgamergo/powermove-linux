@@ -31,7 +31,18 @@ IDS = {
     "cutover": "com.zellzoi.powermove",
     "beta": "com.zellzoi.powermove.native-beta",
     "dev": "com.powermove.native.dev",
+    # Powermove Preview: pre-release builds beside the shipping app, installed
+    # by hand. Its own name, id, profile and tinted icon; no URL scheme, no
+    # document types (projects keep opening in Powermove) and no Sparkle.
+    "preview": "com.powermove.native.preview",
 }
+PREVIEW_NAME = "Powermove Preview"
+PREVIEW_ICON = "PowermovePreview"
+# The preview icon's background (light, dark): the same playhead on indigo.
+PREVIEW_FILLS = (
+    ["extended-srgb:0.38039,0.35294,0.92157,1.00000", "extended-srgb:0.22745,0.19608,0.70588,1.00000"],
+    ["extended-srgb:0.23529,0.20784,0.60784,1.00000", "extended-srgb:0.11765,0.09804,0.36078,1.00000"],
+)
 UTI = "com.zellzoi.powermove.project"
 MACHO = {bytes.fromhex(m) for m in (
     "feedface", "cefaedfe", "feedfacf", "cffaedfe", "cafebabe", "bebafeca", "cafebabf", "bfbafeca"
@@ -89,6 +100,8 @@ def info(channel, version, build, sparkle_feed=None, sparkle_key=None, bundle_id
         raise ValueError("invalid bundle build number")
     if bool(sparkle_feed) != bool(sparkle_key):
         raise ValueError("Sparkle feed and public key must be provided together")
+    if channel == "preview" and sparkle_feed:
+        raise ValueError("Powermove Preview is installed by hand and never takes Sparkle updates")
     # A dev bundle may take a lane's own id (com.powermove.native.dev.<lane>).
     if bundle_id and (channel != "dev" or not re.fullmatch(r"com\.powermove\.native\.dev(?:\.[A-Za-z0-9-]+)+", bundle_id)):
         raise ValueError("only a dev bundle takes its own com.powermove.native.dev.<name> id")
@@ -96,7 +109,7 @@ def info(channel, version, build, sparkle_feed=None, sparkle_key=None, bundle_id
         "CFBundleName": "Powermove", "CFBundleDisplayName": "Powermove",
         "CFBundleIdentifier": bundle_id or IDS[channel], "CFBundleExecutable": EXECUTABLE,
         "CFBundlePackageType": "APPL", "CFBundleShortVersionString": version,
-        "CFBundleVersion": build, "LSMinimumSystemVersion": "14.0",
+        "CFBundleVersion": build, "LSMinimumSystemVersion": "26.0",
         # The system allocator otherwise keeps freed large blocks (V8, codecs)
         # resident for minutes; see apps/native/crates/app/src/main.rs.
         "LSEnvironment": {"MallocLargeCache": "0"},
@@ -105,6 +118,10 @@ def info(channel, version, build, sparkle_feed=None, sparkle_key=None, bundle_id
         "NSPrincipalClass": "NSApplication", "CFBundleIconFile": "icon.icns",
         "CFBundleIconName": "Powermove",
     }
+    if channel == "preview":
+        value.update(CFBundleName=PREVIEW_NAME, CFBundleDisplayName=PREVIEW_NAME,
+                     CFBundleIconName=PREVIEW_ICON)
+        del value["CFBundleIconFile"]
     # Beta/dev remain isolated; only production takes the shipped associations.
     if channel == "cutover":
         value["CFBundleURLTypes"] = [{"CFBundleURLName": "Powermove", "CFBundleURLSchemes": ["powermove"]}]
@@ -121,12 +138,14 @@ def info(channel, version, build, sparkle_feed=None, sparkle_key=None, bundle_id
                                        "public.mime-type": "application/vnd.powermove.project"},
         }]
     if sparkle_feed:
-        # Sparkle checks once a day without asking first and shows its update
-        # window; it never installs silently. Every archive and the appcast
-        # itself must carry an EdDSA signature from the pinned key, checked
-        # before extraction. Replacement waits for the app's normal quit.
+        # Sparkle checks once a day without asking first and, unless the person
+        # turns off Settings › General › Download Updates Automatically,
+        # downloads and prepares the update with no window; the app then
+        # offers Relaunch Now, and the update installs on the next normal quit.
+        # Every archive and the appcast itself must carry an EdDSA signature
+        # from the pinned key, checked before extraction.
         value.update(SUFeedURL=feed_url(sparkle_feed, channel), SUPublicEDKey=public_key(sparkle_key),
-                     SUEnableAutomaticChecks=True, SUAutomaticallyUpdate=False,
+                     SUEnableAutomaticChecks=True, SUAutomaticallyUpdate=True,
                      SUVerifyUpdateBeforeExtraction=True, SURequireSignedFeed=True)
     return value
 
@@ -269,21 +288,40 @@ def bundle(executable, destination, channel, version, build,
     with (contents / "Info.plist").open("wb") as file:
         plistlib.dump(metadata, file, sort_keys=True)
     (contents / "PkgInfo").write_bytes(b"APPL????")
-    for name in ("icon.icns", "document.icns"):
-        shutil.copy2(NATIVE / "bundle" / name, resources / name)
+    if channel != "preview":
+        for name in ("icon.icns", "document.icns"):
+            shutil.copy2(NATIVE / "bundle" / name, resources / name)
     # Source catalog is owned by pm-design/Opus; never generate new colour values.
     shutil.copytree(NATIVE / "bundle" / "Assets.xcassets", resources / "Assets.xcassets")
     if compile_assets:
         command = ["xcrun", "actool", "--compile", resources, "--platform", "macosx",
-                   "--minimum-deployment-target", "14.0", "--accent-color", "AccentColor",
+                   "--minimum-deployment-target", "26.0", "--accent-color", "AccentColor",
                    "--output-partial-info-plist", resources / "asset-info.plist",
                    resources / "Assets.xcassets"]
         icon_bundle = NATIVE / "bundle" / "Powermove.icon"
+        if channel == "preview":
+            icon_bundle = preview_icon(icon_bundle, contents / f"{PREVIEW_ICON}.icon")
         if icon_bundle.is_dir():
-            command.extend(["--app-icon", "Powermove", icon_bundle])
+            command.extend(["--app-icon", icon_bundle.stem, icon_bundle])
         run(command)
+        if channel == "preview":
+            shutil.rmtree(icon_bundle)
     if sparkle_framework:
         shutil.copytree(framework, contents / "Frameworks" / "Sparkle.framework", symlinks=True)
+    return destination
+
+
+def preview_icon(source, destination):
+    """Powermove Preview's icon: the app icon with its background tinted
+    indigo (the playhead and its trail stay), so the two apps never look alike."""
+    shutil.copytree(source, destination)
+    spec = json.loads((destination / "icon.json").read_text())
+    light, dark = PREVIEW_FILLS
+    spec["fill-specializations"] = [
+        {"value": {"linear-gradient": light}},
+        {"appearance": "dark", "value": {"linear-gradient": dark}},
+    ]
+    (destination / "icon.json").write_text(json.dumps(spec, indent=2))
     return destination
 
 
@@ -478,8 +516,9 @@ def verify_sparkle_archive(archive):
 # from the signed V1 1.3.2 executable. V2 stable keeps its identifier and Team.
 V1_REQUIREMENT = HERE / "v1-designated-requirement.txt"
 # electron-updater compares minimumSystemVersion with os.release(), the Darwin
-# kernel version, not the macOS version: macOS 14 is Darwin 23.
-DARWIN = {"14.0": "23.0.0"}
+# kernel version, not the macOS version: macOS 26 is Darwin 25 (V1 on macOS
+# 14 or 15, Darwin 23 or 24, is not offered V2).
+DARWIN = {"26.0": "25.0.0"}
 ZIP_NAME = "Powermove-{version}-mac-arm64.zip"
 
 
@@ -539,7 +578,7 @@ def sparkle_sign(sign_update, key_file, path, *extra):
 
 
 def feeds(archive, destination, version, build, tag, repo, sign_update, key_file, key,
-          minimum="14.0", notes=None, date=None, download_base=None):
+          minimum="26.0", notes=None, date=None, download_base=None):
     """Writes the release's three feeds beside nothing else, from one signed ZIP:
     latest-mac.yml and beta-mac.yml for V1's electron-updater (stable and beta
     V1 users), and appcast.xml for V2's Sparkle, EdDSA-signed (archive and feed)."""
@@ -595,7 +634,7 @@ POSTHOG_PROJECT = "766251"
 POSTHOG_APP_HOST = "https://us.posthog.com"
 
 
-def symbols(executable, destination, version, build, run=run):
+def symbols(executable, destination, version, build, run=run, line_tables=True):
     """Crash symbols for PostHog error tracking: a dSYM of the release binary
     (the Rust symbol set, matched by its Mach-O UUID), uploaded only when a
     `POSTHOG_CLI_API_KEY` is in the environment (a release secret). Without
@@ -607,12 +646,19 @@ def symbols(executable, destination, version, build, run=run):
     destination.mkdir(parents=True)
     target = destination / (executable.name + ".dSYM")
     packed = executable.with_name(executable.name + ".dSYM")
-    if packed.is_dir() and not packed.is_symlink():
-        # [profile.dist] packs line-table debuginfo into a sibling .dSYM before
-        # stripping symbols from the shipped Mach-O; reuse it directly.
-        shutil.copytree(packed, target)
+    if packed.is_dir():
+        # [profile.dist] packs line-table debuginfo into a .dSYM before stripping
+        # symbols from the shipped Mach-O; Cargo links it beside the binary from
+        # deps/. A dsymutil of the stripped binary would hold no line tables.
+        shutil.copytree(packed.resolve(), target)
+        # Its DWARF file carries Cargo's hashed name; tools expect the executable's.
+        for dwarf in (target / "Contents/Resources/DWARF").iterdir():
+            if dwarf.name != executable.name:
+                dwarf.rename(dwarf.with_name(executable.name))
     else:
         run(["dsymutil", executable, "-o", target])
+    if line_tables and not has_rust_line_tables(target):
+        raise ValueError(f"{target} has no Rust line tables: crash reports would not symbolicate")
     dry = os.environ.get("POSTHOG_CLI_DRY_RUN") == "1"
     if not os.environ.get("POSTHOG_CLI_API_KEY") and not dry:
         print("No POSTHOG_CLI_API_KEY: the dSYM is written; the upload is skipped.")
@@ -624,6 +670,13 @@ def symbols(executable, destination, version, build, run=run):
         "--main-dsym", executable.name + ".dSYM",
         "--release-name", "powermove", "--release-version", version, "--build", build,
         "--skip-on-conflict"])
+
+
+def has_rust_line_tables(dsym):
+    """True when the dSYM holds Rust compile units (each carries its line table)."""
+    units = subprocess.run(["dwarfdump", "--debug-info", "--recurse-depth=0", dsym],
+                           check=True, capture_output=True, text=True).stdout
+    return "DW_LANG_Rust" in units
 
 
 def main():
@@ -649,6 +702,8 @@ def main():
     symbol_set.add_argument("--destination", required=True, type=Path)
     symbol_set.add_argument("--version", required=True)
     symbol_set.add_argument("--build", required=True)
+    symbol_set.add_argument("--no-line-tables", action="store_true",
+                            help="a debug-profile proof bundle, built without debuginfo")
     feed = commands.add_parser("feeds")
     feed.add_argument("--zip", required=True, type=Path)
     feed.add_argument("--destination", required=True, type=Path)
@@ -688,7 +743,8 @@ def main():
     elif args.command == "verify-helpers":
         verify_helpers(args.artifact)
     elif args.command == "symbols":
-        symbols(args.executable, args.destination, args.version, args.build)
+        symbols(args.executable, args.destination, args.version, args.build,
+                line_tables=not args.no_line_tables)
     elif args.command == "verify-sparkle-archive":
         verify_sparkle_archive(args.artifact)
     elif args.command == "sign":

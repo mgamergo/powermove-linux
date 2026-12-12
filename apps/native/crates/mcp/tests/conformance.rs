@@ -50,27 +50,17 @@ fn start(s: &mut McpSession) {
 fn project_session_includes_hand_editing_guidance() {
     let fixture = Fixture::new();
     fixture.create();
-    let guide = include_str!("../../../js/compat/api-pack/HANDOFF.md").trim_end();
-    assert!(guide.starts_with("## Leave the project ready for hand editing"));
+    // Every session, whatever its access or context, gets every agent's
+    // instructions word for word; what differs is its situation.
     for args in [
         json!({"prompt":"Make a 5 s title card"}),
         json!({"prompt":"Make a 5 s title card","includeExtensionStaging":true}),
-    ] {
-        let opened = value(fixture.session().call("start_session", args));
-        let instructions = opened["instructions"].as_str().unwrap();
-        assert_eq!(instructions.split_once("\n\n").unwrap().1, guide);
-    }
-    for args in [
         json!({"prompt":"Inspect the composition","access":"editor"}),
         json!({"prompt":"Set up the app","context":"app"}),
     ] {
         let opened = value(fixture.session().call("start_session", args));
-        assert!(
-            !opened["instructions"]
-                .as_str()
-                .unwrap()
-                .contains("Leave the project ready for hand editing")
-        );
+        assert_eq!(opened["instructions"], pm_agents::AGENT_INSTRUCTIONS);
+        assert!(pm_agents::AGENT_INSTRUCTIONS.contains("Leave the project ready for hand editing"));
     }
     let start_tool = catalog::spec("start_session").unwrap();
     assert!(
@@ -107,9 +97,7 @@ fn scripted_agent_commits_a_five_second_title_card_ready_for_hand_editing() {
     // A deterministic agent peer reads the brief and uses the real MCP tools.
     let session = tool("start_session", json!({"prompt":"Make a 5 s title card"}));
     let instructions = session["instructions"].as_str().unwrap();
-    assert!(instructions.contains("## Leave the project ready for hand editing"));
-    assert!(instructions.contains("group_layers"));
-    assert!(instructions.contains("add_marker"));
+    assert!(instructions.contains("Leave the project ready for hand editing"));
     tool("get_project_state", json!({"indexOnly":true}));
     tool(
         "apply_commands",
@@ -211,6 +199,17 @@ fn all_schemas_equal_executed_tag_source() {
         assert!(tool.get("outputSchema").is_none());
     }
 }
+/// What tools/list shows an agent: run_script, then `tools` that a script
+/// can't replace, in catalog order.
+fn agent_listing(tools: Vec<Value>) -> Value {
+    let mut listed = vec![pm_mcp::script::spec()];
+    listed.extend(
+        tools
+            .into_iter()
+            .filter(|t| pm_mcp::script::AGENT_TOOLS.contains(&t["name"].as_str().unwrap_or(""))),
+    );
+    Value::Array(listed)
+}
 #[test]
 fn captured_installed_stdio_pairs_replay_with_owner_3d_contract() {
     let f = Fixture::new();
@@ -233,23 +232,16 @@ fn captured_installed_stdio_pairs_replay_with_owner_3d_contract() {
                 // and Linux host capabilities, including native tools.
                 let mut tools = catalog::tools().clone();
                 tools.extend(catalog::native_tools().iter().cloned());
-                #[cfg(target_os = "linux")]
-                tools.retain(|tool| {
-                    !matches!(
-                        tool["name"].as_str(),
-                        Some(
-                            "render_frames"
-                                | "render_effect_lab"
-                                | "probe_media"
-                                | "sample_media_frames"
-                                | "media_contact_sheet"
-                                | "media_waveform"
-                                | "export_video"
-                                | "transcribe_media"
-                        )
-                    )
-                });
-                expected["result"]["tools"] = Value::Array(tools);
+                // Agents are listed run_script and the tools a script can't
+                // replace; the rest answer by name.
+                expected["result"]["tools"] = agent_listing(tools);
+                expected
+            } else if pair["request"]["method"] == "initialize"
+                && pair["response"]["result"].is_object()
+            {
+                // Every agent's instructions replace the captured catalog's.
+                let mut expected = pair["response"].clone();
+                expected["result"]["instructions"] = json!(pm_agents::AGENT_INSTRUCTIONS);
                 expected
             } else {
                 pair["response"].clone()
@@ -318,13 +310,39 @@ fn source_bodies_match_state_and_timeline_pages() {
         );
         let mut actual = value(session.call(tool, args));
         if tool == "get_project_state" {
-            actual.as_object_mut().unwrap().remove("compositions");
+            // Additive: the compositions, and the project's own id and name.
+            for added in ["compositions", "projectId", "projectName"] {
+                actual.as_object_mut().unwrap().remove(added);
+            }
+            // v1 labelled the project's id and name as the composition's;
+            // a read names the open composition.
+            assert_eq!(actual["composition"]["id"], project["compId"]);
+            assert_eq!(actual["composition"]["name"], project["compName"]);
+            expected["composition"]["id"] = project["compId"].clone();
+            expected["composition"]["name"] = project["compName"].clone();
             let operations = expected["availableOperations"].as_array_mut().unwrap();
             let index = operations
                 .iter()
                 .position(|operation| operation == "set_content")
                 .unwrap();
             operations.insert(index + 1, json!("edit_vector"));
+            operations.insert(index + 2, json!("edit_mask"));
+            operations.insert(index + 3, json!("edit_timing"));
+            let index = operations
+                .iter()
+                .position(|operation| operation == "set_composition")
+                .unwrap();
+            for (offset, added) in [
+                "add_composition",
+                "duplicate_composition",
+                "rename_composition",
+                "delete_composition",
+            ]
+            .iter()
+            .enumerate()
+            {
+                operations.insert(index + 1 + offset, json!(added));
+            }
         }
         assert_eq!(actual, expected, "{tool}");
     }
@@ -901,7 +919,7 @@ fn loopback_authentication_catalog_and_descriptor_lifetime() {
     reader.read_line(&mut line).unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(&line).unwrap()["result"],
-        json!(catalog::served_tools())
+        agent_listing(catalog::served_tools())
     );
     drop(reader);
     drop(stream);
@@ -944,7 +962,7 @@ fn binary_proxy_edits_and_disconnect_rolls_back() {
         rpc("initialize", json!({}));
         assert_eq!(
             rpc("tools/list", json!({}))["tools"],
-            json!(catalog::served_tools())
+            agent_listing(catalog::served_tools())
         );
         value(rpc(
             "tools/call",
@@ -1343,6 +1361,17 @@ fn internal_editor_authority_cannot_be_forged_widened_or_used_after_revocation()
     ] {
         assert!(s.dispatch(name, &json!({})).is_err(), "{name}");
     }
+    let denied = s.dispatch("list_commands", &json!({})).unwrap_err();
+    assert!(
+        denied.message.contains("Composition-only"),
+        "internal editor refusal should name Composition-only, not inspection-only: {}",
+        denied.message
+    );
+    assert!(
+        !denied.message.contains("only inspect"),
+        "{}",
+        denied.message
+    );
     value(s.call("finish_session", json!({"commit":true})));
     assert!(
         s.dispatch(
@@ -1374,6 +1403,34 @@ fn internal_editor_authority_cannot_be_forged_widened_or_used_after_revocation()
             .dispatch("start_session", &json!({"prompt":"Build"}))
             .is_err()
     );
+}
+
+#[test]
+fn internal_project_or_full_access_run_does_not_downgrade_when_passing_editor_access() {
+    let f = Fixture::new();
+    f.create();
+    f.host.lock().unwrap().agent_grants = Some(Arc::new(|token| {
+        (token == "synthetic-full-token").then(|| ("run-full".into(), "project".into()))
+    }));
+    let mut s = f.session();
+    s.set_agent_run("synthetic-full-token");
+    let started = value(s.call(
+        "start_session",
+        json!({"prompt":"Switch workspace theme","access":"editor"}),
+    ));
+    assert_eq!(started["access"], "project", "{started}");
+    // Editor-wide tools must not be blocked as inspection-only or Composition-only:
+    // a host with no window lists the commands a script runs.
+    let listed = s.dispatch("list_commands", &json!({})).unwrap();
+    assert!(
+        listed["commands"]
+            .as_array()
+            .is_some_and(|c| c.iter().any(|c| c["command"] == "workArea.set")),
+        "{listed}"
+    );
+    assert!(listed["note"].as_str().unwrap().contains("no window"), "{listed}");
+    let found = s.dispatch("list_commands", &json!({"query": "cdl"})).unwrap();
+    assert_eq!(found["commands"].as_array().unwrap().len(), 2, "{found}");
 }
 
 #[test]
@@ -1519,4 +1576,125 @@ fn fork_tool_description_explains_the_next_step() {
         .unwrap();
     assert!(!description.contains("extensions array"), "{description}");
     assert!(description.contains("publish_extensions"), "{description}");
+}
+
+/// An agent grades through MCP the way the Color panel does: Color Wheels,
+/// Curves and the other grading effects add by id. An id that names no
+/// effect (an Aero turn tried "curves" and "colorCorrection") is refused as
+/// invalid, never "not available in this build", with the closest ids and
+/// every id it may use.
+#[test]
+fn colour_effects_add_by_id_and_a_wrong_id_names_the_right_ones() {
+    let f = Fixture::new();
+    let id = f.create();
+    let mut s = f.session();
+    start(&mut s);
+    add(&mut s, "clip");
+    value(s.call(
+        "apply_commands",
+        json!({"commands":[
+            {"type":"add_effect","target":"clip","effect":"colorWheels"},
+            {"type":"add_effect","target":"clip","effect":"colorCurves"},
+            {"type":"add_effect","target":"clip","effect":"levels"},
+            {"type":"add_effect","target":"clip","effect":"exposure"},
+            {"type":"add_effect","target":"clip","effect":"colorSpaceTransform"}
+        ]}),
+    ));
+    let project = f.host.lock().unwrap().read_document(&id).unwrap();
+    let layer = project["layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|layer| layer["id"] == "clip")
+        .unwrap();
+    let kinds = layer["fx"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|fx| fx["type"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        kinds,
+        [
+            "colorWheels",
+            "colorCurves",
+            "levels",
+            "exposure",
+            "colorSpaceTransform"
+        ]
+    );
+    for (wrong, close) in [("curves", "colorCurves"), ("colorCorrection", "color")] {
+        let error = diagnostic(
+            &mut s,
+            "apply_commands",
+            json!({"commands":[{"type":"add_effect","target":"clip","effect":wrong}]}),
+        );
+        assert_eq!(error["code"], "invalid_arguments", "{error}");
+        let message = error["message"].as_str().unwrap();
+        assert!(
+            message.starts_with(&format!("Unknown effect \"{wrong}\". Did you mean ")),
+            "{message}"
+        );
+        assert!(message.contains(&format!(" {close}")), "{message}");
+        assert!(message.contains("colorWheels (Color Wheels)"), "{message}");
+        assert!(message.contains("colorCurves (Color Curves)"), "{message}");
+    }
+    // The list get_workspace_state and Aero's project effects give (the
+    // shell half of get_workspace_state isn't in a headless host).
+    let effects = f.host.lock().unwrap().effects(Some(&id));
+    let listed = effects
+        .iter()
+        .filter_map(|e| e["id"].as_str())
+        .collect::<Vec<_>>();
+    for id in ["colorWheels", "colorCurves", "levels", "applyColorLut"] {
+        assert!(listed.contains(&id), "{id} in {listed:?}");
+    }
+}
+
+/// `edit_timing` makes a timeline's clip edits (what extension timelines
+/// and agent scripts write): move, trims, split, ripple, lift and tracks.
+#[test]
+fn edit_timing_makes_a_timelines_clip_edits() {
+    let clip = |id: &str, from: f64| {
+        json!({"id":id,"type":"video","name":id,"from":from,"dur":4,"on":true,"lock":false,
+            "parent":null,"group":null,"fx":[],"masks":[],"d":{"asset":"m","trim":0,"speed":1},"p":{}})
+    };
+    let project = json!({"id":"p","name":"p","compId":"root","w":100,"h":100,"fps":30,"dur":20,
+        "assets":{"m":{"id":"m","kind":"video","name":"m.mov","dur":30}},"comps":{},
+        "layers":[clip("a",0.),clip("b",4.),clip("c",8.)]});
+    let run = |edits: Value| {
+        let edits = edits.as_array().unwrap().clone();
+        let batch = pm_mcp::commands::plan(&project, &[], &edits, 0.).unwrap();
+        let mut store = pm_kernel::DocumentStore::new_untitled(
+            pm_model::json::parse(&project.to_string()).unwrap(),
+        );
+        store.transact("Edit", pm_kernel::Origin::Agent, &batch.commands).unwrap();
+        let after = store.root().unwrap().to_value();
+        let comp = after.get("comps").and_then(|c| c.get("root")).unwrap_or(&after);
+        let layers = comp.get("layers").unwrap().as_array().unwrap().clone();
+        layers
+            .iter()
+            .map(|l| {
+                let s = |k: &str| l.get(k).and_then(pm_model::Value::as_f64).unwrap_or(-1.);
+                (l.get("id").unwrap().as_str().unwrap().to_owned(), s("from"), s("dur"), s("track"))
+            })
+            .collect::<Vec<_>>()
+    };
+    let find = |all: &[(String, f64, f64, f64)], id: &str| {
+        all.iter().find(|l| l.0 == id).cloned().unwrap_or_else(|| panic!("no {id}"))
+    };
+    let all = run(json!([{"type":"edit_timing","target":"c","action":"moveTo","time":12}]));
+    assert_eq!(find(&all, "c").1, 12.);
+    let all = run(json!([{"type":"edit_timing","targets":["a","b"],"action":"move","delta":1}]));
+    assert_eq!((find(&all, "a").1, find(&all, "b").1), (1., 5.));
+    let all = run(json!([{"type":"edit_timing","target":"b","action":"trimOut","time":6}]));
+    assert_eq!(find(&all, "b").2, 2.);
+    let all = run(json!([{"type":"edit_timing","target":"b","action":"split","time":6,"newId":"b2"}]));
+    assert_eq!((find(&all, "b").2, find(&all, "b2").1), (2., 6.));
+    let all = run(json!([{"type":"edit_timing","target":"a","action":"rippleTrim","edge":"out","time":2}]));
+    assert_eq!((find(&all, "a").2, find(&all, "b").1), (2., 2.), "later clips follow a ripple");
+    let all = run(json!([{"type":"edit_timing","targets":["c"],"action":"track","track":2}]));
+    assert_eq!(find(&all, "c").3, 2.);
+    let bad = json!({"type":"edit_timing","target":"a","action":"trimIn"});
+    assert!(pm_mcp::commands::plan(&project, &[], &[bad], 0.).is_err(), "a trim needs its time");
 }

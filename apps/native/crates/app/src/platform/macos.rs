@@ -54,7 +54,7 @@ pub fn route_sigterm() {
 /// them to apps they take for Electron (to open its inspector): the editor
 /// would vanish without saving. A no-op handler, not `SIG_IGN`, so a child
 /// process gets the default back at `exec`.
-fn ignore_user_signals() {
+pub(crate) fn ignore_user_signals() {
     extern "C" fn ignore(_: libc::c_int) {}
     for signal in [libc::SIGUSR1, libc::SIGUSR2] {
         // SAFETY: installs an async-signal-safe handler that does nothing.
@@ -238,8 +238,11 @@ impl Drop for Busy {
 
 /// Hands a web link to the default browser.
 fn open_url_handed_off(url: &str) -> bool {
+    let normalized = url::Url::parse(url)
+        .map(|u| u.to_string())
+        .unwrap_or_else(|_| url.to_owned());
     objc2::rc::autoreleasepool(|_| {
-        objc2_foundation::NSURL::URLWithString(&NSString::from_str(url))
+        objc2_foundation::NSURL::URLWithString(&NSString::from_str(&normalized))
             .is_some_and(|url| objc2_app_kit::NSWorkspace::sharedWorkspace().openURL(&url))
     })
 }
@@ -1057,6 +1060,7 @@ pub fn reveal(path: &std::path::Path) {
         }
     })
 }
+
 pub fn history_labels(undo: Option<&str>, redo: Option<&str>) {
     pm_shell::history_titles(undo, redo);
 }
@@ -1579,4 +1583,92 @@ mod open_url_tests {
         // This test binary is a development build: nothing opens.
         assert!(super::open_url("https://example.com/never-opened"));
     }
+}
+
+/// The window `number` as the window server composites it (this app's own
+/// window: no screen-recording grant), straight RGBA.
+pub fn capture_window(number: u32) -> Option<image::RgbaImage> {
+    use std::ffi::c_void;
+    #[repr(C)]
+    struct Rect {
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+    }
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGImageGetWidth(image: *const c_void) -> usize;
+        fn CGImageGetHeight(image: *const c_void) -> usize;
+        fn CGImageGetBytesPerRow(image: *const c_void) -> usize;
+        fn CGImageGetDataProvider(image: *const c_void) -> *const c_void;
+        fn CGDataProviderCopyData(provider: *const c_void) -> *const c_void;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFDataGetBytePtr(data: *const c_void) -> *const u8;
+        fn CFDataGetLength(data: *const c_void) -> isize;
+        fn CFRelease(object: *const c_void);
+    }
+    // CGWindowListCreateImage: still in CoreGraphics, no longer in the SDK's
+    // headers, so looked up by name.
+    type Create = unsafe extern "C" fn(Rect, u32, u32, u32) -> *const c_void;
+    let symbol = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"CGWindowListCreateImage".as_ptr()) };
+    if symbol.is_null() {
+        return None;
+    }
+    let create: Create = unsafe { std::mem::transmute(symbol) };
+    // The null rectangle: the window's own bounds. Including this window
+    // only; its bounds without the shadow, at the display's resolution.
+    let null = Rect {
+        x: f64::INFINITY,
+        y: f64::INFINITY,
+        w: 0.,
+        h: 0.,
+    };
+    let image = unsafe { create(null, 1 << 3, number, 1 << 0 | 1 << 3) };
+    if image.is_null() {
+        return None;
+    }
+    let result = unsafe {
+        let (w, h, row) = (
+            CGImageGetWidth(image),
+            CGImageGetHeight(image),
+            CGImageGetBytesPerRow(image),
+        );
+        let data = CGDataProviderCopyData(CGImageGetDataProvider(image));
+        if data.is_null() || w == 0 || h == 0 {
+            if !data.is_null() {
+                CFRelease(data);
+            }
+            CFRelease(image);
+            return None;
+        }
+        let bytes =
+            std::slice::from_raw_parts(CFDataGetBytePtr(data), CFDataGetLength(data) as usize);
+        // 32-bit little-endian, alpha first and premultiplied: B, G, R, A.
+        let mut out = image::RgbaImage::new(w as u32, h as u32);
+        for y in 0..h {
+            for x in 0..w {
+                let p = &bytes[y * row + x * 4..y * row + x * 4 + 4];
+                let a = p[3];
+                let un = |v: u8| {
+                    if a == 0 {
+                        0
+                    } else {
+                        ((v as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8
+                    }
+                };
+                out.put_pixel(
+                    x as u32,
+                    y as u32,
+                    image::Rgba([un(p[2]), un(p[1]), un(p[0]), a]),
+                );
+            }
+        }
+        CFRelease(data);
+        out
+    };
+    unsafe { CFRelease(image) };
+    Some(result)
 }

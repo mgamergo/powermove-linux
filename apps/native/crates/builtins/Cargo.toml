@@ -50,3 +50,7 @@ pm-runtime-v8 = { path = "../runtime-v8", features = ["macos-sandbox"] }
 
 [dev-dependencies]
 pm-paths = { path = "../../../../engine/crates/pm-paths" }
+
+[[test]]
+name = "captions_export"
+harness = false

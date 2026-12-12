@@ -3,6 +3,7 @@
 
 import argparse
 import gzip
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import urllib.request
 
 HERE = Path(__file__).resolve().parent
 NATIVE = HERE.parents[1]
@@ -19,6 +21,9 @@ APP_BINARY = "powermove-native"
 HELPERS = ("pm-glsl-compiler",)
 PACKAGE_BASENAME = "powermove-linux-x86_64"
 APPIMAGE_NAME = "Powermove-x86_64.AppImage"
+# Keep in sync with pm-transcribe's ABI and the Flatpak manifest.
+TRANSCRIBE_URL = "https://registry.npmjs.org/@transcribe-cpp/linux-x64-cpu-vulkan/-/linux-x64-cpu-vulkan-0.6.0.tgz"
+TRANSCRIBE_SHA256 = "2dccc0b66ebd438f0972bdd3f1af0208b51261cb2cda96fa268a8334e0d42da2"
 
 
 def run(args, cwd=None, env=None):
@@ -95,7 +100,21 @@ def write_payload_launcher(path):
     )
 
 
-def stage_payload(stage, binary_dir):
+def stage_transcribe(work, archive):
+    if archive is None:
+        archive = work / "transcribe.tgz"
+        with urllib.request.urlopen(TRANSCRIBE_URL, timeout=90) as response, archive.open("wb") as out:
+            shutil.copyfileobj(response, out)
+    with archive.open("rb") as source:
+        if hashlib.file_digest(source, "sha256").hexdigest() != TRANSCRIBE_SHA256:
+            raise ValueError("transcribe.cpp Linux runtime checksum mismatch")
+        source.seek(0)
+        with tarfile.open(fileobj=source, mode="r:gz") as package:
+            package.extractall(work, filter="data")
+    return work / "package"
+
+
+def stage_payload(stage, binary_dir, speech):
     usr = stage / "usr"
     binaries = [APP_BINARY, *HELPERS]
     for name in binaries:
@@ -108,6 +127,9 @@ def stage_payload(stage, binary_dir):
         if source is None:
             raise ValueError(f"{name} is required on PATH for media thumbnails and proxies")
         copy_file(Path(source), usr / "bin" / name, True)
+    # Keep the ggml CPU/Vulkan backends and their licenses with libtranscribe.so.
+    (usr / "lib/powermove").mkdir(parents=True, exist_ok=True)
+    speech.rename(usr / "lib/powermove/transcribe")
     copy_file(HERE / f"{APP_ID}.desktop", usr / "share/applications" / f"{APP_ID}.desktop")
     copy_file(HERE / f"{APP_ID}.metainfo.xml", usr / "share/metainfo" / f"{APP_ID}.metainfo.xml")
     copy_file(HERE / f"{APP_ID}.xml", usr / "share/mime/packages" / f"{APP_ID}.xml")
@@ -167,6 +189,13 @@ install_binary "$root/usr/bin/powermove-native" "$prefix/lib/powermove/powermove
 install_binary "$root/usr/bin/pm-glsl-compiler" "$prefix/lib/powermove/pm-glsl-compiler"
 install_binary "$root/usr/bin/ffmpeg" "$prefix/lib/powermove/ffmpeg"
 install_binary "$root/usr/bin/ffprobe" "$prefix/lib/powermove/ffprobe"
+speech="$prefix/lib/powermove/transcribe"
+mkdir -p "$speech/licenses"
+for file in "$root/usr/lib/powermove/transcribe/"*.so; do
+  install_binary "$file" "$speech/${file##*/}"
+done
+cp "$root/usr/lib/powermove/transcribe/licenses/"* "$speech/licenses/"
+cp "$root/usr/lib/powermove/transcribe/contract.json" "$speech/"
 
 write_launcher() {
 cat <<'LAUNCHER'
@@ -285,6 +314,7 @@ def parse_args():
     parser.add_argument("--appimagetool", type=Path, default=os.environ.get("APPIMAGETOOL"), help="appimagetool executable; otherwise PATH is searched")
     parser.add_argument("--appimage-runtime", type=Path, default=os.environ.get("APPIMAGETOOL_RUNTIME_FILE"), help="type2-runtime file for appimagetool; otherwise it downloads its runtime")
     parser.add_argument("--require-appimage", action="store_true", help="fail instead of only writing the tarball when appimagetool is unavailable")
+    parser.add_argument("--transcribe-archive", type=Path, help="use the pinned Linux transcribe.cpp tarball from disk instead of downloading it")
     return parser.parse_args()
 
 
@@ -302,7 +332,7 @@ def main():
         temporary = Path(temporary)
         staged = temporary / PACKAGE_BASENAME
         staged.mkdir()
-        stage_payload(staged, binary_dir)
+        stage_payload(staged, binary_dir, stage_transcribe(temporary, args.transcribe_archive))
         tarball = output / f"{PACKAGE_BASENAME}.tar.gz"
         deterministic_tar(staged, tarball)
         print(f"wrote {tarball}")

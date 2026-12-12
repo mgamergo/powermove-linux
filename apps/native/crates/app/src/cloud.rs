@@ -28,14 +28,10 @@ use pm_services::{
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
+include!("cloud_http.rs");
+
 // ---- The session in the Keychain ----
 
-/// Where the session token lives. Implementations never log what they hold.
-pub trait Vault: Send {
-    fn read(&self) -> Result<Option<Vec<u8>>, String>;
-    fn write(&mut self, bytes: &[u8]) -> Result<(), String>;
-    fn delete(&mut self) -> Result<(), String>;
-}
 /// A generic password named after this app's bundle id, so a beta, a
 /// release and each development bundle keep their own session. A release
 /// build's session also reads the items the first launch migrated from the
@@ -69,7 +65,8 @@ impl Keychain {
         let mut keychain = Self::named("Powermove Cloud", "session");
         // Settings › Extensions › Sign-Ins from the Original App. Release builds
         // only: a development build never reads or touches a real account.
-        if !cfg!(debug_assertions) {
+        // Never in Powermove Preview: those items belong to the main app.
+        if !cfg!(debug_assertions) && !pm_first_launch::preview::identity().preview {
             keychain.migrated = Some(profile.to_owned());
         }
         keychain
@@ -348,546 +345,6 @@ pub(crate) mod keychain {
         }
     }
 }
-/// `{origin, token, expiresAt}`, as the shipped app sealed it.
-fn stored_token(vault: &dyn Vault, origin: &str) -> Option<Secret> {
-    let bytes = vault.read().ok()??;
-    let value: Value = serde_json::from_slice(&bytes).ok()?;
-    let same = value["origin"].as_str().map(|o| o.trim_end_matches('/'))
-        == Some(origin.trim_end_matches('/'));
-    let live = value["expiresAt"]
-        .as_str()
-        .and_then(unix_seconds)
-        .is_some_and(|expires| expires > now_ms() / 1000);
-    (same && live)
-        .then(|| value["token"].as_str().map(|t| Secret::new(t.to_owned())))
-        .flatten()
-}
-/// Seconds since 1970 of `YYYY-MM-DDTHH:MM:SS…` (UTC).
-fn unix_seconds(iso: &str) -> Option<u64> {
-    let (date, time) = iso.split_once('T')?;
-    let mut d = date.split('-').map(|p| p.parse::<u32>().ok());
-    let day = pm_services::surfaces::store::civil_days((d.next()?? as i32, d.next()??, d.next()??));
-    let mut t = time.get(..8)?.split(':').map(|p| p.parse::<u64>().ok());
-    let seconds = t.next()?? * 3600 + t.next()?? * 60 + t.next()??;
-    u64::try_from(day).ok().map(|d| d * 86_400 + seconds)
-}
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
-
-// ---- The registry ----
-
-/// How long a registry request may take.
-const REQUEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
-/// Telling the registry about a sign-out the Mac has already done.
-const REVOKE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// The registry for the account: the Store's origin.
-pub struct Http {
-    origin: &'static str,
-    vault: Box<dyn Vault>,
-    profile: PathBuf,
-    /// The browser check a protected route may ask for (`cloud_human`).
-    human: std::sync::Arc<HumanGate>,
-    /// Opens the check's page (the system browser; a lane build logs it).
-    opener: std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>,
-    /// How often the check's result is asked for, and for how long.
-    poll: std::time::Duration,
-    patience: std::time::Duration,
-    /// Told when Powermove refuses the stored session (`session_ended`).
-    ended: Option<async_channel::Sender<()>>,
-}
-impl Http {
-    pub fn new(origin: &'static str, vault: Box<dyn Vault>, profile: PathBuf) -> Self {
-        Self {
-            origin,
-            vault,
-            profile,
-            human: Default::default(),
-            opener: std::sync::Arc::new(crate::platform::open_url),
-            poll: std::time::Duration::from_millis(1500),
-            patience: std::time::Duration::from_secs(180),
-            ended: None,
-        }
-    }
-    /// Where the app hears that the session ended.
-    pub(crate) fn with_ended(mut self, ended: async_channel::Sender<()>) -> Self {
-        self.ended = Some(ended);
-        self
-    }
-    /// Powermove refused the stored session (401): forgotten, as Sign Out
-    /// does, and the app is told, so every surface shows signed out. Never a
-    /// dead account left on screen.
-    pub(crate) fn session_ended(&mut self) {
-        if !self.signed_in() {
-            return;
-        }
-        let _ = self.forget();
-        if let Some(ended) = &self.ended {
-            let _ = ended.try_send(());
-        }
-    }
-    /// The gate the sign-in sheet watches and cancels.
-    pub(crate) fn with_gate(mut self, gate: std::sync::Arc<HumanGate>) -> Self {
-        self.human = gate;
-        self
-    }
-    /// Tests: the browser stand-in and a quick poll.
-    #[cfg(test)]
-    pub(crate) fn with_browser(
-        mut self,
-        opener: impl Fn(&str) -> bool + Send + Sync + 'static,
-        poll: std::time::Duration,
-        patience: std::time::Duration,
-    ) -> Self {
-        self.opener = std::sync::Arc::new(opener);
-        self.poll = poll;
-        self.patience = patience;
-        self
-    }
-    /// One request; a failure names only the registry's error code
-    /// (`api:handle_taken`) or the transport, never a body or a token.
-    pub(crate) fn call(
-        &mut self,
-        method: &str,
-        path: &str,
-        body: Option<Value>,
-        auth: bool,
-    ) -> pm_services::Result<Value> {
-        let kind = body.as_ref().map(|_| "application/json".to_owned());
-        let bytes = body.map(|b| b.to_string().into_bytes()).unwrap_or_default();
-        self.send(method, path, bytes, kind, auth)
-    }
-    fn send(
-        &mut self,
-        method: &str,
-        path: &str,
-        body: Vec<u8>,
-        kind: Option<String>,
-        auth: bool,
-    ) -> pm_services::Result<Value> {
-        let bearer = if auth {
-            Some(
-                stored_token(self.vault.as_ref(), self.origin).ok_or_else(|| {
-                    ServiceError::message(ServiceErrorCode::PermissionDenied, "api:unauthorized")
-                })?,
-            )
-        } else {
-            None
-        };
-        let sent = self.send_as(method, path, body, kind, bearer, REQUEST_DEADLINE);
-        // The stored session refused (Sign Out's own revoke never comes
-        // through here: it sends the token it already forgot).
-        if auth
-            && let Err(error) = &sent
-            && error.code == ServiceErrorCode::PermissionDenied
-            && error.to_string() == "api:unauthorized"
-        {
-            self.session_ended();
-        }
-        sent
-    }
-    /// One request with `bearer` (or none), given up after `deadline`.
-    fn send_as(
-        &mut self,
-        method: &str,
-        path: &str,
-        body: Vec<u8>,
-        kind: Option<String>,
-        bearer: Option<Secret>,
-        deadline: std::time::Duration,
-    ) -> pm_services::Result<Value> {
-        #[cfg(debug_assertions)]
-        if review_cloud() {
-            return review::answer(method, path, &body);
-        }
-        let response = self.fetch(method, path, &body, &kind, bearer.as_ref(), None, deadline)?;
-        // A protected route asks for a human: the browser check once, then
-        // the request once more with its clearance (never a loop).
-        let response = match cloud_human::challenge(response.status, &response.body) {
-            Some(challenge) => {
-                let store = cloud_human::Clearances::new(&self.profile);
-                let clearance = match store.get(self.origin, &challenge.scope, now_ms()) {
-                    Some(clearance) => clearance,
-                    None => {
-                        let clearance = self.verify_human(&challenge.ticket)?;
-                        store.put(self.origin, &challenge.scope, &clearance, now_ms());
-                        clearance
-                    }
-                };
-                let retried = self.fetch(
-                    method,
-                    path,
-                    &body,
-                    &kind,
-                    bearer.as_ref(),
-                    Some(&clearance),
-                    deadline,
-                )?;
-                if retried.status == 403 {
-                    store.forget(self.origin, &challenge.scope);
-                }
-                retried
-            }
-            None => response,
-        };
-        let value: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
-        if (200..300).contains(&response.status) {
-            return Ok(value);
-        }
-        let code = value["error"]
-            .as_str()
-            .or_else(|| value["error"]["code"].as_str())
-            .filter(|c| c.len() <= 40 && c.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
-            .unwrap_or("unknown");
-        let kind = match response.status {
-            401 | 403 => ServiceErrorCode::PermissionDenied,
-            404 | 410 => ServiceErrorCode::NotFound,
-            408 | 502..=504 => ServiceErrorCode::Offline,
-            400 | 409 | 422 => ServiceErrorCode::InvalidInput,
-            _ => ServiceErrorCode::Unavailable,
-        };
-        Err(ServiceError::message(kind, format!("api:{code}")))
-    }
-    /// One request to the registry's own origin (the only place a bearer or
-    /// a human clearance is ever sent).
-    #[allow(clippy::too_many_arguments)]
-    fn fetch(
-        &self,
-        method: &str,
-        path: &str,
-        body: &[u8],
-        kind: &Option<String>,
-        bearer: Option<&Secret>,
-        human: Option<&str>,
-        deadline: std::time::Duration,
-    ) -> pm_services::Result<pm_runtime_v8::FetchResponse> {
-        let mut headers = vec![(
-            "X-Powermove-Client".to_owned(),
-            format!("desktop/{}", env!("CARGO_PKG_VERSION")),
-        )];
-        if let Some(kind) = kind {
-            headers.push(("Content-Type".into(), kind.clone()));
-        }
-        if let Some(token) = bearer {
-            headers.push(("Authorization".into(), format!("Bearer {}", token.expose())));
-        }
-        if let Some(clearance) = human {
-            headers.push(("X-Powermove-Human".into(), clearance.to_owned()));
-        }
-        pm_compat_runner::net::send(
-            pm_runtime_v8::FetchRequest {
-                url: format!("{}{}", self.origin.trim_end_matches('/'), path),
-                method: method.into(),
-                headers,
-                body: body.to_vec(),
-                max_response_bytes: 1024 * 1024,
-                deadline: std::time::Instant::now() + deadline,
-            },
-            pm_compat_runner::net::Reach::Origin(self.origin),
-        )
-        .map_err(|_| ServiceError::message(ServiceErrorCode::Offline, "network"))
-    }
-    /// The browser check: its page opens with the ticket only, and its result
-    /// is asked for until it passes, fails, the sheet cancels it or three
-    /// minutes go by.
-    fn verify_human(&mut self, ticket: &str) -> pm_services::Result<String> {
-        let unverified =
-            || ServiceError::message(ServiceErrorCode::PermissionDenied, "api:human_unverified");
-        let page = url::Url::parse_with_params(
-            &format!("{}/v1/human", self.origin.trim_end_matches('/')),
-            [("ticket", ticket)],
-        )
-        .map_err(|_| unverified())?;
-        let gate = self.human.clone();
-        gate.start();
-        struct End<'a>(&'a HumanGate);
-        impl Drop for End<'_> {
-            fn drop(&mut self) {
-                self.0.end();
-            }
-        }
-        let _end = End(&gate);
-        if !(self.opener)(page.as_str()) {
-            return Err(unverified());
-        }
-        let ask = json!({ "ticket": ticket }).to_string().into_bytes();
-        let kind = Some("application/json".to_owned());
-        let until = std::time::Instant::now() + self.patience;
-        while std::time::Instant::now() < until {
-            // Wait, a slice at a time, so Cancel stops it at once.
-            let next = std::time::Instant::now() + self.poll;
-            while std::time::Instant::now() < next {
-                if gate.cancelled() {
-                    return Err(ServiceError::message(
-                        ServiceErrorCode::PermissionDenied,
-                        "api:human_cancelled",
-                    ));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50).min(self.poll));
-            }
-            let Ok(result) = self.fetch(
-                "POST",
-                "/v1/human/result",
-                &ask,
-                &kind,
-                None,
-                None,
-                std::time::Duration::from_secs(10),
-            ) else {
-                continue;
-            };
-            match result.status {
-                204 => continue,
-                200..=299 => {
-                    let value: Value = serde_json::from_slice(&result.body).unwrap_or_default();
-                    return value["clearance"]
-                        .as_str()
-                        .filter(|c| !c.is_empty() && c.len() <= 2048)
-                        .map(str::to_owned)
-                        .ok_or_else(unverified);
-                }
-                _ => break,
-            }
-        }
-        Err(unverified())
-    }
-    /// `POST` of git loose objects as `multipart/form-data`, one part per
-    /// object named by its id (the registry's upload route).
-    pub(crate) fn multipart(
-        &mut self,
-        path: &str,
-        parts: &[(String, Vec<u8>)],
-    ) -> pm_services::Result<Value> {
-        let boundary = format!("powermove-{:016x}", now_ms());
-        let mut body = Vec::new();
-        for (sha, bytes) in parts {
-            body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{sha}\"; filename=\"{sha}\"\r\nContent-Type: application/x-git-loose-object\r\n\r\n").as_bytes());
-            body.extend_from_slice(bytes);
-            body.extend_from_slice(b"\r\n");
-        }
-        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
-        self.send(
-            "POST",
-            path,
-            body,
-            Some(format!("multipart/form-data; boundary={boundary}")),
-            true,
-        )
-    }
-    fn cache_path(&self) -> PathBuf {
-        self.profile.join("cloud/account.json")
-    }
-    /// Forgets the session on this Mac; a Keychain item that stays is an
-    /// error (`keychain`), never a quiet sign-in on the next launch.
-    fn forget(&mut self) -> pm_services::Result<()> {
-        let _ = std::fs::remove_file(self.cache_path());
-        self.vault
-            .delete()
-            .map_err(|_| ServiceError::message(ServiceErrorCode::Unavailable, "keychain"))
-    }
-    pub fn signed_in(&self) -> bool {
-        stored_token(self.vault.as_ref(), self.origin).is_some()
-    }
-    /// The session Aero runs on, with the origin it belongs to. A
-    /// development review account has no inference origin ("review").
-    fn session(&self) -> Option<pm_agents::inference::Session> {
-        let token = stored_token(self.vault.as_ref(), self.origin)?;
-        #[cfg(debug_assertions)]
-        if review_cloud() {
-            return Some(pm_agents::inference::Session {
-                origin: "review".into(),
-                token: token.expose().to_owned(),
-            });
-        }
-        Some(pm_agents::inference::Session {
-            origin: self.origin.into(),
-            token: token.expose().to_owned(),
-        })
-    }
-    /// `DELETE /v1/me`, then the session is forgotten.
-    pub fn delete_account(&mut self) -> pm_services::Result<()> {
-        self.call("DELETE", "/v1/me", None, true)?;
-        self.forget()
-    }
-    /// `GET /v2/billing`: the plan, this period's credits and what can be
-    /// bought. A backend without the route says Missing.
-    fn billing(&mut self) -> pm_services::Result<BillingAnswer> {
-        match self.call("GET", pm_agents::inference::BILLING, None, true) {
-            Ok(value) => pm_agents::inference::parse_billing(200, value.to_string().as_bytes())
-                .map_err(|e| ServiceError::message(ServiceErrorCode::InvalidData, e)),
-            Err(error) if error.code == ServiceErrorCode::NotFound => Ok(BillingAnswer::Missing),
-            Err(error) if error.code == ServiceErrorCode::PermissionDenied => {
-                Ok(BillingAnswer::SignedOut)
-            }
-            Err(error) => Err(error),
-        }
-    }
-    /// `POST /v2/billing/checkout` or `/portal`: the Stripe page to open,
-    /// when it is one of Stripe's (or, in a development build, the local
-    /// stack's own page).
-    fn billing_page(&mut self, page: &str, plan: Option<&str>) -> pm_services::Result<String> {
-        let body = plan.map(|plan| json!({ "plan": plan }));
-        let path = format!("{}/{page}", pm_agents::inference::BILLING);
-        let value = self.call("POST", &path, body.or(Some(json!({}))), true)?;
-        value["url"]
-            .as_str()
-            .and_then(billing_url)
-            .ok_or_else(|| ServiceError::message(ServiceErrorCode::InvalidData, "billing_url"))
-    }
-    /// `POST /v1/support/ticket`: a one-time ticket (two minutes, single use) that signs this account in to the
-    /// support page.
-    fn support_ticket(&mut self) -> pm_services::Result<String> {
-        let value = self.call("POST", "/v1/support/ticket", Some(json!({})), true)?;
-        value["ticket"]
-            .as_str()
-            .filter(|t| {
-                t.len() == 43
-                    && t.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            })
-            .map(str::to_owned)
-            .ok_or_else(|| ServiceError::message(ServiceErrorCode::InvalidData, "support_ticket"))
-    }
-    /// Remember Installs: what the Store installed or removed on this Mac.
-    pub fn record_install(&mut self, repo: &str, release: Option<&str>) -> pm_services::Result<()> {
-        match release {
-            Some(release) => self
-                .call(
-                    "POST",
-                    "/v1/installs",
-                    Some(json!({"repoId":repo,"releaseId":release})),
-                    true,
-                )
-                .map(drop),
-            None => self
-                .call("DELETE", &format!("/v1/installs/{repo}"), None, true)
-                .map(drop),
-        }
-    }
-}
-impl CloudHost for Http {
-    fn origin(&self) -> &str {
-        self.origin
-    }
-    fn exchange(&mut self, exchange: Exchange) -> pm_services::Result<SessionPayload> {
-        let body = json!({"state":exchange.state.expose(),"token":exchange.token.expose(),
-            "verifier":exchange.verifier.expose()});
-        self.call("POST", "/v1/auth/desktop/exchange", Some(body), false)
-            .map(SessionPayload::new)
-    }
-    fn verify_email(&mut self, email: &str, code: &Secret) -> pm_services::Result<SessionPayload> {
-        let body = json!({"email":email,"otp":code.expose()});
-        self.call("POST", "/v1/auth/email/verify", Some(body), false)
-            .map(SessionPayload::new)
-    }
-    fn send_email(&mut self, email: &str) -> pm_services::Result<()> {
-        self.call(
-            "POST",
-            "/v1/auth/email/send",
-            Some(json!({ "email": email })),
-            false,
-        )
-        .map(drop)
-    }
-    fn save_session(&mut self, session: SessionPayload, _: &str) -> pm_services::Result<()> {
-        let session = session.expose();
-        let (Some(token), Some(expires)) =
-            (session["token"].as_str(), session["expiresAt"].as_str())
-        else {
-            return Err(ServiceError::message(
-                ServiceErrorCode::InvalidData,
-                "session",
-            ));
-        };
-        let sealed =
-            json!({"origin":self.origin.trim_end_matches('/'),"token":token,"expiresAt":expires});
-        self.vault
-            .write(sealed.to_string().as_bytes())
-            .map_err(|e| ServiceError::message(ServiceErrorCode::Unavailable, e))
-    }
-    fn refresh_account(&mut self) -> pm_services::Result<Option<Account>> {
-        if !self.signed_in() {
-            return Ok(None);
-        }
-        let me = match self.call("GET", "/v1/me", None, true) {
-            Ok(me) => me,
-            // The registry ended the session.
-            Err(error) if error.to_string() == "api:unauthorized" => {
-                self.forget()?;
-                return Ok(None);
-            }
-            Err(error) => return Err(error),
-        };
-        // Telemetry joins this install to the account's others by its
-        // opaque id (never the e-mail).
-        if let Some(id) = me["user"]["id"].as_str() {
-            pm_telemetry::identify(id);
-        }
-        let account = Account {
-            email: me["user"]["email"].as_str().unwrap_or_default().to_owned(),
-            handle: me["publisher"]["handle"].as_str().map(str::to_owned),
-            image: me["user"]["image"].as_str().map(str::to_owned),
-            remember_installs: me["settings"]["rememberInstalls"].as_bool().unwrap_or(true),
-        };
-        let cache = self.cache_path();
-        if let Some(parent) = cache.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(
-            cache,
-            json!({"origin":self.origin,"account":account}).to_string(),
-        );
-        Ok(Some(account))
-    }
-    fn claim_handle(&mut self, handle: &str) -> pm_services::Result<()> {
-        self.call(
-            "POST",
-            "/v1/me/handle",
-            Some(json!({ "handle": handle })),
-            true,
-        )
-        .map(drop)
-    }
-    fn remember_installs(&mut self, remember: bool) -> pm_services::Result<()> {
-        self.call(
-            "PATCH",
-            "/v1/me/settings",
-            Some(json!({ "rememberInstalls": remember })),
-            true,
-        )
-        .map(drop)
-    }
-    /// This Mac forgets the session first, so Sign Out never waits on the
-    /// network; then the registry is told, best effort, with the token it
-    /// held (an env session's too: it is gone for the life of the process).
-    fn sign_out(&mut self) -> pm_services::Result<()> {
-        let token = stored_token(self.vault.as_ref(), self.origin);
-        let forgotten = self.forget();
-        if let Some(token) = token {
-            let _ = self.send_as(
-                "POST",
-                "/v1/auth/sign-out",
-                Vec::new(),
-                None,
-                Some(token),
-                REVOKE_DEADLINE,
-            );
-        }
-        forgotten
-    }
-}
-/// The account cached for offline display, when it belongs to `origin`.
-fn cached(profile: &Path, origin: &str) -> Option<Account> {
-    let value: Value =
-        serde_json::from_slice(&std::fs::read(profile.join("cloud/account.json")).ok()?).ok()?;
-    (value["origin"] == origin)
-        .then(|| serde_json::from_value(value["account"].clone()).ok())
-        .flatten()
-}
-
 // ---- App state ----
 
 /// A sign-in with Google, waiting for its `powermove://auth` return link:
@@ -909,23 +366,11 @@ struct Cloud {
     /// Powermove refused the session this launch: the quiet "Your session
     /// ended" until the person signs in again.
     ended: bool,
+    /// The stored session has been looked at this launch.
+    checked: bool,
 }
 impl Global for Cloud {}
 /// The account's billing, as Settings › Account shows it.
-#[derive(Default)]
-struct Billed {
-    state: Option<Result<Option<Billing>, ()>>,
-    /// Checkout or the Portal is open in the browser.
-    waiting: Option<&'static str>,
-    /// The page that is open: a repeat click opens it again, never a second
-    /// Checkout.
-    page: Option<String>,
-    /// The last Subscribe or Manage Billing that failed, in words.
-    error: Option<String>,
-    read_at: Option<std::time::Instant>,
-    reading: bool,
-}
-
 /// Starts the account service for this profile and refreshes a stored session.
 pub fn init(profile: PathBuf, cx: &mut App) {
     let origin = store_install::origin();
@@ -988,7 +433,11 @@ pub(crate) fn init_with(
         billing: Billed::default(),
         human,
         ended: false,
+        checked: false,
     });
+    crate::transcription::set_account(std::sync::Arc::new(AeroAccount(
+        cx.global::<Cloud>().worker.clone(),
+    )));
     follow_activation(cx);
     // Any account call that finds the session refused (the account, billing,
     // Aero, the Store) lands here: one place says signed out, everywhere.
@@ -1015,6 +464,7 @@ pub(crate) fn init_with(
             cx.update(|cx| {
                 let cloud = cx.global_mut::<Cloud>();
                 cloud.signed_in = signed;
+                cloud.checked = true;
                 // Offline: the cached account stays for display.
                 if let Ok(account) = account {
                     cloud.account = account.or(cloud.account.take().filter(|_| signed));
@@ -1092,36 +542,37 @@ async fn wait<T>(pending: pm_services::worker::Pending<T>, cx: &mut AsyncApp) ->
             .await;
     }
 }
-/// The Powermove account as Aero reads it: the session, asked of the
-/// account's own worker each time (never cached), so a sign-out or another
-/// account is seen by the next request. Called on workers, never on main.
-#[derive(Clone)]
-pub struct AeroAccount(ServiceWorker<Http>);
-impl std::fmt::Debug for AeroAccount {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("AeroAccount")
-    }
-}
-impl pm_agents::inference::PowermoveAccount for AeroAccount {
-    fn ended(&self) {
-        let _ = self.0.submit(|host| {
-            host.session_ended();
-            Ok(())
-        });
-    }
-    fn session(&self) -> Option<pm_agents::inference::Session> {
-        let pending = self.0.submit(|host| Ok(host.session())).ok()?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            match pending.try_take() {
-                Ok(Some(session)) => return session,
-                Ok(None) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                _ => return None,
+/// A headless eval host (`--listen`) on a local development stack: the
+/// account `PM_CLOUD_SESSION` names (memory only, never the Keychain) for
+/// Powermove Cloud transcription, with its plan read once. Nothing without
+/// a local session.
+pub fn headless_account(profile: PathBuf) {
+    let origin = store_install::origin();
+    let Some(sealed) = local_session(origin) else {
+        return;
+    };
+    let Ok(worker) = ServiceWorker::start(move || Ok(Http::new(origin, Box::new(Memory(Some(sealed))), profile))) else {
+        return;
+    };
+    crate::transcription::set_account(std::sync::Arc::new(AeroAccount(worker.clone())));
+    let Ok(pending) = worker.submit(|host| host.billing()) else {
+        return;
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let answer = loop {
+        match pending.try_take() {
+            Ok(Some(answer)) => break Some(answer),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
+            _ => break None,
         }
-    }
+    };
+    let aerolite = matches!(answer, Some(BillingAnswer::Billing(ref b))
+        if b.subscribed() && b.status == Some(pm_agents::inference::Status::Active));
+    pm_builtins::speech::set_plan(pm_builtins::speech::Plan { signed_in: true, aerolite });
+    // The worker lives for the process.
+    std::mem::forget(worker);
 }
 /// The account Aero runs on, once the account service has started.
 pub fn aero_account(
@@ -1142,45 +593,28 @@ pub fn fact(cx: &App) -> Value {
         "sessionEnded":account.is_none() && cloud.ended,
         "billing":account.map(|_| billing_fact(&cloud.billing))})
 }
-/// Settings › Account's plan card and credits (`pm_builtins` builds the rows).
-fn billing_fact(billed: &Billed) -> Value {
-    use pm_agents::inference::{Status, short_day};
-    let billing = match &billed.state {
-        None => return json!({"state":"loading"}),
-        Some(Err(())) => return json!({"state":"error"}),
-        Some(Ok(None)) => return json!({"state":"missing"}),
-        Some(Ok(Some(billing))) => billing,
+/// Transcription's view of the account: signed in, and on an active paid
+/// plan (Powermove Cloud spends its credits; unset, Cloud is the default).
+fn share_plan(cx: &App) {
+    let Some(cloud) = cx.try_global::<Cloud>() else {
+        return;
     };
-    json!({"state":"ready","subscribed":billing.subscribed(),
-        "plan":billing.plan.as_ref().map(|p| json!({"id":p.id,"name":p.name,"priceCents":p.price_cents})),
-        "status":billing.status.map(|s| match s {
-            Status::Active => "active",
-            Status::PastDue => "past_due",
-            Status::Canceled => "canceled",
-        }),
-        "cancelAtPeriodEnd":billing.cancel_at_period_end,
-        "credits":{"included":billing.included,"used":billing.used,"remaining":billing.remaining},
-        "resets":billing.resets().map(short_day),
-        // The period's length in days: the daily chart's slots.
-        "periodDays":billing.period.map(|(start, end)| {
-            let days = |d: pm_agents::inference::Day| pm_services::surfaces::store::civil_days(d);
-            (days(end) - days(start)).max(0)
-        }),
-        "daily":billing.daily.iter().map(|(day, credits)| json!([short_day(*day), credits])).collect::<Vec<_>>(),
-        "plans":billing.plans.iter().map(|p| json!({"id":p.id,"name":p.name,"priceCents":p.price_cents,"credits":p.credits})).collect::<Vec<_>>(),
-        "upgrade":billing.upgrade().map(|p| json!({"id":p.id,"name":p.name,"credits":p.credits})),
-        // Extra usage: what is left (it never expires), whether Aero can
-        // spend it now, and the pack Add Extra Usage… buys (only on an active
-        // plan, the only one that can buy it).
-        "extra":billing.extra.map(|e| json!({"remaining":e.remaining,"usable":e.usable,"paused":e.paused})),
-        "extraPack":billing.extra_pack.filter(|_| billing.status == Some(Status::Active)
-            && !billing.extra.is_some_and(|e| e.paused))
-            .map(|p| json!({"credits":p.credits,"priceCents":p.price_cents,"maxQuantity":p.max_quantity})),
-        "waiting":billed.waiting,"error":billed.error})
+    let signed_in = cloud.signed_in && cloud.account.is_some();
+    let aerolite = signed_in
+        && matches!(&cloud.billing.state, Some(Ok(Some(billing)))
+            if billing.subscribed() && billing.status == Some(pm_agents::inference::Status::Active));
+    pm_builtins::speech::set_plan(pm_builtins::speech::Plan { signed_in, aerolite });
+    // The plan is known once the session is looked at and, signed in, its
+    // billing read (offline counts): only then may an unset Cloud | Local
+    // choice move the profile's speech model.
+    if cloud.checked && (!signed_in || cloud.billing.state.is_some()) {
+        pm_builtins::speech::migrate(true);
+    }
 }
 /// Every editor republishes its built-ins, so Settings shows the change.
 fn changed(cx: &mut App) {
     cx.global_mut::<Cloud>().revision += 1;
+    share_plan(cx);
     // Deferred: a command arrives inside its editor's update, and every
     // editor (that one too) republishes Settings.
     cx.defer(|cx| {
@@ -1272,21 +706,6 @@ pub(crate) fn cancel_human(cx: &App) {
     if let Some(cloud) = cx.try_global::<Cloud>() {
         cloud.human.cancel();
     }
-}
-pub(crate) fn code_error(code: &str, verifying: bool) -> String {
-    if matches!(code, "api:human_unverified" | "api:human_cancelled") {
-        return "Verification wasn’t completed. Try again.".into();
-    }
-    let error = match (verifying, code) {
-        (_, "api:rate_limited") => AuthError::RateLimited,
-        (_, "api:client_too_old") => AuthError::OldClient,
-        (_, "network") => AuthError::Offline,
-        (false, _) => AuthError::EmailRejected,
-        (true, "api:unauthorized" | "api:bad_request") => AuthError::WrongCode,
-        (true, "api:gone") => AuthError::ExpiredCode,
-        (true, _) => AuthError::CheckCode,
-    };
-    copy::auth_error(error, "", "")
 }
 /// Development builds: the account step against a review backend
 /// (`PM_NATIVE_REVIEW_CLOUD=1`): no network, no Keychain; signed in from the
@@ -1864,27 +1283,6 @@ pub fn cancel_checkout(cx: &mut App) {
         billed.page = None;
         changed(cx);
     }
-}
-/// The Stripe page a billing call may open: Checkout or the Portal on
-/// Stripe's own hosts over https, or a local stack's page in a build that
-/// may use one. Kept canonical; nothing else is ever opened.
-fn billing_url(raw: &str) -> Option<String> {
-    let url = url::Url::parse(raw).ok()?;
-    // Stripe's own Checkout links carry a `#…` fragment the page needs, so a
-    // fragment is allowed on Stripe's hosts only.
-    let plain = url.username().is_empty() && url.password().is_none();
-    let stripe = url.scheme() == "https"
-        && url.port().is_none()
-        && matches!(
-            url.host_str(),
-            Some("checkout.stripe.com" | "billing.stripe.com")
-        );
-    let local = pm_agents::inference::LOCAL_ORIGINS
-        && url.fragment().is_none()
-        && url.scheme() == "http"
-        && matches!(url.host_str(), Some("127.0.0.1" | "localhost"))
-        && url.port().is_some();
-    (plain && (stripe || local)).then(|| url.to_string())
 }
 /// `powermove://billing/return?status=success|cancel|portal|extra`:
 /// Checkout paid or cancelled, the Portal closed, or extra usage bought,

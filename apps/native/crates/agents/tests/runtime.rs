@@ -328,25 +328,25 @@ fn pin_registry_selection_is_exact_per_os_and_arch() {
             Runtime::Claude,
             Os::Macos,
             Arch::Arm64,
-            "https://registry.npmjs.org/@anthropic-ai%2Fclaude-code-darwin-arm64/2.1.280",
+            "https://registry.npmjs.org/@anthropic-ai%2Fclaude-code-darwin-arm64/2.1.334",
         ),
         (
             Runtime::Claude,
             Os::Macos,
             Arch::X64,
-            "https://registry.npmjs.org/@anthropic-ai%2Fclaude-code-darwin-x64/2.1.280",
+            "https://registry.npmjs.org/@anthropic-ai%2Fclaude-code-darwin-x64/2.1.334",
         ),
         (
             Runtime::Claude,
             Os::Linux,
             Arch::Arm64,
-            "https://registry.npmjs.org/@anthropic-ai%2Fclaude-code-linux-arm64/2.1.280",
+            "https://registry.npmjs.org/@anthropic-ai%2Fclaude-code-linux-arm64/2.1.334",
         ),
         (
             Runtime::Claude,
             Os::Linux,
             Arch::X64,
-            "https://registry.npmjs.org/@anthropic-ai%2Fclaude-code-linux-x64/2.1.280",
+            "https://registry.npmjs.org/@anthropic-ai%2Fclaude-code-linux-x64/2.1.334",
         ),
     ] {
         assert_eq!(
@@ -431,7 +431,7 @@ fn runtime_root_cannot_be_a_symlink() {
 #[test]
 fn version_comparison_matches_shipped_numeric_contract() {
     for (a, b, want) in [
-        ("2.1.280", "2.1.251", true),
+        ("2.1.334", "2.1.251", true),
         ("0.159.1-darwin-arm64", "0.159.1", false),
         ("1.2", "1.2.0", false),
         ("1.2.1", "1.2.0", true),
@@ -588,25 +588,25 @@ fn pinned_tarball_urls_are_exact_per_os_and_arch() {
             Runtime::Claude,
             Os::Macos,
             Arch::Arm64,
-            "https://registry.npmjs.org/@anthropic-ai/claude-code-darwin-arm64/-/claude-code-darwin-arm64-2.1.280.tgz",
+            "https://registry.npmjs.org/@anthropic-ai/claude-code-darwin-arm64/-/claude-code-darwin-arm64-2.1.334.tgz",
         ),
         (
             Runtime::Claude,
             Os::Macos,
             Arch::X64,
-            "https://registry.npmjs.org/@anthropic-ai/claude-code-darwin-x64/-/claude-code-darwin-x64-2.1.280.tgz",
+            "https://registry.npmjs.org/@anthropic-ai/claude-code-darwin-x64/-/claude-code-darwin-x64-2.1.334.tgz",
         ),
         (
             Runtime::Claude,
             Os::Linux,
             Arch::Arm64,
-            "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-arm64/-/claude-code-linux-arm64-2.1.280.tgz",
+            "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-arm64/-/claude-code-linux-arm64-2.1.334.tgz",
         ),
         (
             Runtime::Claude,
             Os::Linux,
             Arch::X64,
-            "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.280.tgz",
+            "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.334.tgz",
         ),
     ] {
         assert_eq!(runtime::bundled_pin_for(provider, arch, os).url, want);
@@ -678,7 +678,7 @@ fn linux_x64_network_pins_download_verify_and_probe() {
         let pin = runtime::bundled_pin_for(provider, Arch::X64, Os::Linux);
         let probe_home = t.0.join(format!("probe-home-{}", provider.name()));
         fs::create_dir(&probe_home).unwrap();
-        let mut registry = runtime::NpmRegistry;
+        let mut registry = runtime::NpmRegistry::default();
         let mut probe = runtime::NativeProbe::with_home(probe_home.clone());
         let binary =
             runtime::install(&root, "network-check", &pin, &mut registry, &mut probe).unwrap();
@@ -703,4 +703,91 @@ fn linux_x64_network_pins_download_verify_and_probe() {
             Some(binary)
         );
     }
+}
+
+/// A registry that says the archive's size, as npm's Content-Length does.
+struct Sized(Fake);
+impl Registry for Sized {
+    fn metadata(&mut self, url: &str) -> io::Result<Value> {
+        self.0.metadata(url)
+    }
+    fn download(&mut self, url: &str) -> io::Result<Box<dyn Read>> {
+        self.0.download(url)
+    }
+    fn length(&mut self, _: &str) -> Option<u64> {
+        Some(self.0.archive.len() as u64)
+    }
+}
+#[test]
+fn install_reports_bytes_against_the_total_then_verifies_and_installs() {
+    let t = Temp::new();
+    let (p, f) = fake(Runtime::Claude, "package/claude", b'0');
+    let size = f.archive.len() as u64;
+    let mut phases = vec![];
+    runtime::install_with(
+        &t.0,
+        "app",
+        &p,
+        &mut Sized(f),
+        &mut Version("1.2.3"),
+        &mut |phase| {
+            phases.push(phase);
+            true
+        },
+    )
+    .unwrap();
+    use runtime::Phase::*;
+    assert_eq!(
+        phases.first(),
+        Some(&Downloading {
+            received: 0,
+            total: Some(size)
+        })
+    );
+    assert_eq!(
+        phases[phases.len() - 3..],
+        [
+            Downloading {
+                received: size,
+                total: Some(size)
+            },
+            Verifying,
+            Installing
+        ]
+    );
+}
+#[test]
+fn a_cancelled_download_installs_nothing() {
+    let t = Temp::new();
+    let (p, mut f) = fake(Runtime::Claude, "package/claude", b'0');
+    let error = runtime::install_with(
+        &t.0,
+        "app",
+        &p,
+        &mut f,
+        &mut Version("1.2.3"),
+        &mut |phase| !matches!(phase, runtime::Phase::Downloading { received, .. } if received > 0),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    assert!(!t.0.join("claude").exists());
+    assert!(!t.0.join(".versions").exists());
+}
+#[test]
+fn a_corrupt_download_is_a_checksum_error() {
+    let t = Temp::new();
+    let (p, mut f) = fake(Runtime::Claude, "package/claude", b'0');
+    let last = f.archive.len() - 1;
+    f.archive[last] ^= 1;
+    let error = runtime::install(&t.0, "app", &p, &mut f, &mut Version("1.2.3")).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(!t.0.join("claude").exists());
+}
+#[test]
+fn archive_size_reads_the_range_total_or_the_whole_length() {
+    let ranged = "HTTP/2 302\r\ncontent-length: 12\r\nlocation: x\r\n\r\nHTTP/2 206\r\ncontent-length: 1\r\ncontent-range: bytes 0-0/181686834\r\n\r\n";
+    assert_eq!(runtime::archive_size(ranged), Some(181_686_834));
+    let whole = "HTTP/1.0 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 181686834\r\n\r\n";
+    assert_eq!(runtime::archive_size(whole), Some(181_686_834));
+    assert_eq!(runtime::archive_size("HTTP/2 200\r\n\r\n"), None);
 }

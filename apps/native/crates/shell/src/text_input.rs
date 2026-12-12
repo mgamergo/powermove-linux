@@ -503,6 +503,12 @@ impl TextInputView {
         cx.notify();
     }
 
+    pub fn begin_editing_at_end(&mut self, cx: &mut Context<Self>) {
+        self.anchor = self.text.len();
+        self.cursor = self.anchor;
+        cx.notify();
+    }
+
     pub fn begin_editing_selecting_all(&mut self, cx: &mut Context<Self>) {
         self.anchor = 0;
         self.cursor = self.text.len();
@@ -1894,4 +1900,25 @@ pub(crate) fn native_kind(kind: TextInputKind) -> Option<gpui_macos::native_text
         // echoing field would be a security regression.
         TextInputKind::Secure => return None,
     })
+}
+
+/// The room between a value and its unit: a hairline (`34 px`), none for a
+/// ratio, whose unit belongs to the number (`3:1`).
+pub fn unit_gap(unit: &str, hair: f32) -> f32 {
+    if unit.starts_with(':') { 0. } else { hair }
+}
+/// A value and its unit as one line of text (`34 px`, `3:1`).
+pub fn with_unit(text: &str, unit: &str) -> String {
+    if unit_gap(unit, 1.) == 0. { format!("{text}{unit}") } else { format!("{text} {unit}") }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    #[test]
+    fn a_ratio_unit_sits_on_its_number() {
+        assert_eq!(super::with_unit("3", ":1"), "3:1");
+        assert_eq!(super::with_unit("34", "px"), "34 px");
+        assert_eq!(super::unit_gap(":1", 1.), 0.);
+        assert_eq!(super::unit_gap("dB", 1.), 1.);
+    }
 }

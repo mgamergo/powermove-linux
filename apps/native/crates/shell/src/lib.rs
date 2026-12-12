@@ -1,5 +1,16 @@
 //! Shell contracts and desktop platform integration.
 pub mod agent_launcher;
+pub mod strings;
+#[cfg(target_os = "macos")]
+pub mod synthetic_click;
+#[cfg(target_os = "linux")]
+#[path = "linux/synthetic_click.rs"]
+pub mod synthetic_click;
+#[cfg(target_os = "macos")]
+pub mod synthetic_key;
+#[cfg(target_os = "linux")]
+#[path = "linux/synthetic_key.rs"]
+pub mod synthetic_key;
 /// Settings › General › "Open projects in": Separate windows (the default,
 /// owner 2026-11-25) or Tabs. The app sets it from the setting at launch and
 /// whenever it changes; the next project opened follows it.
@@ -19,6 +30,14 @@ pub mod control;
 #[cfg(target_os = "linux")]
 pub mod control_gpui;
 pub mod drag;
+pub mod control_plane;
+pub use control_plane::{
+    EditorChromeState, EditorControlPlane, FloatingPanelRect, PanelHeaderOverride,
+    StatusBarOverride, ToolbarOverride, UiSnapshot, WorkspaceSummary, capture_ui_snapshot,
+    restore_ui_snapshot,
+};
+pub mod interface_mod;
+pub use interface_mod::{ChromeOverrides, INTERFACE_MOD_VERSION, PersistedInterfaceMod};
 pub mod ease;
 pub mod grade;
 pub mod input;
@@ -79,14 +98,25 @@ pub mod native_control;
 pub mod native_control;
 pub mod pill;
 #[cfg(target_os = "macos")]
+pub mod native_symbol;
+#[cfg(target_os = "macos")]
+pub mod glass_bar;
+#[cfg(target_os = "linux")]
+#[path = "linux/glass_bar.rs"]
+pub mod glass_bar;
+#[cfg(target_os = "macos")]
 pub mod region_pick;
 pub mod scopes;
 pub mod session;
 #[cfg(target_os = "macos")]
+pub mod window_capture;
+#[cfg(target_os = "linux")]
+#[path = "linux/window_capture.rs"]
+pub mod window_capture;
+#[cfg(target_os = "macos")]
 pub mod settings_window;
 #[cfg(target_os = "macos")]
 pub mod slot_stage;
-mod spinner;
 pub mod symbol;
 pub mod telemetry;
 #[cfg(target_os = "macos")]
@@ -97,6 +127,7 @@ pub mod text;
 pub mod text_input;
 pub mod theme;
 pub mod transient;
+pub mod ui_ink;
 pub mod typing;
 pub mod view;
 pub mod welcome;
@@ -111,23 +142,27 @@ pub(crate) use macos::open_settings;
 #[cfg(target_os = "macos")]
 pub use macos::{
     Finish, Gate, OpenUrls, left_button_held, open_editor, run, run_gated, run_integrated,
+    set_synthetic_button_held,
     run_with_device, smoke, tokens,
 };
 #[cfg(target_os = "macos")]
 pub use native::agent_chooser::Spec as ChooserSpec;
 #[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub use native::{ToolbarControlProbe, ToolsGeometry, probe_toolbar_with_controls, tools_geometry, probe_toolbar_source};
+#[cfg(target_os = "macos")]
 pub use native::{
     ADD, AgentStatus, Command, ExportActivity, FlowchartRow, Host, SHAPES, TaskStatus,
     accent_color, agent_menu_windows, apply_tabs_mode, capture_agent_picker, check_palette_typing,
     check_view3d, document_subtitle, editor_window_tabbing, flush_typing, front_window_id,
-    history_titles, live_window_ids, native_color, popover_frame, request_close, resize_from_top,
+    history_titles, live_window_ids, native_color, popover_frame, popover_frame_with_controls, request_close, resize_from_top,
     send_menu_command, set_viewer_preference, system_accent, viewer_preference, viewer_slot,
     viewer_window, window_backdrop, zoom_limit,
 };
 #[cfg(target_os = "macos")]
 pub use native::{
     ExtensionAddMenuItem, ExtensionMenuItem, ExtensionMenuSection, ExtensionToolbarItem,
-    ExtensionToolbarMod, bring_forward, install_menus, quit_blocker_window, set_extension_menus,
+    ExtensionToolbarMod, bring_forward, install_menus, on_menus_installed, quit_blocker_window, set_extension_menus,
     set_quit_hook, show_in_tab_group,
 };
 #[cfg(target_os = "macos")]

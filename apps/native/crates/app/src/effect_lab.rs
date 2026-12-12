@@ -1,17 +1,11 @@
 //! A private composition drawn by the same compositor and effect planner
 //! used by the viewer and exports. Only backgrounds, labels and scoring are
 //! prepared here. One GPU renderer serves the entire sweep.
+#[cfg(target_os = "linux")]
+use crate::mcp::media_io::{Rgba, decode_png, fit, image, png};
+#[cfg(target_os = "macos")]
 use crate::mcp_services::{Rgba, decode_png, fit, image, png};
 use anyhow::{Result, anyhow, bail, ensure};
-use objc2::runtime::AnyObject;
-use objc2_app_kit::{
-    NSAttributedStringNSStringDrawing, NSColor, NSFont, NSFontAttributeName,
-    NSForegroundColorAttributeName, NSGraphicsContext,
-};
-use objc2_core_graphics::{
-    CGBitmapContextCreate, CGColorSpace, CGImageAlphaInfo, CGImageByteOrderInfo,
-};
-use objc2_foundation::{NSAttributedString, NSDictionary, NSPoint, NSString};
 use pm_mcp::effect_lab::{Backdrop, Context, Request, Shape};
 use pm_mcp::services::ToolOutput;
 use pm_protocol::{
@@ -137,6 +131,7 @@ pub(crate) fn render(
 
 /// Compare the installed registration with a bypass of the same reference
 /// frame. Measurements exclude compilation, PNG encoding and setup.
+#[cfg(target_os = "macos")]
 pub(crate) fn probe(definition: &DefinitionSnapshot) -> Result<Value> {
     use pm_protocol::definitions::DefinitionKind;
     let size = Size::new(256, 144);
@@ -586,14 +581,122 @@ impl Sheet {
     }
 }
 
-/// AppKit paints the system font into a memory-only bitmap on the MCP worker.
+fn fit_title(title: &str, fits: impl Fn(&str) -> bool) -> String {
+    if fits(title) {
+        return title.to_owned();
+    }
+    let ends: Vec<_> = title.char_indices().map(|(offset, _)| offset).collect();
+    let keep = ends.partition_point(|end| fits(&format!("{}…", &title[..*end])));
+    let end = ends.get(keep.saturating_sub(1)).copied().unwrap_or(0);
+    format!("{}…", &title[..end])
+}
+
+/// The MCP worker has no GPUI window, so paint Parley glyph masks into the sheet.
+#[cfg(target_os = "linux")]
 fn paint_label(
     width: u32,
     height: u32,
     title: &str,
     score: Option<&str>,
 ) -> Result<(Vec<u8>, String)> {
-    let mut pixels = [26, 26, 26, 255].repeat((width * height) as usize);
+    use gpui::{
+        GlyphRenderMode, LineLayout, PlatformTextSystem, PreparedRasterStyle, RenderGlyphParams,
+        TextLayoutRequest, TextRun, px,
+    };
+    use gpui_parley::{ParleyTextSystem, SystemFonts};
+    use std::sync::LazyLock;
+
+    static FONTS: LazyLock<ParleyTextSystem> =
+        LazyLock::new(|| ParleyTextSystem::new(SystemFonts::Load));
+    let layout = |text: &str| {
+        FONTS.layout_text(TextLayoutRequest {
+            text,
+            font_size: px(match width {
+                0..48 => 9.,
+                48..64 => 12.,
+                _ => 15.,
+            }),
+            runs: &[TextRun {
+                len: text.len(),
+                ..Default::default()
+            }],
+            options: Default::default(),
+        })
+    };
+    let padding = if width < 64 { 3. } else { 8. };
+    let stacked = height == 44;
+    let score_line = score.map(layout);
+    let score_width = score_line.as_ref().map_or(0., |line| f32::from(line.width));
+    let mut remaining = width as f32 - 2. * padding;
+    if !stacked && score.is_some() {
+        remaining -= score_width + 8.;
+    }
+    let title = fit_title(title, |text| f32::from(layout(text).width) <= remaining);
+    let row_height = if stacked { 22. } else { height as f32 };
+    let mut pixels = [26u8, 26, 26, 255].repeat((width * height) as usize);
+    let mut draw = |line: &LineLayout, left: f32, top: f32| -> Result<()> {
+        let baseline = top + (row_height + f32::from(line.ascent - line.descent)) / 2.;
+        for run in &line.paint_fragments {
+            for glyph in run.glyphs.iter() {
+                let mask = FONTS.rasterize_glyph(&RenderGlyphParams {
+                    font_id: run.font_id,
+                    glyph_id: glyph.id,
+                    font_size: run.font_size,
+                    subpixel_variant: Default::default(),
+                    scale_factor: 1.,
+                    raster_style: PreparedRasterStyle::independent(GlyphRenderMode::Grayscale),
+                })?;
+                let x =
+                    (left + f32::from(glyph.position.x)).round() as i32 + mask.bounds.origin.x.0;
+                let y = (baseline + f32::from(glyph.position.y)).round() as i32
+                    + mask.bounds.origin.y.0;
+                for (i, &alpha) in mask.pixels.iter().enumerate() {
+                    let col = (x + i as i32 % mask.size.width.0) as u32;
+                    let row = (y + i as i32 / mask.size.width.0) as u32;
+                    if col < width && row < height {
+                        let dst = ((row * width + col) * 4) as usize;
+                        let gray = u32::from(pixels[dst])
+                            + (255 - u32::from(pixels[dst])) * u32::from(alpha) / 255;
+                        pixels[dst..dst + 3].fill(gray as u8);
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+    draw(&layout(&title), padding, 0.)?;
+    if let Some(line) = score_line {
+        let x = (width as f32 - padding - score_width).max(padding);
+        draw(&line, x, if stacked { row_height } else { 0. })?;
+    }
+    Ok((
+        pixels,
+        match score {
+            Some(score) => format!("{title} · {score}"),
+            None => title,
+        },
+    ))
+}
+
+/// AppKit paints the system font into a memory-only bitmap on the MCP worker.
+#[cfg(target_os = "macos")]
+fn paint_label(
+    width: u32,
+    height: u32,
+    title: &str,
+    score: Option<&str>,
+) -> Result<(Vec<u8>, String)> {
+    use objc2::runtime::AnyObject;
+    use objc2_app_kit::{
+        NSAttributedStringNSStringDrawing, NSColor, NSFont, NSFontAttributeName,
+        NSForegroundColorAttributeName, NSGraphicsContext,
+    };
+    use objc2_core_graphics::{
+        CGBitmapContextCreate, CGColorSpace, CGImageAlphaInfo, CGImageByteOrderInfo,
+    };
+    use objc2_foundation::{NSAttributedString, NSDictionary, NSPoint, NSString};
+
+    let mut pixels = [26u8, 26, 26, 255].repeat((width * height) as usize);
     let title = objc2::rc::autoreleasepool(|_| {
         let space = CGColorSpace::new_device_rgb()
             .ok_or_else(|| anyhow!("Could not create the contact sheet label color space."))?;
@@ -630,18 +733,8 @@ fn paint_label(
         if !stacked && score_line.is_some() {
             max_width -= score_width + 8.;
         }
-        let mut title = title.to_owned();
-        let mut title_line = text(&title);
-        if title_line.size().width > max_width {
-            let ends: Vec<_> = title.char_indices().map(|(offset, _)| offset).collect();
-            let keep = ends.partition_point(|end| {
-                text(&format!("{}…", &title[..*end])).size().width <= max_width
-            });
-            let end = ends.get(keep.saturating_sub(1)).copied().unwrap_or(0);
-            title.truncate(end);
-            title.push('…');
-            title_line = text(&title);
-        }
+        let title = fit_title(title, |s| text(s).size().width <= max_width);
+        let title_line = text(&title);
 
         let previous = NSGraphicsContext::currentContext();
         NSGraphicsContext::setCurrentContext(Some(&graphics));
@@ -667,7 +760,19 @@ fn paint_label(
     ))
 }
 
-#[cfg(test)]
+#[test]
+fn effect_lab_long_labels_keep_the_number_score_and_ellipsis() {
+    let (pixels, label) =
+        paint_label(48, 44, "12 · veryLongParameterName 0.84", Some("0.84")).unwrap();
+    assert_eq!(pixels.len(), 48 * 44 * 4);
+    assert!(label.starts_with("12"));
+    assert!(label.ends_with("… · 0.84"));
+    for row in pixels.chunks_exact(48 * 22 * 4) {
+        assert!(row.chunks_exact(4).any(|pixel| pixel[0] > 100));
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
     use base64::{Engine, engine::general_purpose::STANDARD};
@@ -755,18 +860,6 @@ mod tests {
             pixels.extend_from_slice(&sheet.0[start..start + (w * 4) as usize]);
         }
         pixels
-    }
-
-    #[test]
-    fn effect_lab_long_labels_keep_the_number_score_and_ellipsis() {
-        let (pixels, label) =
-            paint_label(48, 44, "12 · veryLongParameterName 0.84", Some("0.84")).unwrap();
-        assert_eq!(pixels.len(), 48 * 44 * 4);
-        assert!(label.starts_with("12"));
-        assert!(label.ends_with("… · 0.84"));
-        for row in pixels.chunks_exact(48 * 22 * 4) {
-            assert!(row.chunks_exact(4).any(|pixel| pixel[0] > 100));
-        }
     }
 
     #[test]

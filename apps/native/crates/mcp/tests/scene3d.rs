@@ -55,138 +55,14 @@ fn error(s: &mut McpSession, args: Value) -> Value {
     serde_json::to_value(error).unwrap()
 }
 #[test]
-fn only_pinned_native_overlays_change_the_frozen_catalog() {
-    let original: Value =
-        serde_json::from_str(include_str!("../fixtures/catalog-main-c7f46a056.json")).unwrap();
-    let source: Value =
-        serde_json::from_str(include_str!("../fixtures/studio3d-native-catalog.json")).unwrap();
-    let projects: Value =
-        serde_json::from_str(include_str!("../fixtures/project-native-catalog.json")).unwrap();
-    let speed: Value =
-        serde_json::from_str(include_str!("../fixtures/mcp-speed-catalog.json")).unwrap();
-    let extensions: Value = serde_json::from_str(include_str!(
-        "../fixtures/extension-session-native-catalog.json"
-    ))
-    .unwrap();
-    let bytes = include_bytes!("../fixtures/viewer-handles-native-catalog.json");
+fn published_native_catalog_is_pinned() {
+    // Pin every tool, including those callable by name but hidden from tools/list.
+    let mut catalog = json!(catalog::tools());
+    catalog.sort_all_objects();
     assert_eq!(
-        pm_model::hash::sha256_hex(bytes),
-        "8a91a83136fe5583fdc864670e713f0233d1cf9025cc7a50357c0f58b68d6293"
+        pm_model::hash::sha256_hex(&serde_json::to_vec(&catalog).unwrap()),
+        "292275319d388b42e8afcd1d0f1bc22f9ac80ff55361a2934ddb1870dbff1191"
     );
-    let viewer: Value = serde_json::from_slice(bytes).unwrap();
-    assert_eq!(catalog::tools().len(), 68);
-    for tool in catalog::tools() {
-        let name = tool["name"].as_str().unwrap();
-        // The composition tools add only an optional `compositionId`
-        // (9a88988d2); every other field is compared without it.
-        let mut tool = tool.clone();
-        let target = tool["inputSchema"]["properties"]
-            .as_object_mut()
-            .and_then(|p| p.remove("compositionId"));
-        let composition = catalog::COMPOSITION_TOOLS.contains(&name);
-        assert_eq!(target.is_some(), composition, "{name}");
-        if target.is_some() {
-            let required = tool["inputSchema"]["required"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-            assert!(!required.contains(&Value::from("compositionId")), "{name}");
-        }
-        if name == "render_frames" {
-            assert_eq!(
-                tool["inputSchema"]["properties"]["width"]["maximum"],
-                json!(8192)
-            );
-            tool["inputSchema"]["properties"]["width"]["maximum"] = json!(1280);
-        }
-        let overlay = &speed["overlays"][name];
-        if let Some(note) = overlay["note"].as_str() {
-            let base = tool["description"]
-                .as_str()
-                .unwrap()
-                .strip_prefix(&format!("{note}\n\n"))
-                .unwrap();
-            tool["description"] = json!(base);
-        }
-        if let Some(suffix) = overlay["descriptionSuffix"].as_str() {
-            let base = tool["description"]
-                .as_str()
-                .unwrap()
-                .strip_suffix(suffix)
-                .unwrap();
-            tool["description"] = json!(base);
-        }
-        if let Some(properties) = overlay["properties"].as_object() {
-            let required = tool["inputSchema"]["required"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-            for (key, schema) in properties {
-                assert_eq!(
-                    tool["inputSchema"]["properties"]
-                        .as_object_mut()
-                        .unwrap()
-                        .remove(key)
-                        .as_ref(),
-                    Some(schema),
-                    "{name}.{key}"
-                );
-                assert!(!required.contains(&json!(key)), "{name}.{key}");
-            }
-        }
-        let tool = &tool;
-        if ["edit_3d", "get_3d_scene", "export_video"].contains(&name) {
-            assert_eq!(
-                tool,
-                source["tools"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|t| t["name"] == name)
-                    .unwrap()
-            );
-        } else if name == "open_project" {
-            assert_eq!(tool, &projects["tools"][0]);
-        } else if let Some(extension) = extensions["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .chain(viewer["tools"].as_array().unwrap())
-            .find(|t| t["name"] == name)
-        {
-            assert_eq!(tool, extension);
-        } else if ["import_media", "import_media_to_timeline", "replace_media"].contains(&name) {
-            // The media importer takes an image sequence (additive).
-            let media: Value =
-                serde_json::from_str(include_str!("../fixtures/media-native-catalog.json"))
-                    .unwrap();
-            assert_eq!(
-                tool,
-                media["tools"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|t| t["name"] == name)
-                    .unwrap()
-            );
-        } else if name == "validate_effect" {
-            let effects: Value = serde_json::from_str(include_str!(
-                "../fixtures/viewer-handles-native-catalog.json"
-            ))
-            .unwrap();
-            assert_eq!(tool, &effects["tools"][0]);
-        } else {
-            assert_eq!(
-                tool,
-                original["tools"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|t| t["name"] == name)
-                    .unwrap()
-            );
-        }
-    }
 }
 
 #[test]

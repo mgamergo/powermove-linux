@@ -1,7 +1,7 @@
 {
   "overlays": {
     "start_session": {
-      "note": "Native project sessions return a bounded composition and layer summary by default. Use get_project_state for paged detail, or detail:\"full\" to include the full agent project snapshot in this reply. The tool schemas are in tools/list and the on-disk API pack, not in the reply.",
+      "note": "Native project sessions return a bounded composition and layer summary by default. Use get_project_state for paged detail, or detail:\"full\" to include the full agent project snapshot in this reply. Omit access (or use \"project\") for full project and editor tools; \"editor\" is the restricted Composition-only (internal) or inspection-only (external) mode. The tool schemas are in tools/list and the on-disk API pack, not in the reply.",
       "properties": {
         "detail": {
           "type": "string",
@@ -40,8 +40,61 @@
         }
       }
     },
+    "set_panel_layout": {
+      "note": "extensions makes the workspace a studio: those installed extensions turn on while it is active and, if they were off, turn off when another workspace is chosen. Only when the person asks for it.",
+      "properties": {
+        "extensions": {"type": "array", "maxItems": 16, "uniqueItems": true, "items": {"type": "string", "minLength": 1, "maxLength": 128}}
+      }
+    },
     "task_cancel": {
       "note": "You can also pass an export jobId as taskId to request cancellation. Read export_status to confirm a terminal outcome."
+    },
+    "edit_video": {
+      "note": "cut removes several ranges of one clip in a single edit and one Undo: {operation:\"cut\", layerId, ranges:[[start,end],...]} in composition seconds (the times media_waveform compositionSilences and transcribe_media with layerId return). Ranges closer than a frame merge; a range outside the clip is refused. The kept pieces close up (ripple) and every later layer moves back by the time cut before it; a clip that reached the composition's end shortens the composition. An edge inside a word moves to the word's edge, from words ([text,start,end] or [start,end]) or, when none are given, a finished transcript of the clip. Every cut is recorded (kind, reason, words, check) on the piece beside its join; restore_cut {cutId} puts one back as its own Undo. record_cut {layerId, notes:[{kind, reason}]} records a cut made by hand (split, trim) at the join where layerId begins. hold {layerId, items} keeps cuts that were held (not cut) in the project; settle_held {heldIds} takes them out. assign_speaker {assetId, assign:{start, end, speaker}} corrects who says a stretch of the media's words.",
+      "properties": {
+        "operation": { "type": "string", "enum": ["insert", "split", "trim", "move", "speed", "remove", "separate_audio", "audio", "slip", "cut", "restore_cut", "keep_cuts", "record_cut", "hold", "settle_held", "assign_speaker"] },
+        "ranges": { "type": "array", "minItems": 1, "maxItems": 2000, "items": { "type": "array", "minItems": 2, "maxItems": 3 }, "description": "cut: [start, end] composition-second ranges to remove from the clip." },
+        "words": { "type": "array", "maxItems": 20000, "items": { "type": "array", "minItems": 2, "maxItems": 3 }, "description": "cut: word spans ([text, start, end] or [start, end], composition seconds) no cut edge may fall inside." },
+        "notes": { "type": "array", "maxItems": 2000, "items": { "type": "object", "properties": { "kind": { "type": "string", "enum": ["pause", "filler", "retake", "aside", "other"] }, "reason": { "type": "string", "maxLength": 300 }, "words": { "type": "string", "maxLength": 2000 }, "check": { "type": "string", "enum": ["unsure", "creative"] } } }, "description": "cut: one note per range, in order: its kind, a one-line reason, the words it removes, and check (\"unsure\" or \"creative\") when a person should look. Recorded on the cut for review, Keep and Restore." },
+        "cutId": { "type": "string", "description": "restore_cut: the cut to put back (one Undo), from get_timeline {cuts:true}." },
+        "cutIds": { "type": "array", "maxItems": 2000, "items": { "type": "string" }, "description": "keep_cuts: the cuts a person reviewed and kept." },
+        "items": { "type": "array", "minItems": 1, "maxItems": 500, "items": { "type": "object" }, "description": "hold: cuts held for review (kind, reason, text, words, source [start, end] media seconds, why, options), kept on the clip layerId until settled; get_timeline {cuts:true} lists them as held." },
+        "heldIds": { "type": "array", "minItems": 1, "maxItems": 500, "items": { "type": "string" }, "description": "settle_held: the held cuts settled or dismissed." },
+        "assign": { "type": "object", "properties": { "start": { "type": "number" }, "end": { "type": "number" }, "speaker": { "type": "integer", "minimum": 0, "maximum": 7 }, "text": { "type": "string", "maxLength": 2000 } }, "required": ["start", "end", "speaker"], "description": "assign_speaker {assetId, assign}: the words of assetId whose middle falls in [start, end] (media seconds) are said by speaker; kept with the media and applied to its dialogue read." }
+      }
+    },
+    "get_timeline": {
+      "properties": {
+        "cuts": { "type": "boolean", "description": "Also list every recorded cut in the composition (kind, reason, words, check, where its join is now), in time order." }
+      }
+    },
+    "transcribe_media": {
+      "note": "query returns only the segments whose text contains it (case-insensitive), with context segments around each (default 1). output:true writes the whole transcript with word times to a JSON file in the session workspace and returns its path and counts instead of the text. perceive:\"dialogue\" (assetId or layerId) returns what the recording holds around its words instead: each gap of 0.4 s or more (quiet, or sound at speaking level no word explains), stretches read again for words the transcript missed, fillers by word and by sound, restarts and retakes with each delivery's level, and retake cues. perceive:\"joins\" measures every join of the composition as heard: the pause, an edge in a sounding word, the voice's entry after the cut and words played on both sides.",
+      "properties": {
+        "query": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "context": { "type": "integer", "minimum": 0, "maximum": 5 },
+        "output": { "type": "boolean" },
+        "perceive": { "type": "string", "enum": ["dialogue", "joins", "locate"] },
+        "word": { "type": "integer", "minimum": 0, "description": "With perceive:\"locate\": the index of a word in the media's dialogue read (pm.media.dialogue): where it sounds (onset and offset by level), with confidence and the boundary to each neighbour." },
+        "listen": { "type": "boolean", "description": "With perceive:\"joins\": also hear each join again (the mix around it transcribed on this Mac and forced through the word aligner) and give it a verdict." }, "at": {"type": "array", "items": {"type": "number"}, "maxItems": 200, "description": "With perceive:\"joins\": only the joins at these composition times (within 0.02 s)."}
+      }
+    },
+    "media_waveform": {
+      "note": "Pass target:\"composition\" to measure the composition's rendered audio mix (integrated LUFS, true peak dBTP, loudness range LU, sample peak and clipping).",
+      "properties": {
+        "target": { "type": "string", "enum": ["composition"] },
+        "levels": { "type": "boolean", "description": "Also return the window's peak level per 10 ms in dBFS (levels {start, rate, db}); at most 600 s per call." }
+      }
+    },
+    "get_project_state": {
+      "properties": {
+        "layerIds": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "maxItems": 200,
+          "description": "Batch read multiple layers by id in one call."
+        }
+      }
     }
   },
   "tools": [

@@ -440,6 +440,7 @@ record! {
         scale_linked: bool = "scaleLinked",
         three_d: bool = "threeD",
         color: JsString = "color",
+        label_color: Nullable<JsString> = "labelColor",
         blend: Prop<BlendMode> = "blend",
         mblur: Prop<bool> = "mblur",
         group: Nullable<JsString> = "group",
@@ -449,6 +450,9 @@ record! {
         /// Transform channels by flat name (`position.x`, `opacity`, ...).
         p: JsMap<Channel> = "p",
         fx: Vec<Effect> = "fx",
+        /// Additive: the layer's audio effects, in processing order
+        /// (`pm_audio::fx`; definitions in `pm_fx_defs::audio`).
+        audio_fx: Vec<Effect> = "audioFx",
         transition_in: Nullable<Transition> = "transitionIn",
         transition_out: Nullable<Transition> = "transitionOut",
         masks: Vec<Mask> = "masks",

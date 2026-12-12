@@ -39,8 +39,17 @@ const OWNER: &str = "extension:";
 /// Commands v4 extensions register at run time: `extension.v4:<panel>:<id>`.
 const V4_COMMAND: &str = "extension.v4:";
 const V4_OWNER: &str = "v4-extension:";
-/// `extension.v4theme:<panel>:<id>`, or `…:default` for the built-in look.
+/// `extension.v4theme:<extension>:<id>`: the person chooses a theme (the
+/// palette's Theme: …).
 const V4_THEME: &str = "extension.v4theme:";
+/// View ▸ Reset Look to Powermove, the palette's Theme: Powermove.
+pub(crate) const LOOK_RESET: &str = "look.reset";
+/// The agent's way to the person's choice: args `[key]` (a key from
+/// `pm.ui.read("themes")`, or `"powermove"`).
+pub(crate) const LOOK_CHOOSE: &str = "look.choose";
+/// Turns an extension off or on as the Store's Library switch does: args
+/// `[id, on]`.
+pub(crate) const SET_ENABLED: &str = "extension.setEnabled";
 /// Layer 1: toolbar buttons `extension.v4toolbar:<panel>:<id>`.
 const V4_TOOLBAR: &str = "extension.v4toolbar:";
 const V4_TOOLBAR_MENU: &str = "extension.v4toolbar-menu:";
@@ -144,18 +153,8 @@ mod choice_tests {
 }
 /// `extension.v4menu:<panel>:<key>`: a v4 extension's context-menu item.
 const V4_MENU: &str = "extension.v4menu:";
-thread_local! {
-    /// The v4 theme the person chose (`panel:id`), for every window.
-    static ACTIVE_THEME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-    /// The active v1–3 theme last applied, for every window: its translation
-    /// (as JSON text) and its dark and light patches. A v4 theme going away
-    /// shows this again.
-    static V1_THEME: std::cell::RefCell<Option<(String, Patches)>> = const { std::cell::RefCell::new(None) };
-}
 /// A document, its revision and a resource generation.
 type AwaitKey = (u64, u64, u64);
-/// A theme's patches for dark and for light windows.
-type Patches = (pm_shell::theme::Patch, pm_shell::theme::Patch);
 /// Page messages enter here on AppKit's main thread, so this only enqueues.
 struct PageEvents {
     host: Arc<Mutex<Option<std::sync::mpsc::Sender<Value>>>>,
@@ -286,6 +285,7 @@ pub struct Extensions {
     v4_theme_choices: Vec<Choice>,
     v4_tool_choices: Vec<Choice>,
     v4_toolbar_seen: u64,
+    v4_toolbar_declaration_seen: u64,
     v4_toolbar_mods_seen: u64,
     v4_toolbar_add_seen: u64,
     v4_status_seen: u64,
@@ -302,8 +302,11 @@ pub struct Extensions {
     v4_tools_seen: u64,
     /// Layer 1: `(target_panel_id, button)` for `panelHeader.contribute`.
     pub(crate) v4_panel_headers: Vec<(String, pm_shell::integration::PanelHeaderButton)>,
-    /// The active v1–3 theme's timeline surface inputs, per scheme.
-    pub v1_timeline: Value,
+    /// This window's active v1–3 theme as its realm translated it (the JSON
+    /// text) and as a look; `None` while it has none (the built-in look).
+    compat_look: (String, Option<pm_shell::theme::Look>),
+    /// What the window shows, as `resolve_look` last found it.
+    effective: Option<pm_design::look::select::Effective>,
     /// The viewport last sent to the compat realm.
     viewport: Option<(f32, f32, f32)>,
     /// The `themes.activate` request this window last acted on (its number).
@@ -316,7 +319,14 @@ pub struct Extensions {
     native_epoch: Arc<()>,
     native_seen: bool,
     /// Forks drawing a built-in panel in its place: id to (panel, source).
-    forks: BTreeMap<String, (String, String)>,
+    pub(crate) forks: BTreeMap<String, (String, String)>,
+    /// Programmatic panel replacements (`builtin_id -> replacement_id`) from `pm.panels.replace`.
+    pub(crate) panel_replacements: BTreeMap<String, String>,
+    /// The mod extensions (`mod-extensions.json`) as last reconciled, and
+    /// the file's time then: ones that appear after are the current mod's.
+    pub(crate) mod_seen: Option<(std::collections::BTreeSet<String>, Option<std::time::SystemTime>)>,
+    /// Programmatic dock-tab swaps (`builtin_id -> replacement_id`) when replacing non-v4 panels.
+    pub(crate) replaced_dock_tabs: BTreeMap<String, String>,
     /// Surface ids this window has mounted, and whether the first scan is done:
     /// a panel published while the window is open is shown, not left in a menu.
     mounted_once: BTreeSet<String>,
@@ -361,6 +371,8 @@ pub struct Extensions {
     /// `(compat_revision, native_effects_revision, native_loading)` last
     /// pinned, so `drain_builtins` skips redundant JSON cloning on every wake.
     native_effects_key: Option<(u64, u64, usize)>,
+    /// Live control style overrides propagated into WebKit compat stylesheets.
+    pub(crate) control_styles: Rc<RefCell<pm_design::ControlStyleRegistry>>,
 }
 impl Default for Extensions {
     fn default() -> Self {
@@ -402,6 +414,7 @@ impl Default for Extensions {
             v4_theme_choices: vec![],
             v4_tool_choices: vec![],
             v4_toolbar_seen: 0,
+            v4_toolbar_declaration_seen: u64::MAX,
             v4_toolbar_mods_seen: 0,
             v4_toolbar_add_seen: 0,
             v4_status_seen: 0,
@@ -419,7 +432,8 @@ impl Default for Extensions {
             v4_panel_headers: vec![],
             v4_theme_requested: None,
             viewport: None,
-            v1_timeline: Value::Null,
+            compat_look: Default::default(),
+            effective: None,
             v4_themes: vec![],
             v4_themes_seen: 0,
             faces: vec![],
@@ -430,7 +444,11 @@ impl Default for Extensions {
             native_loading: 0,
             native_epoch: Arc::new(()),
             native_seen: false,
+            control_styles: Rc::default(),
             forks: BTreeMap::new(),
+            panel_replacements: BTreeMap::new(),
+            mod_seen: None,
+            replaced_dock_tabs: BTreeMap::new(),
             mounted_once: BTreeSet::new(),
             booted: false,
             pending_busy: None,
@@ -467,9 +485,12 @@ impl Extensions {
     pub(crate) fn panel_runtime_changed(&mut self) {
         self.surfaces.clear();
         self.forks.clear();
+        self.panel_replacements.clear();
+        self.replaced_dock_tabs.clear();
         self.v4_seen = u64::MAX;
         self.v4_themes_seen = u64::MAX;
         self.v4_toolbar_seen = u64::MAX;
+        self.v4_toolbar_declaration_seen = u64::MAX;
         self.v4_toolbar_mods_seen = u64::MAX;
         self.v4_toolbar_add_seen = u64::MAX;
         self.v4_status_seen = u64::MAX;
@@ -1084,10 +1105,22 @@ impl Controller {
             self.extensions.seen = revision;
             if publication.contributions.is_some() {
                 self.apply_contributions(&publication, cx);
+            } else if publication.settled && !self.extensions.compat_choices.is_empty() {
+                // The final extension went away. None is not a reason to
+                // keep its old menus, shortcuts, panels or compat look.
+                let mut empty = publication.clone();
+                empty.contributions = Some(Arc::new(json!({})));
+                self.apply_contributions(&empty, cx);
             } else {
                 // No extension to run, or none has published yet.
                 self.pin_definitions(&publication);
             }
+            let controller = cx.weak_entity();
+            cx.defer(move |cx| {
+                if let Some(controller) = controller.upgrade() {
+                    controller.update(cx, |ctrl, cx| crate::panel_bridge::refresh_interface_mod(ctrl, cx));
+                }
+            });
         }
         // A panel-open request can arrive with the publication registering
         // it. Install the catalog first so the shell never sees Unknown panel.
@@ -1583,6 +1616,28 @@ impl Controller {
             self.builtins.keep_surface(id);
             let (runtime, extension, graph) =
                 (runtime.clone(), id.clone(), rebuilt["graph"].clone());
+            // The built-in slots it fills (`pm.panels.replace`) run their own
+            // copy: each takes the new version too, or the old one keeps
+            // running there beside it.
+            let slots: Vec<String> = self
+                .extensions
+                .panel_replacements
+                .iter()
+                .filter(|(_, rep)| rep.as_str() == id.as_str())
+                .map(|(builtin, _)| builtin.clone())
+                .collect();
+            for builtin in slots {
+                if pm_builtins::builtin_panel(&builtin).is_none() {
+                    continue;
+                }
+                self.builtins.keep_surface(&builtin);
+                let (runtime, target, fork, graph) =
+                    (runtime.clone(), builtin.clone(), id.clone(), graph.clone());
+                let ticket = cx
+                    .background_executor()
+                    .spawn(async move { runtime.replace(&target, &fork, &graph) });
+                self.await_panel(builtin, id.clone(), ticket, cx);
+            }
             let ticket = cx.background_executor().spawn(async move {
                 let hot = runtime.hot(&extension).ok().and_then(|ticket| {
                     let deadline = std::time::Instant::now() + HOT_HANDOFF;
@@ -1604,6 +1659,9 @@ impl Controller {
             .collect();
         for (id, panel) in unforked {
             self.extensions.forks.remove(&id);
+            if self.extensions.panel_replacements.contains_key(&panel) {
+                continue;
+            }
             // A rebuilt fork takes its panel straight back below.
             let refork = wanted.iter().any(|s| {
                 s["id"] == id.as_str()
@@ -1611,7 +1669,10 @@ impl Controller {
                         == Some(panel.as_str())
             });
             if !refork {
-                self.builtins.keep_surface(&panel);
+                // A deactivated fork's tree must not remain visible while
+                // the shipped realm starts. Its generation cannot publish
+                // again and the ordinary panel mounts a fresh view.
+                self.builtins.forget_surface(&panel);
                 let (runtime, built_in) = (runtime.clone(), panel.clone());
                 let ticket = cx
                     .background_executor()
@@ -1629,6 +1690,9 @@ impl Controller {
             }
             let hash = source(&surface).unwrap_or_default();
             if let Some(panel) = crate::extension_authoring::replaced_panel(&surface["manifest"]) {
+                if self.extensions.panel_replacements.contains_key(panel) {
+                    continue;
+                }
                 if let Some((other, _)) =
                     self.extensions.forks.iter().find(|(_, (p, _))| p == panel)
                 {
@@ -1639,7 +1703,10 @@ impl Controller {
                 self.extensions
                     .forks
                     .insert(id.clone(), (panel.into(), hash));
-                self.builtins.keep_surface(panel);
+                // A fresh fork is a new surface generation, just like its
+                // removal. Keeping the old compiled stock tree here left it
+                // on screen after re-enabling the fork.
+                self.builtins.forget_surface(panel);
                 let (runtime, fork, graph) =
                     (runtime.clone(), id.clone(), surface["graph"].clone());
                 let ticket = cx
@@ -1676,16 +1743,31 @@ impl Controller {
         }
     }
     /// The panel shows once its first commit is accepted; a failure says whose.
-    fn await_panel(
+    pub(crate) fn await_panel(
         &mut self,
         panel: String,
         source: String,
         ticket: Task<pm_runtime_v8::Result<pm_runtime_v8::Ticket<pm_runtime_v8::Evaluation>>>,
         cx: &mut Context<Self>,
     ) {
-        self.panel_builds.entry(panel.clone()).or_default();
+        // Only an agent building this panel shows it forming. A page switch,
+        // a launch or a reload mounting a panel that already exists shows it
+        // as it is: arranging pages never replays the build.
+        let building = self.agent_panel_builds.contains_key(&panel)
+            || self
+                .agent_panel_builds
+                .values()
+                .any(|b| b.target.as_deref() == Some(panel.as_str()));
+        if building {
+            self.panel_builds.entry(panel.clone()).or_default();
+        } else {
+            self.panel_builds.remove(&panel);
+        }
         let document = self.extensions.doc_id;
         let epoch = self.extensions.native_epoch.clone();
+        let toolbar_hash = (panel == "toolbar")
+            .then(|| self.extensions.forks.get(&source).map(|(_, hash)| hash.clone()))
+            .flatten();
         self.extensions.native_loading += 1;
         let native_load = document.map(crate::mcp_services::begin_native_load);
         self.refresh_native_effects();
@@ -1698,16 +1780,41 @@ impl Controller {
                 if Arc::ptr_eq(&v.extensions.native_epoch, &epoch) {
                     v.extensions.native_loading = v.extensions.native_loading.saturating_sub(1);
                 }
+                let current_toolbar = Arc::ptr_eq(&v.extensions.native_epoch, &epoch)
+                    && toolbar_hash.as_ref().is_some_and(|hash| {
+                        v.extensions.forks.get(&source).is_some_and(|(id, current)| {
+                            id == "toolbar" && current == hash
+                        })
+                    });
                 match mounted {
                     Ok(generation) => {
+                        if current_toolbar && let Some(host) = &v.extensions.host {
+                            host.report_native_health(&source, json!({"state":"ok"}));
+                        }
                         if let Some(build) = v.panel_builds.get_mut(&panel) {
                             build.published([0], true);
                         }
-                        v.surface_ready(panel, generation)
+                        // A mount a republish replaced failed before this one
+                        // started: its message is out of date now.
+                        if v.message.starts_with(&format!("{source} could not start")) {
+                            v.message.clear();
+                        }
+                        v.surface_ready(panel.clone(), generation);
+                        v.restore_remembered_replacements(&panel, cx);
+                        // An extension panel may draw the project's media
+                        // (its posters, filmstrips and skim frames) where
+                        // no Project grid ever asks for them.
+                        v.show_thumbnails(cx);
+                        // The first commit may precede the restored realm's
+                        // live facts. Publish after it becomes the owner.
+                        v.update_builtins(cx);
                     }
                     Err(error) => {
                         v.builtins.forget_surface(&panel);
                         v.message = format!("{source} could not start: {error}");
+                        if current_toolbar && let Some(host) = &v.extensions.host {
+                            host.report_native_health(&source, json!({"state":"activation-error", "error":error.to_string()}));
+                        }
                     }
                 }
                 v.drain_builtins(cx);
@@ -1889,45 +1996,45 @@ impl Controller {
         shell.set_contributed_bindings(OWNER, bindings);
         drop(shell);
         self.pin_definitions(publication);
-        self.apply_v1_theme(&value["nativeTheme"], cx);
+        if publication.settled || !value["nativeTheme"].is_null() {
+            self.apply_v1_theme(&value["nativeTheme"], cx);
+        }
         self.update_builtins(cx);
         cx.notify();
     }
-    /// The active v1–3 theme, translated in the realm (plan 3.6.5), restyles
-    /// every window's chrome and native panels when it changes, in both
-    /// appearances. Choosing a v4 theme afterwards replaces it until this one
-    /// changes; another window publishing the same theme changes nothing.
+    /// The active v1–3 theme, translated in the realm (plan 3.6.5): this
+    /// window's base look, under any v4 choice (`pm_design::look::select`).
+    /// Another publication of the same translation changes nothing.
     fn apply_v1_theme(&mut self, theme: &Value, cx: &mut Context<Self>) {
         if theme.is_null() {
+            if self.extensions.compat_look.1.take().is_some() {
+                self.extensions.compat_look.0.clear();
+                self.resolve_look(cx);
+            }
             return;
         }
-        self.extensions.v1_timeline = theme["timeline"].clone();
         let key = theme.to_string();
-        if V1_THEME.with(|t| t.borrow().as_ref().is_some_and(|(k, _)| *k == key)) {
+        if self.extensions.compat_look.0 == key {
             return;
         }
-        if let Some(error) = theme["error"].as_str() {
+        let look = if let Some(error) = theme["error"].as_str() {
             let name = theme["id"].as_str().unwrap_or("theme");
             self.errors.borrow_mut().tell(
                 "Theme",
                 &format!("The theme “{name}” couldn’t be applied: {error}"),
             );
-            V1_THEME.with(|t| *t.borrow_mut() = Some((key, Default::default())));
-            return;
-        }
-        let light = if theme["light"].is_object() {
-            &theme["light"]
+            None
         } else {
-            &theme["dark"]
-        };
-        match theme_patch(&theme["dark"]).and_then(|dark| Ok((dark, theme_patch(light)?))) {
-            Ok(patches) => {
-                V1_THEME.with(|t| *t.borrow_mut() = Some((key, patches.clone())));
-                ACTIVE_THEME.with(|a| *a.borrow_mut() = None);
-                apply_theme(patches, cx);
+            match pm_shell::theme::Look::from_compat(theme) {
+                Ok(look) => Some(look).filter(|l| *l != Default::default()),
+                Err(message) => {
+                    self.errors.borrow_mut().tell("Theme", &message);
+                    None
+                }
             }
-            Err(message) => self.errors.borrow_mut().tell("Theme", &message),
-        }
+        };
+        self.extensions.compat_look = (key, look);
+        self.resolve_look(cx);
     }
     /// The contributed definitions every viewer, capture and export of this
     /// window draws with, and whether a load pass is still running (an effect
@@ -2174,22 +2281,50 @@ impl Controller {
             }
             return true;
         }
-        if let Some(target) = cmd.name.strip_prefix(V4_THEME) {
-            let chosen = (target != "default").then(|| target.to_owned());
-            let tokens = chosen.as_deref().and_then(|key| self.v4_theme(key));
-            match (chosen, tokens) {
-                (None, _) => {
-                    ACTIVE_THEME.with(|a| *a.borrow_mut() = None);
-                    apply_theme(base_look(), cx);
+        // The person chooses a look: sticky, over anything an extension asks.
+        let chosen = match cmd.name.as_str() {
+            LOOK_RESET => Some(None),
+            LOOK_CHOOSE => match cmd.args.first().and_then(Value::as_str) {
+                Some(pm_design::look::select::STOCK) => Some(None),
+                Some(key) => Some(Some(key.to_owned())),
+                None => {
+                    self.message = "Choose a look by its key from pm.ui.read(\"themes\"), or \"powermove\".".into();
+                    return true;
                 }
-                (Some(key), Some(tokens)) => match theme_patch(&tokens) {
-                    Ok(patch) => {
-                        ACTIVE_THEME.with(|a| *a.borrow_mut() = Some(key));
-                        apply_theme((patch.clone(), patch), cx);
-                    }
-                    Err(message) => self.errors.borrow_mut().tell("Theme", &message),
-                },
-                (Some(_), None) => {}
+            },
+            name => name.strip_prefix(V4_THEME).map(|key| Some(key.to_owned())),
+        };
+        if let Some(key) = chosen {
+            if let Some(key) = &key
+                && self.v4_theme(key).is_none()
+            {
+                self.message = format!("No theme {key} is registered in this window.");
+                return true;
+            }
+            let kernel = self.kernel.clone();
+            crate::looks::update(&kernel, cx, |s| {
+                s.choose(key.as_deref());
+                true
+            });
+            return true;
+        }
+        if cmd.name == SET_ENABLED {
+            let (Some(id), Some(on)) = (
+                cmd.args.first().and_then(Value::as_str),
+                cmd.args.get(1).and_then(Value::as_bool),
+            ) else {
+                self.message = "extension.setEnabled takes [id, on].".into();
+                return true;
+            };
+            let state = self.kernel.state();
+            if !state.extensions.contains_key(id) {
+                self.message = format!("No installed extension {id}.");
+                return true;
+            }
+            // As the Store's Library switch: the kernel's record, which every
+            // window's extension host follows (its realm closes or starts).
+            if let Some(tx) = pm_kernel::state::switch_extension(&state, id, on) {
+                drop(self.kernel.state_transaction(tx));
             }
             return true;
         }
@@ -2232,14 +2367,23 @@ impl Controller {
             }
         }
         if cmd.name == "workspaceSetLayout" {
+            crate::panel_bridge::begin_interface_mod(self, cx);
             let layout = cmd.args.first().cloned().unwrap_or(Value::Null);
-            let owner = cx.entity();
+            let shell = self.shell.clone();
+            let owner = cx.entity().downgrade();
             cx.defer(move |cx| {
-                owner.update(cx, |this, cx| {
-                    if let Err(error) = this.set_extension_workspace_layout(&layout, cx) {
-                        this.note(error.to_string(), cx);
+                let result = match shell.and_then(|s| s.upgrade()) {
+                    Some(editor) => {
+                        Self::apply_extension_workspace_layout(editor, &layout, cx)
                     }
-                })
+                    None => Err(anyhow::anyhow!("No editor workspace is open.")),
+                };
+                if let Some(owner) = owner.upgrade() {
+                    owner.update(cx, |this, cx| match result {
+                        Ok(()) => crate::panel_bridge::refresh_interface_mod(this, cx),
+                        Err(error) => this.note(error.to_string(), cx),
+                    });
+                }
             });
             return true;
         }
@@ -2343,17 +2487,89 @@ impl Controller {
         self.extensions
             .v4_themes
             .iter()
-            .find(|t| {
-                format!(
-                    "{}:{}",
-                    t["panel"].as_str().unwrap_or_default(),
-                    t["id"].as_str().unwrap_or_default()
-                ) == key
-            })
-            .map(|t| t["tokens"].clone())
+            .find(|t| self.theme_key(t) == key)
+            .cloned()
     }
-    /// Themes v4 extensions offer go into the palette ("Theme: <title>"). The
-    /// chosen one follows its extension: a reload restyles, a removal resets.
+    /// `pm.ui.read("themes")` for the window drawing with `tokens`: the
+    /// selection and what this window shows of it, the registered themes,
+    /// the effective control values in the window and in every scope a
+    /// recipe names, and diagnostics.
+    pub(crate) fn themes_read(&self, tokens: &pm_design::Tokens, cx: &mut App) -> Value {
+        use pm_design::look::{Host, Recipes, ScopeId, Slot, Tint, select::Effective};
+        let recipes = tokens.look.recipes();
+        let hex = |c: Tint| {
+            if c.alpha >= 1. {
+                format!("#{:06x}", c.rgb)
+            } else {
+                format!("#{:06x}{:02x}", c.rgb, (c.alpha.max(0.) * 255.).round() as u32)
+            }
+        };
+        // Every family's paints as each host draws them here, by the path a
+        // theme writes (`checkbox.on.ink`), and the recipe as written.
+        let effective = |t: &pm_design::Tokens, scope: Option<&ScopeId>| {
+            let mut out = json!({"materials": t.look.styles.materials.json(t), "recipe": recipes.recipe_json(scope)});
+            for slot in Slot::ALL {
+                let (family, state, field) = slot.parts();
+                let recipe = t.look.styles.get(slot);
+                let source = if recipe.is_some() { "recipe" } else { "stock" };
+                // A native knob is AppKit's: null where the system draws its own.
+                let value = if slot.native() {
+                    json!({"appkit": recipe.map(Tint::solid).map(hex), "source": source})
+                } else {
+                    json!({"kit": hex(t.look_ink(slot, Host::Kit)), "v4": hex(t.look_ink(slot, Host::V4)), "source": source})
+                };
+                let at = &mut out[family];
+                match state {
+                    Some(state) => at[state][field] = value,
+                    None => at[field] = value,
+                }
+            }
+            out
+        };
+        let scopes: serde_json::Map<String, Value> = recipes
+            .scopes()
+            .map(|s| (s.key(), effective(&tokens.panel(Recipes::sample_panel(s)), Some(s))))
+            .collect();
+        let diagnostics: Vec<Value> = std::iter::once(None)
+            .chain(recipes.scopes().map(Some))
+            .flat_map(|s| {
+                let panel = s.map(Recipes::sample_panel);
+                recipes.diagnostics(panel, &panel.map_or_else(|| tokens.clone(), |p| tokens.panel(p))).into_iter().map(move |d| {
+                    json!({"scope": s.map_or("window".to_owned(), ScopeId::key), "message": d})
+                })
+            })
+            .collect();
+        let selection = crate::looks::selection(&self.kernel, cx);
+        let registered = |k: &str| self.v4_theme(k).is_some();
+        let shows = self.extensions.effective.clone().unwrap_or(Effective::Stock);
+        json!({
+            "panelId": "themes",
+            "appearance": if tokens.scheme == pm_design::Scheme::Dark { "dark" } else { "light" },
+            "active": match &shows { Effective::Theme(key) => Value::from(key.as_str()), _ => Value::Null },
+            "shows": match &shows { Effective::Theme(_) => "theme", Effective::Compat => "v1-3 theme", Effective::Stock => "powermove" },
+            "selection": {
+                "theme": selection.theme,
+                "by": if selection.by == pm_design::look::select::By::Person { "person" } else { "extension" },
+                "reset": selection.is_reset(),
+                "missing": selection.dangling(registered),
+            },
+            "themes": self.extensions.v4_themes.iter().map(|t| json!({
+                "extension": self.theme_owner(t["panel"].as_str().unwrap_or_default()), "id": t["id"], "title": t["title"],
+                "key": self.theme_key(t),
+                "controls": t.get("controls").cloned().unwrap_or(Value::Null),
+                "scopes": t.get("scopes").cloned().unwrap_or(Value::Null),
+            })).collect::<Vec<_>>(),
+            "controls": effective(tokens, None),
+            "scopes": scopes,
+            "diagnostics": diagnostics,
+            "hosts": "kit: the GPUI kit (Kit::check, progress, disclosure, row; Audio Fixes, Tasks, Home); v4: V4's drawn kit (checks in a panel with no AppKit slot, progress rows, disclosure chevrons, selected rows). A V4 checkbox in a window is an AppKit checkbox and keeps the system's mark. appkit: a V4 slider in a window is an NSSlider; its fill is trackFillColor, null for the system's own.",
+            "rules": "The person's choice (palette Theme: …, View ▸ Reset Look to Powermove; look.choose / look.reset) stands over themes.activate. themes.activate acts once per extension source, while the person has not chosen. A v1–3 theme shows only when nothing is selected. A selected theme that is gone shows the base until it comes back. Undo Extension Change restores folders, never the selection.",
+        })
+    }
+    /// Themes v4 extensions offer go into the palette ("Theme: <title>").
+    /// A `themes.activate` request goes to the app's selection
+    /// (`pm_design::look::select`), and the window shows what it resolves to:
+    /// a reload restyles, a removal shows the base.
     pub fn sync_v4_themes(&mut self, runtime: &pm_builtins::Builtins, cx: &mut Context<Self>) {
         let Some((revision, list)) = runtime.themes_since(self.extensions.v4_themes_seen) else {
             return;
@@ -2366,53 +2582,99 @@ impl Controller {
             .iter()
             .map(|t| Choice {
                 label: format!("Theme: {}", t["title"].as_str().unwrap_or_default()),
-                command: format!(
-                    "{V4_THEME}{}:{}",
-                    t["panel"].as_str().unwrap_or_default(),
-                    t["id"].as_str().unwrap_or_default()
-                ),
+                command: format!("{V4_THEME}{}", self.theme_key(t)),
                 ..Default::default()
             })
             .collect();
         if !choices.is_empty() {
             choices.push(Choice {
-                label: "Theme: Default".into(),
-                command: format!("{V4_THEME}default"),
+                label: "Theme: Powermove".into(),
+                command: LOOK_RESET.into(),
                 ..Default::default()
             });
         }
         self.extensions.v4_theme_choices = choices;
         self.host.borrow_mut().contributed_choices = self.extensions.palette_choices();
-        // The latest `themes.activate` in the window shows its theme, as v1–3's
-        // `theme.activate`; a later palette choice still wins. Each request
-        // acts once, so activating the same theme again shows it again.
+        // Each request acts once in the window; the selection remembers it
+        // per extension source, so the same source asking again (launch,
+        // another window) changes nothing.
         if let Some((number, panel, id)) = runtime.theme_request()
             && self.extensions.v4_theme_requested != Some(number)
         {
             self.extensions.v4_theme_requested = Some(number);
-            let prefix = format!("{panel}:");
-            match id {
-                Some(id) => ACTIVE_THEME.with(|a| *a.borrow_mut() = Some(format!("{prefix}{id}"))),
-                // `activate(null)` puts back what this extension's theme replaced.
-                None if ACTIVE_THEME
-                    .with(|a| a.borrow().as_ref().is_some_and(|k| k.starts_with(&prefix))) =>
-                {
-                    ACTIVE_THEME.with(|a| *a.borrow_mut() = None);
-                    apply_theme(base_look(), cx);
-                }
-                None => {}
-            }
+            let owner = self.theme_owner(&panel);
+            let source = self.extension_source(&owner);
+            let kernel = self.kernel.clone();
+            crate::looks::update(&kernel, cx, |s| s.request(&owner, id.as_deref(), &source));
         }
-        if let Some(active) = ACTIVE_THEME.with(|a| a.borrow().clone()) {
-            match self.v4_theme(&active).map(|tokens| theme_patch(&tokens)) {
-                Some(Ok(patch)) => apply_theme((patch.clone(), patch), cx),
-                Some(Err(message)) => self.errors.borrow_mut().tell("Theme", &message),
-                None => {
-                    ACTIVE_THEME.with(|a| *a.borrow_mut() = None);
-                    apply_theme(base_look(), cx);
+        self.resolve_look(cx);
+    }
+    /// The extension that owns a broker label: a fork's manifest id for the
+    /// built-in panel it draws, else the label (an extension's own realm).
+    fn theme_owner(&self, label: &str) -> String {
+        self.extensions
+            .forks
+            .iter()
+            .find(|(_, (panel, _))| panel == label)
+            .map_or(label, |(id, _)| id.as_str())
+            .to_owned()
+    }
+    /// The source an extension runs (its compiled graph's hash), or "".
+    fn extension_source(&self, id: &str) -> String {
+        self.extensions
+            .surfaces
+            .get(id)
+            .or_else(|| self.extensions.forks.get(id))
+            .map(|(_, hash)| hash.clone())
+            .unwrap_or_default()
+    }
+    /// A registered theme's key: `<extension>:<id>`.
+    fn theme_key(&self, theme: &Value) -> String {
+        format!(
+            "{}:{}",
+            self.theme_owner(theme["panel"].as_str().unwrap_or_default()),
+            theme["id"].as_str().unwrap_or_default()
+        )
+    }
+    /// Shows what the app's selection resolves to in this window: a v4
+    /// theme registered here, else this window's v1–3 theme, else the
+    /// built-in look (always after a Reset).
+    pub(crate) fn resolve_look(&mut self, cx: &mut Context<Self>) {
+        use pm_design::look::select::Effective;
+        let kernel = self.kernel.clone();
+        let selection = crate::looks::selection(&kernel, cx);
+        let compat = self.extensions.compat_look.1.clone();
+        let mut effective = selection.resolve(|k| self.v4_theme(k).is_some(), compat.is_some());
+        let look = match &effective {
+            Effective::Theme(key) => {
+                match pm_shell::theme::Look::from_v4(&self.v4_theme(key).unwrap_or_default()) {
+                    Ok(look) => look,
+                    Err(message) => {
+                        self.errors.borrow_mut().tell("Theme", &message);
+                        effective = Effective::Stock;
+                        Default::default()
+                    }
                 }
             }
-        }
+            Effective::Compat => compat.unwrap_or_default(),
+            Effective::Stock => Default::default(),
+        };
+        self.extensions.effective = Some(effective);
+        // This window's editor, after the current update.
+        let host = self.host.clone();
+        cx.defer(move |cx| {
+            for window in cx.windows() {
+                let Some(editor) = window.downcast::<pm_shell::view::Editor>() else {
+                    continue;
+                };
+                let look = look.clone();
+                let _ = editor.update(cx, |e, _, cx| {
+                    if e.host.as_ref().is_some_and(|h| Rc::ptr_eq(h, &host)) {
+                        e.apply_look(look, cx);
+                    }
+                });
+            }
+        });
     }
     /// Commands v4 extensions registered since the last look go into the
     /// palette and, with a `key`, the keymap.
@@ -2441,7 +2703,9 @@ impl Controller {
             .filter_map(|c| {
                 Some(Binding {
                     id: format!("{V4_OWNER}{}", target(c)),
-                    chord: c["key"].as_str()?.to_owned(),
+                    // As the keymap writes chords: "P" and "Shift+R" are "p"
+                    // and "shift+r".
+                    chord: pm_shell::keymap::normalize(c["key"].as_str()?)?,
                     command: target(c),
                     args: vec![],
                     priority: 300,
@@ -2467,10 +2731,9 @@ impl Controller {
             self.host.borrow().select_tool(command);
             if let Some(runtime) = &self.builtins.runtime {
                 runtime.set_active_tool(Some((panel, id)));
-                runtime.emit_event("tool", &json!({"tool": self.tool}));
             }
             self.sync_extension_tool_buttons();
-            cx.notify();
+            self.sync_tool_state_to_ui(cx);
         }
     }
 
@@ -2495,26 +2758,46 @@ impl Controller {
         self.host.borrow_mut().set_extension_toolbar(&items);
     }
 
-    pub(crate) fn set_extension_workspace_layout(
-        &mut self,
+    /// Applies an extension workspace layout directly against `Editor` without
+    /// holding a `Controller` entity lease, so `Editor::panels(cx)` can read
+    /// `Bridge::contributed_panels` without triggering a GPUI double-lease panic.
+    pub(crate) fn apply_extension_workspace_layout(
+        editor: Entity<pm_shell::view::Editor>,
         value: &Value,
-        cx: &mut Context<Self>,
+        cx: &mut App,
     ) -> anyhow::Result<()> {
-        let editor = self
-            .shell
-            .as_ref()
-            .and_then(|editor| editor.upgrade())
-            .ok_or_else(|| anyhow::anyhow!("No editor workspace is open."))?;
-        let state = editor.read(cx);
-        let (docks, name) =
-            crate::panel_bridge::extension_layout_plan(value, &state.layout, &state.panels(cx))?;
-        editor.update(cx, |editor, cx| editor.save_agent_layout(&name, docks, cx))?;
+        let (docks, name) = {
+            let state = editor.read(cx);
+            crate::panel_bridge::extension_layout_plan(value, &state.layout, &state.panels(cx))?
+        };
+        editor.update(cx, |editor, cx| editor.save_agent_layout(&name, docks, vec![], cx))?;
         Ok(())
+    }
+
+    /// A failed toolbar fork must remain distinguishable from a healthy one
+    /// in extension health, even though the native fallback still works.
+    pub(crate) fn report_toolbar_runtime_error(&self, error: &str) {
+        if let Some((source, _)) = self.extensions.forks.iter().find(|(_, (panel, _))| panel == "toolbar") {
+            if let Some(host) = &self.extensions.host {
+                host.report_native_health(source, json!({"state":"runtime-error", "error":error}));
+            }
+        }
     }
 
     /// Layer 1 & Layer 2: synchronizes v4 extension toolbar items, panel header
     /// actions, macOS menu bar items, and interactive viewer tools.
     pub fn sync_v4_chrome(&mut self, runtime: &pm_builtins::Builtins, cx: &mut Context<Self>) {
+        if let Some((rev, list)) = runtime.toolbar_declaration_since(self.extensions.v4_toolbar_declaration_seen) {
+            self.extensions.v4_toolbar_declaration_seen = rev;
+            let declaration = list.first().and_then(|v| v["items"].as_array()).cloned();
+            if declaration.is_some()
+                && let Some((source, _)) = self.extensions.forks.iter().find(|(_, (panel, _))| panel == "toolbar")
+                && let Some(host) = &self.extensions.host
+            {
+                host.report_native_health(source, json!({"state":"ok"}));
+            }
+            self.host.borrow_mut().set_toolbar_declaration(declaration);
+        }
         let mut toolbar_changed = false;
         if let Some((rev, list)) = runtime.toolbar_items_since(self.extensions.v4_toolbar_seen) {
             self.extensions.v4_toolbar_seen = rev;
@@ -2523,7 +2806,23 @@ impl Controller {
                 .filter_map(|item| {
                     let panel = item["panel"].as_str()?;
                     let id = item["id"].as_str()?;
-                    let label = item["label"].as_str().unwrap_or(id).to_owned();
+                    // No label (or only invisible characters) with an icon:
+                    // an icon-only button, its tooltip naming it.
+                    let label = item["label"]
+                        .as_str()
+                        .map(|l| {
+                            l.chars()
+                                .filter(|c| !matches!(c, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}' | '\u{feff}'))
+                                .collect::<String>()
+                                .trim()
+                                .to_owned()
+                        })
+                        .unwrap_or_default();
+                    let label = if label.is_empty() && item["icon"].as_str().is_none() {
+                        id.to_owned()
+                    } else {
+                        label
+                    };
                     Some(pm_shell::ExtensionToolbarItem {
                         id: id.to_owned(),
                         tooltip: item["tooltip"].as_str().unwrap_or(&label).to_owned(),
@@ -2540,6 +2839,8 @@ impl Controller {
                             .as_array()
                             .map(|items| parse_chrome_menu(V4_TOOLBAR_MENU, panel, items))
                             .unwrap_or_default(),
+                        group: item["group"].as_str().map(str::to_owned),
+                        state_key: item["stateKey"].as_str().map(str::to_owned),
                     })
                 })
                 .collect();
@@ -2559,6 +2860,11 @@ impl Controller {
                         tooltip: chrome_string(item, "tooltip"),
                         badge: chrome_string(item, "badge"),
                         order: chrome_order(&item["order"]),
+                        segments: item["segments"].as_array().map(|list| {
+                            list.iter()
+                                .filter_map(|t| t.as_str().map(str::to_owned))
+                                .collect()
+                        }),
                     })
                 })
                 .collect::<Vec<_>>();
@@ -2720,6 +3026,8 @@ impl Controller {
                             variant: "default".into(),
                             disabled: false,
                             menu: Vec::new(),
+                            group: None,
+                            state_key: None,
                         });
                 }
                 choices.push(Choice {
@@ -2865,6 +3173,32 @@ impl Controller {
                 .id(SharedString::from(format!("extension-panel-{id}")))
                 .into_any_element(),
         )
+    }
+    /// Syncs `pm_shell::theme::current_override().custom_css` into all live
+    /// WebKit extension pages and their panel renderers.
+    pub(crate) fn sync_extension_custom_css(&self) {
+        let custom_css = pm_shell::theme::current_override().custom_css;
+        for page in self.extensions.views.borrow().values() {
+            page.borrow_mut().set_custom_css(custom_css.as_deref());
+        }
+    }
+    /// Syncs `ControlStyleRegistry` overrides and resolved theme tokens into
+    /// all live WebKit extension pages and their panel renderers.
+    pub(crate) fn sync_extension_control_styles(
+        &self,
+        controls: &pm_design::ControlStyleRegistry,
+    ) {
+        *self.extensions.control_styles.borrow_mut() = controls.clone();
+        let tokens = self.host.borrow().tokens.clone();
+        let light = pm_shell::theme::tokens(pm_design::Scheme::Light, tokens.accessibility);
+        let dark = pm_shell::theme::tokens(pm_design::Scheme::Dark, tokens.accessibility);
+        let css = pm_compat_host::native_style::stylesheet_with_controls(&light, &dark, controls);
+        let custom_css = pm_shell::theme::current_override().custom_css;
+        for page in self.extensions.views.borrow().values() {
+            let mut page = page.borrow_mut();
+            page.update_renderer_style(&css, tokens.scheme);
+            page.set_custom_css(custom_css.as_deref());
+        }
     }
     /// The trusted realm's document, or a Store extension's own.
     fn ensure_page(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -3022,8 +3356,9 @@ impl Controller {
                 return;
             }
         };
-        let light = pm_shell::theme::tokens(pm_design::Scheme::Light, tokens.accessibility);
-        let dark = pm_shell::theme::tokens(pm_design::Scheme::Dark, tokens.accessibility);
+        let look = self.host.borrow().look.clone();
+        let light = look.tokens(pm_design::Scheme::Light, tokens.accessibility);
+        let dark = look.tokens(pm_design::Scheme::Dark, tokens.accessibility);
         let spec = PanelSpec {
             id: PAGE_PANEL,
             label: "Extension panels".into(),
@@ -3058,8 +3393,15 @@ impl Controller {
                     .map(|p| (p.snapshot.doc_id, p.snapshot.revision)),
             );
         }
-        let css = pm_compat_host::native_style::stylesheet(&light, &dark);
+        // A page can open while the window is drawing (a built-in fork just
+        // switched off, so its stock panel needs a page mid-render). Reading the
+        // shell `Editor` then would be a double lease and abort the app, so use
+        // the copy `sync_extension_control_styles` keeps current on every
+        // control-plane change; it also restyles pages opened before that.
+        let controls = self.extensions.control_styles.borrow().clone();
+        let css = pm_compat_host::native_style::stylesheet_with_controls(&light, &dark, &controls);
         host.update_renderer_style(&css, tokens.scheme);
+        host.set_custom_css(pm_shell::theme::current_override().custom_css.as_deref());
         let _ = host.add_fonts(&self.extensions.faces);
         drop(page_span);
         let page = Rc::new(RefCell::new(host));
@@ -3080,13 +3422,29 @@ impl Controller {
         )));
         let themed_fill = fill.clone();
         let themed_views = self.extensions.views.clone();
-        shell.native_style = Some(Rc::new(move |tokens| {
+        let themed_controls = self.extensions.control_styles.clone();
+        shell.native_style = Some(Rc::new(move |tokens, look| {
             themed_fill.set(pm_compat_host::native_style::panel_backing(tokens));
-            let light = pm_shell::theme::tokens(pm_design::Scheme::Light, tokens.accessibility);
-            let dark = pm_shell::theme::tokens(pm_design::Scheme::Dark, tokens.accessibility);
-            let css = pm_compat_host::native_style::stylesheet(&light, &dark);
+            let light = pm_shell::theme::effective_tokens_for_look(
+                look,
+                pm_design::Scheme::Light,
+                tokens.accessibility,
+            );
+            let dark = pm_shell::theme::effective_tokens_for_look(
+                look,
+                pm_design::Scheme::Dark,
+                tokens.accessibility,
+            );
+            let css = pm_compat_host::native_style::stylesheet_with_controls(
+                &light,
+                &dark,
+                &themed_controls.borrow(),
+            );
+            let custom_css = pm_shell::theme::current_override().custom_css;
             for page in themed_views.borrow().values() {
-                page.borrow_mut().update_renderer_style(&css, tokens.scheme);
+                let mut page = page.borrow_mut();
+                page.update_renderer_style(&css, tokens.scheme);
+                page.set_custom_css(custom_css.as_deref());
             }
         }));
         // A body stops short of its panel's sides and bottom (the shell's
@@ -3326,6 +3684,9 @@ impl Controller {
         {
             host.set_panel(id, false);
         }
+    }
+    pub(crate) fn present_page_now(&mut self, cx: &mut Context<Self>) {
+        self.present_page(cx);
     }
     fn present_page(&mut self, cx: &mut Context<Self>) {
         let Some(host) = &self.extensions.host else {
@@ -3626,71 +3987,6 @@ mod tests {
         assert_eq!(items[3].children[0].command, "extension.menu:9:4");
         assert!(external_link("https://example.com/a"));
         assert!(!external_link("file:///etc/passwd") && !external_link("powermove://x"));
-    }
-}
-
-/// A v4 theme's tokens as the shell's patch: colours `"#rrggbb"`, the rest
-/// numbers. Unknown tokens are refused by the shell when it applies the patch.
-fn theme_patch(tokens: &Value) -> Result<pm_shell::theme::Patch, String> {
-    let fields = tokens.as_object().ok_or("A theme needs a tokens object.")?;
-    fields
-        .iter()
-        .map(|(name, value)| {
-            let number = match value {
-                Value::Number(n) => n.as_f64(),
-                Value::String(hex) => hex
-                    .strip_prefix('#')
-                    .filter(|h| h.len() == 6)
-                    .and_then(|h| u32::from_str_radix(h, 16).ok())
-                    .map(f64::from),
-                _ => None,
-            };
-            number
-                .map(|n| (name.clone(), n))
-                .ok_or_else(|| format!("Theme token {name} needs a number or a #rrggbb colour."))
-        })
-        .collect()
-}
-/// Restyles every window with a dark and a light patch (empty: the built-in
-/// look), after the current update so each window's editor updates in turn.
-fn apply_theme((dark, light): Patches, cx: &mut App) {
-    cx.defer(move |cx| {
-        for window in cx.windows() {
-            let Some(editor) = window.downcast::<pm_shell::view::Editor>() else {
-                continue;
-            };
-            let (dark, light) = (dark.clone(), light.clone());
-            let _ = editor.update(cx, |e, _, cx| e.apply_themes(dark, light, cx));
-        }
-    });
-}
-/// What shows without a v4 theme: the active v1–3 theme, or the built-in look.
-fn base_look() -> Patches {
-    V1_THEME.with(|t| {
-        t.borrow()
-            .as_ref()
-            .map(|(_, p)| p.clone())
-            .unwrap_or_default()
-    })
-}
-
-#[cfg(test)]
-mod theme_tests {
-    use super::theme_patch;
-    use serde_json::json;
-    #[::core::prelude::v1::test]
-    fn a_v4_theme_becomes_the_shell_patch() {
-        let patch = theme_patch(&json!({"colors.accent":"#ff8800","metrics.gap":8})).unwrap();
-        assert!(patch.contains(&("colors.accent".into(), f64::from(0xff8800u32))));
-        assert!(patch.contains(&("metrics.gap".into(), 8.)));
-        pm_shell::theme::set(patch).unwrap();
-        pm_shell::theme::clear();
-        assert!(theme_patch(&json!({"colors.accent":"orange"})).is_err());
-        let unknown = theme_patch(&json!({"colors.nonsense":"#000000"})).unwrap();
-        assert!(
-            pm_shell::theme::set(unknown).is_err(),
-            "unknown tokens are refused"
-        );
     }
 }
 

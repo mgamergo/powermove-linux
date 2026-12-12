@@ -97,6 +97,25 @@ fn selected_clips_keep_their_hue_with_a_white_rim_and_exact_authored_times() {
         );
     }
 }
+/// A beat grid draws a faint line on each beat and a stronger accent line
+/// on each bar's first beat (never both on one beat), through the tracks.
+#[test]
+fn a_beat_grid_draws_beats_and_stronger_bar_lines_through_the_tracks() {
+    let t = tokens();
+    let mut s = scene(&t);
+    s.beats = (0..16).map(|i| i as f64 * 0.5).collect();
+    s.downbeats = (0..4).map(|i| i as f64 * 2.).collect();
+    let f = s.prepare(viewport(&t), &t).unwrap();
+    let beats: Vec<_> = f.ops.iter().filter(|o| o.id.starts_with("grid:beat:")).collect();
+    let bars: Vec<_> = f.ops.iter().filter(|o| o.id.starts_with("grid:downbeat:")).collect();
+    assert!(!bars.is_empty() && !beats.is_empty());
+    assert!(bars.iter().all(|o| o.color == t.colors.accent && o.opacity > 0.2));
+    assert!(beats.iter().all(|o| o.opacity < bars[0].opacity));
+    let bar_x: Vec<f64> = bars.iter().map(|o| o.bounds.x).collect();
+    assert!(beats.iter().all(|b| !bar_x.iter().any(|x| (x - b.bounds.x).abs() < 0.5)));
+    assert!(bars.iter().all(|o| o.bounds.y >= t.metrics.ruler as f64 - 0.5));
+}
+
 #[test]
 fn ruler_scissors_work_area_render_states_and_three_diamonds_are_explicit() {
     let t = tokens();
@@ -1436,4 +1455,99 @@ fn g3_negative_layer_start_has_a_subtle_marker() {
             "the marker belongs only to Layers mode"
         );
     }
+}
+/// Looks slice 5: a look's `materials.playhead` reaches the paused head (its
+/// pin and line are `Playhead::geometry`, which the playing CALayer head
+/// places by too) and its pin is the ruler's hit reach.
+#[test]
+fn a_look_playhead_draws_the_shared_geometry() {
+    let stock = tokens();
+    let recipes = pm_design::look::Recipes::parse(
+        &json!({"scopes":{"timeline":{"materials":{"playhead":{"color":"#e0e0e0","width":3,"head":17}}}}}),
+    )
+    .unwrap();
+    let t = stock.clone().with_recipes(std::sync::Arc::new(recipes)).panel("timeline");
+    let f = scene(&t).prepare(viewport(&t), &t).unwrap();
+    let ops = f.playhead(3.12345, &t).unwrap();
+    let p = t.playhead();
+    let x = ops[0].bounds.x + ops[0].bounds.width / 2.;
+    let (pin, line) = p.geometry(x, t.metrics.ruler as f64, f.viewport.height);
+    let rect = |o: &Op| [o.bounds.x, o.bounds.y, o.bounds.width, o.bounds.height];
+    assert_eq!((rect(&ops[0]), rect(&ops[1])), (line, pin));
+    assert!(ops.iter().all(|o| o.color == 0xe0e0e0));
+    assert_eq!((pin[2], line[2]), (17., 3.));
+    assert_eq!(p.reach(), 10.5);
+    // Stock tokens draw stock (the reviewed snapshot above holds the pixels).
+    let f = scene(&stock).prepare(viewport(&stock), &stock).unwrap();
+    assert!(f.playhead(3.12345, &stock).unwrap().iter().all(|o| o.color == stock.colors.accent));
+}
+
+#[test]
+fn clip_style_exact_fill_and_label_and_waveform_preserve_default_when_empty() {
+    let t = tokens();
+    let mut scene = scene_with(&t, clip("styled"));
+    let v = viewport(&t);
+    let before = scene.prepare(v, &t).unwrap().wire();
+    scene.set_clip_appearance(Default::default(), false);
+    assert_eq!(scene.prepare(v, &t).unwrap().wire(), before);
+    let styles = read_clip_styles(&json!({"styled":{
+        "fill":"#123456","fillMode":"exact","textColor":"#ffeecc",
+        "label":"Take 1","badge":"star.fill","radius":3.,"outline":"#010203","opacity":0.8
+    }}));
+    scene.set_clip_appearance(styles.into(), false);
+    let frame = scene.prepare(v, &t).unwrap();
+    let op = frame.ops.iter().find(|op| op.id == "clip:styled").unwrap();
+    assert_eq!(op.detail["top"], 0x123456);
+    assert_eq!(op.detail["bottom"], 0x123456);
+    assert_eq!(op.detail["ring"], 0x010203);
+    assert_eq!(op.radius, 3.);
+    assert!((op.opacity - 0.8).abs() < 1e-6);
+    let text = frame.ops.iter().find(|op| op.id == "clip-content:styled").unwrap();
+    assert_eq!(text.color, 0xffeecc);
+    assert_eq!(text.text.as_deref(), Some("Take 1"));
+    assert!(frame.ops.iter().any(|op| op.id == "clip-badge:styled" && op.detail["symbol"] == "star.fill"));
+    let s = ClipStyle::read(&json!({"fill":"#123456", "fillMode":"exact"}));
+    let selected = s.material(0x123456, pm_design::StripState::Selected, &t);
+    let disabled = s.material(0x123456, pm_design::StripState::Disabled, &t);
+    assert_ne!(selected.top, 0x123456);
+    assert_ne!(disabled.top, selected.top);
+    assert_ne!(selected.wave, t.strip(t.colors.labels.green, pm_design::StripState::Selected).wave);
+    let mut audio = clip("styled");
+    audio.audio = Some(None);
+    let mut audio_scene = scene_with(&t, audio);
+    audio_scene.set_clip_appearance(read_clip_styles(&json!({"styled":{
+        "fill":"#123456", "fillMode":"exact"
+    }})).into(), false);
+    let frame = audio_scene.prepare(v, &t).unwrap();
+    let wave = frame.ops.iter().find(|op| op.id == "clip-content:styled").unwrap();
+    assert_eq!(wave.shape, "waveform");
+    assert_eq!(wave.detail["wave"], s.material(0x123456, pm_design::StripState::Rest, &t).wave.0);
+}
+
+#[test]
+fn layer_label_color_from_saved_document_changes_only_label_mode_and_fork_takes_precedence() {
+    use pm_panel_timeline::{Key, Layer, RowId, TimelineIndex, TimelineModel};
+    struct Presenter;
+    impl ModelPresenter for Presenter {
+        fn accessibility_label(&self, _: &RowId) -> String { "Text".into() }
+        fn layer_label(&self, _: &Layer) -> Label { Label::Blue }
+        fn media(&self, _: &Layer) -> Media { Media::Ready }
+        fn interpolation(&self, _: &Key) -> Interpolation { Interpolation::Linear }
+    }
+    let document = pm_model::json::parse(r##"{"id":"p","compId":"c","w":640,"h":360,"fps":30,"dur":10,"layers":[{"id":"text","type":"text","name":"Text","from":1,"dur":4,"labelColor":"#ff9a32","p":{},"d":{"text":"Hello"}}],"assets":{},"comps":{}}"##).unwrap();
+    let store = pm_kernel::DocumentStore::new_untitled(document);
+    let mut model = TimelineModel::default();
+    model.index = std::sync::Arc::new(TimelineIndex::from_snapshot(&store.snapshot()));
+    model.rebuild_rows();
+    let t = tokens();
+    let v = viewport(&t);
+    let paint = |model: &TimelineModel| Scene::from_model(model, &Presenter, &t, 0.).unwrap();
+    let fill = |scene: &Scene| scene.prepare(v, &t).unwrap().ops.iter()
+        .find(|op| op.id == "clip:text").unwrap().color;
+    assert_eq!(fill(&paint(&model)), t.colors.labels.blue);
+    model.chrome.label_color_mode = true;
+    let mut scene = paint(&model);
+    assert_eq!(fill(&scene), 0xff9a32);
+    scene.set_clip_appearance(read_clip_styles(&json!({"text":{"fill":"#336699"}})).into(), true);
+    assert_eq!(fill(&scene), 0x336699);
 }

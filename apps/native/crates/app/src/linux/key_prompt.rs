@@ -40,6 +40,18 @@ pub(super) fn saving_openai_accounts(cx: &App) -> Vec<Arc<Accounts>> {
 pub(super) enum Kind {
     OpenAi,
     Anthropic,
+    ElevenLabs,
+}
+
+impl Kind {
+    pub(super) fn for_command(name: &str) -> Option<Self> {
+        match name {
+            "providerKey.openai" => Some(Self::OpenAi),
+            "providerKey.anthropic" => Some(Self::Anthropic),
+            "providerKey.elevenlabs" => Some(Self::ElevenLabs),
+            _ => None,
+        }
+    }
 }
 
 pub(super) struct KeyPrompt {
@@ -138,14 +150,20 @@ impl KeyPrompt {
                     .spawn(async move { receive_openai_key_save(completion, OPENAI_SAVE_TIMEOUT) });
                 self.finish_when_ready(write, cx);
             }
-            Kind::Anthropic => {
+            kind @ (Kind::Anthropic | Kind::ElevenLabs) => {
                 self.saving = true;
                 self.error = None;
                 cx.notify();
                 let accounts = self.accounts.clone();
                 let write = cx
                     .background_executor()
-                    .spawn(async move { accounts.set_anthropic_key_zeroizing(key) });
+                    .spawn(async move {
+                        if kind == Kind::ElevenLabs {
+                            crate::transcription::save_cloud_key(&key)
+                        } else {
+                            accounts.set_anthropic_key_zeroizing(key)
+                        }
+                    });
                 self.finish_when_ready(write, cx);
             }
         }
@@ -197,6 +215,10 @@ impl Render for KeyPrompt {
             Kind::OpenAi => (
                 "Add OpenAI API Key",
                 "Codex saves this key in its operating-system credential store.",
+            ),
+            Kind::ElevenLabs => (
+                "Add ElevenLabs API Key",
+                "Powermove saves this key in the desktop Secret Service.",
             ),
             Kind::Anthropic => (
                 "Add Anthropic API Key",
@@ -290,6 +312,7 @@ pub(super) fn open(kind: Kind, accounts: Arc<Accounts>, parent: &mut Window, cx:
             window.set_window_title(match kind {
                 Kind::OpenAi => "Add OpenAI API Key",
                 Kind::Anthropic => "Add Anthropic API Key",
+                Kind::ElevenLabs => "Add ElevenLabs API Key",
             });
             cx.new(|cx| {
                 install_close_guard(window, cx);
@@ -322,10 +345,19 @@ pub(super) fn open(kind: Kind, accounts: Arc<Accounts>, parent: &mut Window, cx:
     });
 }
 
+pub(super) fn remove_cloud_key() {
+    std::thread::spawn(|| {
+        if let Err(error) = crate::transcription::remove_cloud_key() {
+            pm_builtins::speech::set_note(Some(error));
+        }
+    });
+}
+
 fn placeholder(kind: Kind) -> &'static str {
     match kind {
         Kind::OpenAi => "sk-…",
         Kind::Anthropic => "sk-ant-…",
+        Kind::ElevenLabs => "Enter API key",
     }
 }
 

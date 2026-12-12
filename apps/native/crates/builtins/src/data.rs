@@ -196,6 +196,52 @@ impl Backend {
             retired: false,
         })
     }
+    pub(crate) fn tool_snapshot(&self, published: Option<&Arc<Published>>) -> Value {
+        let state = self.kernel.state();
+        let ui = state
+            .ui
+            .get(&self.identity.project)
+            .or_else(|| published.map(|p| &p.ui_state));
+        let mut tool_value = ui
+            .map(|u| wire(&u.tool))
+            .unwrap_or_else(|| wire(&pm_kernel::state::UiState::default().tool));
+        if let Some(fact) = self.native.facts.get("tool") {
+            if let Some(active) = fact.as_str() {
+                tool_value["tool"] = json!(active);
+            } else if let Some(active) = fact.get("tool").and_then(Value::as_str) {
+                tool_value["tool"] = json!(active);
+            }
+            if let Some(shape) = fact.get("toolShape").and_then(Value::as_str) {
+                tool_value["toolShape"] = json!(shape);
+            }
+        }
+        let defaults = ui
+            .map(pm_kernel::state::tool_defaults_from_ui)
+            .unwrap_or_default();
+        let active = tool_value["tool"].as_str().unwrap_or("select");
+        let tool_shape = tool_value["toolShape"]
+            .as_str()
+            .unwrap_or(defaults.shape.variant.as_str());
+        json!({
+            "tool": active,
+            "toolShape": tool_shape,
+            "defaults": defaults,
+        })
+    }
+    /// pm.edit's typed commands as kernel commands, planned on the
+    /// published document with its selection and the playhead.
+    pub(crate) fn plan_typed(&self, typed: &[Value]) -> Result<Vec<pm_kernel::Command>, String> {
+        if typed.is_empty() {
+            return Ok(vec![]);
+        }
+        let planner = crate::EDIT_PLANNER
+            .get()
+            .ok_or("Typed edits are unavailable in this host")?;
+        let published = self.published().ok_or("No open project")?;
+        let selection = published.selection.layers().to_vec();
+        let state = self.kernel.state();
+        planner(&published.snapshot, &selection, typed, self.time(), Some(&state))
+    }
     pub(crate) fn published(&self) -> Option<Arc<Published>> {
         if self.application {
             None
@@ -203,6 +249,7 @@ impl Backend {
             self.kernel
                 .published(&self.identity.project)
                 .filter(|p| Some(p.snapshot.doc_id) == self.document)
+                .map(|p| self.native.timeline_chrome.published(p))
         }
     }
     pub(crate) fn sync(&mut self) -> Result<(), String> {
@@ -216,14 +263,15 @@ impl Backend {
             // Where the Agent panel is shown (popover or dock) is part of
             // its publication too: its header and width follow it.
             let stamp = format!(
-                "{}:{accounts}:{}:{}:{}:{}:{}:{}",
+                "{}:{accounts}:{}:{}:{}:{}:{}:{}:{}",
                 self.kernel.state().revision,
                 self.native.facts["cloud"]["revision"],
                 self.native.facts["provider"]["revision"],
                 self.native.facts["agentClients"]["revision"],
                 crate::speech::revision(),
                 media_stamp(&self.native.facts),
-                self.native.facts["agentPopover"]
+                self.native.facts["agentPopover"],
+                self.native.facts["interfaceMods"]["revision"]
             );
             if self.native.stamp != stamp {
                 self.native.stamp = stamp;
@@ -235,7 +283,7 @@ impl Backend {
         let published = published.ok_or("project closed")?;
         if matches!(self.panel_id.as_str(), "export" | "agent" | "settings") {
             let stamp = format!(
-                "{}:{}:{}:{}:{:?}:{}:{}:{}:{}:{}:{}:{}",
+                "{}:{}:{}:{}:{:?}:{}:{}:{}:{}:{}:{}:{}:{}",
                 published.snapshot.doc_id,
                 published.revision(),
                 published.metadata_revision,
@@ -247,8 +295,11 @@ impl Backend {
                 self.native.facts["agentClients"]["revision"],
                 crate::speech::revision(),
                 media_stamp(&self.native.facts),
-                self.native.facts["agentPopover"]
+                self.native.facts["agentPopover"],
+                self.native.facts["interfaceMods"]["revision"]
             );
+            // A page's own Agent suggestions change with the page.
+            let stamp = format!("{stamp}:{}", self.native.facts["agentStarters"]);
             // A finished encoder check is news for the Export sheet.
             let stamp = format!(
                 "{stamp}:{}",
@@ -731,6 +782,11 @@ impl Backend {
                 }
                 match &item.request.operation {
                     HostOperation::Command { command, .. } => self.command_reply(command),
+                    HostOperation::Gesture { action, .. } if action == "begin" => match &ack.reply {
+                        Reply::Gesture(id) => Ok(json!({ "gesture": id })),
+                        _ => Err("gesture acknowledgement".into()),
+                    },
+                    HostOperation::Gesture { .. } => Ok(json!({ "revision": ack.revision })),
                     _ => self.projection(),
                 }
             });
@@ -747,6 +803,11 @@ impl Backend {
                 result
                     .map_err(|e| format!("{e:?}"))
                     .and_then(|_| match &item.request.operation {
+                        HostOperation::Command { command, .. }
+                            if command == "tool.setDefaults" =>
+                        {
+                            Ok(self.tool_snapshot(self.published().as_ref()))
+                        }
                         HostOperation::Command { command, .. } => self.command_reply(command),
                         _ => Ok(Value::Null),
                     });
@@ -806,7 +867,9 @@ impl KernelData for Data {
         b.sync()?;
         let p = b.published();
         let revision = p.as_ref().map_or(0, |p| p.revision());
-        let value = if let Some(value) = b.extra_query(query, channels)? {
+        let value = if channels == Some(&["tool".into()][..]) {
+            b.tool_snapshot(p.as_ref())
+        } else if let Some(value) = b.extra_query(query, channels)? {
             value
         } else {
             match query {
@@ -822,11 +885,45 @@ impl KernelData for Data {
                         .get("chrome")
                         .and_then(|c| c.get("timeline"))
                         .map(wire);
-                    json!({"project":p.project,"document":p.snapshot.doc_id.to_string(),"revision":p.revision(),"layerNumbers":crate::models::layer_numbers(p),"timelineView":timeline_view(p),"timelineChrome":timeline_chrome})
+                    let composition = b.extension_composition_snapshot(p);
+                    let compositions = b.extension_compositions_list(p);
+                    let layers = b.extension_layers_snapshot(p);
+                    let media = b.extension_media_snapshot(p);
+                    let tool = b.native.facts["tool"]["tool"]
+                        .as_str()
+                        .unwrap_or("toolSelect");
+                    json!({
+                        "project": p.project,
+                        "document": p.snapshot.doc_id.to_string(),
+                        "revision": p.revision(),
+                        "layerNumbers": crate::models::layer_numbers(p),
+                        "timelineView": timeline_view(p),
+                        "timelineChrome": timeline_chrome,
+                        "composition": composition.clone(),
+                        "activeComposition": composition,
+                        "compositions": compositions,
+                        "layers": layers,
+                        "media": media,
+                        "tool": tool,
+                        "time": b.time(),
+                        "playing": b.native.facts["playing"].as_bool().unwrap_or(false),
+                    })
                 }
                 Query::Selection => {
                     let p = p.as_ref().ok_or("No open project")?;
-                    json!({"primary":p.selection.primary(),"count":p.selection.layers().len()})
+                    let ids = p.selection.layers();
+                    let selected_layers = b.extension_selected_layers_snapshot(p);
+                    let first = selected_layers.first().cloned().unwrap_or(Value::Null);
+                    json!({
+                        "primary": p.selection.primary(),
+                        "count": ids.len(),
+                        "layers": ids,
+                        "layerIds": ids,
+                        "keys": p.selection.keys(),
+                        "channel": p.selection.channel(),
+                        "first": first,
+                        "selectedLayers": selected_layers,
+                    })
                 }
                 _ => return Err("unknown built-in query channel".into()),
             }
@@ -838,7 +935,7 @@ impl KernelData for Data {
         let mut b = self.0.shared();
         if matches!(
             &request.operation,
-            HostOperation::Command { .. } | HostOperation::Edit { .. }
+            HostOperation::Command { .. } | HostOperation::Edit { .. } | HostOperation::Gesture { .. }
         ) {
             b.last_publication = None;
         }
@@ -859,7 +956,13 @@ impl KernelData for Data {
             HostOperation::Command { command, .. } => {
                 !(matches!(
                     command.as_str(),
-                    "profile.get" | "panel.agent.read" | "panel.project"
+                    "profile.get"
+                        | "panel.agent.read"
+                        | "panel.project"
+                        | "tool.get"
+                        | "tool.setDefaults"
+                        | "selection.set"
+                        | "media.waveform"
                 ) || command.starts_with("export."))
             }
             _ => false,
@@ -944,9 +1047,45 @@ impl KernelData for Data {
                     });
                     asynchronous = true;
                 }
+                HostOperation::Gesture { action, label, gesture, commands } => {
+                    let caller = b.caller;
+                    let call: pm_kernel::Call = match action.as_str() {
+                        "begin" => pm_kernel::GestureCall::Begin {
+                            label: label.clone().unwrap_or_else(|| "Edit".into()),
+                        }
+                        .into(),
+                        "step" => pm_kernel::GestureCall::Step {
+                            gesture: gesture.ok_or("A step names its gesture")?,
+                            body: pm_kernel::WriteBody::Commands(
+                                b.plan_typed(commands.as_deref().unwrap_or_default())?,
+                            ),
+                            replace: true,
+                        }
+                        .into(),
+                        "commit" => pm_kernel::GestureCall::Commit {
+                            gesture: gesture.ok_or("A commit names its gesture")?,
+                        }
+                        .into(),
+                        "cancel" => pm_kernel::GestureCall::Cancel {
+                            gesture: gesture.ok_or("A cancel names its gesture")?,
+                        }
+                        .into(),
+                        other => return Err(format!("Unknown gesture action {other}: begin, step, commit or cancel")),
+                    };
+                    kernel = Some(pm_kernel::Request::new(caller, call));
+                }
                 HostOperation::Edit { label, commands } => {
                     let mut all = vec![];
                     for command in commands {
+                        // pm.edit's typed commands: everything an agent's
+                        // script can do, as one undoable transaction.
+                        if command.command == "commands" {
+                            let typed = command.args["commands"]
+                                .as_array()
+                                .ok_or("commands is a list of pm.edit commands")?;
+                            all.extend(b.plan_typed(typed)?);
+                            continue;
+                        }
                         if command.command == "preset.apply" {
                             let saved = b
                                 .presets
@@ -1041,6 +1180,69 @@ impl KernelData for Data {
                     if kernel.is_none() {
                         return b.projection();
                     }
+                }
+                // An asset's waveform as peaks, for a panel that draws its
+                // own clips: `{ peaks }`, or `{ pending: true }` while read.
+                HostOperation::Command { command, args } if command == "media.waveform" => {
+                    let reader = crate::WAVEFORM_READER.get().ok_or("Waveforms are unavailable in this host")?;
+                    let asset = args["asset"].as_str().ok_or("media.waveform takes { asset, from, to, count }")?;
+                    let published = b.published().ok_or("No open project")?;
+                    let from = args["from"].as_f64().unwrap_or(0.);
+                    let to = args["to"].as_f64().ok_or("media.waveform needs `to` (media seconds)")?;
+                    let count = args["count"].as_u64().unwrap_or(100) as usize;
+                    return Ok(match reader(published.snapshot.root(), asset, from, to, count)? {
+                        Some(peaks) => json!({ "peaks": peaks }),
+                        None => json!({ "pending": true }),
+                    });
+                }
+                // Selecting clips by id, as clicking them does.
+                HostOperation::Command { command, args } if command == "selection.set" => {
+                    let ids: Vec<String> = args["ids"]
+                        .as_array()
+                        .ok_or("selection.set takes { ids: [...] }")?
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect();
+                    let add = args["add"].as_bool().unwrap_or(false);
+                    kernel = Some(pm_kernel::Request::new(
+                        b.caller,
+                        pm_kernel::SelectionCall::Layers { ids, add },
+                    ));
+                }
+                HostOperation::Command { command, args } if command == "tool.get" => {
+                    return Ok(b.tool_snapshot(b.published().as_ref()));
+                }
+                HostOperation::Command { command, args } if command == "tool.setDefaults" => {
+                    let tool_kind = args["tool"]
+                        .as_str()
+                        .or_else(|| args["kind"].as_str())
+                        .ok_or("Missing tool kind")?;
+                    let patch = args.get("patch").unwrap_or(&Value::Null);
+                    let state = b.kernel.state();
+                    let mut next_ui = state
+                        .ui
+                        .get(&b.identity.project)
+                        .cloned()
+                        .or_else(|| b.published().map(|p| p.ui_state.clone()))
+                        .unwrap_or_default();
+                    pm_kernel::state::merge_tool_defaults(
+                        &mut next_ui.tool,
+                        tool_kind,
+                        &model(patch)?,
+                    )?;
+                    let pending = b.kernel.state_transaction(state::StateTransaction {
+                        expected_revision: Some(state.revision),
+                        ops: vec![state::StateOp::Ui {
+                            project: b.identity.project.clone(),
+                            next: next_ui,
+                        }],
+                    });
+                    b.states.push(StateInflight {
+                        request: request.clone(),
+                        reply: reply.clone(),
+                        pending,
+                    });
+                    asynchronous = true;
                 }
                 HostOperation::Command { command, args } => {
                     match b.native_command(command, args)? {
@@ -1279,6 +1481,80 @@ mod tests {
             publish(SelectionCall::Clear, "section:composition");
         }
         panels.close();
+        actor.shutdown();
+    }
+
+    #[test]
+    fn tool_query_and_set_defaults_work_and_inspector_tracks_tool_changes() {
+        use pm_surface::host_api::{HostOperation, HostRequest, Query};
+        use pm_surface::host_data::KernelData;
+        use std::sync::mpsc;
+
+        let actor = KernelActor::spawn(KernelConfig::default());
+        let kernel = actor.handle();
+        let project = pm_model::json::parse(
+            r##"{"id":"synthetic","name":"Tool test","compId":"c","w":1920,"h":1080,"fps":30,"dur":60,"bg":"#000000","assets":{},"comps":{},"layers":[]}"##,
+        )
+        .unwrap();
+        kernel
+            .open("synthetic", OpenSource::Untitled(project))
+            .wait()
+            .unwrap()
+            .unwrap();
+
+        let identity = pm_surface::host_api::Identity {
+            realm: "test-tool".into(),
+            generation: 1,
+            project: "synthetic".into(),
+        };
+        let backend = super::Backend::new(kernel.clone(), identity.clone(), "inspector", false).unwrap();
+        let initial_inputs = crate::publication::Inputs::read(&backend).unwrap();
+        let mut data = super::Data(std::sync::Arc::new(std::sync::Mutex::new(
+            super::Backend::new(kernel.clone(), identity.clone(), "inspector", false).unwrap(),
+        )));
+        let snap = data
+            .query(&identity, &Query::Project, Some(&["tool".into()]), None)
+            .unwrap();
+        assert_eq!(snap.value["tool"], "select");
+        assert_eq!(snap.value["defaults"]["text"]["font"], "SF Pro Display");
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        data.enqueue(
+            HostRequest {
+                version: 1,
+                realm: identity.realm.clone(),
+                generation: identity.generation,
+                project: identity.project.clone(),
+                request_id: 1,
+                expected_revision: 0,
+                expected_state_revision: None,
+                operation: HostOperation::Command {
+                    command: "tool.setDefaults".into(),
+                    args: serde_json::json!({
+                        "tool": "shape",
+                        "patch": { "variant": "star", "sides": 8 }
+                    }),
+                },
+            },
+            tx,
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let ack = loop {
+            data.0.lock().unwrap().tick().unwrap();
+            if let Ok(ack) = rx.try_recv() {
+                break ack;
+            }
+            assert!(std::time::Instant::now() < deadline, "tool.setDefaults timed out");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(ack.accepted, "{:?}", ack.error);
+        let updated = ack.value.unwrap();
+        assert_eq!(updated["toolShape"], "star");
+        assert_eq!(updated["defaults"]["shape"]["sides"], 8);
+
+        let next_inputs = crate::publication::Inputs::read(&backend).unwrap();
+        assert!(!initial_inputs.unchanged(&next_inputs, "inspector", false));
         actor.shutdown();
     }
 }

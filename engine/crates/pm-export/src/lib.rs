@@ -26,6 +26,8 @@ pub mod chroma_policy;
 pub mod convert;
 pub mod dither;
 pub mod evidence;
+#[cfg(all(feature = "engine", target_os = "macos"))]
+pub mod gpu_convert;
 #[cfg(feature = "engine")]
 pub mod gpu_time;
 pub mod hdr;
@@ -148,6 +150,29 @@ impl Sink for OutputSink {
         }
     }
 
+    #[cfg(all(feature = "engine", target_os = "macos"))]
+    fn pixel_buffer_pool(&self) -> Option<crate::mac::pixbuf::PoolHandle> {
+        match self {
+            OutputSink::VideoToolbox(s) => s.pixel_buffer_pool(),
+            _ => None,
+        }
+    }
+
+    #[cfg(all(feature = "engine", target_os = "macos"))]
+    fn video_pixel_buffer(
+        &mut self,
+        index: u64,
+        buffer: crate::mac::pixbuf::PixelBuffer,
+        light: Option<crate::convert::FrameLight>,
+    ) -> Result<(), Error> {
+        match self {
+            OutputSink::VideoToolbox(s) => s.video_pixel_buffer(index, buffer, light),
+            _ => Err(Error::Encode(
+                "this sink does not accept direct CVPixelBuffer input".into(),
+            )),
+        }
+    }
+
     fn audio(&mut self, interleaved: &[f32]) -> Result<(), Error> {
         match self {
             #[cfg(feature = "engine")]
@@ -246,6 +271,11 @@ pub enum Error {
     /// the first; the file is removed and nothing is retried.
     #[error("{}", checked_sentence(.0))]
     Verify(String),
+    /// A sampled frame's GPU encoder-input conversion differed from the CPU
+    /// reference (`gpu_convert::verify_iosurface_canary`). The export is
+    /// written again with CPU conversion (`render::with_encoder_retry`).
+    #[error("encoder input: {0}")]
+    GpuCanary(String),
 }
 
 /// What the person is told when the written file fails its check: one

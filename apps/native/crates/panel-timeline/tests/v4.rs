@@ -1507,6 +1507,183 @@ fn open_layer_opens_precomp_and_focuses_nested_groups_like_compositions() {
     assert_eq!(row_layers, vec!["pre", "g1", "outside"]);
 }
 
+#[test]
+fn tracks_v4_select_mute_solo_and_va_section_divider() {
+    let value = parse(
+        r##"{
+        "id":"P","compId":"C","w":1920,"h":1080,"fps":30,"dur":10,"work":[0,10],"comps":{},"assets":{},
+        "layers":[
+            {"id":"v1","name":"Video 1","type":"solid","from":0,"dur":5,"track":0,"on":true,"d":{"color":"#ff0000","w":100,"h":100},"p":{}},
+            {"id":"a1","name":"Audio 1","type":"audio","from":0,"dur":5,"track":0,"on":true,"d":{"asset":"aud"},"p":{}}
+        ]
+    }"##,
+    )
+    .unwrap();
+    let actor = KernelActor::spawn(KernelConfig::default());
+    block_on(actor.handle().open("P", OpenSource::Untitled(value)))
+        .unwrap()
+        .unwrap();
+    let mut c = TimelineClient::new(actor.handle(), "P", Caller::native()).unwrap();
+    dispatch(&mut c, json!({"type":"mode","mode":"Tracks"})).unwrap();
+    let frame = v4::window(&mut c, 0, 10).unwrap();
+    let rows = frame["window"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["track"], "V1");
+    assert_eq!(rows[0]["sectionStart"], false);
+    assert_eq!(rows[1]["track"], "A1");
+    assert_eq!(rows[1]["sectionStart"], true);
+    assert_eq!(rows[1]["solo"], false);
+
+    // Click track header V1 -> selects all clips on V1 and marks V1 selected.
+    dispatch(
+        &mut c,
+        json!({"type":"selectRow","id":rows[0]["id"],"modifiers":{}}),
+    )
+    .unwrap();
+    assert_eq!(c.model.selection.layers(), &["v1"]);
+    let frame = v4::window(&mut c, 0, 10).unwrap();
+    assert_eq!(frame["window"]["rows"][0]["selected"], true);
+
+    // Click Mute & Solo on A1 through v4 dispatch.
+    let a1_id = rows[1]["id"].as_str().unwrap().to_owned();
+    dispatch(&mut c, json!({"type":"switch","id":a1_id,"name":"mute"})).unwrap();
+    assert!(!c.model.index.layer("a1").unwrap().visible);
+    dispatch(&mut c, json!({"type":"switch","id":a1_id,"name":"solo"})).unwrap();
+    assert!(c.model.index.layer("a1").unwrap().solo);
+    let frame = v4::window(&mut c, 0, 10).unwrap();
+    assert_eq!(frame["window"]["rows"][1]["enabled"], false);
+    assert_eq!(frame["window"]["rows"][1]["solo"], true);
+
+    // Scene paints continuous Video / Audio horizon divider at the top of A1.
+    let tokens = Tokens::new(Scheme::Dark, Accessibility::default());
+    let scene = paint::Scene::from_model(&c.model, &Presentation, &tokens, 0.).unwrap();
+    let painted = scene
+        .prepare(
+            paint::Viewport {
+                width: 960.,
+                height: 300.,
+                layer_column: 266.,
+                scroll_time: 0.,
+                scroll_y: 0.,
+                pps: 60.,
+            },
+            &tokens,
+        )
+        .unwrap();
+    let divider = painted
+        .ops
+        .iter()
+        .find(|op| op.id == "track-area-divider")
+        .expect("Video/Audio divider op");
+    assert_eq!(divider.bounds.x, 0.);
+    assert_eq!(divider.bounds.width, 960.);
+}
+
+/// Linked audio (`linkedAudio`), as Resolve and Premiere show a clip: a
+/// sounding video clip's sound on A1 under V1, the music track after it as
+/// A2. The sound is a view of the clip: clicking it hits the clip, its
+/// lane's Mute silences the clip's own sound, and turning it off restores
+/// Powermove's tracks.
+#[test]
+fn linked_audio_shows_a_clips_sound_under_it_and_acts_on_the_clip() {
+    let value = parse(r#"{"id":"P","compId":"C","w":100,"h":100,"fps":30,"dur":10,"work":[0,10],"comps":{},"assets":{},"layers":[
+    {"id":"shot","name":"Interview","type":"video","from":0,"dur":4,"on":true,"p":{},"d":{"embeddedAudio":true}},
+    {"id":"silent","name":"Drone","type":"video","from":4,"dur":2,"on":true,"p":{},"d":{"embeddedAudio":false}},
+    {"id":"music","name":"Music","type":"audio","from":0,"dur":6,"on":true,"p":{}}
+    ]}"#).unwrap();
+    let actor = KernelActor::spawn(KernelConfig::default());
+    block_on(actor.handle().open("P", OpenSource::Untitled(value)))
+        .unwrap()
+        .unwrap();
+    let mut c = TimelineClient::new(actor.handle(), "P", Caller::native()).unwrap();
+    dispatch(&mut c, json!({"type":"mode","mode":"Tracks"})).unwrap();
+    let linked = |on: bool| {
+        let next = parse(&format!(r#"{{"chrome":{{"timeline":{{"linkedAudio":{on}}}}}}}"#)).unwrap();
+        actor
+            .handle()
+            .call_blocking("P", pm_kernel::Request::new(Caller::native(), pm_kernel::WorkspaceCall::Mutate { next, threw: None }))
+            .unwrap();
+    };
+    linked(true);
+    assert!(c.model.index.layer("shot").unwrap().embedded_audio);
+    let frame = v4::window(&mut c, 0, 10).unwrap();
+    let rows = frame["window"]["rows"].as_array().unwrap().clone();
+    let labels: Vec<_> = rows.iter().map(|r| r["label"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(labels, ["V1", "A1", "A2"]);
+    assert_eq!(rows[1]["id"], r#"["track","Linked",0]"#);
+    assert_eq!(rows[1]["summary"], "Interview", "only the clip with sound is linked");
+    assert_eq!(rows[1]["sectionStart"], true);
+    assert_eq!(rows[2]["sectionStart"], false);
+
+    let t = Tokens::new(Scheme::Dark, Accessibility::default());
+    let scene = paint::Scene::from_model(&c.model, &Presentation, &t, 0.).unwrap();
+    let painted: Vec<_> = (0..scene.total()).filter_map(|i| scene.navigate_first(i)).collect();
+    assert_eq!(painted, [r#"["track","Video",0]"#, r#"["track","Linked",0]"#, r#"["track","Audio",0]"#]);
+    let sound = scene.row(r#"["track","Linked",0]"#).unwrap();
+    assert!(matches!(&sound.content, paint::RowContent::Track { clips }
+        if clips.len() == 1 && clips[0].id == "linked:shot"));
+
+    // Mute on the linked lane silences the clip's own sound.
+    dispatch(&mut c, json!({"type":"switch","id":r#"["track","Linked",0]"#,"name":"mute"})).unwrap();
+    let frame = v4::window(&mut c, 0, 10).unwrap();
+    assert_eq!(frame["window"]["rows"][1]["enabled"], false);
+    assert!(c.model.index.layer("shot").unwrap().audio_muted);
+
+    // Off: Powermove's own tracks again.
+    linked(false);
+    let frame = v4::window(&mut c, 0, 10).unwrap();
+    let labels: Vec<_> = frame["window"]["rows"].as_array().unwrap().iter()
+        .map(|r| r["label"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(labels, ["V1", "A1"]);
+}
+
+/// Relinking keeps the sound as it was last heard: a clip whose separate
+/// sound was turned off comes back muted, and one that was muted before it
+/// was unlinked stays muted through the round trip.
+#[test]
+fn relinking_keeps_a_muted_sound_muted() {
+    for muted_before in [false, true] {
+        let value = parse(&format!(r#"{{"id":"P","compId":"C","w":100,"h":100,"fps":30,"dur":10,"work":[0,10],"comps":{{}},"assets":{{}},"layers":[
+        {{"id":"shot","name":"Interview","type":"video","from":1,"dur":4,"on":true,"p":{{}},"d":{{"asset":"A1","trim":2,"speed":1,"embeddedAudio":true,"audioMuted":{muted_before}}}}}
+        ]}}"#)).unwrap();
+        let actor = KernelActor::spawn(KernelConfig::default());
+        block_on(actor.handle().open("P", OpenSource::Untitled(value))).unwrap().unwrap();
+        let mut c = TimelineClient::new(actor.handle(), "P", Caller::native()).unwrap();
+        dispatch(&mut c, json!({"type":"mode","mode":"Tracks"})).unwrap();
+        let select = |c: &mut TimelineClient, id: &str| {
+            block_on(c.call(SelectionCall::Layers { ids: vec![id.into()], add: false }.into())).unwrap();
+            v4::window(c, 0, 10).unwrap();
+        };
+        select(&mut c, "shot");
+        dispatch(&mut c, json!({"type":"command","command":"timeline.toggleLink"})).unwrap();
+        v4::window(&mut c, 0, 10).unwrap();
+        let audio_id = c.model.index.layer("shot").unwrap().detached_audio.clone().unwrap();
+        assert_eq!(c.model.index.layer(&audio_id).unwrap().visible, !muted_before);
+        if !muted_before {
+            // The person turns the separate sound off.
+            block_on(c.call(pm_kernel::Call::Transact {
+                label: None,
+                body: pm_kernel::WriteBody::Commands(vec![
+                    pm_kernel::commands::layers::LayerCommand::Set {
+                        layer_id: audio_id.clone(),
+                        patch: pm_kernel::commands::layers::LayerPatch { visible: Some(false), ..Default::default() },
+                    }
+                    .into(),
+                ]),
+                expected_revision: None,
+            }))
+            .unwrap();
+            v4::window(&mut c, 0, 10).unwrap();
+        }
+        select(&mut c, &audio_id);
+        dispatch(&mut c, json!({"type":"command","command":"timeline.toggleLink"})).unwrap();
+        v4::window(&mut c, 0, 10).unwrap();
+        let shot = c.model.index.layer("shot").unwrap();
+        assert!(shot.detached_audio.is_none() && c.model.index.layer(&audio_id).is_none());
+        assert!(shot.audio_muted, "muted before: {muted_before}; the relinked clip stays muted");
+    }
+}
+
 fn storyline_client(magnetic: bool) -> (KernelActor, TimelineClient) {
     let value = parse(r#"{"id":"P","compId":"C","w":100,"h":100,"fps":30,"dur":20,"work":[0,20],"comps":{},"assets":{},"layers":[
     {"id":"caption","name":"Caption","type":"shape","from":9,"dur":1,"on":true,"p":{},"parent":"group"},

@@ -36,6 +36,7 @@ fn descriptors() -> usize {
 
 /// Bytes malloc holds for live allocations (RSS also counts what the
 /// allocator caches after a free, so it says nothing about leaks).
+#[cfg(target_os = "macos")]
 fn in_use() -> u64 {
     // SAFETY: an all-zero malloc_statistics_t is valid; a null zone means all.
     unsafe {
@@ -43,6 +44,13 @@ fn in_use() -> u64 {
         libc::malloc_zone_statistics(std::ptr::null_mut(), &mut stats);
         stats.size_in_use as u64
     }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn in_use() -> u64 {
+    // SAFETY: mallinfo2 returns glibc's allocator statistics by value.
+    let stats = unsafe { libc::mallinfo2() };
+    (stats.uordblks + stats.hblkhd) as u64
 }
 
 /// Answers every call at once with a changing ~1 KiB result, as fx's

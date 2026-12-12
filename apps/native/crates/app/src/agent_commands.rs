@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 /// Commands only the agent runs (a person has the same through a key, a
 /// toggle or a sheet): id, label, menu, and its arguments.
-pub const AGENT: [(&str, &str, &str, &str); 10] = [
+pub const AGENT: [(&str, &str, &str, &str); 14] = [
     ("transport.play", "Play", "Playback", ""),
     ("transport.pause", "Pause", "Playback", ""),
     (
@@ -60,6 +60,30 @@ pub const AGENT: [(&str, &str, &str, &str); 10] = [
         "Export the Selected Layer's Color Wheels as a CDL",
         "Color",
         "[path of a new .cc or .cdl]",
+    ),
+    (
+        "look.choose",
+        "Choose the Look (as the person, when they ask)",
+        "View",
+        "[key from pm.ui.read(\"themes\").themes, or \"powermove\"]",
+    ),
+    (
+        "extension.undo",
+        "Undo Extension Change",
+        "Extensions",
+        "",
+    ),
+    (
+        "extension.setEnabled",
+        "Turn an Extension Off or On",
+        "Extensions",
+        "[extension id, on]",
+    ),
+    (
+        "modToggle",
+        "Turn the Interface Mod Off or On (as Settings › Mods & Extensions)",
+        "Extensions",
+        "[\"mod.studio\", on]",
     ),
 ];
 
@@ -118,6 +142,9 @@ pub fn list(
                 .filter(|b| b.command == command && b.args == args)
                 .map(|b| pm_shell::menu::glyphs(&b.chord))
                 .collect();
+            // As the menus show them: in this mod's words.
+            let label = pm_shell::strings::apply(&label).into_owned();
+            let menu = pm_shell::strings::apply(&menu).into_owned();
             json!({"command": command, "args": args, "label": label, "menu": menu, "keys": keys,
                 "enabled": !disabled.contains(&command), "checked": checked.contains(&command)})
         })

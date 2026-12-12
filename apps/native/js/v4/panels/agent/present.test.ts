@@ -1,6 +1,10 @@
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
+import type { ReviewCut } from "./contract";
 import {
   activity,
+  cutGroups,
+  cutLabel,
+  cutSummary,
   breakable,
   durationLabel,
   entries,
@@ -8,13 +12,15 @@ import {
   markdown,
   presentError,
   modelDisplayName,
+  scriptFailure,
   slashCopy,
   workDuration,
+  workSummary,
   threadName,
   nestedThreads,
   threadPath,
 } from "./present";
-import { withRows } from "./fixtures";
+import { FAILED_SCRIPT, withRows } from "./fixtures";
 import type { Row } from "./contract";
 
 const step = (id: string, value: Row["value"], trace?: Row["trace"]): Row => ({
@@ -47,6 +53,11 @@ test("a provider's JSON error reads as words; the raw text stays as details", ()
   expect(presentError("401 Unauthorized").title).toBe(
     "Sign-in needs attention",
   );
+  const expired = presentError(
+    "Failed to authenticate: OAuth session expired and could not be refreshed",
+  );
+  expect(expired.title).toBe("Sign-in needs attention");
+  expect(expired.message).toStartWith("Try again.");
 });
 test("consecutive calls share one group; prose and questions break it", () => {
   const rows = activity([
@@ -87,11 +98,16 @@ test("consecutive calls share one group; prose and questions break it", () => {
   if (group.kind !== "tools") throw new Error("group");
   expect(group.label).toBe("2 tool calls");
   expect(group.status).toBe("partial");
-  expect(group.meta).toBe("1 failed · 2s");
-  expect(group.summary).toBe("Inspected the project and ran commands");
+  expect(group.meta).toBe("1 didn’t finish · 2s");
+  expect(group.summary).toBe("Inspected the project · ran 1 command");
   const edits = rows[3]!;
   if (edits.kind !== "tools") throw new Error("edits");
-  expect(edits.files).toEqual(["b.ts", "c.ts"]);
+  expect(edits.summary).toBe("Edited 2 files");
+  // Each row: the harness's verb in the tense of where it is, and its target.
+  expect(group.details.map((d) => [d.verb, d.target])).toEqual([
+    ["Inspected the project", ""],
+    ["Ran", "ls"],
+  ]);
 });
 test("a finished turn folds its work; the running turn stays open under its timer", () => {
   const trace = { id: "t", durationMs: 150_000, steering: false };
@@ -225,14 +241,18 @@ test("adjacent Markdown links retain distinct destinations", () => {
     { t: "One", a: true, href: "https://example.com/one" },
     { t: "Two", a: true, href: "https://example.com/two" },
   ]);
-  // CommonMark angle-bracketed paths with spaces render cleanly instead of raw markup.
+  // CommonMark angle-bracketed paths with spaces become clickable local links.
   expect(
     inline(
       "Exported [Do anything.mp3](</Users/chike/Library/Application Support/workspace/Do anything.mp3>) and verified it.",
     ),
   ).toEqual([
     { t: "Exported " },
-    { t: "Do anything.mp3", c: true },
+    {
+      t: "Do anything.mp3",
+      a: true,
+      href: "/Users/chike/Library/Application Support/workspace/Do anything.mp3",
+    },
     { t: " and verified it." },
   ]);
   expect(
@@ -240,6 +260,72 @@ test("adjacent Markdown links retain distinct destinations", () => {
   ).toEqual([
     { t: "See " },
     { t: "the guide", a: true, href: "https://example.com/my docs" },
+  ]);
+});
+
+test("inline and markdown resolve bare URLs, mailto, local paths, formatted labels, and reference links", () => {
+  expect(inline("Visit https://example.com/guide.")).toEqual([
+    { t: "Visit " },
+    { t: "https://example.com/guide", a: true, href: "https://example.com/guide" },
+    { t: "." },
+  ]);
+  expect(
+    inline("(see https://en.wikipedia.org/wiki/Rust_(programming_language))"),
+  ).toEqual([
+    { t: "(see " },
+    {
+      t: "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+      a: true,
+      href: "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+    },
+    { t: ")" },
+  ]);
+  expect(
+    inline("Email [Support](mailto:help@example.com) or <mailto:hi@example.com>"),
+  ).toEqual([
+    { t: "Email " },
+    { t: "Support", a: true, href: "mailto:help@example.com" },
+    { t: " or " },
+    { t: "hi@example.com", a: true, href: "mailto:hi@example.com" },
+  ]);
+  expect(
+    inline(
+      "Saved [clip.mp4](/Users/chike/Library/Application Support/clip.mp4) and [notes](~/Powermove/notes.md:12)",
+    ),
+  ).toEqual([
+    { t: "Saved " },
+    {
+      t: "clip.mp4",
+      a: true,
+      href: "/Users/chike/Library/Application Support/clip.mp4",
+    },
+    { t: " and " },
+    { t: "notes", a: true, href: "~/Powermove/notes.md:12" },
+  ]);
+  expect(inline("[`main.rs`](file:///Users/chike/main.rs#L10)")).toEqual([
+    { t: "main.rs", c: true, a: true, href: "file:///Users/chike/main.rs#L10" },
+  ]);
+  expect(inline("[**Docs**](https://example.com)")).toEqual([
+    { t: "Docs", b: true, a: true, href: "https://example.com" },
+  ]);
+  // Unsafe schemes and relative paths stay inert.
+  expect(inline("[x](javascript:alert(1)) [y](powermove://run)")).toEqual([
+    { t: "x", c: true },
+    { t: " " },
+    { t: "y", c: true },
+  ]);
+  // Reference-style links.
+  expect(
+    markdown("Read the [guide][g] now.\n\n[g]: https://example.com/guide"),
+  ).toEqual([
+    {
+      kind: "p",
+      runs: [
+        { t: "Read the " },
+        { t: "guide", a: true, href: "https://example.com/guide" },
+        { t: " now." },
+      ],
+    },
   ]);
 });
 
@@ -274,4 +360,312 @@ test("model ids read as names, never with a pm/ or provider prefix", () => {
   expect(modelDisplayName("llama3")).toBe("llama3");
   const error = presentError("model pm/anthropic/claude-opus-5-5 is not available on your plan");
   expect(error.message.includes("pm/")).toBe(false);
+});
+test("a stopped turn folds whole behind “Stopped after”", () => {
+  const trace = { id: "t", durationMs: 8_000, steering: false, stopped: true };
+  const rows = [
+    step("history:u", { role: "user", text: "Go" }),
+    step("history:t/step-0:c", { kind: "tool", toolName: "bash", label: "Run", detail: "ls", status: "done" }, trace),
+  ];
+  const list = entries(withRows(rows).snapshot);
+  expect(list.map((e) => e.kind)).toEqual(["message", "work"]);
+  const work = list[1]!;
+  if (work.kind !== "work") throw new Error("work");
+  expect(work.label).toBe("Stopped after 8s");
+  expect(work.summary).toBe("Ran 1 command");
+  // An error after it (a later send that failed) doesn't unsay the stop.
+  const after = entries(
+    withRows([...rows, step("history:e", { role: "assistant", error: true, text: "Overloaded" })]).snapshot,
+  );
+  expect(after.find((e) => e.kind === "work")).toMatchObject({ label: "Stopped after 8s" });
+});
+test("folded, a turn keeps the person's steers in view, in order", () => {
+  const trace = (id: string) => ({ id, durationMs: 9_000, steering: id !== "t3" });
+  const rows = [
+    step("history:u", { role: "user", text: "Go" }),
+    step("history:t1/step-0:c", { kind: "tool", toolName: "bash", label: "Run", detail: "ls", status: "done" }, trace("t1")),
+    step("history:s1", { role: "user", text: "Keep the logo still", steering: true }),
+    step("history:t2/step-0:c", { kind: "tool", toolName: "bash", label: "Run", detail: "rg", status: "done" }, trace("t2")),
+    step("history:s2", { role: "user", text: "Then export a draft", steering: true }),
+    step("history:t3/step-0:c", { kind: "tool", toolName: "bash", label: "Run", detail: "bun test", status: "done" }, trace("t3")),
+    step("history:t3/step-1:a", { kind: "text", text: "Done." }, trace("t3")),
+  ];
+  const list = entries(withRows(rows).snapshot);
+  const work = list.find((e) => e.kind === "work");
+  if (work?.kind !== "work") throw new Error("work");
+  expect(work.said.map((m) => m.value.text)).toEqual(["Keep the logo still", "Then export a draft"]);
+  expect(work.summary).toBe("Ran 3 commands");
+});
+
+test("composition edits read as layers and the composition, never files (PM-763)", () => {
+  const tool = (toolName: string, output?: unknown, detail = "") => ({
+    kind: "tool",
+    toolName,
+    label: "Edit",
+    detail,
+    status: "done",
+    ...(output === undefined ? {} : { output: JSON.stringify(output) }),
+  });
+  // An Aero turn: its calls are relabeled as the Powermove tools they ran.
+  expect(
+    workSummary([
+      tool("apply_commands", { changedLayerIds: ["a", "b"], newIds: [] }),
+      tool("apply_commands", { changedLayerIds: ["b"], newIds: ["c"] }),
+      tool("transcribe_media"),
+      tool("export_video"),
+    ]),
+  ).toBe("Edited 3 layers · transcribed speech · exported a video");
+  expect(workSummary([tool("mcp__powermove__apply_commands", "not json")])).toBe(
+    "Edited the composition",
+  );
+  expect(workSummary([tool("apply_commands", { changedLayerIds: ["a"], newIds: [] })])).toBe(
+    "Edited 1 layer",
+  );
+  // A harness's file edit is still a file edit.
+  expect(workSummary([tool("Edit", undefined, "src/a.ts")])).toBe("Edited 1 file");
+});
+
+test("Aero's ops read as a person would say them, failed or not (w187)", () => {
+  // As the Aero host traces them: the op's name, its generic label, and the
+  // label the host words itself where the name can't (the previewed effect).
+  const tool = (toolName: string, label: string, status = "done") => ({
+    kind: "tool",
+    toolName,
+    label,
+    status,
+  });
+  const rows = activity([
+    step("c1", tool("render_effect_lab", "Previewed the Color Wheels effect", "error")),
+    step("c2", tool("read_docs", "Read docs")),
+    step("c3", tool("get_timeline", "Get timeline")),
+    step("c4", tool("apply_commands", "Apply commands")),
+    step("c5", tool("list_extensions", "List extensions")),
+    step("c6", tool("list_effects", "List effects")),
+    step("c7", tool("read_extension_files", "Read extension files")),
+  ]);
+  const group = rows[0]!;
+  if (group.kind !== "tools") throw new Error("group");
+  expect(group.details.map((d) => d.verb)).toEqual([
+    "Previewed the Color Wheels effect",
+    "Read the docs",
+    "Read the timeline",
+    "Edited the composition",
+    "Listed extensions",
+    "Listed effects",
+    "Read extension files",
+  ]);
+  expect(group.summary).toBe(
+    "Previewed an effect · read the docs · read the timeline · edited the composition · listed extensions · listed effects · read extension files",
+  );
+  // A lone failed preview never reads as generated images.
+  expect(workSummary([tool("render_effect_lab", "Render effect lab", "error")])).toBe(
+    "Previewed an effect · 1 didn’t finish",
+  );
+});
+
+test("recovered tool retries stay out of failure counts and run_script hides raw code", () => {
+  const failReply = JSON.stringify({
+    calls: "get_timeline",
+    changed: false,
+    error: 'Line 3: Error: No layer "Lcedyvwx" in this composition.',
+    failedCall: {
+      label: "Read timeline",
+      op: "get_timeline",
+      argsShape: { limit: 500, offset: 0 },
+    },
+    ok: false,
+    trace: [
+      { label: "Read timeline", op: "get_timeline", durationMs: 3, ok: true },
+    ],
+    typeCheckMs: 17,
+  });
+  const okReply = JSON.stringify({
+    ok: true,
+    changed: true,
+    undo: "One Undo step: Agent · Raise captions.",
+    trace: [
+      { label: "Read timeline", op: "get_timeline", durationMs: 3, ok: true },
+      { label: "Apply commands", op: "apply_commands", durationMs: 18, ok: true },
+    ],
+  });
+  const rows = activity([
+    step("s1", {
+      kind: "tool",
+      toolName: "mcp__powermove__run_script",
+      label: "Run script",
+      detail: "Raise captions",
+      output: failReply,
+      status: "error",
+      startedAt: 0,
+      endedAt: 1000,
+    }),
+    step("s2", {
+      kind: "tool",
+      toolName: "mcp__powermove__run_script",
+      label: "Run script",
+      detail: "const ls = await pm.compositions.list();",
+      output: failReply,
+      status: "error",
+      startedAt: 1000,
+      endedAt: 2000,
+    }),
+    step("s3", {
+      kind: "tool",
+      toolName: "mcp__powermove__run_script",
+      label: "Run script",
+      detail: "const ls = await pm.compositions.list();",
+      output: okReply,
+      status: "done",
+      startedAt: 2000,
+      endedAt: 3000,
+    }),
+  ]);
+  const group = rows[0]!;
+  if (group.kind !== "tools") throw new Error("group");
+  expect(group.status).toBe("done");
+  expect(group.failedCount).toBe(0);
+  expect(group.meta).toBe("3s");
+  expect(group.title).toBe("Raise captions");
+  expect(group.summary).toBe("Edited the composition");
+  expect(group.details.map((d) => d.family)).toEqual(["panel", "panel", "panel"]);
+  expect(group.details.map((d) => d.recovered ?? false)).toEqual([true, true, false]);
+  expect(group.details[1]!.target).toBe("");
+  expect(group.details[1]!.call).toBe("");
+  expect(group.details[2]!.verb).toBe("Raise captions");
+  expect(group.details[2]!.target).toBe("2 steps");
+  expect(group.details[2]!.trace).toEqual({
+    changed: true,
+    undo: "Raise captions",
+    steps: [
+      { label: "Read timeline", op: "get_timeline", durationMs: 3, ok: true },
+      { label: "Apply commands", op: "apply_commands", durationMs: 18, ok: true },
+    ],
+  });
+  expect(group.tooltip).toContain("Retried · Raise captions");
+});
+
+test("a failed script reads as its error, the failing call and its argument shape", () => {
+  const plain = {
+    error: "Supply assetId or layerId.",
+    line: "Line 3",
+    call: "Sample source frames",
+    op: "sample_media_frames",
+    args: '{"times":[10,90,180,300],"quality":"small"}',
+    calls: 2,
+  };
+  expect(scriptFailure(FAILED_SCRIPT)).toEqual(plain);
+  // The same reply from Claude Code (an MCP content list) or after a
+  // harness's prefix.
+  expect(scriptFailure(JSON.stringify([{ type: "text", text: FAILED_SCRIPT }]))).toEqual(plain);
+  expect(scriptFailure(`Error: ${FAILED_SCRIPT}`)).toEqual(plain);
+  // A throw in the script itself has no failing call: only its words.
+  const threw = JSON.stringify({ ok: false, trace: [], error: "Line 2: Error: pm.look.source(of): expected { asset: MediaId } or { clip: LayerId }, got { id: string }.", calls: "none" });
+  expect(scriptFailure(threw)).toEqual({ error: "pm.look.source(of): expected { asset: MediaId } or { clip: LayerId }, got { id: string }.", line: "Line 2", call: "", op: "", args: "", calls: 0 });
+  // Anything else is not a failed script.
+  expect(scriptFailure('{"ok":true,"trace":[]}')).toBeUndefined();
+  expect(scriptFailure("Permission denied")).toBeUndefined();
+  expect(scriptFailure('{"error":"x"}')).toBeUndefined();
+});
+
+test("calls a turn left unfinished (continued, no endedAt) never read as failed or as a negative time", () => {
+  const rows = activity([
+    step("s1", { kind: "tool", toolName: "mcp__powermove__run_script", label: "Run script", status: "done", startedAt: 1000, endedAt: 1400 }),
+    step("r1", { kind: "tool", toolName: "mcp__powermove__render_frames", label: "Render frames", detail: "Cwc6zcaq", status: "continued", startedAt: 5000 }),
+    step("s2", { kind: "tool", toolName: "mcp__powermove__run_script", label: "Run script", status: "continued", startedAt: 9000 }),
+  ]);
+  const group = rows[0]!;
+  if (group.kind !== "tools") throw new Error("group");
+  expect(group.status).toBe("done");
+  expect(group.failedCount).toBe(0);
+  expect(group.meta).not.toContain("failed");
+  expect(group.meta).not.toContain("-");
+  expect(group.tooltip).not.toContain("Failed");
+  const continued = group.details.filter((d) => d.status === "continued");
+  expect(continued).toHaveLength(2);
+  for (const d of continued) {
+    expect(d.span).toBe("");
+    expect(d.failure).toBeUndefined();
+  }
+  // Out of order clocks never make a negative time either.
+  const skewed = activity([step("x", { kind: "tool", toolName: "bash", label: "Run", status: "done", startedAt: 5000, endedAt: 1000 })])[0]!;
+  if (skewed.kind !== "tools") throw new Error("skewed");
+  expect(skewed.details[0]!.span).toBe("");
+  expect(skewed.meta).toBe("");
+});
+
+describe("Review Cuts groups", () => {
+  const cut = (id: string, kind: ReviewCut["kind"], time: number, length: number, extra: Partial<ReviewCut> = {}): ReviewCut => ({
+    id, kind, time, length, reason: "", words: "", check: null, layerId: "v", ...extra,
+  });
+  test("checks come first; the rest group by kind with what they removed", () => {
+    const { needs, safe } = cutGroups([
+      cut("c3", "pause", 9, 1.24),
+      cut("c1", "pause", 2, 0.8),
+      cut("c2", "retake", 5, 1.5, { check: "unsure", words: "we went" }),
+      cut("c4", "filler", 7, 0.3, { words: "um" }),
+      cut("c5", "filler", 8, 0.25, { words: "uh" }),
+    ]);
+    expect(needs.map((c) => c.id)).toEqual(["c2"]);
+    expect(safe.map((g) => [g.kind, g.cuts.map((c) => c.id), g.summary])).toEqual([
+      ["pause", ["c1", "c3"], "Removed 2 pauses · 2.0 s"],
+      ["filler", ["c4", "c5"], "Removed 2 fillers · 0.6 s"],
+    ]);
+  });
+  test("a cut reads as its words, or its kind and length", () => {
+    expect(cutLabel(cut("a", "filler", 0, 0.3, { words: "um" }))).toBe("“um”");
+    expect(cutLabel(cut("b", "pause", 0, 1.26))).toBe("Pause · 1.3 s");
+    expect(cutSummary("retake", [cut("c", "retake", 0, 1)])).toBe("Removed 1 restart · 1.0 s");
+  });
+});
+
+describe("markdown images", () => {
+  test("parses local image paths with unescaped macOS spaces into image blocks", () => {
+    const blocks = markdown(
+      "Before\n\n![Resolve-style editor](/Users/chike/Library/Application Support/com.powermove.native.preview/claude-runtime/tool-results/mcp-powermove-blob-1796348952884-zulpps.png)\n\nAfter",
+    );
+    expect(blocks).toEqual([
+      { kind: "p", runs: [{ t: "Before" }] },
+      {
+        kind: "image",
+        alt: "Resolve-style editor",
+        path: "/Users/chike/Library/Application Support/com.powermove.native.preview/claude-runtime/tool-results/mcp-powermove-blob-1796348952884-zulpps.png",
+        remote: false,
+      },
+      { kind: "p", runs: [{ t: "After" }] },
+    ]);
+  });
+
+  test("handles file:// URLs, angle brackets, balanced parens, and remote images", () => {
+    const blocks = markdown(
+      "![Frame 1](file:///Users/chike/Application%20Support/shot%20(1).png)\n\n![Remote](https://example.test/a.png \"cap\")",
+    );
+    expect(blocks).toEqual([
+      {
+        kind: "image",
+        alt: "Frame 1",
+        path: "/Users/chike/Application Support/shot (1).png",
+        remote: false,
+      },
+      {
+        kind: "image",
+        alt: "Remote",
+        path: "https://example.test/a.png",
+        remote: true,
+      },
+    ]);
+  });
+
+  test("inline strips raw markdown image syntax inside list items", () => {
+    const blocks = markdown(
+      "- ![Resolve shot](/Users/chike/Library/Application Support/shot.png)",
+    );
+    expect(blocks).toEqual([
+      {
+        kind: "li",
+        marker: "•",
+        depth: 0,
+        runs: [{ t: "Resolve shot", c: true }],
+      },
+    ]);
+  });
 });

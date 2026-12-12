@@ -49,6 +49,7 @@ pub struct TextField {
     contract_events_rx: async_channel::Receiver<crate::text_input::TextEvent>,
 }
 impl EventEmitter<TextEvent> for TextField {}
+pub use crate::text_input::{unit_gap, with_unit};
 /// Whether `window` can host a native field (an AppKit window, not a
 /// headless test window).
 pub fn available(window: &Window) -> bool {
@@ -427,6 +428,16 @@ impl TextField {
         self.await_keyboard();
         cx.notify();
     }
+    /// Focused with the caret after its text, so typing carries it on.
+    pub fn begin_editing_at_end(&mut self, cx: &mut Context<Self>) {
+        if !self.slot.has_keyboard() {
+            self.slot.begin_editing();
+        }
+        let end = self.slot.value().encode_utf16().count();
+        self.slot.set_selection(end, end);
+        self.await_keyboard();
+        cx.notify();
+    }
     /// Where the first line's text starts in the field.
     fn text_origin(&self) -> (f32, f32) {
         if self.kind == TextKind::Composer {
@@ -756,7 +767,7 @@ impl Render for TextField {
                     .children(self.unit.clone().map(|unit| {
                         div()
                             .flex_none()
-                            .ml(px(self.tokens.space.hair))
+                            .ml(px(unit_gap(&unit, self.tokens.space.hair)))
                             .text_color(rgb(self.tokens.colors.muted))
                             .child(unit)
                     }))

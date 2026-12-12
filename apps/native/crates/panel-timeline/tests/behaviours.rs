@@ -4,7 +4,7 @@ use pm_kernel::{
     OpenSource, Origin, PropertyCommand, Reply, Request, SelectionCall, WriteBody,
 };
 use pm_model::{Value, json::parse};
-use pm_panel_timeline::snap::{Anchor, DirectionalSnap, Edge, Target};
+use pm_panel_timeline::snap::{Anchor, DirectionalSnap, Edge, Lock, Target};
 use pm_panel_timeline::*;
 use std::{
     future::Future,
@@ -732,6 +732,8 @@ fn marker_menu_resolves_id_after_reordering() {
 #[test]
 fn marker_drag_moves_clamps_snaps_and_supports_undo_and_cancel() {
     let (_a, mut c) = client();
+    // Snapping off: Shift turns it on for the moment.
+    c.model.track_snap_disabled = true;
     let marker_time = |c: &TimelineClient| {
         c.model
             .index
@@ -1866,6 +1868,7 @@ fn track_layout_matches_forty_tag_generated_group_audio_caption_and_overlap_case
 }
 #[test]
 fn crossing_latch_matches_960_tag_samples_including_reversals_and_modifier_changes() {
+    let recaught = &mut 0;
     for case in oracle().get("snapping").unwrap().as_array().unwrap() {
         let anchors: Vec<_> = case
             .get("anchors")
@@ -1891,14 +1894,39 @@ fn crossing_latch_matches_960_tag_samples_including_reversals_and_modifier_chang
             })
             .collect();
         let mut snap = DirectionalSnap::default();
+        // The catch last let go of: the one departure from v1 is catching it
+        // again when the hand comes back toward it within range.
+        let mut let_go: Option<(usize, f64)> = None;
         for step in case.get("steps").unwrap().as_array().unwrap() {
-            let delta = snap.resolve(
-                &anchors,
-                n(step, "raw"),
-                &targets,
-                0.15,
-                step.get("enabled").unwrap().as_bool().unwrap(),
-            );
+            let held = snap.lock;
+            let enabled = step.get("enabled").unwrap().as_bool().unwrap();
+            let delta = snap.resolve(&anchors, n(step, "raw"), &targets, 0.15, enabled);
+            if let Some(l) = held
+                && snap.lock != Some(l)
+            {
+                let_go = Some((l.anchor, l.target));
+            }
+            if !enabled {
+                let_go = None;
+            }
+            if let Some(lock) = snap.lock
+                && held.is_none_or(|h| h.direction != lock.direction)
+                && (delta - n(step, "delta")).abs() > 1e-9
+            {
+                assert_eq!(let_go, Some((lock.anchor, lock.target)), "only a re-catch departs from v1");
+                assert!((delta - (lock.target - anchors[lock.anchor].time)).abs() < 1e-9);
+                *recaught += 1;
+                // Follow v1 from here.
+                snap.lock = match step.get("lock").unwrap() {
+                    Value::Null => None,
+                    want => Some(Lock {
+                        anchor: n(want, "anchor") as usize,
+                        target: n(want, "target"),
+                        direction: n(want, "direction") as i8,
+                    }),
+                };
+                continue;
+            }
             assert!((delta - n(step, "delta")).abs() < 1e-9);
             match step.get("lock").unwrap() {
                 Value::Null => assert!(snap.lock.is_none()),
@@ -1911,6 +1939,36 @@ fn crossing_latch_matches_960_tag_samples_including_reversals_and_modifier_chang
             }
         }
     }
+    // Overshoots that come back are in the samples, and caught again.
+    assert!(*recaught > 0);
+}
+#[test]
+fn an_overshoot_coming_back_catches_the_target_again_once() {
+    let mut s = DirectionalSnap::default();
+    let a = [Anchor {
+        time: 1.,
+        edge: None,
+    }];
+    let start = [Target::at(0.)];
+    // Dragging left: 0:00 is crossed and caught.
+    assert_eq!(s.resolve(&a, -0.95, &start, 0.1, true), -0.95);
+    assert_eq!(s.resolve(&a, -1.05, &start, 0.1, true), -1.);
+    // The hand overshoots past the range: let go.
+    assert_eq!(s.resolve(&a, -1.3, &start, 0.1, true), -1.3);
+    // Coming back, still short of 0:00 but within range: caught again.
+    assert_eq!(s.resolve(&a, -1.08, &start, 0.1, true), -1.);
+    let caught = s.lock;
+    assert!(caught.is_some_and(|l| l.direction == 1));
+    // Holding on the way back is the same catch (one haptic).
+    assert_eq!(s.resolve(&a, -1.04, &start, 0.1, true), -1.);
+    assert_eq!(s.lock, caught);
+    // Turning away lets go, as a directional catch does; turning back
+    // toward it within range catches it again.
+    assert_eq!(s.resolve(&a, -1.06, &start, 0.1, true), -1.06);
+    assert_eq!(s.resolve(&a, -1.02, &start, 0.1, true), -1.);
+    // Snapping off forgets it.
+    assert_eq!(s.resolve(&a, -1.3, &start, 0.1, false), -1.3);
+    assert_eq!(s.resolve(&a, -1.05, &start, 0.1, true), -1.05);
 }
 #[test]
 fn snap_does_not_attract_nearby_edges_before_crossing() {
@@ -3574,6 +3632,7 @@ fn group_strip_uses_its_trimmed_edge_for_hit_testing_in_both_modes() {
 #[test]
 fn empty_group_trim_snaps_and_updates_the_strip() {
     let (_a, mut c) = client_with(group_trim_fixture());
+    c.model.track_snap_disabled = true;
     block_on(c.begin_drag(DragKind::TrimOut {
         ids: strings(&["empty"]),
     }))
@@ -3767,7 +3826,9 @@ fn electron_snap_gesture_target_matrix_at_multiple_zooms() {
     // A short moving clip avoids equal-distance ties between its two ends
     // and separate landmarks. Outside samples clear both anchors and the
     // exclusive out-edge target one frame beyond the playhead.
-    let m = model(parse(r#"{"id":"P","compId":"C","fps":30,"dur":20,"work":[6,18],"markers":[{"id":"m","t":12}],"layers":[{"id":"a","type":"shape","from":2,"dur":0.25,"p":{"opacity":{"v":0,"kf":[{"i":"k","t":0,"v":0}]}}},{"id":"b","type":"shape","from":8,"dur":2,"on":false,"collapsed":true,"p":{"opacity":{"v":0,"kf":[{"i":"other","t":1,"v":0}]}}}]}"#).unwrap());
+    let mut m = model(parse(r#"{"id":"P","compId":"C","fps":30,"dur":20,"work":[6,18],"markers":[{"id":"m","t":12}],"layers":[{"id":"a","type":"shape","from":2,"dur":0.25,"p":{"opacity":{"v":0,"kf":[{"i":"k","t":0,"v":0}]}}},{"id":"b","type":"shape","from":8,"dur":2,"on":false,"collapsed":true,"p":{"opacity":{"v":0,"kf":[{"i":"other","t":1,"v":0}]}}}]}"#).unwrap());
+    // Snapping off: Shift turns it on for clips as it does for keys.
+    m.track_snap_disabled = true;
     for pps in [40., 100., 400.] {
         for kind in [
             DragKind::Layers {
@@ -3980,6 +4041,7 @@ fn electron_scrub_has_no_attraction_before_crossing_or_beyond_pixel_radius() {
 #[test]
 fn electron_trim_guide_clears_when_legal_bounds_prevent_alignment() {
     let (_actor, mut client) = client();
+    client.model.track_snap_disabled = true;
     block_on(client.begin_drag(DragKind::TrimIn {
         ids: strings(&["a"]),
     }))
@@ -5911,4 +5973,323 @@ fn standalone_camera_point_of_interest_keyframes_show_in_timeline() {
     assert!(props.contains(&"camera.targetX"), "rows={props:?}");
     assert!(props.contains(&"camera.targetY"), "rows={props:?}");
     assert!(props.contains(&"camera.targetZ"), "rows={props:?}");
+}
+
+#[test]
+fn tracks_vertical_drag_moves_clips_between_lanes_and_creates_new_track_with_single_undo() {
+    let (_actor, mut c) = client_with(
+        parse(
+            r##"{
+        "id":"P","compId":"C","w":1920,"h":1080,"fps":30,"dur":10,"comps":{},"assets":{},
+        "layers":[
+            {"id":"v1a","name":"Clip A","type":"solid","from":0,"dur":3,"track":0,"on":true,"d":{"color":"#ff0000","w":100,"h":100},"p":{}},
+            {"id":"v1b","name":"Clip B","type":"solid","from":3,"dur":3,"track":0,"on":true,"d":{"color":"#00ff00","w":100,"h":100},"p":{}},
+            {"id":"a1","name":"Music","type":"audio","from":0,"dur":6,"track":0,"on":true,"d":{"asset":"aud"},"p":{}}
+        ]
+    }"##,
+        )
+        .unwrap(),
+    );
+    c.model.mode = TimelineMode::Tracks;
+
+    // 1. Drag Clip B up onto new track V2 (lane 1) and shift +1s horizontally.
+    block_on(c.begin_drag(DragKind::Layers {
+        ids: strings(&["v1b"]),
+    }))
+    .unwrap();
+    block_on(c.drag(DragSample {
+        time_delta: 1.,
+        lane_delta: tracks::LaneDelta {
+            video: 1,
+            ..Default::default()
+        },
+        ..sample(0.)
+    }))
+    .unwrap();
+    c.sync().unwrap();
+    assert_eq!(c.model.index.layer("v1b").unwrap().preferred_track, 1);
+    assert!((c.model.index.layer("v1b").unwrap().from - 4.).abs() < 1e-6);
+    assert_eq!(c.model.track_layout().video, 2, "V2 created live mid-drag");
+    // Cancel restores original track and time.
+    block_on(c.finish_drag(false)).unwrap();
+    c.sync().unwrap();
+    assert_eq!(c.model.index.layer("v1b").unwrap().preferred_track, 0);
+    assert!((c.model.index.layer("v1b").unwrap().from - 3.).abs() < 1e-6);
+
+    // 2. Commit the drag in one undo step, then undo cleanly.
+    block_on(c.begin_drag(DragKind::Layers {
+        ids: strings(&["v1b"]),
+    }))
+    .unwrap();
+    block_on(c.drag(DragSample {
+        time_delta: -2.,
+        lane_delta: tracks::LaneDelta {
+            video: 1,
+            ..Default::default()
+        },
+        ..sample(0.)
+    }))
+    .unwrap();
+    block_on(c.finish_drag(true)).unwrap();
+    c.sync().unwrap();
+    assert_eq!(c.model.index.layer("v1b").unwrap().preferred_track, 1);
+    assert!((c.model.index.layer("v1b").unwrap().from - 1.).abs() < 1e-6);
+    // Clip B moved to V2 above Clip A on V1, so it must render above A in the stack.
+    let order: Vec<&str> = c
+        .model
+        .index
+        .layers
+        .iter()
+        .map(|l| l.id.as_str())
+        .collect();
+    assert!(
+        order.iter().position(|id| *id == "v1b") < order.iter().position(|id| *id == "v1a"),
+        "higher video track composites above lower track: {order:?}"
+    );
+    assert_eq!(c.kernel.published("P").unwrap().history.entries, 1);
+    undo(&mut c);
+    assert_eq!(c.model.index.layer("v1b").unwrap().preferred_track, 0);
+    assert!((c.model.index.layer("v1b").unwrap().from - 3.).abs() < 1e-6);
+
+    // 3. Option-drag duplicate onto V2 puts the copy on V2 while keeping original on V1.
+    block_on(c.begin_drag(DragKind::DuplicateLayers {
+        ids: strings(&["v1a"]),
+        new_ids: strings(&["v1a_copy"]),
+    }))
+    .unwrap();
+    block_on(c.drag(DragSample {
+        time_delta: 0.5,
+        lane_delta: tracks::LaneDelta {
+            video: 1,
+            ..Default::default()
+        },
+        ..sample(0.)
+    }))
+    .unwrap();
+    block_on(c.finish_drag(true)).unwrap();
+    c.sync().unwrap();
+    assert_eq!(c.model.index.layer("v1a").unwrap().preferred_track, 0);
+    assert_eq!(c.model.index.layer("v1a_copy").unwrap().preferred_track, 1);
+}
+
+#[test]
+fn tracks_header_audio_mute_solo_select_and_delete_work() {
+    let (_actor, mut c) = client_with(
+        parse(
+            r##"{
+        "id":"P","compId":"C","w":1920,"h":1080,"fps":30,"dur":10,"comps":{},"assets":{},
+        "layers":[
+            {"id":"v2","name":"V2 Clip","type":"solid","from":0,"dur":3,"track":1,"on":true,"d":{"color":"#00ff00","w":100,"h":100},"p":{}},
+            {"id":"v1","name":"V1 Clip","type":"solid","from":0,"dur":3,"track":0,"on":true,"d":{"color":"#ff0000","w":100,"h":100},"p":{}},
+            {"id":"a1","name":"Audio 1","type":"audio","from":0,"dur":5,"track":0,"on":true,"d":{"asset":"aud"},"p":{}}
+        ]
+    }"##,
+        )
+        .unwrap(),
+    );
+    c.model.mode = TimelineMode::Tracks;
+
+    // Audio track mute via "mute" switch name (matches panel.tsx intent).
+    // Pure audio layers silence via `on` (`visible`) rather than `d.audioMuted`.
+    let mute = c.model.track_switch(tracks::Area::Audio, 0, "mute", 0.).unwrap();
+    run(&mut c, mute);
+    assert!(!c.model.index.layer("a1").unwrap().visible);
+    let unmute = c.model.track_switch(tracks::Area::Audio, 0, "mute", 0.).unwrap();
+    run(&mut c, unmute);
+    assert!(c.model.index.layer("a1").unwrap().visible);
+
+    // Track solo on audio and video tracks.
+    let solo = c.model.track_switch(tracks::Area::Audio, 0, "solo", 0.).unwrap();
+    run(&mut c, solo);
+    assert!(c.model.index.layer("a1").unwrap().solo);
+    let unsolo = c.model.track_switch(tracks::Area::Audio, 0, "solo", 0.).unwrap();
+    run(&mut c, unsolo);
+    assert!(!c.model.index.layer("a1").unwrap().solo);
+
+    // Track header selection: plain click replaces, Shift adds/toggles.
+    let pick_v1 = c.model.track_select(tracks::Area::Video, 0, Modifiers::default());
+    run(&mut c, pick_v1);
+    assert_eq!(c.model.selection.layers(), &["v1"]);
+    let add_v2 = c.model.track_select(
+        tracks::Area::Video,
+        1,
+        Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+    );
+    run(&mut c, add_v2);
+    assert_eq!(c.model.selection.layers(), &["v1", "v2"]);
+    let toggle_v2 = c.model.track_select(
+        tracks::Area::Video,
+        1,
+        Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+    );
+    run(&mut c, toggle_v2);
+    assert_eq!(c.model.selection.layers(), &["v1"]);
+
+    // Delete all clips on V1 leaves V2 intact (with V1 now empty) and empty switch is a clean no-op.
+    let del = c.model.delete_track_clips(tracks::Area::Video, 0, 0.).unwrap();
+    run(&mut c, del);
+    assert!(c.model.index.layer("v1").is_none());
+    assert!(c.model.index.layer("v2").is_some());
+    let empty_noop = c.model.track_switch(tracks::Area::Video, 0, "visibility", 0.).unwrap();
+    assert!(empty_noop.calls.is_empty());
+}
+
+#[test]
+fn tracks_close_gap_split_without_selection_and_option_arrow_track_nudges() {
+    let (_actor, mut c) = client_with(
+        parse(
+            r##"{
+        "id":"P","compId":"C","w":1920,"h":1080,"fps":30,"dur":12,"comps":{},"assets":{},
+        "layers":[
+            {"id":"top","name":"Overlay","type":"solid","from":1,"dur":6,"track":1,"on":true,"d":{"color":"#0000ff","w":100,"h":100},"p":{}},
+            {"id":"a","name":"A","type":"solid","from":0,"dur":2,"track":0,"on":true,"d":{"color":"#ff0000","w":100,"h":100},"p":{}},
+            {"id":"b","name":"B","type":"solid","from":5,"dur":3,"track":0,"on":true,"d":{"color":"#00ff00","w":100,"h":100},"p":{}},
+            {"id":"aud","name":"Music","type":"audio","from":0,"dur":8,"track":0,"on":true,"d":{"asset":"aud"},"p":{}}
+        ]
+    }"##,
+        )
+        .unwrap(),
+    );
+    c.model.mode = TimelineMode::Tracks;
+
+    // 1. Gap between clip A (0..2) and clip B (5..8) on V1.
+    assert_eq!(c.model.track_gap(tracks::Area::Video, 0, 3.5), Some((2., 5.)));
+    assert_eq!(c.model.track_gap(tracks::Area::Video, 0, 1.0), None);
+    let close = c.model.ripple_delete_gap(tracks::Area::Video, 0, 3.5).unwrap();
+    run(&mut c, close);
+    assert!((c.model.index.layer("b").unwrap().from - 2.).abs() < 1e-6);
+    assert_eq!(c.model.index.layer("top").unwrap().preferred_track, 1, "V2 stays on V2");
+
+    // 2. Split at playhead with NO selection in Tracks mode splits every unlocked clip under playhead
+    //    and keeps every half on its own track.
+    select(&mut c, &[]);
+    let split = c
+        .model
+        .command("split", 3., None, false, 0, &PropertyFacts::default())
+        .unwrap();
+    run(&mut c, split);
+    assert!(c.model.index.layers.len() > 4, "clips under playhead were split");
+    assert!(
+        c.model
+            .index
+            .layers
+            .iter()
+            .filter(|l| l.name.to_string_lossy() == "Overlay")
+            .all(|l| l.preferred_track == 1),
+        "both halves of V2 clip stay on V2"
+    );
+
+    // 3. Visual Option+Up / Option+Down moves Video up to V2 and Audio down to A2.
+    select(&mut c, &["a"]);
+    let up = c
+        .model
+        .command("timeline.moveTrackUp", 0., None, false, 0, &PropertyFacts::default())
+        .unwrap();
+    run(&mut c, up);
+    assert_eq!(c.model.index.layer("a").unwrap().preferred_track, 1, "Video V1 -> V2 on Option+Up");
+
+    select(&mut c, &["aud"]);
+    let down = c
+        .model
+        .command("timeline.moveTrackDown", 0., None, false, 0, &PropertyFacts::default())
+        .unwrap();
+    run(&mut c, down);
+    assert_eq!(c.model.index.layer("aud").unwrap().preferred_track, 1, "Audio A1 -> A2 on Option+Down");
+    let up_audio = c
+        .model
+        .command("timeline.moveTrackUp", 0., None, false, 0, &PropertyFacts::default())
+        .unwrap();
+    run(&mut c, up_audio);
+    assert_eq!(c.model.index.layer("aud").unwrap().preferred_track, 0, "Audio A2 -> A1 on Option+Up");
+}
+
+/// w266: a clip dragged towards 0:00 in Layers mode lands on 0:00 exactly
+/// without a modifier; Shift lets it go past (After Effects lets a layer
+/// start before the composition), and so does snapping turned off.
+#[test]
+fn layers_mode_clip_drag_snaps_to_the_start_by_default() {
+    const START: &str = r#"{"id":"P","compId":"C","w":200,"h":100,"fps":30,"dur":10,"work":[0,10],"comps":{},"assets":{},"markers":[],"layers":[
+{"id":"x","type":"shape","from":0.5,"dur":2,"on":true,"p":{}},
+{"id":"y","type":"shape","from":6,"dur":2,"on":true,"p":{}}]}"#;
+    let gesture = |shift: bool, snapping_off: bool| {
+        let (_a, mut c) = client_with(parse(START).unwrap());
+        assert_eq!(c.model.mode, TimelineMode::Layers);
+        if snapping_off {
+            command(&mut c, "timeline.toggleSnapping", 0.);
+        }
+        block_on(c.begin_drag(DragKind::Layers {
+            ids: strings(&["x"]),
+        }))
+        .unwrap();
+        for delta in [-0.2, -0.45, -0.52] {
+            block_on(c.drag(DragSample {
+                modifiers: Modifiers {
+                    shift,
+                    ..mods()
+                },
+                acquire_tolerance: 0.1,
+                release_tolerance: 0.1,
+                ..sample(delta)
+            }))
+            .unwrap();
+        }
+        let caught = c.active_drag().unwrap().snap_target();
+        block_on(c.finish_drag(true)).unwrap();
+        (caught, c.model.index.layer("x").unwrap().from)
+    };
+    assert_eq!(gesture(false, false), (Some(0.), 0.));
+    assert_eq!(gesture(true, false), (None, -1. / 30.));
+    assert_eq!(gesture(false, true), (None, -1. / 30.));
+    // Off, Shift snaps for the moment.
+    assert_eq!(gesture(true, true), (Some(0.), 0.));
+}
+
+/// w266: snapping is the person's setting, not the project's: on by default,
+/// a toggle in one project's timeline writes it, another project follows,
+/// and a project's own `trackSnap` never overrides it.
+#[test]
+fn snapping_is_one_setting_for_every_project() {
+    let actor = KernelActor::spawn(KernelConfig::default());
+    let k = actor.handle();
+    for project in ["P", "Q"] {
+        block_on(k.open(project, OpenSource::Untitled(fixture())))
+            .unwrap()
+            .unwrap();
+    }
+    let mut p = TimelineClient::new(k.clone(), "P", Caller::native()).unwrap();
+    let mut q = TimelineClient::new(k.clone(), "Q", Caller::native()).unwrap();
+    assert!(snapping_setting(&k.state()));
+    assert!(!p.model.track_snap_disabled && !q.model.track_snap_disabled);
+    command(&mut p, "timeline.toggleSnapping", 0.);
+    block_on(p.publish_view()).unwrap();
+    assert!(!snapping_setting(&k.state()));
+    assert_eq!(
+        k.state().settings.get(SNAPPING_SETTING),
+        Some(&Value::Bool(false))
+    );
+    // Q has not looked yet; a view it publishes meanwhile keeps P's choice.
+    block_on(q.publish_view()).unwrap();
+    assert!(!snapping_setting(&k.state()));
+    q.sync().unwrap();
+    assert!(q.model.track_snap_disabled);
+    // Back on from Q; P follows on its next sync.
+    command(&mut q, "timeline.toggleSnapping", 0.);
+    block_on(q.publish_view()).unwrap();
+    assert!(snapping_setting(&k.state()));
+    p.sync().unwrap();
+    assert!(!p.model.track_snap_disabled);
+    // A project UI entry saying `trackSnap: false` (saved before snapping
+    // was the person's) does not turn it off.
+    let ui = pm_kernel::state::UiState {
+        timeline: parse(r#"{"trackSnap":false}"#).unwrap(),
+        ..Default::default()
+    };
+    p.model.restore_ui(&ui);
+    assert!(!p.model.track_snap_disabled);
 }

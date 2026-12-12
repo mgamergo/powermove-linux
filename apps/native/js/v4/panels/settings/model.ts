@@ -13,8 +13,31 @@ import {
 
 export type ExtensionCategory = Exclude<ExtensionType, "All Types">;
 export type ExtensionFilter = "all" | "enabled" | "off" | "attention";
+export type ModTabFilter = "all" | "mods" | "forks" | "extensions";
+
+export interface InterfaceModItem {
+  id: string;
+  name: string;
+  subtitle: string;
+  kind: "chrome" | "rail" | "tabs" | "timeline" | "status" | "preset";
+  enabled: boolean;
+  preview?: Record<string, Json>;
+}
+
+export interface InterfaceModsSnapshot {
+  revision: number;
+  activeName: string;
+  activeSubtitle: string;
+  hasMods: boolean;
+  accent: string;
+  windowBg: string;
+  panelBg: string;
+  flatChrome: boolean;
+  mods: readonly InterfaceModItem[];
+}
 
 const capabilities: Record<ExtensionCategory, string[]> = {
+  "Built-in Forks": [],
   Effects: ["effects", "transitions"],
   Panels: ["panels"],
   Appearance: ["themes"],
@@ -49,10 +72,14 @@ export interface Extension {
   type: ExtensionCategory;
   author?: string | null;
   attention?: "error" | "missing" | null;
+  /** Why it couldn't start, as the host reported it. */
+  attentionError?: string | null;
   source: "Built in" | "Installed" | "AI-created" | "Custom" | `From project ${string}`;
   enabled: boolean;
   about: string;
   includes: string[];
+  isFork?: boolean;
+  replaces?: string[];
   shortcuts: string[];
   files: string[];
   variables: Row[];
@@ -72,6 +99,8 @@ export interface SpeechModel {
   /** The model transcription runs on now. */
   inUse?: boolean;
   recommended?: boolean;
+  /** Another app on this Mac has it (Handy, Hex): Download clones that copy. */
+  foundIn?: string;
 }
 export interface MemoryNote {
   id: string;
@@ -121,12 +150,20 @@ export interface Publication {
     projects: readonly { id: string; name: string }[];
   } | null;
   multiWindow: boolean;
+  /** This app updates itself: General shows Download Updates Automatically. */
+  updates?: boolean;
   memory?: { enabled: boolean; entries: readonly MemoryNote[] };
   rows?: Row[];
   extensions: readonly Extension[];
   extensionsState: "ready" | "loading" | "error" | "unavailable";
   extensionsUnavailableReason?: string;
+  interfaceMods?: InterfaceModsSnapshot | null;
   speech: readonly SpeechModel[];
+  /** The Models group's quiet line (a profile on the old default model). */
+  speechNote?: string | null;
+  /** Local transcription is in use (Cloud | Local is Local): the Models
+   *  list is enabled only then. Absent: enabled. */
+  speechLocal?: boolean;
 }
 export type Action =
   | { type: "row"; id: string; action: string; plan?: string }
@@ -138,6 +175,7 @@ export type Action =
   | { type: "extensions.retry" }
   | { type: "extension.finder"; id: string }
   | { type: "store.open" }
+  | { type: "mod.toggle"; id: string; enabled: boolean }
   | {
       type: "speech";
       id: string;
@@ -197,10 +235,11 @@ export class SettingsModel {
   searching = false;
   matches = emptyMatches();
   extensionFilter: ExtensionFilter = "all";
+  modTab: ModTabFilter = "all";
   extensionTypeOptions: readonly ExtensionType[] = extensionTypes;
   extensionCounts: Record<ExtensionFilter, number> = { all: 0, enabled: 0, off: 0, attention: 0 };
-  private readonly openExtensionGroups = new Set<ExtensionCategory>();
-  private readonly closedSearchGroups = new Set<ExtensionCategory>();
+  private readonly openExtensionGroups = new Set<string>();
+  private readonly closedSearchGroups = new Set<string>();
   readonly pending = new Set<string>();
   /** A row's latest choice while it is saving, shown in its place. */
   private readonly chosen = new Map<string, Json>();
@@ -242,7 +281,7 @@ export class SettingsModel {
   get rows(): Row[] {
     const base = [
       ...(this.publication.project ? projectRows() : []),
-      ...generalRows(this.publication.multiWindow),
+      ...generalRows(this.publication.multiWindow, this.publication.updates),
       ...accountRows(),
     ];
     const overrides = new Map(
@@ -313,7 +352,8 @@ export class SettingsModel {
   }
   extensionGroupOpen(category: ExtensionCategory) {
     return this.openExtensionGroups.has(category) ||
-      (this.autoExpandExtensionGroups && !this.closedSearchGroups.has(category));
+      ((this.autoExpandExtensionGroups || (this.modTab === "forks" && category === "Built-in Forks")) &&
+        !this.closedSearchGroups.has(category));
   }
   setExtensionGroupOpen(category: ExtensionCategory, open: boolean) {
     if (open) {
@@ -322,6 +362,21 @@ export class SettingsModel {
     } else {
       this.openExtensionGroups.delete(category);
       this.closedSearchGroups.add(category);
+    }
+    this.changed();
+  }
+  interfaceModsGroupOpen() {
+    return this.openExtensionGroups.has("Interface Mods") ||
+      ((this.searchingExtensions || this.modTab === "mods") &&
+        !this.closedSearchGroups.has("Interface Mods"));
+  }
+  setInterfaceModsGroupOpen(open: boolean) {
+    if (open) {
+      this.openExtensionGroups.add("Interface Mods");
+      this.closedSearchGroups.delete("Interface Mods");
+    } else {
+      this.openExtensionGroups.delete("Interface Mods");
+      this.closedSearchGroups.add("Interface Mods");
     }
     this.changed();
   }
@@ -353,7 +408,7 @@ export class SettingsModel {
     if (!this.alive || !this.profileSettings) return;
     const epoch = this.epoch;
     await Promise.all(
-      generalRows(this.publication.multiWindow)
+      generalRows(this.publication.multiWindow, this.publication.updates)
         .filter((r) => r.profileKey)
         .map(async (row) => {
           const key = row.profileKey!;
@@ -478,6 +533,12 @@ export class SettingsModel {
     );
     this.changed();
   }
+  setModTab(tab: ModTabFilter) {
+    if (this.modTab === tab) return;
+    this.closedSearchGroups.clear();
+    this.modTab = tab;
+    this.changed();
+  }
   filterExtensions(query: string, type: ExtensionType = this.extensionType) {
     if (query === this.extensionQuery && type === this.extensionType) return;
     if (query.trim() !== this.extensionQuery.trim() || type !== this.extensionType)
@@ -504,6 +565,13 @@ export class SettingsModel {
           .includes(query)
       ) {
         matches.sections.add("project");
+        matches.count++;
+      }
+    }
+    for (const mod of this.publication.interfaceMods?.mods ?? []) {
+      const text = `${mod.name} ${mod.subtitle} ${mod.id} ${mod.kind}`.toLocaleLowerCase();
+      if (!query || text.includes(query)) {
+        matches.sections.add("extensions");
         matches.count++;
       }
     }
@@ -547,31 +615,44 @@ export class SettingsModel {
     this.extensionCounts = counts;
     // A shortcut is found by its command, its menu, or its key written as
     // glyphs (⌥⇧S) or words (option shift s, opt-shift-s, alt+shift+s).
-    const words = query.replace(/[+-]/g, " ");
-    for (const row of this.publication.shortcuts?.rows ?? []) {
-      const text = [
-        row.label,
-        row.menu,
-        ...row.keys,
-        ...row.chords.map((c) =>
-          c
-            .replace(/\bcmd\b/, "cmd command")
-            .replace(/\bctrl\b/, "ctrl control")
-            .replace(/\balt\b/, "alt opt option")
-            .replace(/\+/g, " "),
-        ),
-      ]
-        .join(" ")
-        .toLocaleLowerCase();
-      const own = text.split(/\s+/);
-      if (
-        !query ||
-        text.includes(query) ||
-        words.split(/\s+/).every((word) => !word || own.includes(word))
-      ) {
-        matches.rows.add(`shortcut.${row.id}`);
+    const shortcutRows = this.publication.shortcuts?.rows ?? [];
+    if (!query) {
+      if (shortcutRows.length) {
         matches.sections.add("shortcuts");
-        matches.count++;
+        for (const row of shortcutRows) {
+          matches.rows.add(`shortcut.${row.id}`);
+          matches.count++;
+        }
+      }
+    } else {
+      const queryWords = query.replace(/[+-]/g, " ").split(/\s+/).filter(Boolean);
+      for (const row of shortcutRows) {
+        const text = [
+          row.label,
+          row.menu,
+          ...row.keys,
+          ...row.chords.map((c) =>
+            c
+              .replace(/\bcmd\b/, "cmd command")
+              .replace(/\bctrl\b/, "ctrl control")
+              .replace(/\balt\b/, "alt opt option")
+              .replace(/\+/g, " "),
+          ),
+        ]
+          .join(" ")
+          .toLocaleLowerCase();
+        if (
+          text.includes(query) ||
+          (queryWords.length > 0 &&
+            (() => {
+              const own = text.split(/\s+/);
+              return queryWords.every((word) => own.includes(word));
+            })())
+        ) {
+          matches.rows.add(`shortcut.${row.id}`);
+          matches.sections.add("shortcuts");
+          matches.count++;
+        }
       }
     }
     for (const model of this.publication.speech)

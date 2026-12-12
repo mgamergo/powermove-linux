@@ -556,6 +556,46 @@ test("AX contract has labelled groups, native sidebar, search/list first focus a
   root.dispose();
   f.model.dispose();
 });
+test("a speech model another app has offers its copy, through Download", async () => {
+  const f = fixture({
+    speech: [
+      {
+        id: "m",
+        name: "Fixture speech",
+        size: "Fixture size · Already in Handy",
+        state: "available",
+        foundIn: "Handy",
+      },
+    ],
+  });
+  f.model.show();
+  f.model.select("transcription");
+  const { root } = recorder();
+  await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
+  expect(() => find(root, "Download", "push-button")).toThrow();
+  await event(root, find(root, "Use Handy’s Copy", "push-button").id, "click");
+  await Promise.resolve();
+  expect(f.actions).toEqual([{ type: "speech", id: "m", action: "download" }]);
+  root.dispose();
+  f.model.dispose();
+});
+test("the Models group carries its quiet line only when published", async () => {
+  for (const speechNote of ["Switching to Cohere Transcribe 2 Nano once it’s downloaded.", null]) {
+    const f = fixture({
+      speech: [{ id: "m", name: "Fixture speech", size: "Fixture size", state: "available" }],
+      speechNote,
+    });
+    f.model.show();
+    f.model.select("transcription");
+    const { root } = recorder();
+    await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
+    const texts = root.inspect().nodes.map((n) => n.text ?? "");
+    expect(texts.includes("Switching to Cohere Transcribe 2 Nano once it’s downloaded.")).toBe(!!speechNote);
+    expect(() => find(root, "Download", "push-button")).not.toThrow();
+    root.dispose();
+    f.model.dispose();
+  }
+});
 for (const state of ["available", "downloading", "installed", "error"] as const)
   test(`transcription ${state} wire/AX state`, async () => {
     const f = fixture({
@@ -830,6 +870,45 @@ test("every command on Shortcuts arrives in commits the host's 1 MiB argument qu
       String(n.props.id ?? "").startsWith("settings.shortcut."),
     );
   expect(groups).toHaveLength(400);
+  root.dispose();
+  model.dispose();
+});
+test("opening Shortcuts with 260 commands sends one commit, not five", async () => {
+  const { model } = fixture();
+  model.show();
+  const rows = Array.from({ length: 260 }, (_, i) => ({
+    id: `c${i}`,
+    menu: ["Layer", "Edit", "View", "Playback"][i % 4]!,
+    label: `Command ${i}`,
+    keys: ["⌘⇧K"],
+    chords: [],
+    changed: false,
+    fixed: false,
+    recording: false,
+  }));
+  model.publish({
+    ...model.publication,
+    revision: 2,
+    shortcuts: { preset: "premiere-pro", changed: false, rows, conflicts: [] },
+  });
+  const { root, commits } = recorder();
+  await root.render(<SettingsPanel model={model} bindings={bindings} />);
+  await root.flush();
+  const before = commits.length;
+  model.show("shortcuts");
+  // Give any chunked follow-up renders their turns, as the host would.
+  for (let i = 0; i < 20; i++) {
+    await new Promise((r) => setTimeout(r, 1));
+    await root.render(<SettingsPanel model={model} bindings={bindings} />);
+    await root.flush();
+  }
+  const opened = commits.slice(before).filter((c) => c.ops.length > 0);
+  expect(opened).toHaveLength(1);
+  expect(
+    root
+      .inspect()
+      .nodes.filter((n) => String(n.props.id ?? "").startsWith("settings.shortcut.")),
+  ).toHaveLength(260);
   root.dispose();
   model.dispose();
 });

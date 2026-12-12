@@ -58,6 +58,9 @@ mod v4_native;
 mod v4_quote;
 #[cfg(target_os = "linux")]
 mod v4_view;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "v4_test_host.rs"]
+mod v4_view_tests;
 mod viewer_model;
 
 #[cfg(target_os = "linux")]
@@ -266,6 +269,8 @@ include!("main_macos.rs");
 #[path = "surfaces/dialogs.rs"]
 mod dialogs;
 #[cfg(target_os = "linux")]
+mod effect_lab;
+#[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
 mod mcp;
@@ -280,3 +285,28 @@ mod surfaces;
 fn main() -> anyhow::Result<()> {
     entry::run()
 }
+
+mod backdrop;
+mod first_run_mash;
+mod captions_seen;
+mod verified;
+mod intent;
+mod insets;
+mod cut_review;
+mod see_changes;
+mod transcript_panel;
+mod looks;
+mod headless_input;
+mod listen;
+mod audio_fixes;
+mod audio_graph;
+mod dialogue;
+mod transcripts;
+mod v4_draw;
+#[cfg(target_os = "linux")]
+mod panel_bridge;
+#[cfg(target_os = "linux")]
+#[path = "linux/cloud.rs"]
+mod cloud;
+#[cfg(target_os = "linux")]
+mod cloud_human;

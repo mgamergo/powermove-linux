@@ -167,16 +167,19 @@ fn follow_loopback(url: &str) {
 pub enum Kind {
     OpenAi,
     Anthropic,
+    /// Settings › Transcription's cloud transcription key.
+    ElevenLabs,
 }
 #[derive(Default)]
 struct KeySheet(Option<OpenSheet>);
 impl Global for KeySheet {}
 
-/// Opens "Add an API Key" over Settings; Save hands the key to `accounts`.
+/// Opens "Add an API Key" over Settings; Save hands the key to `accounts`
+/// (the agents' keys) or to transcription (ElevenLabs).
 pub fn open(
     kind: Kind,
     window: Retained<NSWindow>,
-    accounts: Arc<pm_agents::account::Accounts>,
+    accounts: Option<Arc<pm_agents::account::Accounts>>,
     cx: &mut App,
 ) {
     use crate::surfaces::dialog_model::{Button, DialogId, Field, NativePiece, Surface, WindowId};
@@ -192,6 +195,10 @@ pub fn open(
             "Add an Anthropic API Key",
             "Saved in your Keychain. Claude Code runs on it while signed out of Claude.",
         ),
+        Kind::ElevenLabs => (
+            "Add an ElevenLabs API Key",
+            "Saved in your Keychain. With Transcribe in the Cloud on, your audio goes to ElevenLabs on your account.",
+        ),
     };
     let mut key = Field::new(
         "key",
@@ -200,10 +207,10 @@ pub fn open(
         vec![String::new()],
     );
     key.secure = true;
-    key.placeholder = Some(if kind == Kind::OpenAi {
-        "sk-…"
-    } else {
-        "sk-ant-…"
+    key.placeholder = Some(match kind {
+        Kind::OpenAi => "sk-…",
+        Kind::Anthropic => "sk-ant-…",
+        Kind::ElevenLabs => "sk_…",
     });
     let mut surface = Surface::sheet(
         DialogId("provider-key".into()),
@@ -231,11 +238,17 @@ pub fn open(
                         open.close();
                         let accounts = accounts.clone();
                         // The Keychain and Codex are worker work, never the main thread's.
-                        std::thread::spawn(move || match kind {
-                            Kind::OpenAi => accounts.connect_openai_key(key),
-                            Kind::Anthropic => {
+                        std::thread::spawn(move || match (kind, accounts) {
+                            (Kind::OpenAi, Some(accounts)) => accounts.connect_openai_key(key),
+                            (Kind::Anthropic, Some(accounts)) => {
                                 let _ = accounts.set_anthropic_key(key);
                             }
+                            (Kind::ElevenLabs, _) => {
+                                if let Err(e) = crate::transcription::save_cloud_key(&key) {
+                                    eprintln!("[transcription] cloud key not saved: {e}");
+                                }
+                            }
+                            _ => {}
                         });
                         true
                     }

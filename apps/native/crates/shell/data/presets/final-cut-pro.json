@@ -269,6 +269,14 @@
    ]
   },
   {
+   "command": "compositionSettings",
+   "args": [],
+   "keys": [
+    "cmd+alt+shift+k",
+    "ctrl+alt+k"
+   ]
+  },
+  {
    "command": "timeline.toggleLink",
    "args": [],
    "keys": [
@@ -294,6 +302,27 @@
    "args": [],
    "keys": [
     "e"
+   ]
+  },
+  {
+   "command": "timeline.tool:split",
+   "args": [],
+   "keys": [
+    "b"
+   ]
+  },
+  {
+   "command": "timeline.zoomIn",
+   "args": [],
+   "keys": [
+    "cmd+="
+   ]
+  },
+  {
+   "command": "timeline.zoomOut",
+   "args": [],
+   "keys": [
+    "cmd+-"
    ]
   }
  ]

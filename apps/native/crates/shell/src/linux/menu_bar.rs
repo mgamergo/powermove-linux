@@ -53,7 +53,9 @@ fn flat_rows(
             _ => None,
         };
         if let Some(i) = history {
-            let detail = if state.workspace_history[i] {
+            let detail = if state.interface_history[i] {
+                Some("Interface changes")
+            } else if state.workspace_history[i] {
                 Some("Move Panel")
             } else {
                 state.project_history[i].as_deref()
@@ -333,9 +335,9 @@ impl MenuBar {
                         t.colors.muted
                     }))
                     .child(if checked {
-                        format!("\u{2713} {}", item.label)
+                        format!("\u{2713} {}", crate::strings::apply(&item.label))
                     } else {
-                        item.label.clone()
+                        crate::strings::apply(&item.label).into_owned()
                     })
                     .child(div().text_color(rgb(t.colors.secondary)).child(hint))
                     .when(enabled, |row| {
@@ -390,7 +392,7 @@ impl Render for MenuBar {
                             bar.dismiss(cx);
                         }
                     }))
-                    .child(*name)
+                    .child(crate::strings::apply(name).into_owned())
                     .when(open, |trigger| {
                         trigger.bg(rgb(t.colors.fill)).child(
                             div().absolute().top(relative(1.)).left_0().child(

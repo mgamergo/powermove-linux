@@ -1,7 +1,7 @@
 //! Viewer transform gizmos. The engine draws them in the frame's own pass, so
 //! they register with the picture at any zoom; this element owns hit testing and
 //! runs each drag as one kernel gesture on a worker, never through V8.
-use crate::gizmo_layer::{Mark, Shape};
+use crate::gizmo_layer::{Halo, Mark, Shape};
 use crate::v4_view::PanelDrag;
 use gpui::{prelude::*, *};
 use pm_engine_service::OverlayLine;
@@ -27,10 +27,11 @@ mod marquee;
 #[path = "pen_tool.rs"]
 pub mod pen;
 pub(crate) use pen::PointKey;
+
 #[path = "fly.rs"]
 pub mod fly;
 #[path = "snap.rs"]
-mod snap;
+pub(crate) mod snap;
 #[path = "gizmo3d.rs"]
 pub mod studio3d;
 #[path = "text_edit.rs"]
@@ -117,6 +118,15 @@ impl ZoomInput {
             at: event.position,
         })
     }
+}
+/// A trackpad's two-finger drag with no modifier held: it pans the viewer.
+/// Modified drags zoom (⌘ ⌃ ⌥) or pan sideways (⇧), and a mouse wheel's
+/// line steps zoom.
+pub(crate) fn trackpad_pan(event: &ScrollWheelEvent) -> bool {
+    let m = event.modifiers;
+    matches!(event.delta, ScrollDelta::Pixels(_))
+        && !(m.control || m.platform || m.alt || m.shift)
+        && event.touch_phase != TouchPhase::Cancelled
 }
 /// The viewer's zoom and pan. The pointer owns them from its first event until
 /// their write lands: publications in between carry older values.
@@ -258,6 +268,11 @@ pub trait Host: 'static {
         None
     }
     fn frame(&self, bounds: Bounds<Pixels>, cx: &App) -> Option<ViewFrame>;
+    /// The actual native viewer view's rectangle in window points (parent of
+    /// `gizmo_layer`). Falls back to `GizmoSurface::bounds` in headless tests.
+    fn viewer_bounds(&self, _cx: &App) -> Option<Bounds<Pixels>> {
+        None
+    }
     fn tool(&self, cx: &App) -> Tool;
     /// Layer 2: forward pointer/wheel/key events to an active v4 extension tool.
     fn custom_tool_event(&self, _event: serde_json::Value, _cx: &mut App) -> bool {
@@ -282,6 +297,14 @@ pub trait Host: 'static {
     /// knob, the anchor's rings, the box's keyline), sent just before the
     /// lines they go with.
     fn marks(&self, _marks: Vec<Mark>, _cx: &mut App) {}
+    /// The document revision the next marks and lines show: they go on
+    /// screen with that revision's picture, never before it.
+    fn depicts(&self, _depicts: crate::gizmo_layer::Depicts, _cx: &mut App) {}
+    /// Where a drag step's answer names the revision its outline shows,
+    /// off the main thread (`Depicts::Step`).
+    fn outline_lock(&self, _cx: &App) -> Option<crate::gizmo_layer::Lock> {
+        None
+    }
     fn navigate(&self, change: Navigate, cx: &mut App);
     /// The shared layer menu, on the selection the press made.
     /// The right-click menu over `layer`, or over empty canvas.
@@ -596,6 +619,12 @@ pub struct GizmoSurface {
     busy: bool,
     /// The oldest pointer event behind the queued drag steps (`Host::input`).
     step_input: Option<f64>,
+    /// The document revision the drawn outline shows (`Host::revision`).
+    depicts: Option<u64>,
+    /// The drag steps drawn so far (`Depicts::Step`), and the one the drawn
+    /// outline belongs to while a move or a turn drags.
+    steps: u64,
+    drawn_step: Option<u64>,
     latest: u64,
     /// Single-flight guard for background `reread` tasks so rapid ticks/clicks
     /// never pile up concurrent reads on the GCD thread pool.
@@ -618,6 +647,8 @@ pub struct GizmoSurface {
     rulers: viewer_rulers::Rulers,
     snapping_enabled: bool,
     cursor: CursorStyle,
+    /// The handle (or corner turn) under the pointer: lit in the accent.
+    hot: Option<Hit>,
     fly_capture: Option<Rc<std::cell::Cell<bool>>>,
     part_assets_revision: Option<(u64, u64)>,
     part_assets: Option<Arc<dyn pm_scene3d::geometry::AssetGeometry>>,
@@ -681,6 +712,30 @@ const HANDLES: [(f64, f64); 8] = [
     (0., 1.),
     (0., 0.5),
 ];
+/// The turn cursor: a curved double arrow whose arc wraps a corner pointing
+/// `degrees` on screen (x right, y down), made once per 15° and kept.
+#[cfg(target_os = "macos")]
+pub(crate) fn rotate_cursor(degrees: f64) -> CursorStyle {
+    use objc2::AnyThread;
+    use objc2_app_kit::{NSCursor, NSImage};
+    use objc2_foundation::{NSData, NSPoint, NSSize};
+    let step = ((degrees / 15.).round() as i64).rem_euclid(24) as u64;
+    gpui_macos::register_cursor((1 << 40) | step, || {
+        let png = pm_shell::icons::rotate_cursor_png(step as f32 * 15.)?;
+        let image = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(&png))?;
+        image.setSize(NSSize::new(24., 24.));
+        Some(NSCursor::initWithImage_hotSpot(
+            NSCursor::alloc(),
+            &image,
+            NSPoint::new(12., 12.),
+        ))
+    })
+}
+#[cfg(target_os = "linux")]
+pub(crate) fn rotate_cursor(_: f64) -> CursorStyle {
+    CursorStyle::OpenHand
+}
+
 /// The Anchor tool grabs only near the anchor (viewer.ts startAnchorTool).
 const ANCHOR_REACH: f64 = 12.;
 /// Smallest scale a handle drag reaches, percent (viewer.ts calculateResize).
@@ -877,7 +932,7 @@ impl Pose {
             inverse_point(&self.world, p)
         }
     }
-    fn handle(&self, index: usize) -> [f64; 2] {
+    pub(crate) fn handle(&self, index: usize) -> [f64; 2] {
         let (u, v) = HANDLES[index];
         if !self.screen_box
             && let Some(plane) = &self.plane
@@ -888,14 +943,6 @@ impl Pose {
         let top = lerp(self.corners[0], self.corners[1], u);
         let bottom = lerp(self.corners[3], self.corners[2], u);
         lerp(top, bottom, v)
-    }
-    /// Above the top-centre handle, along the layer's own up axis.
-    fn rotate_handle(&self, stem: f64) -> [f64; 2] {
-        let top = self.handle(1);
-        let centre = lerp(self.handle(1), self.handle(5), 0.5);
-        let (dx, dy) = (top[0] - centre[0], top[1] - centre[1]);
-        let length = dx.hypot(dy).max(1e-6);
-        [top[0] + dx / length * stem, top[1] + dy / length * stem]
     }
     /// The resize cursor along a handle's direction from the box centre.
     fn cursor(&self, index: usize) -> CursorStyle {
@@ -1341,6 +1388,9 @@ impl GizmoSurface {
             gesture: None,
             busy: false,
             step_input: None,
+            depicts: None,
+            steps: 0,
+            drawn_step: None,
             latest: 0,
             reread_out: false,
             reread_again: false,
@@ -1369,6 +1419,7 @@ impl GizmoSurface {
             #[cfg(target_os = "macos")]
             snapping_enabled: pm_shell::viewer_preference("PowermoveViewerSnapping", true),
             cursor: CursorStyle::Arrow,
+            hot: None,
             focus: None,
             refreshing: false,
             sketch: None,
@@ -1529,6 +1580,7 @@ impl GizmoSurface {
                 self.part_assets.clone()
             });
         let time = self.host.time(cx);
+        let read_revision = published.as_ref().map(|p| p.snapshot.revision);
         let scene_read = published.as_ref().map(|p| {
             // A document revision includes the active composition, layer
             // content and retained asset records. Selection and viewer UI
@@ -1700,6 +1752,8 @@ impl GizmoSurface {
                         .is_some_and(|d| d.active && d.draws_own_outline())
                     {
                         s.poses = Arc::new(poses);
+                        s.drawn_step = None;
+                        s.depicts = read_revision;
                     }
                     let had = s.studio.scene.is_some();
                     // Flight belongs to the composition it began in. Stop its
@@ -1791,8 +1845,9 @@ impl GizmoSurface {
             },
             frame,
             &self.tokens,
+            self.drag.as_ref().map(|d| d.hit).or(self.hot),
         );
-        // The hover outline: the accent at 60% (viewer-chrome.md), never
+        // The hover outline: a fainter hairline (viewer-chrome.md), never
         // over a gesture or on a layer the selection already outlines.
         if let Some((id, c)) = &self.hover_box
             && self.controls
@@ -1801,16 +1856,21 @@ impl GizmoSurface {
             && self.drag.is_none()
             && !self.poses.iter().any(|p| &p.id == id)
         {
-            let accent = self.tokens.colors.accent;
-            let channel = |shift: u32| ((accent >> shift) & 255) as f32 / 255.;
-            let color = [channel(16), channel(8), channel(0), 0.6];
             let [w, h] = frame.size;
             for i in 0..4 {
                 let (a, b) = (c[i], c[(i + 1) % 4]);
+                let ends = [a[0] / w, a[1] / h, b[0] / w, b[1] / h].map(|v| v as f32);
                 lines.push(OverlayLine {
-                    ends: [a[0] / w, a[1] / h, b[0] / w, b[1] / h].map(|v| v as f32),
-                    color,
+                    ends,
+                    color: [0., 0., 0., 0.],
                 });
+                let opacity = self.tokens.metrics.gizmo_hover_opacity;
+                marks.push(hairline(
+                    [ends[0], ends[1]],
+                    [ends[2], ends[3]],
+                    opacity,
+                    &self.tokens,
+                ));
             }
         }
         let drawn = self.sketch.as_ref().and_then(|s| s.shape);
@@ -1837,18 +1897,28 @@ impl GizmoSurface {
         }
         #[cfg(target_os = "macos")]
         lines.truncate(pm_engine_service::OverlayGeometry::MAX_LINES);
-        // The composition's rectangle in the viewer view (the gizmo covers it).
+        // The composition's rectangle in the viewer view (parent of gizmo_layer).
+        // Use the authoritative native viewer rect when available so mounted
+        // viewer toolbars/slots or split panes never offset the Core Animation
+        // overlay relative to the Metal surface.
+        let view_bounds = self.host.viewer_bounds(cx).unwrap_or(self.bounds);
         let at = crate::gizmo_layer::Placement {
             origin: [
-                f64::from(f32::from(frame.origin.x - self.bounds.origin.x)),
-                f64::from(f32::from(frame.origin.y - self.bounds.origin.y)),
+                f64::from(f32::from(frame.origin.x - view_bounds.origin.x)),
+                f64::from(f32::from(frame.origin.y - view_bounds.origin.y)),
             ],
             size: [frame.size[0] * frame.scale, frame.size[1] * frame.scale],
             view: [
-                f64::from(f32::from(self.bounds.size.width)),
-                f64::from(f32::from(self.bounds.size.height)),
+                f64::from(f32::from(view_bounds.size.width)),
+                f64::from(f32::from(view_bounds.size.height)),
             ],
         };
+        let depicts = match (self.drawn_step, self.depicts) {
+            (Some(step), _) if self.draws_live_outline() => crate::gizmo_layer::Depicts::Step(step),
+            (_, Some(revision)) => crate::gizmo_layer::Depicts::Revision(revision),
+            _ => crate::gizmo_layer::Depicts::Now,
+        };
+        self.host.depicts(depicts, cx);
         self.host.marks(marks, cx);
         self.host.overlay(lines, Some(at), cx);
     }
@@ -1858,9 +1928,6 @@ impl GizmoSurface {
             f32::from(at.x) as f64 / frame.scale,
             f32::from(at.y) as f64 / frame.scale,
         ]
-    }
-    fn stem(&self, scale: f64) -> f64 {
-        self.tokens.metrics.rotation_stem as f64 / scale
     }
     /// Whether the pointer is over the viewer now (Space held there pans).
     pub fn pointer_over(&self, window: &Window) -> bool {
@@ -1983,7 +2050,13 @@ impl GizmoSurface {
         }
         // The layer a click would select is outlined; not over a handle,
         // text being edited, 3D layers (their own picking) or other tools.
-        let handle = self.handle_at(at, frame.scale).is_some();
+        let hit = self.handle_at(at, frame.scale);
+        let handle = hit.is_some();
+        let hot = hit.filter(|_| matches!(tool, Tool::Select) && !in_text && ruler.is_none());
+        if hot != self.hot {
+            self.hot = hot;
+            self.draw(cx);
+        }
         if matches!(tool, Tool::Select)
             && !in_text
             && !handle
@@ -2017,7 +2090,7 @@ impl GizmoSurface {
             Tool::Text => CursorStyle::IBeam,
             Tool::Zoom if self.hover_alt => CursorStyle::ZoomOut,
             Tool::Zoom => CursorStyle::ZoomIn,
-            Tool::Rotate => CursorStyle::Rotate,
+            Tool::Rotate => rotate_cursor(-45.),
             Tool::Anchor | Tool::Shape => CursorStyle::Crosshair,
             Tool::Pen => self.pen_cursor_style(at, frame.scale),
             Tool::EditPoints | Tool::Bend | Tool::Cut => self.point_cursor(at, frame.scale, tool),
@@ -2038,7 +2111,7 @@ impl GizmoSurface {
             Some(Hit::Handle(index)) => self
                 .handle_pose()
                 .map_or(CursorStyle::Arrow, |p| p.cursor(index)),
-            Some(Hit::Rotate) => CursorStyle::Rotate,
+            Some(Hit::Rotate) => self.turn_cursor(at),
             Some(_) => CursorStyle::Arrow,
             // Inside a layer's box or the selection's common box, a drag moves.
             None if self.transformable()
@@ -2067,6 +2140,9 @@ impl GizmoSurface {
     /// follow it (a pick overlay over the editor takes every move).
     pub fn clear_hover(&mut self, cx: &mut Context<Self>) {
         self.hover_at = None;
+        if self.hot.take().is_some() {
+            self.draw(cx);
+        }
         self.pen_pointer = None;
         self.unhover(cx);
         cx.notify();
@@ -2172,15 +2248,42 @@ impl GizmoSurface {
         }
         let distance = |p: [f64; 2]| (p[0] - at[0]).hypot(p[1] - at[1]);
         let reach = self.tokens.metrics.hit as f64 / 2. / scale;
-        if distance(pose.rotate_handle(self.stem(scale))) <= reach {
-            return Some(Hit::Rotate);
-        }
         // Small boxes overlap: the handle really under the pointer wins.
-        (0..8)
+        let handle = (0..8)
             .map(|i| (i, distance(pose.handle(i))))
             .filter(|(_, d)| *d <= reach)
             .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(i, _)| Hit::Handle(i))
+            .map(|(i, _)| Hit::Handle(i));
+        if handle.is_some() {
+            return handle;
+        }
+        // Just outside a corner, the box turns (Keynote, Figma).
+        let turn = self.tokens.metrics.rotate_reach as f64 / scale;
+        (!inside(&pose.corners, at)
+            && [0, 2, 4, 6]
+                .into_iter()
+                .any(|i| distance(pose.handle(i)) <= reach + turn))
+        .then_some(Hit::Rotate)
+    }
+    /// The turn cursor at `at`: its arc wraps the nearest corner of the box.
+    fn turn_cursor(&self, at: [f64; 2]) -> CursorStyle {
+        let Some(pose) = self.handle_pose() else {
+            return rotate_cursor(-45.);
+        };
+        let centre = lerp(pose.handle(0), pose.handle(4), 0.5);
+        let corner = [0, 2, 4, 6]
+            .map(|i| pose.handle(i))
+            .into_iter()
+            .min_by(|a, b| {
+                let d = |p: &[f64; 2]| (p[0] - at[0]).hypot(p[1] - at[1]);
+                d(a).total_cmp(&d(b))
+            })
+            .unwrap_or(centre);
+        rotate_cursor(
+            (corner[1] - centre[1])
+                .atan2(corner[0] - centre[0])
+                .to_degrees(),
+        )
     }
     fn on_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         // Flying: a click keeps the flight (Blender's Fly).
@@ -2607,7 +2710,15 @@ impl GizmoSurface {
         }
     }
     fn on_wheel(&mut self, event: &ScrollWheelEvent, line: Pixels, cx: &mut Context<Self>) {
-        if event.is_momentum || self.zoom_input.owns_pinch() {
+        if self.zoom_input.owns_pinch() {
+            return;
+        }
+        // A two-finger drag keeps gliding after the fingers lift, like any Mac
+        // canvas; every other wheel use stops at the last real event.
+        if event.is_momentum {
+            if trackpad_pan(event) && !self.studio_flying() && !self.studio_wheel_owned(cx) {
+                self.pan_view(event.delta.pixel_delta(line), cx);
+            }
             return;
         }
         // Flying: the wheel changes speed, a notch (or ~20 pt) a step.
@@ -2659,18 +2770,26 @@ impl GizmoSurface {
         let (dx, dy) = (f32::from(delta.x) as f64, f32::from(delta.y) as f64);
         if let Some(change) = self.zoom_input.wheel(event) {
             self.zoom_view(change, cx);
+        } else if trackpad_pan(event) {
+            // A two-finger drag moves the picture with the fingers.
+            self.pan_view(delta, cx);
         } else if m.shift {
-            // A plain two-finger scroll leaves the view where it is.
+            // A mouse wheel with ⇧ pans sideways.
             let by = if dx == 0. {
                 point(dy, 0.)
             } else {
                 point(dx, dy)
             };
-            let by = point(px(by.x as f32), px(by.y as f32));
-            self.host.navigate(Navigate::Pan(by), cx);
-            // The outline is drawn over the picture: it moves with the view.
-            self.draw(cx);
+            self.pan_view(point(px(by.x as f32), px(by.y as f32)), cx);
         }
+    }
+    fn pan_view(&mut self, by: Point<Pixels>, cx: &mut Context<Self>) {
+        if by.x == px(0.) && by.y == px(0.) {
+            return;
+        }
+        self.host.navigate(Navigate::Pan(by), cx);
+        // The outline is drawn over the picture: it moves with the view.
+        self.draw(cx);
     }
     fn on_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         if self.studio_flying() {
@@ -2778,7 +2897,7 @@ impl GizmoSurface {
                 return;
             }
             drag.active = true;
-            if drag.hit == Hit::Body {
+            if matches!(drag.hit, Hit::Body | Hit::Handle(_)) {
                 let ids: Vec<String> = drag.poses.iter().map(|p| p.id.clone()).collect();
                 let (kernel, project, time) =
                     (self.kernel.clone(), self.project.clone(), drag.time);
@@ -2831,9 +2950,38 @@ impl GizmoSurface {
             ),
         };
         // Moves align with the composition and other layers; Command
-        // bypasses, and a Shift-locked axis stays put.
+        // bypasses, and a Shift-locked axis stays put. A resize lands the
+        // edges its handle moves on the same targets.
         let mut offset = [0., 0.];
         let mut guides = vec![];
+        let mut at = at;
+        if let Hit::Handle(index) = drag.hit
+            && !mods.snap
+            && let Some(points) = drag.snaps.clone()
+        {
+            // One layer's own box, or a selection's group box, which scales
+            // by one factor (its aspect kept) and snaps only in 2D.
+            let resized = match drag.poses.as_slice() {
+                [pose] => Some((std::borrow::Cow::Borrowed(pose), mods.shift || pose.keeps_aspect)),
+                poses if poses.iter().all(|p| p.plane.is_none() && !p.screen_box && !p.own_3d) => {
+                    group_pose(poses).map(|group| (std::borrow::Cow::Owned(group), true))
+                }
+                _ => None,
+            };
+            if let Some((pose, keeps_aspect)) = resized {
+                (at, guides) = snap::resize_target(
+                    &pose,
+                    index,
+                    origin,
+                    at,
+                    mods.alt,
+                    keeps_aspect,
+                    &points,
+                    &self.rulers.guides,
+                    snap::DISTANCE / frame.scale.max(0.02),
+                );
+            }
+        }
         if drag.hit == Hit::Body
             && !mods.snap
             && let Some(points) = drag.snaps.clone()
@@ -2883,8 +3031,13 @@ impl GizmoSurface {
             self.guides = guides;
             cx.notify();
         }
+        // The outline follows the pointer as a step of its own: it goes on
+        // screen with the picture of the revision the kernel gives the step
+        // (`pump`), never before it.
         if let Some(moved) = moved {
             self.poses = Arc::new(moved);
+            self.steps += 1;
+            self.drawn_step = Some(self.steps);
             self.draw(cx);
         }
         self.queue.push_back(Job::Step(commands, true));
@@ -2994,9 +3147,10 @@ impl GizmoSurface {
                 let ids = copies.into_iter().map(|(_, copy)| copy).collect();
                 self.queue.push_back(Job::SelectLayers(ids));
             }
+            // A cancelled drag's outline returns with the picture: the read
+            // after Finish draws it at the cancelled revision.
             if !commit {
                 self.poses = drag.poses;
-                self.draw(cx);
             }
             self.queue.push_back(Job::Finish(commit));
             self.pump(cx);
@@ -3200,6 +3354,12 @@ impl GizmoSurface {
         let (started, kind) = (std::time::Instant::now(), job.kind());
         let colour_begin = matches!(&job, Job::ColourBegin(_));
         let colour_finish = matches!(&job, Job::ColourFinish(_));
+        // The coalesced step carries the pointer's latest outline: its answer
+        // names that outline's revision as soon as it comes.
+        let step = self
+            .drawn_step
+            .filter(|_| matches!(job, Job::Step(..)) && self.draws_live_outline());
+        let lock = step.and_then(|_| self.host.outline_lock(cx));
         let camera_transact = matches!(&job, Job::Transact("Fly Camera" | "Move Camera", ..));
         crate::interaction_work::submit!(cx, async move |this, cx| {
             let (result, point_history) = cx
@@ -3276,16 +3436,32 @@ impl GizmoSurface {
                             .await
                             .ok_or("Kernel closed")?
                             .map_err(|e| e.to_string())
+                    }.await;
+                    // Off the main thread: the outline can go on screen with
+                    // its picture however busy the main thread is.
+                    if let (Some(step), Some(lock)) = (step, &lock) {
+                        match &result {
+                            Ok(ack) if !matches!(ack.reply, Reply::Throw(_)) => {
+                                lock.resolve(step, ack.revision)
+                            }
+                            _ => lock.abandon(step),
+                        }
                     }
-                    .await;
                     (result, None)
                 })
                 .await;
-            crate::diag::line(
-                serde_json::json!({"gizmo": kind, "ms": started.elapsed().as_secs_f64() * 1000.}),
-            );
+            crate::diag::line(serde_json::json!({
+                "gizmo": kind, "ms": started.elapsed().as_secs_f64() * 1000.,
+                "revision": result.as_ref().ok().map(|a| a.revision),
+            }));
             let _ = this.update(cx, |s, cx| {
                 s.busy = false;
+                if step.is_some()
+                    && let Ok(ack) = &result
+                    && !matches!(ack.reply, Reply::Throw(_))
+                {
+                    s.depicts = Some(ack.revision);
+                }
                 if kind == "vector" || kind == "undo" {
                     s.pen_point_history = point_history;
                 }
@@ -3362,7 +3538,7 @@ impl GizmoSurface {
     #[cfg(test)]
     pub fn group_points(&self) -> Option<([f64; 2], [f64; 2], [f64; 2])> {
         let g = group_pose(&self.poses)?;
-        Some((g.rotate_handle(self.stem(1.)), g.anchor, g.handle(4)))
+        Some((self.turn_grip(&g), g.anchor, g.handle(4)))
     }
     #[cfg(test)]
     pub fn pen_paths(&self) -> Vec<usize> {
@@ -3410,8 +3586,19 @@ impl GizmoSurface {
         Some((
             lerp(pose.corners[0], pose.corners[2], 0.5),
             pose.handle(4),
-            pose.rotate_handle(self.stem(1.)),
+            self.turn_grip(pose),
         ))
+    }
+    /// Where a press turns the box at 100 %: just outside its top-right corner.
+    #[cfg(test)]
+    fn turn_grip(&self, pose: &Pose) -> [f64; 2] {
+        let corner = pose.handle(2);
+        let centre = lerp(pose.handle(0), pose.handle(4), 0.5);
+        let (dx, dy) = (corner[0] - centre[0], corner[1] - centre[1]);
+        let length = dx.hypot(dy).max(1e-6);
+        let m = &self.tokens.metrics;
+        let out = f64::from(m.hit / 2. + m.rotate_reach / 2.);
+        [corner[0] + dx / length * out, corner[1] + dy / length * out]
     }
 }
 /// The common box of an unlocked multiple selection, as a pose whose
@@ -4271,122 +4458,133 @@ fn pick_target(p: &pm_kernel::Published, press: Press) -> Option<Option<String>>
     let outermost = hit_chain.into_iter().rev().find(|g| !entered.contains(g));
     Some(Some(outermost.map(str::to_owned).unwrap_or(id)))
 }
-/// Accent box, handles and anchor as engine lines. Sizes follow the display,
-/// never the composition zoom.
-/// The handles' keyline and the knob's ground: the viewer's dark in both
-/// schemes (viewer-chrome.md), so an accent mark reads on orange or white
-/// footage.
+/// The 3D gizmo's handle keyline and the viewer's dark in both schemes
+/// (viewer-chrome.md), so an accent mark reads on orange or white footage.
 const MARK_DARK: [f32; 4] = [14. / 255., 14. / 255., 14. / 255., 1.];
-/// The box's outer keyline: `c.media_badge` (black) at 40 % (viewer-chrome.md).
+/// The 3D gizmo's outer keyline: `c.media_badge` (black) at 40 %.
 const BOX_KEYLINE_ALPHA: f32 = 0.4;
-/// The gizmo as the viewer draws it: the box, stem and anchor cross as 1 pt
-/// accent lines, and the marks that keep their size on screen (filled
-/// handles, the rotation knob, the anchor's rings, the box's keyline) as
-/// viewer-chrome.md specifies them.
+/// An outline edge as a device-pixel near-white hairline over a faint
+/// shadow (the selection's box, the hover outline).
+fn hairline(a: [f32; 2], b: [f32; 2], opacity: f32, t: &pm_design::Tokens) -> Mark {
+    let m = &t.metrics;
+    Mark {
+        shape: Shape::To(b),
+        at: a,
+        size: 0.,
+        fill: None,
+        stroke: Some([1., 1., 1., opacity]),
+        width: 0.,
+        under: true,
+        halo: Some(Halo {
+            opacity: m.gizmo_halo,
+            radius: m.gizmo_halo_radius,
+            offset: 0.,
+        }),
+    }
+}
+/// A handle's turn on screen: its box's top edge.
+fn handle_turn(pose: &Pose) -> f32 {
+    let (a, b) = (pose.handle(0), pose.handle(2));
+    let turn = (b[1] - a[1]).atan2(b[0] - a[0]);
+    if turn.is_finite() { turn as f32 } else { 0. }
+}
+/// The transform box as the viewer draws it, a native on-canvas selection:
+/// a near-white device-pixel hairline over a faint shadow, small pure-white
+/// rounded squares that turn with the box (a hairline grey edge, a dropped
+/// shadow; the one under the pointer, or held, grows and its shadow
+/// deepens), and a tiny white anchor. No colour. The box's `lines` are clear
+/// geometry (the line budget and its readers); the marks draw it.
 fn overlay(
     poses: &[Pose],
     frame: ViewFrame,
     t: &pm_design::Tokens,
+    hot: Option<Hit>,
 ) -> (Vec<OverlayLine>, Vec<Mark>) {
-    let channels = |c: u32, alpha: f32| {
-        let channel = |shift: u32| ((c >> shift) & 255) as f32 / 255.;
-        [channel(16), channel(8), channel(0), alpha]
-    };
-    let color = channels(t.colors.accent, 1.);
-    let keyline = channels(t.colors.media_badge, BOX_KEYLINE_ALPHA);
+    let m = &t.metrics;
     let [w, h] = frame.size;
     let n = |p: [f64; 2]| [(p[0] / w) as f32, (p[1] / h) as f32];
     let mut lines = vec![];
     let mut marks = vec![];
-    let mut line = |a: [f64; 2], b: [f64; 2]| {
-        let (a, b) = (n(a), n(b));
-        lines.push(OverlayLine {
-            ends: [a[0], a[1], b[0], b[1]],
-            color,
-        });
-    };
-    let m = &t.metrics;
-    let stem = m.rotation_stem as f64 / frame.scale;
-    let handle = |p: [f64; 2]| Mark {
-        shape: Shape::Square,
-        at: n(p),
-        size: m.gizmo_handle,
-        fill: Some(color),
-        stroke: Some(MARK_DARK),
-        width: m.gizmo_keyline,
-        under: false,
-    };
-    // Rotation is a round knob, so it never reads as a scale handle.
-    let knob = |p: [f64; 2]| Mark {
-        shape: Shape::Circle,
-        at: n(p),
-        size: m.gizmo_handle + 2. * m.gizmo_keyline,
-        fill: Some(MARK_DARK),
-        stroke: Some(color),
-        width: 1.5,
-        under: false,
-    };
-    let box_keyline = |corners: &[[f64; 2]; 4], marks: &mut Vec<Mark>| {
+    let mut outline = |corners: &[[f64; 2]; 4], marks: &mut Vec<Mark>| {
         for i in 0..4 {
-            marks.push(Mark {
-                shape: Shape::To(n(corners[(i + 1) % 4])),
-                at: n(corners[i]),
-                size: 0.,
-                fill: None,
-                stroke: Some(keyline),
-                width: 1. + 2. * m.gizmo_keyline,
-                under: true,
+            let (a, b) = (n(corners[i]), n(corners[(i + 1) % 4]));
+            lines.push(OverlayLine {
+                ends: [a[0], a[1], b[0], b[1]],
+                color: [0., 0., 0., 0.],
             });
+            marks.push(hairline(a, b, m.gizmo_frame_opacity, t));
         }
+    };
+    let handle = |p: [f64; 2], turn: f32, lit: bool| Mark {
+        shape: Shape::Turned(turn, m.transform_handle_radius),
+        at: n(p),
+        size: if lit {
+            m.transform_handle_hover
+        } else {
+            m.transform_handle
+        },
+        fill: Some([1., 1., 1., 1.]),
+        stroke: Some([0., 0., 0., m.transform_handle_edge]),
+        width: 0.,
+        under: false,
+        halo: Some(Halo {
+            opacity: if lit {
+                m.transform_handle_shadow_hover
+            } else {
+                m.transform_handle_shadow
+            },
+            radius: if lit {
+                m.transform_handle_blur_hover
+            } else {
+                m.transform_handle_blur
+            },
+            offset: m.transform_handle_drop,
+        }),
+    };
+    let handles = |pose: &Pose, marks: &mut Vec<Mark>| {
+        let turn = handle_turn(pose);
+        marks.extend((0..8).map(|i| handle(pose.handle(i), turn, hot == Some(Hit::Handle(i)))));
     };
     // The box a press can take comes first: a huge selection over the
     // engine's line budget loses its last per-layer outlines, never its box.
     let common = (poses.len() > 1).then(|| group_pose(poses)).flatten();
     if let Some(group) = &common {
-        for i in 0..4 {
-            line(group.corners[i], group.corners[(i + 1) % 4]);
-        }
-        box_keyline(&group.corners, &mut marks);
-        marks.extend((0..8).map(|i| handle(group.handle(i))));
-        line(group.handle(1), group.rotate_handle(stem));
-        marks.push(knob(group.rotate_handle(stem)));
+        outline(&group.corners, &mut marks);
+        handles(group, &mut marks);
     }
     if let [pose] = poses
         && !pose.locked
     {
-        box_keyline(&pose.corners, &mut marks);
-        marks.extend((0..8).map(|i| handle(pose.handle(i))));
-        line(pose.handle(1), pose.rotate_handle(stem));
-        marks.push(knob(pose.rotate_handle(stem)));
-        // The anchor point: a ring with a cross through it (After Effects,
-        // v1), a white inner ring so it reads on any picture.
+        handles(pose, &mut marks);
+        // A tiny white ring and a cross two keylines past it.
         let a = pose.anchor;
-        let reach = m.anchor_mark as f64 / 2. / frame.scale;
-        line([a[0] - reach, a[1]], [a[0] + reach, a[1]]);
-        line([a[0], a[1] - reach], [a[0], a[1] + reach]);
-        marks.push(Mark {
-            shape: Shape::Circle,
-            at: n(a),
-            size: m.anchor_mark,
+        let reach = f64::from(m.transform_anchor / 2. + 2. * m.gizmo_keyline) / frame.scale;
+        let mark = |shape: Shape, at: [f64; 2]| Mark {
+            shape,
+            at: n(at),
+            size: m.transform_anchor,
             fill: None,
-            stroke: Some(color),
-            width: 1.5,
+            stroke: Some([1., 1., 1., m.gizmo_frame_opacity]),
+            width: 0.,
             under: false,
-        });
-        marks.push(Mark {
-            shape: Shape::Circle,
-            at: n(a),
-            size: m.anchor_mark - 3.,
-            fill: None,
-            stroke: Some([1., 1., 1., 1.]),
-            width: 1.,
-            under: false,
-        });
+            halo: Some(Halo {
+                opacity: m.gizmo_halo,
+                radius: m.gizmo_halo_radius,
+                offset: 0.,
+            }),
+        };
+        marks.push(mark(
+            Shape::To(n([a[0] + reach, a[1]])),
+            [a[0] - reach, a[1]],
+        ));
+        marks.push(mark(
+            Shape::To(n([a[0], a[1] + reach])),
+            [a[0], a[1] - reach],
+        ));
+        marks.push(mark(Shape::Circle, a));
     }
     for pose in poses {
-        for i in 0..4 {
-            line(pose.corners[i], pose.corners[(i + 1) % 4]);
-        }
+        outline(&pose.corners, &mut marks);
     }
     (lines, marks)
 }
@@ -4502,6 +4700,8 @@ impl Render for GizmoSurface {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|s, event: &MouseDownEvent, window, cx| {
+                    #[cfg(target_os = "macos")]
+                    crate::agent_glow::viewer_pressed(true);
                     s.pointer_button = event.button;
                     s.on_down(event, window, cx);
                 }),
@@ -4509,6 +4709,8 @@ impl Render for GizmoSurface {
             .on_mouse_down(
                 MouseButton::Middle,
                 cx.listener(|s, event: &MouseDownEvent, _, cx| {
+                    #[cfg(target_os = "macos")]
+                    crate::agent_glow::viewer_pressed(true);
                     s.pointer_button = event.button;
                     if let Some(frame) = s.host.frame(s.bounds, cx) {
                         let at = s.to_comp(event.position, frame);
@@ -4549,7 +4751,12 @@ impl Render for GizmoSurface {
                     {
                         let this = this.clone();
                         move |bounds, _, cx| {
-                            let _ = this.update(cx, |s, _| s.bounds = bounds);
+                            let _ = this.update(cx, |s, cx| {
+                                if s.bounds != bounds {
+                                    s.bounds = bounds;
+                                    s.draw(cx);
+                                }
+                            });
                         }
                     },
                     move |_, _, window, cx| {
@@ -4617,6 +4824,8 @@ impl Render for GizmoSurface {
                             if phase != DispatchPhase::Capture {
                                 return;
                             }
+                            #[cfg(target_os = "macos")]
+                            crate::agent_glow::viewer_pressed(false);
                             let _ = released.update(cx, |s, cx| {
                                 if e.button == MouseButton::Right && s.cancelled_press.is_some() {
                                     cx.stop_propagation();

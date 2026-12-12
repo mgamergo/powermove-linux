@@ -97,6 +97,7 @@ function colourName(hex: string) {
 const HEADER_ROW = "project.name";
 /** Short exclusive choices the design shows as a segmented control. */
 const SEGMENTED = new Set([
+  "speech.source",
   "project.colorDepth",
   "appearance",
   "open-projects-in",
@@ -110,6 +111,7 @@ const EXPLAINED = new Set([
   "media.backgroundRender",
   "media.backgroundDelay",
   "timeline.skimming",
+  "speech.onImport",
   "cloud-media",
   "media.proxyCreate",
   "media.renderLimit",
@@ -215,6 +217,15 @@ function RowControl({
         }}
       />
     );
+    // A download's bar beside its Cancel (Settings › Providers), as a
+    // speech model's under Transcription.
+    if (row.progress !== undefined)
+      return (
+        <>
+          <UI.ProgressRow label={row.label} value={row.progress ?? undefined} />
+          {button}
+        </>
+      );
     // A size beside its button (Settings › Storage: 9.3 GB  Delete…).
     if (typeof row.value !== "string") return button;
     return (
@@ -308,10 +319,13 @@ function RowCopy({
   title,
   detail,
   help,
+  muted,
   children,
 }: {
   title: string;
   detail?: string;
+  /** The row isn't in use (a speech model under Cloud): its title quiet. */
+  muted?: boolean;
   /** The detail explains the row: the window shows it on request (ⓘ)
    *  rather than under the title. */
   help?: boolean;
@@ -319,7 +333,11 @@ function RowCopy({
 }) {
   return (
     <div metadata={{ settingsLayout: "copy" }}>
-      <text>{title}</text>
+      {muted ? (
+        <text metadata={{ settingsLayout: "mutedHeading" }}>{title}</text>
+      ) : (
+        <text>{title}</text>
+      )}
       {detail && (
         <text metadata={{ settingsLayout: help ? "help" : "footer" }}>
           {detail}
@@ -334,6 +352,7 @@ function Group({
   symbol,
   muted,
   untitled,
+  note,
   children,
 }: {
   title: string;
@@ -341,6 +360,7 @@ function Group({
   muted?: boolean;
   /** The card's one row says what the title would (Appearance). */
   untitled?: boolean;
+  note?: string;
   children: ComponentChildren;
   key?: string;
 }) {
@@ -363,6 +383,11 @@ function Group({
         ) : heading}
       </div>}
       <UI.FormGroup label={title}>{children}</UI.FormGroup>
+      {note ? (
+        <div metadata={{ settingsLayout: "note" }}>
+          <Copy secondary>{note}</Copy>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -465,7 +490,11 @@ function SpeechRow({
   const act = (action: "download" | "cancel" | "remove" | "retry" | "use") => {
     void model.perform({ type: "speech", id: item.id, action });
   };
-  const disabled = !model.services || model.pending.has(item.id);
+  // The models serve only while Local is chosen: greyed out under Cloud.
+  const disabled =
+    !model.services ||
+    model.pending.has(item.id) ||
+    model.publication.speechLocal === false;
   return (
     <div role="group" label={item.name} metadata={{ settingsLayout: "row" }}>
       <RowCopy
@@ -475,11 +504,12 @@ function SpeechRow({
             : item.name
         }
         detail={item.size}
+        muted={model.publication.speechLocal === false}
       />
       <div metadata={{ settingsLayout: "line" }}>
         {item.state === "available" && (
           <Button
-            label="Download"
+            label={item.foundIn ? `Use ${item.foundIn}’s Copy` : "Download"}
             disabled={disabled}
             onClick={() => act("download")}
           />
@@ -536,6 +566,7 @@ function SpeechRow({
   );
 }
 const extensionSymbols: Record<ExtensionCategory, string> = {
+  "Built-in Forks": "arrow.triangle.branch",
   Effects: "wand.and.stars",
   Panels: "rectangle.split.2x1",
   Appearance: "paintpalette",
@@ -546,7 +577,7 @@ const extensionSymbols: Record<ExtensionCategory, string> = {
 };
 const extensionFilters = Object.keys(extensionFilterLabels) as ExtensionFilter[];
 const attentionLabel = (item: Extension) =>
-  item.attention === "missing" ? "Missing files" : "Needs attention";
+  item.attention === "missing" ? "Missing files" : "Couldn't start";
 
 function ExtensionRows({
   category,
@@ -589,6 +620,8 @@ function ExtensionRows({
             metadata={{
               rowCount: rows.length,
               rowFloor: Math.min(rows.length, 40),
+              // A row is a name over one secondary line: 44pt.
+              rowHeight: 44,
               rowHeightToken: "metrics.form_row",
               anchorId: anchorId ?? "",
             }}
@@ -597,53 +630,63 @@ function ExtensionRows({
                 model.viewport(category, event.range[0], event.range[1] - event.range[0]);
             }}
           >
-            {rows.slice(...range).map((item) => (
-              <div
-                key={item.id}
-                id={`settings.extension.${item.id}`}
-                role="listitem"
-                label={item.name}
-                metadata={{ settingsLayout: "row" }}
-              >
-                <UI.PushButton
-                  tabIndex={-1}
+            {rows.slice(...range).map((item) => {
+              const subtitle = [item.author, item.source].filter(Boolean).join(" · ");
+              const badge = item.name.trim().slice(0, 1).toUpperCase() || "E";
+              return (
+                <div
+                  key={item.id}
+                  id={`settings.extension.${item.id}`}
+                  role="listitem"
                   label={item.name}
-                  children={[]}
-                  metadata={{ settingsLayout: "nameButton" }}
-                  onClick={() => model.viewExtension(item.id)}
-                />
-                <div metadata={{ settingsLayout: "line" }}>
-                  <text metadata={{ settingsLayout: "secondary" }} style={{ whiteSpace: "nowrap" }}>
-                    {[item.author, item.source].filter(Boolean).join(" · ")}
-                  </text>
-                  {item.attention && (
-                    <text role="status" metadata={{ settingsLayout: "error" }} style={{ whiteSpace: "nowrap" }}>
-                      {attentionLabel(item)}
-                    </text>
-                  )}
-                  <UI.Switch
-                    {...(item.binding
-                      ? { binding: item.binding, disabled: !model.services || model.pending.has(item.id) }
-                      : { disabled: true as const })}
+                  metadata={{
+                    settingsLayout: "row",
+                    extensionBadge: badge,
+                    extensionCategory: category,
+                  }}
+                >
+                  <UI.PushButton
+                    tabIndex={-1}
                     label={item.name}
-                    value={item.enabled}
-                    onChange={(event) => {
-                      if (typeof event.value === "boolean")
-                        void model.perform({
-                          type: "extension.enabled",
-                          id: item.id,
-                          enabled: event.value,
-                        });
-                    }}
-                  />
-                  <Button
-                    label="Details"
-                    accessibilityLabel={`Details for ${item.name}`}
+                    children={[]}
+                    metadata={{ settingsLayout: "nameButton" }}
                     onClick={() => model.viewExtension(item.id)}
                   />
+                  {item.attention ? (
+                    // The status takes the subtitle's line: the row keeps one
+                    // height and its switch stays in the trailing column.
+                    <text role="status" metadata={{ settingsLayout: "error" }} style={{ whiteSpace: "nowrap" }}>
+                      {item.attention === "error" ? `${attentionLabel(item)} · open for details` : attentionLabel(item)}
+                    </text>
+                  ) : subtitle ? (
+                    <text metadata={{ settingsLayout: "secondary" }} style={{ whiteSpace: "nowrap" }}>{subtitle}</text>
+                  ) : null}
+                  <div metadata={{ settingsLayout: "line" }}>
+                    <UI.Switch
+                      {...(item.binding
+                        ? { binding: item.binding, disabled: !model.services || model.pending.has(item.id) }
+                        : { disabled: true as const })}
+                      label={item.name}
+                      value={item.enabled}
+                      onChange={(event) => {
+                        if (typeof event.value === "boolean")
+                          void model.perform({
+                            type: "extension.enabled",
+                            id: item.id,
+                            enabled: event.value,
+                          });
+                      }}
+                    />
+                    <UI.PushButton
+                      label={`Details for ${item.name}`}
+                      children={[]}
+                      metadata={{ settingsLayout: "detailChevron", symbol: "chevron.right" }}
+                      onClick={() => model.viewExtension(item.id)}
+                    />
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </virtual-list>
         ) : null}
       </UI.FormGroup>
@@ -653,7 +696,11 @@ function ExtensionRows({
 function Extensions({ model, bindings }: SettingsPanelProps) {
   const detail = model.detail;
   // Its page as every Settings page: named groups, each a card of rows.
-  if (detail)
+  if (detail) {
+    const detailBadge = detail.name.trim().slice(0, 1).toUpperCase() || "E";
+    const detailMeta = [detail.author, detail.source, detail.type]
+      .filter(Boolean)
+      .join(" · ");
     return (
       // Its groups spaced as the page spaces its own.
       <div
@@ -661,22 +708,54 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
         label={detail.name}
         metadata={{ settingsLayout: "section" }}
       >
-        <div metadata={{ settingsLayout: "line" }}>
+        <div metadata={{ settingsLayout: "backBar" }}>
           <UI.PushButton
             label="Extensions"
-            metadata={{ symbol: "chevron.left" }}
+            metadata={{ settingsLayout: "backButton", symbol: "chevron.left" }}
             onClick={() => model.closeDetail()}
           >
             Extensions
           </UI.PushButton>
         </div>
-        <Group title={detail.name}>
+        <Group title={detail.name} untitled>
+          <div
+            role="group"
+            label={detail.name}
+            metadata={{
+              settingsLayout: "row",
+              extensionBadge: detailBadge,
+              extensionCategory: detail.type,
+              extensionHero: true,
+            }}
+          >
+            <RowCopy title={detail.name} detail={detailMeta || undefined} />
+            <UI.Switch
+              {...(detail.binding
+                ? { binding: detail.binding, disabled: !model.services || model.pending.has(detail.id) }
+                : { disabled: true as const })}
+              label={detail.name}
+              value={detail.enabled}
+              onChange={(event) => {
+                if (typeof event.value === "boolean")
+                  void model.perform({
+                    type: "extension.enabled",
+                    id: detail.id,
+                    enabled: event.value,
+                  });
+              }}
+            />
+          </div>
+        </Group>
+        <Group title="Details">
           <div role="group" label="About" metadata={{ settingsLayout: "row" }}>
             <RowCopy title="About" detail={detail.about} />
           </div>
           {detail.attention && (
             <div role="group" label="Extension status" metadata={{ settingsLayout: "row" }}>
-              <RowCopy title="Extension status" detail={attentionLabel(detail)} />
+              <RowCopy
+                title="Extension status"
+                detail={detail.attentionError ? `${attentionLabel(detail)}: ${detail.attentionError}` : attentionLabel(detail)}
+              />
               {detail.enabled && detail.attention === "error" && (
                 <Button
                   label="Reload"
@@ -762,46 +841,53 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
         )}
       </div>
     );
+  }
   const counts = model.extensionCounts;
   const state = model.publication.extensionsState;
+  const modState = model.publication.interfaceMods ?? {
+    revision: 0,
+    activeName: "Default Powermove",
+    activeSubtitle: "Default Powermove appearance",
+    hasMods: false,
+    accent: "#FF7614",
+    windowBg: "#161618",
+    panelBg: "#242428",
+    flatChrome: false,
+    mods: [],
+  };
+  const q = (model.extensionQuery || model.query).trim().toLocaleLowerCase();
+  const interfaceMods = modState.mods.filter(
+    (m) =>
+      !q ||
+      `${m.name} ${m.subtitle} ${m.id} ${m.kind}`.toLocaleLowerCase().includes(q),
+  );
+  const visibleCategories = model.categories;
+  const showInterfaceModsList = interfaceMods.length > 0;
   const openStore = (
     <Button
-      label="Open Store"
+      label="Browse Store"
       disabled={!model.services}
       onClick={() => {
         void model.perform({ type: "store.open" });
       }}
     />
   );
-  // Nothing installed: one card, not a search, filters and counts of zero.
-  if (state === "ready" && counts.all === 0)
-    return (
-      <Group title="Extensions" untitled>
-        <div
-          role="group"
-          label="No extensions yet"
-          metadata={{ settingsLayout: "row" }}
-        >
-          <RowCopy title="No extensions yet" />
-          <div metadata={{ settingsLayout: "line" }}>{openStore}</div>
-        </div>
-      </Group>
-    );
   return (
     <>
-      {/* The page header names the page; a search's results name it here. */}
       {model.query.trim() ? (
         <div metadata={{ settingsLayout: "note" }}>
-          <text role="heading" metadata={{ settingsLayout: "heading" }}>Extensions</text>
+          <text role="heading" metadata={{ settingsLayout: "heading" }}>Mods &amp; Extensions</text>
         </div>
       ) : null}
+      {/* Search on its own full-width line, the type beside it; the status
+          filter under them. "Needs attention" appears only while something does. */}
       <div metadata={{ settingsLayout: "line" }}>
         <UI.TextField
-          label="Search extensions"
+          label="Search mods & extensions"
           binding={bindings.extensionSearch}
           value={model.extensionQuery}
           metadata={{
-            placeholder: "Search extensions",
+            placeholder: "Search mods & extensions",
             search: true,
             settingsLayout: "filterField",
           }}
@@ -809,32 +895,96 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
             if (typeof event.value === "string") model.filterExtensions(event.value);
           }}
         />
-        <UI.PopUpButton
-          label="Extension Type"
-          binding={bindings.extensionType}
-          value={model.extensionType}
-          options={model.extensionTypeOptions.map((type) => ({
-            v: type,
-            label: type === "All Types" ? "All types" : type,
-          }))}
-          onChange={(event) => {
-            const type = event.value as ExtensionType;
-            if (model.extensionTypeOptions.includes(type))
-              model.filterExtensions(model.extensionQuery, type);
-          }}
-        />
+        {model.extensionTypeOptions.length > 2 ? (
+          <UI.PopUpButton
+            label="Extension Type"
+            binding={bindings.extensionType}
+            value={model.extensionType}
+            options={model.extensionTypeOptions.map((type) => ({
+              v: type,
+              label: type === "All Types" ? "All types" : type,
+            }))}
+            onChange={(event) => {
+              const type = event.value as ExtensionType;
+              if (model.extensionTypeOptions.includes(type))
+                model.filterExtensions(model.extensionQuery, type);
+            }}
+          />
+        ) : null}
       </div>
       <div metadata={{ settingsLayout: "line" }}>
         <UI.SegmentedControl
           label="Extension status"
           value={model.extensionFilter}
-          options={extensionFilters.map((filter) => ({
-            id: filter,
-            label: `${extensionFilterLabels[filter]} ${counts[filter]}`,
-          }))}
+          options={extensionFilters
+            .filter(
+              (filter) =>
+                filter !== "attention" ||
+                counts.attention > 0 ||
+                model.extensionFilter === "attention",
+            )
+            .map((filter) => ({
+              id: filter,
+              label: `${extensionFilterLabels[filter]} ${counts[filter]}`,
+            }))}
           onChange={(id) => model.setExtensionFilter(id as ExtensionFilter)}
         />
       </div>
+      {/* Interface Mods collapsible disclosure group (matches extension categories) */}
+      {showInterfaceModsList ? (() => {
+        const modsOpen = model.interfaceModsGroupOpen();
+        const modCountLabel = `${interfaceMods.length} ${interfaceMods.length === 1 ? "mod" : "mods"}`;
+        return (
+          <div role="group" label="Interface Mods" metadata={{ settingsLayout: "group" }}>
+            <UI.FormGroup label="Interface Mods">
+              <UI.PushButton
+                id="settings.extensions.toggle.Interface Mods"
+                label={`Interface Mods, ${modCountLabel}`}
+                attr={{ "aria-expanded": modsOpen }}
+                metadata={{
+                  settingsLayout: "disclosureRow",
+                  symbol: "slider.horizontal.3",
+                  title: "Interface Mods",
+                  count: interfaceMods.length,
+                  expanded: modsOpen,
+                }}
+                onClick={() => model.setInterfaceModsGroupOpen(!modsOpen)}
+              >
+                {`Interface Mods · ${interfaceMods.length}`}
+              </UI.PushButton>
+              {modsOpen
+                ? interfaceMods.map((mod) => (
+                    <div
+                      key={`mod:${mod.id}`}
+                      id={`settings.modrow.${mod.id}`}
+                      role="group"
+                      label={mod.name}
+                      metadata={{ settingsLayout: "row" }}
+                    >
+                      <RowCopy title={mod.name} detail={mod.subtitle} />
+                      <UI.Switch
+                        binding={`settings.mods.toggle.${mod.id}`}
+                        disabled={!model.services || model.pending.has(mod.id)}
+                        label={mod.name}
+                        value={mod.enabled}
+                        onChange={(event) => {
+                          if (typeof event.value === "boolean") {
+                            void model.perform({
+                              type: "mod.toggle",
+                              id: mod.id,
+                              enabled: event.value,
+                            });
+                          }
+                        }}
+                      />
+                    </div>
+                  ))
+                : null}
+            </UI.FormGroup>
+          </div>
+        );
+      })() : null}
+      {/* Full categorized native extension list */}
       {state === "loading" ? (
         <UI.ProgressRow label="Loading extensions…" />
       ) : state === "error" ? (
@@ -857,20 +1007,17 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
         />
       ) : (
         <>
-          {model.categories.length > 0 ? (
-            model.categories.map((category) => <ExtensionRows key={category} category={category} model={model} />)
-          ) : (
+          {visibleCategories.length > 0 ? (
+            visibleCategories.map((category) => (
+              <ExtensionRows key={category} category={category} model={model} />
+            ))
+          ) : !showInterfaceModsList && counts.all > 0 ? (
             <UI.EmptyState
-              label={counts.all > 0 ? "No Results" : "No Extensions"}
-              explanation={counts.all > 0 ? "No extensions match this filter." : "Extensions you install appear here."}
+              label="No Results"
+              explanation="No extensions match this filter."
               action={null}
             />
-          )}
-          <div metadata={{ settingsLayout: "note" }}>
-            <Copy secondary>
-              {`${counts.all} installed · ${counts.enabled} enabled · ${counts.off} off`}
-            </Copy>
-          </div>
+          ) : null}
         </>
       )}
       <Group title="Store">
@@ -879,7 +1026,10 @@ function Extensions({ model, bindings }: SettingsPanelProps) {
           label="Powermove Store"
           metadata={{ settingsLayout: "row" }}
         >
-          <RowCopy title="Powermove Store" />
+          <RowCopy
+            title="Powermove Store"
+            detail="Discover community themes, interface mods, panels, and effects."
+          />
           <div metadata={{ settingsLayout: "line" }}>{openStore}</div>
         </div>
       </Group>
@@ -970,9 +1120,10 @@ function MemoryNotes({ model }: { model: SettingsModel }) {
  * one letter matching hundreds of commands stays one page the host takes;
  * the rest are counted under them. */
 const SEARCH_ROWS = 40;
-/** Shortcut rows per commit: a row is about 5 KB of ops, a commit at most
- * 1 MiB. */
-const SHORTCUT_CHUNK = 60;
+/** Shortcut rows per commit: a row is about 2.2 KB of ops, keeping a commit
+ * well below the host's 1 MiB argument quota while loading the full command
+ * list in one commit. */
+const SHORTCUT_CHUNK = 280;
 function More({ count, title }: { count: number; title: string }) {
   if (count <= 0) return null;
   return (
@@ -1120,7 +1271,16 @@ function Shortcuts({
   }, [key, limit, all.length, shown.key]);
   if (!page) return null;
   const rows = all.slice(0, limit);
-  const menus = [...new Set(rows.map((row) => row.menu))];
+  const byMenu = new Map<string, import("./model").ShortcutRow[]>();
+  for (const row of rows) {
+    let list = byMenu.get(row.menu);
+    if (!list) {
+      list = [];
+      byMenu.set(row.menu, list);
+    }
+    list.push(row);
+  }
+  const menus = [...byMenu.keys()];
   const act = (op: "record" | "reset" | "clear", id: string) => {
     void model.perform({ type: "shortcut", op, id });
   };
@@ -1200,7 +1360,7 @@ function Shortcuts({
           </div>
           {menu === null ? null : (
             <UI.FormGroup label={menu}>
-              {rows.filter((row) => row.menu === menu).map(commandRow)}
+              {(byMenu.get(menu) ?? []).map(commandRow)}
             </UI.FormGroup>
           )}
         </div>
@@ -1313,8 +1473,8 @@ function SectionContent({
   );
   const rows = searching ? listed.slice(0, SEARCH_ROWS) : listed;
   const groups = [...new Set(rows.map((row) => row.group))];
-  // The recommended models first (Parakeet Unified EN, then Cohere, as
-  // onboarding lists them), then the rest in catalogue order.
+  // The recommended model first (Cohere Transcribe 2 Nano, as onboarding lists it), then
+  // the rest in catalogue order.
   const speech = model.publication.speech
     .filter(
       (item) =>
@@ -1334,10 +1494,22 @@ function SectionContent({
       {section === "project" && !model.query.trim() ? (
         <ProjectHeader model={model} bindings={bindings} window={window} />
       ) : null}
+      {section === "providers" && !searching ? (
+        <div metadata={{ settingsLayout: "note" }}>
+          <Copy secondary>
+            Accounts and API keys used by Powermove’s built-in Agent.
+          </Copy>
+        </div>
+      ) : null}
       {groups.map((group) => (
         <Group
           key={group}
           title={group}
+          note={
+            !searching && section === "agents" && group === "MCP Server (External Agent Apps)"
+              ? "Add Powermove’s MCP server to external agent apps so they can control Powermove. To sign in for Powermove’s built-in Agent, use Providers."
+              : undefined
+          }
           untitled={
             rows.filter((row) => row.group === group).length === 1 &&
             rows.find((row) => row.group === group)?.label === group
@@ -1358,7 +1530,11 @@ function SectionContent({
       <More count={listed.length - rows.length} title={copy.title} />
       {section === "project" && <MemoryNotes model={model} />}
       {section === "transcription" && speech.length > 0 && (
-        <Group title="Models">
+        <Group
+          title="Models"
+          muted={model.publication.speechLocal === false}
+          note={model.publication.speechNote ?? undefined}
+        >
           {speech.map((item) => (
             <SpeechRow key={item.id} item={item} model={model} />
           ))}

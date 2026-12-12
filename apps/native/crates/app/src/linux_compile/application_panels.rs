@@ -12,25 +12,6 @@ use std::sync::Arc;
 
 use crate::builtins::{CompilePanelMenu, PanelMenuAnswer};
 
-fn panel_menu_item(options: &[Value], index: usize) -> Option<&Value> {
-    fn find<'a>(options: &'a [Value], index: usize, next: &mut usize) -> Option<&'a Value> {
-        for option in options {
-            let current = *next;
-            *next += 1;
-            if current == index {
-                return Some(option);
-            }
-            if let Some(children) = option.get("children").and_then(Value::as_array)
-                && let Some(found) = find(children, index, next)
-            {
-                return Some(found);
-            }
-        }
-        None
-    }
-    find(options, index, &mut 0)
-}
-
 fn panel_menu_rows(
     values: &[Value],
     token: &str,
@@ -244,7 +225,7 @@ impl Controller {
             }
         };
         runtime.refuse_extension_hosting(crate::seams::extensions::LINUX_UNAVAILABLE);
-        let (environment, open) = crate::compile_agents::environment(self.profile.clone());
+        let (environment, open) = crate::compile_agents::environment(self.profile.clone(), cx);
         runtime.set_agent_environment(environment, open);
         runtime.set_agent_notices(crate::notifications::sink(self.window_key));
         let runtime = Arc::new(runtime);
@@ -285,7 +266,7 @@ impl Controller {
     /// Application-runtime facts. Project rows remain the project runtime's;
     /// this runtime's Settings truthfully has no project header.
     pub(crate) fn update_application_builtins(&mut self, cx: &mut Context<Self>) {
-        self.sync_compile_keymap();
+        self.sync_keymap();
         crate::compile_agent_clients::ensure(self.profile.clone(), cx);
         let Some(runtime) = self.builtins.application_runtime.clone() else {
             return;
@@ -302,6 +283,7 @@ impl Controller {
             "settingsVersion": crate::version::current_version(),
             "agentPopover": false,
             "agentClients": agent_clients,
+            "cloud": crate::cloud::fact(cx),
         });
         cx.background_executor()
             .spawn(async move {
@@ -476,7 +458,7 @@ impl Controller {
             self.refresh_settings_sheet(cx);
             return;
         }
-        self.sync_compile_keymap();
+        self.sync_keymap();
         let application = self.session.is_none();
         let page = self.builtins.settings_page.take();
         let runtime = if application {
@@ -648,44 +630,76 @@ impl Controller {
                 runtime.platform_reply(request.id, Ok(Value::Null));
                 continue;
             }
-            if let Some(result) =
-                self.compile_settings_platform(&runtime, &request, window, cx)
-            {
-                runtime.platform_reply(request.id, result);
-                continue;
+            if !self.handle_panel_request(&runtime, &request, window, cx) {
+                runtime.platform_reply(request.id, Err(format!("Native service unavailable: {}", request.operation)));
             }
-            let result = match request.operation.as_str() {
-                "announce" => {
-                    if let Some(message) = request.input.as_str() {
-                        self.note(message.to_owned(), cx);
-                    }
+        }
+    }
+
+    /// Operations shared by application-owned sheets and docked project panels.
+    pub(crate) fn handle_panel_request(
+        &mut self,
+        runtime: &Arc<Builtins>,
+        request: &PlatformRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let result = match request.operation.as_str() {
+            "announce" => {
+                if let Some(message) = request.input.as_str() {
+                    self.note(message.to_owned(), cx);
+                }
+                Ok(Value::Null)
+            }
+            "activatePanel" => {
+                if let Some(id) = request.input.as_str() {
+                    self.host.borrow().send_command(&format!("panel:show:{id}"), vec![]);
+                }
+                Ok(Value::Null)
+            }
+            "focus" => {
+                let views = if self.builtins.application_runtime.as_ref().is_some_and(|r| Arc::ptr_eq(r, runtime)) {
+                    &self.builtins.application_views
+                } else {
+                    &self.builtins.views
+                };
+                if let Some(id) = request.input.as_str() && let Some(view) = views.get(&request.panel) {
+                    view.update(cx, |view, cx| view.focus_semantic(id, window, cx));
+                }
+                Ok(Value::Null)
+            }
+            "command" => {
+                let name = request.input["name"].as_str().unwrap_or_default();
+                if name.is_empty() {
+                    Err("Native command request is missing its command".into())
+                } else {
+                    let args = request.input["args"].as_array().cloned().unwrap_or_default();
+                    self.host.borrow().send_command(name, args);
                     Ok(Value::Null)
                 }
-                "command" => {
-                    let name = request.input["name"].as_str().unwrap_or("").to_owned();
-                    let args = request.input["args"].as_array().cloned().unwrap_or_default();
-                    if name.is_empty() {
-                        Err("Native command request is missing its command".into())
-                    } else {
-                        self.host.borrow().send_command(&name, args);
-                        Ok(Value::Null)
-                    }
-                }
-                operation if operation.starts_with("agent.") => {
-                    self.agent_platform(runtime.clone(), operation, &request.input, cx)
-                }
-                "agentMenu" => {
-                    self.compile_agent_menu(&runtime, &request, cx);
-                    continue;
-                }
-                "contextMenu" => {
-                    self.compile_context_menu(&runtime, &request, cx);
-                    continue;
-                }
-                operation => Err(format!("Native service unavailable: {operation}")),
-            };
-            runtime.platform_reply(request.id, result);
-        }
+            }
+            "agent.cut" => {
+                self.cut_action(&request.input, cx);
+                Ok(Value::Null)
+            }
+            operation if operation.starts_with("agent.") => {
+                self.agent_platform(runtime.clone(), operation, &request.input, cx)
+            }
+            "agentMenu" => {
+                self.compile_agent_menu(runtime, request, cx);
+                return true;
+            }
+            "contextMenu" | "effectMenu" | "fontMenu" | "project.menu" | "partMenu" => {
+                self.compile_context_menu(runtime, request, cx);
+                return true;
+            }
+            _ => match self.compile_settings_platform(runtime, request, window, cx) {
+                Some(result) => result,
+                None => return false,
+            },
+        };
+        runtime.platform_reply(request.id, result);
+        true
     }
 
     fn present_compile_menu(
@@ -734,6 +748,17 @@ impl Controller {
                 PanelMenuAnswer::Index,
             ),
             "partMenu" => (crate::studio_panes::part_menu_rows(&request.input), PanelMenuAnswer::Id),
+            "effectMenu" => (crate::v4_menu::effect_options(&self.kernel.state()), PanelMenuAnswer::Id),
+            "fontMenu" => {
+                let current = request.input["current"].as_str().unwrap_or_default();
+                let mut families = cx.text_system().all_font_names();
+                families.sort_unstable();
+                families.dedup();
+                let options = families.into_iter().map(|name| {
+                    json!({"id": name, "label": name, "checked": name == current})
+                }).collect();
+                (options, PanelMenuAnswer::Id)
+            }
             _ => (request.input.as_array().cloned().unwrap_or_default(), PanelMenuAnswer::Id),
         };
         let token = format!("{}:{}:{}", request.panel, request.generation, request.id);
@@ -817,7 +842,7 @@ impl Controller {
         let Some(menu) = self.builtins.panel_menus.remove(token) else {
             return true;
         };
-        let value = panel_menu_item(&menu.options, index)
+        let value = crate::v4_menu::menu_item(&menu.options, index)
             .map(|item| match menu.answer {
                 PanelMenuAnswer::Index => json!(index),
                 PanelMenuAnswer::Id => item["id"].clone(),

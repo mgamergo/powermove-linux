@@ -33,12 +33,17 @@ fn default_matches_approved_workspace() {
     let timeline = &g.panels[2].rect;
     let inspector = &g.panels[3].rect;
     let effects = &g.panels[4].rect;
+    let agent = &g.panels[5].rect;
+    assert_eq!(l.docks[3].groups[2].tabs, ["agent"]);
     assert_eq!(timeline.x, left.x);
     assert_eq!(timeline.w, left.w + m.dock_gap + viewer.w);
     assert_eq!(timeline.h, 344.);
     assert_eq!(inspector.y, left.y);
-    assert_eq!(effects.y + effects.h, timeline.y + timeline.h);
     assert_eq!(effects.h, 268.);
+    // The Agent starts pinned under Effects, level with the timeline's foot.
+    assert_eq!(agent.y, effects.y + effects.h + m.dock_gap);
+    assert_eq!(agent.y + agent.h, timeline.y + timeline.h);
+    assert_eq!(agent.h, 280.);
 }
 #[test]
 fn every_preset_and_small_window_is_bounded() {
@@ -95,8 +100,8 @@ fn keymap_matches_every_w1_cell() {
         .filter(|s| s.starts_with("| K") && s.as_bytes().get(3).is_some_and(u8::is_ascii_digit))
         .collect();
     let bindings = shipped();
-    // The 195 W1 cells, then native additions (`main.*`, `native.*` and
-    // `vector.*` ids added by the vector tools lane).
+    // The 195 W1 cells, then native additions (`main.*`, `native.*`,
+    // `vector.*` ids).
     assert_eq!(bindings.len(), 311);
     let camera = bindings
         .iter()
@@ -105,33 +110,18 @@ fn keymap_matches_every_w1_cell() {
     assert_eq!(camera.command, "newCamera");
     assert_eq!(camera.chord, "cmd+alt+shift+c");
     assert_eq!(rows.len(), 195);
-    // The vector tools lane reassigned two W1 cells on purpose: Shift+G now
-    // cycles path ghosts and P selects the Pen. Pin those overrides here
-    // and keep checking every other cell against the frozen W1 table.
-    let overrides = [
-        ("K167", "shift+g", "vector.ghosts"),
-        ("K172", "p", "toolPen"),
-    ];
-    for (id, chord, command) in overrides {
-        let binding = bindings.iter().find(|b| b.id == id).unwrap();
-        assert_eq!(binding.chord, chord, "{id}");
-        assert_eq!(binding.command, command, "{id}");
-    }
-    let rows = rows.iter().filter(|row| {
-        !overrides
-            .iter()
-            .any(|(id, _, _)| row.contains(&format!("| {id} |")))
-    });
-    // Vector rows sit between W1 cells in the file; they are additions, not
-    // cells of the frozen table.
-    let bindings = bindings.iter().filter(|b| {
-        !b.id.starts_with("vector.") && !overrides.iter().any(|(id, _, _)| b.id == *id)
-    });
-    for (row, b) in rows.zip(bindings) {
+    // Native rows may sit among the cells (`vector.*` beside the tools); the
+    // cells keep W1's order.
+    let cells = bindings
+        .iter()
+        .filter(|b| b.id.starts_with('K') && b.id.as_bytes().get(1).is_some_and(u8::is_ascii_digit));
+    for (row, b) in rows.iter().zip(cells) {
         let c: Vec<_> = row.split('|').map(str::trim).collect();
         assert_eq!(b.id, c[1]);
         assert_eq!(b.chord, c[2].replace("&#96;", "`"));
-        assert_eq!(b.command, c[3]);
+        // Shift+G, a second Pen key in W1, cycles a path's ghosts (d3fd0f95c).
+        let command = if b.id == "K167" { "vector.ghosts" } else { c[3] };
+        assert_eq!(b.command, command);
         assert_eq!(
             b.args,
             serde_json::from_str::<Vec<serde_json::Value>>(c[4]).unwrap()
@@ -424,8 +414,8 @@ fn escape_decline_bypasses_without_resolving_held_command() {
             ..
         }
     ));
-    let first = r.resolve(2, false);
-    assert!(matches!(&first[0],Effect::Dispatch{command,..}if command=="vector.escape"));
+    // Declined in turn: the vector editor's Escape, then Deselect.
+    assert!(matches!(&r.resolve(2,false)[0],Effect::Dispatch{command,..}if command=="vector.escape"));
     assert!(matches!(&r.resolve(2,false)[0],Effect::Dispatch{command,..}if command=="deselect"));
     assert_eq!(r.resolve(2, false), [Effect::Replay(2)]);
     assert_eq!(r.pending_token(), Some(1));
@@ -475,14 +465,14 @@ fn maximizing_keeps_saved_layout_and_fills_workspace() {
             .geometry_with_maximized(bounds, &tokens(), None)
             .panels
             .len(),
-        5
+        6
     );
     assert_eq!(
         layout
             .geometry_with_maximized(bounds, &tokens(), Some("absent"))
             .panels
             .len(),
-        5
+        6
     );
 }
 
@@ -1104,6 +1094,62 @@ fn p1_resize_keeps_unrelated_fluid_group() {
             .map(|p| p.rect.h)
             .collect();
         assert_eq!(heights, vec![300. + delta, 300. - delta, 300.]);
+    }
+}
+
+#[test]
+fn side_splitter_pushes_past_a_floored_neighbour() {
+    let t = tokens();
+    let bounds = Rect {
+        x: 0.,
+        y: 0.,
+        w: 1200.,
+        h: 900. + 2. * t.metrics.dock_gap,
+    };
+    for (delta, divider_group) in [(500., 0), (-500., 1)] {
+        let mut layout = Layout::preset("design");
+        let di = layout.docks.iter().position(|d| d.id == "right").unwrap();
+        layout.docks[di].groups = ["project", "easing", "fxbrowser"]
+            .into_iter()
+            .map(|id| Group {
+                tabs: vec![id.into()],
+                active: 0,
+                size: Some(300.),
+                collapsed: false,
+            })
+            .collect();
+        let natural = Default::default();
+        let before = layout.geometry_with_panel_heights(bounds, &t, &natural);
+        let divider = before
+            .dividers
+            .iter()
+            .find(|d| d.dock == di && d.group == Some(divider_group))
+            .unwrap()
+            .clone();
+        layout.resize_with_panel_heights(&divider, delta, bounds, &t, &natural);
+        let after = layout.geometry_with_panel_heights(bounds, &t, &natural);
+        let h: Vec<f32> = after
+            .panels
+            .iter()
+            .filter(|p| p.dock == di)
+            .map(|p| p.rect.h)
+            .collect();
+        let floors: Vec<f32> = layout.docks[di]
+            .groups
+            .iter()
+            .map(|g| group_least(g, &t))
+            .collect();
+        assert!((h.iter().sum::<f32>() - 900.).abs() < 0.5, "column keeps its height: {h:?}");
+        if delta > 0. {
+            // The middle panel reached its floor and the last one gave too.
+            assert!((h[1] - floors[1]).abs() < 0.5, "middle floored: {h:?}");
+            assert!(h[2] < 300., "last panel pushed: {h:?}");
+            assert!(h[0] > 300. + (300. - floors[1]), "first took both: {h:?}");
+        } else {
+            assert!((h[1] - floors[1]).abs() < 0.5, "middle floored: {h:?}");
+            assert!(h[0] < 300., "first panel pushed: {h:?}");
+            assert!(h[2] > 300. + (300. - floors[1]), "last took both: {h:?}");
+        }
     }
 }
 

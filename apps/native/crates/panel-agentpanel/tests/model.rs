@@ -459,6 +459,7 @@ fn provider_cannot_switch_during_run_and_model_uses_catalog_ids() {
         claude: true,
         resolves: vec![],
         default_efforts: vec![],
+        skills: vec![],
     };
     p.set_provider("t", Provider::Claude, "sonnet".into(), catalog.clone())
         .unwrap();
@@ -997,6 +998,22 @@ fn media_nonfinal_outcomes_keep_truthful_status_and_full_original_output() {
         ),
         Some(json!({"state":"needs-model"}))
     );
+    // Captions need a model too (Codex names the tool bare, Claude Code
+    // prefixes the server); a running caption job is not a transcription.
+    assert_eq!(
+        media_outcome(
+            "mcp__powermove__generate_captions",
+            &json!("{\"status\":\"model-required\",\"message\":\"No speech model\"}")
+        ),
+        Some(json!({"state":"needs-model"}))
+    );
+    assert!(
+        media_outcome(
+            "generate_captions",
+            &json!("{\"status\":\"transcribing\",\"progress\":0.4}")
+        )
+        .is_none()
+    );
     assert_eq!(
         media_outcome(
             "transcribe_media",
@@ -1011,11 +1028,39 @@ fn media_nonfinal_outcomes_keep_truthful_status_and_full_original_output() {
         )
         .is_none()
     );
+    // Aero's grouped tools: look transcribe and edit captions answer the
+    // same way; any other look or edit output is left alone.
+    for tool in ["look", "edit"] {
+        assert_eq!(
+            media_outcome(
+                tool,
+                &json!("{\"status\":\"model-required\",\"message\":\"No speech model\"}")
+            ),
+            Some(json!({"state":"needs-model"}))
+        );
+        assert!(
+            media_outcome(
+                tool,
+                &json!("{\"status\":\"transcribing\",\"progress\":0.4}")
+            )
+            .is_none()
+        );
+    }
     let mut trace = Trace::default();
     trace.receive(&json!({"kind":"tool-start","itemId":"x","toolName":"transcribe_media","label":"Transcribing"}),0).unwrap();
     trace.receive(&json!({"kind":"tool-end","itemId":"x","isError":true,"output":"{\"status\":\"model-required\"}"}),1).unwrap();
     assert_eq!(trace.rows.get("x").unwrap().value["status"], "done");
     assert_eq!(trace.rows.get("x").unwrap().value["outcome"], "needs-model");
+}
+/// Aero names the Powermove tool a grouped call ran once it knows it: the
+/// row takes that name and label (PM-763).
+#[test]
+fn a_later_tool_start_renames_the_call() {
+    let mut trace = Trace::default();
+    trace.receive(&json!({"kind":"tool-start","itemId":"e","toolName":"edit","label":"Edit"}), 0).unwrap();
+    trace.receive(&json!({"kind":"tool-start","itemId":"e","toolName":"apply_commands","label":"Apply commands"}), 1).unwrap();
+    let row = &trace.rows.get("e").unwrap().value;
+    assert_eq!((&row["toolName"], &row["label"]), (&json!("apply_commands"), &json!("Apply commands")));
 }
 #[test]
 fn single_choice_can_be_toggled_off_and_typed_answer_is_combined() {
@@ -1220,6 +1265,7 @@ fn new_ui_thread_preserves_provider_model_effort_and_requires_its_own_computer_g
             claude: true,
             resolves: vec![],
             default_efforts: vec![],
+            skills: vec![],
         },
     )
     .unwrap();
@@ -1277,6 +1323,7 @@ fn switching_models_keeps_only_an_effort_the_new_model_takes() {
         claude: false,
         resolves: vec![],
         default_efforts: vec![],
+        skills: vec![],
     };
     p.set_provider("t", Provider::Chatgpt, "deep".into(), catalog)
         .unwrap();
@@ -1358,6 +1405,7 @@ fn a_thread_saved_with_no_model_or_default_reads_as_the_providers_default_model(
             ("claude-opus-5-5".into(), "opus".into()),
         ],
         default_efforts: vec![],
+        skills: vec![],
     };
     assert!(
         !catalog
@@ -1401,6 +1449,7 @@ fn a_thread_saved_with_no_model_or_default_reads_as_the_providers_default_model(
     let unflagged = Catalog {
         resolves: vec![],
         default_efforts: vec![],
+        skills: vec![],
         ..catalog.clone()
     };
     assert_eq!(unflagged.resolve(""), "opus");
@@ -1429,6 +1478,7 @@ fn effort_catalog() -> Catalog {
         resolves: vec![("".into(), "sol".into())],
         // The provider names Sol's default; Astra's is left to the usual one.
         default_efforts: vec![("sol".into(), "xhigh".into())],
+        skills: vec![],
     }
 }
 #[test]
@@ -1447,6 +1497,7 @@ fn the_effort_picker_offers_only_the_models_efforts_and_names_its_default() {
     }
     let usual = Catalog {
         default_efforts: vec![],
+        skills: vec![],
         ..catalog.clone()
     };
     assert_eq!(usual.resolve_effort("sol", ""), "medium");
@@ -1884,6 +1935,8 @@ fn stopped_turn_after_text_keeps_only_the_streamed_reply() {
     assert_eq!(reply["role"], "trace");
     assert_eq!(reply["steps"].as_array().unwrap().len(), 1);
     assert_eq!(reply["steps"][0]["text"], "I found the opening shot.");
+    // Its work says it was stopped (no filler row).
+    assert_eq!(reply["stopped"], true);
 }
 
 #[test]

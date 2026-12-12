@@ -186,6 +186,22 @@ pub const TITLE_SAFE: f32 = 0.90;
 pub(crate) const SAFE_COLOR: [f32; 4] = [0.75, 0.75, 0.75, 0.7];
 pub(crate) const GUIDE_COLOR: [f32; 4] = [0.05, 0.35, 1.0, 0.7];
 
+/// A look's guide paint (sRGB) as the engine's linear P3, at the stock
+/// alpha so the picture reads through; `stock` when the look sets none.
+fn guide_paint(paint: Option<u32>, stock: [f32; 4]) -> [f32; 4] {
+    let Some(rgb) = paint else { return stock };
+    let linear = |s: u32| {
+        let v = ((rgb >> s) & 255) as f32 / 255.;
+        if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    let (r, g, b) = (linear(16), linear(8), linear(0));
+    [
+        0.822_462 * r + 0.177_538 * g,
+        0.033_194 * r + 0.966_806 * g,
+        0.017_083 * r + 0.072_397 * g + 0.910_520 * b,
+        stock[3],
+    ]
+}
 fn rect(lines: &mut Vec<OverlayLine>, scale: f32, color: [f32; 4]) {
     let (a, b) = ((1. - scale) / 2., (1. + scale) / 2.);
     for ends in [[a, a, b, a], [b, a, b, b], [b, b, a, b], [a, b, a, a]] {
@@ -193,37 +209,43 @@ fn rect(lines: &mut Vec<OverlayLine>, scale: f32, color: [f32; 4]) {
     }
 }
 /// Normalized to the content viewport, so they register with the picture at
-/// any zoom, size or display.
-pub fn overlay_lines(safe: bool, guides: bool) -> Vec<OverlayLine> {
+/// any zoom, size or display (the engine draws them in the same pass). The
+/// viewer scope's `materials.guides` colours them, in both viewers.
+pub fn overlay_lines(
+    safe: bool,
+    guides: bool,
+    look: &pm_design::look::materials::Guides,
+) -> Vec<OverlayLine> {
     let mut lines = vec![];
+    let safe_color = guide_paint(look.safe, SAFE_COLOR);
+    let guide_color = guide_paint(look.color, GUIDE_COLOR);
     if safe {
-        rect(&mut lines, ACTION_SAFE, SAFE_COLOR);
-        rect(&mut lines, TITLE_SAFE, SAFE_COLOR);
+        rect(&mut lines, ACTION_SAFE, safe_color);
+        rect(&mut lines, TITLE_SAFE, safe_color);
     }
     if guides {
         for third in [1. / 3., 2. / 3.] {
             lines.push(OverlayLine {
                 ends: [third, 0., third, 1.],
-                color: GUIDE_COLOR,
+                color: guide_color,
             });
             lines.push(OverlayLine {
                 ends: [0., third, 1., third],
-                color: GUIDE_COLOR,
+                color: guide_color,
             });
         }
         // Centre cross, 4 % of each axis.
         lines.push(OverlayLine {
             ends: [0.48, 0.5, 0.52, 0.5],
-            color: GUIDE_COLOR,
+            color: guide_color,
         });
         lines.push(OverlayLine {
             ends: [0.5, 0.48, 0.5, 0.52],
-            color: GUIDE_COLOR,
+            color: guide_color,
         });
     }
     lines
 }
-
 /// The finest step in composition pixels (1, 2 or 5 × 10ⁿ) whose spacing
 /// on screen is at least `least` points at `scale`.
 pub fn grid_step(scale: f64, least: f64) -> f64 {
@@ -504,7 +526,7 @@ mod tests {
 
     #[test]
     fn safe_areas_and_guides_are_centred_normalized_geometry_at_any_aspect() {
-        let lines = overlay_lines(true, true);
+        let lines = overlay_lines(true, true, &Default::default());
         assert_eq!(lines.len(), 14);
         for size in [
             [1920., 1080.],
@@ -522,14 +544,14 @@ mod tests {
             assert!((opposite[0] - w * (1. + ACTION_SAFE as f64) / 2.).abs() < 1e-4);
             assert_eq!(inset[1], opposite[1], "first safe-area line is horizontal");
         }
-        let action = overlay_lines(true, false);
+        let action = overlay_lines(true, false, &Default::default());
         assert_eq!(action.len(), 8);
         assert!(
             action
                 .iter()
                 .any(|line| { (line.ends[0] - (1. - TITLE_SAFE) / 2.).abs() < f32::EPSILON })
         );
-        let guides = overlay_lines(false, true);
+        let guides = overlay_lines(false, true, &Default::default());
         assert_eq!(guides.len(), 6);
         assert!(
             guides

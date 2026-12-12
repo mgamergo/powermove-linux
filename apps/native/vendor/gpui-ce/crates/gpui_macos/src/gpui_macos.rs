@@ -28,6 +28,7 @@ use wgpu_renderer as renderer;
 
 pub mod child_window;
 pub mod composition;
+pub mod hierarchy;
 mod composition_accessibility;
 mod composition_accessibility_order;
 pub mod native_text;
@@ -38,7 +39,7 @@ mod platform;
 mod window;
 pub use window::register_cursor;
 #[cfg(feature = "frame-capture")]
-pub use window::{allow_offscreen_windows, split_cursor_is_custom};
+pub use window::{allow_offscreen_windows, hold_windows, release_held_windows, split_cursor_is_custom};
 mod window_appearance;
 
 pub(crate) use dispatcher::*;

@@ -201,6 +201,8 @@ impl Controller {
             "cloudPortal" => crate::cloud::manage_billing(cx),
             "cloudCheckoutCancel" => crate::cloud::cancel_checkout(cx),
             "cloudExtraUsage" => crate::cloud::add_extra_usage(cx),
+            // Settings › Transcription's Buy Aerolite: Checkout for the plan offered.
+            "cloudSubscribeOffered" => crate::cloud::subscribe_offered(cx),
             "cloudBilling" => crate::cloud::refresh_billing(cx),
             command if command.starts_with("cloudCheckout.") => {
                 let plan = command.trim_start_matches("cloudCheckout.").to_owned();
@@ -220,8 +222,20 @@ impl Controller {
                 let accounts = self.builtins.runtime.as_ref().and_then(|r| r.agent_accounts());
                 if let Some(accounts) = accounts {
                     let window = self.account_window(cx);
-                    crate::provider_keys::open(kind, window, accounts, cx)
+                    crate::provider_keys::open(kind, window, Some(accounts), cx)
                 }
+            }
+            // Settings › Transcription › Cloud: the key sheet, and forgetting the key.
+            "providerKey.elevenlabs" => {
+                let window = self.account_window(cx);
+                crate::provider_keys::open(crate::provider_keys::Kind::ElevenLabs, window, None, cx)
+            }
+            "speechCloudKeyRemove" => {
+                std::thread::spawn(|| {
+                    if let Err(e) = crate::transcription::remove_cloud_key() {
+                        eprintln!("[transcription] cloud key not removed: {e}");
+                    }
+                });
             }
             "agentClientsCopy" => crate::agent_clients::copy_setup(cx),
             command
@@ -278,6 +292,19 @@ impl Controller {
     /// Settings › Extensions › Delete…: asks first (default Cancel), then the
     /// folder moves to the archive and the extension unloads everywhere.
     fn archive_extension(&mut self, id: String, cx: &mut Context<Self>) {
+        let window = self.account_window(cx);
+        self.archive_extension_in(id, window, true, None, cx);
+    }
+    /// Archives an extension, attaching any confirmation/error sheet to `window`.
+    /// When `confirm` is false (continuous deletes in Panel Library), runs at once.
+    pub(crate) fn archive_extension_in(
+        &mut self,
+        id: String,
+        window: objc2::rc::Retained<objc2_app_kit::NSWindow>,
+        confirm: bool,
+        on_confirm: Option<Box<dyn FnOnce(&mut App)>>,
+        cx: &mut Context<Self>,
+    ) {
         use crate::alert::{Alert, Button};
         let name = self
             .kernel
@@ -288,20 +315,26 @@ impl Controller {
             .and_then(|r| r.get("name"))
             .and_then(pm_model::Value::as_str)
             .map_or_else(|| id.clone(), str::to_owned);
-        let window = self.account_window(cx);
-        let rx = Alert::new(
-            format!("Delete {name}?"),
-            "Its files move to the archive in your Powermove profile, and its settings are kept.",
-            vec![
-                Button::new("Cancel", false).default().cancel(),
-                Button::new("Delete", true).destructive(),
-            ],
-        )
-        .sheet(&window);
+        let rx = confirm.then(|| {
+            Alert::new(
+                format!("Delete {name}?"),
+                "Its files move to the archive in your Powermove profile, and its settings are kept.",
+                vec![
+                    Button::new("Cancel", false).default().cancel(),
+                    Button::new("Delete", true).destructive(),
+                ],
+            )
+            .sheet(&window)
+        });
         let (kernel, profile) = (self.kernel.clone(), self.profile.clone());
         cx.spawn(async move |_, cx| {
-            if rx.recv().await != Ok(Some(true)) {
-                return;
+            if let Some(rx) = rx {
+                if rx.recv().await != Ok(Some(true)) {
+                    return;
+                }
+                if let Some(on_confirm) = on_confirm {
+                    let _ = cx.update(on_confirm);
+                }
             }
             let done = cx
                 .background_spawn(async move {
@@ -722,6 +755,7 @@ impl Controller {
         // The timeline's playhead layers follow its place: none under Home.
         self.builtins.timeline_place = None;
         self.builtins.viewer_place = None;
+        self.builtins.gizmo_place = None;
         let library = self.library(cx)?;
         let active = self.session.as_ref().map(|s| s.project.clone());
         // Home's own thumbnails: the cache under this profile, and the frame

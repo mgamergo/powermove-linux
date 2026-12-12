@@ -140,6 +140,13 @@
    ]
   },
   {
+   "command": "timeline.tool:split",
+   "args": [],
+   "keys": [
+    "b"
+   ]
+  },
+  {
    "command": "timeline.tool:ripple",
    "args": [],
    "keys": [
@@ -154,6 +161,20 @@
    ]
   },
   {
+   "command": "timeline.moveTrackUp",
+   "args": [],
+   "keys": [
+    "alt+up"
+   ]
+  },
+  {
+   "command": "timeline.moveTrackDown",
+   "args": [],
+   "keys": [
+    "alt+down"
+   ]
+  },
+  {
    "command": "freezeFrame",
    "args": [],
    "keys": [
@@ -161,10 +182,17 @@
    ]
   },
   {
-   "command": "fitView",
+   "command": "timeline.fit",
    "args": [],
    "keys": [
     "shift+z"
+   ]
+  },
+  {
+   "command": "fitView",
+   "args": [],
+   "keys": [
+    "z"
    ]
   },
   {
@@ -189,6 +217,14 @@
    ]
   },
   {
+   "command": "compositionSettings",
+   "args": [],
+   "keys": [
+    "cmd+alt+shift+k",
+    "ctrl+alt+k"
+   ]
+  },
+  {
    "command": "timeline.toggleLink",
    "args": [],
    "keys": [
@@ -207,6 +243,20 @@
    "args": [],
    "keys": [
     "f10"
+   ]
+  },
+  {
+   "command": "timeline.zoomIn",
+   "args": [],
+   "keys": [
+    "cmd+="
+   ]
+  },
+  {
+   "command": "timeline.zoomOut",
+   "args": [],
+   "keys": [
+    "cmd+-"
    ]
   }
  ]

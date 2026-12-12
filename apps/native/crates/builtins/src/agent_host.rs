@@ -53,6 +53,9 @@ pub(crate) struct AgentLink {
     pub completion: Mutex<Option<Arc<crate::agent_completion::Service>>>,
     /// The Powermove account's revision Aero last read its standing for.
     account_revision: AtomicU64,
+    /// Wakes the window's host: a run on a thread the panel isn't showing
+    /// changes no panel publication, yet the toolbar's agent pill reads it.
+    wake: Mutex<Option<Arc<crate::wakers::Wake>>>,
 }
 pub type NoticeSink = dyn Fn(pm_panel_agentpanel::runtime::Notice) + Send + Sync;
 impl Default for AgentLink {
@@ -70,6 +73,7 @@ impl Default for AgentLink {
             notices: Mutex::default(),
             completion: Mutex::default(),
             account_revision: AtomicU64::new(0),
+            wake: Mutex::default(),
         }
     }
 }
@@ -466,6 +470,10 @@ impl AgentLink {
             claude: provider == Provider::Claude,
             resolves,
             default_efforts,
+            skills: pm_agents::skills::library()
+                .into_iter()
+                .map(|s| (s.name, s.description))
+                .collect(),
         }
     }
     /// Republishes the panel's realms (a change made outside an action).
@@ -476,6 +484,14 @@ impl AgentLink {
         for realm in self.realms.shared().iter() {
             let _ = realm.notify_latest(StateChannel::Publication, "__pmBuiltin.publish()");
         }
+        let wake = self.wake.shared().clone();
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+    /// The window whose host hears every change to the runs.
+    pub(crate) fn set_wake(&self, wake: Arc<crate::wakers::Wake>) {
+        *self.wake.shared() = Some(wake);
     }
 }
 /// The development switch's fake model is listed: a debug build only.
@@ -498,6 +514,7 @@ impl AgentCarry {
             return None;
         }
         link.realms.shared().clear();
+        *link.wake.shared() = None;
         Some(Self(Some((link.clone(), state.clone()))))
     }
     /// Hand the runs to a new application window; nothing is cancelled.
@@ -577,8 +594,10 @@ pub fn admit(action: &Value, connected: bool, live: bool) -> Result<(), String> 
             "draft" | "focus" | "newThread" | "switchThread" | "deleteThread" | "disclose"
             | "openAttachment" | "removeAttachment" | "citations" | "setProvider" | "setModel"
             | "chooseAnswer" | "typeAnswer" | "keepResult" | "undoResult" | "applyPlan"
-            | "dismissPlan" | "dismissInterrupted" | "openSettings" | "subscribe",
+            | "dismissPlan" | "dismissInterrupted" | "openSettings" | "subscribe" | "queueRemove"
+            | "queueEdit" | "queueSave" | "queueCancel",
         ) => true,
+        Some("queueSend") => connected || live,
         Some("stop" | "stopTask") => true,
         Some("answer") => connected || live,
         Some("submit") => connected || live,
@@ -617,6 +636,26 @@ pub fn sends(action: &Value) -> bool {
             && action["key"]["shiftKey"] != true
             && action["key"]["composing"] != true
             && action["key"]["repeat"] != true
+}
+/// Queue (the line over the composer): behind the running turn, even where
+/// the harness could take the words now.
+pub fn asks_to_queue(action: &Value) -> bool {
+    action["type"] == "submit" && action["queue"] == true
+}
+/// How the running turn takes a word now: `live` (the harness reads it
+/// mid-turn), `restart` (the turn stops and starts again with it), or none.
+pub fn steering(state: &AgentState, thread: &str) -> Value {
+    match state
+        .panel
+        .session(thread)
+        .ok()
+        .and_then(|s| s.run.as_ref())
+    {
+        Some(run) if run.stopping => Value::Null,
+        Some(run) if state.runs.restarts_to_steer(&run.id) => "restart".into(),
+        Some(run) if state.runs.steerable(&run.id) => "live".into(),
+        _ => Value::Null,
+    }
 }
 pub fn queue_composer_send(state: &AgentState, thread: &str) -> Result<bool, String> {
     let session = state.panel.session(thread).map_err(|e| e.to_string())?;
@@ -1749,6 +1788,22 @@ mod tests {
         );
         assert_eq!(std::fs::read(&images[0]).unwrap(), [0, 255]);
         assert_eq!(files[1]["promptNote"], "Viewer · 0:02.23");
+    }
+    /// w269: a run on a thread the Agent panel isn't showing republishes an
+    /// unchanged panel, which wakes nobody; the window's host is woken
+    /// itself, so the toolbar's agent pill follows every running thread.
+    #[test]
+    fn every_change_to_the_runs_wakes_the_windows_host() {
+        use std::sync::atomic::AtomicUsize;
+        let link = AgentLink::default();
+        let woken = Arc::new(AtomicUsize::new(0));
+        let count = woken.clone();
+        link.set_wake(Arc::new(move || {
+            count.fetch_add(1, Ordering::AcqRel);
+        }));
+        link.publish_now();
+        link.publish();
+        assert_eq!(woken.load(Ordering::Acquire), 2);
     }
     #[test]
     fn typing_is_fenced_by_the_draft_not_by_unrelated_republishes() {

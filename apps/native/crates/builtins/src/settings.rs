@@ -79,6 +79,9 @@ const EXPORT_FRAME_RATES: [f64; 8] = [
     60000. / 1001.,
     60.,
 ];
+/// The mastering peaks an HDR project offers, in nits (Settings › Project ›
+/// Color and New Project); 1000 is the default.
+pub const MASTERING_PEAKS: [u16; 4] = [600, 1000, 2000, 4000];
 /// The shipped composition sizes (v1.2.0 RESOLUTION_PRESETS) as (label,
 /// width, height), in menu order. Every size picker offers these, then Custom.
 pub const RESOLUTIONS: [(&str, u32, u32); 6] = [
@@ -94,6 +97,20 @@ impl Backend {
     /// Live subscription rows. These replace the catalogue's disabled ones by id.
     pub(crate) fn account_rows(&mut self) -> Vec<Value> {
         let mut rows = cloud_rows(&self.native.facts["cloud"]);
+        #[cfg(target_os = "linux")]
+        for row in &mut rows {
+            if row["id"] == "account.remember" {
+                row["hidden"] = json!(true);
+            } else if row["action"] == "account.sign-in" && self.native.facts["cloud"]["sessionEnded"] != true {
+                row["detail"] = json!("Sign in by email to manage your plan and use Powermove Cloud.");
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if self.native.facts["cloud"]["billing"]["state"] == "ready" {
+            rows.push(json!({"id":"account.refresh-plan","section":"account","group":"Plan",
+                "label":"Plan and credits","control":"action","action":"account.billing-refresh",
+                "actionLabel":"Refresh","disabled":self.native.facts["cloud"]["busy"] == true}));
+        }
         // A switch acts through its native binding lease.
         if let Some(remember) = rows.iter_mut().find(|r| r["id"] == "account.remember")
             && let Ok(fields) = self.fields(&json!(["account.remember"]))
@@ -134,7 +151,25 @@ impl Backend {
             row["detail"] = json!(detail);
             row
         };
-        let mut rows = self.powermove_provider_rows(&row, &action);
+        // A runtime's first download: its bar beside Cancel, the line under
+        // the title; a failed one says why beside Try Again.
+        let downloading = |mut row: Value, status: &pm_agents::account::Status| {
+            if let Some(download) = status.download {
+                row["progress"] = download.fraction().map_or(Value::Null, |f| json!(f));
+            }
+            row
+        };
+        let failed = |status: &pm_agents::account::Status| {
+            matches!(
+                status.download,
+                Some(pm_agents::account::Download::Failed(_))
+            )
+        };
+        let mut rows = if self.native.agent_link.environment().is_some_and(|env| env.aero.is_some()) {
+            self.powermove_provider_rows(&row, &action)
+        } else {
+            Vec::new()
+        };
         let accounts = self.native.agent_link.accounts();
         // OpenAI: Sign in with ChatGPT (Codex's sign-in) or an API key, in
         // Codex's own Keychain item.
@@ -199,12 +234,12 @@ impl Backend {
                 }
             }
             Some((State::Connecting, status)) => {
-                rows.push(action(
+                rows.push(downloading(action(
                     row("openai", OPENAI, "Sign in with ChatGPT"),
                     "providers.openai.sign-out",
                     "Cancel",
                     status.detail.clone().unwrap_or_else(|| "Finish signing in in your browser.".into()),
-                ));
+                ), status));
                 if let Some(url) = &status.copy_url {
                     let mut copy = action(
                         row("openai-copy-url", OPENAI, "Sign-in URL"),
@@ -237,14 +272,17 @@ impl Backend {
                 ));
             }
             _ => {
-                let detail = openai.and_then(|s| s.detail).map_or_else(
-                    || format!("Signed out. {both}"),
-                    |d| format!("Signed out. {d}"),
-                );
+                let retry = openai.as_ref().is_some_and(failed);
+                let detail = openai.and_then(|s| s.detail);
+                let detail = match (retry, detail) {
+                    (true, Some(d)) => d,
+                    (_, None) => format!("Signed out. {both}"),
+                    (_, Some(d)) => format!("Signed out. {d}"),
+                };
                 rows.push(action(
                     row("openai", OPENAI, "Sign in with ChatGPT"),
                     "providers.openai.sign-in",
-                    "Sign In…",
+                    if retry { "Try Again" } else { "Sign In…" },
                     detail,
                 ));
                 rows.push(action(
@@ -273,18 +311,33 @@ impl Backend {
                     r["target"] = json!(who);
                     r
                 }
-                State::Connecting => action(
-                    row("claude", ANTHROPIC, "Sign in with Claude"),
-                    "providers.claude.sign-out",
-                    "Cancel",
-                    claude.detail.clone().unwrap_or_default(),
+                State::Connecting => downloading(
+                    action(
+                        row("claude", ANTHROPIC, "Sign in with Claude"),
+                        "providers.claude.sign-out",
+                        "Cancel",
+                        claude.detail.clone().unwrap_or_default(),
+                    ),
+                    &claude,
                 ),
-                State::Disconnected => action(
+                State::Disconnected if failed(&claude) => action(
                     row("claude", ANTHROPIC, "Sign in with Claude"),
                     "providers.claude.sign-in",
-                    "Sign In…",
-                    format!("Signed out. {terms}"),
+                    "Try Again",
+                    claude.detail.clone().unwrap_or_default(),
                 ),
+                State::Disconnected => {
+                    let detail = claude.detail.as_deref().map_or_else(
+                        || format!("Signed out. {terms}"),
+                        |d| format!("Signed out. {d}"),
+                    );
+                    action(
+                        row("claude", ANTHROPIC, "Sign in with Claude"),
+                        "providers.claude.sign-in",
+                        "Sign In…",
+                        detail,
+                    )
+                }
                 State::Checking => {
                     let mut r = row("claude", ANTHROPIC, "Sign in with Claude");
                     r["value"] = json!("Checking…");
@@ -505,7 +558,7 @@ impl Backend {
                 let or =
                     |key: &str, default: &str| r[key].as_str().map_or(json!(default), |v| json!(v));
                 let group = match r["id"].as_str() {
-                    Some("media.importToTimeline" | "media.stillDuration") => "Import",
+                    Some("media.importToTimeline" | "media.stillDuration" | "media.frameFit") => "Import",
                     Some("media.renderLimit") => "Storage",
                     Some("media.cacheLimit") => "Powermove",
                     _ => "Proxies",
@@ -681,8 +734,8 @@ impl Backend {
             "label":"Mastering Peak","control":"choice","value":color
                 .and_then(|c| c.get("masteringPeak"))
                 .map(|n| wire(&n.to_value())).unwrap_or(json!(1000)),
-            "options":[{"v":600,"label":"600 nits"},{"v":1000,"label":"1000 nits"},
-                {"v":2000,"label":"2000 nits"},{"v":4000,"label":"4000 nits"}],
+            "options":MASTERING_PEAKS.iter()
+                .map(|p| json!({"v":p,"label":format!("{p} nits")})).collect::<Vec<_>>(),
             "detail":"The brightest light HDR delivery keeps. Brighter sources roll off to it.",
             "binding":fields["project.masteringPeak"],"disabled":!hdr}),
         );
@@ -812,6 +865,9 @@ impl Backend {
         // page showed: it stands while the extension is listed. (Turning one
         // off moves the page on at once, as its host unloads it; the next
         // switch was refused as stale.)
+        if action["type"] == "mod.toggle" {
+            return Ok(true);
+        }
         if action["type"] == "extension.enabled" {
             let latest = self.settings_snapshot()?;
             return Ok(latest["extensions"]
@@ -1031,9 +1087,104 @@ impl Backend {
                     .push(("command".into(), json!({ "name": name })));
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
+            Some("write") if action["id"] == "speech.onImport" => {
+                let store = crate::speech::store().ok_or("Transcription isn’t available here")?;
+                let on = action["value"]
+                    .as_bool()
+                    .ok_or("Transcribe Speech on Import must be on or off")?;
+                store.set_transcribe_on_import(on)?;
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
+            Some("write") if action["id"] == "speech.cloud" => {
+                let store = crate::speech::store().ok_or("Transcription isn’t available here")?;
+                let on = action["value"]
+                    .as_bool()
+                    .ok_or("Transcribe in the Cloud must be on or off")?;
+                if on && crate::speech::cloud_key().is_none() {
+                    return Err("Add your ElevenLabs API key first.".into());
+                }
+                store.set_cloud(on)?;
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
+            // Cloud | Local: Powermove Cloud or this Mac's models (the person's
+            // own key stays on until turned off under Advanced).
+            Some("write") if action["id"] == "speech.source" => {
+                use pm_transcribe::store::Source;
+                let store = crate::speech::store().ok_or("Transcription isn’t available here")?;
+                let source = match action["value"].as_str() {
+                    Some("cloud") if store.source() == Source::Byo => Source::Byo,
+                    Some("cloud") => Source::Powermove,
+                    Some("local") => Source::Local,
+                    _ => return Err("Choose Cloud or Local.".into()),
+                };
+                store.set_source(source)?;
+                crate::speech::set_note(None);
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
+            Some("row") if action["action"] == "speech.buy" => {
+                self.native
+                    .platform
+                    .push(("command".into(), json!({ "name": "cloudSubscribeOffered" })));
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
+            // The secure field and the Keychain are the app's.
+            Some("row")
+                if matches!(
+                    action["action"].as_str(),
+                    Some("speech.cloud.key" | "speech.cloud.key.remove")
+                ) =>
+            {
+                let name = if action["action"] == "speech.cloud.key" {
+                    "providerKey.elevenlabs"
+                } else {
+                    "speechCloudKeyRemove"
+                };
+                self.native
+                    .platform
+                    .push(("command".into(), json!({ "name": name })));
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
             Some("write") if action["id"] == "speech.language" => {
                 let store = crate::speech::store().ok_or("Transcription isn’t available here")?;
                 store.set_language(action["value"].as_str().ok_or("Choose a language.")?)?;
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
+            Some("write") if action["id"] == "theme.mode" => {
+                let mode = action["value"]
+                    .as_str()
+                    .filter(|m| matches!(*m, "system" | "light" | "dark"))
+                    .ok_or("Theme mode must be system, light, or dark")?;
+                self.native.platform.push((
+                    "command".into(),
+                    json!({"name": "themeMode", "args": [mode]}),
+                ));
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
+            Some("write") if action["id"] == "theme.preset" => {
+                let id = action["value"]
+                    .as_str()
+                    .filter(|id| pm_design::ThemeOverride::preset(id).is_some())
+                    .ok_or("Unknown theme preset")?;
+                self.native.platform.push((
+                    "command".into(),
+                    json!({"name": "themePreset", "args": [id]}),
+                ));
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
+            Some("write") if action["id"] == "workspace.preset" => {
+                let id = action["value"]
+                    .as_str()
+                    .filter(|id| {
+                        matches!(
+                            *id,
+                            "powermove" | "after-effects" | "premiere-pro" | "davinci-resolve"
+                        )
+                    })
+                    .ok_or("Unknown workspace preset")?;
+                self.native.platform.push((
+                    "command".into(),
+                    json!({"name": "workspacePreset", "args": [id]}),
+                ));
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
             Some("write") => {
@@ -1151,6 +1302,15 @@ impl Backend {
                 ))
             }
             Some("extensions.retry") => Ok(NativeCommand::Value(self.settings_snapshot()?)),
+            Some("mod.toggle") => {
+                let id = action["id"].as_str().ok_or("Interface mod id")?;
+                let enabled = action["enabled"].as_bool().ok_or("Interface mod enabled")?;
+                self.native.platform.push((
+                    "command".into(),
+                    json!({"name": "modToggle", "args": [id, enabled]}),
+                ));
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
             Some("speech") => {
                 let store = crate::speech::store().ok_or("Transcription isn’t available here")?;
                 let id = action["id"].as_str().ok_or("Speech model")?;
@@ -1255,6 +1415,12 @@ impl Backend {
                 self.native
                     .platform
                     .push(("command".into(), json!({"name": "bringWorkspace"})));
+                Ok(NativeCommand::Value(self.settings_snapshot()?))
+            }
+            Some("row") if action["action"] == "theme.reset" => {
+                self.native
+                    .platform
+                    .push(("command".into(), json!({"name": "themeReset"})));
                 Ok(NativeCommand::Value(self.settings_snapshot()?))
             }
             // Keychain consent belongs to the app: it asks before anything is read.
@@ -1693,6 +1859,16 @@ pub(crate) fn billing_rows(billing: &Value, busy: bool) -> Vec<Value> {
     ));
     daily["days"] = billing["daily"].clone();
     daily["slots"] = billing["periodDays"].clone();
+    // One pool: transcription's share beside inference's, once it used some.
+    let transcription = billing["usage"]["transcription"].as_u64().unwrap_or(0);
+    if transcription > 0 {
+        daily["detail"] = json!(format!(
+            "Inference {} · Transcription {}",
+            pm_agents::inference::grouped(billing["usage"]["inference"].as_u64().unwrap_or(0)),
+            pm_agents::inference::grouped(transcription)
+        ));
+        daily["reading"] = json!(true);
+    }
     rows.push(daily);
     if out && let Some(upgrade) = billing["upgrade"].as_object() {
         let label = format!(
@@ -1854,8 +2030,15 @@ pub(crate) fn agent_client_rows(agents: &Value) -> Vec<Value> {
                 _ if custom => "Powermove is set up in this app.".into(),
                 _ => client["detail"].as_str().unwrap_or_default().into(),
             });
-        let mut row = json!({"id":format!("agents.{id}"),"section":"agents","group":"Other Agent Apps",
-            "label":client["name"],"detail":detail,"disabled":busy.is_some()});
+        let label = match id {
+            "claude-desktop" => "Claude Desktop",
+            _ => client["name"].as_str().unwrap_or_default(),
+        };
+        let mut row = json!({"id":format!("agents.{id}"),"section":"agents","group":"MCP Server (External Agent Apps)",
+            "label":label,"detail":detail,"disabled":busy.is_some()});
+        if let Some(error) = agents["errors"][id].as_str().filter(|e| !e.is_empty()) {
+            row["error"] = json!(error);
+        }
         let working = busy == Some(id);
         match (client["state"].as_str(), custom) {
             (Some("connected"), false) => {
@@ -1883,8 +2066,8 @@ pub(crate) fn agent_client_rows(agents: &Value) -> Vec<Value> {
         }
         rows.push(row);
     }
-    rows.push(json!({"id":"agents.other","section":"agents","group":"Other Agent Apps",
-        "label":"Any Other Agent","control":"action","action":"agents.copy",
+    rows.push(json!({"id":"agents.other","section":"agents","group":"MCP Server (External Agent Apps)",
+        "label":"Any Other MCP App","control":"action","action":"agents.copy",
         "actionLabel":if agents["notes"]["other"] == "Copied." { "Copied" } else { "Copy Setup" },
         "detail":"Paste into any app that supports MCP servers, such as Cline, Roo Code or Kiro. It runs on that app’s own plan."}));
     rows
@@ -1896,14 +2079,77 @@ fn number(value: &Value, min: f64, max: f64) -> Result<f64, String> {
         .ok_or("Invalid setting value".into())
 }
 
+pub(crate) fn theme_tokens_schema(
+    scheme: pm_design::Scheme,
+    override_state: Option<&pm_design::ThemeOverride>,
+) -> Result<Value, String> {
+    let entries = match override_state {
+        Some(over) => over
+            .schema(scheme, pm_design::Accessibility::default())
+            .map_err(|e| e.0)?,
+        None => pm_design::Tokens::new(scheme, pm_design::Accessibility::default()).schema(),
+    };
+    serde_json::to_value(entries).map_err(|e| e.to_string())
+}
+
 pub(crate) fn validate_profile(key: &str, value: &Value) -> Result<(), String> {
+    if key == "themeOverride" {
+        if value.is_null() {
+            return Ok(());
+        }
+        let parsed: pm_design::ThemeOverride = serde_json::from_value(value.clone())
+            .map_err(|e| format!("Invalid themeOverride: {e}"))?;
+        if let Some(mode) = parsed.mode.as_deref()
+            && !matches!(mode, "system" | "light" | "dark")
+        {
+            return Err("Invalid themeOverride mode".into());
+        }
+        parsed
+            .resolve(pm_design::Scheme::Dark, Default::default())
+            .map_err(|e| e.0)?;
+        parsed
+            .resolve(pm_design::Scheme::Light, Default::default())
+            .map_err(|e| e.0)?;
+        return Ok(());
+    }
+    if key == "chromeOverride" {
+        if value.is_null() {
+            return Ok(());
+        }
+        let Some(obj) = value.as_object() else {
+            return Err("chromeOverride must be a JSON object or null".into());
+        };
+        if obj
+            .get("panelHeaders")
+            .or_else(|| obj.get("panel_headers"))
+            .and_then(Value::as_object)
+            .is_some_and(|m| m.keys().any(|k| k.eq_ignore_ascii_case("settings")))
+        {
+            return Err("settings panel header is protected".into());
+        }
+        if obj
+            .get("toolbar")
+            .and_then(|t| t.get("hidden"))
+            .and_then(Value::as_array)
+            .is_some_and(|h| {
+                h.iter()
+                    .filter_map(Value::as_str)
+                    .any(|id| id.eq_ignore_ascii_case("settings"))
+            })
+        {
+            return Err("settings toolbar item is protected".into());
+        }
+        return Ok(());
+    }
     let valid = match key {
         "themeMode" => matches!(value.as_str(), Some("system" | "light" | "dark")),
         "openProjectsIn" => matches!(value.as_str(), Some("tabs" | "windows")),
         "previewMemoryMiB" => value
             .as_f64()
             .is_some_and(|n| [0., 128., 256., 512., 1024., 2048.].contains(&n)),
-        "autoDownloadCloudMedia" | "restoreWindows" | "shareUsageData" => value.is_boolean(),
+        "autoDownloadCloudMedia" | "restoreWindows" | "shareUsageData" | "autoDownloadUpdates" => {
+            value.is_boolean()
+        }
         _ => false,
     };
     if valid {
@@ -2197,6 +2443,11 @@ mod cloud_tests {
         assert_eq!(lite[1]["meter"], json!({"used":188,"included":1000}));
         assert_eq!(lite[2]["value"], "188 used");
         assert_eq!(lite[2]["slots"], 30);
+        assert!(lite[2]["detail"].is_null(), "no transcription yet: no split");
+        // One pool: transcription beside inference once it used some.
+        let split = billing_rows(&ready(json!({"usage":{"inference":150,"transcription":38}})), false);
+        assert_eq!(split[2]["value"], "188 used");
+        assert_eq!(split[2]["detail"], "Inference 150 · Transcription 38");
         // Cancelling, past due.
         let cancelling = billing_rows(&ready(json!({"cancelAtPeriodEnd":true})), false);
         assert_eq!(cancelling[0]["value"], "Cancels Dec 25");
@@ -2384,10 +2635,82 @@ mod agent_client_tests {
             {"id":"vscode","name":"VS Code","detail":"","state":"connected","custom":true}],
             "notes":{"claude-desktop":"Quit and reopen Claude to use it."}}));
         assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0]["group"], "MCP Server (External Agent Apps)");
         assert_eq!(rows[0]["actionLabel"], "Add Powermove");
+        assert_eq!(rows[1]["label"], "Claude Desktop");
         assert_eq!(rows[1]["action"], "agents.remove");
         assert_eq!(rows[1]["detail"], "Quit and reopen Claude to use it.");
         assert_eq!(rows[2]["value"], "Added");
         assert_eq!(rows[3]["action"], "agents.copy");
+    }
+    #[test]
+    fn agent_app_rows_surface_errors_visibly() {
+        let rows = agent_client_rows(&json!({"revision":2,"clients":[
+            {"id":"claude-code","name":"Claude Code","detail":"Your Claude plan.","state":"connected","custom":false}],
+            "notes":{},
+            "errors":{"claude-code":"Claude Code could not change its settings."}}));
+        assert_eq!(rows[0]["id"], "agents.claude-code");
+        assert_eq!(rows[0]["error"], "Claude Code could not change its settings.");
+    }
+}
+
+#[cfg(test)]
+mod theme_and_chrome_tests {
+    use super::{theme_tokens_schema, validate_profile};
+    use serde_json::json;
+
+    #[test]
+    fn theme_override_and_chrome_override_profiles_validate() {
+        assert!(validate_profile("themeOverride", &json!(null)).is_ok());
+        assert!(
+            validate_profile(
+                "themeOverride",
+                &json!({
+                    "mode": "dark",
+                    "darkTokens": { "colors.window": "#1D1D1D", "metrics.gap": 4 }
+                })
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_profile(
+                "themeOverride",
+                &json!({ "darkTokens": { "colors.unknown": "#FFFFFF" } })
+            )
+            .is_err()
+        );
+        assert!(
+            validate_profile(
+                "chromeOverride",
+                &json!({
+                    "panel_headers": { "assets": { "title": "Project" } },
+                    "toolbar": { "hidden": ["export"] }
+                })
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_profile(
+                "chromeOverride",
+                &json!({ "toolbar": { "hidden": ["settings"] } })
+            )
+            .is_err()
+        );
+        assert!(
+            validate_profile(
+                "chromeOverride",
+                &json!({ "panel_headers": { "settings": { "hidden": true } } })
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn theme_tokens_schema_lists_all_patchable_tokens() {
+        let schema = theme_tokens_schema(pm_design::Scheme::Dark, None).unwrap();
+        let arr = schema.as_array().unwrap();
+        assert_eq!(arr.len(), pm_design::Tokens::PATCHABLE.len());
+        assert!(arr.iter().any(|e| e["name"] == "colors.window"));
+        assert!(arr.iter().any(|e| e["name"] == "colors.accent"));
     }
 }

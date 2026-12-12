@@ -11,22 +11,13 @@ use serde_json::Value;
 use std::path::PathBuf;
 
 const ROLES: &[(&str, &str)] = &[
-    (
-        "colors.welcome_ground",
-        "Welcome stage: the ground left of the window",
-    ),
-    (
-        "colors.welcome_field_light",
-        "Welcome stage: the orange field, light end",
-    ),
-    (
-        "colors.welcome_field_deep",
-        "Welcome stage: the orange field, deep end",
-    ),
-    (
-        "colors.brand_claude",
-        "Anthropic's mark colour for the Claude Code mark",
-    ),
+    ("colors.welcome_ground", "Welcome stage: the ground left of the window"),
+    ("colors.welcome_field_light", "Welcome stage: the orange field, light end"),
+    ("colors.welcome_field_deep", "Welcome stage: the orange field, deep end"),
+    ("colors.welcome_section_light", "Welcome stage: the Your Interface section's violet field, light end"),
+    ("colors.welcome_section_deep", "Welcome stage: the Your Interface section's violet field, deep end"),
+    ("colors.welcome_section_accent", "Welcome stage: the accent of the Your Interface section's buttons and picks"),
+    ("colors.brand_claude", "Anthropic's mark colour for the Claude Code mark"),
     ("colors.white", "Pure white: marks over the welcome field"),
     (
         "colors.black",
@@ -764,7 +755,61 @@ const ROLES: &[(&str, &str)] = &[
         "Gizmo stroke and keyline width over the image",
     ),
     ("metrics.rotation_stem", "Rotation handle stem length"),
+    (
+        "metrics.rotate_reach",
+        "Turn zone past a transform box corner",
+    ),
     ("metrics.anchor_mark", "Anchor point crosshair circle"),
+    ("metrics.transform_anchor", "Transform box anchor ring"),
+    (
+        "metrics.gizmo_halo",
+        "Transform box hairline and anchor shadow opacity",
+    ),
+    (
+        "metrics.gizmo_halo_radius",
+        "Transform box hairline and anchor shadow blur",
+    ),
+    (
+        "metrics.gizmo_frame_opacity",
+        "Transform box hairline and anchor opacity",
+    ),
+    (
+        "metrics.gizmo_hover_opacity",
+        "Viewer hover outline opacity",
+    ),
+    ("metrics.transform_handle", "Transform handle square"),
+    (
+        "metrics.transform_handle_hover",
+        "Transform handle under the pointer",
+    ),
+    (
+        "metrics.transform_handle_radius",
+        "Transform handle corner radius",
+    ),
+    (
+        "metrics.transform_handle_edge",
+        "Transform handle edge opacity",
+    ),
+    (
+        "metrics.transform_handle_shadow",
+        "Transform handle shadow opacity",
+    ),
+    (
+        "metrics.transform_handle_shadow_hover",
+        "Transform handle shadow opacity under the pointer",
+    ),
+    (
+        "metrics.transform_handle_blur",
+        "Transform handle shadow blur",
+    ),
+    (
+        "metrics.transform_handle_blur_hover",
+        "Transform handle shadow blur under the pointer",
+    ),
+    (
+        "metrics.transform_handle_drop",
+        "Transform handle shadow drop",
+    ),
     ("metrics.tangent_end", "Bézier tangent end circle"),
     ("metrics.checker", "Transparency checkerboard square"),
     (

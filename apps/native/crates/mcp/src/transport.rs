@@ -1,6 +1,6 @@
 //! Newline-delimited JSON-RPC stdio and the shipped authenticated
 //! loopback bridge ({id,method,name,arguments}, discovered by connection.json).
-use crate::{Automation, Error, McpSession, Result, catalog, failure};
+use crate::{Automation, Error, McpSession, Result, failure};
 use serde_json::{Value, json};
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::MetadataExt;
@@ -87,6 +87,68 @@ impl Stream {
 
     fn shutdown(&self, how: std::net::Shutdown) -> std::io::Result<()> {
         socket!(self, stream => stream.shutdown(how))
+    }
+
+    fn fd(&self) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd;
+        socket!(self, stream => stream.as_raw_fd())
+    }
+}
+
+/// While a call runs, watches its client: an end of its socket (the agent's
+/// process died, or its harness killed it) sets `lost`, which halts a running
+/// script so it rolls back as a failed one does (w223). Data from the client
+/// ends the watch; nothing is read. Dropping the watch ends it.
+struct ClientWatch {
+    done: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+impl ClientWatch {
+    fn start(stream: &Stream, lost: Arc<AtomicBool>) -> Self {
+        let done = Arc::new(AtomicBool::new(false));
+        let fd = stream.fd();
+        let watching = done.clone();
+        // The fd outlives the watch: the connection keeps its stream until
+        // after the call this watch belongs to returns and joins it.
+        let worker = thread::Builder::new()
+            .name("mcp-client-watch".into())
+            .spawn(move || {
+                while !watching.load(Ordering::Acquire) {
+                    let mut poll = libc::pollfd {
+                        fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: one valid pollfd for an fd the connection holds open.
+                    let ready = unsafe { libc::poll(&mut poll, 1, 200) };
+                    if ready <= 0 {
+                        continue;
+                    }
+                    let mut byte = 0u8;
+                    // SAFETY: peeks at most one byte into a local; nothing is consumed.
+                    let n = unsafe {
+                        libc::recv(fd, (&raw mut byte).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT)
+                    };
+                    let would_block = n < 0
+                        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock;
+                    if n == 0 || (n < 0 && !would_block) {
+                        lost.store(true, Ordering::Release);
+                    }
+                    if !would_block {
+                        return;
+                    }
+                }
+            })
+            .ok();
+        Self { done, worker }
+    }
+}
+impl Drop for ClientWatch {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -778,7 +840,19 @@ pub trait ToolConnection {
     fn bind_agent_run(&mut self, _token: &str) {}
     fn list(&mut self) -> Result<Value>;
     fn invoke(&mut self, name: &str, args: Value) -> Result<Value>;
+    /// [`Self::invoke`], with the call's progress lines (`pm.progress`)
+    /// handed to `on` while it runs, where the connection carries them.
+    fn invoke_progress(&mut self, name: &str, args: Value, _on: &mut dyn FnMut(Value)) -> Result<Value> {
+        self.invoke(name, args)
+    }
+    /// Where the next calls' progress lines go (None: nowhere).
+    fn set_progress(&mut self, _sink: Option<Box<dyn FnMut(Value) + Send>>) {}
     fn disconnect(&mut self) -> Result<()>;
+    /// Set when the client is gone while a call runs: a script halts and
+    /// rolls back. `None`: this connection does not watch.
+    fn lost_flag(&self) -> Option<Arc<AtomicBool>> {
+        None
+    }
 }
 impl ToolConnection for McpSession {
     fn bind_agent_run(&mut self, run: &str) {
@@ -790,8 +864,14 @@ impl ToolConnection for McpSession {
     fn invoke(&mut self, name: &str, args: Value) -> Result<Value> {
         Ok(self.call(name, args))
     }
+    fn set_progress(&mut self, sink: Option<Box<dyn FnMut(Value) + Send>>) {
+        self.progress_sink = sink;
+    }
     fn disconnect(&mut self) -> Result<()> {
         self.close()
+    }
+    fn lost_flag(&self) -> Option<Arc<AtomicBool>> {
+        Some(self.connection_lost())
     }
 }
 pub struct Rpc<T: ToolConnection = McpSession> {
@@ -806,6 +886,12 @@ impl<T: ToolConnection> Rpc<T> {
         }
     }
     pub fn handle(&mut self, m: Value) -> Option<Value> {
+        self.handle_with(m, &mut |_| {})
+    }
+    /// [`Self::handle`], writing a `tools/call`'s progress notifications
+    /// through `notify` while it runs when the client asked for them
+    /// (`_meta.progressToken`).
+    pub fn handle_with(&mut self, m: Value, notify: &mut dyn FnMut(Value)) -> Option<Value> {
         let error = |id: Value, code: i32, message: &str| {
             Some(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}}))
         };
@@ -831,7 +917,7 @@ impl<T: ToolConnection> Rpc<T> {
                     .as_str()
                     .filter(|v| versions.contains(v))
                     .unwrap_or(versions[0]);
-                json!({"protocolVersion":version,"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"powermove","version":"1.0.0"},"instructions":catalog::catalog()["instructions"]})
+                json!({"protocolVersion":version,"capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"powermove","version":"1.0.0"},"instructions":pm_agents::AGENT_INSTRUCTIONS})
             }
             "ping" => json!({}),
             _ if !self.initialized => {
@@ -850,9 +936,19 @@ impl<T: ToolConnection> Rpc<T> {
                 if !args.is_object() || !m["params"]["name"].is_string() {
                     return error(id, -32602, "Invalid tool arguments");
                 }
-                match self
-                    .session
-                    .invoke(m["params"]["name"].as_str().unwrap(), args)
+                let name = m["params"]["name"].as_str().unwrap();
+                let token = m["params"]["_meta"]["progressToken"].clone();
+                let outcome = if token.is_string() || token.is_number() {
+                    let mut n = 0u64;
+                    self.session.invoke_progress(name, args, &mut |p| {
+                        n += 1;
+                        notify(json!({"jsonrpc":"2.0","method":"notifications/progress",
+                            "params":{"progressToken":token,"progress":n,"message":p["message"]}}));
+                    })
+                } else {
+                    self.session.invoke(name, args)
+                };
+                match outcome
                 {
                     Ok(v) => v,
                     Err(e) => failure(e),
@@ -874,17 +970,32 @@ impl<T: ToolConnection> Rpc<T> {
     }
 }
 pub(crate) fn line(reader: &mut impl BufRead) -> std::io::Result<Option<Vec<u8>>> {
+    line_within(reader, MAX_LINE, "MCP request exceeds 2 MiB")
+}
+/// The host's replies carry images (render_frames, contact sheets, panel
+/// captures) and are bounded by the tools that make them, not by the 2 MiB
+/// request cap: two 960 px renders overflowed it, and the bridge then dropped
+/// the agent's session.
+pub(crate) const MAX_REPLY: usize = 256 * 1024 * 1024;
+pub(crate) fn reply_line(reader: &mut impl BufRead) -> std::io::Result<Option<Vec<u8>>> {
+    line_within(reader, MAX_REPLY, "MCP reply exceeds 256 MiB")
+}
+fn line_within(
+    reader: &mut impl BufRead,
+    limit: usize,
+    too_long: &str,
+) -> std::io::Result<Option<Vec<u8>>> {
     let mut bytes = vec![];
     let n = reader
-        .take((MAX_LINE + 1) as u64)
+        .take((limit + 1) as u64)
         .read_until(b'\n', &mut bytes)?;
     if n == 0 {
         return Ok(None);
     }
-    if bytes.len() > MAX_LINE {
+    if bytes.len() > limit {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "MCP request exceeds 2 MiB",
+            too_long.to_owned(),
         ));
     }
     Ok(Some(bytes))
@@ -918,7 +1029,9 @@ pub fn serve_stdio<T: ToolConnection>(
             continue;
         }
         let response = match serde_json::from_slice(&bytes) {
-            Ok(m) => rpc.handle(m),
+            Ok(m) => rpc.handle_with(m, &mut |n| {
+                let _ = write_json(&mut writer, &n);
+            }),
             Err(_) => Some(
                 json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}),
             ),
@@ -1193,7 +1306,21 @@ fn connection_with_handoff<T: ToolConnection>(
                         .as_mut()
                         .ok_or_else(|| Error::invalid("MCP session closed"))?;
                     if let (Some(name), true) = (m["name"].as_str(), m["arguments"].is_object()) {
-                        json!({"id":id,"result":active.invoke(name,m["arguments"].clone())?})
+                        let _watch = active
+                            .lost_flag()
+                            .map(|lost| ClientWatch::start(&stream, lost));
+                        // Progress lines go back on this connection as the
+                        // call runs, under its id, when the client asked.
+                        if m["progress"] == true {
+                            let mut out = stream.try_clone()?;
+                            let call = id.clone();
+                            active.set_progress(Some(Box::new(move |p| {
+                                let _ = write_json(&mut out, &json!({"id":call,"progress":p}));
+                            })));
+                        }
+                        let result = active.invoke(name, m["arguments"].clone());
+                        active.set_progress(None);
+                        json!({"id":id,"result":result?})
                     } else {
                         json!({"id":id,"error":"Invalid tool arguments."})
                     }
@@ -1761,12 +1888,24 @@ impl Bridge {
         self.channel.is_some()
     }
     fn request(&mut self, method: &str, name: Option<&str>, args: Value) -> Result<Value> {
+        self.request_with(method, name, args, None)
+    }
+    fn request_with(
+        &mut self,
+        method: &str,
+        name: Option<&str>,
+        args: Value,
+        mut on: Option<&mut dyn FnMut(Value)>,
+    ) -> Result<Value> {
         let id = self.next;
         self.next += 1;
         let mut request = json!({"id":id,"method":method});
         if let Some(name) = name {
             request["name"] = json!(name);
             request["arguments"] = args;
+        }
+        if on.is_some() {
+            request["progress"] = json!(true);
         }
         // Reconnect only on a later explicit request. An uncertain mutation is
         // never replayed; a fresh channel creates a fresh server-side session.
@@ -1776,10 +1915,21 @@ impl Bridge {
         let outcome = (|| {
             let (stream, reader) = self.channel.as_mut().expect("connected channel");
             write_json(stream, &request)?;
-            let response: Value = serde_json::from_slice(&line(reader)?.ok_or_else(|| {
-                Error::invalid("MCP host disconnected; inspect before repeating edits")
-            })?)
-            .map_err(|_| Error::invalid("Invalid MCP response"))?;
+            let response: Value = loop {
+                let line: Value =
+                    serde_json::from_slice(&reply_line(reader)?.ok_or_else(|| {
+                        Error::invalid("MCP host disconnected; inspect before repeating edits")
+                    })?)
+                    .map_err(|_| Error::invalid("Invalid MCP response"))?;
+                // The call's progress lines come before its reply.
+                if line["id"] == id && line.get("progress").is_some() && line.get("result").is_none() && line.get("error").is_none() {
+                    if let Some(on) = on.as_mut() {
+                        on(line["progress"].clone());
+                    }
+                    continue;
+                }
+                break line;
+            };
             if response["id"] != id {
                 return Err(Error::invalid("MCP response id mismatch"));
             }
@@ -1808,6 +1958,9 @@ impl ToolConnection for Bridge {
     }
     fn invoke(&mut self, name: &str, args: Value) -> Result<Value> {
         self.request("tools/call", Some(name), args)
+    }
+    fn invoke_progress(&mut self, name: &str, args: Value, on: &mut dyn FnMut(Value)) -> Result<Value> {
+        self.request_with("tools/call", Some(name), args, Some(on))
     }
     fn disconnect(&mut self) -> Result<()> {
         if let Some((stream, _)) = self.channel.take() {
@@ -1934,6 +2087,47 @@ mod teardown_tests {
         assert_eq!(
             bridge.invoke("mutate", json!({})).unwrap_err().message,
             "source refusal"
+        );
+        assert!(bridge.channel.is_some());
+        assert_eq!(bridge.list().unwrap(), json!({"ok":true}));
+        worker.join().unwrap();
+    }
+    /// A reply larger than the 2 MiB request cap (two 960 px frames from
+    /// render_frames) reaches the agent, and the bridge keeps its channel
+    /// and session (w188: it was refused as "MCP request exceeds 2 MiB" and
+    /// the agent's next call had no session).
+    #[test]
+    fn a_reply_with_large_images_reaches_the_agent_on_the_same_session() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let image = "A".repeat(3 * 1024 * 1024);
+        let sent = image.clone();
+        let worker = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            for result in [
+                json!({"content":[{"type":"image","data":sent,"mimeType":"image/png"}]}),
+                json!({"ok":true}),
+            ] {
+                let request: Value =
+                    serde_json::from_slice(&line(&mut reader).unwrap().unwrap()).unwrap();
+                write_json(&mut stream, &json!({"id":request["id"],"result":result})).unwrap();
+            }
+        });
+        let stream = Stream::Tcp(TcpStream::connect(address).unwrap());
+        let reader = BufReader::new(stream.try_clone().unwrap());
+        let mut bridge = Bridge {
+            profile: PathBuf::new(),
+            agent_run: None,
+            channel: Some((stream, reader)),
+            next: 1,
+        };
+        let frames = bridge
+            .invoke("render_frames", json!({"times":[10,64],"width":960}))
+            .unwrap();
+        assert_eq!(
+            frames["content"][0]["data"].as_str().unwrap().len(),
+            image.len()
         );
         assert!(bridge.channel.is_some());
         assert_eq!(bridge.list().unwrap(), json!({"ok":true}));

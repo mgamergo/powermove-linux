@@ -51,6 +51,77 @@ fn capture(
     encode(frame)
 }
 
+fn open_capture(
+    engine: &dyn EngineHost,
+    profile: &Path,
+    p: &pm_kernel::Published,
+    resources: Arc<ResourceSnapshot>,
+    size: [u32; 2],
+    require_online: bool,
+) -> anyhow::Result<Arc<dyn ViewerRuntime>> {
+    let media = crate::media::for_session(
+        &p.snapshot,
+        &p.media,
+        p.path.as_deref(),
+        &crate::media::cache_root(profile),
+    )?;
+    if require_online && (!media.failed.is_empty() || !media.cloud.is_empty()) {
+        anyhow::bail!("The project has unavailable media");
+    }
+    let feed = ResourceFeed::new(resources);
+    let request = ViewerRequest {
+        composition: p.snapshot.render_comp(),
+        snapshot: p.snapshot.clone(),
+        media: media.catalog,
+        output: Output {
+            width: size[0],
+            height: size[1],
+            display: 60,
+            headroom: 1.,
+            crop: None,
+        },
+        surface: None,
+        rate: crate::session::published_rate(p),
+        end: None,
+        audio: false,
+    };
+    Ok(engine.open_viewer_fed(request, feed)?.1)
+}
+
+/// Give a frozen agent request its own viewer. Its seeks cannot move the editor,
+/// and an unsaved document is rendered without publishing a Home thumbnail.
+pub(crate) fn capture_frames(
+    engine: &dyn EngineHost,
+    profile: &Path,
+    p: &pm_kernel::Published,
+    times: &[f64],
+    size: [u32; 2],
+    deadline: Option<Duration>,
+) -> anyhow::Result<Vec<Vec<u8>>> {
+    let viewer = open_capture(engine, profile, p, Default::default(), size, false)?;
+    let start = Instant::now();
+    let frames = (|| {
+        let mut images = Vec::with_capacity(times.len());
+        for &time in times {
+            let mut timeout = Duration::from_secs(15);
+            if let Some(deadline) = deadline {
+                if !images.is_empty() && start.elapsed() >= deadline {
+                    break;
+                }
+                timeout = timeout.min(deadline.saturating_sub(start.elapsed()));
+            }
+            match capture(viewer.as_ref(), crate::linux::engine::ticks(time), size, timeout) {
+                Ok(png) => images.push(png),
+                Err(_) if deadline.is_some_and(|d| start.elapsed() >= d) && !images.is_empty() => break,
+                Err(error) => return Err(anyhow::Error::msg(error)),
+            }
+        }
+        Ok(images)
+    })();
+    let _ = viewer.retire();
+    frames
+}
+
 pub(crate) fn render(
     engine: &dyn EngineHost,
     profile: &Path,
@@ -64,35 +135,9 @@ pub(crate) fn render(
     let dir = profile.join("caches/thumbnails");
     let taken = now_ms();
     let (size, duration) = frame_of(&p);
-    let media = crate::media::for_session(
-        &p.snapshot,
-        &p.media,
-        p.path.as_deref(),
-        &crate::media::cache_root(profile),
-    )
-    .ok()?;
-    if !media.failed.is_empty() || !media.cloud.is_empty() {
-        return None;
-    }
-    let feed = ResourceFeed::new(resources);
-    let request = ViewerRequest {
-        composition: p.snapshot.render_comp(),
-        snapshot: p.snapshot.clone(),
-        media: media.catalog,
-        output: Output {
-            width: WIDTH,
-            height: ((WIDTH as f64 * size.1 as f64 / size.0 as f64).round() as u32)
-                .clamp(90, 2 * WIDTH),
-            display: 60,
-            headroom: 1.,
-            crop: None,
-        },
-        surface: None,
-        rate: crate::session::published_rate(&p),
-        end: None,
-        audio: false,
-    };
-    let (_, viewer) = engine.open_viewer_fed(request, feed).ok()?;
+    let height = ((WIDTH as f64 * size.1 as f64 / size.0 as f64).round() as u32)
+        .clamp(90, 2 * WIDTH);
+    let viewer = open_capture(engine, profile, &p, resources, [WIDTH, height], true).ok()?;
     let reader = viewer.clone();
     let start = Instant::now();
     let renderer: FrameRenderer = Arc::new(move |r| {

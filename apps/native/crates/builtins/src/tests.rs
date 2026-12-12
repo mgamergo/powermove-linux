@@ -345,6 +345,82 @@ fn effects_mounts_in_a_separate_v4_isolate() {
     assert!(panels.take_errors().is_empty());
 }
 #[test]
+fn status_bar_shell_facts_and_generation_health() {
+    let actor = actor();
+    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    panels.update_status_bar(json!({
+        "state": "Shell state", "dimensions": "640×360", "offline": "2 files offline",
+        "workspace": "Editing", "visible": true,
+        "items": [{"id":"custom","side":"right","text":"Details","tone":"accent",
+                   "clickable":true,"command":"synthetic.status","icon":"info.circle"}]
+    }));
+    let generation = finish(panels.mount("status-bar").unwrap()).generation.number;
+    assert!(panels.status_bar_healthy(generation));
+    let texts = |p: &Publication| p.surface.nodes().values().map(|n| n.text.clone()).collect::<Vec<_>>();
+    let initial = panels.take_publications().into_iter().find(|p| p.panel == "status-bar").unwrap();
+    assert!(texts(&initial).contains(&"Shell state".to_owned()));
+    let kit = pm_surface::kit::Panel::prepare(
+        initial.surface.clone(),
+        &pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default()),
+        &Default::default(), None, false,
+    );
+    assert!(kit.diagnostics.is_empty(), "{:?}", kit.diagnostics);
+    for (id, kind) in [
+        ("status-workspace", "workspace"),
+        ("status-alert", "offline"),
+        ("status-item.right.custom.0", "command"),
+    ] {
+        let target = initial.surface.nodes().values()
+            .find(|node| node.props.get("id").and_then(Value::as_str) == Some(id)).unwrap().id;
+        finish(panels.event("status-bar", generation, initial.surface.revision(),
+            target, "click", EventDetail::default()).unwrap());
+        let request = panels.take_platform_requests().into_iter()
+            .find(|r| r.operation == "chrome.statusBar.action").unwrap();
+        assert_eq!(request.input["kind"], kind);
+        if kind == "command" {
+            assert_eq!(request.input["command"], "synthetic.status");
+        }
+        panels.platform_reply(request.id, Ok(Value::Null));
+    }
+    panels.update_status_bar(json!({"state":"Updated shell state","items":[],"visible":true}));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if panels.take_publications().iter().any(|p| texts(p).contains(&"Updated shell state".to_owned())) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "status facts never arrived");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(panels.take_errors().is_empty());
+    panels.update_status_bar(json!({
+        "state":"Replaced by mount","items":[],"visible":true,
+        "leadingMount":{"mode":"replace","component":{"id":"custom"}},
+        "slots":["statusBar.center"]
+    }));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(publication) = panels.take_publications().into_iter().find(|p| {
+            p.surface.nodes().values().any(|n| n.props.get("id").and_then(Value::as_str) == Some("statusBar.leading"))
+        }) {
+            assert!(!texts(&publication).contains(&"Replaced by mount".to_owned()));
+            assert!(publication.surface.nodes().values().any(|n| n.props.get("id").and_then(Value::as_str) == Some("statusBar.center")));
+            break;
+        }
+        assert!(Instant::now() < deadline, "native mount placeholders never arrived");
+        thread::sleep(Duration::from_millis(5));
+    }
+    finish(panels.realm_of("status-bar").unwrap()
+        .eval(r#"runtime.engine("report", "synthetic failure")"#).unwrap());
+    assert!(!panels.status_bar_healthy(generation));
+    assert!(panels.take_errors().iter().any(|e| e.contains("synthetic failure")));
+    let restored = finish(panels.restore("status-bar").unwrap()).generation.number;
+    assert_ne!(restored, generation);
+    assert!(panels.status_bar_healthy(restored));
+    panels.retire("status-bar");
+    assert!(!panels.status_bar_healthy(restored));
+}
+
+#[test]
 fn every_authored_entry_mounts_and_publishes_an_accessible_native_tree() {
     let actor = actor();
     let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
@@ -357,7 +433,7 @@ fn every_authored_entry_mounts_and_publishes_an_accessible_native_tree() {
         }
     }
     let publications = panels.take_publications();
-    assert_eq!(publications.len(), BUILTIN_PANELS.len());
+    assert_eq!(publications.len(), BUILTIN_PANELS.len() - 1); // Toolbar declares native chrome, not a surface tree.
     for p in publications {
         assert!(p.surface.nodes().len() > 1, "{} empty tree", p.panel);
         let kit = pm_surface::kit::Panel::prepare(
@@ -3411,6 +3487,68 @@ fn an_extension_offers_a_theme_the_window_can_apply() {
     panels.close();
     actor.shutdown();
 }
+/// A theme's control recipes ride with it to the window; an invalid one
+/// refuses the registration (the publish check's activation fails) and
+/// leaves what was registered as it was.
+#[test]
+fn a_theme_carries_control_recipes_and_an_invalid_one_registers_nothing() {
+    let actor = actor();
+    let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let graph = |recipe: &str| {
+        json!({
+            "sources": {
+                "powermove:bundle": "export * from './index.tsx';",
+                "index.tsx": format!("import {{ jsx }} from 'powermove/jsx-runtime';
+                    export function activate({{ themes }}) {{
+                        themes.register({{ id: 'ink', title: 'Ink', {recipe} }});
+                        themes.activate('ink');
+                    }}
+                    export function view() {{ return jsx('text', {{ children: 'Themed' }}); }}")
+            },
+            "edges": {
+                "powermove:bundle": {"./index.tsx":"index.tsx"},
+                "index.tsx": {"powermove/jsx-runtime":"runtime:powermove/jsx-runtime"}
+            }
+        })
+    };
+    finish(
+        panels
+            .mount_extension(
+                "synthetic-look",
+                &graph("controls: { checkbox: { ink: '#ff3b30' } }, scopes: { 'panel:inspector': { controls: { checkbox: { on: { ink: 'colors.accent' } } } } }"),
+                None,
+            )
+            .unwrap(),
+    );
+    assert!(panels.take_errors().is_empty());
+    let (revision, list) = panels.themes_since(0).expect("registered");
+    assert_eq!(
+        list,
+        vec![json!({"panel":"synthetic-look","id":"ink","title":"Ink","tokens":{},
+            "controls":{"checkbox":{"ink":"#ff3b30"}},
+            "scopes":{"panel:inspector":{"controls":{"checkbox":{"on":{"ink":"colors.accent"}}}}}})]
+    );
+    let bad = panels.mount_extension("synthetic-bad", &graph("controls: { checkbox: { fill: '#ff3b30' } }"), None);
+    let failed = match bad {
+        Err(error) => error.to_string(),
+        Ok(ticket) => {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let result = loop {
+                if let Some(result) = ticket.try_take() {
+                    break result;
+                }
+                assert!(Instant::now() < deadline, "v4 ticket timed out");
+                thread::sleep(Duration::from_millis(1));
+            };
+            result.err().map(|e| e.to_string()).unwrap_or_else(|| panels.take_errors().join("\n"))
+        }
+    };
+    assert!(failed.contains("checkbox.fill"), "{failed}");
+    // Nothing of the bad theme registered; the good one is untouched.
+    assert!(panels.themes_since(revision).map_or(true, |(_, l)| l.len() == 1 && l[0]["id"] == "ink"));
+    panels.close();
+    actor.shutdown();
+}
 #[test]
 fn an_extension_adds_items_to_a_panel_context_menu() {
     let actor = actor();
@@ -3613,12 +3751,15 @@ fn graph_of(index: &str) -> Value {
     })
 }
 /// The project's published `chrome` once `done` holds for it.
-fn chrome_when(actor: &KernelActor, done: impl Fn(&Value) -> bool) -> Value {
+/// The stored workspace's `chrome` (`panels: None`) or the one the window's
+/// panels read, with `timeline.chrome` contributions over it.
+fn chrome_when(actor: &KernelActor, panels: Option<&Builtins>, done: impl Fn(&Value) -> bool) -> Value {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let chrome = actor
             .handle()
             .published("synthetic")
+            .map(|p| panels.map_or(p.clone(), |b| b.timeline_published(p)))
             .and_then(|p| {
                 serde_json::from_str::<Value>(&pm_model::json::to_canonical_string(&p.workspace))
                     .ok()
@@ -3653,7 +3794,7 @@ fn overlay_text(panels: &Builtins, overlay: &str, want: &str) {
     }
 }
 #[test]
-fn timeline_chrome_edits_stack_per_extension_and_none_is_lost() {
+fn timeline_chrome_contributions_stack_per_extension_and_never_reach_the_workspace() {
     let actor = actor();
     let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     // Three edits in a row: none replaces another. Main stores layer
@@ -3671,25 +3812,29 @@ fn timeline_chrome_edits_stack_per_extension_and_none_is_lost() {
         export const view = () => jsx('text', { children: 'B' });",
     );
     finish(panels.mount_extension("chrome-a", &a, None).unwrap());
-    chrome_when(&actor, |c| {
+    let shown = Some(&panels);
+    chrome_when(&actor, shown, |c| {
         c["timeline"]
             == json!({"rowHeight":40,"gutterWidth":340,"showLayerNumbers":false,"showTypeBadges":false,"magneticStyle":true,"toolbarDensity":"normal"})
     });
     finish(panels.mount_extension("chrome-b", &b, None).unwrap());
-    chrome_when(&actor, |c| {
+    chrome_when(&actor, shown, |c| {
         c["timeline"]
             == json!({"rowHeight":30,"gutterWidth":340,"surfaceOrder":"reversed","showLayerNumbers":false,"showTypeBadges":false,"magneticStyle":true,"toolbarDensity":"normal"})
             && c["timelineSurfaceOrder"] == "reversed"
     });
-    // A leaving under B: B's row height stays; A's gutter goes back.
+    // The stored workspace holds none of it: the adapter writes nothing.
+    let stored = chrome_when(&actor, None, |_| true);
+    assert!(stored["timeline"].is_null() && stored["timelineSurfaceOrder"].is_null(), "{stored}");
+    // A leaving under B: B's row height stays; A's gutter goes.
     panels.unmount_extension("chrome-a");
-    chrome_when(&actor, |c| {
+    chrome_when(&actor, shown, |c| {
         c["timeline"] == json!({"rowHeight":30,"surfaceOrder":"reversed"})
     });
-    // B leaving puts back the original, sibling field included.
+    // B leaving shows the stored workspace, sibling field included.
     panels.unmount_extension("chrome-b");
-    chrome_when(&actor, |c| {
-        c["timeline"] == json!({}) && c.get("timelineSurfaceOrder").is_none()
+    chrome_when(&actor, shown, |c| {
+        c["timeline"].is_null() && c.get("timelineSurfaceOrder").is_none()
     });
     panels.close();
     actor.shutdown();
@@ -3711,7 +3856,7 @@ fn a_failed_generation_takes_down_its_overlay_chrome_and_painter() {
     );
     finish(panels.mount_extension("failing", &graph, None).unwrap());
     overlay_text(&panels, "failing@viewer", "Shown");
-    chrome_when(&actor, |c| c["timeline"]["rowHeight"] == 44);
+    chrome_when(&actor, Some(&panels), |c| c["timeline"]["rowHeight"] == 44);
     assert_ne!(panels.painters_revision(), 0);
     // Over the isolate's external-memory quota: the generation fails.
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -3724,7 +3869,7 @@ fn a_failed_generation_takes_down_its_overlay_chrome_and_painter() {
         thread::sleep(Duration::from_millis(2));
     };
     assert!(failed.is_err(), "{failed:?}");
-    chrome_when(&actor, |c| c["timeline"].get("rowHeight").is_none());
+    chrome_when(&actor, Some(&panels), |c| c["timeline"].get("rowHeight").is_none());
     assert!(
         panels
             .take_cleared_overlays()
@@ -9707,4 +9852,107 @@ fn main_thread_drain_helpers_never_block_on_busy_panel_locks() {
     drop(carried);
     app_panels.close();
     actor.shutdown();
+}
+
+#[test]
+fn toolbar_source_declares_native_defaults_and_a_replacement_can_reorder_remove_add() {
+    let actor = actor();
+    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    finish(panels.mount("toolbar").unwrap());
+    let (rev, list) = panels.toolbar_declaration_since(u64::MAX).unwrap();
+    let defaults = list[0]["items"].as_array().unwrap();
+    assert_eq!(defaults.iter().map(|i| i["kind"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["builtin:title", "flexibleSpace", "builtin:tools", "builtin:add", "flexibleSpace", "builtin:tasks", "space", "builtin:agent", "builtin:export", "space", "builtin:panelLibrary", "builtin:settings"]);
+    let graph = graph_of(r#"
+        export async function mount(env) {
+            env.native("toolbar.declare", [
+                { id: "title", kind: "builtin:title" },
+                { id: "export", kind: "builtin:export" },
+                { id: "tools", kind: "builtin:tools" },
+                { id: "snap", kind: "button", label: "Snapping", icon: "magnet", command: "timeline.toggleSnapping", args: [] }
+            ]);
+            const root = env.root();
+            return { root, dispose: () => root.dispose() };
+        }
+    "#);
+    finish(panels.replace("toolbar", "toolbar-fork", &graph).unwrap());
+    let (rev, list) = panels.toolbar_declaration_since(rev).unwrap();
+    let items = &list[0]["items"];
+    assert_eq!(items[1]["id"], "export");
+    assert_eq!(items[3]["command"], "timeline.toggleSnapping");
+    assert_eq!(items.as_array().unwrap().len(), 4);
+    assert!(panels.take_errors().is_empty());
+    finish(panels.restore("toolbar").unwrap());
+    assert_ne!(panels.toolbar_declaration_since(rev).unwrap().1[0]["items"], *items);
+    panels.close();
+    actor.shutdown();
+}
+
+#[test]
+fn toolbar_source_invalid_or_crashing_fork_clears_owned_declaration() {
+    let actor = actor();
+    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    finish(panels.mount("toolbar").unwrap());
+    let bad = graph_of(r#"export function activate(ctx) {
+        ctx.toolbar.declare([{kind:"button",id:"x",label:"X",command:"timeline.toggleSnapping"}]);
+        ctx.toolbar.declare([{kind:"invalid",id:"bad"}]);
+    }"#);
+    let result = toolbar_source_wait_error(panels.replace("toolbar", "toolbar-fork", &bad).unwrap());
+    assert!(result.contains("toolbar"), "{result}");
+    assert!(panels.toolbar_declaration_since(u64::MAX).unwrap().1.is_empty());
+    assert!(!panels.take_errors().is_empty());
+    let crash = graph_of(r#"export function activate(ctx) {
+        ctx.toolbar.declare([{kind:"button",id:"x",label:"X",command:"timeline.toggleSnapping"}]);
+        throw new Error("crashing toolbar");
+    }"#);
+    let result = toolbar_source_wait_error(panels.replace("toolbar", "toolbar-fork", &crash).unwrap());
+    assert!(result.contains("crashing toolbar"), "{result}");
+    assert!(panels.toolbar_declaration_since(u64::MAX).unwrap().1.is_empty());
+    panels.close();
+    actor.shutdown();
+}
+
+fn toolbar_source_wait_error(ticket: Ticket<Evaluation>) -> String {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(result) = ticket.try_take() {
+            return result.err().expect("invalid toolbar accepted").to_string();
+        }
+        assert!(Instant::now() < deadline, "toolbar fork activation timed out");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn panel_header_regions_are_keyed_and_generation_scoped() {
+    let actor = actor();
+    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let one = json!({"key":"one","kind":"docked","tabs":[{"id":"assets","title":"Project"},{"id":"fxbrowser","title":"Effects"}]});
+    let two = json!({"key":"two","kind":"floating","tabs":[{"id":"color","title":"Color"}]});
+    let protected = json!({"key":"protected","tabs":[{"id":"settings","title":"Settings"}]});
+    panels.update_panel_header_regions(vec![one.clone(), two.clone(), protected]);
+    let generation = finish(panels.mount("panel-header").unwrap()).generation.number;
+    let plans = panels.panel_header_plans(generation);
+    assert_eq!(plans.len(), 2, "{plans:?}, {:?}", panels.take_errors());
+    assert_eq!(plans["one"].1, [("assets".into(), "Project".into()), ("fxbrowser".into(), "Effects".into())]);
+    assert_eq!(plans["two"].1, [("color".into(), "Color".into())]);
+    // Removing a region invalidates it immediately, before JS catches up.
+    panels.update_panel_header_regions(vec![two.clone()]);
+    assert!(!panels.panel_header_plans(generation).contains_key("one"));
+    panels.update_panel_header_regions(vec![one, two]);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if panels.panel_header_plans(generation).len() == 2 { break; }
+        assert!(Instant::now() < deadline, "recreated region never published: {:?}", panels.take_errors());
+        thread::sleep(Duration::from_millis(5));
+    }
+    finish(panels.realm_of("panel-header").unwrap()
+        .eval(r#"runtime.engine("report", "synthetic header failure")"#).unwrap());
+    assert!(panels.panel_header_plans(generation).is_empty());
+    let restored = finish(panels.restore("panel-header").unwrap()).generation.number;
+    assert_ne!(generation, restored);
+    assert!(panels.panel_header_plans(generation).is_empty());
+    assert_eq!(panels.panel_header_plans(restored).len(), 2);
+    panels.retire("panel-header");
+    assert!(panels.panel_header_plans(restored).is_empty());
 }

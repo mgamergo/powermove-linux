@@ -251,40 +251,12 @@ fn copy_with_sync(source: &Path, target: &Path, full: bool) -> Result<FileEntry>
         }
     };
     let (expected, size) = hash_counted(source)?;
-    // A clone shares the source's blocks, so free space is checked only
-    // before bytes are actually streamed.
-    // clonefile keeps APFS snapshots cheap. Stream on other filesystems.
-    #[cfg(target_os = "macos")]
-    let cloned = {
-        use std::{ffi::CString, os::unix::ffi::OsStrExt};
-        unsafe extern "C" {
-            fn clonefile(a: *const libc::c_char, b: *const libc::c_char, flags: u32)
-            -> libc::c_int;
-        }
-        let a = CString::new(source.as_os_str().as_bytes())?;
-        let b = CString::new(target.as_os_str().as_bytes())?;
-        // SAFETY: valid NUL-terminated paths; CLONE_NOFOLLOW forbids source symlinks.
-        unsafe { clonefile(a.as_ptr(), b.as_ptr(), 1) == 0 }
-    };
-    #[cfg(not(target_os = "macos"))]
-    let cloned = false;
-    if !cloned {
-        space(target.parent().context("missing parent")?, size)?;
-        let mut input = regular(source)?;
-        let mut output = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(target)?;
-        ensure!(
-            std::io::copy(&mut input, &mut output)? == size,
-            "checkpoint source changed"
-        );
-        sync(&output)?;
-    }
+    let output = pm_native_migrate::snapshot::copy_or_clone(source, target, size, || {
+        space(target.parent().context("missing parent")?, size)
+    })?;
     let mode = fs::metadata(source)?.permissions().mode() & 0o777;
-    fs::set_permissions(target, fs::Permissions::from_mode(mode & 0o700))?;
-    sync(&File::open(target)?)?;
+    output.set_permissions(fs::Permissions::from_mode(mode & 0o700))?;
+    sync(&output)?;
     ensure!(
         hash(target)? == (expected.clone(), size),
         "checkpoint content mismatch"

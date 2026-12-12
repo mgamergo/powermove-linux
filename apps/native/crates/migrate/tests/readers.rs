@@ -373,7 +373,6 @@ fn clone_only_snapshot_is_complete_and_mutating_copy_preserves_source() {
 }
 
 #[test]
-#[cfg(target_os = "macos")]
 fn deferred_snapshot_copies_only_requested_payload_and_refuses_changed_source() {
     let t = tempdir().unwrap();
     let blobs = t.path().join("source-blobs");

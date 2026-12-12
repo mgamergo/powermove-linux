@@ -38,6 +38,8 @@ pub fn production_telemetry() -> TelemetrySink {
         }
     })
 }
+/// How long a project stays in the Trash: two weeks.
+pub const TRASH_RETENTION_MS: f64 = 14. * 24. * 60. * 60. * 1000.;
 
 pub struct KernelLibraryPort {
     tx: mpsc::SyncSender<Request>,
@@ -291,6 +293,10 @@ impl KernelLibrary {
     pub fn execute(&mut self, command: Command) -> Result<Outcome, Failure> {
         match command {
             Command::Load(query) => {
+                // Projects two weeks in the Trash leave it (archived, never
+                // removed from disk). A failure here never hides Home.
+                let cutoff = pm_kernel::locks::now_ms() as f64 - TRASH_RETENTION_MS;
+                let _ = self.shell(ShellCall::ExpireTrash(cutoff));
                 let snapshot = self.snapshot()?;
                 let rows = query.apply(&snapshot);
                 Ok(Outcome::Loaded { snapshot, rows })
@@ -421,9 +427,12 @@ impl KernelLibrary {
             }
             Command::Archive(id) => {
                 validate_id(&id)?;
-                Err(Failure::Unsupported(
-                    "Kernel needs ArchiveReason-backed Delete Immediately, preserving all project/history/media bytes and excluding archived IDs from Library; no filesystem deletion fallback.",
-                ))
+                changed(self.shell(ShellCall::Archive(Some(vec![id])))?)?;
+                Ok(Outcome::Changed)
+            }
+            Command::EmptyTrash => {
+                self.shell(ShellCall::Archive(None))?;
+                Ok(Outcome::Changed)
             }
         }
     }
@@ -436,8 +445,11 @@ impl KernelLibrary {
         let mut rows = Vec::with_capacity(recent.len() + trash.len());
         let mut recents = BTreeSet::new();
         for raw in recent {
+            let unsaved_new = raw.get("unsavedNew").and_then(Value::as_bool) == Some(true);
             let row = self.row(&store, raw, false)?;
-            recents.insert(row.id.clone());
+            if !unsaved_new {
+                recents.insert(row.id.clone());
+            }
             rows.push(row);
         }
         for entry in trash {

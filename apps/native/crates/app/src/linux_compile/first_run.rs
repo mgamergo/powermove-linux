@@ -1,6 +1,7 @@
 //! Linux Welcome uses the shared onboarding state machine. A normal launch
 //! already has an editor behind this window. Closing it before completion
 //! leaves setup pending without closing that editor.
+use crate::first_run_mash as mash;
 use gpui::{App, AppContext, WindowHandle};
 use pm_services::surface_backing::onboarding::{
     Agent, Begin, Choice, Completion, Onboarding, OnboardingHost, Step, Timeline, execute,
@@ -14,8 +15,6 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub(crate) const ACCOUNT_UNAVAILABLE: &str =
-    "Powermove account sign-in is not available on Linux yet. You can finish setup without it.";
 const TRANSCRIPTION_SETUP: &str = "Open Settings › Transcription to check the local runtime and download a speech model. Setup won’t download any models.";
 pub(crate) const IMPORT_UNAVAILABLE: &str =
     "After Effects workspace import is not available in this Linux build yet.";
@@ -33,12 +32,16 @@ pub fn take_workspace_request() -> bool {
     WORKSPACE_REQUEST.swap(false, Ordering::AcqRel)
 }
 
-/// The Linux non-account first-run flow. It owns no worker or window; `open`
+/// The Linux first-run flow. It owns no worker or window; `open`
 /// presents it and actions drive the shared onboarding machine.
 pub struct Flow {
     pub onboarding: Onboarding,
     profile: PathBuf,
     timeline: Timeline,
+    mash: mash::Mash,
+    speech: Option<String>,
+    sign_in: bool,
+    cloud_available: bool,
     agent: Option<Agent>,
     import_after_effects: bool,
     notice: Option<&'static str>,
@@ -62,6 +65,10 @@ impl Flow {
             onboarding,
             profile,
             timeline: Timeline::Layers,
+            mash: Default::default(),
+            speech: None,
+            sign_in: false,
+            cloud_available: false,
             agent: None,
             import_after_effects: false,
             notice: None,
@@ -74,28 +81,45 @@ impl Flow {
         self.completion.as_ref()
     }
 
+    fn aero_available(&self) -> bool {
+        self.cloud_available && pm_agents::aero::available()
+    }
+
     fn choose(&mut self, id: &str) {
         self.error = None;
         self.notice = None;
         match self.onboarding.step {
-            Step::Timeline => {
+            Step::Account => self.sign_in = self.cloud_available && id == "sign-in",
+            Step::Mashup if mash::MODELS.iter().any(|m| m.id == id) => {
+                if id == "aero:" && !self.aero_available() {
+                    return;
+                }
+                self.mash.model = Some(id.to_owned())
+            }
+            Step::Purpose => self.mash.toggle_purpose(id),
+            Step::Expertise if self.mash.asking_control => self.mash.set_control(id),
+            Step::Expertise => self.mash.set_level(id),
+            Step::SwitchFrom => self.mash.pick(id),
+            Step::Transcription => {
+                self.speech = pm_transcribe::store::catalog()
+                    .into_iter()
+                    .find(|m| m.id == id && crate::transcription::runtime_available())
+                    .map(|m| m.id);
+            }
+            Step::Mashup => {
                 self.timeline = match id {
                     "tracks" => Timeline::Tracks,
                     _ => Timeline::Layers,
                 };
             }
             Step::Agent => {
-                self.agent = match id {
-                    "claude" => Some(Agent {
-                        provider: "claude".into(),
-                        model: "claude-sonnet".into(),
-                    }),
-                    "chatgpt" => Some(Agent {
-                        provider: "chatgpt".into(),
-                        model: "gpt-5".into(),
-                    }),
+                let model = match id {
+                    "aero" if self.aero_available() => Some("auto"),
+                    "claude" => Some("claude-sonnet"),
+                    "chatgpt" => Some("gpt-5"),
                     _ => None,
                 };
+                self.agent = model.map(|model| Agent { provider: id.into(), model: model.into() });
             }
             Step::Workspace => {
                 if id == "after-effects" {
@@ -121,8 +145,67 @@ impl Flow {
             self.choose(choice);
             return Ok(true);
         }
+        if self.onboarding.step == Step::Mashup && self.agent.is_some() {
+            if let Some(text) = id.strip_prefix("field:request:") {
+                self.mash.edited = Some(text.to_owned());
+                return Ok(false);
+            }
+            if let Some(id) = id.strip_prefix("chip:") {
+                self.mash.toggle_chip(id);
+                return Ok(true);
+            }
+            if let Some(level) = id.strip_prefix("effort:") {
+                self.mash.effort = Some(level.to_owned());
+                return Ok(true);
+            }
+            self.mash.sent = id == "send" && self.mash.has_answers();
+            if self.mash.sent {
+                self.advance()?;
+                return Ok(true);
+            }
+        }
         let handled = match id {
+            "skip"
+                if matches!(
+                    self.onboarding.step,
+                    Step::InterfaceIntro
+                        | Step::Purpose
+                        | Step::Expertise
+                        | Step::SwitchFrom
+                        | Step::Mashup
+                ) =>
+            {
+                self.mash.sent = false;
+                self.mash.skipped = Some(self.onboarding.step);
+                self.mash.asking_control = false;
+                while self.onboarding.step != Step::Transcription {
+                    self.onboarding.advance()?;
+                }
+                Ok(true)
+            }
+            "back"
+                if self.onboarding.step == Step::Transcription && self.mash.skipped.is_some() =>
+            {
+                if let Some(step) = self.mash.skipped.take() {
+                    while self.onboarding.step != step {
+                        self.onboarding.back()?;
+                    }
+                }
+                Ok(true)
+            }
+            "back" if self.onboarding.step == Step::Expertise && self.mash.asking_control => {
+                self.mash.asking_control = false;
+                Ok(true)
+            }
             "back" => self.onboarding.back().map(|_| true),
+            "continue"
+                if self.onboarding.step == Step::Expertise
+                    && self.mash.edits_for_real()
+                    && !self.mash.asking_control =>
+            {
+                self.mash.asking_control = true;
+                Ok(true)
+            }
             "continue" => self.advance().map(|_| true),
             _ => Ok(false),
         };
@@ -142,6 +225,14 @@ impl Flow {
                 let begin = self.begin()?;
                 let result = save(&begin, self.profile.clone(), None);
                 self.settle(&begin, result)
+            }
+            Step::Expertise => {
+                self.mash.asking_control = false;
+                self.onboarding.advance()?;
+                if self.mash.new_to_editing() {
+                    self.onboarding.advance()?;
+                }
+                Ok(())
             }
             Step::Complete => Ok(()),
             _ => self.onboarding.advance(),
@@ -166,8 +257,10 @@ impl Flow {
             } else {
                 Value::Null
             },
-            "speechModels": [],
-            "linuxSkipped": ["account", "transcription-download"],
+            "speechModels": self.speech.as_slice(),
+            "speechSource": self.speech.as_ref().map(|_| "local"),
+            "interface": {"purposes":self.mash.purposes,"editors":self.mash.editors,"level":self.mash.level,"control":self.mash.control},
+            "linuxSkipped": if self.sign_in {json!([])} else {json!(["account"])},
         }))
     }
 
@@ -215,11 +308,9 @@ impl Flow {
             ..Default::default()
         };
         frame.back = match self.onboarding.step {
-            Step::Timeline
-            | Step::Account
-            | Step::Agent
-            | Step::Transcription
-            | Step::Workspace => Some("Back".into()),
+            Step::Mashup | Step::Account | Step::Agent | Step::Transcription | Step::Workspace => {
+                Some("Back".into())
+            }
             _ => None,
         };
         match self.onboarding.step {
@@ -231,14 +322,14 @@ impl Flow {
                 frame.line = "Choose how you want to edit and work with an assistant.".into();
                 frame.outline = Some(Outline {
                     steps: vec![
-                        "Timeline".into(),
                         "Agent".into(),
+                        "Interface".into(),
                         "Speech".into(),
                         "Workspace".into(),
                     ],
                     notes: vec![
-                        "How clips are arranged".into(),
                         "Optional assistant".into(),
+                        "How you edit".into(),
                         "Local transcription".into(),
                         "Start clean".into(),
                     ],
@@ -247,7 +338,36 @@ impl Flow {
                 frame.buttons = vec![Button::new("continue", "Continue")];
                 frame.default = Some("continue".into());
             }
-            Step::Timeline => {
+            Step::InterfaceIntro => return mash::intro_frame(Outline::default()),
+            Step::Purpose => return mash::purpose_frame(&self.mash, Outline::default()),
+            Step::Expertise => return mash::expertise_frame(&self.mash, Outline::default()),
+            Step::SwitchFrom => return mash::switch_frame(&self.mash, Outline::default()),
+            Step::Mashup if self.agent.is_some() => {
+                let agent = self.agent.as_ref().unwrap();
+                let mut draft = self.mash.clone();
+                draft.sent = false;
+                let mut editor = mash::mashup_frame(
+                    &draft,
+                    &agent.provider,
+                    &Default::default(),
+                    false,
+                    Outline::default(),
+                );
+                editor.line = "Send this request when your first project opens. If the provider needs sign-in, the request will wait in the Agent panel.".into();
+                editor.buttons = vec![Button::new("skip", "Skip")];
+                if draft.has_answers() {
+                    editor.buttons.insert(0, Button::new("send", "Send when project opens"));
+                }
+                editor.default = None;
+                if let Some(request) = &mut editor.request {
+                    if !self.aero_available() {
+                        request.models.retain(|row| row.action != "choose:aero:");
+                    }
+                    request.can_send = draft.has_answers();
+                }
+                return editor;
+            }
+            Step::Mashup => {
                 frame.eyebrow = Some("Timeline".into());
                 frame.title = "Choose your timeline".into();
                 frame.line = "Choose a starting layout for new projects. You can switch layouts in the timeline.".into();
@@ -274,13 +394,30 @@ impl Flow {
                 frame.buttons = vec![Button::new("continue", "Continue")];
                 frame.default = Some("continue".into());
             }
+            Step::Account if !self.cloud_available => {
+                frame.title = "Continue without an account".into();
+                frame.line = "This build is offline. You can edit and export on this computer.".into();
+                frame.buttons = vec![Button::new("continue", "Continue")];
+                frame.default = Some("continue".into());
+            }
             Step::Account => {
                 frame.eyebrow = Some("Account".into());
-                frame.title = "Account unavailable on Linux".into();
-                frame.line = ACCOUNT_UNAVAILABLE.into();
-                frame.note =
-                    Some("No sign-in is attempted, and no cloud service is contacted.".into());
-                frame.buttons = vec![Button::new("continue", "Continue without an account")];
+                frame.title = "Use a Powermove account?".into();
+                frame.line = "You can edit without an account. To use cloud services, sign in with an email code after setup.".into();
+                frame.choices = vec![
+                    WelcomeChoice {
+                        id: "skip".into(),
+                        label: "Continue without an account".into(),
+                        ..Default::default()
+                    },
+                    WelcomeChoice {
+                        id: "sign-in".into(),
+                        label: "Sign in after setup".into(),
+                        ..Default::default()
+                    },
+                ];
+                frame.chosen = Some(if self.sign_in { "sign-in" } else { "skip" }.into());
+                frame.buttons = vec![Button::new("continue", "Continue")];
                 frame.default = Some("continue".into());
             }
             Step::Agent => {
@@ -309,6 +446,14 @@ impl Flow {
                         ..Default::default()
                     },
                 ];
+                if self.aero_available() {
+                    frame.choices.push(WelcomeChoice {
+                        id: "aero".into(),
+                        label: "Aero".into(),
+                        detail: Some("Use your Powermove plan.".into()),
+                        ..Default::default()
+                    });
+                }
                 frame.chosen = Some(
                     self.agent
                         .as_ref()
@@ -322,6 +467,30 @@ impl Flow {
                 frame.eyebrow = Some("Speech".into());
                 frame.title = "Set up local transcription".into();
                 frame.line = TRANSCRIPTION_SETUP.into();
+                if crate::transcription::runtime_available() {
+                    frame.line = "Choose a model to download after setup, or choose one later in Settings › Transcription.".into();
+                    frame.choices.push(WelcomeChoice {
+                        id: "none".into(),
+                        label: "Later".into(),
+                        ..Default::default()
+                    });
+                    for model in pm_transcribe::store::catalog()
+                        .into_iter()
+                        .filter(|m| m.featured || m.recommended)
+                    {
+                        frame.choices.push(WelcomeChoice {
+                            detail: Some(format!(
+                                "{} · {} MB",
+                                model.languages,
+                                model.size() / 1_000_000
+                            )),
+                            label: model.name,
+                            id: model.id,
+                            ..Default::default()
+                        });
+                    }
+                    frame.chosen = Some(self.speech.clone().unwrap_or_else(|| "none".into()));
+                }
                 frame.buttons = vec![Button::new("continue", "Continue")];
                 frame.default = Some("continue".into());
             }
@@ -390,7 +559,14 @@ fn save(
         kernel,
         import_after_effects: begin.choice.import_after_effects,
     };
-    execute(&mut host, begin)
+    let mut completion = execute(&mut host, begin)?;
+    if completion.marker_written
+        && let Some(model) = begin.choice.raw["speechModels"][0].as_str()
+        && let Err(error) = host.download_transcription(model)
+    {
+        completion.warnings.push(error.code);
+    }
+    Ok(completion)
 }
 
 struct LinuxHost {
@@ -445,11 +621,14 @@ impl OnboardingHost for LinuxHost {
         std::fs::create_dir_all(&self.profile)?;
         crate::first_run_plan::write_marker(&self.profile, record).map_err(Into::into)
     }
-    fn download_transcription(&mut self, _model_id: &str) -> pm_services::Result<()> {
-        Err(ServiceError::message(
-            ServiceErrorCode::Unavailable,
-            TRANSCRIPTION_SETUP,
-        ))
+    fn download_transcription(&mut self, model_id: &str) -> pm_services::Result<()> {
+        let store = crate::transcription::store().ok_or_else(|| {
+            ServiceError::message(ServiceErrorCode::Unavailable, TRANSCRIPTION_SETUP)
+        })?;
+        store
+            .set_source(pm_transcribe::store::Source::Local)
+            .and_then(|_| store.download(model_id))
+            .map_err(|e| ServiceError::message(ServiceErrorCode::Unavailable, e))
     }
 }
 
@@ -513,6 +692,7 @@ pub fn open(
 ) -> anyhow::Result<WindowHandle<WelcomeView>> {
     let slot = Rc::new(std::cell::Cell::new(None));
     let action_slot = slot.clone();
+    flow.borrow_mut().cloud_available = crate::cloud::available(cx);
     let frame = flow.borrow().frame();
     let on_action: pm_shell::welcome_view::OnAction = Rc::new(move |id, cx| {
         let Some(window) = action_slot.get() else {
@@ -544,6 +724,14 @@ pub fn open(
                         state.error = Some("Could not save your preferences. Check that the profile is writable and try again.".into());
                     }
                     present(window, &state, cx);
+                    if state.completion().is_some() {
+                        if let Some(agent) = &state.agent {
+                            mash::note_request(mash::record(&state.mash, &agent.provider));
+                        }
+                        if state.sign_in {
+                            cx.defer(crate::cloud::sign_in);
+                        }
+                    }
                 });
             }).detach();
         } else if matches!(state.action(id), Ok(true)) {
@@ -557,7 +745,7 @@ pub fn open(
 
 #[cfg(test)]
 mod tests {
-    use super::{ACCOUNT_UNAVAILABLE, Flow};
+    use super::Flow;
     use pm_services::surface_backing::onboarding::Step;
 
     #[test]
@@ -567,19 +755,18 @@ mod tests {
         let mut flow = Flow::new(profile.clone(), true);
         assert_eq!(flow.onboarding.step, Step::Welcome);
         assert!(matches!(flow.action("continue"), Ok(true)));
-        assert_eq!(flow.onboarding.step, Step::Timeline);
-        assert!(matches!(flow.action("choose:tracks"), Ok(true)));
-        assert!(matches!(flow.action("continue"), Ok(true)));
         assert_eq!(flow.onboarding.step, Step::Account);
         let account = flow.frame();
         assert!(account.sign_in.is_none());
-        assert!(account.line.contains("not available on Linux"));
+        assert!(account.choices.is_empty());
         assert!(matches!(flow.action("continue"), Ok(true)));
         assert_eq!(flow.onboarding.step, Step::Agent);
         assert!(flow.frame().line.contains("Settings › Providers"));
         assert!(flow.frame().sign_in.is_none());
         assert!(matches!(flow.action("choose:none"), Ok(true)));
         assert!(matches!(flow.action("continue"), Ok(true)));
+        assert_eq!(flow.onboarding.step, Step::InterfaceIntro);
+        assert!(flow.action("skip").unwrap());
         assert_eq!(flow.onboarding.step, Step::Transcription);
         assert!(flow.frame().line.contains("Settings › Transcription"));
         assert!(matches!(flow.action("continue"), Ok(true)));
@@ -593,7 +780,7 @@ mod tests {
             &std::fs::read(profile.join(pm_first_launch::ONBOARDING_MARKER)).unwrap(),
         )
         .unwrap();
-        assert_eq!(marker["timelineMode"], "tracks");
+        assert_eq!(marker["timelineMode"], "layers");
         assert_eq!(marker["version"], 1);
         assert_eq!(marker["linuxSkipped"][0], "account");
     }
@@ -606,13 +793,11 @@ mod tests {
         let mut flow = Flow::new(profile.clone(), true);
         for action in [
             "continue",
-            "choose:tracks",
-            "continue",
             "continue",
             "choose:none",
             "continue",
+            "skip",
             "continue",
-            "choose:skip",
         ] {
             assert!(matches!(flow.action(action), Ok(true)), "{action}");
         }
@@ -647,9 +832,9 @@ mod tests {
         for action in [
             "continue",
             "continue",
-            "continue",
             "choose:none",
             "continue",
+            "skip",
             "continue",
         ] {
             assert!(matches!(flow.action(action), Ok(true)), "{action}");
@@ -667,11 +852,5 @@ mod tests {
         )
         .unwrap();
         assert_eq!(marker["workspaceImport"], serde_json::Value::Null);
-    }
-
-    #[test]
-    fn account_copy_is_truthful() {
-        assert!(ACCOUNT_UNAVAILABLE.contains("not available on Linux"));
-        assert!(ACCOUNT_UNAVAILABLE.contains("finish setup without"));
     }
 }

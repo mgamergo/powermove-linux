@@ -168,6 +168,28 @@ impl Controller {
         self.playback.armed = run.repeat.is_some();
         self.playback.stop = run.stop;
     }
+    /// Plays `[from, to]` once, whatever Loop and the work area say (a cut
+    /// heard Before or After in Review Cuts).
+    pub fn play_passage(&mut self, from: f64, to: f64) {
+        if self.running() {
+            self.transport(TransportCommand::Pause);
+        }
+        self.seek(from.max(0.));
+        if !self.transport(TransportCommand::Play {
+            rate: pm_protocol::common::PlaybackRate::NORMAL,
+        }) {
+            self.end_run();
+            self.end_cut_preview();
+            return;
+        }
+        self.watch_cut_preview();
+        if std::mem::take(&mut self.playback.armed)
+            && let Some(v) = &self.viewer
+        {
+            let _ = v.command(TransportCommand::SetLoop { range: None });
+        }
+        self.playback.stop = Some(to.min(self.duration()));
+    }
     /// The run is over: a stopped playhead never wraps.
     pub fn end_run(&mut self) {
         self.playback.stop = None;
@@ -235,6 +257,7 @@ impl Controller {
     /// Each display tick: a run stops at the work area's end when Loop is
     /// off, and one that ended by itself gives up its loop.
     pub fn watch_run(&mut self, clock: &pm_protocol::clock::ClockSample) {
+        self.watch_cut_preview();
         if !self.running() {
             if self.playback.armed || self.playback.stop.is_some() {
                 self.end_run();
@@ -309,14 +332,18 @@ impl Controller {
                 };
                 self.end_run();
                 self.seek(time);
-                self.tick_builtins(cx);
                 running = false;
             }
         } else if !running && (self.playback.armed || self.playback.stop.is_some()) {
             self.end_run();
             self.invalidate_viewer_frames();
-            self.tick_builtins(cx);
         }
+        self.watch_cut_preview();
+        self.tick_builtins(cx);
+        if !running {
+            time = self.time();
+        }
+        self.emit_transport(time, running && !status.starting, status.rate);
         if running {
             self.invalidate_viewer_frames();
         }

@@ -172,6 +172,8 @@ fn a_seeded_duration_shows_two_decimals_and_stays_exact() {
 fn authored_project() -> NewProject {
     NewProject {
         name: "  Exact Film  ".into(),
+        output: ProjectOutput::Sdr,
+        mastering_peak: DEFAULT_MASTERING_PEAK,
         format: Format {
             width: 1280,
             height: 720,

@@ -5,14 +5,17 @@ pub mod agent_completion;
 mod agent_context;
 mod agent_host;
 mod presets;
+mod panel_header;
+pub use panel_header::HeaderPlans;
 pub use agent_host::NoticeSink;
 mod agent_tasks;
 mod chrome;
+mod cut_review;
 pub use agent_host::AgentCarry;
 pub use models::APPLICATION_AGENT_STORE;
 pub use pm_panel_inspector::EffectClipboard;
 pub use properties::STARTING_EXPRESSION;
-pub use settings::{RESOLUTIONS, set_notification_status};
+pub use settings::{MASTERING_PEAKS, RESOLUTIONS, set_notification_status};
 
 /// Panel state is locked both on the V8 owner thread (every panel and
 /// extension realm runs there) and on host threads. A panic on one thread
@@ -57,6 +60,7 @@ pub mod speech;
 pub mod svg_import;
 mod timeline_easing;
 mod ui_surfaces;
+mod toolbar_declaration;
 pub use ui_surfaces::{BUILTIN_SLOTS, is_protected_surface, is_valid_slot};
 pub mod virtualization;
 mod wakers;
@@ -107,6 +111,26 @@ pub struct BuiltinPanel {
     /// Shown in its own window rather than docked.
     pub window: bool,
 }
+/// Plans pm.edit's typed commands into kernel commands against a published
+/// snapshot. The app installs it (the planner lives with the agent scripts
+/// that share it), so extension panels write with everything agents can.
+pub type EditPlanner = dyn Fn(
+        &pm_kernel::Snapshot,
+        &[String],
+        &[Value],
+        f64,
+        Option<&pm_kernel::state::StateSnapshot>,
+    ) -> std::result::Result<Vec<pm_kernel::Command>, String>
+    + Send
+    + Sync;
+pub static EDIT_PLANNER: std::sync::OnceLock<Box<EditPlanner>> = std::sync::OnceLock::new();
+/// An asset's waveform peaks (`media.waveform`), read by the app's
+/// waveform cache: `Ok(None)` while being read.
+pub type WaveformReader = dyn Fn(Option<&pm_model::Node>, &str, f64, f64, usize) -> std::result::Result<Option<Vec<f32>>, String>
+    + Send
+    + Sync;
+pub static WAVEFORM_READER: std::sync::OnceLock<Box<WaveformReader>> = std::sync::OnceLock::new();
+
 pub static BUILTIN_PANELS: std::sync::LazyLock<Vec<BuiltinPanel>> =
     std::sync::LazyLock::new(|| {
         let list: Vec<Value> = serde_json::from_str(include_str!("../../../js/v4/app/panels.json"))
@@ -304,7 +328,16 @@ mod project_layout_tests {
 /// The Project panel's id (its media, bins and compositions).
 pub const PROJECT_PANEL: &str = "assets";
 type LauncherFacts = (Vec<(String, String, String, u64, bool, bool)>, u64, String);
-type AgentStatus = (bool, bool, Option<u64>, usize, LauncherFacts, bool, bool);
+type AgentStatus = (
+    bool,
+    bool,
+    Option<u64>,
+    usize,
+    LauncherFacts,
+    bool,
+    bool,
+    bool,
+);
 pub struct Builtins {
     agent_status_cache: Mutex<AgentStatus>,
     pool: RuntimePool,
@@ -316,6 +349,8 @@ pub struct Builtins {
     /// User forks running in place of a built-in (`replace`): the fork's id
     /// and module graph by panel, so a parked fork starts again as itself.
     forks: Mutex<BTreeMap<String, (String, Value)>>,
+    /// The speech store's revision Settings last published (`publish_speech_changes`).
+    speech_published: std::sync::atomic::AtomicU64,
 }
 type DropLookup = fn(&[std::path::PathBuf]) -> Option<Arc<dyn media_import::ReceivedMedia>>;
 
@@ -345,6 +380,9 @@ struct Broker {
     facts: Mutex<Value>,
     /// Why this platform cannot host extensions (`None`: hosting is available).
     extension_hosting_refusal: Mutex<Option<String>>,
+    status_bar: Mutex<Value>,
+    panel_header_regions: Mutex<panel_header::HeaderRegions>,
+    status_bar_failed: Mutex<Option<u64>>,
     timeline_view: Arc<Mutex<Option<Arc<pm_panel_timeline::TimelineModel>>>>,
     timeline_outline: Arc<Mutex<Option<Arc<pm_panel_timeline::TimelineModel>>>>,
     platform_replies: Mutex<BTreeMap<u64, Value>>,
@@ -370,8 +408,9 @@ struct Broker {
     /// Realms with a clip painter (`timeline.paint`), and a revision that
     /// moves whenever one arrives or leaves.
     painters: Mutex<(u64, std::collections::BTreeSet<String>)>,
-    /// The `timeline.chrome` writer (`chrome.rs`), started on first use.
-    chrome: Mutex<Option<std::sync::mpsc::Sender<chrome::ChromeEdit>>>,
+    /// The window's `timeline.chrome` contributions (`chrome.rs`): shown over
+    /// the stored workspace, never written into it.
+    chrome: Arc<chrome::Contributions>,
     /// The app's effect clipboard, given to each panel's inspector model.
     effect_clipboard: Mutex<EffectClipboard>,
     presets: Mutex<presets::Library>,
@@ -388,6 +427,7 @@ struct Broker {
     slots_cleared: Mutex<Vec<String>>,
     /// Layer 1: window toolbar items (`toolbar.contribute`), by panel.
     toolbar_items: ui_surfaces::Contributions,
+    toolbar_declaration: ui_surfaces::Contributions,
     toolbar_mods: ui_surfaces::Contributions,
     toolbar_add_items: ui_surfaces::Contributions,
     status_bar_items: ui_surfaces::Contributions,
@@ -929,6 +969,226 @@ impl Builtins {
         link.touch();
         Ok(effect.is_some())
     }
+    /// Onboarding's editor mash (`firstRunInterfaceMash`): a new thread in
+    /// this window's Agent panel, with Project access, on `provider` and
+    /// `model` (the provider's default when the model is empty or this
+    /// install does not list it), asking for `prompt`. Sent at once when the
+    /// provider is signed in; otherwise the request waits in the composer,
+    /// where the panel shows how to connect. Answers whether it was sent.
+    /// Call it off the main thread.
+    pub fn send_agent_request(
+        &self,
+        prompt: &str,
+        provider: &str,
+        model: &str,
+        effort: &str,
+    ) -> std::result::Result<bool, String> {
+        use pm_agents::Provider;
+        let closed = || "Open the Agent panel to send the request.".to_owned();
+        let failed = |e: pm_panel_agentpanel::Error| format!("{e:?}");
+        let provider = match provider {
+            "chatgpt" => Provider::Chatgpt,
+            "claude" => Provider::Claude,
+            "compatible" => Provider::Compatible,
+            _ => Provider::Aero,
+        };
+        // Wait only for panel startup. Retrying the send itself could create
+        // a second thread after a partial failure.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let (agent, link) = loop {
+            if let Ok(backend) = self.backend("agent") {
+                let backend = backend.shared();
+                if let Some(agent) = backend.native.agent.clone() {
+                    break (agent, backend.native.agent_link.clone());
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(closed());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        };
+        // A window that just opened is still reading its sign-ins: wait for
+        // the answer (off the main thread), so a signed-in agent gets the
+        // request instead of a draft left waiting in its composer.
+        // (Before the accounts load, it reads as signed out too: only a
+        // connection ends the wait early.)
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        while !link.available(provider) && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        let run_effect = |effect: &pm_panel_agentpanel::model::Effect| {
+            agent_host::run_effect(
+                &agent,
+                &link,
+                &self.broker.kernel,
+                self.broker.application,
+                effect,
+            )
+        };
+        let now = agent_host::now_ms();
+        let thread = {
+            let mut state = agent.shared();
+            state
+                .panel
+                .new_thread(&pm_kernel::new_id("agent-thread"), now)
+                .map_err(failed)?
+        };
+        let access = agent
+            .shared()
+            .panel
+            .set_access(&thread, "project")
+            .map_err(failed)?;
+        if let Some(effect) = access {
+            run_effect(&effect)?;
+        }
+        let effect = {
+            let mut state = agent.shared();
+            let catalog = link.catalog(provider);
+            // The model asked for, else the provider's own default.
+            if state
+                .panel
+                .set_provider(&thread, provider, model.to_owned(), catalog.clone())
+                .is_err()
+            {
+                let _ = state
+                    .panel
+                    .set_provider(&thread, provider, String::new(), catalog);
+            }
+            // The reasoning level picked in onboarding's composer, when
+            // the model takes it (else the model's own default stays).
+            if !effort.is_empty() {
+                let model = state.panel.session(&thread).ok().map(|s| s.settings.model.clone());
+                if let Some(model) = model {
+                    let _ = state.panel.set_model(&thread, model, effort.to_owned());
+                }
+            }
+            let effect = if link.available(provider)
+                && agent_host::admit_send(&state, &thread).is_ok()
+            {
+                Some(
+                    state
+                        .panel
+                        .send_message(
+                            &thread,
+                            prompt,
+                            &[],
+                            &pm_kernel::new_id("run"),
+                            &pm_kernel::new_id("request"),
+                            now,
+                        )
+                        .map_err(failed)?,
+                )
+            } else {
+                state
+                    .panel
+                    .set_draft_text(&thread, prompt, now)
+                    .map_err(failed)?;
+                None
+            };
+            state
+                .panel
+                .save(
+                    &mut models::KernelStore::new(
+                        self.broker.kernel.clone(),
+                        self.broker.application,
+                    ),
+                    now,
+                )
+                .map_err(failed)?;
+            effect
+        };
+        if let Some(effect) = &effect {
+            run_effect(effect)?;
+        }
+        link.touch();
+        // Onboarding watches this thread work while its steps go on.
+        *INTERFACE_FEED.lock().unwrap_or_else(|p| p.into_inner()) = Some((agent.clone(), thread.clone()));
+        Ok(effect.is_some())
+    }
+    /// A panel's button asks the Agent (`agent.ask`): a new thread in this
+    /// window's Agent panel, with Project access, on the model the panel
+    /// runs now, sending `prompt` at once when that model can run and
+    /// leaving it in the composer otherwise. Answers whether it was sent.
+    /// Call it off the main thread.
+    pub fn ask_agent(&self, prompt: &str) -> std::result::Result<bool, String> {
+        let closed = || "Open the Agent panel to ask it.".to_owned();
+        let failed = |e: pm_panel_agentpanel::Error| format!("{e:?}");
+        let (agent, link) = {
+            let backend = self.backend("agent").map_err(|_| closed())?;
+            let backend = backend.shared();
+            let agent = backend.native.agent.clone().ok_or_else(closed)?;
+            (agent, backend.native.agent_link.clone())
+        };
+        let run_effect = |effect: &pm_panel_agentpanel::model::Effect| {
+            agent_host::run_effect(
+                &agent,
+                &link,
+                &self.broker.kernel,
+                self.broker.application,
+                effect,
+            )
+        };
+        let now = agent_host::now_ms();
+        let thread = {
+            let mut state = agent.shared();
+            state
+                .panel
+                .new_thread(&pm_kernel::new_id("agent-thread"), now)
+                .map_err(failed)?
+        };
+        let access = agent
+            .shared()
+            .panel
+            .set_access(&thread, "project")
+            .map_err(failed)?;
+        if let Some(effect) = access {
+            run_effect(&effect)?;
+        }
+        let effect = {
+            let mut state = agent.shared();
+            let provider = state.panel.session(&thread).ok().map(|s| s.settings.provider);
+            let effect = if provider.is_some_and(|p| link.available(p))
+                && agent_host::admit_send(&state, &thread).is_ok()
+            {
+                Some(
+                    state
+                        .panel
+                        .send_message(
+                            &thread,
+                            prompt,
+                            &[],
+                            &pm_kernel::new_id("run"),
+                            &pm_kernel::new_id("request"),
+                            now,
+                        )
+                        .map_err(failed)?,
+                )
+            } else {
+                state
+                    .panel
+                    .set_draft_text(&thread, prompt, now)
+                    .map_err(failed)?;
+                None
+            };
+            state
+                .panel
+                .save(
+                    &mut models::KernelStore::new(
+                        self.broker.kernel.clone(),
+                        self.broker.application,
+                    ),
+                    now,
+                )
+                .map_err(failed)?;
+            effect
+        };
+        if let Some(effect) = &effect {
+            run_effect(effect)?;
+        }
+        link.touch();
+        Ok(effect.is_some())
+    }
     /// Opens a fresh Agent thread with `prompt` pre-filled in the composer
     /// (without sending), so the user can pick model, reasoning effort, and
     /// access before sending. Call it off the main thread.
@@ -961,6 +1221,44 @@ impl Builtins {
                     ),
                     now,
                 )
+                .map_err(failed)?;
+        }
+        link.touch();
+        link.publish_now();
+        Ok(())
+    }
+    /// Puts `text` in the open Agent thread's composer, after whatever is
+    /// typed there, without sending (the Transcript panel's "Change this
+    /// passage"). Call it off the main thread.
+    pub fn draft_agent_context(&self, text: &str) -> std::result::Result<(), String> {
+        let closed = || "Open the Agent panel first.".to_owned();
+        let failed = |e: pm_panel_agentpanel::Error| format!("{e:?}");
+        let (agent, link) = {
+            let backend = self.backend("agent").map_err(|_| closed())?;
+            let backend = backend.shared();
+            let agent = backend.native.agent.clone().ok_or_else(closed)?;
+            (agent, backend.native.agent_link.clone())
+        };
+        let now = agent_host::now_ms();
+        {
+            let mut state = agent.shared();
+            let thread = state.panel.active_id().to_owned();
+            let typed = state
+                .panel
+                .session(&thread)
+                .map_err(failed)?
+                .draft
+                .text()
+                .trim_end()
+                .to_owned();
+            let draft = if typed.is_empty() {
+                text.to_owned()
+            } else {
+                format!("{typed}\n\n{text}")
+            };
+            state
+                .panel
+                .set_draft_text(&thread, &draft, now)
                 .map_err(failed)?;
         }
         link.touch();
@@ -1110,14 +1408,16 @@ impl Builtins {
     /// a question or approval waiting, the run in view's time, and how many
     /// threads run behind the one in view.
     pub fn agent_status(&self) -> (bool, bool, Option<u64>, usize) {
-        let (working, attention, elapsed, background, _, _) = self.agent_status_with_notice(false);
+        let (working, attention, elapsed, background, _, _, _) =
+            self.agent_status_with_notice(false);
         (working, attention, elapsed, background)
     }
 
+    /// `.6`: the thread in view's last run was stopped.
     pub fn agent_status_with_notice(
         &self,
         shown: bool,
-    ) -> (bool, bool, Option<u64>, usize, bool, bool) {
+    ) -> (bool, bool, Option<u64>, usize, bool, bool, bool) {
         // Called by the UI drain. Never wait for the JS backend, provider launch,
         // prompt construction or durable storage. The next drain refreshes facts.
         let mut cached = self
@@ -1135,6 +1435,7 @@ impl Builtins {
                     (vec![], 0, String::new()),
                     false,
                     false,
+                    false,
                 ));
             };
             drop(entries);
@@ -1147,6 +1448,7 @@ impl Builtins {
                     None,
                     0,
                     (vec![], 0, String::new()),
+                    false,
                     false,
                     false,
                 ));
@@ -1163,24 +1465,15 @@ impl Builtins {
             let mut revision = 0;
             let mut summaries = panel.summaries();
             summaries.sort_by_key(|thread| thread.id != panel.active_id());
-            let tasks = summaries
-                .into_iter()
-                .filter_map(|t| {
-                    let s = panel.session(&t.id).ok()?;
-                    revision += s.trace.rows.len() as u64 + s.conversation.len() as u64;
-                    let attention = panel.launcher_attention(&t.id);
-                    if s.run.is_none() && !attention {
-                        return None;
-                    }
-                    let started = s.run.as_ref().map_or(t.updated_at, |r| r.started_at);
-                    let step = if s.activity.is_empty() {
-                        s.progress.last().cloned().unwrap_or_default()
-                    } else {
-                        s.activity.clone()
-                    };
-                    Some((t.id, t.title, step, started, attention, s.run.is_some()))
-                })
-                .collect();
+            let tasks = summaries.into_iter().filter_map(|t| {
+                let s = panel.session(&t.id).ok()?;
+                revision += s.trace.rows.len() as u64 + s.conversation.len() as u64;
+                let attention = panel.launcher_attention(&t.id);
+                if s.run.is_none() && !attention { return None; }
+                let started = s.run.as_ref().map_or(t.updated_at, |r| r.started_at);
+                let step = s.live_step();
+                Some((t.id, t.title, step, started, attention, s.run.is_some()))
+            }).collect();
             Some((
                 session.run.is_some() || background > 0,
                 session.needs_answer(),
@@ -1189,12 +1482,15 @@ impl Builtins {
                 (tasks, revision, panel.active_id().into()),
                 unread,
                 failed,
+                panel.last_run_stopped(panel.active_id()),
             ))
         })();
         if let Some(observed) = observed {
             *cached = observed;
         }
-        (cached.0, cached.1, cached.2, cached.3, cached.5, cached.6)
+        (
+            cached.0, cached.1, cached.2, cached.3, cached.5, cached.6, cached.7,
+        )
     }
 
     /// Live facts across every thread, independent of panel visibility.
@@ -1585,10 +1881,11 @@ impl Builtins {
         // Speech model downloads publish Settings › Transcription again, and
         // the Export sheet's encoder checks the sheet.
         crate::wakers::watch(&wake);
-        let (agent, carried) = match carry.map(AgentCarry::adopt) {
+        let (agent, carried): (Arc<agent_host::AgentLink>, _) = match carry.map(AgentCarry::adopt) {
             Some((link, state)) => (link, Some(state)),
             None => Default::default(),
         };
+        agent.set_wake(wake.clone());
         let broker = Arc::new(Broker {
             extensions: Default::default(),
             project: project.into(),
@@ -1605,6 +1902,9 @@ impl Builtins {
             errors: Default::default(),
             facts: Mutex::new(json!({})),
             extension_hosting_refusal: Default::default(),
+            status_bar: Mutex::new(Value::Null),
+            panel_header_regions: Default::default(),
+            status_bar_failed: Mutex::new(None),
             timeline_view: Default::default(),
             timeline_outline: Default::default(),
             platform_replies: Default::default(),
@@ -1621,6 +1921,7 @@ impl Builtins {
             overlay_interactive: Default::default(),
             slots_cleared: Default::default(),
             toolbar_items: Default::default(),
+            toolbar_declaration: Default::default(),
             toolbar_mods: Default::default(),
             toolbar_add_items: Default::default(),
             status_bar_items: Default::default(),
@@ -1671,6 +1972,7 @@ impl Builtins {
                 (vec![], 0, String::new()),
                 false,
                 false,
+                false,
             )),
             pool,
             broker,
@@ -1678,6 +1980,8 @@ impl Builtins {
             panel_replacements: Mutex::default(),
             extension_realms: Mutex::default(),
             forks: Mutex::default(),
+            // A Settings mounted from here on reads the store as it is.
+            speech_published: crate::speech::revision().into(),
         })
     }
     /// Ticket is awaited off the UI handler. First publication is delivered only
@@ -1838,6 +2142,9 @@ impl Builtins {
         self.forks
             .shared()
             .insert(panel.into(), (fork.into(), graph.clone()));
+        // The fork runs now: a parked built-in's first show must not start
+        // it a second time (`unpark` would, under the same identity).
+        self.broker.parked.shared().remove(panel);
         self.start(panel, fork_source(fork, graph, panel))
     }
     /// The fork went away: the shipped panel comes back.
@@ -1945,7 +2252,8 @@ impl Builtins {
     /// Every extension command in this window when they changed since `seen`:
     /// `(revision, [{panel, id, title, key}])`.
     /// Themes v4 extensions offer, when they changed since `seen`: each
-    /// `{panel, id, title, tokens}`.
+    /// `{panel, id, title, tokens}`, with `controls` and `scopes` when the
+    /// theme carries control recipes.
     pub fn themes_since(&self, seen: u64) -> Option<(u64, Vec<Value>)> {
         let themes = self.broker.themes.shared();
         (themes.0 != seen).then(|| {
@@ -1981,6 +2289,9 @@ impl Builtins {
     /// Extension toolbar items since `seen`. Each descriptor includes its owning realm as `panel`.
     pub fn toolbar_items_since(&self, seen: u64) -> Option<(u64, Vec<Value>)> {
         self.broker.toolbar_items.since(seen, "panel")
+    }
+    pub fn toolbar_declaration_since(&self, seen: u64) -> Option<(u64, Vec<Value>)> {
+        self.broker.toolbar_declaration.since(seen, "panel")
     }
     /// Extension toolbar patches since `seen`. Each descriptor includes its owning realm as `panel`.
     pub fn toolbar_mods_since(&self, seen: u64) -> Option<(u64, Vec<Value>)> {
@@ -2331,6 +2642,20 @@ impl Builtins {
             })
         })
     }
+    /// Speech model downloads and clones end on a worker, which only wakes
+    /// the host: Settings › Transcription is published again here, once per
+    /// store change, so an open window shows the progress and the model In
+    /// Use without some other change. The host calls it on every wake.
+    pub fn publish_speech_changes(&self) -> Option<Result<Ticket<Evaluation>>> {
+        let revision = crate::speech::revision();
+        let last = self
+            .speech_published
+            .swap(revision, std::sync::atomic::Ordering::AcqRel);
+        (last != revision)
+            .then(|| self.realms.shared().get("settings").cloned())
+            .flatten()
+            .map(|realm| realm.eval_latest(StateChannel::Publication, "__pmBuiltin.publish()"))
+    }
     pub fn take_publications(&self) -> Vec<Publication> {
         std::mem::take(&mut *self.broker.publications.shared())
             .into_values()
@@ -2381,6 +2706,33 @@ impl Builtins {
                 .native
                 .extensions_unavailable = Some(reason.to_owned());
         }
+    }
+    /// `p` as the window's panels read it: the extensions' `timeline.chrome`
+    /// over the stored workspace (`chrome.rs`). The same publication when no
+    /// extension sets any.
+    pub fn timeline_published(&self, p: Arc<pm_kernel::Published>) -> Arc<pm_kernel::Published> {
+        self.broker.chrome.published(p)
+    }
+    /// The window's own timeline columns and column headers (an interface
+    /// mod's, Settings' or an agent's `chrome.timeline`), shown over the
+    /// stored workspace as an extension's `timeline.chrome` shows: the panel
+    /// reads them from this window at once, never from a workspace write
+    /// another write may land over. `columns` absent drops them.
+    pub fn set_window_timeline_chrome(&self, chrome: &Value) {
+        const WINDOW: &str = "window";
+        let patch = timeline_patch(chrome);
+        let mut changed = self.broker.chrome.forget(WINDOW, None);
+        if patch.as_object().is_some_and(|p| !p.is_empty()) {
+            changed |= self.broker.chrome.set(WINDOW, 0, &patch);
+        }
+        if changed {
+            (self.broker.wake)();
+        }
+    }
+    /// Realms contributing timeline chrome, whether or not their manifest
+    /// declared that optional service.
+    pub fn timeline_chrome_owners(&self) -> std::collections::BTreeSet<String> {
+        self.broker.chrome.owners()
     }
     pub fn update_facts(&self, facts: Value) {
         *self.broker.facts.shared() = facts.clone();
@@ -2516,6 +2868,55 @@ impl Builtins {
             destination
         ))
     }
+    /// Native shell facts, scoped to this window. Changes wake only the chrome realm.
+    pub fn update_status_bar(&self, state: Value) {
+        {
+            let mut previous = self.broker.status_bar.shared();
+            if *previous == state {
+                return;
+            }
+            *previous = state;
+        }
+        if let Some(realm) = self.realms.shared().get("status-bar").cloned() {
+            let _ = realm.eval_latest(StateChannel::Publication, "__pmBuiltin.publish()");
+        }
+    }
+
+    /// Publish the full set of window chrome regions, retiring removed roots.
+    pub fn update_panel_header_regions(&self, facts: Vec<Value>) {
+        if self.broker.panel_header_regions.shared().update(facts)
+            && let Some(realm) = self.realms.shared().get("panel-header").cloned()
+        {
+            let _ = realm.eval_latest(StateChannel::Publication, "__pmBuiltin.publish()");
+        }
+    }
+
+    pub fn panel_header_plans(&self, generation: u64) -> HeaderPlans {
+        if !self.is_panel_generation("panel-header", generation) {
+            return BTreeMap::new();
+        }
+        let plans = self.broker.panel_header_regions.shared().plans(generation);
+        if self.is_panel_generation("panel-header", generation) { plans } else { BTreeMap::new() }
+    }
+
+    /// Current UI source IDs and status facts for read-only window inspection.
+    pub fn interface_sources(&self) -> BTreeMap<String, String> {
+        self.forks.shared().iter().map(|(panel, (fork, _))| (panel.clone(), fork.clone())).collect()
+    }
+
+    pub fn status_bar_facts(&self) -> Value {
+        self.broker.status_bar.shared().clone()
+    }
+
+    pub fn status_bar_is_forked(&self) -> bool {
+        self.forks.shared().contains_key("status-bar")
+    }
+
+    pub fn status_bar_healthy(&self, generation: u64) -> bool {
+        self.is_panel_generation("status-bar", generation)
+            && *self.broker.status_bar_failed.shared() != Some(generation)
+    }
+
     /// A disk inventory prepared by the app worker for this Export sheet.
     pub fn set_export_extensions(&self, extensions: Value) {
         if let Some(entry) = self.broker.entry("export") {
@@ -3338,6 +3739,7 @@ impl EngineProxy for Broker {
             backend_value.native.extensions_unavailable =
                 self.extension_hosting_refusal.shared().clone();
             backend_value.native.timeline_view = self.timeline_view.clone();
+            backend_value.native.timeline_chrome = self.chrome.clone();
             backend_value.native.timeline_outline = self.timeline_outline.clone();
             if let Some(model) = backend_value.model.as_mut() {
                 model.clipboard = self.effect_clipboard.shared().clone();
@@ -3614,12 +4016,30 @@ impl EngineProxy for Broker {
                 Ok(Value::Null)
             }
             "ui.surfaces" => Ok(ui_surfaces::surfaces()),
-            "toolbar.set"
-            | "toolbar.modify.set"
-            | "toolbar.addMenu.set"
-            | "statusBar.set"
-            | "statusBar.modify.set"
-            | "panelHeader.modify.set" => {
+            "toolbar.requireDeclaration" => {
+                if panel == "toolbar" && self.toolbar_declaration.since(u64::MAX, "panel")
+                    .is_none_or(|(_, list)| list.is_empty()) {
+                    return Err(Error::Invalid("toolbar fork did not publish a declaration"));
+                }
+                Ok(Value::Null)
+            }
+            "toolbar.declare" => {
+                if panel != "toolbar" {
+                    return Err(Error::Invalid("only the toolbar built-in or its fork can declare the toolbar"));
+                }
+                match toolbar_declaration::validate(input) {
+                    Ok(items) => self.toolbar_declaration.set(panel, vec![json!({"items": items})]),
+                    Err(error) => {
+                        self.toolbar_declaration.clear_owner(panel);
+                        self.report(format!("toolbar: {error}"));
+                        return Err(Error::Invalid(error));
+                    }
+                }
+                (self.wake)();
+                Ok(Value::Null)
+            }
+            "toolbar.set" | "toolbar.modify.set" | "toolbar.addMenu.set" | "statusBar.set"
+            | "statusBar.modify.set" | "panelHeader.modify.set" => {
                 let list = ui_surfaces::validate(operation, input)?;
                 let registry = match operation {
                     "toolbar.set" => &self.toolbar_items,
@@ -3768,6 +4188,17 @@ impl EngineProxy for Broker {
                 if !valid {
                     return Err(Error::Invalid("themes need an id, a title and tokens"));
                 }
+                // Control recipes (`controls`, `scopes`) are validated here, for
+                // every load path: a bad recipe refuses the registration, so
+                // the publish check refuses the extension before it goes live.
+                for theme in input.as_array().into_iter().flatten() {
+                    if let Err(error) = pm_design::look::Recipes::parse(theme) {
+                        return Err(Error::Host(format!(
+                            "Theme {}: {error}",
+                            theme["id"].as_str().unwrap_or_default()
+                        )));
+                    }
+                }
                 let mut themes = self.themes.shared();
                 themes.0 += 1;
                 themes.1.insert(panel.into(), input.clone());
@@ -3896,11 +4327,9 @@ impl EngineProxy for Broker {
                         "timeline chrome needs at least one known field",
                     ));
                 }
-                self.chrome_edit(chrome::ChromeEdit::Set {
-                    panel: panel.into(),
-                    generation: generation.number,
-                    patch,
-                });
+                if self.chrome.set(panel, generation.number, &patch) {
+                    (self.wake)();
+                }
                 Ok(Value::Null)
             }
             "timeline.painted" => {
@@ -4069,7 +4498,24 @@ impl EngineProxy for Broker {
             "color.capabilities" => Ok(json!({
                 "fileGrades": true,
             })),
+            "chrome.panelHeaders" if panel == "panel-header" => {
+                Ok(self.panel_header_regions.shared().facts())
+            }
+            "chrome.panelHeader.commit" if panel == "panel-header" => {
+                let result = self.panel_header_regions.shared().commit(generation.number, input);
+                (self.wake)();
+                Ok(result)
+            }
+            "chrome.statusBar" if panel == "status-bar" => {
+                Ok(self.status_bar.shared().clone())
+            }
             "report" => {
+                if panel == "panel-header" {
+                    self.panel_header_regions.shared().failed = Some(generation.number);
+                }
+                if panel == "status-bar" {
+                    *self.status_bar_failed.shared() = Some(generation.number);
+                }
                 self.report(format!("{panel}: {input}"));
                 Ok(Value::Null)
             }
@@ -4113,6 +4559,7 @@ fn inspector_platform<'a>(panel: &str, request: &'a Value) -> Result<(&'a str, V
             Some("animator-menu") => return Ok(("contextMenu", input["items"].clone())),
             Some("animator-add-menu") => return Ok(("contextMenu", input["items"].clone())),
             Some("vector-menu") => return Ok(("contextMenu", input["items"].clone())),
+            Some("audio-menu") => return Ok(("contextMenu", input["items"].clone())),
             Some("row-menu") => {
                 let items = input["items"]
                     .as_array()
@@ -4166,6 +4613,9 @@ impl KernelHooks for Broker {
             return;
         }
         entry.revoked = true;
+        if panel == "panel-header" {
+            self.panel_header_regions.shared().retire(generation.number);
+        }
         {
             let mut generations = self.panel_generations.shared();
             if generations.get(panel).copied() == Some(generation.number) {
@@ -4210,27 +4660,20 @@ impl Broker {
         if let Some(entry) = entry {
             let mut entry = entry.shared();
             entry.revoked = true;
+            if panel == "panel-header" {
+                self.panel_header_regions.shared().retire(entry.generation);
+            }
             self.clear_ui_owner(panel, &mut entry);
         }
     }
     fn all_entries(&self) -> Vec<Arc<Mutex<Entry>>> {
         self.entries.shared().values().cloned().collect()
     }
-    /// Queues a `timeline.chrome` edit for this window's chrome writer.
-    fn chrome_edit(&self, edit: chrome::ChromeEdit) {
-        let mut writer = self.chrome.shared();
-        let tx = writer
-            .get_or_insert_with(|| chrome::spawn_writer(self.kernel.clone(), self.project.clone()));
-        let _ = tx.send(edit);
-    }
-    /// An extension (or one failed generation of it) leaving puts back the
-    /// timeline chrome it set.
+    /// An extension (or one failed generation of it) leaving takes its
+    /// timeline chrome with it.
     fn forget_timeline(&self, panel: &str, generation: Option<u64>) {
-        if self.chrome.shared().is_some() {
-            self.chrome_edit(chrome::ChromeEdit::Forget {
-                panel: panel.into(),
-                generation,
-            });
+        if self.chrome.forget(panel, generation) {
+            (self.wake)();
         }
     }
     fn forget_painter(&self, panel: &str) {
@@ -4266,6 +4709,7 @@ impl Broker {
         }
         for registry in [
             &self.toolbar_items,
+            &self.toolbar_declaration,
             &self.toolbar_mods,
             &self.toolbar_add_items,
             &self.status_bar_items,
@@ -4390,10 +4834,61 @@ fn timeline_patch(input: &Value) -> Value {
             out.insert(key.into(), json!(v));
         }
     }
-    for key in ["showLayerNumbers", "showTypeBadges", "magneticStyle"] {
+    for key in ["showLayerNumbers", "showTypeBadges", "showColumnHeaders", "magneticStyle"] {
         if let Some(v) = input[key].as_bool() {
             out.insert(key.into(), json!(v));
         }
+    }
+    if input["linkedAudio"] == json!(true) {
+        out.insert("linkedAudio".into(), json!(true));
+    }
+    if input["rulerTimecode"] == json!(true) {
+        out.insert("rulerTimecode".into(), json!(true));
+    }
+    if input["trackHeaders"] == json!("detailed") {
+        out.insert("trackHeaders".into(), json!("detailed"));
+    }
+    // Beat and bar lines (seconds), at most 4000 of each.
+    if input["beatGrid"].is_object() {
+        let times = |key: &str| -> Vec<f64> {
+            input["beatGrid"][key]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_f64)
+                        .filter(|t| t.is_finite() && *t >= 0.)
+                        .take(4000)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        out.insert(
+            "beatGrid".into(),
+            json!({"beats": times("beats"), "downbeats": times("downbeats")}),
+        );
+    }
+    if let Some(arr) = input["columns"].as_array() {
+        let allowed = [
+            "visibility",
+            "audio",
+            "solo",
+            "lock",
+            "shy",
+            "motionBlur",
+            "threeD",
+            "parent",
+            "blendMode",
+            "inOut",
+            "duration",
+            "label",
+        ];
+        let cols: Vec<Value> = arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .filter(|s| allowed.contains(s))
+            .map(|s| json!(s))
+            .collect();
+        out.insert("columns".into(), Value::Array(cols));
     }
     for (key, allowed) in [
         ("toolbarDensity", &["compact", "normal", "comfortable"][..]),
@@ -4434,4 +4929,69 @@ impl Builtins {
         }
         (self.broker.wake)();
     }
+}
+
+/// The thread onboarding's request started (`send_agent_request`), and the
+/// agent state that holds it: onboarding shows it working.
+static INTERFACE_FEED: std::sync::Mutex<Option<(agent_host::SharedAgent, String)>> =
+    std::sync::Mutex::new(None);
+/// One line of the agent's work on the person's interface: its kind
+/// (`thought`, `tool`, `answer`…), what it says, and whether it is done.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FeedStep {
+    pub kind: String,
+    pub text: String,
+    pub running: bool,
+}
+/// The agent building the person's interface, as onboarding shows it: every
+/// step so far, oldest first, and whether its run is still going.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct InterfaceFeed {
+    pub steps: Vec<FeedStep>,
+    pub working: bool,
+}
+/// The interface request's thread as it stands, once a window has sent it.
+pub fn interface_feed() -> Option<InterfaceFeed> {
+    let (agent, thread) = INTERFACE_FEED.lock().ok()?.clone()?;
+    let state = agent.try_shared()?;
+    let session = state.panel.session(&thread).ok()?;
+    let step = |v: &serde_json::Value| -> Option<FeedStep> {
+        let kind = v["kind"].as_str().unwrap_or_default();
+        if kind == "answer-end" {
+            return None;
+        }
+        let text = [&v["label"], &v["text"], &v["toolName"]]
+            .iter()
+            .filter_map(|t| t.as_str())
+            .map(str::trim)
+            .find(|t| !t.is_empty())?
+            .to_owned();
+        // A host target marker is the panel's, never words.
+        if text.starts_with("POWERMOVE_") {
+            return None;
+        }
+        Some(FeedStep {
+            kind: kind.to_owned(),
+            text,
+            running: v["live"] == true || v["status"] == "running",
+        })
+    };
+    let mut steps = vec![];
+    for value in session.conversation.values() {
+        match value["role"].as_str() {
+            Some("trace") => steps.extend(
+                value["steps"].as_array().into_iter().flatten().filter_map(step),
+            ),
+            Some("assistant") => steps.extend(step(&serde_json::json!({
+                "kind": "answer",
+                "text": value["text"],
+            }))),
+            _ => {}
+        }
+    }
+    steps.extend(session.trace.rows.values().filter_map(step));
+    Some(InterfaceFeed {
+        steps,
+        working: session.run.is_some(),
+    })
 }

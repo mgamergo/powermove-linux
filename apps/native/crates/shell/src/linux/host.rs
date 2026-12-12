@@ -54,12 +54,26 @@ fn window_registry() -> &'static std::sync::Mutex<BTreeMap<u64, async_channel::S
     REGISTRY.get_or_init(Default::default)
 }
 
+struct ToolbarAction {
+    name: String,
+    disabled: bool,
+    bounds: Bounds<Pixels>,
+}
+
 pub struct Host {
     menu: Entity<crate::linux::MenuBar>,
+    home: Cell<bool>,
+    toolbar: crate::control_plane::ToolbarOverride,
+    toolbar_actions: Rc<RefCell<BTreeMap<String, ToolbarAction>>>,
+    toolbar_ink: Cell<f32>,
+    shape_variant: RefCell<String>,
+    controls: pm_design::ControlStyleRegistry,
     menu_state: Rc<RefCell<MenuState>>,
     popup: RefCell<Option<Popup>>,
     commands: async_channel::Sender<Command>,
     title: RefCell<Option<String>>,
+    subtitle: RefCell<String>,
+    document_path: RefCell<Option<std::path::PathBuf>>,
     frame: [f64; 4],
     restore_frame: [f64; 4],
     maximized: bool,
@@ -183,10 +197,18 @@ impl Host {
         let bindings = linux_keymap_bindings();
         Self {
             menu,
+            home: Cell::new(false),
+            toolbar: Default::default(),
+            toolbar_actions: Rc::default(),
+            toolbar_ink: Cell::new(1.),
+            shape_variant: RefCell::new("rect".into()),
+            controls: Default::default(),
             menu_state,
             commands,
             popup: RefCell::new(None),
             title: RefCell::new(None),
+            subtitle: RefCell::default(),
+            document_path: RefCell::default(),
             frame: [0.; 4],
             restore_frame: [0.; 4],
             maximized: false,
@@ -320,7 +342,82 @@ impl Host {
     pub fn set_home_title(&self) {
         self.home_title.replace(Some("Projects".into()));
     }
-    pub fn set_home(&self, _home: bool) {}
+    pub fn set_home(&self, home: bool) {
+        self.home.set(home);
+    }
+    pub fn set_keymap(&mut self, table: Vec<keyboard::Binding>) {
+        // submit_key and the menu refresh at the same revision, including other windows.
+        crate::keymap::set_current(table);
+    }
+    pub fn apply_control_styles(&mut self, registry: &pm_design::ControlStyleRegistry) {
+        self.controls.clone_from(registry);
+    }
+    pub fn apply_toolbar_override(&mut self, toolbar: &crate::control_plane::ToolbarOverride) {
+        self.toolbar.clone_from(toolbar);
+    }
+    pub fn set_toolbar_ink(&self, alpha: f64) {
+        self.toolbar_ink.set(alpha as f32);
+    }
+    pub fn select_tool(&self, command: &str) {
+        self.menu_state.borrow_mut().tool = command.to_owned();
+    }
+    pub fn select_shape(&self, variant: &str) {
+        self.set_shape_variant(variant);
+    }
+
+    pub fn interface_toolbar_visibility(&self) -> BTreeMap<String, bool> {
+        self.toolbar_actions
+            .borrow()
+            .keys()
+            .map(|id| (id.clone(), true))
+            .collect()
+    }
+
+    pub fn interface_toolbar_bounds(&self) -> BTreeMap<String, serde_json::Value> {
+        self.toolbar_actions
+            .borrow()
+            .iter()
+            .map(|(id, action)| {
+                let b = action.bounds;
+                (
+                    id.clone(),
+                    serde_json::json!({
+                        "x": f32::from(b.origin.x), "y": f32::from(b.origin.y),
+                        "w": f32::from(b.size.width), "h": f32::from(b.size.height),
+                    }),
+                )
+            })
+            .collect()
+    }
+
+    pub(crate) fn toolbar_hit(
+        &self,
+        point: Point<Pixels>,
+    ) -> Option<crate::synthetic_click::Clicked> {
+        if self.popup.borrow().is_some() {
+            return None;
+        }
+        self.toolbar_actions
+            .borrow()
+            .iter()
+            .find(|(_, a)| !a.disabled && a.bounds.contains(&point))
+            .map(|(id, a)| {
+                use crate::synthetic_click::Clicked;
+                if id == "projectTitle" {
+                    Clicked::Menu(a.name.clone())
+                } else {
+                    Clicked::Control {
+                        kind: "button",
+                        name: a.name.clone(),
+                        segment: None,
+                    }
+                }
+            })
+    }
+
+    pub fn set_shape_variant(&self, variant: &str) {
+        self.shape_variant.replace(variant.to_owned());
+    }
     pub fn tab_index(&self) -> usize {
         0
     }
@@ -343,11 +440,13 @@ impl Host {
     pub fn set_document_metadata(
         &self,
         title: &str,
-        _subtitle: &str,
+        subtitle: &str,
         _edited: bool,
-        _path: Option<&Path>,
+        path: Option<&Path>,
     ) {
         self.title.replace(Some(title.to_owned()));
+        self.subtitle.replace(subtitle.to_owned());
+        self.document_path.replace(path.map(Path::to_owned));
     }
 
     pub fn publish_menu_state(&self, state: &MenuState) {
@@ -551,9 +650,239 @@ impl Host {
         self.resolver.replayed(token)
     }
 
+    fn project_menu(&self, x: f32) {
+        let state = self.menu_state.borrow();
+        let mut entries = crate::menu::project_menu_entries_with(
+            self.title.borrow().as_deref().unwrap_or_default(),
+            &state.recent,
+            self.toolbar.project_menu.as_deref(),
+        );
+        for entry in &mut entries {
+            entry.enabled &= !state.disabled.contains(&entry.command);
+            match entry.command.as_str() {
+                "renameProject" => entry.enabled = false, // Renaming is managed in Home.
+                "revealProject" => {
+                    entry.enabled &= self.document_path.borrow().is_some();
+                    if entry.label == "Show in Finder" {
+                        entry.label = "Reveal in File Manager".into();
+                    }
+                }
+                _ => {}
+            }
+        }
+        drop(state);
+        self.context_menu(&entries, x, self.toolbar_inset());
+    }
+
+    fn toolbar_buttons(&self, window: &Window, cx: &mut Context<Editor>) -> Div {
+        use crate::{
+            host_contract::TOOLS,
+            symbol::{Weight, symbol},
+        };
+        let toolbar = &self.toolbar;
+        let t = &self.tokens;
+        let state = self.menu_state.borrow();
+        let mut row = div()
+            .flex()
+            .h_full()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .opacity(self.toolbar_ink.get());
+        let hidden = |id: &str| {
+            toolbar.hidden.iter().any(|s| s == id)
+                || toolbar
+                    .item_overrides
+                    .get(id)
+                    .is_some_and(|p| p.hidden == Some(true))
+        };
+        let tools = toolbar.effective_tool_segments();
+        let mut buttons = Vec::new();
+        let title = self.shown_project_name().unwrap_or_default();
+        let mut project_label = title.clone();
+        if !title.is_empty() {
+            let home = toolbar.home.as_deref();
+            if home.and_then(|h| h.visible) != Some(false) {
+                let command = home
+                    .and_then(|h| h.command.as_deref())
+                    .unwrap_or("projects");
+                let label = home
+                    .and_then(|h| h.tooltip.as_deref())
+                    .unwrap_or("Projects");
+                let icon = home.and_then(|h| h.icon.as_deref()).unwrap_or("house");
+                buttons.push(("home", command, label, Some(icon), false, false));
+            }
+            let project = toolbar.project_title.as_deref();
+            if project.and_then(|p| p.visible) != Some(false) {
+                let sub = self.subtitle.borrow();
+                if project.and_then(|p| p.show_subtitle) != Some(false) && !sub.is_empty() {
+                    project_label.push_str(" · ");
+                    project_label.push_str(&sub);
+                }
+                if project.and_then(|p| p.show_chevron) != Some(false) {
+                    project_label.push_str(" ⌄");
+                }
+                buttons.push((
+                    "projectTitle",
+                    "",
+                    project_label.as_str(),
+                    None,
+                    false,
+                    false,
+                ));
+            }
+        }
+        if !hidden("tools") {
+            let add_tool = |&(command, icon, label): &'static (&str, &str, &str)| {
+                buttons.push((command, command, label, Some(icon), false, false));
+            };
+            if let Some(tools) = &tools {
+                tools
+                    .iter()
+                    .filter_map(|name| TOOLS.iter().find(|tool| tool.0 == name))
+                    .for_each(add_tool);
+            } else {
+                TOOLS[..5].iter().for_each(add_tool);
+            }
+        }
+        for item in &toolbar.custom_items {
+            let Some(id) = item["id"].as_str() else {
+                continue;
+            };
+            let command = item["command"].as_str().unwrap_or(id);
+            if pm_design::is_protected_command(command).is_some() {
+                continue;
+            }
+            let active = item["stateKey"]
+                .as_str()
+                .and_then(|s| s.strip_prefix("panels."))
+                .map_or_else(
+                    || item["active"].as_bool().unwrap_or(false),
+                    |id| state.open.iter().any(|p| p == id),
+                );
+            buttons.push((
+                id,
+                command,
+                item["label"].as_str().unwrap_or(id),
+                item["icon"].as_str(),
+                active,
+                item["disabled"].as_bool().unwrap_or(false),
+            ));
+        }
+        if let Some(order) = &toolbar.order {
+            buttons.sort_by_key(|(id, ..)| {
+                order
+                    .iter()
+                    .position(|s| s == id || (s == "tools" && id.starts_with("tool")))
+                    .unwrap_or(usize::MAX)
+            });
+        }
+        for (i, (id, command, label, icon, active, disabled)) in buttons.into_iter().enumerate() {
+            let style = self
+                .controls
+                .resolve(t, "button", "toolbar", &format!("toolbar.{id}"));
+            if hidden(id) || style.hidden {
+                continue;
+            }
+            let patch = toolbar.item_overrides.get(id);
+            let label = patch.and_then(|p| p.label.as_deref()).unwrap_or(label);
+            let icon = patch.and_then(|p| p.icon.as_deref()).or(icon);
+            let active = active || state.tool == command;
+            let color = if active {
+                style.active_text_color.unwrap_or(t.colors.accent)
+            } else {
+                style.text_color.unwrap_or(t.colors.text)
+            };
+            let disabled = disabled || style.disabled || state.disabled.contains(command);
+            let actions = self.toolbar_actions.clone();
+            let key = id.to_owned();
+            let name = label.to_owned();
+            let measure = canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let bounds = window.content_mask().bounds.intersect(&bounds);
+                    if bounds.size.width > px(0.) && bounds.size.height > px(0.) {
+                        actions.borrow_mut().insert(
+                            key,
+                            ToolbarAction {
+                                name,
+                                disabled,
+                                bounds,
+                            },
+                        );
+                    }
+                },
+            )
+            .absolute()
+            .inset_0();
+            let mut button = div()
+                .id(("toolbar-action", i))
+                .relative()
+                .child(measure)
+                .role(Role::Button)
+                .aria_label(label.to_owned())
+                .flex()
+                .flex_none()
+                .h_full()
+                .items_center()
+                .justify_center()
+                .min_w(px(t.metrics.menu_row))
+                .px(px(t.space.hair))
+                .text_color(rgb(color))
+                .rounded(px(style.radius))
+                .when_some(style.fill, |b, color| b.bg(rgb(color)))
+                .when(active, |b| {
+                    b.bg(rgb(style.selected_fill.unwrap_or(t.colors.hover)))
+                })
+                .hover_style(|d| d.bg(rgb(style.hover_fill.unwrap_or(t.colors.hover))));
+            let variant = self.shape_variant.borrow();
+            let shape = SHAPES.iter().find(|(key, ..)| {
+                command == "toolShape" && *key == variant.as_str() && *key != "rect"
+            });
+            let icon = shape.map(|s| s.2).or(icon);
+            button = match icon.filter(|name| crate::icons::glyph(name).is_some()) {
+                Some(icon) => button.child(symbol(
+                    icon,
+                    t.metrics.menu_row * 0.55,
+                    Weight::Medium,
+                    color,
+                    window,
+                )),
+                None => button.child(label.to_owned()),
+            };
+            if id == "projectTitle" {
+                row = row.child(button.max_w(px(180.)).truncate().on_click(cx.listener(
+                    |editor, event: &ClickEvent, _, cx| {
+                        if let Some(host) = &editor.host {
+                            host.borrow().project_menu(event.position().x.into());
+                            cx.notify();
+                        }
+                    },
+                )));
+                continue;
+            }
+            let sender = self.commands.clone();
+            let name = command.to_owned();
+            row = row.child(
+                button
+                    .when(disabled, |b| b.opacity(0.4))
+                    .when(!disabled, |b| {
+                        b.on_click(move |_, _, _| {
+                            let _ = sender.try_send(Command {
+                                name: name.clone(),
+                                args: vec![],
+                                token: None,
+                            });
+                        })
+                    }),
+            );
+        }
+        row
+    }
+
     pub(crate) fn chrome(&self, window: &Window, cx: &mut Context<Editor>) -> Div {
         let t = &self.tokens;
         let viewport = window.viewport_size();
+        self.toolbar_actions.borrow_mut().clear();
         let controls = window.window_controls();
         let client = matches!(window.window_decorations(), Decorations::Client { .. });
         let chrome =
@@ -568,6 +897,10 @@ impl Host {
                 .text_color(rgb(t.colors.text))
                 .bg(rgb(t.colors.window))
                 .child(self.menu.clone())
+                .when(
+                    !self.home.get() && self.toolbar.visible != Some(false),
+                    |bar| bar.child(self.toolbar_buttons(window, cx)),
+                )
                 .child(div().h_full().flex_1().on_mouse_down(
                     MouseButton::Left,
                     |event, window, _| {
@@ -664,6 +997,15 @@ impl Host {
                                 if let Some(host) = &editor.host {
                                     if submenu.is_empty() {
                                         host.borrow().complete_context_menu();
+                                        if command == "revealProject" {
+                                            if let Some(path) =
+                                                host.borrow().document_path.borrow().as_deref()
+                                            {
+                                                cx.reveal_path(path);
+                                            }
+                                            cx.notify();
+                                            return;
+                                        }
                                     } else {
                                         let at = event.position();
                                         host.borrow().submenu_context_menu(
@@ -841,6 +1183,7 @@ mod tests {
             .unwrap()
         });
         cx.run_until_parked();
+        commands.borrow_mut().clear();
         cx.simulate_keystrokes(handle.into(), "ctrl-o ctrl-e super-e space");
         assert_eq!(commands.borrow().as_slice(), &["open", "export", "play"]);
     }

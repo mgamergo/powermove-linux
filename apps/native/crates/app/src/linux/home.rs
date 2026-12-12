@@ -331,7 +331,7 @@ impl LinuxHome {
         );
     }
 
-    fn set_section(&mut self, section: Section, cx: &mut Context<Self>) {
+    pub(crate) fn set_section(&mut self, section: Section, cx: &mut Context<Self>) {
         let mut query = self.controller.query.clone();
         query.section = section;
         let _ = self.controller.set_query(query);
@@ -681,6 +681,14 @@ impl LinuxHome {
                 }
                 SheetEvent::Action(id) if id == "link" => {
                     form.linked = form.linked.map(|linked| !linked);
+                }
+                SheetEvent::Action(id) if id == "output" || id == "masteringPeak" => {
+                    let output = self.owner.sheet_popup(sheet, "output", cx);
+                    let peak = self.owner.sheet_popup(sheet, "masteringPeak", cx);
+                    if let Some((output, peak)) = output.zip(peak) {
+                        let _ = form.choose_output(output, peak);
+                        self.owner.sheet_enable(sheet, "masteringPeak", form.output.hdr(), cx);
+                    }
                 }
                 SheetEvent::Action(id) if id == "resolution" => {
                     let index = self
@@ -1107,7 +1115,7 @@ impl LinuxHome {
             .child(self.nav_button("home-nav-all", "All Projects", Section::All, tokens, cx))
             .child(self.nav_button(
                 "home-nav-trash",
-                "Recently Deleted",
+                "Trash",
                 Section::Deleted,
                 tokens,
                 cx,
@@ -1204,6 +1212,19 @@ impl LinuxHome {
                                 if count == 1 { "project" } else { "projects" }
                             )),
                     )
+                    .when(section == Section::Deleted && self.controller.trash_count() > 0, |bar| {
+                        bar.child(self.button(
+                            "home-empty-trash",
+                            "Empty Trash…",
+                            tokens,
+                            false,
+                            cx,
+                            |home, cx| {
+                                let _ = home.controller.empty_trash();
+                                home.pump(cx);
+                            },
+                        ))
+                    })
                     .child(self.button(
                         "home-sort",
                         sort_label,

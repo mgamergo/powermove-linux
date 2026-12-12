@@ -81,6 +81,7 @@ pub struct Layer {
     pub(crate) row_id: String,
     pub name: JsString,
     pub kind: String,
+    pub label_color: Option<String>,
     pub group: Option<String>,
     pub parent: Option<String>,
     pub from: f64,
@@ -93,11 +94,18 @@ pub struct Layer {
     /// Shy: left out of the timeline's rows while Hide Shy Layers is on.
     pub shy: bool,
     pub three_d: bool,
+    pub motion_blur: bool,
+    pub blend_mode: String,
     pub audio_muted: bool,
+    /// A video clip that carries its own sound (`d.embeddedAudio`).
     pub embedded_audio: bool,
+    /// The audio layer its sound was unlinked into (`d.detachedAudio`):
+    /// that layer plays it now, on its own.
     pub detached_audio: Option<String>,
+    /// Its media's playback rate (`d.speed`, 1 when absent).
     pub speed: f64,
     pub(crate) complex_timing: bool,
+    pub(crate) pitch_follows_speed: bool,
     pub collapsed: bool,
     pub group_collapsed: bool,
     pub preferred_track: usize,
@@ -1006,17 +1014,20 @@ impl TimelineIndex {
                 .filter(|g| *g >= 0.)
                 .unwrap_or(1.),
             gain_animated: field(gain_key).is_some_and(animated),
-            fade_in: fade("fadeIn"),
-            fade_out: fade("fadeOut"),
+            fade_in: fade(if audio { "fadeIn" } else { "audioFadeIn" }),
+            fade_out: fade(if audio { "fadeOut" } else { "audioFadeOut" }),
+            pitch_follows_speed: base("pitch").and_then(as_str) == Some("follow"),
             trim: number(base("trim")).unwrap_or(0.).max(0.),
             speed: number(base("speed")).unwrap_or(1.),
             complex_timing: [
                 "trim",
                 "speed",
                 "timeRemap",
+                "audioMuted",
                 "sourceTime",
-                "fadeIn",
-                "fadeOut",
+                "pitch",
+                if audio { "fadeIn" } else { "audioFadeIn" },
+                if audio { "fadeOut" } else { "audioFadeOut" },
             ]
             .into_iter()
             .filter_map(field)
@@ -1034,6 +1045,7 @@ impl TimelineIndex {
             id,
             name: js_string(layer.get("name")).unwrap_or_default(),
             kind: string(layer.get("type")).unwrap_or_default(),
+            label_color: string(layer.get("labelColor")).filter(|s| pm_kernel::commands::layers::valid_label_color(s)),
             group: string(layer.get("group")),
             parent: string(layer.get("parent")),
             from,
@@ -1054,7 +1066,11 @@ impl TimelineIndex {
                 || string(layer.get("type")).as_deref() == Some("camera")
                 || string(content.and_then(|d| d.get("definition")))
                     .is_some_and(|def| def.starts_with("scene3d.")),
-            audio_muted: boolean(content.and_then(|d| d.get("audioMuted"))),
+            motion_blur: boolean(layer.get("mblur")),
+            blend_mode: string(layer.get("blend"))
+                .or_else(|| string(layer.get("blend").and_then(|n| n.get("v"))))
+                .unwrap_or_else(|| "normal".to_owned()),
+            audio_muted: boolean(base("audioMuted")),
             embedded_audio: boolean(content.and_then(|d| d.get("embeddedAudio"))),
             detached_audio: string(content.and_then(|d| d.get("detachedAudio"))),
             collapsed: string(layer.get("type")).as_deref() == Some("group")

@@ -1,6 +1,35 @@
 import type { EditCommand, HostOperation, HostQuery } from "../../src/host-api";
 import type { Json } from "../../src/protocol";
 import type { HostRows, Option, SegmentOption } from "../../src/components";
+import type {
+  InspectorSectionSlotId,
+  PenToolDefaults,
+  ShapeToolDefaults,
+  TextToolDefaults,
+  ToolDefaults,
+  ToolKind,
+  ToolState,
+} from "../../src/builtin";
+
+export type {
+  InspectorSectionSlotId,
+  PenToolDefaults,
+  ShapeToolDefaults,
+  TextToolDefaults,
+  ToolDefaults,
+  ToolKind,
+  ToolState,
+};
+
+export interface InspectorSectionSlot {
+  slot: InspectorSectionSlotId;
+  id: string;
+  owner?: string;
+  title?: string;
+  collapsed?: boolean;
+  rows?: Row[];
+  text?: string;
+}
 
 /** Read-only presentation, supplied by pm-panel-inspector's application adapter.
  * No writable document, layer collection or 60k-selection expansion belongs here.
@@ -120,7 +149,10 @@ export type SectionAction =
   | "time-remap"
   | "freeze-frame"
   | "reverse"
-  | "remove-transition";
+  | "remove-transition"
+  | "fit-frame"
+  | "fill-frame"
+  | "centre-frame";
 export interface AnimatorPreset {
   id: string | null;
   label: string;
@@ -167,6 +199,13 @@ export interface Section {
   presets?: AnimatorPreset[];
   /** Masks: a heading row with Remove, then that mask's rows. */
   masks?: { id: string; name: string; rows: Row[] }[];
+  /** Audio Effects: each effect's heading with Remove, its graph (the
+   * EQ's response, a dynamics effect's gain reduction), then its rows. */
+  audioEffects?: AudioEffectCard[];
+  /** Add Audio Effect: every audio effect under its group's heading. */
+  audioMenu?: AnimatorAddItem[];
+  /** Every effect of the chain is off (Bypass shows pressed). */
+  audioBypassed?: boolean;
   /** One quiet line under the rows that explains them (a 3D preset's cost). */
   note?: string;
   /** Studio finishes: swatch tiles under the heading; a click applies one. */
@@ -174,14 +213,23 @@ export interface Section {
   /** The imported-model part a viewer double-click picked. */
   focused?: boolean;
   parts?: PartsSectionData;
-  /** The source link for an editable SVG group. */
-  vectorSource?: { fileName: string; changed: boolean };
   vectorActions?: VectorAction[];
   vectorAnimators?: VectorAnimator[];
   vectorMenu?: AnimatorAddItem[];
   vectorPathChoices?: AnimatorAddItem[];
   vectorDisclosure?: Section;
   morph?: { from: MorphShape; to: MorphShape };
+}
+export interface AudioEffectCard {
+  id: string;
+  name: string;
+  on: boolean;
+  rows: Row[];
+  /** Drawn by the host: `curve` (dB, 20 Hz–20 kHz log spaced, ±`range`)
+   * or the live gain `reduction` of `effect` on `strip`. */
+  graph?:
+    | { curve: number[]; range: number }
+    | { reduction: { strip: string; effect: string } };
 }
 export interface MorphShape {
   name: string;
@@ -193,6 +241,7 @@ export interface InspectorSnapshot {
   /** Already ordered, applicable rows only. Mixed state computed by the model
    * for visible properties, never by walking selected layers in the view. */
   sections: Section[];
+  sectionSlots?: InspectorSectionSlot[];
   vectorPicker?: AnimatorAddItem[];
   playing: boolean;
   time: number;
@@ -228,6 +277,11 @@ export type Intent =
   | { type: "remove-animator"; animator: string }
   | { type: "add-animator-property"; animator: string; item: string }
   | { type: "remove-mask"; mask: string }
+  | {
+      type: "audio-action";
+      action: "add" | "remove" | "bypass";
+      effect?: string;
+    }
   | { type: "vector-action"; action: string; value?: Json }
   | { type: "set-value"; row: string; value: Json };
 export type ModelOperation = Extract<
@@ -256,6 +310,7 @@ export type NativeRequest =
   | { type: "row-menu"; anchor: number; row: string; items: MenuItem[] }
   | { type: "animator-menu"; anchor: number; items: AnimatorPreset[] }
   | { type: "vector-menu"; anchor: number; items: AnimatorAddItem[] }
+  | { type: "audio-menu"; anchor: number; items: AnimatorAddItem[] }
   | {
       type: "animator-add-menu";
       anchor: number;

@@ -119,8 +119,8 @@ impl LinuxViewerSurface {
         Ok(true)
     }
 
-    pub(crate) fn set_static_overlay(&self, safe: bool, guides: bool) {
-        self.state.lock().unwrap().static_lines = crate::viewer_model::overlay_lines(safe, guides);
+    pub(crate) fn set_static_overlay(&self, safe: bool, guides: bool, look: &pm_design::look::materials::Guides) {
+        self.state.lock().unwrap().static_lines = crate::viewer_model::overlay_lines(safe, guides, look);
     }
 
     pub(crate) fn static_lines(&self) -> Vec<OverlayLine> {
@@ -366,8 +366,8 @@ mod tests {
 
     #[test]
     fn linux_static_overlays_match_the_macos_normalized_geometry() {
-        assert!(crate::viewer_model::overlay_lines(false, false).is_empty());
-        let safe = crate::viewer_model::overlay_lines(true, false);
+        assert!(crate::viewer_model::overlay_lines(false, false, &Default::default()).is_empty());
+        let safe = crate::viewer_model::overlay_lines(true, false, &Default::default());
         assert_eq!(safe.len(), 8);
         for (actual, expected) in [
             (safe[0].ends, [0.035, 0.035, 0.965, 0.035]),
@@ -377,7 +377,7 @@ mod tests {
                 assert!((actual - expected).abs() < 1e-6);
             }
         }
-        let guides = crate::viewer_model::overlay_lines(false, true);
+        let guides = crate::viewer_model::overlay_lines(false, true, &Default::default());
         assert_eq!(guides.len(), 6);
         assert_eq!(guides[0].ends, [1. / 3., 0., 1. / 3., 1.]);
         assert_eq!(guides[4].ends, [0.48, 0.5, 0.52, 0.5]);

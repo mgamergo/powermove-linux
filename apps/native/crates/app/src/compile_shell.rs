@@ -859,7 +859,11 @@ mod tests {
         cx.run_until_parked();
         cx.update(|cx| assert!(window.entity(cx).is_ok()));
         for key in [
-            "enter", "right", "enter", "enter", "enter", "enter", "enter",
+            "enter", "enter", "enter", "enter",
+            "right", "enter", // purpose
+            "right", "enter", // new to editing
+            "right", "enter", // tracks
+            "enter", "enter",
         ] {
             cx.simulate_keystrokes(window.into(), key);
         }

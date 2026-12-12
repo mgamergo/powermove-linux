@@ -58,11 +58,12 @@ pub(crate) fn parse(args: &[std::ffi::OsString]) -> Result<Option<Launch>> {
 }
 
 pub(crate) fn run(launch: Launch) -> Result<()> {
+    crate::headless_input::route_signals();
     // External stdio clients use the same adaptive lifecycle from launch even
     // when another host is already running. If that host exits, this process can
     // become the headless owner instead of stranding the provider's MCP client.
     let session = AdaptiveSession::new(launch.profile, launch.agent_run);
-    transport::serve_stdio(std::io::stdin().lock(), std::io::stdout().lock(), session)
+    transport::serve_stdio(crate::headless_input::stdin(), std::io::stdout().lock(), session)
         .map_err(Into::into)
 }
 
@@ -138,6 +139,7 @@ impl AdaptiveSession {
         });
         let init = (|| -> anyhow::Result<(crate::mcp::Tools, LoopbackServer)> {
             crate::transcription::install(&self.profile);
+            crate::cloud::headless(&self.profile);
             let host = crate::mcp::Host::new(actor.handle(), self.profile.clone());
             crate::mcp::attach(&host.kernel, &self.profile)?;
             let tools = crate::mcp::Tools::new(host, self.profile.join("exports"));

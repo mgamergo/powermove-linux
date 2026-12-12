@@ -7,22 +7,28 @@
 //! JSON when a result needs it), so a call costs what its commands touch, not
 //! the project's size.
 use crate::{Error, Result, json_value, model};
+use pm_kernel::commands::timing::{TimeEdge, TimingCommand};
 use pm_kernel::commands::{
     captions::{AddCaptions, CaptionCommand, CaptionEdit, CaptionFormat, CueSource},
-    comps::CompPatch,
+    comps::{CompPatch, NewComp},
     effects::EffectPatch,
     keyframes::{EaseSpec, KeyframeSpec, ReplaceKeyframes, SimplifyScope},
     layers::{AddLayer, LayerPatch, ParentChange},
+    masks::{MaskCommand, MaskPatch, MaskShape},
     properties::{KeyMode, SetProperty},
 };
 use pm_kernel::{
     Command, CompCommand, ContentCommand, DocumentStore, EffectCommand, GroupCommand,
     KeyframeCommand, LayerCommand, LibraryCommand, MarkerCommand, Origin, PropertyCommand,
 };
+use pm_kernel::commands::transform::FrameFit;
 use pm_model::{Node, NodeKind};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
+/// Commands accepted beyond the published list (`OPERATIONS` stays the
+/// frozen catalog's): documented in the script types.
+pub const MORE_OPERATIONS: &[&str] = &["set_media_ext"];
 pub const OPERATIONS: &[&str] = &[
     "set_property",
     "replace_keyframes",
@@ -31,8 +37,14 @@ pub const OPERATIONS: &[&str] = &[
     "set_expression",
     "set_content",
     "edit_vector",
+    "edit_mask",
+    "edit_timing",
     "set_layer",
     "set_composition",
+    "add_composition",
+    "duplicate_composition",
+    "rename_composition",
+    "delete_composition",
     "add_layer",
     "delete_layers",
     "reorder_layer",
@@ -145,7 +157,9 @@ pub fn layer_patch(v: &Value, time: f64) -> Result<LayerPatch> {
         "parent",
         "matteSource",
         "color",
+        "labelColor",
         "collapsed",
+        "audioRole",
         "threeD",
         "scaleLinked",
         "separateDimensions",
@@ -182,7 +196,16 @@ pub fn layer_patch(v: &Value, time: f64) -> Result<LayerPatch> {
         }),
         matte_source: v.get("matteSource").map(|p| p.as_str().map(str::to_owned)),
         color: text(v, "color"),
+        label_color: match v.get("labelColor") {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(value) => Some(Some(value.as_str()
+                .filter(|s| pm_kernel::commands::layers::valid_label_color(s))
+                .ok_or_else(|| Error::invalid("labelColor must be a label name or #rrggbb"))?
+                .to_owned())),
+        },
         collapsed: v["collapsed"].as_bool(),
+        audio_role: v.get("audioRole").map(|r| r.as_str().map(str::to_owned)),
         three_d: v["threeD"].as_bool(),
         scale_linked: v["scaleLinked"].as_bool(),
         separate_dimensions: v["separateDimensions"].as_bool(),
@@ -211,6 +234,8 @@ fn comp_patch(v: &Value) -> Result<CompPatch> {
         "output",
         "masteringPeak",
         "audioGain",
+        "audioLimit",
+        "audioFx",
     ];
     let o = v
         .as_object()
@@ -264,6 +289,12 @@ fn comp_patch(v: &Value) -> Result<CompPatch> {
             })
             .transpose()?,
         audio_gain: num("audioGain")?,
+        audio_limit: match v.get("audioLimit") {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(_) => Some(Some(number(v, "audioLimit", 0.)?)),
+        },
+        audio_fx: v.get("audioFx").map(model),
         export_defaults: None,
     })
 }
@@ -375,35 +406,195 @@ pub fn clean_commands(raw: &[Value]) -> Result<Vec<Value>> {
     raw.iter().enumerate().map(|(index, raw)| clean_command(raw, index, true)).collect()
 }
 
+fn command_fields(kind: &str) -> Option<&'static [String]> {
+    static FIELDS: std::sync::OnceLock<std::collections::HashMap<String, Vec<String>>> =
+        std::sync::OnceLock::new();
+    let map = FIELDS.get_or_init(|| {
+        crate::catalog::catalog()["commandFields"]
+            .as_object()
+            .map(|obj| {
+                obj.iter()
+                    .map(|(k, v)| {
+                        let list = v
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|x| x.as_str().map(str::to_owned))
+                            .collect();
+                        (k.clone(), list)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    map.get(kind).map(Vec::as_slice)
+}
+
 fn clean_command(raw: &Value, index: usize, atomic: bool) -> Result<Value> {
-        const LIMIT: usize = 1_000_000;
-        let suffix = if atomic { " No commands were applied." } else { "" };
-        let invalid = || Error::invalid(format!("Invalid or oversized command at index {index}.{suffix} Each command must be valid JSON with a supported type and at most {LIMIT} characters."));
-        let source = if let Some(text) = raw.as_str() {
-            if text.encode_utf16().count() > LIMIT { return Err(invalid()); }
-            serde_json::from_str::<Value>(text).map_err(|_| invalid())?
-        } else { raw.clone() };
-        let kind = source["type"].as_str().filter(|k| OPERATIONS.contains(k)).ok_or_else(invalid)?;
-        let fields = crate::catalog::catalog()["commandFields"][kind].as_array().ok_or_else(invalid)?;
-        let mut cleaned = serde_json::Map::new();
-        for key in fields {
-            let key = key.as_str().unwrap();
-            if let Some(value) = source.get(key) {cleaned.insert(key.into(),value.clone());}
+    const LIMIT: usize = 1_000_000;
+    let suffix = if atomic {
+        " No commands were applied."
+    } else {
+        ""
+    };
+    let invalid = || {
+        Error::invalid(format!(
+            "Invalid or oversized command at index {index}.{suffix} Each command must be valid JSON with a supported type and at most {LIMIT} characters."
+        ))
+    };
+    let source = if let Some(text) = raw.as_str() {
+        if text.encode_utf16().count() > LIMIT {
+            return Err(invalid());
         }
-        let mut command = Value::Object(cleaned);
+        serde_json::from_str::<Value>(text).map_err(|_| invalid())?
+    } else {
+        raw.clone()
+    };
+    let Some(kind) = source["type"]
+        .as_str()
+        .filter(|k| OPERATIONS.contains(k) || MORE_OPERATIONS.contains(k))
+    else {
+        let Some(given) = source["type"].as_str() else {
+            return Err(invalid());
+        };
+        let hint = nearest(given, OPERATIONS.iter().copied())
+            .map(|n| format!(" Did you mean {n}?"))
+            .unwrap_or_default();
+        return Err(Error::invalid(format!(
+            "Unknown command type \"{given}\" at index {index}.{suffix}{hint} Types: {}.",
+            OPERATIONS.join(", ")
+        )));
+    };
+    let fields = command_fields(kind).ok_or_else(invalid)?;
+    // A field the command doesn't take is refused, not dropped: a
+    // misspelt `params` used to apply the effect with every default and
+    // report ok.
+    if let Some(obj) = source.as_object() {
+        let has_unknown = obj
+            .keys()
+            .any(|k| k != "type" && !fields.iter().any(|f| f == k));
+        if has_unknown {
+            let unknown: Vec<&str> = obj
+                .keys()
+                .map(String::as_str)
+                .filter(|k| *k != "type" && !fields.iter().any(|f| f == *k))
+                .collect();
+            let takes = fields.iter().map(String::as_str).filter(|f| *f != "type");
+            let hints = unknown
+                .iter()
+                .filter_map(|k| {
+                    nearest(k, takes.clone()).map(|n| format!(" Did you mean {n} for {k}?"))
+                })
+                .collect::<String>();
+            return Err(Error::invalid(format!(
+                "{kind} at index {index} has no field {}.{suffix}{hints} {kind} takes {}.",
+                unknown.join(", "),
+                takes.collect::<Vec<_>>().join(", ")
+            )));
+        }
+    }
+    let mut cleaned = serde_json::Map::with_capacity(fields.len());
+    for key in fields {
+        if let Some(value) = source.get(key.as_str()) {
+            cleaned.insert(key.clone(), value.clone());
+        }
+    }
+    let mut command = Value::Object(cleaned);
+    if approx_json_bytes(&command, LIMIT / 2) > LIMIT / 2 {
         let serialized = pm_model::json::to_canonical_string(&model(&command));
-        if serialized.encode_utf16().count() > LIMIT {return Err(invalid());}
-        if ["replace_keyframes", "set_easing"].contains(&kind) && !command["keyframes"].is_array() {return Err(invalid());}
-        if kind == "add_layer" && command.get("from").is_none() {command["from"] = json!(0);}
-        if kind == "create_section" {
-            if !command["section"]["layers"].is_array() {return Err(invalid());}
-            if let Some(section) = command["section"].as_object_mut() {
-                for key in ["__proto__", "prototype", "constructor"] {section.remove(key);}
+        if serialized.encode_utf16().count() > LIMIT {
+            return Err(invalid());
+        }
+    }
+    if ["replace_keyframes", "set_easing"].contains(&kind) && !command["keyframes"].is_array() {
+        return Err(invalid());
+    }
+    if kind == "add_layer" && command.get("from").is_none() {
+        command["from"] = json!(0);
+    }
+    if kind == "create_section" {
+        if !command["section"]["layers"].is_array() {
+            return Err(invalid());
+        }
+        if let Some(section) = command["section"].as_object_mut() {
+            for key in ["__proto__", "prototype", "constructor"] {
+                section.remove(key);
             }
         }
-        if kind == "update_section" && (!truthy(&command["sectionId"]) || command["layers"].as_array().is_none_or(|l| l.is_empty())) {return Err(invalid());}
-        if ["set_property", "replace_keyframes"].contains(&kind) {command["preserveHandEdits"] = json!(command["preserveHandEdits"] != false);}
-        Ok(command)
+    }
+    if kind == "update_section"
+        && (!truthy(&command["sectionId"])
+            || command["layers"].as_array().is_none_or(|l| l.is_empty()))
+    {
+        return Err(invalid());
+    }
+    if ["set_property", "replace_keyframes"].contains(&kind) {
+        command["preserveHandEdits"] = json!(command["preserveHandEdits"] != false);
+    }
+    Ok(command)
+}
+fn approx_json_bytes(value: &Value, cap: usize) -> usize {
+    let mut stack = vec![value];
+    let mut total = 0usize;
+    while let Some(v) = stack.pop() {
+        total += match v {
+            Value::Null | Value::Bool(_) => 5,
+            Value::Number(_) => 24,
+            Value::String(s) => s.len() + 2,
+            Value::Array(arr) => {
+                stack.extend(arr.iter());
+                arr.len() + 2
+            }
+            Value::Object(obj) => {
+                for (k, val) in obj {
+                    total += k.len() + 4;
+                    stack.push(val);
+                }
+                2
+            }
+        };
+        if total > cap {
+            return total;
+        }
+    }
+    total
+}
+
+/// The closest name to a misspelt one: a plural/prefix form or at most two
+/// edits away.
+pub(crate) fn nearest<'a>(given: &str, names: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    fn distance(a: &str, b: &str) -> usize {
+        let b: Vec<char> = b.chars().collect();
+        let mut row: Vec<usize> = (0..=b.len()).collect();
+        for (i, ca) in a.chars().enumerate() {
+            let mut prev = row[0];
+            row[0] = i + 1;
+            for (j, cb) in b.iter().enumerate() {
+                let cur = row[j + 1];
+                row[j + 1] = (prev + usize::from(ca != *cb)).min(row[j] + 1).min(cur + 1);
+                prev = cur;
+            }
+        }
+        row[b.len()]
+    }
+    let lower = given.to_ascii_lowercase();
+    names
+        .map(|n| {
+            let l = n.to_ascii_lowercase();
+            let shared = l
+                .chars()
+                .zip(lower.chars())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let close = l.starts_with(&lower)
+                || lower.starts_with(&l)
+                || (shared >= 4 && shared * 2 >= lower.len().min(l.len()));
+            let score = if close { 0 } else { distance(&lower, &l) };
+            (score, n)
+        })
+        .filter(|(score, n)| *score <= 2.min(n.len() / 2))
+        .min_by_key(|(score, _)| *score)
+        .map(|(_, n)| n)
 }
 fn truthy(value: &Value) -> bool {
     match value {
@@ -466,6 +657,21 @@ pub(crate) fn plan_snapshot(
     .map(|edits| edits.batch)
 }
 
+/// Kernel commands for pm.edit's typed commands, planned against a
+/// published snapshot: the write path extensions share with agent scripts.
+pub fn plan_for_extension(
+    snapshot: &pm_kernel::Snapshot,
+    selection: &[String],
+    raw: &[Value],
+    time: f64,
+    state: Option<&pm_kernel::state::StateSnapshot>,
+) -> std::result::Result<Vec<Command>, String> {
+    let cleaned = clean_commands(raw).map_err(|e| e.to_string())?;
+    plan_snapshot(snapshot, selection, &cleaned, time, state)
+        .map(|batch| batch.commands)
+        .map_err(|e| e.to_string())
+}
+
 pub(crate) fn plan_edits(
     snapshot: &pm_kernel::Snapshot,
     selection: &[String],
@@ -474,7 +680,29 @@ pub(crate) fn plan_edits(
     state: &pm_kernel::state::StateSnapshot,
     mode: EditMode,
 ) -> Result<Edits> {
-    plan_on(DocumentStore::scratch(snapshot), selection, cleaned.into_iter(), time, Some(state), Some(mode))
+    let mut scratch = DocumentStore::scratch(snapshot);
+    scratch.set_runtime_state(state.clone(), None);
+    plan_edits_on_store(
+        &mut scratch,
+        None,
+        selection,
+        cleaned.into_iter(),
+        time,
+        Some(state),
+        Some(mode),
+    )
+}
+
+pub(crate) fn plan_edits_on_store(
+    scratch: &mut DocumentStore,
+    gesture: Option<pm_kernel::GestureId>,
+    selection: &[String],
+    cleaned: impl Iterator<Item = Result<Value>>,
+    time: f64,
+    state: Option<&pm_kernel::state::StateSnapshot>,
+    mode: Option<EditMode>,
+) -> Result<Edits> {
+    plan_on_store(scratch, gesture, selection, cleaned, time, state, mode)
 }
 
 pub(crate) fn prepare_edits(args: &Value, mode: EditMode) -> Result<Vec<Result<Value>>> {
@@ -496,13 +724,25 @@ fn plan_on(
     if let Some(state) = state {
         scratch.set_runtime_state(state.clone(), None);
     }
+    plan_on_store(&mut scratch, None, selection, cleaned, time, state, mode)
+}
+
+fn plan_on_store(
+    scratch: &mut DocumentStore,
+    gesture: Option<pm_kernel::GestureId>,
+    selection: &[String],
+    cleaned: impl Iterator<Item = Result<Value>>,
+    time: f64,
+    state: Option<&pm_kernel::state::StateSnapshot>,
+    mode: Option<EditMode>,
+) -> Result<Edits> {
     let mut batch = Batch {
         commands: vec![],
         results: vec![],
         descriptions: vec![],
         selection: selection.to_vec(),
     };
-    let before = mode.map(|_| Doc::of(&scratch));
+    let before = mode.map(|_| Doc::of(scratch));
     let compact = mode.is_some_and(|mode| !mode.verbose);
     let mut other_ids = Vec::new();
     let mut activity = Vec::new();
@@ -515,7 +755,7 @@ fn plan_on(
             "set_property" => {
                 let id = target()?;
                 let path = required(&c, "path")?;
-                if let Some((definition, key)) = effect_parameter(state, p.layer(&id), &path) {
+                if let Some((definition, key)) = effect_parameter(state, &p, &id, &path) {
                     check_grade_value(&definition, &key, &c["value"])?;
                 }
                 let mut s =
@@ -559,7 +799,7 @@ fn plan_on(
             "replace_keyframes" => {
                 let id = target()?;
                 let channel = required(&c, "path")?;
-                if let Some((definition, key)) = effect_parameter(state, p.layer(&id), &channel) {
+                if let Some((definition, key)) = effect_parameter(state, &p, &id, &channel) {
                     for k in c["keyframes"].as_array().into_iter().flatten() {
                         check_grade_value(&definition, &key, &k["value"])?;
                     }
@@ -645,9 +885,33 @@ fn plan_on(
                 };
                 KeyframeCommand::Simplify { scope }.into()
             }
+            // `{fit}` places the layer in the frame (Layer ▸ Transform's
+            // command); it goes on its own, apart from the layer's fields.
+            "set_layer" if c["patch"].get("fit").is_some() => {
+                let id = target()?;
+                let word = c["patch"]["fit"].as_str().unwrap_or_default();
+                if c["patch"].as_object().is_some_and(|o| o.len() > 1) {
+                    return Err(Error::invalid(
+                        "set_layer: send fit in a patch of its own (\"fit\": \"frame\" | \"fill\" | \"centre\")",
+                    ));
+                }
+                let fit = FrameFit::from_word(word).ok_or_else(|| {
+                    Error::invalid(format!(
+                        "set_layer: fit is \"frame\", \"fill\" or \"centre\"; got {}",
+                        c["patch"]["fit"]
+                    ))
+                })?;
+                data = json!({"id":id,"keys":["fit"]});
+                pm_kernel::TransformCommand::Frame {
+                    layer_ids: vec![id],
+                    fit,
+                    time: number(&c, "time", time)?,
+                }
+                .into()
+            }
             "set_layer" => {
                 let id = target()?;
-                let mut patch = layer_patch(&c["patch"], time)?;
+                let mut patch = layer_patch(&c["patch"], number(&c, "time", time)?)?;
                 if let Some(ref mut parent) = patch.parent
                     && let Some(ref s) = parent.parent
                 {
@@ -756,8 +1020,208 @@ fn plan_on(
                 data = json!({"id":id,"pathId":c["pathId"],"action":c["action"]});
                 crate::vector_commands::plan(&c, id, time)?
             }
+            // Layer masks (w263): add, remove, set (mode, on, inverted,
+            // name) and reorder; a mask's shape, feather and the rest are
+            // `m.<id>.<field>` properties (set_property, replace_keyframes).
+            "edit_mask" => {
+                let id = target()?;
+                let mask_id = || required(&c, "maskId");
+                let action = required(&c, "action")?;
+                let mask: Command = match action.as_str() {
+                    "add" => {
+                        let mask_id = text(&c, "maskId").unwrap_or_else(|| pm_kernel::new_id("K"));
+                        let shape = match c["shape"].as_str() {
+                            None | Some("rect") => MaskShape::Rect,
+                            Some("ellipse") => MaskShape::Ellipse,
+                            Some(other) => {
+                                return Err(Error::invalid(format!(
+                                    "Unknown mask shape {other}: rect or ellipse"
+                                )));
+                            }
+                        };
+                        data = json!({"id":id,"maskId":mask_id});
+                        MaskCommand::Add {
+                            layer_id: id,
+                            mask_id,
+                            shape,
+                        }
+                        .into()
+                    }
+                    "remove" => {
+                        let mask_id = mask_id()?;
+                        data = json!({"id":id,"maskId":mask_id});
+                        MaskCommand::Remove {
+                            layer_id: id,
+                            mask_ids: vec![mask_id],
+                        }
+                        .into()
+                    }
+                    "set" => {
+                        let mask_id = mask_id()?;
+                        let patch = &c["patch"];
+                        data = json!({"id":id,"maskId":mask_id});
+                        MaskCommand::Set {
+                            layer_id: id,
+                            mask_id,
+                            patch: MaskPatch {
+                                mode: text(patch, "mode"),
+                                on: patch["on"].as_bool(),
+                                inverted: patch["inverted"].as_bool(),
+                                name: text(patch, "name"),
+                                time: number(&c, "time", time)?,
+                            },
+                        }
+                        .into()
+                    }
+                    "reorder" => {
+                        let mask_id = mask_id()?;
+                        data = json!({"id":id,"maskId":mask_id});
+                        MaskCommand::Reorder {
+                            layer_id: id,
+                            mask_id,
+                            index: index(&c, "index")?,
+                        }
+                        .into()
+                    }
+                    other => {
+                        return Err(Error::invalid(format!(
+                            "Unknown mask action {other}: add, remove, set or reorder"
+                        )));
+                    }
+                };
+                mask
+            }
+            // The editor's timing edits (w263): Roll an edit point (both
+            // sides of a cut move together), Slide a clip between its
+            // neighbours, and Speed/Duration with Maintain Audio Pitch.
+            "edit_timing" => {
+                let action = required(&c, "action")?;
+                // Several clips at once: `targets` (else `target`).
+                let many = || -> Result<Vec<String>> {
+                    if c["targets"].is_array() {
+                        targets(&c, &p, &batch.selection)
+                    } else {
+                        Ok(vec![target()?])
+                    }
+                };
+                let edge = || match c["edge"].as_str() {
+                    Some("in") => Ok(TimeEdge::In),
+                    Some("out") => Ok(TimeEdge::Out),
+                    _ => Err(Error::invalid("The edge is \"in\" or \"out\"")),
+                };
+                let at = |k: &str| {
+                    c[k].as_f64()
+                        .filter(|v| v.is_finite())
+                        .ok_or_else(|| Error::invalid(format!("{k} must be a finite number")))
+                };
+                // The clip-level timing edits a timeline makes (a drag, a
+                // trim, a blade, a lift), each checked by the kernel as the
+                // built-in timeline's are.
+                let generic = match action.as_str() {
+                    "move" => Some(TimingCommand::Move { layer_ids: many()?, delta: at("delta")? }),
+                    "moveTo" => Some(TimingCommand::MoveInTo { layer_ids: many()?, time: at("time")? }),
+                    "moveEndTo" => Some(TimingCommand::MoveOutTo { layer_ids: many()?, time: at("time")? }),
+                    "trimIn" => Some(TimingCommand::TrimIn { layer_ids: many()?, time: at("time")? }),
+                    "trimOut" => Some(TimingCommand::TrimOut { layer_ids: many()?, time: at("time")? }),
+                    "slip" => Some(TimingCommand::Slip { layer_id: target()?, source_in: at("sourceIn")? }),
+                    "rippleTrim" => Some(TimingCommand::RippleTrim { layer_ids: many()?, edge: edge()?, time: at("time")? }),
+                    "split" => {
+                        let ids = many()?;
+                        let new_ids: Vec<String> = match (&c["newId"], ids.len()) {
+                            (Value::String(id), 1) => vec![id.clone()],
+                            _ => ids.iter().map(|_| pm_kernel::new_id("L")).collect(),
+                        };
+                        data = json!({"ids":ids,"action":"split","newIds":new_ids});
+                        Some(TimingCommand::Split { layer_ids: ids, time: at("time")?, new_ids })
+                    }
+                    "removeRange" => Some(TimingCommand::RemoveRange {
+                        layer_ids: many()?,
+                        start: at("start")?,
+                        end: at("end")?,
+                        close: c["close"].as_bool().unwrap_or(false),
+                    }),
+                    // Which track each clip sits on (0 is the first video
+                    // track), held as the timeline shows them.
+                    "track" => {
+                        let lanes: Vec<(String, u32)> = match c["lanes"].as_object() {
+                            Some(lanes) => lanes
+                                .iter()
+                                .map(|(id, n)| {
+                                    n.as_u64()
+                                        .map(|n| (id.clone(), n as u32))
+                                        .ok_or_else(|| Error::invalid("A lane is a track number from 0"))
+                                })
+                                .collect::<Result<_>>()?,
+                            None => {
+                                let n = c["track"]
+                                    .as_u64()
+                                    .ok_or_else(|| Error::invalid("track is a track number from 0"))?;
+                                many()?.into_iter().map(|id| (id, n as u32)).collect()
+                            }
+                        };
+                        Some(TimingCommand::PinTracks { lanes })
+                    }
+                    _ => None,
+                };
+                if let Some(command) = generic {
+                    if data.is_null() {
+                        data = json!({"action":action});
+                    }
+                    command.into()
+                } else {
+                let id = target()?;
+                data = json!({"id":id,"action":action});
+                match action.as_str() {
+                    "roll" => TimingCommand::Roll {
+                        layer_id: id,
+                        edge: match c["edge"].as_str() {
+                            Some("in") => TimeEdge::In,
+                            Some("out") => TimeEdge::Out,
+                            _ => {
+                                return Err(Error::invalid(
+                                    "A roll moves the clip's \"in\" or \"out\" edge",
+                                ));
+                            }
+                        },
+                        time: number(&c, "time", time)?,
+                    }
+                    .into(),
+                    "slide" => TimingCommand::Slide {
+                        layer_id: id,
+                        delta: number(&c, "delta", 0.)?,
+                    }
+                    .into(),
+                    "speed" => TimingCommand::SetSpeed {
+                        layer_id: id,
+                        speed: number(&c, "speed", 1.)?,
+                        ripple: c["ripple"].as_bool().unwrap_or(false),
+                        keep_pitch: c["keepPitch"].as_bool(),
+                    }
+                    .into(),
+                    other => {
+                        return Err(Error::invalid(format!(
+                            "Unknown timing action {other}: move, moveTo, moveEndTo, trimIn, trimOut, slip, rippleTrim, split, removeRange, track, roll, slide or speed"
+                        )));
+                    }
+                }
+                }
+            }
+            // A mod's own data on a media asset (`ext.<mod id>`).
+            "set_media_ext" => {
+                let asset = required(&c, "asset")?;
+                if !c["ext"].is_object() {
+                    return Err(Error::invalid("ext is an object of mod namespaces"));
+                }
+                data = json!({"asset":asset});
+                pm_kernel::MediaCommand::SetExt { asset_id: asset, ext: model(&c["ext"]) }.into()
+            }
             "set_content" => {
                 let id = target()?;
+                let kind = p
+                    .layer(&id)
+                    .and_then(|l| l["type"].as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                check_content_keys(&kind, &c["patch"])?;
                 data = json!({"id":id,"keys":c["patch"].as_object().map(|m|m.keys().collect::<Vec<_>>()).unwrap_or_default()});
                 ContentCommand::Set {
                     layer_id: id,
@@ -773,6 +1237,54 @@ fn plan_on(
                 }
                 .into()
             }
+            "add_composition" => {
+                let id = text(&c, "id").unwrap_or_else(|| pm_kernel::new_id("C"));
+                let size = |k: &str| c.get(k).map(|_| number(&c, k, 0.)).transpose();
+                data = json!({"id":id});
+                CompCommand::Create {
+                    comp_id: id,
+                    settings: NewComp {
+                        name: text(&c, "name"),
+                        width: size("width")?,
+                        height: size("height")?,
+                        fps: size("fps")?,
+                        duration: size("duration")?,
+                        background: text(&c, "background"),
+                    },
+                }
+                .into()
+            }
+            // One composition's own name (set_composition's name is the
+            // project's, as in v1).
+            "rename_composition" => {
+                let name = required(&c, "name")?;
+                CompCommand::Settings {
+                    comp_id: required(&c, "target")?,
+                    settings: pm_kernel::commands::comps::NewComp {
+                        name: Some(name),
+                        ..Default::default()
+                    },
+                }
+                .into()
+            }
+            "duplicate_composition" => {
+                let id = text(&c, "id").unwrap_or_else(|| pm_kernel::new_id("C"));
+                data = json!({"id":id});
+                CompCommand::Duplicate {
+                    comp_id: required(&c, "target")?,
+                    new_id: id,
+                }
+                .into()
+            }
+            "delete_composition" => {
+                let id = required(&c, "target")?;
+                data = json!({"id":id});
+                CompCommand::Delete {
+                    comp_id: id,
+                    fallback: text(&c, "fallback"),
+                }
+                .into()
+            }
             "add_layer" => {
                 let id = text(&c, "id").unwrap_or_else(|| pm_kernel::new_id("L"));
                 let from = number(&c, "from", 0.)?;
@@ -782,6 +1294,7 @@ fn plan_on(
                 {
                     caption_ids(content);
                 }
+                check_content_keys(c["layerType"].as_str().unwrap_or(""), &c["content"])?;
                 data = json!({"id":id});
                 LayerCommand::Add(Box::new(AddLayer {
                     id,
@@ -873,8 +1386,9 @@ fn plan_on(
             "add_effect" => {
                 let id = target()?;
                 let name = required(&c, "effect")?;
-                let definition = definition(state, "effects", &name)?;
+                let definition = definition(state, effect_registry(&name), &name)?;
                 for (key, value) in c["parameters"].as_object().into_iter().flatten() {
+                    check_parameter_name(&definition, &name, key)?;
                     check_grade_value(&definition, key, value)?;
                 }
                 let effect_id = pm_kernel::new_id("f");
@@ -921,12 +1435,11 @@ fn plan_on(
                     return Err(Error::invalid("Unsupported effect field"));
                 }
                 let layer = p.layer(&id).unwrap_or_default();
-                let instance = layer["fx"]
-                    .as_array()
-                    .and_then(|a| {
-                        a.iter()
-                            .find(|fx| fx["id"] == c["effect"] || fx["type"] == c["effect"])
-                    })
+                let instance = ["fx", "audioFx"]
+                    .into_iter()
+                    .filter_map(|chain| layer[chain].as_array())
+                    .flatten()
+                    .find(|fx| fx["id"] == c["effect"] || fx["type"] == c["effect"])
                     .ok_or_else(|| Error::invalid("Effect not found"))?;
                 data = json!({"id":id,"effectId":instance["id"]});
                 EffectCommand::Set {
@@ -955,6 +1468,25 @@ fn plan_on(
                 let transition = if c["transition"].is_null() {
                     None
                 } else {
+                    // `duration` was dropped and the default length used
+                    // (w188): the transition object takes type, dur and p.
+                    let fields = ["type", "dur", "p"];
+                    if let Some(extra) = c["transition"]
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .map(|(k, _)| k.as_str())
+                        .find(|k| !fields.contains(k))
+                    {
+                        let hint = nearest(extra, fields.into_iter().chain(["duration"]))
+                            .map(|n| if n == "duration" { "dur" } else { n })
+                            .map(|n| format!(" Did you mean {n}?"))
+                            .unwrap_or_default();
+                        return Err(Error::invalid(format!(
+                            "set_transition's transition has no field {extra}.{hint} It takes {{type, dur?, p?}}; \
+                             pairedWith on the command makes a dissolve between two clips that meet."
+                        )));
+                    }
                     let name = required(&c["transition"], "type")?;
                     let definition = definition(state, "transitions", &name)?;
                     Some(Box::new(pm_kernel::commands::effects::TransitionSpec {
@@ -1059,9 +1591,16 @@ fn plan_on(
             }
             _ => return Err(Error::unavailable(format!("kernel command: {kind}"))),
         };
-        scratch
-            .execute(cmd.clone(), Origin::Mcp)
-            .map_err(Error::kernel)?;
+        let cmd_slice = std::slice::from_ref(&cmd);
+        if let Some(gid) = gesture {
+            scratch
+                .update_gesture(gid, cmd_slice)
+                .map_err(|e| Error::kernel(e.to_string()))?;
+        } else {
+            scratch
+                .execute(cmd.clone(), Origin::Mcp)
+                .map_err(Error::kernel)?;
+        }
         let after = Doc::of(scratch);
         if kind == "group_layers" {
             batch.selection = vec![data["id"].as_str().unwrap().into()];
@@ -1222,7 +1761,9 @@ fn plan_on(
         }
         if mode.is_some() {
             let new_id = match kind.as_str() {
-                "add_marker" | "create_section" => data["id"].as_str(),
+                "add_marker" | "create_section" | "add_composition" | "duplicate_composition" => {
+                    data["id"].as_str()
+                }
                 "add_effect" => data["effectId"].as_str(),
                 _ => None,
             };
@@ -1253,14 +1794,14 @@ fn plan_on(
     };
     for (index, command) in cleaned.enumerate() {
         if mode.is_none_or(|mode| mode.atomic) {
-            plan(&mut scratch, &mut batch, index, command?)?;
+            plan(scratch, &mut batch, index, command?)?;
             continue;
         }
         let prior = scratch.snapshot();
         let selection = batch.selection.clone();
-        if let Err(error) = command.and_then(|c| plan(&mut scratch, &mut batch, index, c)) {
+        if let Err(error) = command.and_then(|c| plan(scratch, &mut batch, index, c)) {
             if scratch.revision() != prior.revision {
-                scratch = DocumentStore::scratch(&prior);
+                *scratch = DocumentStore::scratch(&prior);
                 if let Some(state) = state {
                     scratch.set_runtime_state(state.clone(), None);
                 }
@@ -1271,7 +1812,7 @@ fn plan_on(
     }
     let (mut new_ids, changed_layer_ids) = before.map_or_else(
         || (Vec::new(), Vec::new()),
-        |before| layer_delta(&before, &Doc::of(&scratch)),
+        |before| layer_delta(&before, &Doc::of(scratch)),
     );
     for id in other_ids {
         if !new_ids.contains(&id) {
@@ -1315,10 +1856,17 @@ pub fn describe(c: &Value) -> String {
         "set_expression" => "Set expression",
         "set_content" => "Edit content",
         "edit_vector" => "Edit vector",
+        "edit_mask" => "Edit mask",
+        "edit_timing" => "Edit timing",
+        "set_media_ext" => "Change media",
         "add_captions" => "Add Captions",
         "edit_captions" => "Edit Captions",
         "set_layer" => "Edit layer",
         "set_composition" => "Edit composition",
+        "add_composition" => "New Composition",
+        "duplicate_composition" => "Duplicate Composition",
+        "rename_composition" => "Rename Composition",
+        "delete_composition" => "Delete Composition",
         "add_layer" => "Add layer",
         "delete_layers" => "Delete",
         "reorder_layer" => "Reorder layer",
@@ -1504,15 +2052,73 @@ fn caption_source(command: &mut Value, offset_cues: bool) -> Result<CueSource> {
     Ok(CueSource::Cues(model(&cues)))
 }
 
+/// The registry an effect type is defined in: audio effects (`audio.*`) have
+/// their own.
+fn effect_registry(kind: &str) -> &'static str {
+    if pm_kernel::commands::effects::chain_for_type(kind) == pm_kernel::commands::effects::AUDIO_FX {
+        pm_kernel::state::AUDIO_EFFECTS
+    } else {
+        "effects"
+    }
+}
+
 fn definition(
     state: Option<&pm_kernel::state::StateSnapshot>,
     registry: &str,
     id: &str,
 ) -> Result<Value> {
-    state
-        .and_then(|s| s.provider(registry, id))
-        .map(|r| json_value(&r.definition))
-        .ok_or_else(|| Error::unavailable(format!("{registry} runtime definition: {id}")))
+    let Some(state) = state else {
+        return Err(Error::unavailable(format!(
+            "{registry} runtime definition: {id}"
+        )));
+    };
+    match state.provider(registry, id) {
+        Some(r) => Ok(json_value(&r.definition)),
+        None => Err(Error::invalid(unknown_definition(state, registry, id))),
+    }
+}
+/// What to say when an id names no registered effect or transition: the
+/// closest ids, then every id a call may use, so the next call is right.
+fn unknown_definition(state: &pm_kernel::state::StateSnapshot, registry: &str, id: &str) -> String {
+    let fold = |s: &str| {
+        s.chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_lowercase())
+            .collect::<String>()
+    };
+    let mut known: Vec<(String, String)> = Vec::new();
+    for entry in state.registries.get(registry).into_iter().flatten() {
+        let definition = json_value(&entry.definition);
+        let label = definition["label"].as_str().unwrap_or_default().to_owned();
+        match known.iter_mut().find(|(known, _)| *known == entry.id) {
+            Some(row) => row.1 = label,
+            None => known.push((entry.id.clone(), label)),
+        }
+    }
+    let want = fold(id);
+    let close = known
+        .iter()
+        .filter(|(known, label)| {
+            let (known, label) = (fold(known), fold(label));
+            want.len() > 2
+                && (known.contains(&want)
+                    || want.contains(&known)
+                    || label.contains(&want)
+                    || want.contains(&label))
+        })
+        .map(|(id, _)| id.as_str())
+        .collect::<Vec<_>>();
+    let kind = registry.trim_end_matches('s');
+    let mut message = format!("Unknown {kind} \"{id}\".");
+    if !close.is_empty() {
+        message += &format!(" Did you mean {}?", close.join(" or "));
+    }
+    let all = known
+        .iter()
+        .map(|(id, label)| format!("{id} ({label})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{message} Use one of these {registry} ids: {all}.")
 }
 /// The open composition's size, for defaults a definition sizes from it.
 fn comp_size(p: &Doc) -> (f64, f64) {
@@ -1563,6 +2169,69 @@ fn parameters(
 /// definition says `grade: true`): within the range its control offers, one
 /// of its options, whole where it steps by one. A channel's value and each
 /// key are checked. Other effects keep main's free values.
+/// Content is open (extensions keep their own keys there), so only the
+/// usual names from other tools that mean one of a layer's own keys are
+/// refused, with the key to use: `fontSize` on a text layer was stored and
+/// never drawn (w188).
+fn check_content_keys(kind: &str, content: &Value) -> Result<()> {
+    const TEXT: &[(&str, &str)] = &[
+        ("fontSize", "size"),
+        ("fontWeight", "weight"),
+        ("fontFamily", "font"),
+        ("fontStyle", "italic"),
+        ("textAlign", "align"),
+        ("lineHeight", "leading"),
+        ("letterSpacing", "tracking"),
+        ("fill", "color"),
+        ("fillColor", "color"),
+        ("textColor", "color"),
+    ];
+    const SHAPE: &[(&str, &str)] = &[
+        ("width", "w"),
+        ("height", "h"),
+        ("cornerRadius", "radius"),
+        ("fill", "color"),
+        ("fillColor", "color"),
+        ("strokeWidth", "stroke"),
+    ];
+    let aliases = match kind {
+        "text" => TEXT,
+        "shape" => SHAPE,
+        _ => return Ok(()),
+    };
+    let wrong = content
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, _)| aliases.iter().find(|(alias, _)| alias == k))
+        .map(|(alias, key)| format!("{key}, not {alias}"))
+        .collect::<Vec<_>>();
+    if wrong.is_empty() {
+        return Ok(());
+    }
+    Err(Error::invalid(format!(
+        "A {kind} layer's content takes {}.",
+        wrong.join("; ")
+    )))
+}
+/// An effect parameter the effect doesn't have is refused with the ones it
+/// has, so a guessed name never applies as a silent default.
+fn check_parameter_name(definition: &Value, effect: &str, key: &str) -> Result<()> {
+    let Some(params) = definition["params"].as_array() else {
+        return Ok(());
+    };
+    let names = params.iter().filter_map(|p| p["k"].as_str());
+    if names.clone().any(|k| k == key) {
+        return Ok(());
+    }
+    let hint = nearest(key, names.clone())
+        .map(|n| format!(" Did you mean {n}?"))
+        .unwrap_or_default();
+    Err(Error::invalid(format!(
+        "{effect} has no parameter {key}.{hint} Its parameters: {}.",
+        names.collect::<Vec<_>>().join(", ")
+    )))
+}
 fn check_grade_value(definition: &Value, key: &str, value: &Value) -> Result<()> {
     if definition["grade"] != true {
         return Ok(());
@@ -1608,8 +2277,16 @@ fn check_grade_value(definition: &Value, key: &str, value: &Value) -> Result<()>
             )));
         }
         if param["step"].as_f64() == Some(1.) && n.fract() != 0. {
+            let range = match (min, max) {
+                (Some(a), Some(b)) => format!(" from {a} to {b}"),
+                _ => String::new(),
+            };
+            let default = param["def"]
+                .as_f64()
+                .map(|d| format!(" (default {d})"))
+                .unwrap_or_default();
             return Err(Error::invalid(format!(
-                "{label} takes a whole number, not {n}."
+                "{label} takes a whole number{range}{default}, not {n}."
             )));
         }
         return Ok(());
@@ -1634,16 +2311,20 @@ fn check_grade_value(definition: &Value, key: &str, value: &Value) -> Result<()>
 /// <key>") of `layer` belongs to, and the key; None for any other property.
 fn effect_parameter(
     state: Option<&pm_kernel::state::StateSnapshot>,
-    layer: Option<Value>,
+    doc: &Doc,
+    layer_id: &str,
     path: &str,
 ) -> Option<(Value, String)> {
     let (effect, key) = path.split_once('.')?;
-    let layer = layer?;
-    let instance = layer["fx"]
-        .as_array()?
-        .iter()
-        .find(|fx| fx["id"] == effect)?;
-    let definition = definition(state, "effects", instance["type"].as_str()?).ok()?;
+    let layer = doc.layer_node(layer_id)?;
+    let instance = ["fx", "audioFx"].into_iter().find_map(|chain| {
+        let Some(NodeKind::Array(fx)) = layer.get(chain).map(Node::kind) else {
+            return None;
+        };
+        fx.iter().find(|fx| text_of(fx.get("id")) == Some(effect))
+    })?;
+    let kind = text_of(instance.get("type"))?;
+    let definition = definition(state, effect_registry(kind), kind).ok()?;
     Some((definition, key.to_owned()))
 }
 
@@ -1717,6 +2398,16 @@ fn tracks(project: &Doc, only: Option<&HashSet<String>>) -> Result<Vec<(String, 
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
+
+    #[test]
+    fn label_color_patch_validates_names_hex_and_reset() {
+        assert_eq!(super::layer_patch(&json!({"labelColor":"teal"}), 0.).unwrap().label_color,
+            Some(Some("teal".into())));
+        assert_eq!(super::layer_patch(&json!({"labelColor":"#12AB34"}), 0.).unwrap().label_color,
+            Some(Some("#12AB34".into())));
+        assert_eq!(super::layer_patch(&json!({"labelColor":null}), 0.).unwrap().label_color, Some(None));
+        assert!(super::layer_patch(&json!({"labelColor":"rgb(1,2,3)"}), 0.).is_err());
+    }
 
     /// Planning on the published snapshot gives what planning on the whole
     /// project's JSON gave: names, indexes and $selection resolve the same

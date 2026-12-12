@@ -11,6 +11,7 @@
 //! * [`mixer`]: voices → strips → master in f32 at `audioSampleRate`, a
 //!   pure function of the sample range.
 //! * [`layout`]: channel layouts and down-mix matrices.
+//! * [`limiter`]: the opt-in master peak limiter (`audioLimit`).
 //! * [`offline`]: export render, PCM 24-bit and 32-bit float, 16-bit with
 //!   TPDF dither, a streaming WAV/RF64 writer.
 //! * [`meter`], [`waveform`]: level taps and waveform data.
@@ -21,15 +22,20 @@
 //!
 //! See docs/rust-engine.md section 16 and docs/engine/pm-audio.md.
 
+pub mod align;
+pub mod beats;
 pub mod chromium;
 pub mod clock;
 pub mod conform;
 pub mod device;
 pub mod device_policy;
 pub mod error;
+pub mod fx;
 pub mod graph;
 pub mod kernel;
 pub mod layout;
+pub mod limiter;
+pub mod loudness;
 pub mod meter;
 pub mod mixer;
 pub mod mp3;

@@ -13,7 +13,7 @@ export function withGeneralFieldBindings(
   publication: Publication,
   fields: (names: string[]) => Record<string, unknown>,
 ): Publication {
-  const general = generalRows(publication.multiWindow);
+  const general = generalRows(publication.multiWindow, publication.updates);
   const leases = fields(
     general.filter((row) => row.profileKey).map((row) => row.id),
   );

@@ -1,7 +1,7 @@
 //! Read-only Linux storefront. No account, installation, or extension
 //! runtime is attached to this page.
 #[path = "../../../compat-runner/src/store_origin.rs"]
-mod store_origin;
+pub(crate) mod store_origin;
 
 use gpui::{prelude::*, *};
 use pm_agents::edge::{Chunk, Net, NetRequest};

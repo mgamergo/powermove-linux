@@ -167,3 +167,8 @@ mod vector_panels;
 mod viewer_overlays;
 mod waveforms;
 mod workspaces;
+
+mod agent_glow;
+mod faces;
+mod overlays;
+mod preview;

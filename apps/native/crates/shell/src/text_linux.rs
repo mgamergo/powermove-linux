@@ -66,12 +66,14 @@ pub struct TextField {
 
 #[derive(Clone, Copy)]
 enum FocusRequest {
+    AtEnd,
     Plain,
     SelectAll,
     SelectTo(usize),
 }
 
 impl EventEmitter<TextEvent> for TextField {}
+pub use crate::text_input::{unit_gap, with_unit};
 
 impl TextField {
     pub fn new(
@@ -216,6 +218,11 @@ impl TextField {
         self.focus_pending.is_none() && self.is_editing()
     }
 
+    pub fn begin_editing_at_end(&mut self, cx: &mut Context<Self>) {
+        self.focus_pending = Some(FocusRequest::AtEnd);
+        cx.notify();
+    }
+
     pub fn begin_editing(&mut self, cx: &mut Context<Self>) {
         self.focus_pending = Some(FocusRequest::Plain);
         cx.notify();
@@ -326,6 +333,7 @@ impl Render for TextField {
             self.inner.update(cx, |input, input_cx| {
                 input.focus_input(window, input_cx);
                 match request {
+                    FocusRequest::AtEnd => input.begin_editing_at_end(input_cx),
                     FocusRequest::Plain => {}
                     FocusRequest::SelectAll => input.begin_editing_selecting_all(input_cx),
                     FocusRequest::SelectTo(end) => {
@@ -341,6 +349,9 @@ impl Render for TextField {
             .opacity(alpha)
             .when(self.unit.is_some(), |row| row.flex().items_center())
             .child(self.inner.clone())
-            .children(self.unit.clone().map(|unit| div().flex_none().child(unit)))
+            .children(self.unit.clone().map(|unit| {
+                let gap = unit_gap(&unit, self.inner.read(cx).tokens.space.hair);
+                div().flex_none().ml(px(gap)).child(unit)
+            }))
     }
 }

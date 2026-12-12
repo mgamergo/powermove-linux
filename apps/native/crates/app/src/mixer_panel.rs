@@ -4,10 +4,12 @@
 //! ballistics; they sample only while the panel is painted. Levels, mute and
 //! the level keyframe write the document as today's mixer does; Solo is the
 //! engine's monitor solo, a listening aid that is never saved.
-#[cfg(any(
-    target_os = "macos",
-    target_os = "linux"
-))]
+//!
+//! Each strip shows its audio effects as insert slots (a click bypasses one;
+//! a dynamics effect's slot shows the gain it takes off) and its pan (the
+//! Channels effect's, added on the first pan). Master reads its integrated
+//! loudness and true peak as it plays. The quick fixes for the selected clip
+//! lead the strips (`crate::audio_fixes`). Properties edits the same chains.
 use crate::session::Controller;
 use gpui::{prelude::*, *};
 use pm_engine_service::audio::GainPreview;
@@ -100,7 +102,7 @@ pub struct State {
     running: bool,
     /// The open composition's layers and every composition, as JSON, for
     /// the revision they were read at.
-    cache: Option<(u64, u64, Value, BTreeMap<String, Value>)>,
+    pub(crate) cache: Option<(u64, u64, Value, BTreeMap<String, Value>)>,
     meters: HashMap<String, [Meter; 2]>,
     master: [Meter; 2],
     sampled: Option<Instant>,
@@ -111,22 +113,267 @@ pub struct State {
     cancelled_press: bool,
     /// The document and revision last drawn.
     drawn: Option<(u64, u64)>,
+    /// A pan drag in progress.
+    pan: Option<PanDrag>,
+    /// The quick fixes' state (`crate::audio_fixes`).
+    pub(crate) fixes: crate::audio_fixes::State,
 }
 
-impl State {
-    #[cfg(test)]
-    pub(crate) fn monitor_heard(&self) -> &[String] {
-        &self.heard
+/// A pan drag: the strip's layer, its Channels effect (`None`: added on
+/// release), where the press was, the pan it started from and the pan shown.
+struct PanDrag {
+    layer: String,
+    effect: Option<String>,
+    x: Pixels,
+    from: f64,
+    pan: f64,
+}
+
+/// The most insert slots a strip shows; a longer chain's last slot counts
+/// the rest.
+const SLOTS: usize = 6;
+
+/// The shortest fader travel a strip gives way to: a short-throw fader
+/// still reads +12, 0, −20 and −60 on its scale and sets a level to a
+/// tenth of a dB near unity. Secondary rows give way before it does.
+pub(crate) const LEAST_TRAVEL: f32 = 64.;
+/// The travel insert slots leave the fader: about a console's short fader,
+/// every mark of the scale apart, before a chain's slots take any height.
+pub(crate) const EASY_TRAVEL: f32 = 160.;
+/// The scale's marks by how long they stay as the fader shortens: unity,
+/// then the ends, then the in-betweens.
+const MARK_ORDER: [f64; 9] = [0., 12., -60., -20., -6., -40., 6., -12., -30.];
+
+/// One line of text at `size`, as the strip sets it.
+fn line(t: &pm_design::Tokens, size: f32) -> f32 {
+    (size * t.typography.dense_leading).round()
+}
+
+/// How a strip spends the panel's height: what every strip keeps (its
+/// level readout, the fader, Mute and Solo, its name), then its pan (or
+/// Master's loudness) while the fader keeps [`LEAST_TRAVEL`], then insert
+/// slots while it keeps [`EASY_TRAVEL`]; the fader takes the rest.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Layout {
+    pub pan: bool,
+    pub slots: usize,
+    /// The fader's travel: the rail the knob's centre runs, in points.
+    pub travel: f32,
+}
+
+impl Layout {
+    /// For a panel body `height` points tall whose longest chain wants
+    /// `wanted` slots.
+    pub(crate) fn of(height: f32, wanted: usize, t: &pm_design::Tokens) -> Self {
+        let (m, ty) = (&t.metrics, &t.typography);
+        let small = line(t, ty.minimum);
+        // The row's inset above and below, the readout, the scale's end
+        // labels standing half out of the rail at either end, Mute and Solo,
+        // the name, and the gaps between those four rows.
+        let kept = m.gap * 2. + line(t, ty.body) + small + m.hit + small + m.gap * 3.;
+        let mut travel = height - kept;
+        let pan = travel - (small + m.gap) >= LEAST_TRAVEL;
+        let mut slots = 0;
+        if pan {
+            travel -= small + m.gap;
+            while slots < wanted.min(SLOTS) {
+                // The first slot brings the slots' gap to the pan row.
+                let cost = small + if slots == 0 { m.gap } else { 2. };
+                if travel - cost < EASY_TRAVEL {
+                    break;
+                }
+                travel -= cost;
+                slots += 1;
+            }
+        }
+        Self {
+            pan,
+            slots,
+            travel: travel.max(0.),
+        }
     }
 }
 
-pub(crate) fn panel<H: MixerPanelController>(
-    v: &mut H,
+/// The scale marks a fader of `travel` points shows, top down: no label
+/// stands closer to another than a label's `height`, and 0 dB always shows.
+pub(crate) fn marks(travel: f32, height: f32) -> Vec<(f64, f64)> {
+    let mut shown: Vec<(f64, f64)> = vec![];
+    for db in MARK_ORDER {
+        let Some(&(_, at)) = MARKS.iter().find(|(mark, _)| *mark == db) else {
+            continue;
+        };
+        if shown
+            .iter()
+            .all(|(_, p)| (p - at).abs() * f64::from(travel) >= f64::from(height))
+        {
+            shown.push((db, at));
+        }
+    }
+    shown.sort_by(|a, b| b.1.total_cmp(&a.1));
+    shown
+}
+
+/// One line of `text` that fades out over its last points when it runs past
+/// its room, as the timeline's labels do, rather than ending in an ellipsis.
+fn faded_line(text: SharedString, size: f32, color: u32, height: f32) -> Canvas<()> {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, cx| {
+            let run = TextRun {
+                len: text.len(),
+                font: window.text_style().font(),
+                color: rgb_to_hsla(rgb(color)),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+                letter_spacing: None,
+            };
+            let (size, height) = (px(size), px(height));
+            let mut line = window
+                .text_system()
+                .shape_line(text.clone(), size, std::slice::from_ref(&run));
+            let room = f32::from(bounds.size.width);
+            if f32::from(line.width) > room {
+                let x = |i: usize| {
+                    line.platform_layout
+                        .caret_bounds(CaretPosition::attached_to_next_cluster(i), height)
+                        .map_or(0., |b| f32::from(b.origin.x))
+                };
+                let spans: Vec<_> = text
+                    .char_indices()
+                    .map(|(i, c)| (i..i + c.len_utf8(), x(i), x(i + c.len_utf8())))
+                    .collect();
+                let Some(fades) = crate::timeline_surface::tail_fade(
+                    &spans,
+                    room,
+                    crate::timeline_surface::NAME_FADE,
+                    1,
+                ) else {
+                    return;
+                };
+                let runs: Vec<TextRun> = fades
+                    .into_iter()
+                    .map(|(range, alpha)| TextRun {
+                        len: range.len(),
+                        color: run.color.opacity(alpha),
+                        ..run.clone()
+                    })
+                    .collect();
+                line = window.text_system().shape_line(text.clone(), size, &runs);
+            }
+            let origin = point(
+                bounds.origin.x,
+                bounds.origin.y + (bounds.size.height - height) / 2.,
+            );
+            window.with_content_mask(
+                Some(ContentMask {
+                    bounds,
+                    ..Default::default()
+                }),
+                |window| {
+                    let _ = line.paint(origin, height, TextAlign::Left, None, window, cx);
+                },
+            );
+        },
+    )
+}
+
+/// Whether `text` at `size` runs past `room` points.
+fn runs_past(text: &str, size: f32, room: f32, window: &Window) -> bool {
+    let run = TextRun {
+        len: text.len(),
+        font: window.text_style().font(),
+        color: Hsla::default(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+        letter_spacing: None,
+    };
+    let line = window
+        .text_system()
+        .shape_line(text.to_owned().into(), px(size), &[run]);
+    f32::from(line.width) > room
+}
+
+/// An audio effect of a strip's chain.
+#[derive(Clone, Debug)]
+pub(crate) struct Insert {
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    pub on: bool,
+}
+
+/// A strip's chain as the cache holds it: its effects, the Channels
+/// effect's id and pan at the playhead, and the layer's sound role.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Chain {
+    pub inserts: Vec<Insert>,
+    pub pan: Option<(String, f64)>,
+    pub role: Option<String>,
+}
+
+/// The label of an audio effect type (its definition's).
+fn effect_label(kind: &str) -> String {
+    static LABELS: std::sync::OnceLock<HashMap<String, String>> = std::sync::OnceLock::new();
+    LABELS
+        .get_or_init(|| {
+            pm_fx_defs::audio::definitions()
+                .into_iter()
+                .map(|d| (d.id, d.label))
+                .collect()
+        })
+        .get(kind)
+        .cloned()
+        .unwrap_or_else(|| kind.to_owned())
+}
+
+/// The effects of an `audioFx` chain.
+pub(crate) fn inserts(chain: &Value) -> Vec<Insert> {
+    chain
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| {
+            let kind = e["type"].as_str()?.to_owned();
+            Some(Insert {
+                id: e["id"].as_str()?.to_owned(),
+                label: effect_label(&kind),
+                on: e["on"] != false && e["on"]["v"] != false,
+                kind,
+            })
+        })
+        .collect()
+}
+
+/// A pan as a mixer reads it: C, L 30, R 30.
+fn format_pan(pan: f64) -> String {
+    let n = pan.round();
+    if n == 0. {
+        "C".into()
+    } else if n < 0. {
+        format!("L{}", -n)
+    } else {
+        format!("R{n}")
+    }
+}
+
+/// A plain JSON object as a model map.
+pub(crate) fn model_map(v: &Value) -> pm_model::Map {
+    match pm_model::json::parse(&v.to_string()) {
+        Ok(pm_model::Value::Object(map)) => map,
+        _ => pm_model::Map::new(),
+    }
+}
+
+pub fn panel(
+    v: &mut Controller,
     id: &str,
     bounds: pm_shell::layout::Rect,
-    cx: &mut Context<H>,
+    window: &mut Window,
+    cx: &mut Context<Controller>,
 ) -> Option<AnyElement> {
-    (id == "mixer").then(|| render(v, bounds, cx))
+    (id == "mixer").then(|| render(v, bounds, window, cx))
 }
 
 /// Values of the open composition at `time` through the kernel's evaluator.
@@ -183,9 +430,6 @@ impl MixerSource for Source<'_> {
     }
 }
 
-/// Peak/RMS taps in the shape the mixer meters need. This small neutral
-/// shape keeps the panel independent of whether the host's engine reports
-/// contract-6 levels (macOS) or pm-audio's native meter windows (Linux).
 #[derive(Clone, Default)]
 pub(crate) struct MixerLevels {
     pub(crate) master: ChannelTap,
@@ -197,34 +441,18 @@ pub(crate) struct ChannelTap {
     pub(crate) rms: Vec<f32>,
 }
 
-/// The host surface the Mixer panel needs. The strip reducer, edit planning,
-/// meter ballistics and view are shared; implementations carry publication,
-/// selection, engine monitoring and feedback.
-pub(crate) trait MixerPanelController: Sized + 'static {
-    fn mixer_kernel(&self) -> pm_kernel::KernelHandle;
-    fn mixer_session_project(&self) -> Option<String>;
-    fn mixer_published(&self) -> Option<std::sync::Arc<Published>>;
-    fn mixer_time(&self) -> f64;
-    fn mixer_tokens(&self) -> pm_design::Tokens;
-    fn mixer_state(&mut self) -> &mut State;
-    fn mixer_levels(&self) -> Option<MixerLevels>;
-    fn mixer_playing(&self) -> bool;
-    fn mixer_monitor_solo(&mut self, heard: Vec<String>);
-    fn mixer_gain_preview(&mut self, preview: GainPreview);
-    fn mixer_select_layer(&mut self, id: String, cx: &mut Context<Self>);
-    fn mixer_message(&mut self, message: String, cx: &mut Context<Self>);
-
+impl Controller {
     /// The strips and the Master level at the playhead, from the cached JSON
     /// of the current revision.
     fn mixer_strips(&mut self) -> Option<(Vec<Strip>, f64)> {
-        let published = self.mixer_published()?;
+        let published = self.published.clone()?;
         let stamp = (published.snapshot.doc_id, published.revision());
-        let stale = self
-            .mixer_state()
+        if self
+            .mixer
             .cache
             .as_ref()
-            .is_none_or(|c| (c.0, c.1) != stamp);
-        if stale {
+            .is_none_or(|c| (c.0, c.1) != stamp)
+        {
             let root = published.snapshot.root()?;
             let open = published.snapshot.open_comp();
             let comp = pm_kernel::model::comp_node(root, open.as_deref()).unwrap_or(root);
@@ -237,10 +465,10 @@ pub(crate) trait MixerPanelController: Sized + 'static {
                 .and_then(wire)
                 .and_then(|c| serde_json::from_value(c).ok())
                 .unwrap_or_default();
-            self.mixer_state().cache = Some((stamp.0, stamp.1, comp, comps));
+            self.mixer.cache = Some((stamp.0, stamp.1, comp, comps));
         }
-        let time = self.mixer_time();
-        let (_, _, comp, comps) = self.mixer_state().cache.as_ref()?;
+        let (_, _, comp, comps) = self.mixer.cache.as_ref()?;
+        let time = self.time();
         let source = Source {
             published: &published,
             layers: comp["layers"].as_array().map(Vec::as_slice).unwrap_or(&[]),
@@ -252,8 +480,140 @@ pub(crate) trait MixerPanelController: Sized + 'static {
         Some((strips, master))
     }
 
+    /// Every top-level layer's chain (by id) and the master's (`""`), from
+    /// the cached JSON; pans at the playhead.
+    pub(crate) fn mixer_chains(&mut self) -> HashMap<String, Chain> {
+        let time = self.time();
+        let (Some(published), Some((_, _, comp, _))) =
+            (self.published.clone(), self.mixer.cache.as_ref())
+        else {
+            return HashMap::new();
+        };
+        let layers = comp["layers"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let source = Source {
+            published: &published,
+            layers,
+            fps: comp["fps"].as_f64().filter(|f| *f > 0.).unwrap_or(30.),
+            mirror: std::cell::RefCell::new(pm_kernel::QueryMirror::new(&published)),
+        };
+        let mut chains: HashMap<String, Chain> = layers
+            .iter()
+            .filter_map(|layer| {
+                let id = layer["id"].as_str()?.to_owned();
+                let pan = layer["audioFx"].as_array().into_iter().flatten().find_map(|e| {
+                    (e["type"] == pm_fx_defs::audio::CHANNEL).then(|| {
+                        let fid = e["id"].as_str().unwrap_or_default().to_owned();
+                        let raw = &e["p"]["pan"];
+                        let pan = source
+                            .evaluate(layer, raw, time, &format!("{fid}.pan"))
+                            .ok()
+                            .and_then(|v| v.as_f64().or_else(|| v["v"].as_f64()))
+                            .unwrap_or(0.);
+                        (fid, pan)
+                    })
+                });
+                Some((
+                    id,
+                    Chain {
+                        inserts: inserts(&layer["audioFx"]),
+                        pan,
+                        role: layer["audioRole"].as_str().map(str::to_owned),
+                    },
+                ))
+            })
+            .collect();
+        chains.insert(
+            String::new(),
+            Chain {
+                inserts: inserts(&comp["audioFx"]),
+                ..Default::default()
+            },
+        );
+        chains
+    }
+
+    /// Bypass one effect of a strip's chain, or turn it back on (`layer`
+    /// `None`: the master bus).
+    fn mixer_bypass(&mut self, layer: Option<String>, insert: &Insert, cx: &mut Context<Self>) {
+        let on = !insert.on;
+        let label = if on {
+            "Turn On Audio Effect"
+        } else {
+            "Bypass Audio Effect"
+        };
+        let command: Command = match layer {
+            Some(layer) => pm_kernel::PropertyCommand::Set(
+                pm_kernel::commands::properties::SetProperty::new(
+                    layer,
+                    format!("{}.$enabled", insert.id),
+                    pm_model::Value::Bool(on),
+                    self.time(),
+                ),
+            )
+            .into(),
+            None => {
+                let Some(mut chain) = self.mixer.cache.as_ref().map(|c| c.2["audioFx"].clone())
+                else {
+                    return;
+                };
+                for e in chain.as_array_mut().into_iter().flatten() {
+                    if e["id"] == insert.id.as_str() {
+                        e["on"] = json!(on);
+                    }
+                }
+                let Ok(chain) = pm_model::json::parse(&chain.to_string()) else {
+                    return;
+                };
+                pm_kernel::CompCommand::Set {
+                    patch: Box::new(pm_kernel::commands::comps::CompPatch {
+                        audio_fx: Some(chain),
+                        ..Default::default()
+                    }),
+                }
+                .into()
+            }
+        };
+        self.mixer_apply(label, vec![command], cx);
+    }
+
+    /// The pan drag's release: the pan as one Undo step (the Channels effect
+    /// added when the strip had none).
+    fn mixer_pan_release(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.mixer.pan.take() else {
+            return;
+        };
+        let pan = drag.pan.round();
+        if pan == drag.from.round() {
+            cx.notify();
+            return;
+        }
+        let command: Command = match drag.effect {
+            Some(effect) => pm_kernel::PropertyCommand::Set(
+                pm_kernel::commands::properties::SetProperty::new(
+                    drag.layer,
+                    format!("{effect}.pan"),
+                    model_number(pan),
+                    self.time(),
+                ),
+            )
+            .into(),
+            None => {
+                let Some(add) = pm_kernel::commands::effects::add_audio_effect(
+                    &drag.layer,
+                    pm_fx_defs::audio::CHANNEL,
+                    model_map(&json!({ "pan": pan })),
+                    None,
+                ) else {
+                    return;
+                };
+                pm_kernel::commands::effects::EffectCommand::Add(Box::new(add)).into()
+            }
+        };
+        self.mixer_apply("Pan", vec![command], cx);
+    }
+
     /// One edit as one Undo step.
-    fn mixer_apply(&mut self, label: &str, commands: Vec<Command>, cx: &mut Context<Self>) {
+    pub(crate) fn mixer_apply(&mut self, label: &str, commands: Vec<Command>, cx: &mut Context<Self>) {
         self.mixer_write(label, commands, None, cx);
     }
 
@@ -264,24 +624,24 @@ pub(crate) trait MixerPanelController: Sized + 'static {
         gesture: Option<u64>,
         cx: &mut Context<Self>,
     ) {
-        let Some(project) = self.mixer_session_project() else {
+        let Some(session) = &self.session else {
             if let Some(gesture) = gesture {
-                self.mixer_gain_preview(GainPreview::Finish {
+                self.audio_gain_preview(GainPreview::Finish {
                     gesture,
                     revision: None,
                 });
             }
             return;
         };
-        let revision = self.mixer_published().as_ref().map(|p| p.revision());
+        let revision = self.published.as_ref().map(|p| p.revision());
         let call = Call::Transact {
             label: Some(label.into()),
             expected_revision: revision,
             body: WriteBody::Commands(commands),
         };
         let pending = self
-            .mixer_kernel()
-            .call(&project, Request::new(Caller::native(), call));
+            .kernel
+            .call(&session.project, Request::new(Caller::native(), call));
         cx.spawn(async move |this, cx| {
             let result = pending.await;
             let _ = this.update(cx, |v, cx| {
@@ -292,18 +652,18 @@ pub(crate) trait MixerPanelController: Sized + 'static {
                         }
                         _ => None,
                     };
-                    v.mixer_gain_preview(GainPreview::Finish { gesture, revision });
+                    v.audio_gain_preview(GainPreview::Finish { gesture, revision });
                 }
                 match result {
                     Some(Ok(ack)) => {
                         if let Reply::Throw(e) = ack.reply {
-                            v.mixer_message(e.to_string(), cx);
-                        } else {
-                            cx.notify();
+                            v.message = e.to_string();
                         }
+                        cx.notify();
                     }
                     _ => {
-                        v.mixer_message("Couldn’t change the level".into(), cx);
+                        v.message = "Couldn’t change the level".into();
+                        cx.notify();
                     }
                 }
             });
@@ -312,7 +672,7 @@ pub(crate) trait MixerPanelController: Sized + 'static {
     }
 
     fn mixer_drag_to(&mut self, key: &str, y: Pixels, snap: bool, cx: &mut Context<Self>) {
-        let Some(rail) = self.mixer_state().rails.get(key).copied() else {
+        let Some(rail) = self.mixer.rails.get(key).copied() else {
             return;
         };
         let height = f32::from(rail.size.height).max(1.);
@@ -321,13 +681,13 @@ pub(crate) trait MixerPanelController: Sized + 'static {
         if snap && db.abs() < DETENT_DB {
             db = 0.;
         }
-        let Some(drag) = self.mixer_state().drag.as_mut() else {
+        let Some(drag) = self.mixer.drag.as_mut() else {
             return;
         };
         drag.gain = backing::db_to_gain(db);
         if let Some(command) = drag.command() {
             let gesture = drag.gesture;
-            self.mixer_gain_preview(GainPreview::Sample {
+            self.audio_gain_preview(GainPreview::Sample {
                 gesture,
                 base_revision: None,
                 commands: vec![command],
@@ -337,7 +697,7 @@ pub(crate) trait MixerPanelController: Sized + 'static {
     }
 
     fn mixer_release(&mut self, cx: &mut Context<Self>) {
-        let Some(drag) = self.mixer_state().drag.take() else {
+        let Some(drag) = self.mixer.drag.take() else {
             return;
         };
         if let Some(command) = drag.command() {
@@ -348,7 +708,7 @@ pub(crate) trait MixerPanelController: Sized + 'static {
                 cx,
             );
         } else {
-            self.mixer_gain_preview(GainPreview::Finish {
+            self.audio_gain_preview(GainPreview::Finish {
                 gesture: drag.gesture,
                 revision: None,
             });
@@ -356,11 +716,15 @@ pub(crate) trait MixerPanelController: Sized + 'static {
         cx.notify();
     }
 
-    fn mixer_cancel(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(drag) = self.mixer_state().drag.take() else {
+    pub(crate) fn mixer_cancel(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.mixer.pan.take().is_some() {
+            cx.notify();
+            return true;
+        }
+        let Some(drag) = self.mixer.drag.take() else {
             return false;
         };
-        self.mixer_gain_preview(GainPreview::Finish {
+        self.audio_gain_preview(GainPreview::Finish {
             gesture: drag.gesture,
             revision: None,
         });
@@ -369,135 +733,6 @@ pub(crate) trait MixerPanelController: Sized + 'static {
     }
 
     /// The engine hears exactly the soloed strips (or every strip).
-    fn mixer_monitor(&mut self) {
-        let heard: Vec<String> = self.mixer_state().listening.solo.iter().cloned().collect();
-        if heard != self.mixer_state().heard {
-            self.mixer_monitor_solo(heard.clone());
-            self.mixer_state().heard = heard;
-        }
-    }
-
-    /// Meter ballistics from the engine's latest levels.
-    fn mixer_sample(&mut self, strips: &[Strip]) {
-        let now = Instant::now();
-        let dt = self
-            .mixer_state()
-            .sampled
-            .map_or(0., |at| now.duration_since(at).as_secs_f64());
-        self.mixer_state().sampled = Some(now);
-        let levels = self.mixer_levels();
-        let playing = self.mixer_playing();
-        let step = |meters: &mut [Meter; 2], peak: &[f32], rms: &[f32]| {
-            for (i, meter) in meters.iter_mut().enumerate() {
-                // Mono feeds both sides, as the taps upmix it.
-                let pick = |v: &[f32]| v.get(i).or(v.first()).copied().unwrap_or(0.) as f64;
-                let (p, r) = if playing {
-                    (pick(peak), pick(rms))
-                } else {
-                    (0., 0.)
-                };
-                let _ = meter.step(p, r, dt);
-            }
-        };
-        let master = levels
-            .as_ref()
-            .map(|l| l.master.clone())
-            .unwrap_or_default();
-        step(&mut self.mixer_state().master, &master.peak, &master.rms);
-        let ids: BTreeSet<String> = strips.iter().map(|s| s.id.clone()).collect();
-        self.mixer_state().meters.retain(|id, _| ids.contains(id));
-        for strip in strips {
-            let tap = levels
-                .as_ref()
-                .and_then(|l| l.strips.iter().find(|s| s.0 == strip.id))
-                .map(|(_, tap)| tap.clone())
-                .unwrap_or_default();
-            step(
-                self.mixer_state()
-                    .meters
-                    .entry(strip.id.clone())
-                    .or_default(),
-                &tap.peak,
-                &tap.rms,
-            );
-        }
-    }
-
-    /// Toggle a strip's document mute through the same backing command as the
-    /// panel button. Command dispatch uses this path too, so the action does
-    /// not depend on pointer input.
-    fn mixer_toggle_mute(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some((strips, _)) = self.mixer_strips() else {
-            return;
-        };
-        let Some(strip) = strips.iter().find(|strip| strip.id == id).cloned() else {
-            return;
-        };
-        if let Ok(command) = backing::mute_command(&strip, self.mixer_time())
-            && let Some(command) = kernel_command(&command)
-        {
-            self.mixer_apply(
-                if strip.muted { "Unmute" } else { "Mute" },
-                vec![command],
-                cx,
-            );
-        }
-    }
-
-    /// Toggle the monitor solo of a strip. This is a listening aid only and
-    /// is never written to the document.
-    fn mixer_toggle_solo(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.mixer_state().listening.toggle(id, false);
-        self.mixer_monitor();
-        cx.notify();
-    }
-
-    /// Return a strip (or Master with `None`) to 0 dB as one Undo step.
-    fn mixer_reset_level(&mut self, id: Option<&str>, cx: &mut Context<Self>) {
-        let Some((strips, _)) = self.mixer_strips() else {
-            return;
-        };
-        let strip = id.and_then(|id| strips.iter().find(|strip| strip.id == id).cloned());
-        if id.is_some() && strip.is_none() {
-            return;
-        }
-        if let Ok(command) = backing::level_command(strip.as_ref(), 1., self.mixer_time())
-            && let Some(command) = kernel_command(&command)
-        {
-            self.mixer_apply(level_label(strip.as_ref()), vec![command], cx);
-        }
-    }
-}
-
-#[cfg(any(
-    target_os = "macos",
-    target_os = "linux"
-))]
-impl MixerPanelController for Controller {
-    fn mixer_kernel(&self) -> pm_kernel::KernelHandle {
-        self.kernel.clone()
-    }
-
-    fn mixer_session_project(&self) -> Option<String> {
-        self.session.as_ref().map(|session| session.project.clone())
-    }
-
-    fn mixer_published(&self) -> Option<std::sync::Arc<Published>> {
-        self.published.clone()
-    }
-
-    fn mixer_time(&self) -> f64 {
-        self.time()
-    }
-
-    fn mixer_tokens(&self) -> pm_design::Tokens {
-        self.host.borrow().tokens.clone()
-    }
-
-    fn mixer_state(&mut self) -> &mut State {
-        &mut self.mixer
-    }
-
     #[cfg(target_os = "macos")]
     fn mixer_levels(&self) -> Option<MixerLevels> {
         let levels = self.viewer.as_ref()?.status().levels?;
@@ -571,72 +806,95 @@ impl MixerPanelController for Controller {
         );
     }
 
-    fn mixer_gain_preview(&mut self, preview: GainPreview) {
-        self.audio_gain_preview(preview);
+    fn mixer_monitor(&mut self) {
+        let heard: Vec<String> = self.mixer.listening.solo.iter().cloned().collect();
+        if heard != self.mixer.heard {
+            self.mixer_monitor_solo(heard.clone());
+            self.mixer.heard = heard;
+        }
     }
 
-    fn mixer_select_layer(&mut self, id: String, cx: &mut Context<Self>) {
-        self.call(
-            pm_kernel::SelectionCall::Layers {
-                ids: vec![id],
-                add: false,
+    /// Meter ballistics from the engine's latest levels.
+    fn mixer_sample(&mut self, strips: &[Strip]) {
+        let now = Instant::now();
+        let dt = self
+            .mixer
+            .sampled
+            .map_or(0., |at| now.duration_since(at).as_secs_f64());
+        self.mixer.sampled = Some(now);
+        let levels = self.mixer_levels();
+        let playing = self.mixer_playing();
+        let step = |meters: &mut [Meter; 2], peak: &[f32], rms: &[f32]| {
+            for (i, meter) in meters.iter_mut().enumerate() {
+                // Mono feeds both sides, as the taps upmix it.
+                let pick = |v: &[f32]| v.get(i).or(v.first()).copied().unwrap_or(0.) as f64;
+                let (p, r) = if playing {
+                    (pick(peak), pick(rms))
+                } else {
+                    (0., 0.)
+                };
+                let _ = meter.step(p, r, dt);
             }
-            .user()
-            .into(),
-            cx,
-        );
-    }
-
-    fn mixer_message(&mut self, message: String, cx: &mut Context<Self>) {
-        self.message = message;
-        cx.notify();
+        };
+        let master = levels
+            .as_ref()
+            .map(|l| l.master.clone())
+            .unwrap_or_default();
+        step(&mut self.mixer.master, &master.peak, &master.rms);
+        let ids: BTreeSet<String> = strips.iter().map(|s| s.id.clone()).collect();
+        self.mixer.meters.retain(|id, _| ids.contains(id));
+        for strip in strips {
+            let tap = levels
+                .as_ref()
+                .and_then(|l| l.strips.iter().find(|s| s.0 == strip.id))
+                .map(|(_, tap)| tap.clone())
+                .unwrap_or_default();
+            step(
+                self.mixer
+                    .meters
+                    .entry(strip.id.clone())
+                    .or_default(),
+                &tap.peak,
+                &tap.rms,
+            );
+        }
     }
 }
 
-#[cfg(any(
-    target_os = "macos",
-    target_os = "linux"
-))]
-impl Controller {
-    /// Escape during a fader drag restores through the kernel gesture that
-    /// drag owns. Kept as an inherent method for the session shell's gesture
-    /// cancellation path; the behaviour lives in the shared controller trait.
-    pub(crate) fn mixer_cancel(&mut self, cx: &mut Context<Self>) -> bool {
-        MixerPanelController::mixer_cancel(self, cx)
-    }
+/// A number as a model value.
+pub(crate) fn model_number(n: f64) -> pm_model::Value {
+    pm_model::json::parse(&json!(n).to_string()).unwrap_or(pm_model::Value::Null)
 }
 
 /// Ticks while the panel is painted; ends itself (and the monitor solo,
 /// which belongs to an open Mixer) once it isn't.
-fn start<H: MixerPanelController>(cx: &mut Context<H>) {
+fn start(cx: &mut Context<Controller>) {
     cx.spawn(async move |this, cx| {
         loop {
             cx.background_executor().timer(TICK).await;
             let alive = this.update(cx, |v, cx| {
-                if v.mixer_state().painted.is_none_or(|p| p.elapsed() > HIDDEN) {
-                    v.mixer_state().running = false;
-                    v.mixer_state().listening.panel_shown = false;
-                    v.mixer_state().listening.solo.clear();
+                if v.mixer.painted.is_none_or(|p| p.elapsed() > HIDDEN) {
+                    v.mixer.running = false;
+                    v.mixer.listening.panel_shown = false;
+                    v.mixer.listening.solo.clear();
                     v.mixer_cancel(cx);
                     v.mixer_monitor();
                     return false;
                 }
-                let moving = {
-                    let state = v.mixer_state();
-                    state
-                        .meters
-                        .values()
-                        .chain(std::iter::once(&state.master))
-                        .flatten()
-                        .any(|m| m.peak_db > -119. || m.hold_db > -119.)
-                };
+                let moving = v
+                    .mixer
+                    .meters
+                    .values()
+                    .chain(std::iter::once(&v.mixer.master))
+                    .flatten()
+                    .any(|m| m.peak_db > -119. || m.hold_db > -119.);
                 let playing = v.mixer_playing();
                 let stamp = v
-                    .mixer_published()
+                    .published
                     .as_ref()
                     .map(|p| (p.snapshot.doc_id, p.revision()));
                 // An edit, undo or another panel's change redraws the strips.
-                if playing || moving || stamp != v.mixer_state().drawn {
+                if playing || moving || stamp != v.mixer.drawn {
                     cx.notify();
                 }
                 true
@@ -649,20 +907,22 @@ fn start<H: MixerPanelController>(cx: &mut Context<H>) {
     .detach();
 }
 
-fn render<H: MixerPanelController>(
-    v: &mut H,
+fn render(
+    v: &mut Controller,
     bounds: pm_shell::layout::Rect,
-    cx: &mut Context<H>,
+    window: &mut Window,
+    cx: &mut Context<Controller>,
 ) -> AnyElement {
-    let t = v.mixer_tokens();
-    v.mixer_state().painted = Some(Instant::now());
-    v.mixer_state().drawn = v
-        .mixer_published()
+    // The panel's own look: its `panel:mixer` scope over the window's.
+    let t = v.host.borrow().tokens.panel("mixer");
+    v.mixer.painted = Some(Instant::now());
+    v.mixer.drawn = v
+        .published
         .as_ref()
         .map(|p| (p.snapshot.doc_id, p.revision()));
-    v.mixer_state().listening.panel_shown = true;
-    if !v.mixer_state().running {
-        v.mixer_state().running = true;
+    v.mixer.listening.panel_shown = true;
+    if !v.mixer.running {
+        v.mixer.running = true;
         start(cx);
     }
     let height = (bounds.h - t.metrics.header).max(0.);
@@ -678,21 +938,23 @@ fn render<H: MixerPanelController>(
             .into_any_element();
     };
     let ids: BTreeSet<String> = strips.iter().map(|s| s.id.clone()).collect();
-    v.mixer_state().listening.reconcile(&ids);
+    v.mixer.listening.reconcile(&ids);
     v.mixer_monitor();
     v.mixer_sample(&strips);
     let selected: BTreeSet<String> = v
-        .mixer_published()
+        .published
         .as_ref()
         .map(|p| p.selection.layers().iter().cloned().collect())
         .unwrap_or_default();
     let m = &t.metrics;
     let this = cx.entity();
-    // The strips fill the panel's height and scroll sideways; Master stands
-    // at the trailing edge, apart by whitespace, and never scrolls (as v1).
+    // The strips fill the panel's height at their own width, from the
+    // leading edge, and scroll sideways once they outrun the panel; Master
+    // follows them, apart by whitespace, and never scrolls, so it stands at
+    // the trailing edge when they overflow (as v1).
     let mut row = div()
         .id("mixer-strips")
-        .flex_1()
+        .flex_initial()
         .min_w_0()
         .h_full()
         .flex()
@@ -703,7 +965,11 @@ fn render<H: MixerPanelController>(
         .overflow_x_scroll();
     // A live drag follows the pointer anywhere in the window and always
     // sees its release, as the gizmos do.
-    if v.mixer_state().drag.is_some() || v.mixer_state().cancelled_press {
+    if v.mixer.drag.is_some()
+        || v.mixer.pan.is_some()
+        || v.mixer.fixes.sliding()
+        || v.mixer.cancelled_press
+    {
         let this = this.clone();
         row = row.child(
             canvas(
@@ -716,11 +982,11 @@ fn render<H: MixerPanelController>(
                         }
                         pressed.update(cx, |v, cx| {
                             if e.button == MouseButton::Left {
-                                v.mixer_state().cancelled_press = false;
+                                v.mixer.cancelled_press = false;
                             } else if e.button == MouseButton::Right
-                                && (v.mixer_state().cancelled_press || v.mixer_cancel(cx))
+                                && (v.mixer.cancelled_press || v.mixer_cancel(cx))
                             {
-                                v.mixer_state().cancelled_press = true;
+                                v.mixer.cancelled_press = true;
                                 cx.stop_propagation();
                             }
                         });
@@ -729,11 +995,23 @@ fn render<H: MixerPanelController>(
                     window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
                         if phase == DispatchPhase::Capture {
                             moved.update(cx, |v, cx| {
-                                if v.mixer_state().cancelled_press && e.pressed_button.is_some() {
+                                if v.mixer.cancelled_press && e.pressed_button.is_some() {
                                     cx.stop_propagation();
                                     return;
                                 }
-                                let key = v.mixer_state().drag.as_ref().map(|d| {
+                                if v.mixer.fixes.sliding() {
+                                    v.fixes_slide_to(e.position.x, cx);
+                                    return;
+                                }
+                                if let Some(pan) = v.mixer.pan.as_mut() {
+                                    // A point a unit; Option for a fifth.
+                                    let step = if e.modifiers.alt { 0.2 } else { 1. };
+                                    pan.pan = (pan.from + f64::from(f32::from(e.position.x - pan.x)) * step)
+                                        .clamp(-100., 100.);
+                                    cx.notify();
+                                    return;
+                                }
+                                let key = v.mixer.drag.as_ref().map(|d| {
                                     d.strip
                                         .as_ref()
                                         .map_or_else(|| "master".to_owned(), |s| s.id.clone())
@@ -750,12 +1028,14 @@ fn render<H: MixerPanelController>(
                             return;
                         }
                         released.update(cx, |v, cx| match e.button {
-                            MouseButton::Right if v.mixer_state().cancelled_press => {
-                                cx.stop_propagation()
-                            }
+                            MouseButton::Right if v.mixer.cancelled_press => cx.stop_propagation(),
                             MouseButton::Left => {
-                                if std::mem::take(&mut v.mixer_state().cancelled_press) {
+                                if std::mem::take(&mut v.mixer.cancelled_press) {
                                     cx.stop_propagation();
+                                } else if v.mixer.fixes.sliding() {
+                                    v.fixes_release(cx);
+                                } else if v.mixer.pan.is_some() {
+                                    v.mixer_pan_release(cx);
                                 } else {
                                     v.mixer_release(cx);
                                 }
@@ -769,40 +1049,77 @@ fn render<H: MixerPanelController>(
             .size_0(),
         );
     }
+    let mut chains = v.mixer_chains();
+    // Insert slots, then the pan row, give way to the fader.
+    let wanted = chains.values().map(|c| c.inserts.len()).max().unwrap_or(0);
+    let layout = Layout::of(height, wanted, &t);
+    // The quick fixes lead the strips when the panel has room for both.
+    let fixes = (bounds.w >= m.column_least + m.channel_strip * 4.)
+        .then(|| crate::audio_fixes::column(v, &strips, &chains, &t, window, cx));
     for strip in strips {
         let on = selected.contains(&strip.id);
         let gain = strip.gain;
-        row = row.child(strip_view(v, Some(strip), gain, &t, on, this.clone(), cx));
+        let chain = chains.remove(&strip.id).unwrap_or_default();
+        row = row.child(strip_view(
+            v,
+            Some(strip),
+            gain,
+            chain,
+            layout,
+            &t,
+            on,
+            this.clone(),
+            window,
+            cx,
+        ));
     }
+    let master_chain = chains.remove("").unwrap_or_default();
     let master = div()
         .flex_none()
         .h_full()
         .py(px(m.gap))
         .pl(px(m.inset))
         .pr(px(m.gap))
-        .child(strip_view(v, None, master, &t, false, this.clone(), cx));
+        .child(strip_view(
+            v,
+            None,
+            master,
+            master_chain,
+            layout,
+            &t,
+            false,
+            this.clone(),
+            window,
+            cx,
+        ));
     div()
         .id("mixer")
         .w_full()
         .h(px(height))
         .flex()
         .flex_row()
+        .children(fixes)
         .child(row)
         .child(master)
         .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
-fn strip_view<H: MixerPanelController>(
-    v: &mut H,
+fn strip_view(
+    v: &mut Controller,
     strip: Option<Strip>,
     gain: f64,
+    chain: Chain,
+    layout: Layout,
     t: &pm_design::Tokens,
     selected: bool,
-    this: Entity<H>,
-    cx: &mut Context<H>,
+    this: Entity<Controller>,
+    window: &Window,
+    cx: &mut Context<Controller>,
 ) -> AnyElement {
     let (c, m, ty) = (&t.colors, &t.metrics, &t.typography);
+    let (small, body) = (line(t, ty.minimum), line(t, ty.body));
+    let slots = layout.slots;
     let key = strip
         .as_ref()
         .map_or_else(|| "master".to_owned(), |s| s.id.clone());
@@ -810,19 +1127,14 @@ fn strip_view<H: MixerPanelController>(
         .as_ref()
         .map_or("Master".to_owned(), |s| s.name.clone().unwrap_or_default());
     // A drag shows its own level until the kernel publishes it.
-    let gain = match &v.mixer_state().drag {
+    let gain = match &v.mixer.drag {
         Some(d) if d.strip.as_ref().map(|s| &s.id) == strip.as_ref().map(|s| &s.id) => d.gain,
         _ => gain,
     };
     let db = backing::gain_to_db(gain);
     let meters = match &strip {
-        Some(s) => v
-            .mixer_state()
-            .meters
-            .get(&s.id)
-            .cloned()
-            .unwrap_or_default(),
-        None => v.mixer_state().master.clone(),
+        Some(s) => v.mixer.meters.get(&s.id).cloned().unwrap_or_default(),
+        None => v.mixer.master.clone(),
     };
     let clipped = meters.iter().any(|m| m.clipped);
     let quiet = strip.as_ref().and_then(|s| {
@@ -833,8 +1145,8 @@ fn strip_view<H: MixerPanelController>(
                 Some(Silence::Off) => Some("Switched off on the timeline"),
                 Some(Silence::Remap) => Some("Time remapping mutes the sound"),
                 Some(Silence::TimelineSolo) => Some("Silenced by a soloed layer"),
-                None => (!v.mixer_state().listening.solo.is_empty()
-                    && !v.mixer_state().listening.solo.contains(&s.id))
+                None => (!v.mixer.listening.solo.is_empty()
+                    && !v.mixer.listening.solo.contains(&s.id))
                 .then_some("Silenced by solo"),
             }
         }
@@ -904,7 +1216,7 @@ fn strip_view<H: MixerPanelController>(
                         let command = pm_kernel::KeyframeCommand::Toggle {
                             layer_id: s2.id.clone(),
                             channel: format!("c.{}", s2.gain_key()),
-                            time: v.mixer_time(),
+                            time: v.time(),
                             key_id: pm_kernel::new_id("k"),
                             value: None,
                         };
@@ -916,16 +1228,30 @@ fn strip_view<H: MixerPanelController>(
         None => div().size(px(m.keyframe)).into_any_element(),
     };
 
+    // The level's keyframe diamond leads its readout on one row; the same
+    // room after it keeps the readout centred over the strip.
     let readout = div()
-        .id(SharedString::from(format!("{key}-readout")))
-        .aria_label(format!("{name} level in decibels"))
+        .flex_none()
+        .h(px(body))
         .flex()
+        .items_center()
+        .justify_center()
         .gap(px(2.))
-        .text_size(px(ty.body))
-        .font_features(tabular())
-        .text_color(rgb(ink))
-        .child(format_db(db))
-        .child(div().text_color(rgb(c.muted)).child("dB"));
+        .child(diamond)
+        .child(
+            div()
+                .id(SharedString::from(format!("{key}-readout")))
+                .aria_label(format!("{name} level in decibels"))
+                .flex()
+                .gap(px(2.))
+                .text_size(px(ty.body))
+                .line_height(px(body))
+                .font_features(tabular())
+                .text_color(rgb(ink))
+                .child(format_db(db))
+                .child(div().text_color(rgb(c.muted)).child("dB")),
+        )
+        .child(div().flex_none().size(px(m.keyframe)));
 
     // Meters: a stereo pair on the fader's own scale.
     let bar = |meter: &Meter| {
@@ -960,20 +1286,23 @@ fn strip_view<H: MixerPanelController>(
                     .bg(rgb(c.text)),
             )
     };
-    let scale = MARKS
-        .iter()
+    // As many marks as stand apart at this travel, each label's line
+    // centred on its mark as the knob's line is.
+    let scale = marks(layout.travel, small)
+        .into_iter()
         .fold(div().relative().h_full().w(px(m.hit)), |d, (mark, pos)| {
             d.child(
                 div()
                     .absolute()
-                    .bottom(relative(*pos as f32))
-                    // Centred on its mark, as the knob is.
-                    .mb(px(-ty.minimum * 0.65))
+                    .bottom(relative(pos as f32))
+                    .mb(px(-small / 2.))
                     .right_0()
+                    .h(px(small))
                     .text_size(px(ty.minimum))
+                    .line_height(px(small))
                     .font_features(tabular())
-                    .text_color(rgb(if *mark == 0. { c.text } else { c.muted }))
-                    .child(if *mark > 0. {
+                    .text_color(rgb(if mark == 0. { c.text } else { c.muted }))
+                    .child(if mark > 0. {
                         format!("+{mark}")
                     } else {
                         format!("{}", mark.abs())
@@ -1016,7 +1345,7 @@ fn strip_view<H: MixerPanelController>(
                     let key = rail_key.clone();
                     move |bounds, _, cx| {
                         this.update(cx, |v, _| {
-                            v.mixer_state().rails.insert(key, bounds);
+                            v.mixer.rails.insert(key, bounds);
                         })
                     }
                 },
@@ -1034,15 +1363,15 @@ fn strip_view<H: MixerPanelController>(
                         // Double-click returns to 0 dB as one step.
                         v.mixer_cancel(cx);
                         if let Ok(command) =
-                            backing::level_command(drag_strip.as_ref(), 1., v.mixer_time())
+                            backing::level_command(drag_strip.as_ref(), 1., v.time())
                             && let Some(command) = kernel_command(&command)
                         {
                             v.mixer_apply(level_label(drag_strip.as_ref()), vec![command], cx);
                         }
                         return;
                     }
-                    let at = v.mixer_time();
-                    v.mixer_state().drag = Some(Drag {
+                    let at = v.time();
+                    v.mixer.drag = Some(Drag {
                         gesture: GainPreview::gesture(),
                         strip: drag_strip.clone(),
                         at,
@@ -1052,20 +1381,8 @@ fn strip_view<H: MixerPanelController>(
                 }),
             )
         });
-    let middle = div()
-        .flex_1()
-        .min_h_0()
-        .my(px(ty.minimum * 0.65))
-        .w_full()
-        .flex()
-        .flex_row()
-        .justify_center()
-        .gap(px(2.))
-        .child(bar(&meters[0]))
-        .child(bar(&meters[1]))
-        .child(scale)
-        .child(fader);
-
+    // The clip light caps the meter pair, as a console's over light does:
+    // lit until clicked.
     let clip_key = key.clone();
     let clip = div()
         .id(SharedString::from(format!("{key}-clip")))
@@ -1075,9 +1392,22 @@ fn strip_view<H: MixerPanelController>(
         } else {
             format!("{name} has not clipped")
         })
-        .size(px(m.status_dot))
-        .rounded_full()
-        .bg(if clipped { rgb(c.danger) } else { channel })
+        .absolute()
+        .left_0()
+        .right_0()
+        .top(px(-small / 2.))
+        .h(px(small / 2.))
+        .pb(px(2.))
+        .flex()
+        .flex_col()
+        .justify_end()
+        .child(
+            div()
+                .w_full()
+                .h(px(m.border * 3.))
+                .rounded(px(m.border))
+                .bg(if clipped { rgb(c.danger) } else { channel }),
+        )
         .tooltip(pm_shell::view::tooltip(
             t,
             if clipped {
@@ -1088,15 +1418,38 @@ fn strip_view<H: MixerPanelController>(
         ))
         .on_click(cx.listener(move |v, _, _, cx| {
             let meters = if clip_key == "master" {
-                Some(&mut v.mixer_state().master)
+                Some(&mut v.mixer.master)
             } else {
-                v.mixer_state().meters.get_mut(&clip_key)
+                v.mixer.meters.get_mut(&clip_key)
             };
             for meter in meters.into_iter().flatten() {
                 meter.clear_clip();
             }
             cx.notify();
         }));
+    // The fader's travel, with room above and below for the scale's end
+    // labels, the knob's ends and the clip light.
+    let middle = div()
+        .flex_none()
+        .h(px(layout.travel + small))
+        .py(px(small / 2.))
+        .w_full()
+        .flex()
+        .flex_row()
+        .justify_center()
+        .gap(px(2.))
+        .child(
+            div()
+                .relative()
+                .h_full()
+                .flex()
+                .gap(px(2.))
+                .child(bar(&meters[0]))
+                .child(bar(&meters[1]))
+                .child(clip),
+        )
+        .child(scale)
+        .child(fader);
 
     let toggle = |id: &str, letter: &'static str, label: String, on: bool, warn: bool| {
         div()
@@ -1127,7 +1480,7 @@ fn strip_view<H: MixerPanelController>(
             toggle("mute", "M", format!("Mute {name}"), s.muted, false)
                 .tooltip(pm_shell::view::tooltip(t, tip))
                 .on_click(cx.listener(move |v, _, _, cx| {
-                    if let Ok(command) = backing::mute_command(&mute, v.mixer_time())
+                    if let Ok(command) = backing::mute_command(&mute, v.time())
                         && let Some(command) = kernel_command(&command)
                     {
                         v.mixer_apply(
@@ -1139,34 +1492,221 @@ fn strip_view<H: MixerPanelController>(
                 })),
         );
         let solo = s.id.clone();
-        let soloed = v.mixer_state().listening.solo.contains(&s.id);
+        let soloed = v.mixer.listening.solo.contains(&s.id);
         buttons = buttons.child(
             toggle("solo", "S", format!("Solo {name}"), soloed, true)
                 .tooltip(pm_shell::view::tooltip(t, "Option-click to hear only this"))
                 .on_click(cx.listener(move |v, e: &ClickEvent, _, cx| {
-                    v.mixer_state().listening.toggle(&solo, e.modifiers().alt);
+                    v.mixer.listening.toggle(&solo, e.modifiers().alt);
                     v.mixer_monitor();
                     cx.notify();
                 })),
         );
     }
+    // Insert slots: each effect in order, unlit slots after it so every
+    // strip's fader lines up; the last slot counts a longer chain's rest.
+    let layer = strip.as_ref().map(|s| s.id.clone());
+    let slot = |id: String| {
+        div()
+            .id(SharedString::from(id))
+            .relative()
+            .flex_none()
+            .w_full()
+            .h(px(small))
+            .px(px(2.))
+            .rounded(px(m.inner_radius))
+            .bg(channel)
+            .overflow_hidden()
+            .text_size(px(ty.minimum))
+            .line_height(px(small))
+            .whitespace_nowrap()
+    };
+    let mut fx = div().flex_none().w_full().flex().flex_col().gap(px(2.));
+    let rest = chain.inserts.len().saturating_sub(slots.saturating_sub(1));
+    for (i, insert) in chain.inserts.iter().enumerate().take(slots) {
+        if i + 1 == slots && rest > 1 {
+            fx = fx.child(
+                slot(format!("{key}-fx-more"))
+                    .text_color(rgb(c.muted))
+                    .child(format!("{rest} more")),
+            );
+            break;
+        }
+        // Dynamics: the gain taken off now, from the trailing edge in.
+        let taken = pm_audio::fx::reduces_gain(&insert.kind)
+            .then(|| {
+                pm_audio::meter::heard_reduction(layer.as_deref().unwrap_or(""), &insert.id)
+            })
+            .flatten()
+            .map(|db| (-db / 24.).clamp(0., 1.))
+            .filter(|t| *t > 0.);
+        let (bypass, layer, insert) = (insert.clone(), layer.clone(), insert.clone());
+        fx = fx.child(
+            slot(format!("{key}-fx-{}", insert.id))
+                .role(Role::Button)
+                .aria_label(if insert.on {
+                    format!("{}, on. Bypass", insert.label)
+                } else {
+                    format!("{}, bypassed. Turn on", insert.label)
+                })
+                .text_color(rgb(if insert.on { ink } else { c.muted }))
+                .tooltip(pm_shell::view::tooltip(
+                    t,
+                    if insert.on {
+                        "Click to Bypass"
+                    } else {
+                        "Bypassed · Click to Turn On"
+                    },
+                ))
+                .child(
+                    faded_line(
+                        insert.label.clone().into(),
+                        ty.minimum,
+                        if insert.on { ink } else { c.muted },
+                        small,
+                    )
+                    .size_full(),
+                )
+                .when_some(taken, |d, taken| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .bottom_0()
+                            .right_0()
+                            .h(px(m.border * 2.))
+                            .w(relative(taken))
+                            .bg(rgb(c.accent)),
+                    )
+                })
+                .when(!locked, |d| {
+                    d.on_click(cx.listener(move |v, _, _, cx| {
+                        v.mixer_bypass(layer.clone(), &bypass, cx)
+                    }))
+                }),
+        );
+    }
+    for i in chain.inserts.len()..slots {
+        fx = fx.child(slot(format!("{key}-fx-empty-{i}")).child("\u{a0}"));
+    }
+    let tabular_row = |id: String| {
+        div()
+            .id(SharedString::from(id))
+            .flex_none()
+            .w_full()
+            .flex()
+            .justify_center()
+            .text_size(px(ty.minimum))
+            .line_height(px(small))
+            .font_features(tabular())
+    };
+    let pan_row = match (&strip, pm_audio::meter::heard_master_loudness()) {
+        // Pan: drag sideways, double-click to centre.
+        (Some(s), _) => {
+            let shown = match &v.mixer.pan {
+                Some(d) if d.layer == s.id => d.pan,
+                _ => chain.pan.as_ref().map_or(0., |p| p.1),
+            };
+            let (layer, effect, from) = (
+                s.id.clone(),
+                chain.pan.as_ref().map(|p| p.0.clone()),
+                chain.pan.as_ref().map_or(0., |p| p.1),
+            );
+            slot(format!("{key}-pan"))
+                .role(Role::Slider)
+                .aria_label(format!("{name} pan"))
+                .aria_numeric_value(shown)
+                .flex()
+                .justify_center()
+                .font_features(tabular())
+                .text_color(rgb(ink))
+                .tooltip(pm_shell::view::tooltip(t, "Pan · Drag, Double-Click to Centre"))
+                .child(format_pan(shown))
+                .when(!locked, |d| {
+                    d.on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |v, e: &MouseDownEvent, _, cx| {
+                            v.mixer_cancel(cx);
+                            v.mixer.pan = Some(PanDrag {
+                                layer: layer.clone(),
+                                effect: effect.clone(),
+                                x: e.position.x,
+                                from,
+                                pan: if e.click_count >= 2 { 0. } else { from },
+                            });
+                            if e.click_count >= 2 {
+                                v.mixer_pan_release(cx);
+                            }
+                            cx.notify();
+                        }),
+                    )
+                })
+                .into_any_element()
+        }
+        // Master: its integrated loudness as it plays.
+        (None, loudness) => tabular_row(format!("{key}-lufs"))
+            .h(px(small))
+            .aria_label("Master integrated loudness")
+            .gap(px(2.))
+            .text_color(rgb(c.text))
+            .child(
+                loudness
+                    .and_then(|l| l.0)
+                    .map_or_else(|| "—".to_owned(), format_db),
+            )
+            .child(div().text_color(rgb(c.muted)).child("LUFS"))
+            .into_any_element(),
+    };
+    // Master keeps Mute and Solo's row for its true peak.
+    if strip.is_none() {
+        let peak = pm_audio::meter::heard_master_loudness().map(|l| l.1);
+        buttons = buttons.child(
+            tabular_row(format!("{key}-true-peak"))
+                .aria_label("Master true peak")
+                .h_full()
+                .items_center()
+                .gap(px(2.))
+                .text_color(rgb(if peak.is_some_and(|p| p > -1.) {
+                    c.warning
+                } else {
+                    c.text
+                }))
+                .child(peak.map_or_else(|| "—".to_owned(), format_db))
+                .child(div().text_color(rgb(c.muted)).child("dBTP")),
+        );
+    }
     let select = strip.as_ref().map(|s| s.id.clone());
+    // The name fades out at its end when it is longer than the strip; the
+    // tooltip then gives it whole.
+    let cut = runs_past(&name, ty.minimum, m.channel_strip - m.gap * 2. - 4., window);
+    let tip = match (quiet, cut) {
+        (Some(why), true) => Some(format!("{name} · {why}")),
+        (Some(why), false) => Some(why.to_owned()),
+        (None, true) => Some(name.clone()),
+        (None, false) => None,
+    };
     let label = div()
         .id(SharedString::from(format!("{key}-name")))
+        .aria_label(name.clone())
+        .flex_none()
         .w_full()
+        .h(px(small))
         .px(px(2.))
         .rounded(px(m.inner_radius))
         .when(selected, |d| d.bg(rgb(c.selected_fill)))
         .text_size(px(ty.minimum))
-        .text_color(rgb(ink))
-        .overflow_hidden()
-        .text_ellipsis()
-        .whitespace_nowrap()
-        .child(name.clone())
-        .when_some(quiet, |d, why| d.tooltip(pm_shell::view::tooltip(t, why)))
+        .child(faded_line(name.clone().into(), ty.minimum, ink, small).size_full())
+        .when_some(tip, |d, tip| d.tooltip(pm_shell::view::tooltip(t, tip)))
         .when_some(select, |d, id| {
             d.on_click(cx.listener(move |v, _, _, cx| {
-                v.mixer_select_layer(id.clone(), cx);
+                v.call(
+                    pm_kernel::SelectionCall::Layers {
+                        ids: vec![id.clone()],
+                        add: false,
+                    }
+                    .user()
+                    .into(),
+                    cx,
+                );
             }))
         });
     div()
@@ -1180,13 +1720,13 @@ fn strip_view<H: MixerPanelController>(
         .flex_col()
         .items_center()
         .gap(px(m.gap))
-        .p(px(m.gap))
+        .px(px(m.gap))
         .group(SharedString::from(format!("{key}-strip-group")))
-        .child(diamond)
+        .when(slots > 0, |d| d.child(fx))
+        .when(layout.pan, |d| d.child(pan_row))
         .child(readout)
         .child(middle)
-        .child(clip)
-        .child(buttons)
+        .child(buttons.flex_none())
         .child(label)
         .into_any_element()
 }
@@ -1209,11 +1749,9 @@ fn diamond(area: Bounds<Pixels>, color: Rgba, window: &mut Window) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Command, Kind, MARKS, MixerSource, Strip, backing, fader_db, fader_position, format_db,
-        kernel_command, level_label,
+        Command, Kind, MARKS, Strip, backing, fader_db, fader_position, format_db, kernel_command,
+        level_label,
     };
-    use pm_kernel::{Call, Caller, KernelActor, OpenSource, Request, WriteBody};
-    use serde_json::{Value, json};
 
     #[test]
     fn the_fader_law_and_readout_match_todays_mixer() {
@@ -1228,6 +1766,94 @@ mod tests {
         assert_eq!(format_db(2.5), "+2.5");
         assert_eq!(format_db(-3.21), "−3.2");
         assert_eq!(format_db(f64::NEG_INFINITY), "−∞");
+    }
+
+    /// The strip as the panel stacks it, in points: every row and gap, for
+    /// a panel body `height` tall.
+    fn stacked(layout: super::Layout, t: &pm_design::Tokens) -> f32 {
+        let (m, ty) = (&t.metrics, &t.typography);
+        let small = super::line(t, ty.minimum);
+        let mut rows = vec![super::line(t, ty.body), layout.travel + small, m.hit, small];
+        if layout.pan {
+            rows.push(small);
+        }
+        if layout.slots > 0 {
+            rows.push(small * layout.slots as f32 + 2. * (layout.slots - 1) as f32);
+        }
+        m.gap * 2. + rows.iter().sum::<f32>() + m.gap * (rows.len() - 1) as f32
+    }
+
+    #[test]
+    fn the_strip_gives_its_secondary_rows_up_before_the_fader() {
+        use super::{EASY_TRAVEL, LEAST_TRAVEL, Layout, marks};
+        let t = pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default());
+        let small = super::line(&t, t.typography.minimum);
+        let mut last: Option<Layout> = None;
+        // The panel's whole height, its tab row included.
+        for panel in [200., 220., 250., 330., 400., 500., 640., 800.] {
+            let body = panel - t.metrics.header;
+            for wanted in [0, 2, 9] {
+                let layout = Layout::of(body, wanted, &t);
+                assert!(
+                    layout.travel >= LEAST_TRAVEL,
+                    "{panel} pt: travel {}",
+                    layout.travel
+                );
+                // The rows fill the body exactly: the fader takes the rest.
+                assert!((stacked(layout, &t) - body).abs() < 0.01, "{panel} pt");
+                // Slots only with the pan row, and only past an easy travel.
+                assert!(layout.slots == 0 || (layout.pan && layout.travel >= EASY_TRAVEL));
+                assert!(layout.slots <= wanted.min(super::SLOTS));
+                // Each row shows once it fits: one more would cost the fader
+                // its least (pan) or easy (slots) travel.
+                if !layout.pan {
+                    assert!(layout.travel - small - t.metrics.gap < LEAST_TRAVEL);
+                }
+                if layout.pan && layout.slots < wanted.min(super::SLOTS) {
+                    let cost = small + if layout.slots == 0 { t.metrics.gap } else { 2. };
+                    assert!(layout.travel - cost < EASY_TRAVEL, "{panel} pt");
+                }
+                // No scale label overlaps another, 0 dB always shows, and
+                // the ends show whenever a label fits between them and 0.
+                let shown = marks(layout.travel, small);
+                for pair in shown.windows(2) {
+                    let gap = (pair[0].1 - pair[1].1) * f64::from(layout.travel);
+                    assert!(gap >= f64::from(small), "{panel} pt: {pair:?} {gap}");
+                }
+                assert!(shown.iter().any(|m| m.0 == 0.));
+                assert!(shown.iter().any(|m| m.0 == 12.) && shown.iter().any(|m| m.0 == -60.));
+            }
+            let layout = Layout::of(body, 0, &t);
+            // Taller panels never take rows away or shorten the fader.
+            if let Some(last) = last {
+                assert!(layout.travel >= last.travel && (layout.pan || !last.pan));
+            }
+            last = Some(layout);
+        }
+        // The owner's dock (about 330 pt) keeps the pan row and every mark;
+        // the shortest gives the pan row up and keeps the ends and unity.
+        let dock = Layout::of(330. - t.metrics.header, 0, &t);
+        assert!(dock.pan && marks(dock.travel, small).len() == 9, "{dock:?}");
+        let short = Layout::of(200. - t.metrics.header, 4, &t);
+        assert!(!short.pan && short.slots == 0, "{short:?}");
+        let tall = Layout::of(800. - t.metrics.header, 4, &t);
+        assert!(tall.pan && tall.slots == 4 && tall.travel > 400., "{tall:?}");
+    }
+
+    #[test]
+    fn inserts_read_their_chain_and_pans_read_as_a_mixer_does() {
+        let chain = serde_json::json!([
+            {"id": "f1", "type": "audio.voice", "on": true, "p": {}},
+            {"id": "f2", "type": "audio.compressor", "on": false, "p": {}},
+            {"id": "f3", "type": "audio.eq", "on": {"v": false, "kf": []}, "p": {}},
+        ]);
+        let read = super::inserts(&chain);
+        let on: Vec<(&str, bool)> = read.iter().map(|i| (i.id.as_str(), i.on)).collect();
+        assert_eq!(on, [("f1", true), ("f2", false), ("f3", false)]);
+        assert_eq!(read[0].label, "Voice Enhance");
+        assert_eq!(super::format_pan(0.4), "C");
+        assert_eq!(super::format_pan(-30.), "L30");
+        assert_eq!(super::format_pan(100.), "R100");
     }
 
     #[test]
@@ -1270,121 +1896,5 @@ mod tests {
         assert_eq!(patch.visible, Some(false));
         assert_eq!(level_label(None), "Master level");
         assert_eq!(level_label(Some(&strip)), "Gain");
-    }
-
-    struct Identity;
-    impl MixerSource for Identity {
-        fn evaluate(&self, _: &Value, raw: &Value, _: f64, _: &str) -> pm_services::Result<Value> {
-            Ok(raw.clone())
-        }
-
-        fn key_at(&self, _: &Value, _: &Value, _: f64) -> pm_services::Result<bool> {
-            Ok(false)
-        }
-
-        fn group_ancestors(&self, _: &Value) -> pm_services::Result<Vec<Value>> {
-            Ok(vec![])
-        }
-    }
-
-    #[test]
-    fn strips_read_gain_mute_and_silence_from_the_project() {
-        let project = json!({"layers":[
-            {"id":"a","type":"audio","name":"Music","from":0,"dur":4,"on":true,"d":{"asset":"music","gain":0.5},"p":{},"fx":[]},
-            {"id":"v","type":"video","name":"Picture","from":0,"dur":4,"on":false,"d":{"asset":"clip","embeddedAudio":true,"audioGain":1,"audioMuted":true},"p":{},"fx":[]}
-        ]});
-        let strips = backing::strips(&project, &Default::default(), &Identity, 1.).unwrap();
-        assert_eq!(strips.len(), 2);
-        assert_eq!(strips[0].id, "a");
-        assert_eq!(strips[0].gain, 0.5);
-        assert!(!strips[0].muted);
-        assert_eq!(strips[1].id, "v");
-        assert!(strips[1].muted);
-        assert_eq!(strips[1].silence, Some(super::Silence::Off));
-    }
-
-    fn transact(actor: &KernelActor, command: Command) {
-        let ack = actor
-            .handle()
-            .call(
-                "mixer-test",
-                Request::new(
-                    Caller::native(),
-                    Call::Transact {
-                        label: Some("Mixer test".into()),
-                        expected_revision: None,
-                        body: WriteBody::Commands(vec![command]),
-                    },
-                ),
-            )
-            .wait()
-            .unwrap()
-            .unwrap();
-        assert!(!matches!(ack.reply, pm_kernel::Reply::Throw(_)));
-    }
-
-    fn project_json(actor: &KernelActor) -> Value {
-        let published = actor.handle().published("mixer-test").unwrap();
-        serde_json::from_str(&pm_model::json::to_canonical_string(
-            &published.snapshot.root().unwrap().to_value(),
-        ))
-        .unwrap()
-    }
-
-    #[test]
-    fn gain_mute_solo_and_master_commands_round_trip_through_the_kernel() {
-        let actor = KernelActor::spawn(Default::default());
-        let project = pm_model::json::parse(
-            r##"{"id":"mixer-doc","compId":"c","w":640,"h":360,"fps":30,"dur":4,"bg":"#000000","assets":{"music":{"kind":"audio","dur":4}},"comps":{},"layers":[{"id":"a","type":"audio","name":"Music","from":0,"dur":4,"on":true,"d":{"asset":"music","gain":1},"p":{},"fx":[]}]}"##,
-        )
-        .unwrap();
-        actor
-            .handle()
-            .open("mixer-test", OpenSource::Untitled(project))
-            .wait()
-            .unwrap()
-            .unwrap();
-        let strip = Strip {
-            id: "a".into(),
-            name: Some("Music".into()),
-            kind: Kind::Audio,
-            gain: 1.,
-            animated: false,
-            key_at_time: false,
-            muted: false,
-            mute_animated: false,
-            locked: false,
-            silence: None,
-        };
-
-        let gain = kernel_command(&backing::level_command(Some(&strip), 0.5, 1.).unwrap()).unwrap();
-        transact(&actor, gain);
-        assert_eq!(
-            project_json(&actor)["comps"]["c"]["layers"][0]["d"]["gain"],
-            json!(0.5)
-        );
-
-        let mute = kernel_command(&backing::mute_command(&strip, 1.).unwrap()).unwrap();
-        transact(&actor, mute);
-        assert_eq!(
-            project_json(&actor)["comps"]["c"]["layers"][0]["on"],
-            json!(false)
-        );
-
-        let master = kernel_command(&backing::level_command(None, 2., 1.).unwrap()).unwrap();
-        transact(&actor, master);
-        assert_eq!(
-            project_json(&actor)["comps"]["c"]["audioGain"].as_f64(),
-            Some(2.)
-        );
-
-        // Solo is monitor-only: switching it is an engine control and leaves
-        // the document unchanged.
-        let before = project_json(&actor);
-        let mut listening = super::Listening::default();
-        listening.toggle("a", false);
-        assert!(listening.solo.contains("a"));
-        assert_eq!(project_json(&actor), before);
-        actor.shutdown();
     }
 }

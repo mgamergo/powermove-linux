@@ -1,156 +1,20 @@
 //! Host tests: real GPUI input events through the real v4 host, V8 panels and
 //! kernel. AppKit slots are absent in the test window; every other path is live.
-use crate::v4_view::{Natives, SurfaceView};
+include!("v4_test_host.rs");
 use gpui::{
-    AppContext, Bounds, Context, Entity, InteractiveElement as _, IntoElement, Modifiers,
+    Bounds, Context, InteractiveElement as _, IntoElement, Modifiers,
     MouseButton, MouseDownEvent, MouseUpEvent, ParentElement, PinchEvent, Pixels, Render,
     ScrollDelta, ScrollWheelEvent, StatefulInteractiveElement as _, StyleRefinement, Styled,
-    TestAppContext, VisualTestContext, Window, div, point, px, size,
+    Window, div, point,
 };
-use pm_builtins::{Builtins, Publication};
-use pm_kernel::{KernelActor, KernelConfig, KernelHandle, OpenSource};
 use pm_surface::{Commit, Op, Surface, kit::Component};
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration, time::Instant};
 
-pub(crate) const PROJECT: &str = "host";
-pub(crate) fn project_json(layers: usize) -> String {
-    let rows = (0..layers)
-        .map(|i| {
-            format!(
-                r##"{{"id":"l{i}","type":"shape","name":"Layer {i}","solo":{solo},"from":{from},"dur":2,"on":true,"p":{{"opacity":{{"v":100,"kf":[]}},"x":{{"v":10,"kf":[]}},"y":{{"v":20,"kf":[]}},"sx":{{"v":100,"kf":[]}},"sy":{{"v":100,"kf":[]}},"r":{{"v":0,"kf":[]}}}},"d":{{"w":100,"h":100}},"fx":[]}}"##,
-                from = i as f64 * 0.5,
-                solo = i == 0
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    format!(
-        r##"{{"id":"integration","name":"Synthetic Film","compId":"c","w":640,"h":360,"fps":30,"dur":10,"bg":"#000000","assets":{{}},"comps":{{}},"layers":[{rows}]}}"##
-    )
-}
-pub(crate) struct Rig {
-    pub kernel: KernelHandle,
-    pub runtime: Arc<Builtins>,
-    _actor: KernelActor,
-}
-/// A test's window outlives the test (GPUI's test app keeps it), and with it
-/// the panel's runtime: its isolates are closed when the test ends, or every
-/// test kept one and the process's heap account filled over the suite.
-impl Drop for Rig {
-    fn drop(&mut self) {
-        self.runtime.close();
-    }
-}
-/// Three adjacent static strips on one lane, with handles: pro-edit material.
-pub(crate) fn strips_json() -> String {
-    let strip = |id: &str, from: f64| {
-        format!(
-            r##"{{"id":"{id}","type":"video","name":"{id}","from":{from},"dur":2,"track":0,"on":true,"d":{{"asset":"source","trim":{{"v":{trim},"kf":[],"expr":null}},"speed":1}},"p":{{}},"fx":[]}}"##,
-            trim = from + 2.
-        )
-    };
-    format!(
-        r##"{{"id":"integration","name":"Strips","compId":"c","w":640,"h":360,"fps":30,"dur":10,"bg":"#000000","assets":{{"source":{{"id":"source","kind":"video","dur":100}}}},"comps":{{}},"layers":[{},{},{}]}}"##,
-        strip("a", 0.),
-        strip("b", 2.),
-        strip("c", 4.)
-    )
-}
-pub(crate) fn rig(panel: &str, layers: usize) -> Rig {
-    rig_project(panel, &project_json(layers))
-}
-pub(crate) fn rig_project(panel: &str, project: &str) -> Rig {
-    rig_source(
-        panel,
-        OpenSource::Untitled(pm_model::json::parse(project).unwrap()),
-    )
-}
-pub(crate) fn rig_source(panel: &str, source: OpenSource) -> Rig {
-    let actor = KernelActor::spawn(KernelConfig::default());
-    let kernel = actor.handle();
-    kernel.open(PROJECT, source).wait().unwrap().unwrap();
-    if let Ok(comp_id) = std::env::var("PM_PANEL_CAPTURE_COMP") {
-        let document = kernel.published(PROJECT).unwrap().snapshot.doc_id;
-        kernel
-            .call(
-                PROJECT,
-                pm_kernel::Request::new(
-                    pm_kernel::Caller::native(),
-                    pm_kernel::Call::OpenComposition { comp_id, document },
-                ),
-            )
-            .wait()
-            .unwrap()
-            .unwrap();
-    }
-    rig_opened(panel, actor)
-}
-pub(crate) fn rig_opened(panel: &str, actor: KernelActor) -> Rig {
-    let kernel = actor.handle();
-    let mut runtime = Builtins::new(kernel.clone(), PROJECT, || {}).unwrap();
-    let ticket = runtime.mount(panel).unwrap();
-    // A mount waits its turn in the process's shared heap account while
-    // other tests' isolates hold it (the whole suite runs in parallel), then
-    // runs: the time in line counts here too.
-    let deadline = Instant::now() + Duration::from_secs(180);
-    loop {
-        if let Some(result) = ticket.try_take() {
-            result.expect("built-in mount");
-            break;
-        }
-        assert!(Instant::now() < deadline, "panel did not mount");
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    Rig {
-        kernel,
-        runtime: Arc::new(runtime),
-        _actor: actor,
-    }
-}
-pub(crate) fn publication(rig: &Rig) -> Publication {
-    rig.runtime
-        .take_publications()
-        .pop()
-        .expect("accepted surface")
-}
-/// Lets real worker threads and the deterministic GPUI queue make progress.
-pub(crate) fn settle(cx: &mut TestAppContext, until: impl Fn(&mut TestAppContext) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        cx.run_until_parked();
-        if until(cx) {
-            return;
-        }
-        assert!(Instant::now() < deadline, "input did not settle");
-        std::thread::sleep(Duration::from_millis(1));
-    }
-}
-pub(crate) fn tokens() -> pm_design::Tokens {
-    pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default())
-}
-pub(crate) fn window(
-    cx: &mut TestAppContext,
-    rig: &Rig,
-    first: Publication,
-    natives: Natives,
-) -> (Entity<SurfaceView>, VisualTestContext) {
-    // Kernel and V8 workers are real threads: their wakeups are expected here.
-    cx.executor().allow_parking();
-    let runtime = rig.runtime.clone();
-    let (view, vcx) = cx.add_window_view(|window, cx| {
-        SurfaceView::new(runtime, first, tokens(), natives, window, cx)
-    });
-    let mut owned = vcx.clone();
-    owned.update(|window, _| window.activate());
-    owned.simulate_resize(size(px(1000.), px(600.)));
-    (view, owned)
-}
 pub(crate) fn bounds(vcx: &mut VisualTestContext, name: &str) -> Bounds<Pixels> {
     vcx.debug_bounds(Box::leak(name.to_owned().into_boxed_str()))
         .unwrap_or_else(|| panic!("{name} was not painted"))
 }
-fn node_ops(id: u64, parent: u64, kind: &str, props: Value, events: &[&str]) -> Vec<Op> {
+pub(crate) fn node_ops(id: u64, parent: u64, kind: &str, props: Value, events: &[&str]) -> Vec<Op> {
     vec![
         Op::Create {
             id,
@@ -183,7 +47,7 @@ fn node_ops(id: u64, parent: u64, kind: &str, props: Value, events: &[&str]) -> 
     ]
 }
 /// Host-only publication: exercises delivery without a panel's JS opinion.
-fn synthetic(_: &Rig, ops: Vec<Op>) -> Publication {
+pub(crate) fn synthetic(_: &Rig, ops: Vec<Op>) -> Publication {
     let mut surface = Surface::default();
     surface
         .apply(Commit {
@@ -317,6 +181,41 @@ fn a_click_survives_a_burst_of_panel_publications(cx: &mut TestAppContext) {
     vcx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
     settle(cx, |cx| !view.read_with(cx, |v, _| v.compiling()));
     assert_eq!(events(&view, &mut vcx), vec![(1, "click".to_owned())]);
+}
+
+/// A drawn canvas that skims (Final Cut's timeline): entering it and moving
+/// over it with no button down say where in it the pointer is, in its own
+/// points, beside `{ u, v }`. Without them every skim read its start.
+#[gpui::test]
+fn a_canvas_hovered_hears_where_the_pointer_is(cx: &mut TestAppContext) {
+    let rig = rig("viewer", 1);
+    let _ = publication(&rig);
+    let ops = node_ops(
+        1,
+        0,
+        "canvas",
+        json!({"id":"strip","ops":[{"t":"rect","x":0,"y":0,"w":10,"h":10,"color":"#fff"}],"style":{"width":400,"height":100}}),
+        &["pointerenter", "pointermove", "pointerleave"],
+    );
+    let (view, mut vcx) = window(cx, &rig, synthetic(&rig, ops), Default::default());
+    vcx.run_until_parked();
+    let b = bounds(&mut vcx, "strip");
+    let at = b.origin + point(px(300.), px(40.));
+    vcx.simulate_mouse_move(at, None, Modifiers::none());
+    vcx.run_until_parked();
+    vcx.simulate_mouse_move(at + point(px(10.), px(0.)), None, Modifiers::none());
+    vcx.run_until_parked();
+    let log: Vec<(String, serde_json::Value)> = view.update(&mut vcx, |v, _| {
+        v.log.drain(..).map(|(_, e, d)| (e, d.value.unwrap_or_default())).collect()
+    });
+    let enter = log.iter().find(|(e, _)| e == "pointerenter").expect("an enter");
+    // The test platform reports the mouse at the window's corner when it
+    // draws; AppKit reports where it is. Either way the enter has a place.
+    assert!(enter.1["x"].is_number() && enter.1["width"].is_number(), "{log:?}");
+    let moved = log.iter().rfind(|(e, _)| e == "pointermove").expect("a hover move");
+    assert_eq!(moved.1["x"].as_f64().map(f64::round), Some(310.), "{log:?}");
+    assert_eq!(moved.1["width"].as_f64().map(f64::round), Some(400.));
+    assert!(moved.1["u"].as_f64().is_some_and(|u| (u - 0.775).abs() < 0.01), "{log:?}");
 }
 
 #[gpui::test]
@@ -929,6 +828,61 @@ fn a_real_control_click_edits_the_document_and_undo_reverts(cx: &mut TestAppCont
         .unwrap()
         .unwrap();
     assert!(visible(&rig.kernel));
+}
+/// Layers / Tracks keeps one control across a switch (w201): the same node,
+/// lease and options (`reconcile` would make a new AppKit control otherwise),
+/// the same layout, and no tree after the click shows the old mode, which put
+/// the native selection back mid-glide.
+#[gpui::test]
+fn the_timeline_mode_switch_keeps_its_control_and_shows_the_choice_at_once(
+    cx: &mut TestAppContext,
+) {
+    let rig = rig("timeline", 2);
+    let first = publication(&rig);
+    let (view, mut vcx) = window(cx, &rig, first, Default::default());
+    vcx.run_until_parked();
+    let key = view.read_with(&vcx, |v, _| v.control_key("timeline:mode"));
+    assert!(key.is_some(), "the mode switch is a kit control");
+    let tracks = view
+        .read_with(&vcx, |v, _| {
+            v.semantic_ids()
+                .into_iter()
+                .find(|id| id.ends_with(":Tracks"))
+        })
+        .expect("the Tracks segment");
+    // The mode each publication's switch shows.
+    let checked = |p: &Publication| {
+        let surface = &p.surface;
+        let switch = surface
+            .nodes()
+            .values()
+            .find(|n| n.props.get("id") == Some(&json!("timeline:mode")))?;
+        switch.children.iter().find_map(|id| {
+            let segment = surface.node(*id)?;
+            (segment.props.get("aria-checked") == Some(&json!(true)))
+                .then(|| segment.props["label"].as_str().unwrap_or("").to_owned())
+        })
+    };
+    view.update(&mut vcx, |v, cx| v.click_semantic(&tracks, cx));
+    let shown = std::cell::RefCell::new(vec![]);
+    settle(cx, |_| {
+        let mut context = vcx.clone();
+        for p in rig.runtime.take_publications() {
+            shown.borrow_mut().extend(checked(&p));
+            view.update(&mut context, |v, cx| v.publish(p, cx));
+        }
+        shown.borrow().last().is_some_and(|m| m == "Tracks")
+    });
+    vcx.run_until_parked();
+    assert!(
+        shown.borrow().iter().all(|m| m == "Tracks"),
+        "a tree after the click showed the old mode: {:?}",
+        shown.borrow()
+    );
+    assert_eq!(
+        view.read_with(&vcx, |v, _| v.control_key("timeline:mode")),
+        key
+    );
 }
 /// Dragging a real Properties number field writes through one kernel gesture.
 #[gpui::test]
@@ -3811,18 +3765,23 @@ fn a_retheme_while_a_tree_compiles_shows_that_tree(cx: &mut TestAppContext) {
     vcx.run_until_parked();
     let b = select("l1");
     let shown = b.surface.revision();
+    let before = view.read_with(&vcx, |v, _| v.shown());
     view.update(&mut vcx, |v, cx| {
         v.publish(b, cx);
-        v.retheme(
-            pm_design::Tokens::new(pm_design::Scheme::Light, Default::default()),
-            cx,
-        );
+        let tokens = pm_design::Tokens::new(pm_design::Scheme::Light, Default::default());
+        // The shell may render repeatedly before the preparation worker
+        // installs this table. Repeating the same retheme must not keep
+        // invalidating its in-flight compilation.
+        for _ in 0..64 {
+            v.retheme(tokens.clone(), cx);
+        }
     });
     let until = Instant::now() + Duration::from_secs(5);
     while Instant::now() < until && view.read_with(&vcx, |v, _| v.compiling()) {
         vcx.run_until_parked();
         std::thread::sleep(Duration::from_millis(2));
     }
+    assert_eq!(view.read_with(&vcx, |v, _| v.shown()), before + 2);
     assert_eq!(
         view.read_with(&vcx, |v, _| v.publication.surface.revision()),
         shown,

@@ -10,12 +10,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The only target the core is built for so far.
-const CORE_TARGET: &str = "aarch64-apple-darwin";
-const ZIG_TARGET: &str = "aarch64-macos";
-/// The macOS the app supports, as Zig names it.
-const ZIG_TRIPLE: &str = "aarch64-macos.13.0";
-
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let vendor = manifest.join("../../vendor/fx");
@@ -34,11 +28,17 @@ fn main() {
     }
 
     let target = env::var("TARGET").unwrap_or_default();
-    if target != CORE_TARGET {
-        return stub(&format!(
-            "the libfx core is only built for {CORE_TARGET}, not {target}"
-        ));
-    }
+    let zig_triple = match target.as_str() {
+        "aarch64-apple-darwin" => "aarch64-macos.13.0",
+        "x86_64-unknown-linux-gnu" => "x86_64-linux-gnu",
+        _ => return stub(&format!("unsupported libfx target {target}")),
+    };
+    let host = env::var("HOST").expect("HOST");
+    let zig_host = match host.as_str() {
+        "aarch64-apple-darwin" => "aarch64-macos",
+        "x86_64-unknown-linux-gnu" => "x86_64-linux",
+        _ => return stub(&format!("no pinned Zig for {host}")),
+    };
     let version = match pinned_version(&vendor.join("toolchain.toml")) {
         Some(version) => version,
         None => panic!("vendor/fx/toolchain.toml has no [zig] version"),
@@ -50,7 +50,7 @@ fn main() {
             None => return stub("neither PM_ZIG_HOME nor HOME is set"),
         },
     };
-    let zig = zig_home.join(format!("zig-{ZIG_TARGET}-{version}/zig"));
+    let zig = zig_home.join(format!("zig-{zig_host}-{version}/zig"));
     // Tracked whether or not it exists, so installing the pinned Zig into
     // the same place after a stub build rebuilds the real core (Sol's item
     // 10); see the missing case below for the folder.
@@ -87,7 +87,8 @@ fn main() {
         .current_dir(&vendor)
         .env("ZIG_GLOBAL_CACHE_DIR", zig_home.join("zig-cache"))
         .args(["build", "capi", "fake-server"])
-        .arg(format!("-Dtarget={ZIG_TRIPLE}"))
+        .arg(format!("-Dtarget={zig_triple}"))
+        .arg(format!("-j{}", env::var("NUM_JOBS").expect("NUM_JOBS")))
         .arg("--cache-dir")
         .arg(out.join("zig-cache"))
         .arg("--prefix")

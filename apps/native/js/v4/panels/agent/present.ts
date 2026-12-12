@@ -5,7 +5,7 @@
  * slash-commands.ts and the conversation's copy).
  */
 import type { Json } from "../../src/protocol";
-import type { Row, Snapshot, ThreadSummary } from "./contract";
+import type { CutKind, ReviewCut, Row, Snapshot, ThreadSummary } from "./contract";
 
 type Obj = Record<string, Json>;
 const obj = (v: unknown): Obj =>
@@ -71,6 +71,7 @@ const FAMILY_RULES: [RegExp, ToolFamily][] = [
   [/^(media_waveform|transcribe_media|generate_captions)$/, "listen"],
   [/^export_captions$/, "panel"],
   [/^check_project$/, "panel"],
+  [/^(run_script|script)$/, "panel"],
   [
     /^(delegate_task|orchestrator_capabilities|task_status|task_cancel|task_send)$/,
     "think",
@@ -136,7 +137,9 @@ const ACTION_RULES: [RegExp, string][] = [
   [/^get_project_state$/, "inspected the project"],
   [/^list_media$/, "inspected project media"],
   [/^replace_media$/, "replaced media"],
-  [/^import_media$/, "imported media"],
+  [/^import_media(_to_timeline)?$/, "imported media"],
+  [/^export_video$/, "exported a video"],
+  [/^export_status$/, "checked an export"],
   [/^manage_media$/, "managed project media"],
   [/^get_panel_layout$/, "checked the panel layout"],
   [/^open_panel$/, "opened a panel"],
@@ -155,6 +158,7 @@ const ACTION_RULES: [RegExp, string][] = [
   [/^generate_captions$/, "captioned speech"],
   [/^export_captions$/, "exported captions"],
   [/^apply_commands$/, "edited the composition"],
+  [/^(run_script|script)$/, "edited the composition"],
   [/^edit_video$/, "edited video clips"],
   [/^rollback_changes$/, "undid agent changes"],
   [/^(web|search|browse|fetch)|url/, "searched the web"],
@@ -164,18 +168,129 @@ const ACTION_RULES: [RegExp, string][] = [
   [/^(image|render|draw|screenshot)/, "generated images"],
   [/^computer/, "operated the computer"],
 ];
+const ACTIVE_RULES: [RegExp, string][] = [
+  [/^delegate_task$/, "Asking subagents"],
+  [/^task_status$/, "Checking on subagents"],
+  [/^task_cancel$/, "Stopping a subagent"],
+  [/^task_send$/, "Redirecting a subagent"],
+  [/^thread_launch$/, "Starting a thread"],
+  [/^thread_send$/, "Messaging a thread"],
+  [/^thread_(watch|unwatch)$/, "Following a thread"],
+  [/^thread_(read|list)$/, "Checking threads"],
+  [/^thread_cancel$/, "Stopping a thread"],
+  [/^get_project_state$/, "Inspecting the project"],
+  [/^list_media$/, "Inspecting project media"],
+  [/^replace_media$/, "Replacing media"],
+  [/^import_media(_to_timeline)?$/, "Importing media"],
+  [/^export_video$/, "Exporting a video"],
+  [/^export_status$/, "Checking an export"],
+  [/^manage_media$/, "Managing project media"],
+  [/^get_panel_layout$/, "Checking the panel layout"],
+  [/^open_panel$/, "Opening a panel"],
+  [/^get_panel_state$/, "Checking panel controls"],
+  [/^interact_panel$/, "Using panel controls"],
+  [/^capture_panel$/, "Capturing a panel"],
+  [/^computer_use_panel$/, "Testing panel controls"],
+  [/^get_workspace_state$/, "Inspecting the workspace"],
+  [/^render_frames$/, "Previewing frames"],
+  [/^probe_media$/, "Probing media"],
+  [/^sample_media_frames$/, "Sampling footage"],
+  [/^media_contact_sheet$/, "Building contact sheets"],
+  [/^media_waveform$/, "Mapping silences"],
+  [/^transcribe_media$/, "Transcribing speech"],
+  [/^check_project$/, "Checking the project"],
+  [/^generate_captions$/, "Captioning speech"],
+  [/^export_captions$/, "Exporting captions"],
+  [/^(apply_commands|run_script|script)$/, "Editing the composition"],
+  [/^edit_video$/, "Editing video clips"],
+  [/^rollback_changes$/, "Undoing agent changes"],
+  [/^(web|search|browse|fetch)|url/, "Searching the web"],
+  [/^(bash|command|shell|terminal|exec|run|process)/, "Running a command"],
+  [/^(edit|write|create|patch|file|apply|delete|move)/, "Editing files"],
+  [/^(read|grep|glob|ls|list|find|view)/, "Reading files"],
+  [/^(image|render|draw|screenshot)/, "Generating images"],
+  [/^computer/, "Operating the computer"],
+];
+function activeAction(toolName?: unknown): string {
+  const name = short(toolName);
+  if (!name) return "Working";
+  for (const [pattern, action] of ACTIVE_RULES)
+    if (pattern.test(name)) return action;
+  return `Using ${name.replace(/[_-]+/g, " ")}`;
+}
+const isScriptTool = (toolName: unknown) =>
+  /^(run_script|script)$/.test(short(toolName));
+/** True when a string looks like raw JS/TS source rather than a human label. */
+export function looksLikeScript(text: string): boolean {
+  const s = text.trim();
+  if (!s) return false;
+  return (
+    /^(const|let|var|await|return|async|function|for|if|try)\b/.test(s) ||
+    /\bpm\.[a-z]/i.test(s) ||
+    s.includes("=>") ||
+    s.includes("⏎") ||
+    (s.includes(";") && s.includes("("))
+  );
+}
+function cleanUndoLabel(undo: string): string {
+  return undo
+    .replace(/^One Undo step:\s*/i, "")
+    .replace(/^Agent\s*·\s*/i, "")
+    .replace(/\.$/, "")
+    .trim();
+}
+/** Indices of non-task tool errors that recovered via a later succeeding non-task tool in the same sequence. */
+function recoveredToolIndices(steps: Obj[]): Set<number> {
+  let lastSuccess = -1;
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const v = steps[i]!;
+    if (v.kind === "tool" && !v.task && v.status !== "error" && v.status !== "running") {
+      lastSuccess = i;
+      break;
+    }
+  }
+  const recovered = new Set<number>();
+  for (let i = 0; i < steps.length; i++) {
+    const v = steps[i]!;
+    if (v.kind === "tool" && !v.task && v.status === "error" && i < lastSuccess) {
+      recovered.add(i);
+    }
+  }
+  return recovered;
+}
+/** Tools named exactly, as a person says what they did (Aero's ops run as
+ * these names, so its rows read the same as MCP's). They outrank the
+ * family words ("read 1 file") a prefix like read_ or list_ would give. */
+const NAMED: Record<string, string> = {
+  render_effect_lab: "previewed an effect",
+  get_timeline: "read the timeline",
+  get_3d_scene: "read the 3D scene",
+  list_effects: "listed effects",
+  list_extensions: "listed extensions",
+  check_extension: "checked an extension",
+  publish_extensions: "published extensions",
+  fork_builtin_extension: "forked a built-in extension",
+  stage_fork_rebase: "rebased an extension",
+  read_docs: "read the docs",
+  read_extension_files: "read extension files",
+  edit_extension_files: "edited extension files",
+  update_plan: "updated the plan",
+  undo_extension_change: "undid an extension change",
+  edit_layer_strips: "edited timeline strips",
+  edit_3d: "edited the 3D scene",
+  select_layers: "selected layers",
+  update_svg_from_file: "updated an SVG layer",
+  run_command: "ran a menu command",
+  panel_begin: "started a panel",
+  panel_build: "built a panel",
+};
 export function toolAction(toolName?: unknown): string {
   const name = short(toolName);
   if (!name) return "used a tool";
+  if (Object.hasOwn(NAMED, name)) return NAMED[name];
   for (const [pattern, action] of ACTION_RULES)
     if (pattern.test(name)) return action;
   return `used ${name.replace(/[_-]+/g, " ")}`;
-}
-export function joinActions(actions: string[]): string {
-  if (actions.length === 0) return "used a tool";
-  if (actions.length === 1) return actions[0]!;
-  if (actions.length === 2) return `${actions[0]} and ${actions[1]}`;
-  return `${actions.slice(0, -1).join(", ")}, and ${actions.at(-1)}`;
 }
 const THREAD_LABELS: Record<string, string> = {
   thread_launch: "Started a thread",
@@ -198,6 +313,130 @@ export function thoughtLead(text: string): string {
 }
 const basename = (path: string) =>
   path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
+const capital = (text: string) => text.replace(/^./, (c) => c.toUpperCase());
+
+/** What a harness's own tool label says, while it runs and once it's done. */
+const VERBS: Record<string, [string, string]> = {
+  run: ["Running", "Ran"],
+  edit: ["Editing", "Edited"],
+  "edit notebook": ["Editing", "Edited"],
+  write: ["Writing", "Wrote"],
+  read: ["Reading", "Read"],
+  search: ["Searching", "Searched"],
+  "search web": ["Searching the web for", "Searched the web for"],
+  list: ["Listing", "Listed"],
+  fetch: ["Fetching", "Fetched"],
+  plan: ["Updating the plan", "Updated the plan"],
+  "view image": ["Viewing", "Viewed"],
+  wait: ["Waiting", "Waited"],
+};
+/** Tools whose generic label ("Get project state") reads better as what
+ * they did ("Inspected the project") once they're done. */
+const DOINGS = new Set<ToolFamily>([
+  "panel", "watch", "listen", "think", "image", "computer", "tool",
+]);
+/** A row's verb: the harness's label, in the tense of where the tool is. */
+export function toolVerb(step: Obj): string {
+  // What the call came to (a model is needed, a transcription runs on)
+  // outranks what the tool would have done.
+  if (step.outcome === "pending" || step.outcome === "needs-model")
+    return settledLabel(step);
+  const running = step.status === "running";
+  const label = str(step.label).trim();
+  const known = VERBS[label.toLowerCase()];
+  if (known) return known[running ? 0 : 1];
+  const name = short(step.toolName);
+  const generic = !label || label.toLowerCase() === name.replace(/[_-]+/g, " ");
+  if (
+    !running &&
+    generic &&
+    (DOINGS.has(toolFamily(step.toolName)) || Object.hasOwn(NAMED, name)) &&
+    !THREAD_LABELS[name]
+  )
+    return capital(toolAction(step.toolName));
+  return settledLabel(step);
+}
+const searchesWeb = (toolName: unknown) =>
+  /^(web|browse|fetch|search$)|url/.test(short(toolName));
+/**
+ * What a run of tools did, counted as a person would say it: "Ran 3
+ * commands · edited 2 files · searched the web · 1 failed". Powermove's own
+ * tools keep their specific words ("inspected the project").
+ */
+export function workSummary(steps: Obj[], failures = true): string {
+  const counts = new Map<string, number>();
+  const files = new Set<string>();
+  const layers = new Set<string>();
+  const recovered = recoveredToolIndices(steps);
+  let failed = 0;
+  for (let i = 0; i < steps.length; i++) {
+    const v = steps[i]!;
+    if (v.kind !== "tool") continue;
+    if (v.status === "error" && !recovered.has(i)) failed++;
+    const family = toolFamily(v.toolName);
+    const composition = COMPOSITION_EDITS.test(short(v.toolName));
+    const key = composition
+      ? "composition"
+      : Object.hasOwn(NAMED, short(v.toolName))
+        ? toolAction(v.toolName)
+      : family === "run" || family === "read" || family === "edit"
+        ? family
+        : family === "search"
+          ? searchesWeb(v.toolName) ? "web" : "search"
+          : v.outcome === "pending"
+            ? "started a transcription"
+            : v.outcome === "needs-model"
+              ? "needs a transcription model"
+              : toolAction(v.toolName);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+    if (family === "edit" && !composition && key === "edit" && v.status !== "error")
+      for (const f of str(v.detail).split(/,\s*/))
+        if (f.trim()) files.add(basename(f.trim()));
+    if (composition && v.status !== "error")
+      for (const id of editedLayers(v.output)) layers.add(id);
+  }
+  const parts = [...counts].map(([key, n]) => {
+    const many = (one: string, other: string) => (n === 1 ? one : other);
+    switch (key) {
+      case "run":
+        return many("ran 1 command", `ran ${n} commands`);
+      case "read":
+        return many("read 1 file", `read ${n} files`);
+      case "edit": {
+        const f = files.size || n;
+        return f === 1 ? "edited 1 file" : `edited ${f} files`;
+      }
+      case "composition":
+        return layers.size === 0
+          ? "edited the composition"
+          : layers.size === 1
+            ? "edited 1 layer"
+            : `edited ${layers.size} layers`;
+      case "web":
+        return many("searched the web", `searched the web ${n} times`);
+      case "search":
+        return many("searched once", `searched ${n} times`);
+      default:
+        return key;
+    }
+  });
+  if (failed && failures) parts.push(`${failed} didn’t finish`);
+  return capital(parts.join(" · "));
+}
+
+/** Powermove's edits of the composition, worded as layers, not files. */
+const COMPOSITION_EDITS = /^(apply_commands|edit_layer_strips|edit_3d)$/;
+/** The layers an edit's reply names as changed or new. */
+function editedLayers(output: unknown): string[] {
+  try {
+    const reply = JSON.parse(str(output)) as Obj;
+    return [reply.changedLayerIds, reply.newIds]
+      .flatMap((ids) => (Array.isArray(ids) ? ids : []))
+      .filter((id): id is string => typeof id === "string");
+  } catch {
+    return [];
+  }
+}
 
 /** A tool's own words once it settles (a transcription still pending…). */
 function settledLabel(step: Obj): string {
@@ -224,20 +463,128 @@ export interface ToolDetail {
   output: string;
   family: ToolFamily;
   span: string;
+  /** The row's verb ("Ran", "Edited") and what it acted on, on one line. */
+  verb: string;
+  target: string;
+  /** The whole call (a long command), when the line says less. */
+  call: string;
+  exitCode?: number;
   task?: Obj;
   progress?: string;
+  /** A transcription tool found no speech model: offer Settings › Transcription. */
+  needsModel?: boolean;
+  /** True when a later call in the same group succeeded after this error. */
+  recovered?: boolean;
+  /** A failed script in plain words; its whole reply stays in `output`. */
+  failure?: ScriptFailure;
+  /** Inner Powermove operations from a succeeding `run_script`; raw reply stays in `output`. */
+  trace?: ScriptTrace;
+}
+/** What a failed `run_script` came to: the error, and the call that failed
+ * (its label, op and argument shape) when a call failed. */
+export interface ScriptFailure {
+  error: string;
+  /** "Line 3", when the error names the script's line. */
+  line: string;
+  call: string;
+  op: string;
+  args: string;
+  calls: number;
+}
+export interface ScriptTraceStep {
+  label: string;
+  op: string;
+  durationMs?: number;
+  ok: boolean;
+}
+export interface ScriptTrace {
+  steps: ScriptTraceStep[];
+  undo: string;
+  changed: boolean;
+}
+/** A tool's reply as an object: the JSON itself, an MCP content list, or
+ * JSON after a harness's prefix ("Error: {…}"). */
+function replyObject(output: string): Obj | undefined {
+  const text = output.trim();
+  const parse = (s: string): unknown => {
+    try {
+      return JSON.parse(s);
+    } catch {
+      return undefined;
+    }
+  };
+  let value = parse(text);
+  if (value === undefined && text.indexOf("{") > 0) value = parse(text.slice(text.indexOf("{")));
+  if (Array.isArray(value)) {
+    const part = value.find((p) => obj(p).type === "text");
+    value = part ? parse(str(obj(part).text)) : undefined;
+  }
+  return value && typeof value === "object" && !Array.isArray(value) ? (value as Obj) : undefined;
+}
+/** A failed script's reply (`{ok:false, error, failedCall, trace}`), in
+ * words a person reads; any other output is not one. */
+export function scriptFailure(output: string): ScriptFailure | undefined {
+  const reply = replyObject(output);
+  if (!reply || reply.ok !== false || !Array.isArray(reply.trace) || !str(reply.error)) return undefined;
+  const failed = reply.failedCall ? obj(reply.failedCall) : undefined;
+  const whole = str(reply.error).trim();
+  const line = /^Line (\d+):/.exec(whole)?.[1];
+  // The call's own message; else the error without its "Line n:" and
+  // "Call #n (op, args …):" prefixes, which the rows below say.
+  const error =
+    str(failed?.error).trim() ||
+    whole
+      .replace(/^Line \d+:\s*/, "")
+      .replace(/^(?:Uncaught\s+)?(?:Error:\s*)?/, "")
+      .replace(/^Call #\d+ \([^,]+, args [\s\S]*?\):\s*/, "");
+  const shape = failed?.argsShape;
+  return {
+    error,
+    line: line ? `Line ${line}` : "",
+    call: str(failed?.label),
+    op: str(failed?.op) || str(failed?.tool),
+    args: shape === undefined || shape === null ? "" : JSON.stringify(shape),
+    calls: reply.trace.length,
+  };
+}
+/** A succeeding script's structured reply (`{ok:true, trace:[...], undo?}`). */
+export function scriptTrace(output: string): ScriptTrace | undefined {
+  const reply = replyObject(output);
+  if (!reply || reply.ok !== true || !Array.isArray(reply.trace)) return undefined;
+  const steps: ScriptTraceStep[] = [];
+  for (const item of reply.trace) {
+    const entry = obj(item);
+    const op = str(entry.op) || str(entry.tool);
+    const label = str(entry.label) || op.replace(/[_-]+/g, " ");
+    if (!label) continue;
+    const durationMs = num(entry.durationMs);
+    steps.push({
+      label,
+      op,
+      ...(durationMs !== undefined ? { durationMs } : {}),
+      ok: entry.ok !== false,
+    });
+  }
+  const undo = cleanUndoLabel(str(reply.undo));
+  if (!steps.length && !undo) return undefined;
+  return {
+    steps,
+    undo,
+    changed: reply.changed === true,
+  };
 }
 export interface ToolsRow {
   kind: "tools";
   key: string;
   label: string;
+  /** Active present-tense verb while running; editorial outcome when settled. */
+  title: string;
   summary: string;
   status: Status;
   failedCount: number;
   toolCount: number;
   meta: string;
   details: ToolDetail[];
-  files: string[];
   tooltip?: string;
 }
 export type Activity =
@@ -253,18 +600,12 @@ interface Step {
 function groupedToolRow(work: Step[]): ToolsRow {
   const steps = work.filter((s) => s.v.kind === "tool");
   const thoughts = work.filter((s) => s.v.kind === "thought");
-  const actions = [
-    ...new Set(
-      steps.map((s) =>
-        s.v.outcome === "pending"
-          ? "started a transcription"
-          : s.v.outcome === "needs-model"
-            ? "asked for a transcription model"
-            : toolAction(s.v.toolName),
-      ),
-    ),
-  ];
-  const failedCount = steps.filter((s) => s.v.status === "error").length;
+  const recoveredIdx = recoveredToolIndices(steps.map((s) => s.v));
+  const recoveredSteps = new Set<Step>();
+  for (const idx of recoveredIdx) recoveredSteps.add(steps[idx]!);
+  const failedCount = steps.filter(
+    (s) => s.v.status === "error" && !recoveredSteps.has(s),
+  ).length;
   const settled = steps.filter((s) => s.v.status !== "running").length;
   const thinking = thoughts.some((s) => s.v.live === true);
   const status: Status =
@@ -301,15 +642,21 @@ function groupedToolRow(work: Step[]): ToolsRow {
       : span
         ? `Thought for ${span}`
         : "Thought";
-  const summary = steps.length
-    ? joinActions(actions).replace(/^./, (c) => c.toUpperCase())
-    : label;
+  const summary = steps.length ? workSummary(steps.map((s) => s.v), false) : label;
   const meta =
     status === "running"
       ? ""
-      : [status === "partial" ? `${failedCount} failed` : "", span]
+      : [
+          status === "error"
+            ? "Didn’t finish"
+            : status === "partial"
+              ? `${failedCount} didn’t finish`
+              : "",
+          span,
+        ]
           .filter(Boolean)
           .join(" · ");
+  const scriptIntents: string[] = [];
   const details: ToolDetail[] = work
     .map((s): ToolDetail => {
       const v = s.v;
@@ -330,83 +677,151 @@ function groupedToolRow(work: Step[]): ToolsRow {
           output: str(v.label),
           family: "think",
           span: "",
+          verb: live ? "Thinking" : each ? `Thought for ${each}` : "Thought",
+          target: thoughtLead(str(v.label)),
+          call: "",
         };
       }
       const name = short(v.toolName);
       const thread = obj(v.thread);
       const task = v.task ? obj(v.task) : undefined;
+      const rawOutput = task?.status === "cancelled" ? "" : str(v.output);
+      const failure = v.status === "error" ? scriptFailure(rawOutput) : undefined;
+      const trace = v.status !== "error" ? scriptTrace(rawOutput) : undefined;
+      const rawDetail =
+        str(v.detail) && str(v.detail) !== str(v.toolName) ? str(v.detail) : "";
+      const script = isScriptTool(v.toolName);
+      let rowLabel = THREAD_LABELS[name] ?? settledLabel(v);
+      let rowVerb = THREAD_LABELS[name] ?? toolVerb(v);
+      let rowDetail = str(thread.title) || str(v.subjectName) || rawDetail;
+      let rowTarget =
+        str(thread.title) ||
+        str(v.subjectName) ||
+        (rawDetail ? rawDetail.replace(/\s+/g, " ") : "");
+      let rowCall = rawDetail;
+      if (script) {
+        const cleanDetail = looksLikeScript(rawDetail) ? "" : rawDetail;
+        const generic = /^(run script|script|edited the composition)$/i.test(
+          rowVerb.trim(),
+        );
+        const intent =
+          cleanDetail ||
+          (trace?.undo && !/^run script$/i.test(trace.undo) ? trace.undo : "");
+        if (generic && intent) {
+          rowVerb = intent;
+          rowLabel = intent;
+          scriptIntents.push(intent);
+        } else if (generic && trace?.steps.length) {
+          rowVerb = trace.steps[0]!.label;
+          rowLabel = rowVerb;
+        } else if (generic) {
+          rowVerb =
+            v.status === "running"
+              ? "Editing the composition"
+              : "Edited the composition";
+          rowLabel = rowVerb;
+        } else if (!looksLikeScript(rowVerb)) {
+          scriptIntents.push(rowVerb);
+        }
+        // Never leak raw script source into the inline target or call box.
+        if (
+          rowTarget === rowVerb ||
+          looksLikeScript(rowTarget) ||
+          rowTarget === rawDetail.replace(/\s+/g, " ")
+        ) {
+          rowTarget =
+            trace && trace.steps.length > 1
+              ? `${trace.steps.length} steps`
+              : trace &&
+                  trace.steps.length === 1 &&
+                  trace.steps[0]!.label !== rowVerb
+                ? trace.steps[0]!.label
+                : "";
+          rowDetail = rowTarget;
+        }
+        if (looksLikeScript(rowCall) || rowCall === rowVerb) {
+          rowCall = "";
+        }
+      }
       return {
         sourceId: s.row.id,
         rowId: s.row.commandId,
         kind: "tool",
         id: str(v.id),
-        label: THREAD_LABELS[name] ?? settledLabel(v),
+        label: rowLabel,
         status: str(v.status),
-        // What it worked on: the media or layer by its name in the project
-        // (the host names it), else the provider's argument, never only the
-        // tool's own id.
-        detail:
-          str(thread.title) ||
-          str(v.subjectName) ||
-          (str(v.detail) && str(v.detail) !== str(v.toolName)
-            ? str(v.detail)
-            : ""),
-        // Opened: the whole argument, then the output or the error.
-        output: [
-          str(v.detail) && str(v.detail) !== str(v.toolName)
-            ? str(v.detail)
-            : "",
-          task?.status === "cancelled" ? "" : str(v.output),
-        ]
-          .filter(Boolean)
-          .join("\n\n"),
+        detail: rowDetail,
+        // Opened: what it printed, or its error (the call has its own well).
+        output: rawOutput,
         family: toolFamily(v.toolName),
         span: each,
+        verb: rowVerb,
+        target: rowTarget,
+        call: rowCall,
+        ...(num(v.exitCode) !== undefined ? { exitCode: num(v.exitCode) } : {}),
         ...(task ? { task, progress: str(task.progress) } : {}),
+        ...(v.outcome === "needs-model" ? { needsModel: true } : {}),
+        ...(recoveredSteps.has(s) ? { recovered: true } : {}),
+        ...(failure ? { failure } : {}),
+        ...(trace ? { trace } : {}),
       };
     })
     .filter((d) => !!d.label);
-  const files = [
-    ...new Set(
-      steps
-        .filter(
-          (s) =>
-            toolFamily(s.v.toolName) === "edit" &&
-            str(s.v.detail) &&
-            s.v.status !== "error",
-        )
-        .flatMap((s) =>
-          str(s.v.detail)
-            .split(/,\s*/)
-            .map((p) => basename(p.trim()))
-            .filter(Boolean),
-        ),
-    ),
-  ];
+  let title = summary;
+  if (status === "running") {
+    const runningStep = [...steps].reverse().find((s) => s.v.status === "running");
+    if (runningStep) {
+      const runningDetail = str(runningStep.v.detail);
+      if (
+        isScriptTool(runningStep.v.toolName) &&
+        runningDetail &&
+        !looksLikeScript(runningDetail)
+      ) {
+        title = runningDetail;
+      } else {
+        title = activeAction(runningStep.v.toolName);
+      }
+    } else if (thinking) {
+      title = "Thinking";
+    }
+  } else if (steps.length > 0 && steps.every((s) => isScriptTool(s.v.toolName))) {
+    const uniqueIntents = [...new Set(scriptIntents.filter(Boolean))];
+    if (uniqueIntents.length === 1) {
+      title = uniqueIntents[0]!;
+    }
+  }
+  const anyFailed = failedCount > 0 || recoveredSteps.size > 0;
+  const toolDetails = details.filter((d) => d.kind === "tool");
   const tooltip =
     status !== "running" && steps.length > 1
       ? [
-          summary,
-          ...steps
-            .filter((s) => settledLabel(s.v))
-            .map((s) =>
-              failedCount > 0
-                ? `${s.v.status === "error" ? "Failed" : s.v.status === "continued" ? "Continued" : "Succeeded"} · ${settledLabel(s.v)}`
-                : settledLabel(s.v),
-            ),
+          title,
+          ...toolDetails.map((d) =>
+            anyFailed
+              ? `${
+                  d.recovered
+                    ? "Retried"
+                    : d.status === "error"
+                      ? "Didn’t finish"
+                      : d.status === "continued"
+                        ? "Continued"
+                        : "Succeeded"
+                } · ${d.verb}`
+              : d.verb,
+          ),
         ].join("\n")
       : undefined;
   return {
     kind: "tools",
     key: `tools-${work[0]?.row.id ?? "activity"}`,
     label,
+    title,
     summary,
     status,
     failedCount,
     toolCount: steps.length,
     meta,
     details,
-    files,
     ...(tooltip ? { tooltip } : {}),
   };
 }
@@ -462,13 +877,29 @@ export interface Message {
   steering: boolean;
   /** The running turn's trace (rows still streaming). */
   live: boolean;
+  /** A trace the person stopped. */
+  stopped?: boolean;
 }
 export type Entry =
   | { kind: "message"; key: string; message: Message; pending?: boolean }
-  | { kind: "work"; key: string; label: string; items: Message[] }
+  | {
+      kind: "work";
+      key: string;
+      label: string;
+      summary: string;
+      items: Message[];
+      /** The person's own words during the turn (steers): shown while folded. */
+      said: Message[];
+    }
   | { kind: "working"; key: string; label: string };
 
 // These messages were saved as errors by earlier desktop versions.
+const stopPlaceholders = new Set([
+  "The run was stopped.",
+  "Stopped.",
+  "The Codex run was cancelled.",
+  "The Claude run was cancelled.",
+]);
 const savedCompletionPlaceholders = new Set([
   "The run was stopped.",
   "The task was stopped.",
@@ -523,6 +954,7 @@ export function messages(s: Snapshot): Message[] {
           ...(duration !== undefined ? { durationMs: duration } : {}),
           steering: trace.steering === true,
           live: false,
+          ...(trace.stopped === true ? { stopped: true } : {}),
         });
       }
       continue;
@@ -548,8 +980,20 @@ export function messages(s: Snapshot): Message[] {
       role === "assistant" &&
       v.error === true &&
       savedCompletionPlaceholders.has(str(v.text).trim())
-    )
+    ) {
+      // A turn the person stopped ends on that, quietly (not an error).
+      if (stopPlaceholders.has(str(v.text).trim()))
+        out.push({
+          key: row.id,
+          rowId: row.id,
+          role: "assistant",
+          value: { stopped: true },
+          steps: [],
+          steering: false,
+          live: false,
+        });
       continue;
+    }
     out.push({
       key: row.id,
       rowId: row.id,
@@ -570,9 +1014,19 @@ function trailing(steps: Row[]) {
 }
 function fold(
   body: Message[],
-): { work: Message[]; reply: Message[]; durationMs?: number } | null {
+): { work: Message[]; reply: Message[]; durationMs?: number; stopped?: boolean } | null {
   const last = body.at(-1);
   if (!last) return null;
+  // A stopped turn folds whole: what it did before the stop.
+  if (last.role === "trace" && last.stopped && !last.live) {
+    const durations = body.flatMap((m) => (m.durationMs === undefined ? [] : [m.durationMs]));
+    return {
+      work: body,
+      reply: [],
+      stopped: true,
+      ...(durations.length ? { durationMs: Math.max(...durations) } : {}),
+    };
+  }
   const work: Message[] = [];
   const reply: Message[] = [];
   let end = body.length;
@@ -606,21 +1060,27 @@ function fold(
     reply.push({ ...last, key: `${last.key}:reply`, steps: split.reply });
   } else return null;
   work.unshift(...body.slice(0, end));
-  // Visual replies are deliverables: they stay in view.
+  // Visual replies are deliverables: they stay in view. So does a step that
+  // needs a speech model: its Open Transcription Settings is the way on.
   const artifacts = work.filter(
     (m) =>
-      Array.isArray(m.value.visualReplies) && m.value.visualReplies.length > 0,
+      (Array.isArray(m.value.visualReplies) &&
+        m.value.visualReplies.length > 0) ||
+      m.steps.some((step) => step.value.outcome === "needs-model"),
   );
   for (let i = work.length - 1; i >= 0; i--)
     if (artifacts.includes(work[i]!)) work.splice(i, 1);
   reply.unshift(...artifacts);
   if (!work.length) return null;
+  // Stopped, whatever followed it (an error card, a message sent again).
+  const stopped = work.some((m) => m.stopped === true);
   const durations = body
     .filter((m) => m.role === "trace" && m.durationMs !== undefined)
     .map((m) => m.durationMs!);
   return {
     work,
     reply,
+    ...(stopped ? { stopped: true } : {}),
     ...(durations.length ? { durationMs: Math.max(...durations) } : {}),
   };
 }
@@ -629,8 +1089,8 @@ function fold(
  * did folds behind that row. The running turn stays open with its timer.
  */
 export function entries(s: Snapshot, list = messages(s)): Entry[] {
-  const queued = list.filter((message) => message.value.delivery === "queued");
-  if (queued.length) list = list.filter((message) => message.value.delivery !== "queued");
+  // Queued messages wait above the composer (`s.queue`), not in the thread.
+  list = list.filter((message) => message.value.delivery !== "queued");
   const out: Entry[] = [];
   const running = s.runId !== null;
   // A direction sent mid-run reads "Steering" until the agent shows anything
@@ -669,11 +1129,18 @@ export function entries(s: Snapshot, list = messages(s)): Entry[] {
     out.push({
       kind: "work",
       key: `work-${list[start]!.key}`,
-      label:
-        grouped.durationMs === undefined
+      label: grouped.stopped
+        ? grouped.durationMs === undefined
+          ? "Stopped"
+          : `Stopped after ${workDuration(grouped.durationMs)}`
+        : grouped.durationMs === undefined
           ? "Work"
           : `Worked for ${workDuration(grouped.durationMs)}`,
+      summary: workSummary(
+        grouped.work.flatMap((m) => m.steps.map((row) => row.value as Obj)),
+      ),
       items: grouped.work,
+      said: grouped.work.filter((m) => m.role === "user"),
     });
     grouped.reply.forEach(plain);
   }
@@ -685,7 +1152,6 @@ export function entries(s: Snapshot, list = messages(s)): Entry[] {
     const at = lastPrompt >= 0 ? lastPrompt + 1 : out.length;
     out.splice(at, 0, { kind: "working", key: "working", label });
   }
-  queued.forEach(plain);
   return out;
 }
 
@@ -761,6 +1227,8 @@ export function modelDisplayName(id: string): string {
 export function nameModels(text: string): string {
   return text.replace(/\bpm\/[a-z0-9-]+\/[A-Za-z0-9._-]*[A-Za-z0-9]/g, (id) => modelDisplayName(id));
 }
+/** The title of every sign-in failure; the card then offers a sign-in. */
+export const SIGN_IN_TITLE = "Sign-in needs attention";
 /** Diagnostics stay available; nobody has to decipher a transport log. */
 export function presentError(raw: string): ErrorPresentation {
   const details = raw.trim();
@@ -810,13 +1278,16 @@ export function presentError(raw: string): ErrorPresentation {
       "Wait a moment, then send your request again. Check your account if you’ve reached a usage limit.",
     );
   if (
-    /not signed in|not logged in|login required|unauthorized|\b401\b|authentication|sign.{0,8}again/i.test(
+    /not signed in|not logged in|signed out|logged out|login required|unauthorized|\b401\b|authenticat|oauth|(?:session|token|login).{0,20}expired|sign.{0,8}again/i.test(
       text,
     )
   )
     return result(
-      "Sign-in needs attention",
-      "Reconnect your agent account in Settings, then send your request again.",
+      SIGN_IN_TITLE,
+      // A login can fail once while it renews and work on the next try.
+      /could not be refreshed|refresh/i.test(text)
+        ? "Try again. If it keeps happening, sign in again."
+        : "Sign in again, then send your request again.",
     );
   if (/too long|timed? out|timeout/i.test(text))
     return result(
@@ -881,10 +1352,262 @@ export type Block =
   | { kind: "quote"; runs: Run[] }
   | { kind: "code"; text: string }
   | { kind: "rule" }
+  | { kind: "image"; alt: string; path: string; remote: boolean }
   | { kind: "table"; headers: Run[][]; rows: Run[][][] };
 
+function normalizeLinkDest(raw: string): string | null {
+  let dest = raw.trim();
+  if (!dest) return null;
+  const angle = dest.startsWith("<") && dest.endsWith(">");
+  if (angle) {
+    dest = dest.slice(1, -1).trim();
+  } else {
+    dest = dest.replace(/\s+(?:"[^"]*"|'[^']*')\s*$/, "").trim();
+  }
+  if (!dest || dest.includes("\0") || /[\r\n]/.test(dest)) return null;
+  if (/^https?:\/\/.+/i.test(dest)) {
+    if (!angle && /\s/.test(dest)) return null;
+    return dest;
+  }
+  if (/^mailto:\S+/i.test(dest)) {
+    if (!angle && /\s/.test(dest)) return null;
+    return dest;
+  }
+  if (/^file:\/\/(?:localhost)?\/.*/i.test(dest)) return dest;
+  if (/^\/(?:[^/]|$)/.test(dest) || /^~\/.*/.test(dest)) return dest;
+  return null;
+}
+
+function trimBareUrl(raw: string): { url: string; trailing: string } {
+  let end = raw.length;
+  while (end > 0) {
+    const ch = raw[end - 1]!;
+    if (/[.,;:!?'"\]}]/.test(ch)) {
+      end--;
+      continue;
+    }
+    if (ch === ")") {
+      const slice = raw.slice(0, end);
+      let opens = 0;
+      let closes = 0;
+      for (const c of slice) {
+        if (c === "(") opens++;
+        else if (c === ")") closes++;
+      }
+      if (closes > opens) {
+        end--;
+        continue;
+      }
+    }
+    break;
+  }
+  return { url: raw.slice(0, end), trailing: raw.slice(end) };
+}
+
+/** Scans a Markdown `[label](dest)` starting at `openBracket`, supporting
+ * angle brackets, balanced parentheses, and unescaped macOS paths with spaces. */
+function scanMarkdownLink(
+  text: string,
+  openBracket: number,
+  refs?: ReadonlyMap<string, string>,
+): { end: number; label: string; dest: string } | null {
+  if (text[openBracket] !== "[") return null;
+  let i = openBracket + 1;
+  let bracketDepth = 1;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (ch === "\n") return null;
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === "[") bracketDepth++;
+    else if (ch === "]") {
+      bracketDepth--;
+      if (bracketDepth === 0) break;
+    }
+    i++;
+  }
+  if (bracketDepth !== 0 || i >= text.length) return null;
+  const label = text.slice(openBracket + 1, i);
+  if (!label) return null;
+  const after = i + 1;
+  if (text[after] === "(") {
+    let j = after + 1;
+    let depth = 1;
+    let inAngle = text[j] === "<";
+    let closeParen = -1;
+    while (j < text.length) {
+      const ch = text[j]!;
+      if (ch === "\n") break;
+      if (inAngle) {
+        if (ch === ">") inAngle = false;
+      } else if (ch === "(") {
+        depth++;
+      } else if (ch === ")") {
+        depth--;
+        if (depth === 0) {
+          closeParen = j;
+          break;
+        }
+      }
+      j++;
+    }
+    if (closeParen < 0) return null;
+    return {
+      end: closeParen + 1,
+      label,
+      dest: text.slice(after + 1, closeParen),
+    };
+  }
+  if (refs && refs.size > 0) {
+    if (text[after] === "[") {
+      const closeRef = text.indexOf("]", after + 1);
+      if (closeRef > after && !text.slice(after + 1, closeRef).includes("\n")) {
+        const key = (text.slice(after + 1, closeRef) || label).trim().toLowerCase();
+        const dest = refs.get(key);
+        if (dest) return { end: closeRef + 1, label, dest };
+      }
+    } else {
+      const dest = refs.get(label.trim().toLowerCase());
+      if (dest) return { end: after, label, dest };
+    }
+  }
+  return null;
+}
+
+export type MarkdownImageMatch = {
+  start: number;
+  end: number;
+  alt: string;
+  path: string;
+  remote: boolean;
+};
+
+const IMAGE_PATH_EXT = /\.(png|jpe?g|webp|gif|bmp|svg|avif)$/i;
+
+function normalizeImageDest(raw: string): { path: string; remote: boolean } | null {
+  let dest = raw.trim();
+  if (!dest) return null;
+  if (dest.startsWith("<") && dest.endsWith(">")) {
+    dest = dest.slice(1, -1).trim();
+  } else {
+    // Strip optional markdown title `"..."` or `'...'` at the end.
+    dest = dest.replace(/\s+(?:"[^"]*"|'[^']*')\s*$/, "").trim();
+  }
+  if (!dest) return null;
+  if (/^https?:\/\//i.test(dest)) {
+    return { path: dest, remote: true };
+  }
+  if (/^file:\/\//i.test(dest)) {
+    let local = dest.slice("file://".length);
+    try {
+      local = decodeURIComponent(local);
+    } catch {
+      // keep raw path if percent-encoding is malformed
+    }
+    return local ? { path: local, remote: false } : null;
+  }
+  if (
+    dest.startsWith("/") ||
+    dest.startsWith("~/") ||
+    IMAGE_PATH_EXT.test(dest)
+  ) {
+    return { path: dest, remote: false };
+  }
+  return null;
+}
+
+/** Finds `![alt](dest)` tokens, supporting macOS paths with spaces (e.g. `Application Support`)
+ * and balanced parentheses in filenames. */
+export function findMarkdownImages(text: string): MarkdownImageMatch[] {
+  const out: MarkdownImageMatch[] = [];
+  let i = 0;
+  while (i < text.length) {
+    const bang = text.indexOf("![", i);
+    if (bang < 0) break;
+    const closeBracket = text.indexOf("]", bang + 2);
+    if (closeBracket < 0 || text[closeBracket + 1] !== "(") {
+      i = bang + 2;
+      continue;
+    }
+    const alt = text.slice(bang + 2, closeBracket);
+    if (alt.includes("\n")) {
+      i = bang + 2;
+      continue;
+    }
+    let j = closeBracket + 2;
+    let depth = 1;
+    let inAngle = text[j] === "<";
+    let closeParen = -1;
+    while (j < text.length) {
+      const ch = text[j]!;
+      if (ch === "\n") break;
+      if (inAngle) {
+        if (ch === ">") inAngle = false;
+      } else if (ch === "(") {
+        depth++;
+      } else if (ch === ")") {
+        depth--;
+        if (depth === 0) {
+          closeParen = j;
+          break;
+        }
+      }
+      j++;
+    }
+    if (closeParen < 0) {
+      i = closeBracket + 2;
+      continue;
+    }
+    const rawDest = text.slice(closeBracket + 2, closeParen);
+    const parsed = normalizeImageDest(rawDest);
+    if (parsed) {
+      out.push({
+        start: bang,
+        end: closeParen + 1,
+        alt: alt.trim(),
+        path: parsed.path,
+        remote: parsed.remote,
+      });
+      i = closeParen + 1;
+    } else {
+      i = closeBracket + 2;
+    }
+  }
+  return out;
+}
+
+function imageBaseName(path: string): string {
+  const clean = path.split(/[?#]/)[0] ?? path;
+  const parts = clean.split(/[\\/]/).filter(Boolean);
+  return parts.at(-1) ?? path;
+}
+
 /** Inline emphasis, code and links as styled runs; no markup is executed. */
-export function inline(text: string): Run[] {
+export function inline(
+  text: string,
+  refs?: ReadonlyMap<string, string>,
+  allowLinks = true,
+): Run[] {
+  const images = findMarkdownImages(text);
+  if (images.length > 0) {
+    const runs: Run[] = [];
+    let cursor = 0;
+    for (const img of images) {
+      if (img.start > cursor) {
+        runs.push(...inline(text.slice(cursor, img.start), refs, allowLinks));
+      }
+      const label = img.alt || imageBaseName(img.path) || "Image";
+      if (img.remote && allowLinks) runs.push({ t: label, a: true, href: img.path });
+      else runs.push({ t: label, c: true });
+      cursor = img.end;
+    }
+    if (cursor < text.length) {
+      runs.push(...inline(text.slice(cursor), refs, allowLinks));
+    }
+    return runs;
+  }
   const runs: Run[] = [];
   const push = (run: Run) => {
     if (!run.t) return;
@@ -901,31 +1624,111 @@ export function inline(text: string): Run[] {
     else runs.push(run);
   };
   const pattern =
-    /(`+)([^`]+?)\1|\*\*([^*]+?)\*\*|__([^_]+?)__|(?<![\w*])\*([^*\s][^*]*?)\*(?!\w)|(?<![\w_])_([^_\s][^_]*?)_(?![\w])|\[([^\]]+)\]\((?:<([^<>\n]+)>|((?:[^()\s<>]|\([^()\s]*\))+))(?:\s+"[^"]*")?\)|<(https?:\/\/[^>\s]+)>/g;
+    /(`+)([^`]+?)\1|\*\*([^*]+?)\*\*|__([^_]+?)__|(?<![\w*])\*([^*\s][^*]*?)\*(?!\w)|(?<![\w_])_([^_\s][^_]*?)_(?![\w])|<((?:https?:\/\/|mailto:|file:\/\/)[^>\s]+)>|(?<![\w/])(https?:\/\/[^\s<>]+)|\[/g;
   let at = 0;
-  for (const m of text.matchAll(pattern)) {
-    push({ t: text.slice(at, m.index) });
+  let m: RegExpExecArray | null;
+  while ((m = pattern.exec(text)) !== null) {
+    const start = m.index;
+    if (start < at) continue;
+    if (m[0] === "[") {
+      if (!allowLinks) continue;
+      const link = scanMarkdownLink(text, start, refs);
+      if (!link) continue;
+      push({ t: text.slice(at, start) });
+      const href = normalizeLinkDest(link.dest);
+      if (href) {
+        for (const r of inline(link.label, refs, false)) {
+          push({ ...r, a: true, href });
+        }
+      } else {
+        push({ t: link.label, c: true });
+      }
+      at = link.end;
+      pattern.lastIndex = at;
+      continue;
+    }
+    push({ t: text.slice(at, start) });
     if (m[2] !== undefined) push({ t: m[2], c: true });
     else if (m[3] !== undefined || m[4] !== undefined)
-      for (const r of inline(m[3] ?? m[4]!)) push({ ...r, b: true });
+      for (const r of inline(m[3] ?? m[4]!, refs, allowLinks)) push({ ...r, b: true });
     else if (m[5] !== undefined || m[6] !== undefined)
-      for (const r of inline(m[5] ?? m[6]!)) push({ ...r, i: true });
+      for (const r of inline(m[5] ?? m[6]!, refs, allowLinks)) push({ ...r, i: true });
     else if (m[7] !== undefined) {
-      const dest = m[8] ?? m[9]!;
-      if (/^https?:\/\//i.test(dest)) push({ t: m[7], a: true, href: dest });
-      else push({ t: m[7], c: true });
-    } else if (m[10] !== undefined) push({ t: m[10], a: true, href: m[10] });
-    at = m.index! + m[0].length;
+      const href = allowLinks ? normalizeLinkDest(m[7]) : null;
+      if (href) {
+        const display = /^mailto:/i.test(m[7]) ? m[7].slice(7) : m[7];
+        push({ t: display, a: true, href });
+      } else push({ t: m[7] });
+    } else if (m[8] !== undefined) {
+      if (allowLinks) {
+        const { url, trailing } = trimBareUrl(m[8]);
+        const href = normalizeLinkDest(url);
+        if (href) {
+          push({ t: url, a: true, href });
+          if (trailing) push({ t: trailing });
+        } else {
+          push({ t: m[8] });
+        }
+      } else {
+        push({ t: m[8] });
+      }
+    }
+    at = start + m[0].length;
   }
   push({ t: text.slice(at) });
   return runs;
 }
 export function markdown(source: string): Block[] {
   const blocks: Block[] = [];
-  const lines = source.replace(/\r\n?/g, "\n").split("\n");
+  const rawLines = source.replace(/\r\n?/g, "\n").split("\n");
+  // Collect reference-style link definitions `[id]: url` outside fenced code blocks.
+  const refs = new Map<string, string>();
+  const lines: string[] = [];
+  let refFence: string | null = null;
+  for (const line of rawLines) {
+    const f = line.match(/^\s*(```|~~~)/);
+    if (f) {
+      if (!refFence) refFence = f[1]!;
+      else if (line.trimStart().startsWith(refFence)) refFence = null;
+      lines.push(line);
+      continue;
+    }
+    if (!refFence) {
+      const def = line.match(/^\s{0,3}\[([^\]]+)\]:\s*(.+?)\s*$/);
+      if (def) {
+        const dest = normalizeLinkDest(def[2]!);
+        if (dest) {
+          refs.set(def[1]!.trim().toLowerCase(), dest);
+          continue;
+        }
+      }
+    }
+    lines.push(line);
+  }
+  const runInline = (s: string) => inline(s, refs.size > 0 ? refs : undefined);
   let para: string[] = [];
   const flush = () => {
-    if (para.length) blocks.push({ kind: "p", runs: inline(para.join(" ")) });
+    if (!para.length) return;
+    const joined = para.join(" ");
+    const images = findMarkdownImages(joined);
+    if (!images.length) {
+      blocks.push({ kind: "p", runs: runInline(joined) });
+    } else {
+      let cursor = 0;
+      for (const img of images) {
+        const before = joined.slice(cursor, img.start).trim();
+        if (before) blocks.push({ kind: "p", runs: runInline(before) });
+        blocks.push({
+          kind: "image",
+          alt: img.alt,
+          path: img.path,
+          remote: img.remote,
+        });
+        cursor = img.end;
+      }
+      const after = joined.slice(cursor).trim();
+      if (after) blocks.push({ kind: "p", runs: runInline(after) });
+    }
     para = [];
   };
   for (let i = 0; i < lines.length; i++) {
@@ -954,7 +1757,7 @@ export function markdown(source: string): Block[] {
       i + 1 < lines.length &&
       cells(lines[i + 1]!).every((c) => /^:?-{3,}:?$/.test(c))
     ) {
-      const headers = cells(line).map(inline);
+      const headers = cells(line).map(runInline);
       if (cells(lines[i + 1]!).length === headers.length) {
         flush();
         i++;
@@ -965,7 +1768,7 @@ export function markdown(source: string): Block[] {
           lines[i + 1]!.trim()
         ) {
           const row = cells(lines[++i]!);
-          rows.push(headers.map((_, c) => inline(row[c] || "")));
+          rows.push(headers.map((_, c) => runInline(row[c] || "")));
         }
         blocks.push({ kind: "table", headers, rows });
         continue;
@@ -977,7 +1780,7 @@ export function markdown(source: string): Block[] {
       blocks.push({
         kind: "h",
         level: heading[1]!.length,
-        runs: inline(heading[2]!),
+        runs: runInline(heading[2]!),
       });
       continue;
     }
@@ -994,19 +1797,19 @@ export function markdown(source: string): Block[] {
         Math.floor(item[1]!.replace(/\t/g, "  ").length / 2),
       );
       const marker = /\d/.test(item[2]!) ? item[2]!.replace(")", ".") : "•";
-      blocks.push({ kind: "li", marker, depth, runs: inline(item[3]!) });
+      blocks.push({ kind: "li", marker, depth, runs: runInline(item[3]!) });
       continue;
     }
     const quote = line.match(/^\s*>\s?(.*)$/);
     if (quote) {
       flush();
-      blocks.push({ kind: "quote", runs: inline(quote[1]!) });
+      blocks.push({ kind: "quote", runs: runInline(quote[1]!) });
       continue;
     }
     // A list item's wrapped continuation joins it.
     const last = blocks.at(-1);
     if (!para.length && last?.kind === "li" && /^\s{2,}\S/.test(line)) {
-      last.runs.push(...inline(` ${line.trim()}`));
+      last.runs.push(...runInline(` ${line.trim()}`));
       continue;
     }
     para.push(line.trim());
@@ -1163,6 +1966,10 @@ export function slashCopy(
 ): { label: string; description: string } {
   if (value !== null) {
     const command = id.slice(0, id.indexOf("-"));
+    if (command === "skill") {
+      const described = s.catalog.skills?.find(([name]) => name === value)?.[1];
+      return { label: `/${value}`, description: described ?? "Use this skill" };
+    }
     const named =
       command === "model"
         ? s.catalog.models.find(([v]) => v === value)?.[1]
@@ -1202,4 +2009,44 @@ export function providerName(provider: string) {
     : provider === "claude"
       ? "Claude"
       : "ChatGPT";
+}
+
+/** Review Cuts: cuts the agent asked a person to check come first (in time
+ * order); the rest are safe edits, grouped by kind with what they removed. */
+export interface CutGroup {
+  kind: CutKind;
+  cuts: ReviewCut[];
+  summary: string;
+}
+const CUT_NOUN: Record<CutKind, [string, string]> = {
+  pause: ["pause", "pauses"],
+  filler: ["filler", "fillers"],
+  retake: ["restart", "restarts"],
+  aside: ["aside", "asides"],
+  other: ["other cut", "other cuts"],
+};
+const CUT_ORDER: CutKind[] = ["pause", "filler", "retake", "aside", "other"];
+export function seconds(s: number) {
+  return `${(Math.round(s * 10) / 10).toFixed(1)} s`;
+}
+export function cutSummary(kind: CutKind, cuts: readonly ReviewCut[]) {
+  const total = cuts.reduce((sum, c) => sum + c.length, 0);
+  const [one, many] = CUT_NOUN[kind] ?? CUT_NOUN.other;
+  return `Removed ${cuts.length} ${cuts.length === 1 ? one : many} · ${seconds(total)}`;
+}
+/** One cut's line: what it took out, or its kind for a pause. */
+export function cutLabel(c: ReviewCut) {
+  const words = c.words.trim();
+  if (words) return `“${words}”`;
+  const [one] = CUT_NOUN[c.kind] ?? CUT_NOUN.other;
+  return `${one[0].toUpperCase()}${one.slice(1)} · ${seconds(c.length)}`;
+}
+export function cutGroups(cuts: readonly ReviewCut[]): { needs: ReviewCut[]; safe: CutGroup[] } {
+  const byTime = [...cuts].sort((a, b) => a.time - b.time);
+  const needs = byTime.filter((c) => c.check !== null && c.check !== undefined);
+  const safe = CUT_ORDER.map((kind) => {
+    const mine = byTime.filter((c) => !c.check && (CUT_NOUN[c.kind] ? c.kind : "other") === kind);
+    return { kind, cuts: mine, summary: cutSummary(kind, mine) };
+  }).filter((g) => g.cuts.length > 0);
+  return { needs, safe };
 }

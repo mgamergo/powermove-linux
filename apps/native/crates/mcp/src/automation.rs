@@ -83,8 +83,65 @@ pub trait EngineHook: Send + Sync {
     fn sample(&self, _: &crate::media_tools::FrameRequest) -> Result<Vec<crate::services::Image>> {
         Err(Error::unavailable("engine native source-frame decoder"))
     }
+    /// How much the picture changes between each pair of source moments
+    /// (0 the same, 1 entirely different).
+    fn compare_frames(&self, _: &crate::media_tools::CompareRequest) -> Result<Vec<f64>> {
+        Err(Error::unavailable("engine native source-frame comparison"))
+    }
+    /// Each pair in full: the change, the picture's slide and each side's
+    /// faces. Without a picture reader beyond `compare_frames`, the change
+    /// alone.
+    fn compare_pictures(&self, r: &crate::media_tools::CompareRequest) -> Result<Vec<crate::media_tools::PictureCompare>> {
+        Ok(self
+            .compare_frames(r)?
+            .into_iter()
+            .map(|change| crate::media_tools::PictureCompare { change, ..Default::default() })
+            .collect())
+    }
     fn scan(&self, _: &crate::media_tools::ScanRequest) -> Result<crate::media_tools::Scan> {
         Err(Error::unavailable("engine informative source-frame scan"))
+    }
+    /// Shots and transitions over a window of source footage, with the
+    /// faces and text on each shot.
+    fn structure(&self, _: &crate::media_tools::StructureRequest) -> Result<crate::media_tools::Structure> {
+        Err(Error::unavailable("engine picture structure"))
+    }
+    /// Picture-in-picture insets the frames show throughout (a phone call's
+    /// face, a screen recording's webcam): `[x0, y0, x1, y1]` as fractions
+    /// of the source frame.
+    fn insets(&self, _: &crate::media_tools::FrameRequest) -> Result<Vec<[f64; 4]>> {
+        Err(Error::unavailable("engine inset detection"))
+    }
+    /// How light, dark and busy each region of each frame is (`luma`):
+    /// `[lo, hi, mean, spread]` of the relative luminance, regions as
+    /// fractions of the source frame.
+    fn luma(
+        &self,
+        _: &crate::media_tools::FrameRequest,
+        _: &[[f64; 4]],
+    ) -> Result<Vec<Vec<[f64; 4]>>> {
+        Err(Error::unavailable("engine brightness read"))
+    }
+    /// Faces in the frames (the union of where each sat): `[x0, y0, x1, y1]`
+    /// as fractions of the source frame. None found when unavailable.
+    fn faces(&self, _: &crate::media_tools::FrameRequest) -> Result<Vec<[f64; 4]>> {
+        Ok(vec![])
+    }
+    /// Faces and drawn-in text per frame, and graphics that hold still
+    /// across the frames. Without a picture reader: faces only, no text.
+    fn layout(&self, r: &crate::media_tools::FrameRequest) -> Result<crate::media_tools::Layout> {
+        let faces = self.faces(r)?;
+        Ok(crate::media_tools::Layout {
+            frames: r
+                .frames
+                .iter()
+                .map(|_| crate::media_tools::FrameLayout {
+                    faces: faces.clone(),
+                    ..Default::default()
+                })
+                .collect(),
+            graphics: vec![],
+        })
     }
     fn sheet(&self, _: &crate::media_tools::SheetRequest) -> Result<crate::services::Image> {
         Err(Error::unavailable(
@@ -107,6 +164,23 @@ pub trait EngineHook: Send + Sync {
         Err(Error::unavailable(
             "engine measured waveform and loudness worker",
         ))
+    }
+    fn mix_loudness(
+        &self,
+        _: &crate::media_tools::MixLoudnessRequest,
+    ) -> Result<crate::media_tools::MixLoudness> {
+        Err(Error::unavailable(
+            "engine rendered mix loudness worker",
+        ))
+    }
+    /// Where one recording sounds against another (cross-correlation of
+    /// their loudness contours).
+    fn align(&self, _: &crate::media_tools::AlignRequest) -> Result<Value> {
+        Err(Error::unavailable("engine sound alignment"))
+    }
+    /// Tempo, beats, bars and onsets of what a source plays.
+    fn beats(&self, _: &crate::media_tools::BeatsRequest) -> Result<Value> {
+        Err(Error::unavailable("engine beat reading"))
     }
 }
 /// The running app's panels and workspace (open_panel, get_panel_state,
@@ -183,6 +257,13 @@ impl Drop for Fenced<'_> {
 /// Single owner host. Call on a dedicated worker; do not put this behind a mutex
 /// that a UI thread waits for. It never discovers a profile.
 pub struct Automation {
+    /// Each project's `pm.state` between an agent's sessions (see
+    /// `McpSession::start`), by project and agent run.
+    pub(crate) script_states: HashMap<String, std::collections::BTreeMap<String, Value>>,
+    /// Each project's last oversized script result (`pm.result`) between an
+    /// agent's sessions, by project and agent run: an agent reads its pages
+    /// in the next turn, which is a new session.
+    pub(crate) script_overflows: HashMap<String, String>,
     backend: Backend,
     /// See [`Fenced`].
     document_fence: Option<u64>,
@@ -197,6 +278,7 @@ pub struct Automation {
     presence: Vec<mpsc::SyncSender<crate::presence::Presence>>,
     pub engine: Option<Arc<dyn EngineHook>>,
     pub surfaces: Option<Arc<dyn SurfaceHook>>,
+    pub services: Option<Arc<dyn crate::services::McpServices>>,
     /// Resolves a provider run's grant token (`--agent-run`) to its run id and
     /// MCP access. Only the app issues tokens.
     pub agent_grants: Option<AgentGrants>,
@@ -216,6 +298,10 @@ pub struct Automation {
     pub extensions: Option<Arc<dyn crate::extensions::ExtensionHost>>,
     pub(crate) completions: HashMap<String, crate::completion::Receipt>,
     pub(crate) completion_owners: HashMap<String, String>,
+    /// Shared read-only realized project JSON cache keyed by
+    /// (project_id, document_id, revision, composition) so parallel media
+    /// probes share one `Arc<Value>` instead of cloning the full project.
+    frozen_cache: std::sync::Mutex<Option<((String, u64, u64, Option<String>), Arc<Value>)>>,
 }
 impl Automation {
     /// `profile` must be an explicit, isolated native destination, never the
@@ -264,6 +350,8 @@ impl Automation {
             document_fence: None,
             composition: None,
             composition_selections: HashMap::new(),
+            script_states: HashMap::new(),
+            script_overflows: HashMap::new(),
             profile,
             exports,
             active: None,
@@ -273,6 +361,7 @@ impl Automation {
             presence: Vec::new(),
             engine: None,
             surfaces: None,
+            services: None,
             agent_grants: None,
             agent_workspace: None,
             agent_projects: None,
@@ -288,7 +377,47 @@ impl Automation {
             completions: Default::default(),
             completion_owners: Default::default(),
             creative: Arc::new(crate::creative::CreativeReader::default()),
+            frozen_cache: std::sync::Mutex::new(None),
         }
+    }
+    pub(crate) fn cached_frozen(
+        &self,
+        key: &(String, u64, u64, Option<String>),
+    ) -> Option<Arc<Value>> {
+        self.frozen_cache
+            .lock()
+            .ok()?
+            .as_ref()
+            .filter(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+    }
+    pub(crate) fn store_frozen(&self, key: (String, u64, u64, Option<String>), value: Arc<Value>) {
+        if let Ok(mut slot) = self.frozen_cache.lock() {
+            *slot = Some((key, value));
+        }
+    }
+    /// The name of the step Undo takes back next.
+    pub fn undo_label(&self, id: &str) -> Result<Option<String>> {
+        match &self.backend {
+            Backend::Owned(kernel) => Ok(kernel
+                .project(id)
+                .ok_or_else(|| Error::invalid("Project is not open"))?
+                .store()
+                .history()
+                .peek_undo()
+                .map(|record| record.label.clone())),
+            Backend::App(host) => Ok(host
+                .kernel
+                .published(id)
+                .ok_or_else(|| Error::invalid("Project is not open"))?
+                .history
+                .undo_label
+                .clone()),
+        }
+    }
+    /// The script API's live registry for `project` (the app's when none).
+    pub fn script_registry(&self, project: Option<&str>) -> crate::script::Registry {
+        crate::script::registry(&self.state(), project)
     }
     /// The headless binary's own kernel; none when attached to the app's actor.
     pub fn kernel(&self) -> Option<&Kernel> {
@@ -571,33 +700,41 @@ impl Automation {
     pub fn read_document(&self, id: &str) -> Result<Value> {
         document_json(&self.view(id)?.snapshot)
     }
-    /// The kernel half of `get_workspace_state`; the window adds viewport,
-    /// open projects, extension health, errors and unsaved state.
-    pub fn workspace_state(&self, project: Option<&str>) -> Result<Value> {
-        let state = self.state();
-        let mut effects = Vec::<Value>::new();
-        for entry in state
-            .registries
-            .get("effects")
+    /// The effect definitions `add_effect` takes for `project` (built-ins and
+    /// extensions; the newest registration of an id wins), in registry order.
+    pub fn effects(&self, project: Option<&str>) -> Vec<Value> {
+        // The same selection the script API's typed registry is made from.
+        crate::script::visible(&self.state(), "effects", project)
             .into_iter()
-            .flatten()
-            .filter(|entry| project.map_or(entry.project.is_none(), |id| entry.visible_to(id)))
-        {
-            let effect = json_value(&entry.definition);
-            let row = json!({"id":effect["id"],"label":effect["label"],"group":effect["group"],
-                "parameters":effect["params"].as_array().map(|params| params.iter().map(|p| p["k"].clone()).collect::<Vec<_>>()).unwrap_or_default()});
-            match effects.iter_mut().find(|e| e["id"] == row["id"]) {
-                Some(previous) => *previous = row,
-                None => effects.push(row),
-            }
-        }
-        let extensions = state
+            .map(|(_, definition, _)| definition)
+            .collect()
+    }
+    /// The installed extensions: id, version and whether each is on.
+    pub fn installed_extensions(&self) -> Vec<Value> {
+        self.state()
             .extensions
             .values()
             .filter(|e| e.installed)
-            .map(|e| json!({"id":e.id,"version":e.version,"enabled":e.enabled,"health":null}))
+            .map(|e| json!({"id":e.id,"version":e.version,"enabled":e.enabled}))
+            .collect()
+    }
+    /// The kernel half of `get_workspace_state`; the window adds viewport,
+    /// open projects, extension health, errors and unsaved state.
+    pub fn workspace_state(&self, project: Option<&str>) -> Result<Value> {
+        let effects = self
+            .effects(project)
+            .into_iter()
+            .map(|effect| json!({"id":effect["id"],"label":effect["label"],"group":effect["group"],
+                "parameters":effect["params"].as_array().map(|params| params.iter().map(parameter_summary).collect::<Vec<_>>()).unwrap_or_default()}))
             .collect::<Vec<_>>();
-        drop(state);
+        let extensions = self
+            .installed_extensions()
+            .into_iter()
+            .map(|mut e| {
+                e["health"] = Value::Null;
+                e
+            })
+            .collect::<Vec<_>>();
         let (identity, selection) = match project {
             Some(id) => {
                 let view = self.view(id)?;
@@ -821,46 +958,6 @@ impl Automation {
         )?;
         Ok(())
     }
-    pub(crate) fn begin_checked_edit(
-        &mut self, project: &str, writer: u32, label: &str, revision: u64,
-    ) -> Result<u64> {
-        use pm_kernel::EditCall;
-        let ack = self.call(project, Request::new(
-            Caller::realm(writer, 1, Origin::Mcp),
-            EditCall::MutateBegin { label: label.to_owned() },
-        ).outside_revision(revision))?;
-        match ack.reply {
-            Reply::Mutation(lease) => Ok(lease),
-            _ => Err(Error::kernel(ack.reply)),
-        }
-    }
-
-    /// Commits or aborts the lease. An abort that could not take everything
-    /// back (another writer changed the same values) keeps the work and
-    /// returns the kernel's reason with the revision.
-    pub(crate) fn finish_checked_edit(
-        &mut self, project: &str, writer: u32, lease: u64, commit: bool,
-    ) -> Result<(u64, Option<String>)> {
-        use pm_kernel::EditCall;
-        let call = if commit {
-            EditCall::MutateFinish { lease, ops: Vec::new(), label: None }
-        } else {
-            EditCall::MutateAbort { lease }
-        };
-        let ack = self.call(
-            project, Request::new(Caller::realm(writer, 1, Origin::Mcp), call),
-        )?;
-        let kept = match &ack.notice {
-            Some(pm_kernel::Notice::CommitWithNotice { reason, .. }) => Some(reason.clone()),
-            _ => None,
-        };
-        match &ack.reply {
-            Reply::Bool(true) => Ok((ack.revision, kept)),
-            Reply::Edit(value) if value.ok => Ok((ack.revision, kept)),
-            _ => Err(Error::kernel(ack.reply)),
-        }
-    }
-
     /// [`Self::restore`] from a snapshot in its native form: no JSON
     /// projection, so authored strings (lone surrogates included) come back
     /// byte for byte. Current notes stay, as there.
@@ -1009,6 +1106,25 @@ impl Automation {
             .map_err(|e| Error::conflict(e.message))?;
         Ok(ack.revision)
     }
+    /// A human edit can arrive between grouping the script and undoing it.
+    /// Check both ownership since the mark and the entry at the point of undo.
+    pub(crate) fn undo_since(&mut self, id: &str, mark: &ActorHistoryMark) -> Result<u64> {
+        let conflict = || Error::conflict("History changed during the script. Review the edits before undoing.");
+        let entry = self.squash(id, mark, "Agent · Script")?.ok_or_else(conflict)?;
+        let writer = mark.writer();
+        let ack = self.call(
+            id,
+            Request::new(
+                Caller::realm(writer.realm, writer.generation, Origin::Mcp),
+                pm_kernel::HistoryCall::UndoIfTop { entry },
+            ),
+        )?;
+        match ack.reply {
+            Reply::Bool(true) => Ok(ack.revision),
+            Reply::Bool(false) => Err(conflict()),
+            other => Err(Error::kernel(other)),
+        }
+    }
     pub fn undo(&mut self, id: &str, origin: Origin, writer: u32) -> Result<Ack> {
         self.call(
             id,
@@ -1117,7 +1233,18 @@ impl Automation {
         let h = args["height"].as_u64().unwrap_or(1080);
         let fps = args["fps"].as_f64().unwrap_or(30.0);
         let dur = args["duration"].as_f64().unwrap_or(10.0);
-        let value = json!({"id":id,"compId":pm_kernel::new_id("C"),"compName":"Main","comps":{},"name":name,"w":w,"h":h,"fps":fps,"dur":dur,"work":[0,dur],"bg":"#000000","layers":[],"assets":{},"params":{},"markers":[]});
+        // Settings › Project › Color › Output: SDR unless asked.
+        let output = match args.get("output") {
+            None | Some(Value::Null) => pm_kernel::commands::comps::ProjectOutput::Sdr,
+            Some(o) => o
+                .as_str()
+                .and_then(pm_kernel::commands::comps::ProjectOutput::parse)
+                .ok_or_else(|| Error::invalid("output must be sdr, pq or hlg"))?,
+        };
+        let peak = args["masteringPeak"].as_f64().unwrap_or(1000.0);
+        let mut value = json!({"id":id,"compId":pm_kernel::new_id("C"),"compName":"Main","comps":{},"name":name,"w":w,"h":h,"fps":fps,"dur":dur,"work":[0,dur],"bg":"#000000","layers":[],"assets":{},"params":{},"markers":[]});
+        pm_kernel::model::set_new_project_output(&mut value, output, peak)
+            .map_err(Error::invalid)?;
         if let Some(host) = self.app() {
             host.open(id.clone(), SessionSource::New(model(&value)))?;
         } else {
@@ -1129,7 +1256,11 @@ impl Automation {
             self.adopt(reply)?;
         }
         self.save_library(&id)?;
-        Ok(json!({"projectId":id,"name":name,"width":w,"height":h,"fps":fps,"duration":dur}))
+        let mut result = json!({"projectId":id,"name":name,"width":w,"height":h,"fps":fps,"duration":dur,"output":output.id()});
+        if output.hdr() {
+            result["masteringPeak"] = json!(peak);
+        }
+        Ok(result)
     }
     fn adopt(&mut self, reply: ShellReply) -> Result<String> {
         match reply {
@@ -1168,10 +1299,38 @@ impl Automation {
         {
             return Err(Error::invalid("Invalid projectId"));
         }
+        if let Some(choice) = choice {
+            // A decision names this host's pending offer. Without one (its
+            // ticket expired, or a host that stopped made it) the project is
+            // opened again and the decision answers the new offer, if any.
+            let pending = match self.app() {
+                Some(host) => host.pending_choice(id, choice),
+                None => self.pending_opens.resolve(id, choice),
+            };
+            let choice = match pending {
+                Some(choice) => choice,
+                // Open here already: the ticket was spent; refuse it.
+                None if self.session(id).is_ok() => choice.clone(),
+                None => {
+                    let opened = self.open_project_choice(id, None)?;
+                    if opened["recoveryRequired"] != true {
+                        return Ok(opened);
+                    }
+                    let mut choice = choice.clone();
+                    choice["ticket"] = opened["ticket"].clone();
+                    choice
+                }
+            };
+            return match self.app() {
+                Some(host) => host.decide_recovery(id, &choice),
+                None => {
+                    let (ticket, decision) = self.pending_opens.take(id, &choice)?;
+                    let reply = self.shell(ShellCall::DecideRecovery { ticket, decision })?;
+                    self.finish_open(id, reply)
+                }
+            };
+        }
         if let Some(host) = self.app() {
-            if let Some(choice) = choice {
-                return host.decide_recovery(id, choice);
-            }
             if host.current().is_none_or(|session| session.project != id) {
                 return host.open(
                     id.into(),
@@ -1182,11 +1341,6 @@ impl Automation {
                 );
             }
             return self.project_identity(id);
-        }
-        if let Some(choice) = choice {
-            let (ticket, decision) = self.pending_opens.take(id, choice)?;
-            let reply = self.shell(ShellCall::DecideRecovery { ticket, decision })?;
-            return self.finish_open(id, reply);
         }
         if !self.sessions.contains_key(id) {
             let reply = self.shell(ShellCall::PrepareOpen {
@@ -1204,7 +1358,8 @@ impl Automation {
     }
     fn finish_open(&mut self, id: &str, reply: ShellReply) -> Result<Value> {
         if let ShellReply::RecoveryRequired { ticket, recovery } = reply {
-            return Ok(self.pending_opens.required(id, ticket, recovery));
+            let work = pm_kernel::journal::pending_work(&self.profile.join("journals").join(id));
+            return Ok(self.pending_opens.required(id, ticket, recovery, work));
         }
         let report = if let ShellReply::Opened { info, .. } = &reply {
             crate::project_extensions::open_report(&info.extension_bundle, &self.profile).0
@@ -1247,7 +1402,12 @@ impl Automation {
         let sessions = self.sessions.values().cloned().collect::<Vec<_>>();
         for session in sessions {
             let store = self.store(&session.project)?;
-            let call = if store.path().is_some() && store.is_dirty() {
+            // Only a working file of its own is left to recovery; a library
+            // project carrying its source's path closes into the library.
+            let own_file = self
+                .own_file(&session.project, store.path().map(Into::into))
+                .is_some();
+            let call = if own_file && store.is_dirty() {
                 ShellCall::DeferClose(session.clone())
             } else {
                 ShellCall::Close(session.clone())
@@ -1286,12 +1446,144 @@ impl Automation {
             other => Err(Error::kernel(other)),
         }
     }
+    /// Keeps a session's `pm.state` for the next session of its project and
+    /// run; an empty one is dropped. At most 64 are kept (each up to 64 KB).
+    pub(crate) fn keep_script_state(
+        &mut self,
+        key: String,
+        state: std::collections::BTreeMap<String, Value>,
+    ) {
+        // Also in the profile: each turn of an external client is a new
+        // connection, often to another host process (w227: Sol's reel ids
+        // were gone the next turn). Kept there for an hour of idle.
+        let file = self.script_side_file("state", &key);
+        if state.is_empty() {
+            self.script_states.remove(&key);
+            let _ = std::fs::remove_file(&file);
+            return;
+        }
+        if self.script_states.get(&key) != Some(&state)
+            && let Some(dir) = file.parent()
+            && std::fs::create_dir_all(dir).is_ok()
+            && let Ok(text) = serde_json::to_string(&state)
+        {
+            let _ = std::fs::write(&file, text);
+        }
+        if self.script_states.len() >= 64 && !self.script_states.contains_key(&key) {
+            self.script_states.clear();
+        }
+        self.script_states.insert(key, state);
+    }
+    /// A project and run's `pm.state`: this host's, else one a host kept in
+    /// the profile within the last hour.
+    pub(crate) fn script_state(&self, key: &str) -> Option<std::collections::BTreeMap<String, Value>> {
+        const IDLE: std::time::Duration = std::time::Duration::from_secs(3600);
+        if let Some(state) = self.script_states.get(key) {
+            return Some(state.clone());
+        }
+        let file = self.script_side_file("state", key);
+        let fresh = std::fs::metadata(&file)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age < IDLE));
+        if !fresh {
+            let _ = std::fs::remove_file(&file);
+            return None;
+        }
+        serde_json::from_str(&std::fs::read_to_string(&file).ok()?).ok()
+    }
+    /// Keeps a session's last oversized result for the next session of its
+    /// project and run (at most 16 are kept).
+    pub(crate) fn keep_script_overflow(&mut self, key: String, whole: Option<String>) {
+        let Some(whole) = whole else { return };
+        if self.script_overflows.get(&key) == Some(&whole) {
+            return;
+        }
+        // Also on disk, in the profile: a host that stops between two turns
+        // (and the one that takes over for the next) still has it (w227).
+        let file = self.script_side_file("results", &key);
+        if let Some(dir) = file.parent()
+            && std::fs::create_dir_all(dir).is_ok()
+        {
+            let _ = std::fs::write(&file, &whole);
+        }
+        if self.script_overflows.len() >= 16 && !self.script_overflows.contains_key(&key) {
+            self.script_overflows.clear();
+        }
+        self.script_overflows.insert(key, whole);
+    }
+    /// The kept oversized result of a project and run: this host's, else
+    /// the one a host before it kept in the profile.
+    pub(crate) fn script_overflow(&self, key: &str) -> Option<String> {
+        self.script_overflows
+            .get(key)
+            .cloned()
+            .or_else(|| std::fs::read_to_string(self.script_side_file("results", key)).ok())
+    }
+    /// A `pm.state` value too big to keep inline: kept whole in the
+    /// profile beside the state, which holds a reference to it (w242: a
+    /// 162 KB understand read failed the set and rolled the script back).
+    pub(crate) fn keep_state_value(&self, key: &str, name: &str, text: &str) -> Option<String> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (key, name, text).hash(&mut h);
+        let id = format!("{:016x}", h.finish());
+        let file = self.script_side_file("state-values", &id);
+        std::fs::create_dir_all(file.parent()?).ok()?;
+        std::fs::write(&file, text).ok()?;
+        Some(id)
+    }
+    pub(crate) fn state_value(&self, id: &str) -> Option<Value> {
+        let text = std::fs::read_to_string(self.script_side_file("state-values", id)).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+    /// Keeps a script's returned value as one of the run's last results
+    /// (`pm.result.get(id)`), and returns its id: the run's results count
+    /// up from 1. At most `RESULTS_KEPT` are kept, within `RESULTS_BYTES`.
+    pub(crate) fn keep_script_result(&mut self, key: &str, value: &str) -> u64 {
+        const RESULTS_KEPT: usize = 12;
+        const RESULTS_BYTES: usize = 16 * 1024 * 1024;
+        let file = self.script_side_file("results-kept", key);
+        let mut kept: Vec<(u64, String)> = std::fs::read_to_string(&file)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        let id = kept.last().map_or(1, |(n, _)| n + 1);
+        kept.push((id, value.to_owned()));
+        while kept.len() > RESULTS_KEPT
+            || (kept.len() > 1 && kept.iter().map(|(_, v)| v.len()).sum::<usize>() > RESULTS_BYTES)
+        {
+            kept.remove(0);
+        }
+        if let Some(dir) = file.parent()
+            && std::fs::create_dir_all(dir).is_ok()
+            && let Ok(text) = serde_json::to_string(&kept)
+        {
+            let _ = std::fs::write(&file, text);
+        }
+        id
+    }
+    /// The run's kept results, oldest first, by id.
+    pub(crate) fn script_results(&self, key: &str) -> Vec<(u64, String)> {
+        std::fs::read_to_string(self.script_side_file("results-kept", key))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+    fn script_side_file(&self, kind: &str, key: &str) -> PathBuf {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut h);
+        self.profile
+            .join("mcp")
+            .join(kind)
+            .join(format!("{:016x}.json", h.finish()))
+    }
     pub fn save_project(&mut self, id: &str) -> Result<Value> {
         // Pinned main c7f46a056 mcp-project-tools.ts checks filePath before
         // exporting: an associated working file saves like Cmd-S, retaining
         // external links even when their originals are currently offline.
         let view = self.view(id)?;
-        if let Some(path) = view.path {
+        if let Some(path) = self.own_file(id, view.path.clone()) {
             match self.app() {
                 Some(host) => host.save_document(self.session(id)?, view.document)?,
                 None => self.save_library(id)?,
@@ -1299,15 +1591,54 @@ impl Automation {
             self.emit(id, "saved");
             return Ok(json!({"path":path,"projectId":id}));
         }
+        // A library project that carries its source's path (recovered or
+        // brought in) has no working file to save in place: it saves into
+        // the library (as Cmd-S does, so its next open needs no recovery)
+        // and hands off as an exported file.
+        if view.path.is_some() {
+            let library = self.save_library(id).is_ok();
+            if library {
+                self.emit(id, "saved");
+            }
+            let mut out = self.export_project(id)?;
+            out["savedInLibrary"] = json!(library);
+            return Ok(out);
+        }
         self.export_project(id)
     }
 
+    /// The file a project saves to in place, as Cmd-S decides: a file
+    /// session's own. A library project can carry a path (a recovered or
+    /// brought-in one keeps its source's) and still saves into the library,
+    /// so an agent's save of it writes a project file (w221; the same
+    /// mistake as manage_project's save, w188).
+    fn own_file(&self, id: &str, path: Option<PathBuf>) -> Option<PathBuf> {
+        use pm_kernel::session::SessionDestination;
+        let destination = match &self.backend {
+            Backend::Owned(kernel) => kernel.session_metadata(id).map(|m| m.destination),
+            Backend::App(host) => host
+                .kernel
+                .published(id)
+                .and_then(|p| p.session.as_ref().map(|s| s.destination.clone())),
+        };
+        match destination {
+            Some(SessionDestination::File(_)) | None => path,
+            Some(SessionDestination::Library(_)) => None,
+        }
+    }
+
     pub fn export_project(&mut self, id: &str) -> Result<Value> {
+        self.export_project_named(id, None)
+    }
+    /// The export, its file named `name` when given (else the project's).
+    pub fn export_project_named(&mut self, id: &str, name: Option<&str>) -> Result<Value> {
         let view = self.original_view(id)?;
         std::fs::create_dir_all(&self.exports)?;
         let identity = self.project_identity(id)?;
-        let name = identity["name"]
-            .as_str()
+        let name = name
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .or(identity["name"].as_str())
             .unwrap_or("Project")
             .chars()
             .map(|c| {
@@ -1508,6 +1839,7 @@ mod tests {
                 "revision_conflict"
             );
             assert_eq!(host.squash(&id, &mark, "Agent run").unwrap(), None);
+            assert_eq!(host.undo_since(&id, &mark).unwrap_err().code, "revision_conflict");
             assert_eq!(host.read_document(&id).unwrap(), snapshot);
             assert!(
                 host.kernel()
@@ -1529,6 +1861,7 @@ pub struct ActorAutomation {
     pub kernel: KernelHandle,
     pub engine: Option<Arc<dyn EngineHook>>,
     pub surfaces: Option<Arc<dyn SurfaceHook>>,
+    pub services: Option<Arc<dyn crate::services::McpServices>>,
     pub media_registry: Option<Arc<dyn crate::media::MediaRegistry>>,
     pub export_child: Arc<dyn crate::services::ExportChild>,
 }
@@ -1538,6 +1871,7 @@ impl ActorAutomation {
             kernel,
             engine: None,
             surfaces: None,
+            services: None,
             media_registry: None,
             export_child: Arc::new(crate::services::NativeExportChild),
         }
@@ -1799,4 +2133,67 @@ pub fn composition_snapshot(snapshot: &Snapshot, comp: &str) -> Result<Snapshot>
         )),
         ..snapshot.clone()
     })
+}
+
+/// One effect parameter as an agent needs it before setting it: its key, its
+/// scale and its default (`amount 0–100 =45`, `contrast int -100–100 =0`,
+/// `channel 0 RGB|1 Red|2 Green =0`). Without the scale an agent guessed
+/// 0.35 for a 0–100 vignette and saw nothing change.
+pub(crate) fn parameter_summary(p: &Value) -> Value {
+    let Some(key) = p["k"].as_str() else {
+        return p["k"].clone();
+    };
+    let number = |v: &Value| match v.as_f64() {
+        Some(n) if n.fract() == 0.0 && n.abs() < 1e15 => format!("{}", n as i64),
+        Some(n) => format!("{n}"),
+        None => v.to_string(),
+    };
+    let mut text = key.to_string();
+    if let Some(options) = p["options"].as_array() {
+        let listed = options
+            .iter()
+            .take(8)
+            .map(|o| match o["label"].as_str() {
+                Some(label) if o["v"].as_str() != Some(label) => {
+                    format!("{} {label}", number(&o["v"]))
+                }
+                _ => number(&o["v"]),
+            })
+            .collect::<Vec<_>>()
+            .join("|");
+        let more = if options.len() > 8 { "|…" } else { "" };
+        text += &format!(" {listed}{more}");
+    } else {
+        if p["step"].as_f64() == Some(1.0) {
+            text += " int";
+        } else if let Some(kind) = p["type"].as_str().filter(|t| *t != "number") {
+            text += &format!(" {kind}");
+        }
+        match (
+            p.get("min").filter(|v| v.is_number()),
+            p.get("max").filter(|v| v.is_number()),
+        ) {
+            (Some(a), Some(b)) => text += &format!(" {}–{}", number(a), number(b)),
+            (Some(a), None) => text += &format!(" ≥{}", number(a)),
+            (None, Some(b)) => text += &format!(" ≤{}", number(b)),
+            _ => {}
+        }
+    }
+    match p.get("def") {
+        Some(d) if d.is_number() || d.is_boolean() || d.as_str().is_some_and(|s| s.len() <= 24) => {
+            text += &format!(
+                " ={}",
+                if d.is_string() {
+                    d.as_str().unwrap().to_owned()
+                } else {
+                    number(d)
+                }
+            );
+        }
+        _ => {}
+    }
+    if let Some(unit) = p["unit"].as_str().filter(|u| !u.is_empty()) {
+        text += &format!(" {unit}");
+    }
+    Value::String(text)
 }

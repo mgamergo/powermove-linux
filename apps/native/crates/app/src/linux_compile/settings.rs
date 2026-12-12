@@ -26,7 +26,7 @@ fn chord(event: &KeyDownEvent) -> String {
 
 impl Controller {
     /// Keys, menus and the shortcuts page follow the profile's stored keymap.
-    pub(crate) fn sync_compile_keymap(&mut self) {
+    pub(crate) fn sync_keymap(&mut self) {
         let state = self.kernel.state();
         if self.keymap_revision == Some(state.revision) && !self.shortcuts_page.is_null() {
             return;
@@ -86,7 +86,7 @@ impl Controller {
                         controller.message = "Shortcuts were not saved: the profile closed".into()
                     }
                 }
-                controller.sync_compile_keymap();
+                controller.sync_keymap();
                 controller.update_builtins(cx);
                 cx.notify();
             });
@@ -101,7 +101,7 @@ impl Controller {
         action: &serde_json::Value,
         cx: &mut Context<Self>,
     ) {
-        self.sync_compile_keymap();
+        self.sync_keymap();
         let map = shortcuts::stored(&self.kernel.state());
         self.shortcut_recording = None;
         self.shortcut_asked = None;
@@ -181,7 +181,7 @@ impl Controller {
 
     /// The key Settings › Shortcuts was waiting for.
     pub(crate) fn compile_shortcut_recorded(&mut self, chord: &str, cx: &mut Context<Self>) {
-        self.sync_compile_keymap();
+        self.sync_keymap();
         let map = shortcuts::stored(&self.kernel.state());
         self.builtins.settings_host.record_next_key(false);
         let Some(id) = self.shortcut_recording.take() else {

@@ -26,6 +26,22 @@ const RECIPE: &str = "powermove media thumbnail 2";
 /// At most this many made at once.
 pub(crate) const AT_ONCE: usize = 2;
 
+/// Asset → its poster's key, for views that draw an asset's pictures
+/// outside the Project panel (the timeline's filmstrips).
+fn posters() -> &'static Mutex<HashMap<String, String>> {
+    static POSTERS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    POSTERS.get_or_init(Default::default)
+}
+/// `asset`'s poster key (`thumb/…`), once its poster is made.
+pub fn poster_key(asset: &str) -> Option<String> {
+    posters().lock().ok()?.get(asset).cloned()
+}
+/// The `n`th filmstrip frame (0–7) of `asset`'s video, once made.
+pub fn filmstrip_frame(asset: &str, n: usize) -> Option<PathBuf> {
+    let key = posters().lock().ok()?.get(asset).cloned()?;
+    resolve(&format!("{key}/f{}", n.min(STRIP_FRAMES - 1)))
+}
+
 fn registry() -> &'static Mutex<HashMap<String, PathBuf>> {
     static KEYS: OnceLock<Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
     KEYS.get_or_init(Default::default)
@@ -202,10 +218,57 @@ pub fn register(key: &str, path: PathBuf) {
     }
 }
 pub fn resolve(key: &str) -> Option<PathBuf> {
+    if let Some(raw_path) = key.strip_prefix("local-image:") {
+        return resolve_local_image(raw_path);
+    }
     registry().lock().ok()?.get(key).cloned().or_else(|| {
         let root = agent_cache_root().lock().ok()?.clone()?;
         agent_cached_file(&root, key)
     })
+}
+
+/// Resolves an inline markdown image path for the Agent panel (`local-image:<path>`),
+/// allowing only existing image files inside the Powermove profile or temp directories.
+fn resolve_local_image(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)?;
+    if !matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
+    ) {
+        return None;
+    }
+    let canonical = std::fs::canonicalize(&path).ok()?;
+    if !canonical.is_file() {
+        return None;
+    }
+    let mut allowed_roots = Vec::new();
+    if let Some(cache) = agent_cache_root().lock().ok().and_then(|g| g.clone()) {
+        if let Ok(c) = std::fs::canonicalize(&cache) {
+            allowed_roots.push(c);
+        }
+        // `agent_cache` is typically `<profile>/caches/agent-attachments`; walk up to `<profile>`.
+        if let Some(profile) = cache.parent().and_then(Path::parent)
+            && let Ok(c) = std::fs::canonicalize(profile)
+        {
+            allowed_roots.push(c);
+        }
+    }
+    if let Ok(tmp) = std::fs::canonicalize(std::env::temp_dir()) {
+        allowed_roots.push(tmp);
+    }
+    if allowed_roots.iter().any(|root| canonical.starts_with(root)) {
+        Some(canonical)
+    } else {
+        None
+    }
 }
 /// Drops a key [`register`] made (its picture is gone).
 pub fn forget(key: &str) {
@@ -304,6 +367,9 @@ impl Thumbs {
             if let Ok(mut keys) = registry().lock() {
                 keys.insert(key.clone(), path);
             }
+            if let Ok(mut posters) = posters().lock() {
+                posters.insert(asset.clone(), key.clone());
+            }
             self.ready.insert(asset, key);
         }
     }
@@ -368,6 +434,16 @@ pub(crate) fn make_cancellable(
         return None;
     }
     let (key, file) = key_file(dir, item)?;
+
+    // A video's filmstrip beside its poster (`thumb/<digest>/strip`, and
+    // its frames `thumb/<digest>/f0`…`f7`), for browsers that show clips as
+    // filmstrips or skim them. Best-effort: the poster never waits on it.
+    if item.kind == "video" {
+        filmstrip(dir, key.strip_prefix("thumb/")?, &item.path, ffmpeg, cancel);
+        if is_cancelled(cancel) {
+            return None;
+        }
+    }
     if file.is_file() {
         return Some((key, file));
     }
@@ -394,6 +470,144 @@ pub(crate) fn make_cancellable(
     write_png(&staged, &rgba)?;
     std::fs::rename(&staged, &file).ok()?;
     Some((key, file))
+}
+
+/// Frames in a filmstrip, and each frame's size.
+const STRIP_FRAMES: usize = 8;
+const STRIP_W: usize = 160;
+const STRIP_H: usize = 90;
+
+/// Makes (or finds) a video's filmstrip and its frames under `dir` and
+/// registers their keys.
+fn filmstrip(
+    dir: &Path,
+    digest: &str,
+    path: &Path,
+    ffmpeg: Option<&Path>,
+    cancel: Option<&AtomicBool>,
+) -> Option<()> {
+    let strip = dir.join(format!("{digest}-strip.png"));
+    let frame_file = |n: usize| dir.join(format!("{digest}-f{n}.png"));
+    let made = strip.is_file() && (0..STRIP_FRAMES).all(|n| frame_file(n).is_file());
+    if !made {
+        std::fs::create_dir_all(dir).ok()?;
+        let duration = pm_media::probe::probe(path)
+            .ok()?
+            .probe
+            .duration()
+            .filter(|d| *d > 0.)?;
+        let mut command = std::process::Command::new(ffmpeg?);
+        command
+            .args(["-v", "error", "-i"])
+            .arg(path)
+            .args(["-vf"])
+            .arg(format!(
+                "fps={STRIP_FRAMES}/{duration:.3},scale={STRIP_W}:{STRIP_H}:force_original_aspect_ratio=increase,crop={STRIP_W}:{STRIP_H},tile={STRIP_FRAMES}x1"
+            ))
+            .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"]);
+        let rgba = decode_pixels(command, cancel)?;
+        let (w, h) = (STRIP_W * STRIP_FRAMES, STRIP_H);
+        if rgba.len() != w * h * 4 {
+            return None;
+        }
+        write_png_sized(&strip, &rgba, w as u32, h as u32)?;
+        for n in 0..STRIP_FRAMES {
+            let mut frame = vec![0u8; STRIP_W * STRIP_H * 4];
+            for y in 0..STRIP_H {
+                let from = (y * w + n * STRIP_W) * 4;
+                frame[y * STRIP_W * 4..(y + 1) * STRIP_W * 4]
+                    .copy_from_slice(&rgba[from..from + STRIP_W * 4]);
+            }
+            write_png_sized(&frame_file(n), &frame, STRIP_W as u32, STRIP_H as u32)?;
+        }
+    }
+    register(&format!("thumb/{digest}/strip"), strip);
+    for n in 0..STRIP_FRAMES {
+        register(&format!("thumb/{digest}/f{n}"), frame_file(n));
+    }
+    // Skim frames: a frame for every quarter second (at most 240), for
+    // views that skim a clip (an extension's browser or timeline).
+    if !is_cancelled(cancel) {
+        let _ = skim_frames(dir, digest, path, ffmpeg, cancel);
+    }
+    Some(())
+}
+
+const SKIM_W: usize = 320;
+const SKIM_H: usize = 180;
+const SKIM_MOST: usize = 240;
+
+/// Cache eviction must recognize only the names filmstrip and skim_frames write.
+pub(crate) fn is_preview_suffix(suffix: &str) -> bool {
+    let frame = |prefix: char, count: usize| {
+        suffix.strip_prefix(prefix).is_some_and(|digits| {
+            digits.parse::<usize>().is_ok_and(|n| n < count && digits == n.to_string())
+        })
+    };
+    suffix == "strip" || frame('f', STRIP_FRAMES) || frame('s', SKIM_MOST)
+}
+/// Poster key → (frames, seconds they span).
+fn skims() -> &'static Mutex<HashMap<String, (usize, f64)>> {
+    static SKIMS: OnceLock<Mutex<HashMap<String, (usize, f64)>>> = OnceLock::new();
+    SKIMS.get_or_init(Default::default)
+}
+/// The key of the skim frame nearest `seconds` into the media behind
+/// `poster` (`thumb/<digest>`), once its skim frames are made.
+pub fn skim_key(poster: &str, seconds: f64) -> Option<String> {
+    let (count, duration) = *skims().lock().ok()?.get(poster)?;
+    if count == 0 || !seconds.is_finite() {
+        return None;
+    }
+    let n = ((seconds.max(0.) / duration.max(1e-6)) * count as f64).floor() as usize;
+    Some(format!("{poster}/s{}", n.min(count - 1)))
+}
+/// The skim frame `fraction` (0–1) of the way through the media.
+pub fn skim_key_along(poster: &str, fraction: f64) -> Option<String> {
+    let (_, duration) = *skims().lock().ok()?.get(poster)?;
+    skim_key(poster, fraction.clamp(0., 1.) * duration)
+}
+fn skim_frames(
+    dir: &Path,
+    digest: &str,
+    path: &Path,
+    ffmpeg: Option<&Path>,
+    cancel: Option<&AtomicBool>,
+) -> Option<()> {
+    let duration = pm_media::probe::probe(path).ok()?.probe.duration().filter(|d| *d > 0.)?;
+    let count = ((duration * 4.).ceil() as usize).clamp(8, SKIM_MOST);
+    let file = |n: usize| dir.join(format!("{digest}-s{n}.png"));
+    let made = (0..count).all(|n| file(n).is_file());
+    if !made {
+        let mut command = std::process::Command::new(ffmpeg?);
+        command
+            .args(["-v", "error", "-i"])
+            .arg(path)
+            .args(["-vf"])
+            .arg(format!(
+                "fps={count}/{duration:.3},scale={SKIM_W}:{SKIM_H}:force_original_aspect_ratio=increase,crop={SKIM_W}:{SKIM_H}"
+            ))
+            .args(["-frames:v", &count.to_string(), "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"]);
+        let rgba = decode_pixels(command, cancel)?;
+        let size = SKIM_W * SKIM_H * 4;
+        if rgba.len() < size {
+            return None;
+        }
+        let got = (rgba.len() / size).min(count);
+        for n in 0..count {
+            if is_cancelled(cancel) {
+                return None;
+            }
+            // A short decode repeats its last frame to the end.
+            let at = n.min(got - 1) * size;
+            write_png_sized(&file(n), &rgba[at..at + size], SKIM_W as u32, SKIM_H as u32)?;
+        }
+    }
+    let poster = format!("thumb/{digest}");
+    for n in 0..count {
+        register(&format!("{poster}/s{n}"), file(n));
+    }
+    skims().lock().ok()?.insert(poster, (count, duration));
+    Some(())
 }
 
 /// RGBA8 at [`WIDTH`]×[`HEIGHT`].
@@ -714,8 +928,12 @@ fn waveform(path: &Path) -> Option<Picture> {
 }
 
 fn write_png(path: &Path, rgba: &[u8]) -> Option<()> {
+    write_png_sized(path, rgba, WIDTH, HEIGHT)
+}
+
+fn write_png_sized(path: &Path, rgba: &[u8], width: u32, height: u32) -> Option<()> {
     let file = std::fs::File::create(path).ok()?;
-    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), WIDTH, HEIGHT);
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
     let mut writer = encoder.write_header().ok()?;
@@ -766,6 +984,43 @@ mod tests {
     /// A still, a sequence and an audio file get a thumbnail at thumbnail
     /// size under the cache; a second ask finds the same file; the panel's
     /// key resolves to it only through the registry.
+    /// A video gets its filmstrip and its frames beside its poster, under
+    /// keys the poster's names: `thumb/<digest>/strip` and `…/f0`–`f7`.
+    #[test]
+    fn a_video_gets_a_filmstrip_and_its_frames() {
+        let ffmpeg = std::path::Path::new("/opt/homebrew/bin/ffmpeg");
+        if !ffmpeg.is_file() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("bars.mp4");
+        let made = std::process::Command::new(ffmpeg)
+            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=10", "-t", "2", "-pix_fmt", "yuv420p"])
+            .arg(&clip)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let item = Item {
+            asset: "v".into(),
+            kind: "video".into(),
+            path: clip,
+            at: Some(0.1),
+        };
+        let (key, _) = make(&dir.path().join("thumbs"), &item, Some(ffmpeg)).unwrap();
+        let strip = resolve(&format!("{key}/strip")).expect("a filmstrip");
+        let decoded =
+            png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&strip).unwrap()))
+                .read_info()
+                .unwrap();
+        assert_eq!(
+            (decoded.info().width, decoded.info().height),
+            ((STRIP_W * STRIP_FRAMES) as u32, STRIP_H as u32)
+        );
+        for n in 0..STRIP_FRAMES {
+            assert!(resolve(&format!("{key}/f{n}")).is_some_and(|f| f.is_file()));
+        }
+    }
+
     #[test]
     fn media_get_a_cached_thumbnail_of_their_kind() {
         let dir = tempfile::tempdir().unwrap();

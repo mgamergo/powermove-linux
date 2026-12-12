@@ -29,14 +29,21 @@ set -eu
 for tool in pm-glsl-compiler ffmpeg ffprobe; do
     test -x "$(dirname "$0")/$tool"
 done
+speech="$(dirname "$0")/transcribe"
+test -d "$speech" || speech="$(dirname "$0")/../lib/powermove/transcribe"
+test -f "$speech/contract.json" && test -f "$speech/libtranscribe.so" && test -f "$speech/licenses/LICENSE" || exit 1
 printf '%s\\0' "$@"
 """,
             )
             for helper in (*package.HELPERS, "ffmpeg", "ffprobe"):
                 package.write_executable(binaries / helper, "#!/bin/sh\nexit 0\n")
             stage = root / "tarball"
+            speech = root / "speech"
+            (speech / "licenses").mkdir(parents=True)
+            for name in ("libtranscribe.so", "contract.json", "licenses/LICENSE"):
+                (speech / name).touch()
             with patch.dict(os.environ, {"PATH": str(binaries)}):
-                package.stage_payload(stage, binaries)
+                package.stage_payload(stage, binaries, speech)
             appdir = root / "AppDir"
             package.write_appdir(appdir, stage)
             prefix = root / "local prefix"

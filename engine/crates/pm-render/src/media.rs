@@ -1512,8 +1512,9 @@ pub struct MediaCache {
     /// with a stand-in since the list was reset (0 for a still drawn from
     /// an earlier picture of it).
     pub stand_ins: Vec<usize>,
-    /// A still of this frame was not ready ([`MediaFailure::Pending`]).
-    pub(crate) still_pending: bool,
+    /// A still or cold video layer of this frame was not ready
+    /// ([`MediaFailure::Pending`]).
+    pub(crate) media_pending: bool,
     /// What says the frame being drawn is superseded (viewer frames).
     pub(crate) interrupt: Option<Interrupt>,
     /// Converted video frames no longer in the keyed cache. Their reads
@@ -1574,8 +1575,8 @@ pub struct MediaCache {
 pub enum MediaFailure {
     Unsupported(Feature),
     Failed(String),
-    /// A still whose decode on the prefetch worker outlasted the frame's
-    /// wait, with no earlier picture of it to show: the frame is held
+    /// A still or cold video layer whose decode outlasted the frame's wait,
+    /// with no earlier picture of it to show: the frame is held
     /// ([`crate::RenderError::MediaPending`]) and drawn again when it lands.
     Pending,
 }
@@ -1617,7 +1618,7 @@ impl MediaCache {
             scrub: false,
             playback: None,
             stand_ins: Vec::new(),
-            still_pending: false,
+            media_pending: false,
             interrupt: None,
             free_frames: Vec::new(),
             importer: DecodeImporter::new(device).ok(),
@@ -1757,7 +1758,7 @@ impl MediaCache {
                 self.stand_ins.push(0);
                 return Ok(t);
             }
-            self.still_pending = true;
+            self.media_pending = true;
             return Err(MediaFailure::Pending);
         }
         // A still seen for the first time is decoded once: its facts are
@@ -2378,10 +2379,11 @@ impl MediaCache {
                 .fetch_ready(&src, instance, n, want)
                 .map_err(|e| MediaFailure::Failed(e.to_string()))?
             else {
-                // The cold layer has not landed yet. Count it explicitly
-                // as unavailable rather than calling the frame exact.
-                self.stand_ins.push(usize::MAX);
-                return Ok(None);
+                // The cold layer has not landed yet: hold this frame rather
+                // than presenting a picture without the video layer (which
+                // flashes black at a cut between two video strips).
+                self.media_pending = true;
+                return Err(MediaFailure::Pending);
             };
             if !fetched.exact {
                 self.stand_ins.push(fetched.shown);
@@ -2939,7 +2941,7 @@ impl MediaCache {
             self.apply_shares();
         }
         self.frame_epoch = self.frame_epoch.wrapping_add(1);
-        self.still_pending = false;
+        self.media_pending = false;
         self.image_over = None;
         let frame = self.frame_epoch;
         self.frames.retain(|_, entry| {

@@ -24,6 +24,10 @@ pub use crate::viewer_model::{
 };
 pub(crate) use crate::viewer_model::{GUIDE_TOGGLES, MEDIA_MODES, guide_checked, proxies_checked};
 
+/// How long the outline waits for its picture at most: past it, the
+/// picture is not coming in sync (a failed frame, a hidden viewer).
+const GIZMO_WAIT_AT_MOST: std::time::Duration = std::time::Duration::from_secs(1);
+
 struct MenuIvars {
     actions: async_channel::Sender<Action>,
 }
@@ -96,152 +100,13 @@ pub fn install(entity: &gpui::Entity<Controller>, cx: &mut App) {
                 init
             ]
         };
-        let mut items = vec![];
-        let mut skim_delegate = None;
-        if let Some(view) = view_menu(mtm) {
-            view.addItem(&NSMenuItem::separatorItem(mtm));
-            let output =
-                NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Viewer Output"));
-            for mode in OutputMode::ALL {
-                let item = menu_item(mtm, mode.label(), Action::Output(mode), &target, "");
-                output.addItem(&item);
-                items.push((Action::Output(mode), item));
-            }
-            let parent = menu_item(
-                mtm,
-                "Viewer Output",
-                Action::Output(OutputMode::Sdr),
-                &target,
-                "",
-            );
-            unsafe { parent.setAction(None) };
-            parent.setSubmenu(Some(&output));
-            view.addItem(&parent);
-            let media =
-                NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Viewer Media"));
-            for (mode, label) in MEDIA_MODES {
-                let item = menu_item(mtm, label, Action::Media(mode), &target, "");
-                media.addItem(&item);
-                items.push((Action::Media(mode), item));
-            }
-            let parent = menu_item(
-                mtm,
-                "Viewer Media",
-                Action::Media(MediaMode::Automatic),
-                &target,
-                "",
-            );
-            unsafe { parent.setAction(None) };
-            parent.setSubmenu(Some(&media));
-            view.addItem(&parent);
-            let channels =
-                NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Channels"));
-            for (mode, label, _) in CHANNELS {
-                let item = menu_item(mtm, label, Action::Channels(mode), &target, "");
-                channels.addItem(&item);
-                items.push((Action::Channels(mode), item));
-            }
-            let parent = menu_item(
-                mtm,
-                "Channels",
-                Action::Channels(Channels::Rgb),
-                &target,
-                "",
-            );
-            unsafe { parent.setAction(None) };
-            parent.setSubmenu(Some(&channels));
-            view.addItem(&parent);
-            for (label, action) in [
-                ("Toggle Proxies", Action::ToggleProxies),
-                ("Show Rulers", Action::Rulers),
-                ("Show Grid", Action::Grid),
-                ("Clear Guides", Action::ClearGuides),
-                GUIDE_TOGGLES[0],
-                GUIDE_TOGGLES[1],
-                ("Show Safe Areas", Action::SafeAreas),
-                ("Show Guides", Action::Guides),
-                ("Popout Viewer", Action::Popout),
-            ] {
-                let item = menu_item(mtm, label, action, &target, "");
-                view.addItem(&item);
-                items.push((action, item));
-            }
-            view.addItem(&NSMenuItem::separatorItem(mtm));
-            for (label, action) in [
-                ("Render Selection", Action::RenderSelection),
-                ("Keep Rendered", Action::KeepRendered),
-                ("Delete Rendered Frames", Action::DeleteRendered),
-            ] {
-                view.addItem(&menu_item(mtm, label, action, &target, ""));
-            }
-            view.addItem(&NSMenuItem::separatorItem(mtm));
-            let skim = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Skimming"));
-            let display_only: Retained<DisplayOnly> =
-                unsafe { msg_send![DisplayOnly::alloc(mtm), init] };
-            skim.setDelegate(Some(objc2::runtime::ProtocolObject::from_ref(
-                &*display_only,
-            )));
-            for (label, action, shift) in [
-                ("Skimming", Action::Skimming, false),
-                ("Audio Skimming", Action::AudioSkimming, true),
-            ] {
-                let item = menu_item(mtm, label, action, &target, "s");
-                let mut mask = objc2_app_kit::NSEventModifierFlags::Option;
-                if shift {
-                    mask |= objc2_app_kit::NSEventModifierFlags::Shift;
-                }
-                item.setKeyEquivalentModifierMask(mask);
-                skim.addItem(&item);
-                items.push((action, item));
-            }
-            let parent = menu_item(mtm, "Skimming", Action::Skimming, &target, "");
-            unsafe { parent.setAction(None) };
-            parent.setSubmenu(Some(&skim));
-            view.addItem(&parent);
-            skim_delegate = Some(display_only);
-            view.addItem(&NSMenuItem::separatorItem(mtm));
-            view.addItem(&menu_item(mtm, "Apply LUT…", Action::ApplyLut, &target, ""));
-            view.addItem(&menu_item(
-                mtm,
-                "Interpret Footage…",
-                Action::InterpretFootage,
-                &target,
-                "",
-            ));
-            let interpret = NSMenu::initWithTitle(
-                NSMenu::alloc(mtm),
-                &NSString::from_str("Interpret Selection As"),
-            );
-            interpret.addItem(&menu_item(
-                mtm,
-                "As the File Says",
-                Action::Interpret(None),
-                &target,
-                "",
-            ));
-            for (index, log) in crate::colour::CAMERA_LOGS.iter().enumerate() {
-                let action = Action::Interpret(Some(index));
-                interpret.addItem(&menu_item(mtm, log.label, action, &target, ""));
-            }
-            interpret.addItem(&NSMenuItem::separatorItem(mtm));
-            interpret.addItem(&menu_item(
-                mtm,
-                "Crop to Clean Aperture",
-                Action::CleanAperture,
-                &target,
-                "",
-            ));
-            let parent = menu_item(
-                mtm,
-                "Interpret Selection As",
-                Action::Interpret(None),
-                &target,
-                "",
-            );
-            unsafe { parent.setAction(None) };
-            parent.setSubmenu(Some(&interpret));
-            view.addItem(&parent);
-        }
+        let (items, skim_delegate) = match view_menu(mtm) {
+            Some(view) => add_section(mtm, &view, &target),
+            None => (vec![], None),
+        };
+        // The shell builds the menu bar again when a mod renames its words
+        // or the keymap changes: the section goes back into the new View menu.
+        pm_shell::on_menus_installed(Box::new(reinstall_section));
         MENU.with(|m| {
             *m.borrow_mut() = Some(Menu {
                 _target: target,
@@ -266,13 +131,198 @@ pub fn install(entity: &gpui::Entity<Controller>, cx: &mut App) {
             m.controllers.push(weak);
         }
     });
+    // The checkmarks say the choice from the start: it may have loaded
+    // before this menu existed, and they were only set when it changed.
+    let skimming = entity.read(cx).skimming;
+    update_skim_checks(skimming.on, skimming.audio);
 }
+/// The Viewer section of View: output, media, channels, guides, rendering,
+/// Skimming and interpretation. Returns the items whose checks follow state.
+fn add_section(
+    mtm: MainThreadMarker,
+    view: &NSMenu,
+    target: &MenuTarget,
+) -> (Vec<(Action, Retained<NSMenuItem>)>, Option<Retained<DisplayOnly>>) {
+    let mut items = vec![];
+    let mut skim_delegate = None;
+    view.addItem(&NSMenuItem::separatorItem(mtm));
+    let output =
+        NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Viewer Output"));
+    for mode in OutputMode::ALL {
+        let item = menu_item(mtm, mode.label(), Action::Output(mode), &target, "");
+        output.addItem(&item);
+        items.push((Action::Output(mode), item));
+    }
+    let parent = menu_item(
+        mtm,
+        "Viewer Output",
+        Action::Output(OutputMode::Sdr),
+        &target,
+        "",
+    );
+    unsafe { parent.setAction(None) };
+    parent.setSubmenu(Some(&output));
+    view.addItem(&parent);
+    let media =
+        NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Viewer Media"));
+    for (mode, label) in MEDIA_MODES {
+        let item = menu_item(mtm, label, Action::Media(mode), &target, "");
+        media.addItem(&item);
+        items.push((Action::Media(mode), item));
+    }
+    let parent = menu_item(
+        mtm,
+        "Viewer Media",
+        Action::Media(MediaMode::Automatic),
+        &target,
+        "",
+    );
+    unsafe { parent.setAction(None) };
+    parent.setSubmenu(Some(&media));
+    view.addItem(&parent);
+    let channels =
+        NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Channels"));
+    for (mode, label, _) in CHANNELS {
+        let item = menu_item(mtm, label, Action::Channels(mode), &target, "");
+        channels.addItem(&item);
+        items.push((Action::Channels(mode), item));
+    }
+    let parent = menu_item(
+        mtm,
+        "Channels",
+        Action::Channels(Channels::Rgb),
+        &target,
+        "",
+    );
+    unsafe { parent.setAction(None) };
+    parent.setSubmenu(Some(&channels));
+    view.addItem(&parent);
+    for (label, action) in [
+        ("Toggle Proxies", Action::ToggleProxies),
+        ("Show Rulers", Action::Rulers),
+        ("Show Grid", Action::Grid),
+        ("Clear Guides", Action::ClearGuides),
+        GUIDE_TOGGLES[0],
+        GUIDE_TOGGLES[1],
+        ("Show Safe Areas", Action::SafeAreas),
+        ("Show Guides", Action::Guides),
+        ("Popout Viewer", Action::Popout),
+    ] {
+        let item = menu_item(mtm, label, action, &target, "");
+        view.addItem(&item);
+        items.push((action, item));
+    }
+    view.addItem(&NSMenuItem::separatorItem(mtm));
+    for (label, action) in [
+        ("Render Selection", Action::RenderSelection),
+        ("Keep Rendered", Action::KeepRendered),
+        ("Delete Rendered Frames", Action::DeleteRendered),
+    ] {
+        view.addItem(&menu_item(mtm, label, action, &target, ""));
+    }
+    view.addItem(&NSMenuItem::separatorItem(mtm));
+    let skim = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Skimming"));
+    let display_only: Retained<DisplayOnly> =
+        unsafe { msg_send![DisplayOnly::alloc(mtm), init] };
+    skim.setDelegate(Some(objc2::runtime::ProtocolObject::from_ref(
+        &*display_only,
+    )));
+    for (label, action, shift) in [
+        ("Skimming", Action::Skimming, false),
+        ("Audio Skimming", Action::AudioSkimming, true),
+    ] {
+        let item = menu_item(mtm, label, action, &target, "s");
+        let mut mask = objc2_app_kit::NSEventModifierFlags::Option;
+        if shift {
+            mask |= objc2_app_kit::NSEventModifierFlags::Shift;
+        }
+        item.setKeyEquivalentModifierMask(mask);
+        skim.addItem(&item);
+        items.push((action, item));
+    }
+    let parent = menu_item(mtm, "Skimming", Action::Skimming, &target, "");
+    unsafe { parent.setAction(None) };
+    parent.setSubmenu(Some(&skim));
+    view.addItem(&parent);
+    skim_delegate = Some(display_only);
+    view.addItem(&NSMenuItem::separatorItem(mtm));
+    view.addItem(&menu_item(mtm, "Apply LUT…", Action::ApplyLut, &target, ""));
+    view.addItem(&menu_item(
+        mtm,
+        "Interpret Footage…",
+        Action::InterpretFootage,
+        &target,
+        "",
+    ));
+    let interpret = NSMenu::initWithTitle(
+        NSMenu::alloc(mtm),
+        &NSString::from_str("Interpret Selection As"),
+    );
+    interpret.addItem(&menu_item(
+        mtm,
+        "As the File Says",
+        Action::Interpret(None),
+        &target,
+        "",
+    ));
+    for (index, log) in crate::colour::CAMERA_LOGS.iter().enumerate() {
+        let action = Action::Interpret(Some(index));
+        interpret.addItem(&menu_item(mtm, log.label, action, &target, ""));
+    }
+    interpret.addItem(&NSMenuItem::separatorItem(mtm));
+    interpret.addItem(&menu_item(
+        mtm,
+        "Crop to Clean Aperture",
+        Action::CleanAperture,
+        &target,
+        "",
+    ));
+    let parent = menu_item(
+        mtm,
+        "Interpret Selection As",
+        Action::Interpret(None),
+        &target,
+        "",
+    );
+    unsafe { parent.setAction(None) };
+    parent.setSubmenu(Some(&interpret));
+    view.addItem(&parent);
+    (items, skim_delegate)
+}
+
+/// After the shell rebuilt the menu bar: the section again, its checks as
+/// they were.
+fn reinstall_section() {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let Some(view) = view_menu(mtm) else { return };
+    MENU.with(|m| {
+        if let Some(m) = &mut *m.borrow_mut() {
+            let (items, delegate) = add_section(mtm, &view, &m._target);
+            m.items = items;
+            m._skim_delegate = delegate;
+        }
+    });
+    let (on, audio) = LAST_SKIM.with(|s| s.get());
+    update_skim_checks(on, audio);
+    if let Some((output, media, channels, rulers_grid, safe, guides, popout)) =
+        LAST_CHECKS.with(|c| c.get())
+    {
+        update_checks(output, media, channels, rulers_grid, safe, guides, popout);
+    }
+}
+thread_local! { static LAST_SKIM: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((true, true)) }; }
+type Checks = (OutputMode, MediaMode, Channels, [bool; 2], bool, bool, bool);
+thread_local! { static LAST_CHECKS: std::cell::Cell<Option<Checks>> = const { std::cell::Cell::new(None) }; }
+
 fn view_menu(_: MainThreadMarker) -> Option<Retained<NSMenu>> {
     let app = objc2_app_kit::NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
     app.mainMenu()?
         .itemArray()
         .iter()
-        .find(|i| i.title().to_string() == "View")?
+        .find(|i| {
+            let title = i.title().to_string();
+            title == "View" || title == pm_shell::strings::apply("View")
+        })?
         .submenu()
 }
 fn menu_item(
@@ -322,6 +372,9 @@ pub fn update_checks(
     guides: bool,
     popout: bool,
 ) {
+    LAST_CHECKS.with(|c| {
+        c.set(Some((output, media, channels, [rulers, grid], safe, guides, popout)))
+    });
     MENU.with(|m| {
         if let Some(m) = &*m.borrow() {
             for (action, item) in &m.items {
@@ -358,6 +411,7 @@ pub fn update_checks(
 
 /// Checkmarks of View ▸ Skimming.
 pub fn update_skim_checks(skimming: bool, audio: bool) {
+    LAST_SKIM.with(|s| s.set((skimming, audio)));
     MENU.with(|m| {
         if let Some(m) = &*m.borrow() {
             for (action, item) in &m.items {
@@ -905,7 +959,8 @@ impl Controller {
         cx.notify();
     }
     /// The outline and handles: drawn by the app over the picture
-    /// (`gizmo_layer`), so they follow the pointer whatever a frame costs.
+    /// (`gizmo_layer`), on screen with the first picture of the revision
+    /// they show (`gizmo_depicts`), never ahead of it.
     pub fn set_gizmos(
         &mut self,
         lines: Vec<OverlayLine>,
@@ -917,15 +972,33 @@ impl Controller {
         };
         let scale = host.window.backingScaleFactor();
         drop(host);
-        if self.gizmo_layer.as_ref().is_none_or(|l| !l.on(&parent)) {
-            self.gizmo_layer = Some(crate::gizmo_layer::GizmoLayer::new(parent));
+        self.gizmo_lock.attach(parent);
+        self.gizmo_lock.draw(crate::gizmo_layer::Drawing {
+            depicts: if at.is_some() {
+                self.gizmo_depicts
+            } else {
+                crate::gizmo_layer::Depicts::Now
+            },
+            lines,
+            marks: self.gizmo_marks.clone(),
+            at,
+            scale,
+            since: std::time::Instant::now(),
+        });
+    }
+    /// The picture on screen finished: outlines waiting for it (or an
+    /// earlier one) that its present didn't take show now; one waiting past
+    /// `GIZMO_WAIT_AT_MOST` (a failed frame, a hidden viewer) shows anyway.
+    pub fn settle_gizmos(&self, frame: Option<&pm_engine_service::FrameReport>) {
+        if let Some(frame) = frame {
+            self.gizmo_lock.retired(frame.stamp.revision);
         }
-        let layer = self.gizmo_layer.as_mut().unwrap();
-        match at {
-            Some(at) if !lines.is_empty() || !self.gizmo_marks.is_empty() => {
-                layer.set(&lines, &self.gizmo_marks, at, scale)
-            }
-            _ => layer.clear(),
+        if self
+            .gizmo_lock
+            .waiting_since()
+            .is_some_and(|since| since.elapsed() >= GIZMO_WAIT_AT_MOST)
+        {
+            self.gizmo_lock.flush();
         }
     }
     /// Guides first; a huge selection loses its last boxes, never the guides.
@@ -933,8 +1006,16 @@ impl Controller {
     /// beyond a float) are left out, never unwrapped: this runs on the main
     /// thread for whatever the document holds.
     fn overlay(&self) -> OverlayGeometry {
-        OverlayGeometry::lossy(overlay_lines(self.safe_areas, self.guides))
+        OverlayGeometry::lossy(overlay_lines(self.safe_areas, self.guides, &self.guide_look))
             .with_channels(self.channels)
+    }
+    /// A look changed the viewer's guides: both viewers draw them again.
+    pub fn follow_guide_look(&mut self, t: &pm_design::Tokens) {
+        let look = t.look.styles.materials.guides;
+        if self.guide_look != look {
+            self.guide_look = look;
+            self.apply_viewer_options();
+        }
     }
     /// Re-applies output mode, media, Preview Resolution and overlays to
     /// every viewer of this editor (after any viewer is created or an option
@@ -947,7 +1028,7 @@ impl Controller {
             (self.viewer.as_ref(), self.overlay()),
             (
                 popout.as_ref(),
-                OverlayGeometry::lossy(overlay_lines(self.safe_areas, self.guides))
+                OverlayGeometry::lossy(overlay_lines(self.safe_areas, self.guides, &self.guide_look))
                     .with_channels(self.channels),
             ),
         ];
@@ -1084,10 +1165,33 @@ mod tests {
         assert_eq!(OutputMode::Pq.mastering().params().unwrap()[0], 1.);
         assert_eq!(OutputMode::Hlg.mastering().params().unwrap()[0], 2.);
     }
+    /// Looks slice 5: the viewer scope's `materials.guides` colour the
+    /// guides and safe areas (both viewers draw `overlay_lines`); stock
+    /// keeps today's colours, and a look keeps the stock alpha.
+    #[test]
+    fn guide_colours_follow_the_viewer_look() {
+        let stock = overlay_lines(true, true, &Default::default());
+        assert!(stock[..8].iter().all(|l| l.color == SAFE_COLOR));
+        assert!(stock[8..].iter().all(|l| l.color == GUIDE_COLOR));
+        let t = pm_design::Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility::default())
+            .with_recipes(std::sync::Arc::new(
+                pm_design::look::Recipes::parse(&serde_json::json!({"scopes":{"viewer":{"materials":{"guides":{"color":"#ffffff","safe":"#ff0000"}}}}}))
+                    .unwrap(),
+            ));
+        assert_eq!(t.panel("timeline").look.styles.materials.guides, Default::default());
+        let look = t.panel("viewer").look.styles.materials.guides;
+        let lines = overlay_lines(true, true, &look);
+        let near = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-4);
+        assert!(lines[8..].iter().all(|l| near(l.color, [1., 1., 1., GUIDE_COLOR[3]])), "{:?}", lines[8].color);
+        // sRGB red in linear P3: mostly red with a little green and blue.
+        let red = lines[0].color;
+        assert!(red[0] > 0.8 && red[1] < 0.05 && red[2] < 0.02 && red[3] == SAFE_COLOR[3], "{red:?}");
+        assert_eq!(lines.iter().map(|l| l.ends).collect::<Vec<_>>(), stock.iter().map(|l| l.ends).collect::<Vec<_>>());
+    }
     #[test]
     fn overlays_are_normalized_closed_rectangles_and_fit_the_engine_limit() {
-        assert!(overlay_lines(false, false).is_empty());
-        let safe = overlay_lines(true, false);
+        assert!(overlay_lines(false, false, &Default::default()).is_empty());
+        let safe = overlay_lines(true, false, &Default::default());
         assert_eq!(safe.len(), 8);
         // Action safe inset 3.5 %, title safe 5 % on every edge.
         assert!((safe[0].ends[0] - 0.035).abs() < 1e-6);
@@ -1098,7 +1202,7 @@ mod tests {
                 assert_eq!(end, next, "edges join into a closed rectangle");
             }
         }
-        let all = overlay_lines(true, true);
+        let all = overlay_lines(true, true, &Default::default());
         assert_eq!(all.len(), 8 + 4 + 2);
         assert!(all.len() <= OverlayGeometry::MAX_LINES);
         assert!(

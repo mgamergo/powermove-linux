@@ -145,16 +145,11 @@ impl Controller {
                 Ok(Value::Null)
             }
             "agent.settings" => {
-                let plans = runtime
-                    .agent_accounts()
-                    .is_some_and(|accounts| match accounts.aero() {
-                        pm_agents::inference::Standing::Free(_) => true,
-                        pm_agents::inference::Standing::Ready { billing, .. } => {
-                            billing.out_of_credits()
-                        }
-                        _ => false,
-                    });
-                let section = if plans { "account" } else { "providers" };
+                let section = match input["section"].as_str() {
+                    Some("account") => "account",
+                    Some("transcription") => "transcription",
+                    _ => "providers",
+                };
                 self.builtins.settings_page = Some(section.into());
                 self.host.borrow().send_command("settings", vec![]);
                 Ok(Value::Null)
@@ -377,7 +372,10 @@ impl Controller {
                 }).detach();
                 Ok(Value::Null)
             }
-            "agent.subscribe" => Err("Subscriptions are unavailable in the Linux workspace".into()),
+            "agent.subscribe" => {
+                self.cloud_command("cloudSubscribeOffered", cx);
+                Ok(Value::Null)
+            }
             _ => Err(format!("Native service unavailable: {operation}")),
         }
     }

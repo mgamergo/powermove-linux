@@ -1,8 +1,11 @@
 //! Primary storyline edits and detachable source audio. Each plan is one undo step.
 use crate::{Layer, ModelError, Plan, TimelineModel, interaction::finite, tracks};
 use pm_kernel::{
-    Command, ContentCommand, LayerCommand,
-    commands::{layers::AddLayer, timing::TimingCommand},
+    Command, ContentCommand, GroupCommand, LayerCommand,
+    commands::{
+        layers::{AddLayer, LayerPatch},
+        timing::TimingCommand,
+    },
 };
 use pm_model::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -17,12 +20,27 @@ impl TimelineModel {
     }
 
     fn primary_clips(&self) -> Vec<&Layer> {
-        self.track_layout()
+        let layout = self.track_layout();
+        let bottom_groups: HashSet<_> = layout
+            .bands
+            .iter()
+            .filter(|b| b.area == tracks::Area::Video && b.lane_start == 0)
+            .map(|b| b.id.as_str())
+            .collect();
+        layout
             .items
             .iter()
-            .filter(|item| item.area == tracks::Area::Video && item.lane == 0 && item.depth == 0)
+            .filter(|item| {
+                item.area == tracks::Area::Video
+                    && item.depth == 0
+                    && (item.lane == 0 || bottom_groups.contains(item.id.as_str()))
+            })
             .filter_map(|item| self.index.layer(&item.id))
             .collect()
+    }
+
+    pub fn on_storyline(&self, id: &str) -> bool {
+        self.primary_clips().iter().any(|clip| clip.id == id)
     }
 
     pub fn storyline_end(&self) -> f64 {
@@ -31,6 +49,10 @@ impl TimelineModel {
             .map(|l| self.index.strip_span(l))
             .map(|(from, duration)| from + duration)
             .fold(0., f64::max)
+    }
+
+    fn can_move_strip(&self, layer: &Layer) -> bool {
+        !layer.effectively_locked && !self.index.has_locked_descendant(&layer.id)
     }
 
     /// Pin the current lane assignments before changing any times. Return the
@@ -48,7 +70,14 @@ impl TimelineModel {
                 "Select media with a positive duration.".into(),
             ));
         }
-        let eps = 0.25 / self.index.fps.max(1.);
+        // AddLayer places at the composition root. Never open a gap inside
+        // a focused group for media that will land outside it.
+        if self.active_focused_group().is_some() {
+            return Err(ModelError::KernelPlan(
+                "Leave the focused group before placing media on the storyline.".into(),
+            ));
+        }
+        let eps = 1e-9;
         let lanes = tracks::relative_lanes(&self.index, &self.reveal);
         let primary = self.primary_clips();
         let track = primary
@@ -63,9 +92,21 @@ impl TimelineModel {
             if from + length <= time + eps || (!insert && from >= time + duration - eps) {
                 continue;
             }
-            if clip.effectively_locked {
+            if !self.can_move_strip(clip) {
                 return Err(ModelError::KernelPlan(
                     "Unlock the affected storyline clips first.".into(),
+                ));
+            }
+            if (!insert || from < time - eps)
+                && self
+                    .index
+                    .expanded_ids(std::slice::from_ref(&clip.id))
+                    .iter()
+                    .filter_map(|id| self.index.layer(id))
+                    .any(|member| member.detached_audio.is_some())
+            {
+                return Err(ModelError::KernelPlan(
+                    "Relink detached audio before cutting its video.".into(),
                 ));
             }
             if !insert {
@@ -86,10 +127,22 @@ impl TimelineModel {
         if insert {
             for l in &self.index.layers {
                 if l.group.is_none()
-                    && !l.effectively_locked
+                    && self.can_move_strip(l)
                     && self.index.strip_span(l).0 >= time - eps
                 {
                     moving.push(l.id.clone());
+                }
+            }
+            // A moved picture and its sound must both move, including when
+            // one is inside a group or has been locked separately.
+            let moved: HashSet<_> = self.index.expanded_ids(&moving).into_iter().collect();
+            for l in &self.index.layers {
+                if let Some(id) = &l.detached_audio
+                    && moved.contains(&l.id) != moved.contains(id)
+                {
+                    return Err(ModelError::KernelPlan(
+                        "Move the detached audio and its video together before inserting.".into(),
+                    ));
                 }
             }
             if !moving.is_empty() {
@@ -123,21 +176,61 @@ impl TimelineModel {
                 .0
                 .total_cmp(&self.index.strip_span(b).0)
         });
-        let deleted: HashSet<_> = ids.iter().map(String::as_str).collect();
+        let deleted: HashSet<_> = self.index.expanded_ids(ids).into_iter().collect();
+        let scope = self.active_focused_group();
+        // Duplication can leave two clips referring to one detached track.
+        // Moving that track for one picture would desynchronize the other.
+        let mut owners = HashMap::new();
+        for id in self
+            .index
+            .layers
+            .iter()
+            .filter_map(|l| l.detached_audio.as_deref())
+        {
+            *owners.entry(id).or_insert(0usize) += 1;
+        }
         let mut shifts = HashMap::new();
         let mut shift = 0.;
         for l in clips {
             if deleted.contains(l.id.as_str()) {
                 shift += self.index.strip_span(l).1;
-            } else if shift > 0. && !l.effectively_locked {
-                shifts.insert(l.id.as_str(), shift);
-                if let Some(audio) = l.detached_audio.as_deref()
-                    && self
-                        .index
-                        .layer(audio)
-                        .is_some_and(|a| a.kind == "audio" && a.asset == l.asset)
-                {
-                    shifts.insert(audio, shift);
+            } else if shift > 0. {
+                // A locked clip is a barrier. A deletion farther along may
+                // start a fresh ripple, but this one cannot cross the lock.
+                if !self.can_move_strip(l) {
+                    shift = 0.;
+                    continue;
+                }
+                let members = self.index.expanded_ids(std::slice::from_ref(&l.id));
+                let mut connected = Vec::new();
+                for member in members.iter().filter_map(|id| self.index.layer(id)) {
+                    connected.push(member.id.as_str());
+                    let Some(id) = &member.detached_audio else {
+                        continue;
+                    };
+                    if deleted.contains(id) {
+                        continue;
+                    }
+                    if owners[id.as_str()] > 1 {
+                        shift = 0.;
+                        break;
+                    }
+                    if members.contains(id) {
+                        continue;
+                    }
+                    let Some(audio) = self.index.layer(id).filter(|a| {
+                        a.kind == "audio"
+                            && a.asset == member.asset
+                            && a.group.as_deref() == scope
+                            && !a.effectively_locked
+                    }) else {
+                        shift = 0.;
+                        break;
+                    };
+                    connected.push(audio.id.as_str());
+                }
+                if shift > 0. {
+                    shifts.extend(connected.into_iter().map(|id| (id, shift)));
                 }
             }
         }
@@ -154,7 +247,10 @@ impl TimelineModel {
             .into(),
         ];
         for l in &self.index.layers {
-            if l.group.is_some() || l.effectively_locked || deleted.contains(l.id.as_str()) {
+            if l.group.as_deref() != scope
+                || !self.can_move_strip(l)
+                || deleted.contains(l.id.as_str())
+            {
                 continue;
             }
             if let Some(delta) = shifts
@@ -197,6 +293,11 @@ impl TimelineModel {
             let Some(asset) = video.asset.as_ref() else {
                 continue;
             };
+            if video.visibility_animated {
+                return Err(ModelError::KernelPlan(
+                    "Link Clips requires constant video visibility.".into(),
+                ));
+            }
             if video.complex_timing || (video.speed - 1.).abs() > 1e-6 || video.gain_animated {
                 return Err(ModelError::KernelPlan(
                     "Link Clips requires 100% speed, no time remapping and a constant audio level."
@@ -232,11 +333,14 @@ impl TimelineModel {
                         )));
                     }
                     if a.solo
+                        || a.group != video.group
+                        || (a.visible && (!video.visible || a.audio_muted))
+                        || a.pitch_follows_speed != video.pitch_follows_speed
                         || a.visibility_animated
                         || a.gain_animated
                         || a.has_keyframed_channels()
-                        || a.fade_in > 0.
-                        || a.fade_out > 0.
+                        || a.fade_in != video.fade_in
+                        || a.fade_out != video.fade_out
                         || a.has_authored_transition
                         || !a.effects.is_empty()
                         || a.gain > 4.
@@ -264,6 +368,14 @@ impl TimelineModel {
                 content.insert("asset", Value::from(asset.as_str()));
                 content.insert("trim", Value::from(video.trim));
                 content.insert("gain", Value::from(video.gain));
+                if video.pitch_follows_speed {
+                    content.insert("pitch", Value::from("follow"));
+                }
+                for (key, fade) in [("fadeIn", video.fade_in), ("fadeOut", video.fade_out)] {
+                    if fade > 0. {
+                        content.insert(key, Value::from(fade));
+                    }
+                }
                 commands.push(
                     LayerCommand::Add(Box::new(AddLayer {
                         id: id.clone(),
@@ -279,7 +391,7 @@ impl TimelineModel {
                         parent: None,
                         blend: None,
                         motion_blur: None,
-                        visible: Some(!video.audio_muted),
+                        visible: Some(video.visible && !video.audio_muted),
                         shy: None,
                         collapsed: None,
                         track: None,
@@ -287,6 +399,28 @@ impl TimelineModel {
                     }))
                     .into(),
                 );
+                if let Some(group) = &video.group {
+                    commands.push(
+                        GroupCommand::MoveToGroup {
+                            layer_ids: vec![id.clone()],
+                            group: Some(group.clone()),
+                            time,
+                        }
+                        .into(),
+                    );
+                }
+                if video.solo {
+                    commands.push(
+                        LayerCommand::Set {
+                            layer_id: id.clone(),
+                            patch: LayerPatch {
+                                solo: Some(true),
+                                ..Default::default()
+                            },
+                        }
+                        .into(),
+                    );
+                }
                 patch.insert("audioMuted", Value::Bool(true));
                 patch.insert("detachedAudio", Value::from(id));
             }
