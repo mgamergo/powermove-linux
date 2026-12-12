@@ -103,16 +103,7 @@ impl Controller {
             let support = crate::viewer_model::linux_output_support(&probe, false, false);
             if !support.supports(self.output_mode) {
                 self.output_mode = OutputMode::Sdr;
-                let system = if let Some(error) = &probe.unavailable {
-                    format!(" Wayland probe unavailable: {error}.")
-                } else {
-                    let missing = probe.missing(requested_output == OutputMode::Pq);
-                    if missing.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" System gates missing: {}.", missing.join(", "))
-                    }
-                };
+                let system = crate::viewer_model::linux_gate_detail(&probe, requested_output);
                 self.message = format!(
                     "{}. Linux viewer output remains SDR because GPUI/wgpu HDR presentation wiring is missing.{system}",
                     crate::viewer_model::OutputUnsupported(requested_output)
@@ -137,16 +128,7 @@ impl Controller {
                 let system = match unsupported.0 {
                     OutputMode::Pq | OutputMode::Hlg => {
                         let probe = crate::linux_output::probe_wayland();
-                        if let Some(error) = &probe.unavailable {
-                            format!(" Wayland probe unavailable: {error}.")
-                        } else {
-                            let missing = probe.missing(unsupported.0 == OutputMode::Pq);
-                            if missing.is_empty() {
-                                String::new()
-                            } else {
-                                format!(" System gates missing: {}.", missing.join(", "))
-                            }
-                        }
+                        crate::viewer_model::linux_gate_detail(&probe, unsupported.0)
                     }
                     _ => String::new(),
                 };

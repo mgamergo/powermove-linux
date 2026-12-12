@@ -121,6 +121,26 @@ pub(crate) fn linux_output_support(
     }
 }
 
+/// The compositor-side detail of a refused Linux output mode for viewer
+/// messages: which system gates are missing, or why the probe itself is
+/// unavailable. Every Linux output path reports through this one helper so a
+/// refusal never differs between shells.
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_gate_detail(
+    probe: &crate::linux_output::LinuxHdrProbe,
+    mode: OutputMode,
+) -> String {
+    if let Some(error) = &probe.unavailable {
+        return format!(" Wayland probe unavailable: {error}.");
+    }
+    let missing = probe.missing(mode == OutputMode::Pq);
+    if missing.is_empty() {
+        String::new()
+    } else {
+        format!(" System gates missing: {}.", missing.join(", "))
+    }
+}
+
 /// An output mode the platform presenter truthfully refuses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OutputUnsupported(pub OutputMode);

@@ -17,19 +17,31 @@ pub(crate) struct OutputColorDescription {
     pub min_luminance: Option<f32>,
     pub max_luminance: Option<f32>,
     pub reference_luminance: Option<f32>,
+    pub target_min_luminance: Option<f32>,
+    pub target_max_luminance: Option<f32>,
 }
 
 impl OutputColorDescription {
     /// End-to-end HDR means the output has useful headroom above its reference
     /// white. The floor and ratio exclude marginal numeric differences on SDR panels.
     pub(crate) fn hdr(self) -> bool {
-        let Some(max) = self.max_luminance else {
-            return false;
-        };
         let Some(reference) = self.reference_luminance else {
             return false;
         };
-        reference > 0. && max >= 203. && max > reference * 1.2
+        // The target volume is the display's own evidence when the compositor
+        // reports it. The primary volume maximum cannot speak for a PQ output:
+        // the protocol fixes it at min + 10,000 cd/m² whatever the panel
+        // reproduces, so without target evidence the peak is unknown and the
+        // gate stays closed. Other encodings carry a real volume maximum.
+        let peak = if self.transfer == Some(TF_ST2084_PQ) {
+            self.target_max_luminance
+        } else {
+            self.target_max_luminance.or(self.max_luminance)
+        };
+        let Some(peak) = peak else {
+            return false;
+        };
+        reference > 0. && peak >= 203. && peak > reference * 1.2
     }
 }
 
@@ -119,6 +131,8 @@ mod tests {
             min_luminance: Some(0.0005),
             max_luminance: Some(1000.),
             reference_luminance: Some(203.),
+            target_min_luminance: Some(0.0005),
+            target_max_luminance: Some(1000.),
         };
         let ready = LinuxHdrProbe {
             color_manager_version: Some(2),
@@ -137,6 +151,7 @@ mod tests {
             outputs: vec![OutputColorDescription {
                 max_luminance: Some(80.),
                 reference_luminance: Some(80.),
+                target_max_luminance: Some(80.),
                 ..ready_output
             }],
             ..ready.clone()
@@ -156,6 +171,28 @@ mod tests {
             ..ready.clone()
         };
         assert!(!zero_reference.compositor_supports(true));
+
+        // The protocol fixes a PQ description's primary-volume maximum at
+        // min + 10,000 cd/m², so that field alone can never prove headroom.
+        let pq_without_target = OutputColorDescription {
+            target_min_luminance: None,
+            target_max_luminance: None,
+            ..ready_output
+        };
+        assert_eq!(pq_without_target.max_luminance, Some(1000.));
+        assert!(
+            !pq_without_target.hdr(),
+            "a PQ volume maximum says nothing without target evidence"
+        );
+        // Other encodings carry a real volume maximum, so the target range
+        // is only preferred evidence there.
+        let hlg_without_target = OutputColorDescription {
+            transfer: Some(TF_HLG),
+            target_min_luminance: None,
+            target_max_luminance: None,
+            ..ready_output
+        };
+        assert!(hlg_without_target.hdr());
 
         let no_hlg = LinuxHdrProbe {
             transfer_functions: vec![TF_ST2084_PQ],
@@ -377,6 +414,10 @@ fn probe_wayland_inner() -> Result<LinuxHdrProbe> {
                     info.min_luminance = Some(min_lum as f32 / 10000.);
                     info.max_luminance = Some(max_lum as f32);
                     info.reference_luminance = Some(reference_lum as f32);
+                }
+                wp_image_description_info_v1::Event::TargetLuminance { min_lum, max_lum } => {
+                    info.target_min_luminance = Some(min_lum as f32 / 10000.);
+                    info.target_max_luminance = Some(max_lum as f32);
                 }
                 wp_image_description_info_v1::Event::IccFile { icc, .. } => {
                     drop(icc);
