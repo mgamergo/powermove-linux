@@ -37,7 +37,8 @@ function rng(seed) {
 const CHANNELS = ['position.x', 'position.y', 'anchor.x', 'anchor.y', 'scale.x', 'scale.y', 'rotation', 'opacity', 'skew',
   'position.z', 'rotation.x', 'rotation.y', 'orientation.z', 'scale.z', 'perspective'];
 const EXPRESSIONS = ['value + 10', 'time * 30', 'Math.sin(time * 3) * 50 + value', 'wiggle(2, 10)', 'value *', 'Math.atan2(time, 2) * 100',
-  'Math.pow(time + 1, 1.7)', 'clamp(time * 100, 0, 50)', 'random() * 10', 'layer.from + t', 'comp.w / 4', 'param("size")', 'loop(value)', 'ease(time, 0, 2, 0, 100)'];
+  'Math.pow(time + 1, 1.7)', 'Math.pow(time + 2, -3)', 'Math.pow(-(time + 2), 3)', 'Math.pow(1e308, -0.5)',
+  'Math.pow(2, -1075)', 'clamp(time * 100, 0, 50)', 'random() * 10', 'layer.from + t', 'comp.w / 4', 'param("size")', 'loop(value)', 'ease(time, 0, 2, 0, 100)'];
 
 function project(seed) {
   const random = rng(seed);
@@ -138,7 +139,7 @@ const encoder = new TextEncoder();
 async function wasmReplies(module, cases) {
   const lines = [];
   for (const c of cases) {
-    const { exports: x } = await WebAssembly.instantiate(module, { pm_expr: { pow: Math.pow } });
+    const { exports: x } = await WebAssembly.instantiate(module, {});
     const put = (text) => { const bytes = encoder.encode(text); const ptr = x.pm_in(bytes.length || 1); new Uint8Array(x.memory.buffer, ptr, bytes.length).set(bytes); return bytes.length; };
     const out = (len) => decoder.decode(new Uint8Array(x.memory.buffer, x.pm_out_ptr(), len));
     if (x.pm_resync(put(c.doc), 1) !== 0) throw new Error('resync failed: ' + out(x.pm_out_len()));

@@ -15,10 +15,10 @@ pm-model = { path = "../pm-model" }
 pxfm = "=0.1.30"
 
 [features]
-# wasm32 only: compute `Math.pow` and `**` with the embedding JavaScript's
-# `Math.pow`, imported as `pm_expr.pow`, so results equal the editor's V8 (the
-# native build calls the platform `pow`, as V8 does). Without it, wasm32 uses a
-# correctly rounded `pow`.
+# wasm32 only, and for the parity driver that measures wasm32 against V8 in V8:
+# compute `Math.pow` and `**` with the embedding JavaScript's `Math.pow`,
+# imported as `pm_expr.pow`. `pm-wasm` does not enable it, because a reply must
+# not depend on the host that loads the module (docs/engine/expressions.md).
 js-pow = []
 
 # wasm32 parity driver for parity/wasm.ts (see the example's docs).

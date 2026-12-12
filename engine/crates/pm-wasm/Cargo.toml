@@ -17,6 +17,9 @@ pm-model = { path = "../pm-model", features = ["read-tracking"] }
 pm-time = { path = "../pm-time" }
 pm-eval = { path = "../pm-eval" }
 pm-edit = { path = "../pm-edit" }
+# Without `js-pow`: `Math.pow` is computed by pm-expr (`correctly_rounded_pow`)
+# so the module answers the same bits natively and on wasm32, whatever host
+# loads it (docs/engine/expressions.md).
 pm-expr = { path = "../pm-expr" }
 # 3D model assets (OBJ, glTF) for picks and bounds (`geometry`).
 pm-geom3d = { path = "../pm-geom3d", features = ["import"] }
@@ -25,8 +28,3 @@ pm-geom3d = { path = "../pm-geom3d", features = ["import"] }
 pm-text = { path = "../pm-text", default-features = false }
 serde_json.workspace = true
 ryu-js.workspace = true
-
-# In the renderer `Math.pow` and `**` come from the page's own V8, so
-# expression results equal the legacy evaluator's (docs/engine/expressions.md).
-[target.'cfg(target_family = "wasm")'.dependencies]
-pm-expr = { path = "../pm-expr", features = ["js-pow"] }

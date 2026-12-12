@@ -118,8 +118,8 @@ the last place on about 0.09% of inputs). What the crate does:
 | `sin`, `cos`, `tan`, `asin`, `acos`, `atan2`, `log` | `pxfm` 0.1.30 (correctly rounded) | V8 is correctly rounded |
 | `exp` | a copy of pxfm's CORE-MATH port, every multiply-add fused | pxfm's accurate path returns wrong subnormals (exp(-709.6296676644124) gave 3.68e-309, V8 6.48e-309) |
 | `atan` | LLVM libc's `atan` ported line for line (revision 3ea89f43, the one Chromium 152 pins), FMA configuration | not correctly rounded; only the same algorithm matches |
-| `pow`, `**` | V8's ECMAScript special cases, then the platform `pow` natively | V8's `--use-std-math-pow` defaults to true (all platforms but AIX), so V8 calls `std::pow`, which on macOS is libsystem_m's |
-| `pow` on wasm32 | feature `js-pow`: import the embedding JavaScript's `Math.pow` (`pm_expr.pow`); otherwise a correctly rounded fallback | there is no platform `pow` in wasm; in the editor's renderer the import is V8's own |
+| `pow`, `**` | V8's ECMAScript special cases, then the correctly rounded case on every target: `pxfm::f_pow` for normal results, and the in-tree double-double computation below for results at or below `f64::MIN_POSITIVE`, for `y == -0.5`, and for integer `y` in `[-102, -1]` | V8's `--use-std-math-pow` defaults to true (all platforms but AIX), so V8's answer is the C library's `pow` of its own platform, which no Rust target can adopt: it would make the answer a property of the build's platform, and `pm-wasm`'s native and wasm32 builds then disagree in the last bit |
+| `pow` on wasm32 | the same correctly rounded case, unless the `js-pow` feature is on (the parity driver only), which imports the embedding JavaScript's `Math.pow` (`pm_expr.pow`) | a host import makes a reply depend on the engine that loads the module, so `pm-wasm` never enables it |
 | `floor`, `ceil`, `abs`, `sqrt`, `sign`, `round`, `max`, `min` | exact operations with ECMAScript edge cases | |
 
 The LLVM `atan` port uses fused multiply-adds everywhere (as Chromium's arm64
@@ -127,12 +127,43 @@ build does). V8 on x86-64 compiles LLVM libc without FMA, so Intel builds of
 Electron can differ from it (and from Apple silicon) in rare last bits; the
 engine matches Apple silicon on every target.
 
-The fallback `pow` (wasm32 without `js-pow`) handles every C99 Annex F special
-case itself; pxfm 0.1.30's `f_pow` gets `pow(NaN, 0)`, negative zero and
-negative infinite bases with non-integer exponents wrong, and rounds some
-subnormal results wrongly (`pow(2, -1075)` is 5e-324, not 0). It agrees with
-macOS's `pow` on 399,652 of 400,000 sampled inputs. `pm-wasm` should enable
-`js-pow` and provide `{ pm_expr: { pow: Math.pow } }` when instantiating.
+The in-tree `pow` handles every C99 Annex F special case itself; pxfm 0.1.30's
+`f_pow` gets `pow(NaN, 0)`, negative zero and negative infinite bases with
+non-integer exponents wrong, and rounds subnormal results wrongly or flushes
+them (`pow(2, -1075)` is 5e-324, not 0; `pow(10, -323.4)` is 4.96e-309, not
+5e-324). It is also the only general case the engine keeps: results at or below
+`f64::MIN_POSITIVE`, `y == -0.5`, and integer `y` in `[-102, -1]` are computed
+in the tree with the double-double arithmetic in `jsmath/dd.rs`, which rounds
+once on the 2^-1074 grid subnormals live on and keeps the exponent outside the
+mantissa so no intermediate overflows.
+
+Those last two cases are also where pxfm changes algorithm on
+`target_feature = "fma"` targets (`pxfm-0.1.30/src/pow.rs:177` and `:332`), so
+leaving them to pxfm made an answer depend on how the build was compiled:
+`Math.pow(2 ** 1000, -0.5)` is 2^-500, and its non-FMA branch answered `NaN`;
+`Math.pow(2 ** -20, -64)` is 2^1280, and its FMA branch answered with a
+reciprocal that had overflowed. On the default x86-64 and wasm32 feature sets
+neither branch is reached any more. Everything the general case does reach
+differs only through arithmetic that is exact on every target: `f64::mul_add`
+is fused (software on wasm32) and `f64::sqrt` is correctly rounded.
+
+`pow` still agrees with macOS's `pow` on 399,652 of 400,000 sampled inputs;
+the other 348 are inputs where macOS's `pow` is itself one unit in the last
+place from the correctly rounded result, which is why the native half of the
+parity sweep holds `pow` to one unit in the last place and the `js-pow` wasm
+driver keeps the exact comparison against V8. glibc was not measured for this
+note; where the in-tree `pow` and glibc differ on this machine, the in-tree
+value was checked against a 120-digit reference and is the correctly rounded
+one.
+
+`pm-wasm` must not enable `js-pow`: a reply has to be a property of the engine,
+and the host import makes `Math.pow`'s last bit a property of whichever
+JavaScript engine loads the module. Node 24's V8 and Electron 44's answered
+differently, which is what the `engine-wasm-identity` job measured: 718 of
+2,599,718 numbers differed between the native build and the module running in
+the CI runner's Node, every one of them through a channel whose expression
+computes `Math.pow`. The import remains for the parity driver, which measures
+how close wasm32 gets to V8 by computing it in V8.
 
 ## Parser recursion
 
@@ -232,6 +263,15 @@ bit).
 | Dependency soundness | 37,313 perturbations of unread inputs, 0 changed results |
 | Parsing 2,000-deep inputs | bounded stack (256 KiB thread) |
 | Evaluation (release, JSON host, `examples/expr_bench.rs`) | about 20 to 180 ns for expressions on context values; 0.5 to 0.9 µs with document reads; compile 0.3 to 2.7 µs |
+
+Measured on 2026-10-12, when native `Math.pow` was still the platform's. Native
+`pow` is now the in-tree implementation, so it agrees with Electron on the
+399,652 of 400,000 sweep inputs the fallback row records and differs by one
+unit in the last place on the rest, where Electron's `pow` is the inaccurate
+one. The native sweep row is the one above that still reads "all bit-identical"
+for the functions whose results are exact on both sides; `pow` is held there to
+one unit in the last place, and to bit equality whenever the result is zero or
+subnormal. Every other row above is unchanged.
 
 ## P6: compiled frame expressions (2026-10-19)
 

@@ -10,8 +10,10 @@
 //! `asin`, `acos`, `atan2`, and `log` come from `pxfm` (Rust ports of the
 //! CORE-MATH and LLVM libc algorithms) and `exp` is a fixed copy of pxfm's
 //! CORE-MATH port ([`exp`](mod@exp)). `atan` is ported line for line from the
-//! LLVM libc revision Chromium 152 pins ([`atan`](mod@atan)). `pow` follows V8
-//! to the platform's C library ([`pow`](mod@pow)). The fdlibm ports in the
+//! LLVM libc revision Chromium 152 pins ([`atan`](mod@atan)). `pow` does not
+//! follow V8 to the platform's C library, because that answer belongs to the
+//! build's platform or to the host that loads the module: it is correctly
+//! rounded everywhere ([`pow`](mod@pow)). The fdlibm ports in the
 //! `libm` crate differ from V8 15.2 in about 1 in 30 `sin` results, which is
 //! why they are not used. See `docs/engine/expressions.md`.
 //!
@@ -61,8 +63,8 @@ pub fn log(x: f64) -> f64 {
     pxfm::f_log(x)
 }
 
-/// `Math.pow(x, y)` and `x ** y` (platform `pow` on native targets, as V8;
-/// correctly rounded on wasm32).
+/// `Math.pow(x, y)` and `x ** y` (correctly rounded on every target unless the
+/// `js-pow` feature asks for the host's `Math.pow`).
 pub fn pow(x: f64, y: f64) -> f64 {
     pow::js_pow(x, y)
 }

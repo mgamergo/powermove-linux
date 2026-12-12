@@ -137,6 +137,17 @@ fn external_run_matches_v8() {
 
 // ── Math sweep ──────────────────────────────────────────────────────────────
 
+/// The sweep compares each `jsmath` function with the values V8 (Electron 44 on
+/// an M1) produced for the same inputs. `pow` is the one exception: the native
+/// build computes the correctly rounded result, while V8 hands the general case
+/// to the platform's `pow`, whose last bit is off on about 0.09% of inputs
+/// (`docs/engine/expressions.md`). Bit-exact `pow` parity is therefore a
+/// property of the `js-pow` wasm driver, which computes `pow` in V8 itself
+/// (`parity/wasm.mjs --js-pow`); here a `pow` result may sit one unit in the
+/// last place from V8's and the count is reported, so a wrongly rounded `pow`,
+/// a flushed, underflowed or `NaN` one still fails: a result of zero or a
+/// subnormal must match V8 exactly, and only normal results may sit one unit
+/// away.
 #[test]
 #[ignore = "external evidence: parity/run.ts runs it with PM_EXPR_PARITY_DIR"]
 fn external_math_sweep_matches_v8() {
@@ -156,22 +167,41 @@ fn external_math_sweep_matches_v8() {
         assert_eq!(bytes.len(), count * 8);
         let mut rng = Mulberry32(seed ^ index as u32);
         let mut bad = Vec::new();
+        let mut one_ulp = 0usize;
         for i in 0..count {
             let (a, b) = sample(fun, i, &mut rng);
             let expected = f64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap());
             let got = math_apply(fun, a, b);
             let same = got.to_bits() == expected.to_bits() || (got.is_nan() && expected.is_nan());
-            if !same {
-                bad.push((a, b, expected, got, i % 5));
+            if same {
+                continue;
             }
+            // A subnormal or zero result has to be exact: one unit in the last
+            // place there is the whole distance between a flushed answer and
+            // the right one.
+            let subnormal = expected == 0.0 || expected.abs() < f64::MIN_POSITIVE;
+            if fun == "pow" && !subnormal && got.to_bits().abs_diff(expected.to_bits()) <= 1 {
+                one_ulp += 1;
+                continue;
+            }
+            bad.push((a, b, expected, got, i % 5));
         }
         let by_mode: Vec<usize> = (0..5)
             .map(|m| bad.iter().filter(|x| x.4 == m).count())
             .collect();
         println!(
             "math: {fun}: {} of {count} samples identical (mismatches by input mode {by_mode:?})",
-            count - bad.len()
+            count - bad.len() - one_ulp
         );
+        if fun == "pow" {
+            println!(
+                "math: pow: {one_ulp} of {count} samples one unit in the last place from V8 (correctly rounded here, platform pow in V8)"
+            );
+            assert!(
+                one_ulp * 200 <= count,
+                "pow: {one_ulp} of {count} samples differ from V8 by one unit in the last place"
+            );
+        }
         let examples = (0..5).filter_map(|m| bad.iter().find(|x| x.4 == m));
         for (a, b, e, g, _) in examples {
             println!(
