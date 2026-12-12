@@ -19,8 +19,19 @@ pub struct PanelHeaderButton {
     pub command: String,
 }
 
+/// Source tabs and authored tabs, both ordered. The shell will not apply an
+/// old authoring result after a native membership, order or title change.
+pub type HeaderPlans = std::collections::BTreeMap<String, (Vec<(String, String)>, Vec<(String, String)>)>;
+
+/// Host-owned components embedded at an authored chrome node's semantic id.
+pub type ChromeMounts = std::collections::BTreeMap<String, Rc<dyn Fn() -> AnyElement>>;
+
 pub trait Integration {
     fn observe(&self, cx: &mut gpui::Context<crate::view::Editor>);
+    /// A re-ink swapped the editor to UI an edit asked for earlier
+    /// (`crate::ui_ink`): pass its tokens, styles and chrome on as an edit
+    /// that applied at once would have.
+    fn ui_swapped(&self, _cx: &mut gpui::Context<crate::view::Editor>) {}
     fn command(&self, command: &Command, window: &mut Window, cx: &mut App) -> bool;
     fn key_up(&self, _key: &str, _cx: &mut App) {}
     /// A key pressed while Settings records a shortcut. The app consumes it
@@ -66,6 +77,12 @@ pub trait Integration {
     fn panel_header_actions(&self, _id: &str, _cx: &App) -> Vec<PanelHeaderButton> {
         Vec::new()
     }
+    /// Private per-window chrome regions. The native tab primitives retain
+    /// their interaction and accessibility handlers; authored roots own order and text.
+    fn panel_header_plans(&self, _cx: &App) -> HeaderPlans {
+        Default::default()
+    }
+    fn publish_panel_header_regions(&self, _facts: Vec<serde_json::Value>, _cx: &mut App) {}
     fn panel_header_mods(&self, _cx: &App) -> Vec<crate::view::PanelHeaderMod> {
         Vec::new()
     }
@@ -77,6 +94,18 @@ pub trait Integration {
         Vec<crate::view::ExtensionStatusBarMod>,
     ) {
         Default::default()
+    }
+    /// Forkable window status strip. The shell retains placement and native fallback.
+    fn status_bar_surface(
+        &self,
+        _state: serde_json::Value,
+        _bounds: Rect,
+        _workspace_focus: &gpui::FocusHandle,
+        _mounts: ChromeMounts,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<AnyElement> {
+        None
     }
     fn extension_slot(
         &self,
@@ -201,6 +230,10 @@ pub trait Integration {
     /// The panel's body paints its own ground (the timeline's track material);
     /// the shell then fills only its header.
     fn paints_own_ground(&self, _id: &str, _cx: &App) -> bool {
+        false
+    }
+    /// True when built-in panel `id` is currently replaced by another panel.
+    fn panel_replaced(&self, _id: &str, _cx: &App) -> bool {
         false
     }
     /// Format facts on the status line's trailing side (`1920×1080 · 30 fps`).

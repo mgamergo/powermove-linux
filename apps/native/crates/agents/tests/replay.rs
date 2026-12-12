@@ -145,258 +145,34 @@ fn mcp(fixture: &Value) -> (Observations, Observations) {
     (expected, actual)
 }
 
-/// The live MCP catalog is pinned main plus the native Studio, project, media
-/// and command contracts. Keep the tagged transcript immutable and its full
-/// delta visible, requiring that delta to match these exact source inputs.
-fn current_mcp_catalog(reference: &Observations) -> Observations {
-    let main = include_bytes!("../../mcp/fixtures/catalog-main-c7f46a056.json");
-    assert_eq!(
-        replay::sha256(main),
-        "8e0ae6094bd7149703ba9a49aec8e334fd21b1d58d75c4d72494fccd1a8ddddd"
-    );
-    let mut catalog: Value = serde_json::from_slice(main).unwrap();
-    // Independently pin every source contract; never derive expected output
-    // from the implementation being tested or loosen the transport comparison.
-    let source = include_bytes!("../../mcp/fixtures/studio3d-native-catalog.json");
-    assert_eq!(
-        replay::sha256(source),
-        "179da9003bafb4ed6741e2d1e4282026db871f3a9dfbef64e024e3c5aa93732e"
-    );
-    let source: Value = serde_json::from_slice(source).unwrap();
-    for replacement in source["tools"].as_array().unwrap() {
-        let tool = catalog["tools"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .find(|tool| tool["name"] == replacement["name"])
-            .unwrap();
-        *tool = replacement.clone();
-    }
-    let source = include_bytes!("../../mcp/fixtures/project-native-catalog.json");
-    assert_eq!(
-        replay::sha256(source),
-        "09cc13cd70c2fa65a361eed1f6558cc168239af8f5de635a5569f34914fd6cbf"
-    );
-    let source: Value = serde_json::from_slice(source).unwrap();
-    for replacement in source["tools"].as_array().unwrap() {
-        let tool = catalog["tools"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .find(|tool| tool["name"] == replacement["name"])
-            .unwrap();
-        *tool = replacement.clone();
-    }
-    let source = include_bytes!("../../mcp/fixtures/media-native-catalog.json");
-    assert_eq!(
-        replay::sha256(source),
-        "acbb3f2803752fc3f7325ea6b020bc92cd714c9c6906883e1072a7572917b686"
-    );
-    let source: Value = serde_json::from_slice(source).unwrap();
-    for replacement in source["tools"].as_array().unwrap() {
-        let tool = catalog["tools"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .find(|tool| tool["name"] == replacement["name"])
-            .unwrap();
-        *tool = replacement.clone();
-    }
-    // Composition targeting is an additive, independently pinned protocol
-    // contract; the frozen v1 transcript and the full wire comparison stay.
-    let source = include_bytes!("../../mcp/fixtures/composition-target-native-catalog.json");
-    assert_eq!(
-        replay::sha256(source),
-        "37292c4c7882d2b0c495724a70e08fa6c7f3a68e3e6b3f8d413fed5f899a1948"
-    );
-    let source: Value = serde_json::from_slice(source).unwrap();
-    for name in source["tools"].as_array().unwrap() {
-        let tool = catalog["tools"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .find(|tool| &tool["name"] == name)
-            .expect("existing composition-relative tool");
-        tool["inputSchema"]["properties"]["compositionId"] = source["compositionId"].clone();
-    }
-    // Native authoring overrides are pinned independently of the live catalog.
-    let authoring: [(&[u8], &str); 2] = [
-        (
-            include_bytes!("../../mcp/fixtures/viewer-handles-native-catalog.json"),
-            "8a91a83136fe5583fdc864670e713f0233d1cf9025cc7a50357c0f58b68d6293",
-        ),
-        (
-            include_bytes!("../../mcp/fixtures/extension-session-native-catalog.json"),
-            "7d2bca96086ef06bc0807fb55e0fddfe79d295e66cd2f6f9772686d4519b1b06",
-        ),
-    ];
-    for (source, digest) in authoring {
-        assert_eq!(replay::sha256(source), digest);
-        let source: Value = serde_json::from_slice(source).unwrap();
-        for replacement in source["tools"].as_array().unwrap() {
-            let tool = catalog["tools"]
-                .as_array_mut()
-                .unwrap()
-                .iter_mut()
-                .find(|tool| tool["name"] == replacement["name"])
-                .expect("existing authoring tool");
-            *tool = replacement.clone();
-        }
-    }
-    let source = include_bytes!("../../mcp/fixtures/native-tools.json");
-    assert_eq!(
-        replay::sha256(source),
-        "0a34ef06ba08d9bceca5c45bd10477ede6ff06e32e7abd0008584069062c65a2"
-    );
-    let source: Value = serde_json::from_slice(source).unwrap();
-    catalog["tools"]
-        .as_array_mut()
-        .unwrap()
-        .extend(source.as_array().unwrap().iter().cloned());
-    let source = include_bytes!("../../mcp/fixtures/mcp-speed-catalog.json");
-    assert_eq!(
-        replay::sha256(source),
-        "9910e2ed610a5850961db5cbccf9f4ce131c7b1468c388d3295e108b7f052df3"
-    );
-    let speed: Value = serde_json::from_slice(source).unwrap();
-    let tools = catalog["tools"].as_array_mut().unwrap();
-    let composition_tools = [
-        "apply_commands",
-        "check_project",
-        "edit_3d",
-        "edit_layer_strips",
-        "edit_video",
-        "export_captions",
-        "export_video",
-        "generate_captions",
-        "get_3d_scene",
-        "get_project_state",
-        "get_timeline",
-        "import_media_to_timeline",
-        "render_frames",
-        "select_layers",
-    ];
-    for tool in tools.iter_mut() {
-        let name = tool["name"].as_str().unwrap();
-        let overlay = &speed["overlays"][name];
-        if composition_tools.contains(&name) {
-            tool["inputSchema"]["properties"]["compositionId"] = json!({
-                "type":"string","minLength":1,
-                "description":"Target composition ID from get_project_state.compositions. Omit for the open composition. Does not navigate the editor."
-            });
-        }
-        if let Some(suffix) = overlay["descriptionSuffix"].as_str() {
-            let description = tool["description"].as_str().unwrap();
-            tool["description"] = json!(format!("{description}{suffix}"));
-        }
-        if tool["name"] == "render_frames" {
-            tool["inputSchema"]["properties"]["width"]["maximum"] = json!(8192);
-        }
-        if let Some(note) = overlay["note"].as_str() {
-            tool["description"] = json!(format!(
-                "{note}\n\n{}",
-                tool["description"].as_str().unwrap()
-            ));
-        }
-        if let Some(properties) = overlay["properties"].as_object() {
-            tool["inputSchema"]["properties"]
-                .as_object_mut()
-                .unwrap()
-                .extend(properties.clone());
-        }
-    }
-    tools.extend(speed["tools"].as_array().unwrap().iter().cloned());
-    tools.push(json!({
-        "name": "update_svg_from_file",
-        "description": "Refresh a linked SVG group from its original file. Matching SVG IDs keep their animation. Removed elements remain hidden.",
-        "inputSchema": {"type": "object", "properties": {
-            "layerId": {"type": "string", "minLength": 1, "description": "The linked SVG group's layer ID."}
-        }, "required": ["layerId"], "additionalProperties": false}
-    }));
-    let lab = include_bytes!("../../mcp/fixtures/effect-lab-native-tool.json");
-    assert_eq!(
-        replay::sha256(lab),
-        "bc75fec554c8a82d0ba598cd76cfe997b039bc50facd0b22251075c042829802"
-    );
-    tools.push(serde_json::from_slice(lab).unwrap());
-    #[cfg(target_os = "linux")]
-    {
-        // Linux intentionally does not advertise tools whose only production
-        // implementation is the missing engine-service connection.
-        const ENGINE_BACKED: &[&str] = &[
-            "render_frames",
-            "render_effect_lab",
-            "probe_media",
-            "sample_media_frames",
-            "media_contact_sheet",
-            "media_waveform",
-            "export_video",
-            "transcribe_media",
-        ];
-        tools.retain(|tool| !ENGINE_BACKED.contains(&tool["name"].as_str().unwrap_or("")));
-    }
+/// The captured client predates run_script. Pin the complete public listing
+/// (order, descriptions and schemas) independently of MCP's catalog builder.
+/// Only these fields may differ from the original wire transcript.
+fn published_contract(reference: &Observations, actual: &Observations) -> Observations {
     let mut expected = Observations {
         wire: reference.wire.clone(),
         events: reference.events.clone(),
         lifecycle: reference.lifecycle.clone(),
     };
-    let mut lists = 0;
-    for message in &mut expected.wire {
-        if message.value["result"]["tools"].is_array() {
-            message.value["result"]["tools"] = catalog["tools"].clone();
-            lists += 1;
+    for (message, received) in expected.wire.iter_mut().zip(&actual.wire) {
+        let Some(result) = message.value.get_mut("result") else { continue };
+        if result["instructions"].is_string() {
+            result["instructions"] = json!(pm_agents::AGENT_INSTRUCTIONS);
+        }
+        if result["tools"].is_array() {
+            let mut listing = received.value["result"]["tools"].clone();
+            listing.sort_all_objects();
+            let digest = replay::sha256(&serde_json::to_vec(&listing).unwrap());
+            let contract = if cfg!(target_os = "linux") {
+                "10f9a4cc6988bb51303980f61c673a4dbf5c785ad6f5385db9a9c1ab1d15edcd"
+            } else {
+                "f12a3d01c43e64f8b31f180a089f53b528bb692a245f023302284d4533a0e2fd"
+            };
+            assert_eq!(digest, contract, "MCP tool contract changed");
+            result["tools"] = listing;
         }
     }
-    assert_eq!(lists, 1, "the complete tools/list response is checked");
     expected
-}
-
-#[test]
-fn current_catalog_delta_never_accepts_unknown_catalog_or_transport_changes() {
-    let manifest = replay::load_manifest(&root());
-    let case = manifest
-        .cases
-        .iter()
-        .find(|case| case.name == "mcp-stdio")
-        .unwrap();
-    let fixture: Value =
-        serde_json::from_slice(&fs::read(root().join(&case.file)).unwrap()).unwrap();
-    let reference = Observations {
-        wire: fixture["responses"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|value| Message {
-                kind: "out".into(),
-                after: 0,
-                value: value.clone(),
-            })
-            .collect(),
-        ..Observations::default()
-    };
-    let current = current_mcp_catalog(&reference);
-    let allowed = replay::report(case, &reference, &current).differences;
-    assert!(
-        !allowed.is_empty(),
-        "tagged catalog identity is not claimed"
-    );
-    let list = current
-        .wire
-        .iter()
-        .position(|message| message.value["result"]["tools"].is_array())
-        .unwrap();
-    for catalog_change in [true, false] {
-        let mut changed = current_mcp_catalog(&reference);
-        if catalog_change {
-            changed.wire[list].value["result"]["tools"][0]["description"] = json!("unexpected");
-        } else {
-            changed.wire[0].value["unexpected"] = json!(true);
-        }
-        assert_ne!(
-            replay::report(case, &reference, &changed).differences,
-            allowed
-        );
-    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -419,10 +195,10 @@ fn replay_all_surfaces_and_check_every_difference() {
         } else {
             replay::provider(c, &fixture)
         };
-        if c.name == "mcp-stdio" {
+        if c.surface == "mcp" {
             source_deltas.insert(
                 c.name.clone(),
-                replay::report(c, &expected, &current_mcp_catalog(&expected)).differences,
+                replay::report(c, &expected, &published_contract(&expected, &actual)).differences,
             );
         }
         reports.push(replay::report(c, &expected, &actual));
@@ -436,7 +212,7 @@ fn replay_all_surfaces_and_check_every_difference() {
         if let Some(expected) = source_deltas.get(&r.name) {
             assert_eq!(
                 &r.differences, expected,
-                "{}: live MCP differs from pinned main/Studio source contracts",
+                "{}: live MCP differs from the published tool contract",
                 r.name
             );
         } else if r.identical {

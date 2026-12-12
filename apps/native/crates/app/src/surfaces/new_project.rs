@@ -4,7 +4,8 @@ use crate::seams::sheet::{
     SheetPopupRow, SheetRowSpec, SheetSwatchRow, SheetTextRow,
 };
 use crate::surfaces::{dialog_model::number_text, library_failure::Failure};
-use pm_builtins::RESOLUTIONS;
+use pm_builtins::{MASTERING_PEAKS, RESOLUTIONS};
+pub use pm_protocol::color::ProjectOutput;
 use pm_model::json::Value;
 use pm_services::ServiceErrorCode;
 
@@ -20,6 +21,7 @@ pub const DROP_FRAME_ERROR: &str = "Use colons for timecode at this frame rate."
 pub const LINK_AX: &str = "Lock aspect ratio";
 pub const SHEET_TITLE: &str = "New Project";
 pub const CUSTOM_PRESET: &str = "Custom";
+pub const DEFAULT_MASTERING_PEAK: u16 = 1000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Format {
@@ -35,6 +37,10 @@ pub struct Format {
 pub struct NewProject {
     pub name: String,
     pub format: Format,
+    /// The project's Output, as Settings › Project › Color sets it.
+    pub output: ProjectOutput,
+    /// Nits; read only for an HDR output.
+    pub mastering_peak: u16,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Validation {
@@ -61,6 +67,9 @@ pub struct NewProjectForm {
     /// (2206 frames at 30 fps show `73.53`).
     pub seeded: [(String, f64); 2],
     pub background: String,
+    /// SDR unless the person picks HDR; never seeded from the open project.
+    pub output: ProjectOutput,
+    pub mastering_peak: u16,
     pub preset: Option<usize>,
     /// S018 review answer: inspector Link toggle, initially on.
     pub linked: Option<bool>,
@@ -200,6 +209,22 @@ pub fn blueprint(form: &NewProjectForm) -> SheetBlueprint {
                 enabled: !form.submitting,
                 note: None,
             }),
+            SheetRowSpec::Popup(SheetPopupRow {
+                id: "output".into(),
+                label: "Output".into(),
+                items: ProjectOutput::ALL.iter().map(|o| o.label().to_owned()).collect(),
+                selected: ProjectOutput::ALL.iter().position(|o| *o == form.output).unwrap_or_default(),
+                enabled: !form.submitting,
+                note: None,
+            }),
+            SheetRowSpec::Popup(SheetPopupRow {
+                id: "masteringPeak".into(),
+                label: "Mastering Peak".into(),
+                items: MASTERING_PEAKS.iter().map(|p| format!("{p} nits")).collect(),
+                selected: MASTERING_PEAKS.iter().position(|p| *p == form.mastering_peak).unwrap_or_default(),
+                enabled: !form.submitting && form.output.hdr(),
+                note: None,
+            }),
             SheetRowSpec::Button(SheetButtonSpec {
                 enabled: cancel_enabled,
                 ..SheetButtonSpec::action("cancel", "Cancel", false, true)
@@ -236,6 +261,8 @@ impl NewProjectForm {
                 (number_text(seed.duration), seed.duration),
             ],
             background: seed.background.clone(),
+            output: ProjectOutput::Sdr,
+            mastering_peak: DEFAULT_MASTERING_PEAK,
             preset: RESOLUTIONS
                 .iter()
                 .position(|(_, w, h)| *w == seed.width && *h == seed.height),
@@ -254,6 +281,15 @@ impl NewProjectForm {
             self.height = h.to_string();
         }
         self.preset = index;
+        Ok(())
+    }
+    /// The Output and Mastering Peak pop-ups, by menu index.
+    pub fn choose_output(&mut self, output: usize, peak: usize) -> Result<(), Failure> {
+        if self.submitting {
+            return Err(Failure::Busy);
+        }
+        self.output = *ProjectOutput::ALL.get(output).ok_or(Failure::Stale)?;
+        self.mastering_peak = *MASTERING_PEAKS.get(peak).ok_or(Failure::Stale)?;
         Ok(())
     }
     /// AppKit text notifications call this after native editing. Editing either
@@ -304,6 +340,8 @@ impl NewProjectForm {
                 duration: self.duration_value(fps)?,
                 background: self.background.clone(),
             },
+            output: self.output,
+            mastering_peak: self.mastering_peak,
         })
     }
     /// The frame rate: as it opened while its text is, else as typed.
@@ -413,7 +451,9 @@ impl NewProjectForm {
         if self.linked == Some(true) {
             ("link", LINK_AX, "Unlock Aspect Ratio")
         } else {
-            ("link.slash", LINK_AX, "Lock Aspect Ratio")
+            // SF Symbols has no `link.slash`: an unlocked link is the same
+            // chain, drawn faint (`show_link`).
+            ("link", LINK_AX, "Lock Aspect Ratio")
         }
     }
     /// Native width/height notifications call this for the edited dimension.
@@ -472,12 +512,18 @@ pub(crate) fn project_value(id: &str, values: &NewProject) -> Result<Value, Fail
     }
     // Use the existing JSON bridge and canonical project shape. No float
     // coercion or extension/document rewriting at this presentation boundary.
-    let value = serde_json::json!({
+    let mut value = serde_json::json!({
         "id":id,"compId":pm_kernel::new_id("C"),"compName":"Main","comps":{},
         "name":values.name.trim(),"w":format.width,"h":format.height,"fps":format.fps,
         "dur":format.duration,"work":[0,format.duration],"bg":format.background,
         "assets":{},"layers":[],"params":{},"markers":[],
     });
+    pm_kernel::model::set_new_project_output(
+        &mut value,
+        values.output,
+        f64::from(values.mastering_peak),
+    )
+    .map_err(|_| Failure::Service(ServiceErrorCode::InvalidInput))?;
     pm_model::json::parse(&value.to_string())
         .map_err(|_| Failure::Service(ServiceErrorCode::InvalidData))
 }

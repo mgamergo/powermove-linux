@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod agent_ink;
+pub mod changes;
 mod behaviour;
 mod client;
 pub mod footer;
@@ -16,6 +17,7 @@ mod session;
 pub mod snap;
 mod snapshot;
 pub mod stagger;
+mod storyline;
 pub mod tracks;
 pub mod v4;
 mod v4_actions;
@@ -23,7 +25,12 @@ pub mod vector;
 pub mod waveform;
 
 pub use behaviour::*;
-pub use client::{ClientError, KeyMovePreview, LayerPreviewFrame, TimelineClient};
+pub use client::{
+    ClientError, KeyMovePreview, LayerPreviewFrame, TimelineClient, snapping_setting,
+};
+/// The person's timeline snapping (the magnet), one setting for every
+/// project and both modes: absent or `true` snaps.
+pub const SNAPPING_SETTING: &str = "timelineSnapping";
 pub use interaction::*;
 pub use marquee::*;
 pub use reveal::{Disclosure, PropertyFacts, RevealState, RevealTarget};
@@ -73,13 +80,20 @@ impl EditTool {
         (Self::Slip, "slip"),
         (Self::Slide, "slide"),
     ];
-    /// The tool's command (`timeline.tool:ripple`).
-    pub fn command(self) -> String {
-        let name = Self::ALL
+    /// The tool's name in its command (`ripple`).
+    pub fn name(self) -> &'static str {
+        Self::ALL
             .iter()
             .find(|(t, _)| *t == self)
-            .map_or("", |(_, n)| n);
-        format!("timeline.tool:{name}")
+            .map_or("", |(_, n)| n)
+    }
+    /// The tool a command name stands for (`split`).
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().find(|(_, n)| *n == name).map(|(t, _)| *t)
+    }
+    /// The tool's command (`timeline.tool:ripple`).
+    pub fn command(self) -> String {
+        format!("timeline.tool:{}", self.name())
     }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -120,10 +134,27 @@ pub fn focused_group_for_published(published: &Published) -> Option<String> {
         .then(|| id.to_owned())
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TimelineChrome {
     pub hide_type_badges: bool,
     pub toolbar_density: ToolbarDensity,
+    pub columns: Option<Vec<String>>,
+    pub show_column_headers: bool,
+    /// `trackHeaders: "detailed"`: track headers as a pro editor draws them.
+    pub detailed_track_headers: bool,
+    /// `linkedAudio: true`: a video clip's own sound shows as a linked clip
+    /// on an audio track under it, as track-based editors show it.
+    pub linked_audio: bool,
+    /// `magneticStyle: true`: V1 is a magnetic storyline (Final Cut):
+    /// deleting its clips closes their gaps.
+    pub magnetic: bool,
+    /// `rulerTimecode: true`: the ruler labels in timecode (00:00:05:00).
+    pub ruler_timecode: bool,
+    /// The beat grid's beats and downbeats, in whole milliseconds
+    /// (`chrome.timeline.beatGrid`).
+    pub beats: Vec<u64>,
+    pub downbeats: Vec<u64>,
+    pub label_color_mode: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -145,9 +176,40 @@ impl TimelineChrome {
             }
             _ => ToolbarDensity::Normal,
         };
+        let columns = match field("columns") {
+            Some(pm_model::Value::Array(items)) => Some(
+                items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect(),
+            ),
+            _ => None,
+        };
+        let grid = field("beatGrid");
+        let times = |key: &str| -> Vec<u64> {
+            match grid.and_then(|g| g.get(key)) {
+                Some(pm_model::Value::Array(items)) => items
+                    .iter()
+                    .filter_map(|v| v.as_f64())
+                    .filter(|t| t.is_finite() && *t >= 0.)
+                    .take(4000)
+                    .map(|t| (t * 1000.).round() as u64)
+                    .collect(),
+                _ => vec![],
+            }
+        };
         Self {
+            detailed_track_headers: matches!(field("trackHeaders"), Some(pm_model::Value::String(v)) if v == "detailed"),
+            linked_audio: matches!(field("linkedAudio"), Some(pm_model::Value::Bool(true))),
+            magnetic: matches!(field("magneticStyle"), Some(pm_model::Value::Bool(true))),
+            ruler_timecode: matches!(field("rulerTimecode"), Some(pm_model::Value::Bool(true))),
+            beats: times("beats"),
+            downbeats: times("downbeats"),
             hide_type_badges: matches!(field("showTypeBadges"), Some(pm_model::Value::Bool(false))),
             toolbar_density,
+            columns,
+            show_column_headers: matches!(field("showColumnHeaders"), Some(pm_model::Value::Bool(true))),
+            label_color_mode: field("clipColorMode").and_then(|v| v.as_str()) == Some("label"),
         }
     }
 }

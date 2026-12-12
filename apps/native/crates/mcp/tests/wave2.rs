@@ -201,6 +201,13 @@ fn video_every_operation_matches_tagged_body_and_rolls_back() {
             for key in ["dofBlur", "dofFocus"] {
                 inserted["p"][key] = json!({"v": 0, "kf": [], "expr": null});
             }
+            // A placed video is fitted: its box is the frame, the picture
+            // contained in it (w188: 4K in 1080p was a 2× crop).
+            if inserted["type"] == "video" {
+                inserted["d"]["w"] = before["w"].clone();
+                inserted["d"]["h"] = before["h"].clone();
+                inserted["d"]["fit"] = json!("contain");
+            }
         }
         let mut s = f.session();
         let result = ok(s.call("edit_video", args.clone()));
@@ -253,10 +260,14 @@ fn video_rejects_unsafe_edits_without_partial_work() {
     f.seed_video(&mut s);
     for args in [
         json!({"operation":"split","layerId":"clip","at":2}),
-        json!({"operation":"trim","layerId":"clip","start":0,"end":8}),
+        // Past the media a trim stops at its edge with a note (PM-769);
+        // past the composition it is refused.
+        json!({"operation":"trim","layerId":"clip","start":1,"end":999}),
         json!({"operation":"speed","layerId":"clip","speed":2}),
         json!({"operation":"slip","layerId":"clip","sourceIn":29}),
-        json!({"operation":"audio","layerId":"clip","gain":1}),
+        // A fade on a clip's own sound longer than the clip (fades and
+        // gain are set in place: cut.rs).
+        json!({"operation":"audio","layerId":"clip","fadeIn":999}),
         json!({"operation":"insert","assetId":"a","from":19,"duration":2}),
     ] {
         let before = f.read();
@@ -516,6 +527,7 @@ impl EngineHook for HeadlessDouble {
             } else {
                 None
             },
+            levels: None,
         })
     }
 }
@@ -533,9 +545,19 @@ fn render_times_defaults_dedup_clamp_selection_and_images_match_tag() {
         json!({"times":[]}),
         json!({"times":[0,20,20,100,1.23456],"width":160}),
     ] {
-        let expected = oracle(
+        let mut expected = oracle(
             json!({"tool":"render_frames","project":before,"arguments":args,"selection":["selected"],"image":PNG}),
         );
+        // v1 clamped times past the end to the end itself, after every layer
+        // (a blank frame); they show the last frame and say so.
+        if args["times"]
+            .as_array()
+            .is_some_and(|t| t.contains(&json!(100)))
+        {
+            expected["result"]["times"][1] = json!(19.966);
+            expected["result"]["pastEnd"] =
+                json!({"asked":[20,100],"lastFrame":19.966,"duration":20});
+        }
         let raw = s.call("render_frames", args);
         assert_eq!(ok(raw.clone()), expected["result"]);
         assert_eq!(
@@ -599,7 +621,7 @@ fn media_engine_boundaries_match_all_four_tagged_tool_bodies() {
     for r in engine.calls.lock().unwrap().iter() {
         assert_eq!(r.snapshot.project_id, f.id);
         assert_eq!(r.snapshot.revision, before["revision"]);
-        assert_eq!(r.snapshot.project, before);
+        assert_eq!(*r.snapshot.project, before);
     }
 }
 #[test]
@@ -691,7 +713,7 @@ fn export_child_defaults_formats_no_clobber_errors_and_caption_text() {
     assert_eq!(result["fps"], before["fps"]);
     let calls = child.requests.lock().unwrap();
     let r = &calls[0];
-    assert_eq!(r.snapshot.project, before);
+    assert_eq!(*r.snapshot.project, before);
     assert_eq!(r.options.format, "mp4");
     assert_eq!(r.options.range, "all");
     assert!(r.options.audio && r.options.motion_blur && !r.options.alpha);
@@ -841,7 +863,13 @@ fn exporter_adapter_matches_frozen_tagged_options_and_results() {
                 .unwrap()
                 .replace("$exports", f.root.join("exports").to_str().unwrap())
         );
-        assert_eq!(ok(raw), expected);
+        // w244: the result also says the file's size (frozen results predate it).
+        let mut got = ok(raw);
+        assert!(got["bytes"].as_u64().is_some_and(|b| b > 0) && got["megabytes"].is_number(), "{got}");
+        for key in ["bytes", "megabytes"] {
+            got.as_object_mut().unwrap().remove(key);
+        }
+        assert_eq!(got, expected);
         let requests = child.requests.lock().unwrap();
         let options = &requests[0].options;
         let legacy = &fixture["options"];

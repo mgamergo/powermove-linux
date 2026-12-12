@@ -30,6 +30,7 @@ pub(super) fn children(root: &Path) -> impl Iterator<Item = fs::DirEntry> {
 pub(super) struct File {
     pub(super) path: PathBuf,
     original: Metadata,
+    stamp: Option<Box<File>>,
     pub(super) modified: SystemTime,
 }
 
@@ -43,8 +44,15 @@ impl File {
         Some(Self {
             path,
             original,
+            stamp: None,
             modified,
         })
+    }
+
+    /// A producer-owned sidecar shares the image's budget and eviction.
+    pub(super) fn with_stamp(mut self, stamp: Option<File>) -> Self {
+        self.stamp = stamp.map(Box::new);
+        self
     }
 
     pub(super) fn allocated(&self) -> u64 {
@@ -56,7 +64,7 @@ impl File {
     }
 
     pub(super) fn len(&self) -> u64 {
-        self.original.len()
+        self.original.len().saturating_add(self.stamp.as_deref().map_or(0, File::len))
     }
 
     pub(super) fn remove(&self) -> io::Result<Option<u64>> {
@@ -64,17 +72,22 @@ impl File {
         if !now.is_file()
             || now.dev() != self.original.dev()
             || now.ino() != self.original.ino()
-            || now.len() != self.len()
+            || now.len() != self.original.len()
             || now.modified()? != self.modified
         {
             return Ok(None);
         }
         fs::remove_file(&self.path)?;
-        Ok(Some(if now.nlink() == 1 {
-            self.allocated()
-        } else {
-            0
-        }))
+        let mut freed = if now.nlink() == 1 { self.allocated() } else { 0 };
+        if let Some(stamp) = self.stamp.as_deref() {
+            match stamp.remove() {
+                Ok(Some(bytes)) => freed = freed.saturating_add(bytes),
+                Ok(None) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(Some(freed))
     }
 }
 

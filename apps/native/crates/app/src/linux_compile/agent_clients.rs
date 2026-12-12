@@ -10,11 +10,11 @@ use crate::seams::window::WindowRef;
 use crate::session::Controller;
 use gpui::{App, AsyncApp, Context, Global, Window};
 use pm_mcp::registration::{Action, Prepared, Registration, RegistrationConsent, Review};
-use pm_services::surfaces::client_consent::{Answer, ConsentStore, RecordWork};
+use pm_services::surfaces::client_consent::{Answer, RecordWork};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::PathBuf};
 
-use crate::linux::agent_clients::{ProfileConsent, registration};
+use crate::linux::agent_clients::ProfileConsent;
 
 struct Approved;
 impl RegistrationConsent for Approved {
@@ -55,7 +55,7 @@ fn system(profile: &std::path::Path) -> Result<Registration, String> {
         PathBuf::from("/Applications")
     };
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
-    registration(profile, &home, &applications, executable)
+    crate::linux::agent_clients::registration(profile, &home, &applications, executable)
 }
 
 pub(crate) fn ensure(profile: PathBuf, cx: &mut App) {

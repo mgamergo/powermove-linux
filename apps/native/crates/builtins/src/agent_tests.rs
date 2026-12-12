@@ -1340,7 +1340,8 @@ fn an_auto_run_reaches_the_provider_and_shows_what_it_did() {
         panel.click(&worked);
     }
     let text = panel.text();
-    assert!(text.contains("1 tool call"), "{text}");
+    // The group counts what the work did.
+    assert!(text.contains("Ran 1 command"), "{text}");
     let work = panel
         .surface()
         .surface
@@ -1353,8 +1354,9 @@ fn an_auto_run_reaches_the_provider_and_shows_what_it_did() {
     panel.click(&work);
     let text = panel.text();
     let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    // Its row: the verb as done, and the command it ran.
     assert!(
-        lines.contains(&"Run") && lines.contains(&"ls -la"),
+        lines.contains(&"Ran") && lines.contains(&"ls -la"),
         "{text}"
     );
     panel.panels.close();
@@ -1597,12 +1599,8 @@ fn select_part_of_the_screen_asks_the_window_for_a_pick() {
     let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
     panel.connected(Provider::Chatgpt);
     panel.panels.take_platform_requests();
-    // It is a row of the composer's "+" menu.
-    panel.click("agent-add");
-    let menu = panel.request("agentMenu");
-    panel
-        .panels
-        .platform_reply(menu.id, Ok(json!("pickRegion")));
+    // It has its own button in the composer bar, after Approvals.
+    panel.click("agent-capture");
     let pick = panel.request("agent.pickRegion");
     let again = panel.panels.take_platform_requests();
     assert!(
@@ -2222,13 +2220,56 @@ fn a_result_that_cant_be_saved_is_kept_until_it_is() {
     panel.panels.close();
 }
 #[test]
+fn reply_folder_discloses_its_clips_and_routes_their_native_actions() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("Final clips");
+    std::fs::create_dir(&dir).unwrap();
+    let clip = dir.join("First take.mp4");
+    std::fs::write(&clip, []).unwrap();
+    let actor = actor();
+    let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
+    panel.connected(Provider::Chatgpt);
+    panel.send(&format!("[Exports]({})", dir.display().to_string().replace(' ', "%20")));
+    panel.wait(idle);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    // Drain the live trace before picking the final message's controls.
+    let text = panel.text();
+    assert!(!text.contains("First take.mp4"));
+    let folder = loop {
+        if let Some(id) = panel.surface().surface.nodes().values()
+            .filter_map(|n| n.props.get("id").and_then(Value::as_str))
+            .find(|id| !id.starts_with("live:") && id.ends_with("-folder-0"))
+        {
+            break id.to_owned();
+        }
+        assert!(Instant::now() < deadline, "no folder in {}", panel.text());
+        thread::sleep(Duration::from_millis(5));
+    };
+    panel.click(&folder);
+    assert!(panel.text().contains("First take.mp4"));
+    for (suffix, reveal) in [("-0", false), ("-0-reveal", true)] {
+        panel.panels.take_platform_requests();
+        panel.click(&format!("{folder}{suffix}"));
+        let requests = panel.panels.take_platform_requests();
+        let request = requests.iter().find(|r| r.operation == "agent.media").unwrap();
+        assert_eq!(request.input, json!({
+            "path":clip, "remote":false, "reveal":reveal, "parent":dir
+        }));
+    }
+}
+
+#[test]
 fn media_a_reply_names_gets_a_card_that_opens_only_that_file() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
     panel.connected(Provider::Chatgpt);
     // The fake provider answers "Saw: <last line>".
-    panel.send("![Before](/tmp/before.png) and https://example.com/a.png and /tmp/take.wav");
+    panel.send(
+        "![Before](/Movies/before.png) and https://example.com/a.png and /tmp/take.wav \
+         [First](/My%20Exports/01%20-%20First.mp4) [Second](/My%20Exports/02%20-%20Second.mp4) \
+         [Third](/My%20Exports/03%20-%20Third.mp4)",
+    );
     panel.wait(idle);
     let text = panel.text();
     assert!(
@@ -2263,7 +2304,7 @@ fn media_a_reply_names_gets_a_card_that_opens_only_that_file() {
         .expect("open request");
     assert_eq!(
         request.input,
-        json!({"path":"/tmp/before.png","remote":false,"reveal":false})
+        json!({"path":"/Movies/before.png","remote":false,"reveal":false})
     );
     let requests = open(&mut panel, "-media-1-reveal");
     assert_eq!(
@@ -2274,6 +2315,23 @@ fn media_a_reply_names_gets_a_card_that_opens_only_that_file() {
             .input,
         json!({"path":"/tmp/take.wav","remote":false,"reveal":true})
     );
+    for (index, name) in ["01 - First.mp4", "02 - Second.mp4", "03 - Third.mp4"]
+        .iter()
+        .enumerate()
+    {
+        assert!(text.contains(name), "{text}");
+        for (suffix, reveal) in [("", false), ("-reveal", true)] {
+            let requests = open(&mut panel, &format!("-media-{}{suffix}", index + 2));
+            let request = requests
+                .iter()
+                .find(|r| r.operation == "agent.media")
+                .unwrap();
+            assert_eq!(
+                request.input,
+                json!({"path":format!("/My Exports/{name}"),"remote":false,"reveal":reveal})
+            );
+        }
+    }
     // Only a file a reply names: anything else is refused, nothing opens.
     let refused = {
         let backend = panel
@@ -2454,11 +2512,13 @@ fn a_connected_model_runs_with_the_powermove_tools_and_streams_its_reply() {
         .map(|t| t["function"]["name"].as_str().unwrap())
         .collect::<Vec<_>>();
     assert_eq!(offered, ["get_project_state"]);
+    // The run's system prompt opens with the instructions every agent shares.
+    let shared = pm_agents::AGENT_INSTRUCTIONS.lines().next().unwrap();
     assert!(
         first["messages"][0]["content"]
             .as_str()
             .unwrap()
-            .contains("powermove tools")
+            .contains(shared)
     );
     let second = &requests[1]["body"]["messages"];
     let calls = &second[2]["tool_calls"][0];
@@ -2899,6 +2959,81 @@ fn completion_verifies_before_settling_and_bounds_failed_repairs() {
 }
 
 #[test]
+fn completion_clean_changes_without_errors_or_images_settles_immediately() {
+    let root = tempfile::tempdir().unwrap();
+    let actor = actor();
+    let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
+    panel.connected(Provider::Chatgpt);
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = calls.clone();
+    panel
+        .panels
+        .set_agent_completion(std::sync::Arc::new(move |operation, _, _, _| {
+            recorded.lock().unwrap().push(operation.to_owned());
+            Ok(json!({"changed":true,"revision":1,"errors":[],"images":[]}))
+        }));
+    panel.send("Synthetic clean UI/extension change");
+    panel.wait(idle);
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.first().map(String::as_str), Some("begin"));
+    assert_eq!(
+        calls.iter().filter(|op| *op == "verify").count(),
+        1,
+        "clean edits with no errors and no images must settle after a single verify without relaunching"
+    );
+    let shared = panel.agent();
+    let state = shared.lock().unwrap();
+    let session = state.panel.session(state.panel.active_id()).unwrap();
+    assert!(
+        session.result.as_ref().unwrap().get("verificationError").is_none(),
+        "{:?}",
+        session.result
+    );
+    drop(state);
+    panel.panels.close();
+}
+
+#[test]
+fn completion_images_trigger_single_review_pass_then_settle() {
+    let root = tempfile::tempdir().unwrap();
+    let actor = actor();
+    let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
+    panel.connected(Provider::Chatgpt);
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = calls.clone();
+    panel
+        .panels
+        .set_agent_completion(std::sync::Arc::new(move |operation, _, _, _| {
+            recorded.lock().unwrap().push(operation.to_owned());
+            Ok(json!({
+                "changed": true,
+                "revision": 1,
+                "errors": [],
+                "images": [{"data": "AA==", "mimeType": "image/png"}]
+            }))
+        }));
+    panel.send("Synthetic visual edit");
+    panel.wait(idle);
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.first().map(String::as_str), Some("begin"));
+    assert_eq!(
+        calls.iter().filter(|op| *op == "verify").count(),
+        2,
+        "visual edits with captured frames trigger one review pass then settle"
+    );
+    let shared = panel.agent();
+    let state = shared.lock().unwrap();
+    let session = state.panel.session(state.panel.active_id()).unwrap();
+    assert!(
+        session.result.as_ref().unwrap().get("verificationError").is_none(),
+        "{:?}",
+        session.result
+    );
+    drop(state);
+    panel.panels.close();
+}
+
+#[test]
 fn completion_result_actions_reach_the_native_service_and_keep_preserves_history() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
@@ -3045,7 +3180,7 @@ fn completion_does_not_restore_revoked_computer_consent() {
                     .recv_timeout(Duration::from_secs(10))
                     .unwrap();
             }
-            Ok(json!({"changed":true,"revision":1,"errors":[],"images":[]}))
+            Ok(json!({"changed":true,"revision":1,"errors":["Synthetic capture failure"],"images":[]}))
         }));
     panel.send("Synthetic Full Access completion");
     observed.recv_timeout(Duration::from_secs(10)).unwrap();

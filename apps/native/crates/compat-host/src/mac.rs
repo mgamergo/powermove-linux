@@ -1,7 +1,7 @@
 use crate::{
     contract::Panels,
     panel_cache::{MAX_SNAPSHOT_BYTES, PanelSnapshotKey, PanelSnapshots},
-    panel_document::PanelDocument,
+    panel_document::{PaintInvalidation, PanelDocument},
     panel_renderers::{CanvasCache, PanelFeedback, PanelPageEvents, WarmPanels},
     panel_slot::{PanelAttachment, editor_rect},
     transport, *,
@@ -167,6 +167,7 @@ struct Shared {
     slot_dom_ready: Cell<bool>,
     slot_snapshot_pending: Cell<bool>,
     slot_painted: Cell<bool>,
+    primed_bitmap: RefCell<Option<([u64; 2], u64, u64, Retained<NSImage>)>>,
     #[cfg(feature = "macos-probes")]
     first_panel_paint: RefCell<Option<Retained<NSImage>>>,
     slot_applied: Cell<u64>,
@@ -1240,6 +1241,7 @@ impl PanelMirror {
         feedback: &PanelFeedback,
         theme: Option<&(String, pm_design::Scheme)>,
         theme_revision: u64,
+        custom_css: Option<&str>,
         fonts: &[PageFace],
     ) {
         if !self.theme_applied
@@ -1249,6 +1251,9 @@ impl PanelMirror {
                 .page
                 .send_native_style(css, *scheme, Some(theme_revision))
                 .is_ok();
+            if let Some(custom) = custom_css {
+                let _ = self.page.send_custom_css(Some(custom));
+            }
         }
         if !fonts.is_empty() {
             let _ = self.page.add_fonts(fonts);
@@ -1272,16 +1277,41 @@ impl PanelMirror {
         if shared.slot_applied.get() != sequence
             || sequence < renderers.minimum_sequence
             || shared.slot_theme_applied.get() != key.theme
-            || !self.canvases.is_empty()
-            || !shared.canvases.borrow().is_empty()
             || self
                 .snapshot_attempt
                 .borrow()
                 .as_ref()
                 .is_some_and(|(prior, epoch)| *prior == key && *epoch == paint)
             || renderers.cache.0.borrow().contains(&key)
-            || self.snapshot_pending.replace(true)
         {
+            return;
+        }
+        // Reuse the bitmap already captured during `prime_panel_pixels` when it
+        // matches the settled size, sequence, and theme so fast scrolling caches
+        // immediately without waiting on a second async WebKit snapshot.
+        if let Some((primed_size, primed_applied, primed_theme, primed)) =
+            shared.primed_bitmap.borrow_mut().take()
+        {
+            if primed_size == key.size
+                && primed_applied == sequence
+                && primed_theme == key.theme
+                && let Some(bitmap) = (unsafe {
+                    primed.CGImageForProposedRect_context_hints(std::ptr::null_mut(), None, None)
+                })
+            {
+                let bytes = CGImage::bytes_per_row(Some(&bitmap))
+                    .saturating_mul(CGImage::height(Some(&bitmap)));
+                if bytes > 0 && bytes <= MAX_SNAPSHOT_BYTES {
+                    let size =
+                        NSSize::new(f64::from_bits(key.size[0]), f64::from_bits(key.size[1]));
+                    let bitmap = NSImage::initWithCGImage_size(NSImage::alloc(), &bitmap, size);
+                    self.snapshot_attempt.replace(Some((key.clone(), paint)));
+                    renderers.cache.0.borrow_mut().insert(key, bytes, bitmap);
+                    return;
+                }
+            }
+        }
+        if self.snapshot_pending.replace(true) {
             return;
         }
         self.snapshot_attempt.replace(Some((key.clone(), paint)));
@@ -1289,6 +1319,7 @@ impl PanelMirror {
         // drop WebKit immediately, including when the warm cache is full.
         let shared = shared.clone();
         let revision = renderers.revision.clone();
+        let panel_revisions = renderers.panel_revisions.clone();
         let cache = Rc::downgrade(&renderers.cache.0);
         let pending = self.snapshot_pending.clone();
         let complete = block2::RcBlock::new(move |image: *mut NSImage, error: *mut NSError| {
@@ -1296,7 +1327,9 @@ impl PanelMirror {
             if shared.closed.get() {
                 return;
             }
-            if revision.get() != key.revision
+            let current_rev =
+                effective_snapshot_revision(revision.get(), &panel_revisions.borrow(), &key.panel);
+            if current_rev != key.revision
                 || shared.slot_size.get() != key.size
                 || shared.slot_paint_revision.get() != paint
             {
@@ -1336,10 +1369,19 @@ impl PanelMirror {
 pub struct PanelSnapshotCache(Rc<PanelSnapshotEntries>);
 type PanelSnapshotEntries = RefCell<PanelSnapshots<Retained<NSImage>>>;
 
+fn effective_snapshot_revision(
+    realm_revision: u64,
+    panel_revisions: &BTreeMap<String, u64>,
+    panel: &str,
+) -> u64 {
+    realm_revision.wrapping_add(panel_revisions.get(panel).copied().unwrap_or(0))
+}
+
 struct PanelSnapshotState {
     cache: PanelSnapshotCache,
     realm: u64,
     revision: Rc<Cell<u64>>,
+    panel_revisions: Rc<RefCell<BTreeMap<String, u64>>>,
     document: Option<(u64, u64)>,
     minimum_sequence: u64,
     theme: u64,
@@ -1353,6 +1395,7 @@ impl PanelSnapshotState {
             cache,
             realm,
             revision: Rc::default(),
+            panel_revisions: Rc::default(),
             document: None,
             minimum_sequence: 0,
             theme: 0,
@@ -1361,15 +1404,27 @@ impl PanelSnapshotState {
     }
 
     fn invalidate(&self) {
-        self.revision.set(self.revision.get() + 1);
+        self.revision.set(self.revision.get().wrapping_add(1));
         self.cache.0.borrow_mut().remove_realm(self.realm);
+    }
+
+    fn invalidate_panel(&self, panel: &str) {
+        let mut revs = self.panel_revisions.borrow_mut();
+        let next = revs.get(panel).copied().unwrap_or(0).wrapping_add(1);
+        revs.insert(panel.to_owned(), next);
+        drop(revs);
+        self.cache.0.borrow_mut().remove_panel(self.realm, panel);
     }
 
     fn key(&self, id: &str, body: Rect) -> PanelSnapshotKey {
         PanelSnapshotKey {
             realm: self.realm,
             panel: id.to_owned(),
-            revision: self.revision.get(),
+            revision: effective_snapshot_revision(
+                self.revision.get(),
+                &self.panel_revisions.borrow(),
+                id,
+            ),
             size: [body.w.to_bits(), body.h.to_bits()],
             theme: self.theme,
         }
@@ -1466,6 +1521,7 @@ struct PanelRenderers {
     canvases: CanvasCache,
     fonts: BTreeMap<String, PageFace>,
     theme: Option<(String, pm_design::Scheme)>,
+    custom_css: Option<String>,
     snapshots: PanelSnapshotState,
 }
 
@@ -1568,6 +1624,7 @@ impl MacDomHost {
             slot_dom_ready: Cell::default(),
             slot_snapshot_pending: Cell::default(),
             slot_painted: Cell::default(),
+            primed_bitmap: RefCell::default(),
             #[cfg(feature = "macos-probes")]
             first_panel_paint: RefCell::default(),
             slot_applied: Cell::default(),
@@ -1684,7 +1741,25 @@ impl MacDomHost {
         dark: &pm_design::Tokens,
         scheme: pm_design::Scheme,
     ) -> Result<()> {
-        self.set_native_style(&crate::native_style::stylesheet(light, dark), scheme)
+        self.update_native_style_with_controls(
+            light,
+            dark,
+            scheme,
+            &pm_design::ControlStyleRegistry::default(),
+        )
+    }
+    /// Resolved theme tokens and control style overrides from the owning shell.
+    pub fn update_native_style_with_controls(
+        &self,
+        light: &pm_design::Tokens,
+        dark: &pm_design::Tokens,
+        scheme: pm_design::Scheme,
+        controls: &pm_design::ControlStyleRegistry,
+    ) -> Result<()> {
+        self.set_native_style(
+            &crate::native_style::stylesheet_with_controls(light, dark, controls),
+            scheme,
+        )
     }
     pub fn update_renderer_style(&mut self, css: &str, scheme: pm_design::Scheme) {
         if let Some(renderers) = self.renderers.as_mut() {
@@ -1729,6 +1804,55 @@ impl MacDomHost {
             "scheme": if scheme == pm_design::Scheme::Dark { "dark" } else { "light" },
         }))
     }
+
+    fn send_custom_css(&self, css: Option<&str>) -> Result<()> {
+        let normalized = css.map(str::trim).filter(|s| !s.is_empty());
+        let res = self.shared.send(serde_json::json!({
+            "kind": "custom_css",
+            "css": normalized.unwrap_or(""),
+        }));
+        if self.shared.ready.get() {
+            let escaped =
+                serde_json::to_string(normalized.unwrap_or("")).unwrap_or_else(|_| "\"\"".into());
+            let script = format!(
+                "(()=>{{const c={escaped};const apply=(d)=>{{if(!d||!d.head)return;let e=d.getElementById('pm-agent-custom-css');if(!c){{if(e)e.remove();return;}}if(!e){{e=d.createElement('style');e.id='pm-agent-custom-css';d.head.appendChild(e);}}if(e.textContent!==c)e.textContent=c;}};apply(document);}})()"
+            );
+            let ns = NSString::from_str(&script);
+            unsafe {
+                self.web.evaluateJavaScript_completionHandler(&ns, None);
+            }
+            for child in self.child_web_views() {
+                unsafe {
+                    child.evaluateJavaScript_completionHandler(&ns, None);
+                }
+            }
+        }
+        res
+    }
+
+    /// Injects or removes `<style id="pm-agent-custom-css">` across this page,
+    /// its modal sheets, and all live panel renderers.
+    pub fn set_custom_css(&mut self, css: Option<&str>) {
+        let normalized = css
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let Some(renderers) = self.renderers.as_mut() {
+            if renderers.custom_css != normalized {
+                renderers.snapshots.theme += 1;
+                renderers.snapshots.invalidate();
+                renderers.custom_css = normalized.clone();
+            }
+            for mirror in renderers
+                .views
+                .values_mut()
+                .chain(renderers.warm.panes().map(|(_, pane)| pane))
+            {
+                let _ = mirror.page.send_custom_css(normalized.as_deref());
+            }
+        }
+        let _ = self.send_custom_css(normalized.as_deref());
+    }
     pub fn web_view(&self) -> &WKWebView {
         &self.web
     }
@@ -1770,6 +1894,13 @@ impl MacDomHost {
     /// script (nothing an extension or caller supplies runs). Password and
     /// file inputs are left out. Invoke on AppKit and poll the ticket.
     pub fn read_contribution(&self, panel: &str) -> Result<CaptureTicket<Value>> {
+        if let Some(renderers) = &self.renderers
+            && let Some(mirror) = renderers.views.get(panel)
+            && mirror.page.shared.ready.get()
+            && mirror.page.panel_is_attached()
+        {
+            return mirror.page.read_contribution(panel);
+        }
         let generation = self.generation();
         if !self.shared.ready.get() {
             return Err(Error::Backpressure);
@@ -1837,6 +1968,35 @@ impl MacDomHost {
             configuration.setRect(NSRect::new(origin, NSSize::new(rect.w, rect.h)));
         }
         self.snapshot(self.generation(), Some(&configuration))
+    }
+    /// One panel's pixels inside `rect` (window points, top-left origin):
+    /// captures the per-panel renderer when panel renderers are active (the
+    /// primary stage page hides contributions at `opacity: 0`), otherwise
+    /// crops the shared page at `rect`.
+    pub fn capture_panel_png(&self, panel: &str, rect: Rect) -> Result<CaptureTicket<Vec<u8>>> {
+        if let Some(renderers) = &self.renderers {
+            let mirror = renderers.views.get(panel).ok_or(Error::Backpressure)?;
+            if !mirror.page.panel_is_attached() {
+                return Err(Error::Backpressure);
+            }
+            return mirror.page.capture_rect_png(rect);
+        }
+        self.capture_rect_png(rect)
+    }
+    /// Whether `capture_panel_png(panel, rect)` has an attached, painted,
+    /// current renderer for `panel` at `rect`.
+    pub fn panel_capture_ready(&self, panel: &str, rect: Rect) -> bool {
+        if let Some(renderers) = &self.renderers {
+            return renderers.views.get(panel).is_some_and(|mirror| {
+                mirror.page.shared.ready.get()
+                    && mirror.page.panel_is_attached()
+                    && mirror.batches.is_empty()
+                    && mirror.page.shared.slot_applied.get() >= renderers.document.sequence()
+                    && mirror.page.shared.slot_theme_applied.get() == renderers.snapshots.theme
+                    && mirror.page.web.frame().size == NSSize::new(rect.w, rect.h)
+            });
+        }
+        self.shared.ready.get()
     }
     fn snapshot(
         &self,
@@ -1974,6 +2134,7 @@ impl MacDomHost {
             canvases: CanvasCache::default(),
             fonts: BTreeMap::new(),
             theme: None,
+            custom_css: None,
             snapshots: PanelSnapshotState::new(snapshots),
         });
     }
@@ -2285,6 +2446,7 @@ impl MacDomHost {
                 &renderers.feedback,
                 renderers.theme.as_ref(),
                 renderers.snapshots.theme,
+                renderers.custom_css.as_deref(),
                 &fonts,
             );
             mirror.page.load();
@@ -2304,6 +2466,7 @@ impl MacDomHost {
                 &renderers.feedback,
                 renderers.theme.as_ref(),
                 renderers.snapshots.theme,
+                renderers.custom_css.as_deref(),
                 &fonts,
             );
             if mirror.batches.is_empty() {
@@ -2350,6 +2513,7 @@ impl MacDomHost {
             self.shared.slot_dom_ready.set(false);
             self.shared.slot_snapshot_pending.set(false);
             self.shared.slot_painted.set(false);
+            self.shared.primed_bitmap.borrow_mut().take();
             #[cfg(feature = "macos-probes")]
             self.shared.first_panel_paint.borrow_mut().take();
             self.shared.slot_applied.set(0);
@@ -2363,6 +2527,9 @@ impl MacDomHost {
         }
         let id = id.to_owned();
         let shared = self.shared.clone();
+        let primed_size = self.shared.slot_size.get();
+        let primed_applied = self.shared.slot_applied.get();
+        let primed_theme = self.shared.slot_theme_applied.get();
         let painted = block2::RcBlock::new(move |image: *mut NSImage, error: *mut NSError| {
             if shared.closed.get() || shared.slot_owner.borrow().as_deref() != Some(id.as_str()) {
                 return;
@@ -2372,6 +2539,17 @@ impl MacDomHost {
                 && let Some(image) = unsafe { image.as_ref() }
                 && image.size().width > 0.
             {
+                if shared.slot_size.get() == primed_size
+                    && shared.slot_applied.get() == primed_applied
+                    && shared.slot_theme_applied.get() == primed_theme
+                {
+                    shared.primed_bitmap.replace(Some((
+                        primed_size,
+                        primed_applied,
+                        primed_theme,
+                        image.retain(),
+                    )));
+                }
                 #[cfg(feature = "macos-probes")]
                 shared.first_panel_paint.replace(Some(image.retain()));
                 shared.slot_painted.set(true);
@@ -3072,10 +3250,10 @@ impl MacDomHost {
         if self.slot.frame() != frame {
             self.slot.setFrame(frame);
         }
-        self.web.setFrame(NSRect::new(
-            NSPoint::ZERO,
-            NSSize::new(viewport.w, viewport.h),
-        ));
+        let web_frame = NSRect::new(NSPoint::ZERO, NSSize::new(viewport.w, viewport.h));
+        if self.web.frame() != web_frame {
+            self.web.setFrame(web_frame);
+        }
         let (regions, radius) = if let Some(aperture) = aperture {
             (
                 vec![aperture],
@@ -3451,10 +3629,17 @@ impl DomPanelHost for MacDomHost {
             primary.caused_by = renderers.feedback.local_input(None, primary.caused_by);
             self.shared
                 .send(json!({"kind":"batch","panel":id,"batch":primary}))?;
-            if renderers.document.changes_paint(&admitted) {
-                renderers.snapshots.invalidate();
+            match renderers.document.apply_and_invalidation(&admitted) {
+                PaintInvalidation::None => {}
+                PaintInvalidation::Panels(panels) => {
+                    for panel in panels {
+                        renderers.snapshots.invalidate_panel(&panel);
+                    }
+                }
+                PaintInvalidation::Realm => {
+                    renderers.snapshots.invalidate();
+                }
             }
-            renderers.document.apply(&admitted);
             for mirror in renderers
                 .views
                 .values_mut()
@@ -3575,6 +3760,7 @@ mod admission_tests {
                 slot_dom_ready: Cell::default(),
                 slot_snapshot_pending: Cell::default(),
                 slot_painted: Cell::default(),
+                primed_bitmap: RefCell::default(),
                 #[cfg(feature = "macos-probes")]
                 first_panel_paint: RefCell::default(),
                 slot_applied: Cell::default(),

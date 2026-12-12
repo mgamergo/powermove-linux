@@ -1,11 +1,14 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { memo } from "../../src/memo";
 import { Fragment, type ComponentChildren } from "preact";
 import * as UI from "../../src/components";
 import type { SurfaceEvent } from "../../src/protocol";
 import type {
   Intent,
+  ClipStyle,
+  TimecodeStyle,
   LayerRow,
+  Mode,
   Modifiers,
   PropertyRow,
   Row,
@@ -15,7 +18,9 @@ import type {
 import { announcementText, type Announcement } from "./model";
 import { nativeEvent, type TimelineSession } from "./session";
 
-type Send = (intent: Intent) => void;
+/** Sends an intent; the session's promise settles once the host applied it
+ * (a caller may return nothing). */
+type Send = (intent: Intent) => unknown;
 const t = UI.token;
 const reading = {
   color: t("colors.secondary"),
@@ -346,28 +351,66 @@ function Header({ frame: f, send }: { frame: TimelineFrame; send: Send }) {
       </div>
       {f.hasComposition && (
         <div style={line}>
-          <UI.SegmentedControl
-            id="timeline:mode"
-            label="Timeline mode"
-            value={f.mode}
-            options={[
-              { id: "Layers", label: "Layers" },
-              { id: "Tracks", label: "Tracks" },
-            ]}
-            onChange={(mode) =>
-              send({ type: "mode", mode: mode as "Layers" | "Tracks" })
-            }
-            style={{ fontSize: t("typography.body") }}
-          />
+          <ModeSwitch mode={f.mode} send={send} />
         </div>
       )}
     </div>
   );
 }
+/** The Layers / Tracks switch shows a choice at once and then tells the host,
+ * as the Project panel's list / grid switch does: the tree the click redraws
+ * already carries it, so the glass glides to it. Shown from the host's frame
+ * alone, that tree still held the old mode, which put the selection back
+ * mid-glide before the frame moved it again without animation. */
+function ModeSwitch({ mode, send }: { mode: Mode; send: Send }) {
+  const [chosen, setChosen] = useState<Mode | null>(null);
+  // Mode intents the host has not applied yet: the frames they cause show
+  // earlier choices (a quick Tracks then Layers reads Tracks in between).
+  const [waiting, setWaiting] = useState(0);
+  // The frame's mode when the last of them was applied.
+  const settled = useRef<Mode>(mode);
+  useLayoutEffect(() => {
+    if (waiting === 0) settled.current = mode;
+  }, [waiting]);
+  // The frame leads again once it shows the choice, or once it moves on
+  // after every choice was applied (the View menu sets the mode too).
+  useLayoutEffect(() => {
+    if (
+      chosen !== null &&
+      waiting === 0 &&
+      (chosen === mode || mode !== settled.current)
+    )
+      setChosen(null);
+  }, [chosen, waiting, mode]);
+  return (
+    <UI.SegmentedControl
+      id="timeline:mode"
+      label="Timeline mode"
+      value={chosen ?? mode}
+      options={[
+        { id: "Layers", label: "Layers" },
+        { id: "Tracks", label: "Tracks" },
+      ]}
+      onChange={(next) => {
+        setChosen(next as Mode);
+        setWaiting((n) => n + 1);
+        void Promise.resolve(send({ type: "mode", mode: next as Mode })).then(
+          () => setWaiting((n) => n - 1),
+          // Refused: the frame read after it is the truth.
+          () => {
+            setWaiting((n) => n - 1);
+            setChosen(null);
+          },
+        );
+      }}
+      style={{ fontSize: t("typography.body") }}
+    />
+  );
+}
 /** v1's head: the corner over the layer column, beside the ruler. Play and
- * the time lead; the graph switch (its options while shown, and Tracks'
- * snapping) sits at the column's edge. */
-function Head({ frame: f, send }: { frame: TimelineFrame; send: Send }) {
+ * the time lead; the graph switch (its options while shown) and the magnet
+ * (snapping, in both modes) sit at the column's edge. */
+function Head({ frame: f, send, banded }: { frame: TimelineFrame; send: Send; banded?: boolean }) {
   if (f.view !== "DopeSheet") lastGraphView = f.view;
   const graph = f.view !== "DopeSheet";
   return (
@@ -375,7 +418,8 @@ function Head({ frame: f, send }: { frame: TimelineFrame; send: Send }) {
       id="timeline:head"
       style={{
         ...split,
-        height: t("metrics.ruler"),
+        // In a band shared with the column headers it takes what they leave.
+        ...(banded ? { flexGrow: 1 } : { height: t("metrics.ruler") }),
         paddingLeft: f.toolbarDensity === "compact" ? toolbarGap(f) : t("metrics.inset"),
         paddingRight: toolbarGap(f),
       }}
@@ -452,6 +496,17 @@ function Head({ frame: f, send }: { frame: TimelineFrame; send: Send }) {
           send={send}
           intent={{ type: "view", view: graph ? "DopeSheet" : lastGraphView }}
         />
+        <Icon
+          id="timeline:snap"
+          label="Snapping"
+          title="Snapping"
+          symbol="magnet"
+          active={f.snapping}
+          primary
+          square
+          send={send}
+          intent={{ type: "snap" }}
+        />
         {(f.shyLayers || f.hideShy) && (
           <Icon
             id="timeline:hide-shy"
@@ -494,17 +549,128 @@ export function kindSymbol(kind: string): string | null {
     )[kind] ?? null
   );
 }
+function formatShortTime(seconds: number): string {
+  const s = Math.max(0, Number.isFinite(seconds) ? seconds : 0);
+  const mins = Math.floor(s / 60);
+  const secs = Math.floor(s % 60);
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+function formatBlendLabel(mode: string | undefined): string {
+  const raw = (mode ?? "normal").trim();
+  if (!raw) return "Normal";
+  return raw.charAt(0).toUpperCase() + raw.slice(1);
+}
+
+function ColumnHeaderStrip({ columns }: { columns: string[] }) {
+  // An icon-wide column whose name doesn't fit is headed by its rows' symbol.
+  const cellLabel = (col: string): { text: string; width: number | ReturnType<typeof t>; symbol?: string } => {
+    switch (col) {
+      case "visibility": return { text: "V", width: t("metrics.hit") };
+      case "audio": return { text: "A", width: t("metrics.hit") };
+      case "solo": return { text: "S", width: t("metrics.hit") };
+      case "lock": return { text: "L", width: t("metrics.hit") };
+      case "shy": return { text: "Shy", width: t("metrics.hit") };
+      case "motionBlur": return { text: "MB", width: t("metrics.hit") };
+      case "threeD": return { text: "3D", width: t("metrics.hit") };
+      case "parent": return { text: "Parent", width: t("metrics.hit"), symbol: "link" };
+      case "blendMode": return { text: "Mode", width: 54 };
+      case "inOut": return { text: "In/Out", width: 74 };
+      case "duration": return { text: "Dur", width: 42 };
+      case "label": return { text: "", width: t("metrics.sync_badge") };
+      default: return { text: col.slice(0, 3), width: t("metrics.hit") };
+    }
+  };
+  return (
+    <div
+      id="timeline:column-headers"
+      role="row"
+      style={{
+        ...split,
+        height: 20,
+        paddingLeft: t("metrics.gap"),
+        paddingRight: t("metrics.gap"),
+        borderBottomWidth: t("metrics.border"),
+        borderColor: t("colors.separator"),
+        flexShrink: 0,
+      }}
+    >
+      <text
+        style={{
+          color: t("colors.muted"),
+          fontSize: t("typography.minimum"),
+          fontWeight: t("typography.medium_weight"),
+          flexGrow: 1,
+          overflow: "hidden",
+          textOverflow: "ellipsis",
+          whiteSpace: "nowrap",
+        }}
+      >
+        Layer Name
+      </text>
+      <div style={{ ...line, flexShrink: 0 }}>
+        {columns.map((col) => {
+          const meta = cellLabel(col);
+          return (
+            <div
+              key={col}
+              style={{
+                ...line,
+                justifyContent: "center",
+                width: meta.width,
+                minWidth: meta.width,
+                flexShrink: 0,
+              }}
+            >
+              {meta.symbol ? (
+                <div
+                  role="img"
+                  label={meta.text}
+                  title={meta.text}
+                  attr={{ symbol: meta.symbol }}
+                  style={{
+                    ...line,
+                    justifyContent: "center",
+                    width: meta.width,
+                    minWidth: meta.width,
+                    flexShrink: 0,
+                    color: t("colors.muted"),
+                    symbolSize: t("metrics.symbol_inline"),
+                  }}
+                />
+              ) : (
+                <text
+                  style={{
+                    color: t("colors.muted"),
+                    fontSize: t("typography.minimum"),
+                    fontWeight: t("typography.medium_weight"),
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  {meta.text}
+                </text>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 function Layer({
   row,
   send,
   single,
   lit,
   showTypeBadges,
+  columns,
 }: {
   row: LayerRow;
   send: Send;
   single: boolean;
   showTypeBadges: boolean;
+  columns?: string[];
   /** Selected while the timeline holds the keyboard: the accent's. */
   lit: boolean;
 }) {
@@ -637,6 +803,8 @@ function Layer({
             attr={{ symbol: row.layerKind ? kindSymbol(row.layerKind) : null }}
             metadata={{
               recipe: "kind-badge",
+              timelineLayer: row.layer,
+              storedLabelColor: row.labelColorMode ? row.storedLabelColor ?? null : null,
               designTodo: row.layerKind ? null : "native-schema-kind",
             }}
             style={{
@@ -709,39 +877,319 @@ function Layer({
         )}
       </div>
       <div style={{ ...line, flexShrink: 0 }}>
-        {switches.map((item) =>
-          item.name === "lock" && row.containsLockedLayers ? (
-            <div
-              key={item.name}
-              id={`timeline:locked-children:${row.id}`}
-              role="img"
-              label="Contains locked layers"
-              title="Contains locked layers"
-              attr={{ symbol: "lock" }}
-              style={{
-                ...line,
-                justifyContent: "center",
-                width: t("metrics.hit"),
-                minWidth: t("metrics.hit"),
-                height: t("metrics.hit"),
-                flexShrink: 0,
-                color: t("colors.muted"),
-                symbolSize: t("metrics.symbol_inline"),
-              }}
-            />
-          ) : item.available ? (
-            // One slot per switch, its Icon always first: shown, or shown on
-            // the row's hover (which the host draws, with the blank that
-            // holds its column until then), it stays the same native button,
-            // so a click sent to it lands through a lock toggle.
-            <Fragment key={item.name}>
-              {switchIcon(item, !(item.on || item.always || show))}
-              {!(item.on || item.always || show) && blank("hover", true)}
-            </Fragment>
-          ) : (
-            blank(item.name, false)
-          ),
-        )}
+        {columns
+          ? columns.map((col) => {
+              switch (col) {
+                case "label":
+                  return (
+                    <div
+                      key="label"
+                      id={`timeline:label:${row.id}`}
+                      role="button"
+                      title="Cycle label colour (eight colours, then automatic)"
+                      label={`Label colour: ${row.storedLabelColor ?? "automatic"}`}
+                      aria-disabled={row.locked}
+                      tabIndex={-1}
+                      onClick={row.locked ? undefined : action(send, { type: "switch", id: row.id, name: "labelColor" })}
+                      style={{
+                        ...line,
+                        justifyContent: "center",
+                        width: t("metrics.sync_badge"),
+                        minWidth: t("metrics.sync_badge"),
+                        flexShrink: 0,
+                      }}
+                    >
+                      <div
+                        metadata={{ timelineLayer: row.layer, timelineLabelSwatch: true, storedLabelColor: row.storedLabelColor ?? null }}
+                        style={{
+                          width: t("space.md"),
+                          height: t("space.md"),
+                          borderRadius: t("metrics.list_gap"),
+                          background: t(
+                            row.labelColor
+                              ? `colors.labels.${row.labelColor}`
+                              : "colors.muted",
+                          ),
+                        }}
+                      />
+                    </div>
+                  );
+                case "visibility":
+                  return (
+                    <Icon
+                      key="visibility"
+                      id={`timeline:visibility:${row.id}`}
+                      label="Toggle Visibility"
+                      symbol={row.visible ? "eye" : "eye.slash"}
+                      tint={lit ? "colors.accent_text" : row.visible ? undefined : "colors.muted"}
+                      tabIndex={-1}
+                      send={send}
+                      intent={{ type: "switch", id: row.id, name: "visibility" }}
+                    />
+                  );
+                case "audio":
+                  return row.hasAudio ? (
+                    <Icon
+                      key="audio"
+                      id={`timeline:audio:${row.id}`}
+                      label="Toggle Audio"
+                      symbol={row.audioMuted ? "speaker.slash" : "speaker.wave.2"}
+                      tint={lit ? "colors.accent_text" : row.audioMuted ? "colors.muted" : undefined}
+                      disabled={row.locked}
+                      tabIndex={-1}
+                      send={send}
+                      intent={{ type: "switch", id: row.id, name: "mute" }}
+                    />
+                  ) : (
+                    blank("audio", false)
+                  );
+                case "solo":
+                  return (
+                    <Icon
+                      key="solo"
+                      id={`timeline:solo:${row.id}`}
+                      label="Toggle Solo"
+                      symbol={row.solo ? "circle.fill" : "circle"}
+                      tint={lit ? "colors.accent_text" : row.solo ? "colors.accent" : "colors.muted"}
+                      active={row.solo}
+                      disabled={row.locked}
+                      tabIndex={-1}
+                      send={send}
+                      intent={{ type: "switch", id: row.id, name: "solo" }}
+                    />
+                  );
+                case "lock":
+                  return row.containsLockedLayers ? (
+                    <div
+                      key="lock"
+                      id={`timeline:locked-children:${row.id}`}
+                      role="img"
+                      label="Contains locked layers"
+                      title="Contains locked layers"
+                      attr={{ symbol: "lock" }}
+                      style={{
+                        ...line,
+                        justifyContent: "center",
+                        width: t("metrics.hit"),
+                        minWidth: t("metrics.hit"),
+                        height: t("metrics.hit"),
+                        flexShrink: 0,
+                        color: t("colors.muted"),
+                        symbolSize: t("metrics.symbol_inline"),
+                      }}
+                    />
+                  ) : (
+                    <Icon
+                      key="lock"
+                      id={`timeline:lock:${row.id}`}
+                      label={row.lockRow ? "Unlock Layer" : "Toggle Lock"}
+                      symbol={row.locked ? "lock" : "lock.open"}
+                      tint={lit ? "colors.accent_text" : row.locked ? undefined : "colors.muted"}
+                      tabIndex={-1}
+                      send={send}
+                      intent={{
+                        type: "switch",
+                        id: row.lockRow ?? row.id,
+                        name: "lock",
+                      }}
+                    />
+                  );
+                case "shy":
+                  return (
+                    <Icon
+                      key="shy"
+                      id={`timeline:shy:${row.id}`}
+                      label="Toggle Shy"
+                      symbol={row.shy ? "eye.slash.fill" : "person.crop.circle"}
+                      tint={lit ? "colors.accent_text" : row.shy ? "colors.accent" : "colors.muted"}
+                      active={row.shy === true}
+                      disabled={row.locked}
+                      tabIndex={-1}
+                      send={send}
+                      intent={{ type: "switch", id: row.id, name: "shy" }}
+                    />
+                  );
+                case "motionBlur":
+                  return row.layerKind !== "audio" ? (
+                    <Icon
+                      key="motionBlur"
+                      id={`timeline:motionBlur:${row.id}`}
+                      label="Toggle Motion Blur"
+                      symbol={row.motionBlur ? "circle.dotted.and.circle" : "circle.dashed"}
+                      tint={lit ? "colors.accent_text" : row.motionBlur ? "colors.accent" : "colors.muted"}
+                      active={row.motionBlur === true}
+                      disabled={row.locked}
+                      tabIndex={-1}
+                      send={send}
+                      intent={{ type: "switch", id: row.id, name: "motionBlur" }}
+                    />
+                  ) : (
+                    blank("motionBlur", false)
+                  );
+                case "threeD":
+                  return row.canBe3D ? (
+                    <Icon
+                      key="threeD"
+                      id={`timeline:threeD:${row.id}`}
+                      label="Toggle 3D Layer"
+                      symbol={row.threeD ? "cube.fill" : "cube"}
+                      tint={lit ? "colors.accent_text" : row.threeD ? "colors.accent" : "colors.muted"}
+                      active={row.threeD === true}
+                      disabled={row.locked}
+                      tabIndex={-1}
+                      send={send}
+                      intent={{ type: "switch", id: row.id, name: "threeD" }}
+                    />
+                  ) : (
+                    blank("threeD", false)
+                  );
+                case "parent":
+                  return row.transformable ? (
+                    <Icon
+                      key="parent"
+                      parentPick={row.layer}
+                      id={`timeline:parent:${row.id}`}
+                      label={`Parent: ${row.parent.name} · Drag to a layer`}
+                      symbol="link"
+                      tint={lit ? "colors.accent_text" : row.parent.set ? "colors.accent" : "colors.muted"}
+                      active={row.parent.set}
+                      tabIndex={-1}
+                      send={send}
+                      intent={{ type: "switch", id: row.id, name: "parent" }}
+                    />
+                  ) : (
+                    blank("parent", false)
+                  );
+                case "blendMode":
+                  return (
+                    <div
+                      key="blendMode"
+                      id={`timeline:blendMode:${row.id}`}
+                      role="button"
+                      label={`Blend Mode: ${formatBlendLabel(row.blendMode)}`}
+                      title="Click to cycle blend mode"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        if (!row.locked) {
+                          send({ type: "switch", id: row.id, name: "blendMode" });
+                        }
+                      }}
+                      style={{
+                        ...line,
+                        justifyContent: "center",
+                        width: 54,
+                        minWidth: 54,
+                        flexShrink: 0,
+                        overflow: "hidden",
+                      }}
+                    >
+                      <text
+                        style={{
+                          color: t(
+                            lit
+                              ? "colors.accent_text"
+                              : row.blendMode && row.blendMode !== "normal"
+                                ? "colors.text"
+                                : "colors.secondary",
+                          ),
+                          fontSize: t("typography.minimum"),
+                          whiteSpace: "nowrap",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                        }}
+                      >
+                        {formatBlendLabel(row.blendMode)}
+                      </text>
+                    </div>
+                  );
+                case "inOut": {
+                  const start = row.from ?? 0;
+                  const end = start + (row.duration ?? 0);
+                  return (
+                    <div
+                      key="inOut"
+                      style={{
+                        ...line,
+                        justifyContent: "center",
+                        width: 74,
+                        minWidth: 74,
+                        flexShrink: 0,
+                      }}
+                    >
+                      <text
+                        style={{
+                          color: t(lit ? "colors.accent_text" : "colors.secondary"),
+                          fontSize: t("typography.minimum"),
+                          fontVariantNumeric: "tabular-nums",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {`${formatShortTime(start)}–${formatShortTime(end)}`}
+                      </text>
+                    </div>
+                  );
+                }
+                case "duration":
+                  return (
+                    <div
+                      key="duration"
+                      style={{
+                        ...line,
+                        justifyContent: "center",
+                        width: 42,
+                        minWidth: 42,
+                        flexShrink: 0,
+                      }}
+                    >
+                      <text
+                        style={{
+                          color: t(lit ? "colors.accent_text" : "colors.secondary"),
+                          fontSize: t("typography.minimum"),
+                          fontVariantNumeric: "tabular-nums",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {formatShortTime(row.duration ?? 0)}
+                      </text>
+                    </div>
+                  );
+                default:
+                  return null;
+              }
+            })
+          : switches.map((item) =>
+              item.name === "lock" && row.containsLockedLayers ? (
+                <div
+                  key={item.name}
+                  id={`timeline:locked-children:${row.id}`}
+                  role="img"
+                  label="Contains locked layers"
+                  title="Contains locked layers"
+                  attr={{ symbol: "lock" }}
+                  style={{
+                    ...line,
+                    justifyContent: "center",
+                    width: t("metrics.hit"),
+                    minWidth: t("metrics.hit"),
+                    height: t("metrics.hit"),
+                    flexShrink: 0,
+                    color: t("colors.muted"),
+                    symbolSize: t("metrics.symbol_inline"),
+                  }}
+                />
+              ) : item.available ? (
+                // One slot per switch, its Icon always first: shown, or shown on
+                // the row's hover (which the host draws, with the blank that
+                // holds its column until then), it stays the same native button,
+                // so a click sent to it lands through a lock toggle.
+                <Fragment key={item.name}>
+                  {switchIcon(item, !(item.on || item.always || show))}
+                  {!(item.on || item.always || show) && blank("hover", true)}
+                </Fragment>
+              ) : (
+                blank(item.name, false)
+              ),
+            )}
       </div>
     </>
   );
@@ -919,6 +1367,137 @@ function Property({ row, send }: { row: PropertyRow; send: Send }) {
     </>
   );
 }
+/** A track's header as a pro editor draws it, in Powermove's controls: its
+ * destination badge (V1, A1) and name over its count of clips, or for an
+ * audio track its Solo and Mute; Lock and Show (or Mute) at the right. Two
+ * lines from a 40-point row, one below that. */
+function DetailedTrack({
+  row,
+  send,
+  lit,
+}: {
+  row: Extract<Row, { kind: "track" }>;
+  send: Send;
+  lit: boolean;
+}) {
+  const kind = row.label.charAt(0);
+  const number = row.label.slice(1);
+  const name =
+    kind === "V" ? `Video ${number}` : kind === "A" ? `Audio ${number}` : kind === "C" ? `Captions ${number}` : row.label;
+  const ink = lit ? "colors.accent_text" : row.empty ? "colors.muted" : "colors.text";
+  const tint = (on: boolean) => (lit ? "colors.accent_text" : on ? "colors.accent" : undefined);
+  const lock = (
+    <Icon
+      id={`timeline:track-lock:${row.id}`}
+      label={row.locked ? "Unlock Track" : "Lock Track"}
+      title={row.locked ? "Unlock Track" : "Lock Track"}
+      symbol={row.locked ? "lock" : "lock.open"}
+      tint={tint(row.locked)}
+      active={row.locked}
+      disabled={row.empty === true}
+      tabIndex={-1}
+      send={send}
+      intent={{ type: "switch", id: row.id, name: "lock" }}
+    />
+  );
+  const enable = (
+    <Icon
+      id={`timeline:track-enable:${row.id}`}
+      label={row.audio ? (row.enabled ? "Mute Track" : "Unmute Track") : row.enabled ? "Hide Track" : "Show Track"}
+      title={row.audio ? (row.enabled ? "Mute Track" : "Unmute Track") : row.enabled ? "Hide Track" : "Show Track"}
+      symbol={row.audio ? (row.enabled ? "m.square" : "m.square.fill") : row.enabled ? "eye" : "eye.slash"}
+      tint={tint(!row.enabled)}
+      active={!row.enabled}
+      disabled={row.empty === true}
+      tabIndex={-1}
+      send={send}
+      intent={{ type: "switch", id: row.id, name: row.audio ? "mute" : "visibility" }}
+    />
+  );
+  const solo = (
+    <Icon
+      id={`timeline:track-solo:${row.id}`}
+      label={row.solo ? "Unsolo Track" : "Solo Track"}
+      title={row.solo ? "Unsolo Track" : "Solo Track"}
+      symbol={row.solo ? "s.square.fill" : "s.square"}
+      tint={tint(row.solo === true)}
+      active={row.solo === true}
+      disabled={row.empty === true}
+      tabIndex={-1}
+      send={send}
+      intent={{ type: "switch", id: row.id, name: "solo" }}
+    />
+  );
+  return (
+    <div
+      style={{
+        ...line,
+        flexGrow: 1,
+        flexShrink: 1,
+        overflow: "hidden",
+        paddingLeft: t("metrics.gap"),
+        gap: t("metrics.gap"),
+      }}
+    >
+    <Disclosure row={row} send={send} lit={lit} />
+    <div
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        justifyContent: "center",
+        flexGrow: 1,
+        flexShrink: 1,
+        overflow: "hidden",
+        paddingRight: t("metrics.gap"),
+        gap: t("space.hair"),
+      }}
+    >
+      <div style={{ ...split, gap: t("metrics.gap") }}>
+        <div style={{ ...line, gap: t("metrics.gap"), flexShrink: 1, overflow: "hidden" }}>
+          <div
+            style={{
+              ...line,
+              flexShrink: 0,
+              paddingLeft: t("space.xs"),
+              paddingRight: t("space.xs"),
+              borderWidth: t("metrics.border"),
+              borderColor: lit ? t("colors.accent_text") : t("colors.secondary"),
+              borderRadius: t("radius.xs"),
+            }}
+          >
+            <text style={{ ...text, color: t(ink), fontWeight: t("typography.medium_weight"), fontVariantNumeric: "tabular-nums" }}>
+              {row.label}
+            </text>
+          </div>
+          <text style={{ ...text, color: t(ink), whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+            {name}
+          </text>
+        </div>
+        <div style={{ ...line, flexShrink: 0 }}>
+          {row.audio ? solo : null}
+          {enable}
+          {lock}
+        </div>
+      </div>
+      {row.summary && (
+        <text
+          title={row.summary}
+          style={{
+            color: t(lit ? "colors.accent_text" : "colors.secondary"),
+            fontSize: t("typography.minimum"),
+            whiteSpace: "nowrap",
+            overflow: "hidden",
+            textOverflow: "ellipsis",
+          }}
+        >
+          {row.summary}
+        </text>
+      )}
+    </div>
+    </div>
+  );
+}
+
 const TimelineRow = memo(
   function TimelineRow({
     row: published,
@@ -926,11 +1505,16 @@ const TimelineRow = memo(
     single,
     focused,
     showTypeBadges,
+    columns,
+    detailed,
   }: {
     row: Row;
     send: Send;
     single: boolean;
     showTypeBadges: boolean;
+    columns?: string[];
+    /** Track headers as a pro editor draws them (`trackHeaders: "detailed"`). */
+    detailed?: boolean;
     /** The timeline holds the keyboard (PM-367): selection takes the
      * accent then, the neutral selection fill otherwise (the Mac's). */
     focused: boolean;
@@ -1033,6 +1617,12 @@ const TimelineRow = memo(
               ? "metrics.property_row"
               : "metrics.track_row",
           ),
+          ...(row.kind === "track" && row.sectionStart
+            ? {
+                borderTopWidth: t("metrics.border"),
+                borderColor: t("colors.separator"),
+              }
+            : {}),
           ...(row.selected && focused
             ? {
                 background: t(
@@ -1056,9 +1646,12 @@ const TimelineRow = memo(
             single={single}
             lit={row.selected && focused}
             showTypeBadges={showTypeBadges}
+            columns={columns}
           />
         ) : row.kind === "property" ? (
           <Property row={row} send={send} />
+        ) : detailed ? (
+          <DetailedTrack row={row} send={send} lit={row.selected && focused} />
         ) : (
           <>
             <div
@@ -1071,10 +1664,15 @@ const TimelineRow = memo(
                 paddingLeft: t("metrics.gap"),
               }}
             >
-              <Disclosure row={row} send={send} />
+              <Disclosure row={row} send={send} lit={row.selected && focused} />
               <text
                 style={{
                   ...text,
+                  ...(row.selected && focused
+                    ? { color: t("colors.accent_text") }
+                    : row.empty
+                      ? { color: t("colors.muted") }
+                      : {}),
                   fontWeight: t("typography.medium_weight"),
                   fontVariantNumeric: "tabular-nums",
                   flexShrink: 0,
@@ -1086,7 +1684,11 @@ const TimelineRow = memo(
                 <text
                   title={row.summary}
                   style={{
-                    color: t("colors.secondary"),
+                    color: t(
+                      row.selected && focused
+                        ? "colors.accent_text"
+                        : "colors.secondary",
+                    ),
                     fontSize: t("typography.body"),
                     flexGrow: 1,
                     whiteSpace: "nowrap",
@@ -1106,8 +1708,43 @@ const TimelineRow = memo(
               }}
             >
               <Icon
+                id={`timeline:track-solo:${row.id}`}
+                label={row.solo ? "Unsolo Track" : "Solo Track"}
+                title={row.solo ? "Unsolo Track" : "Solo Track"}
+                symbol={row.solo ? "s.circle.fill" : "s.circle"}
+                tint={
+                  row.selected && focused
+                    ? "colors.accent_text"
+                    : row.solo
+                      ? "colors.accent"
+                      : undefined
+                }
+                active={row.solo === true}
+                disabled={row.empty === true}
+                tabIndex={-1}
+                send={send}
+                intent={{ type: "switch", id: row.id, name: "solo" }}
+              />
+              <Icon
                 id={`timeline:track-enable:${row.id}`}
-                label={row.accessibilityLabel}
+                label={
+                  row.audio
+                    ? row.enabled
+                      ? "Mute Track"
+                      : "Unmute Track"
+                    : row.enabled
+                      ? "Hide Track"
+                      : "Show Track"
+                }
+                title={
+                  row.audio
+                    ? row.enabled
+                      ? "Mute Track"
+                      : "Unmute Track"
+                    : row.enabled
+                      ? "Hide Track"
+                      : "Show Track"
+                }
                 symbol={
                   row.audio
                     ? row.enabled
@@ -1117,6 +1754,15 @@ const TimelineRow = memo(
                       ? "eye"
                       : "eye.slash"
                 }
+                tint={
+                  row.selected && focused
+                    ? "colors.accent_text"
+                    : !row.enabled
+                      ? "colors.muted"
+                      : undefined
+                }
+                active={!row.enabled}
+                disabled={row.empty === true}
                 tabIndex={-1}
                 send={send}
                 intent={{
@@ -1127,8 +1773,18 @@ const TimelineRow = memo(
               />
               <Icon
                 id={`timeline:track-lock:${row.id}`}
-                label="Toggle Lock"
+                label={row.locked ? "Unlock Track" : "Lock Track"}
+                title={row.locked ? "Unlock Track" : "Lock Track"}
                 symbol={row.locked ? "lock" : "lock.open"}
+                tint={
+                  row.selected && focused
+                    ? "colors.accent_text"
+                    : row.locked
+                      ? "colors.accent"
+                      : undefined
+                }
+                active={row.locked}
+                disabled={row.empty === true}
                 tabIndex={-1}
                 send={send}
                 intent={{ type: "switch", id: row.id, name: "lock" }}
@@ -1144,12 +1800,18 @@ const TimelineRow = memo(
     before.single === after.single &&
     before.focused === after.focused &&
     before.showTypeBadges === after.showTypeBadges &&
+    before.detailed === after.detailed &&
+    JSON.stringify(before.columns ?? null) === JSON.stringify(after.columns ?? null) &&
     JSON.stringify(before.row) === JSON.stringify(after.row),
 );
 
 /** Provisional kit-only surface. Missing timeline recipes are explicit, neutral
  * placeholders, never substitute CSS/canvas implementations or new product UI.
  */
+/** Fork this function to describe the native strips. Evaluated on model changes. */
+export function clipStylesForModel(_frame: TimelineFrame): Record<string, ClipStyle> { return {}; }
+export function timecodeStyleForModel(_frame: TimelineFrame): TimecodeStyle { return {}; }
+
 export function TimelinePanel({
   frame: f,
   send,
@@ -1157,6 +1819,8 @@ export function TimelinePanel({
   frame: TimelineFrame;
   send: Send;
 }) {
+  const clipStyles = useMemo(() => clipStylesForModel(f), [f.document, f.composition, f.revision]);
+  const timecodeStyle = useMemo(() => timecodeStyleForModel(f), [f.document, f.composition, f.revision]);
   return (
     <div
       id="timeline"
@@ -1167,6 +1831,8 @@ export function TimelinePanel({
         ...(f.composition !== undefined ? { composition: f.composition } : {}),
         revision: f.revision,
         feedback: f.feedback,
+        clipStyles,
+        timecodeStyle,
       }}
       style={{
         background: t("colors.panel"),
@@ -1210,11 +1876,30 @@ export function TimelinePanel({
                 // The head over the ruler's band above the rows, the bottom
                 // bar's below.
                 paddingBottom: t("metrics.ruler"),
+                // The ruler is the column headers' band taller; the bottom
+                // bar is not (`column_header_band`).
+                ...(f.showColumnHeaders && f.columns ? { marginBottom: -20 } : {}),
                 width: t("metrics.layer_column"),
                 flexGrow: 1,
               }}
             >
-              <Head frame={f} send={send} />
+              {f.showColumnHeaders && f.columns ? (
+                // The column headers share the ruler's band (the ruler is
+                // that much taller), as After Effects puts its layer-column
+                // header beside the time ruler: rows start level with the clips.
+                <div style={{ display: "flex", flexDirection: "column", height: t("metrics.ruler") }}>
+                  <Head frame={f} send={send} banded />
+                  {f.mode === "Layers" ? (
+                    <ColumnHeaderStrip
+                      columns={f.columns ?? ["parent", "threeD", "lock", "visibility"]}
+                    />
+                  ) : (
+                    <div style={{ height: 20, flexShrink: 0 }} />
+                  )}
+                </div>
+              ) : (
+                <Head frame={f} send={send} />
+              )}
               <div
                 style={{
                   position: "relative",
@@ -1264,6 +1949,8 @@ export function TimelinePanel({
                       single={!f.selection || f.selection.count <= 1}
                       focused={f.focused !== false}
                       showTypeBadges={f.showTypeBadges !== false}
+                      columns={f.columns}
+                      detailed={f.trackHeaders === "detailed"}
                     />
                   ))}
                 </UI.Tree>

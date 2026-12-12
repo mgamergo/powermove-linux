@@ -131,7 +131,7 @@ fn all_empty_states_use_v1_home_copy() {
             title: "Trash is empty",
             symbol: "trash",
             detail:
-                "Projects moved to Trash stay here until you restore or permanently delete them."
+                "Projects moved to Trash stay here for two weeks, until you restore or permanently delete them."
                     .into(),
             action: None
         }
@@ -538,6 +538,8 @@ fn create_real(service: &mut kernel::KernelLibrary) -> pm_kernel::session::Sessi
         .execute(Command::Create(NewProject {
             name: "Launch Film".into(),
             format: format(),
+            output: ProjectOutput::Sdr,
+            mastering_peak: DEFAULT_MASTERING_PEAK,
         }))
         .unwrap()
     else {
@@ -579,7 +581,7 @@ fn real_kernel_creates_renames_duplicates_and_focuses_existing_session() {
 }
 
 #[test]
-fn real_kernel_trash_restore_keeps_document_bytes_and_archive_refuses_safely() {
+fn real_kernel_trash_restore_keeps_document_bytes_and_delete_forever_keeps_the_slot() {
     let (_dir, actor, mut service) = service();
     let session = create_real(&mut service);
     assert!(matches!(
@@ -597,20 +599,43 @@ fn real_kernel_trash_restore_keeps_document_bytes_and_archive_refuses_safely() {
         .join("store")
         .join(format!("project.{}.json", session.project));
     let bytes = std::fs::read(&slot).unwrap();
+    let (poster_file, poster_stamp) = crate::poster::files(
+        &service.profile.join("caches").join("thumbnails"),
+        &session.project,
+    );
+    let (last_file, last_stamp) = crate::poster::last_frame_files(&service.profile, &session.project);
+    std::fs::create_dir_all(poster_file.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(last_file.parent().unwrap()).unwrap();
+    std::fs::write(&poster_file, b"poster").unwrap();
+    std::fs::write(&poster_stamp, "1\n0\n0.1.0 (1) posters 4\nlayers").unwrap();
+    std::fs::write(&last_file, b"last").unwrap();
+    std::fs::write(&last_stamp, "1\n0\n0.1.0 (1) posters 4\nsaved").unwrap();
     service
         .execute(Command::Trash(session.project.clone()))
         .unwrap();
     assert!(service.snapshot().unwrap().rows[0].trashed);
-    assert!(matches!(
-        service.execute(Command::Archive(session.project.clone())),
-        Err(Failure::Unsupported(_))
-    ));
+    assert!(poster_file.exists(), "trashing keeps Home's cached poster");
+    assert!(poster_stamp.exists(), "trashing keeps Home's poster stamp");
+    assert!(last_file.exists(), "trashing keeps the project's last frame");
+    assert!(last_stamp.exists(), "trashing keeps the last-frame stamp");
     assert_eq!(std::fs::read(&slot).unwrap(), bytes);
     assert!(service.snapshot().unwrap().rows[0].trashed);
+    assert!(poster_file.exists(), "listing Trash keeps cached posters");
     service
         .execute(Command::PutBack(session.project.clone()))
         .unwrap();
     assert!(!service.snapshot().unwrap().rows[0].trashed);
+    assert_eq!(std::fs::read(&slot).unwrap(), bytes);
+    // Delete Forever: the project leaves Home, and nothing is removed from
+    // disk (it is archived, not deleted).
+    service
+        .execute(Command::Trash(session.project.clone()))
+        .unwrap();
+    assert!(matches!(
+        service.execute(Command::Archive(session.project.clone())),
+        Ok(Outcome::Changed)
+    ));
+    assert!(service.snapshot().unwrap().rows.iter().all(|r| r.id != session.project));
     assert_eq!(std::fs::read(&slot).unwrap(), bytes);
     actor.shutdown();
 }
@@ -675,6 +700,8 @@ fn service_boundary_validates_inputs_without_creating_slots() {
             fps: f64::NAN,
             ..format()
         },
+        output: ProjectOutput::Sdr,
+        mastering_peak: DEFAULT_MASTERING_PEAK,
     };
     assert!(service.execute(Command::Create(invalid)).is_err());
     for id in ["../other", "", "a/b"] {
@@ -745,6 +772,8 @@ fn real_kernel_rejects_invalid_colour_and_preserves_fractional_rate_and_backgrou
             background: "#AaBbCcDD".into(),
             ..format()
         },
+        output: ProjectOutput::Sdr,
+        mastering_peak: DEFAULT_MASTERING_PEAK,
     };
     let Outcome::Opened(pm_kernel::session::ShellReply::Opened { session, .. }) =
         service.execute(Command::Create(input.clone())).unwrap()
@@ -1077,4 +1106,89 @@ fn a_new_project_opens_under_the_name_typed_in_its_sheet() {
         _ => None,
     });
     assert_eq!(opened.as_deref(), Some("Launch Film"));
+}
+/// New Project's Output: SDR unless picked, and the project is created with
+/// the picked Output and peak in the fields Settings › Project › Color reads.
+#[test]
+fn new_project_creates_with_the_picked_output() {
+    let mut f = NewProjectForm::new("owner".into(), None, &format(), &[]);
+    assert_eq!(f.output, ProjectOutput::Sdr);
+    assert_eq!(f.mastering_peak, DEFAULT_MASTERING_PEAK);
+    // The sheet's menus list Settings' Output labels and peaks in this order.
+    assert_eq!(
+        ProjectOutput::ALL.map(ProjectOutput::label),
+        ["SDR Rec. 709", "HDR PQ", "HDR HLG"]
+    );
+    assert!(f.choose_output(3, 0).is_err() && f.choose_output(0, 9).is_err());
+    let (_dir, actor, mut service) = service();
+    for (index, output) in ProjectOutput::ALL.into_iter().enumerate() {
+        f.choose_output(index, 2).unwrap();
+        let values = f.values().unwrap();
+        assert_eq!((values.output, values.mastering_peak), (output, 2000));
+        let Outcome::Opened(pm_kernel::session::ShellReply::Opened { session, .. }) =
+            service.execute(Command::Create(values)).unwrap()
+        else {
+            panic!("opened");
+        };
+        let published = service.kernel.published(&session.project).unwrap();
+        let root = published.snapshot.document.root().unwrap();
+        assert_eq!(pm_kernel::model::project_output(root), output);
+        let value =
+            pm_model::canonical::realize_project(published.snapshot.document.to_value().unwrap());
+        let peak = value
+            .get("color")
+            .and_then(|c| c.get("masteringPeak"))
+            .and_then(pm_model::Value::as_f64);
+        let depth = value.get("colorDepth").and_then(pm_model::Value::as_f64);
+        if output.hdr() {
+            assert_eq!((peak, depth), (Some(2000.), Some(32.)));
+        } else {
+            assert_eq!((peak, depth), (None, None));
+        }
+    }
+    actor.shutdown();
+}
+
+#[test]
+fn unsaved_new_blank_project_stays_out_of_recents_until_saved() {
+    let (_dir, actor, mut service) = service();
+    let session = create_real(&mut service);
+    let recents_query = Query {
+        section: Section::Recents,
+        ..Default::default()
+    };
+
+    // While newly created and never saved, Home › Recents must not show it.
+    let before_save = service.snapshot().unwrap();
+    assert!(
+        recents_query.apply(&before_save).is_empty(),
+        "unsaved blank new project should not appear in Recents while open"
+    );
+
+    // Closing untouched (or abandoning via crash) also leaves Recents clean.
+    service
+        .kernel
+        .shell(pm_kernel::session::ShellCall::Close(session.clone()))
+        .wait()
+        .unwrap()
+        .unwrap();
+    let after_close = service.snapshot().unwrap();
+    assert!(
+        recents_query.apply(&after_close).is_empty(),
+        "untouched closed new project should not remain in Recents"
+    );
+
+    // Explicitly saving a new project promotes it into Recents.
+    let saved_session = create_real(&mut service);
+    service
+        .kernel
+        .shell(pm_kernel::session::ShellCall::Save(saved_session.clone()))
+        .wait()
+        .unwrap()
+        .unwrap();
+    let after_save = service.snapshot().unwrap();
+    let recents = recents_query.apply(&after_save);
+    assert_eq!(recents.len(), 1);
+    assert_eq!(recents[0].id, saved_session.project);
+    actor.shutdown();
 }

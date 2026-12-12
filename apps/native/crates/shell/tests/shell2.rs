@@ -116,7 +116,7 @@ fn drag_to_new_edge_dock_creates_it_and_reopens_collapsed_docks() {
     let right = d.docks.iter().find(|d| d.id == "right").unwrap();
     assert!(!right.collapsed);
     assert_eq!(right.groups[0].tabs, ["assets"]);
-    assert_eq!(right.groups.len(), 3);
+    assert_eq!(right.groups.len(), 4);
 }
 const DEFAULT_LEFT_FOR_TEST: f32 = pm_design::workspace::DEFAULT_LEFT;
 
@@ -137,8 +137,8 @@ fn tab_drop_inserts_at_index_and_same_group_reorders() {
         ["assets", "fxbrowser", "layer-effects"]
     );
     assert_eq!(l.docks[0].groups[0].active(), "fxbrowser");
-    // Properties and Agent remain after Effects moves.
-    assert_eq!(l.docks[3].groups.len(), 2);
+    // Properties, Easing and Agent remain after Effects moves.
+    assert_eq!(l.docks[3].groups.len(), 3);
     // Same group: insertion slot semantics on both sides of the source.
     l.move_panel_to(
         "assets",
@@ -366,8 +366,9 @@ fn restored_frames_are_sane_and_on_screen() {
 
 #[test]
 fn display_only_menu_items_carry_the_old_apps_registry_shortcuts() {
-    use pm_shell::{keyboard::shipped, menu};
-    let registry = shipped();
+    use pm_shell::{keyboard::shipped, keymap, menu};
+    // The shipped registry, and the default preset's keys over it (what the menus read).
+    let registry = [shipped(), keymap::current()].concat();
     let mut items: Vec<menu::Item> = menu::menus()
         .into_iter()
         .filter(|(title, _)| menu::DISPLAY_ONLY.contains(title))
@@ -385,9 +386,13 @@ fn display_only_menu_items_carry_the_old_apps_registry_shortcuts() {
     // A tool without a shipped chord (Bend) has no binding to compare.
     for i in items.iter().filter(|i| !i.chord.is_empty()) {
         assert!(
-            registry
-                .iter()
-                .any(|b| b.command == i.command && b.chord == i.chord && b.args == i.args),
+            registry.iter().any(|b| b.command == i.command
+                && (b.chord == i.chord && b.args == i.args
+                    // A keyless row of a bound command (Layer ▸ Fill Frame beside ⌥⌘F's Fit to Frame).
+                    || i.chord.is_empty() && b.command == "frameLayers"))
+                // A keyless row of a command the default keys leave unbound
+                // (Move Clip Up a Track: ⌥↑ in the Premiere and Resolve presets).
+                || i.chord.is_empty() && !registry.iter().any(|b| b.command == i.command),
             "{} ({}) is not a W1 binding",
             i.label,
             i.chord

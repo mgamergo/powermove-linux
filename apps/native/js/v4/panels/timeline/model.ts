@@ -9,6 +9,7 @@ import type { EventDetail, Json } from "../../src/protocol";
 export interface WindowRequest {
   first: number;
   visible: number;
+  knownLayers?: { document: string | null; composition?: string | null; revision: string };
 }
 export type Mode = "Layers" | "Tracks";
 export type View = "DopeSheet" | "Combined" | "Graph";
@@ -68,6 +69,8 @@ export interface LayerRow extends RowBase {
   lockRow?: string;
   containsLockedLayers?: boolean;
   layerKind?: string;
+  storedLabelColor?: string | null;
+  labelColorMode?: boolean;
   labelColor?:
     | "blue"
     | "violet"
@@ -87,6 +90,13 @@ export interface LayerRow extends RowBase {
   canBe3D?: boolean;
   /** Shy: no row while Hide Shy Layers is on. */
   shy?: boolean;
+  motionBlur?: boolean;
+  blendMode?: string;
+  audioMuted?: boolean;
+  hasAudio?: boolean;
+  from?: number;
+  duration?: number;
+  fps?: number;
   transformable: boolean;
   parent: { name: string; set: boolean };
   nameEditor?: TextLease;
@@ -118,6 +128,12 @@ export interface TrackRow extends RowBase {
   summary?: string;
   audio: boolean;
   enabled: boolean;
+  /** Every clip on this track is soloed. */
+  solo?: boolean;
+  /** True when the track currently holds no clips (e.g. an empty V1 under V2). */
+  empty?: boolean;
+  /** First Audio track directly beneath Video/Captions tracks (V/A divider). */
+  sectionStart?: boolean;
   /** The lane has property rows to show; without it no chevron is drawn. */
   canOpen: boolean;
   expanded: boolean;
@@ -127,7 +143,26 @@ export interface HeadingRow extends RowBase {
   layer: string;
 }
 export type Row = LayerRow | PropertyRow | TrackRow | HeadingRow;
+/** Native clip appearance, not per-frame drawing instructions. */
+export type ClipStyle = {
+  fill?: string;
+  fillMode?: "exact" | "tinted";
+  textColor?: string;
+  label?: string;
+  badge?: string;
+  radius?: number;
+  outline?: string;
+  opacity?: number;
+}
+export type TimecodeStyle = {
+  color?: string;
+  size?: number;
+  weight?: number;
+  background?: string;
+}
 export interface TimelineFrame {
+  /** All layers, independently of the virtualized row window. */
+  layers?: readonly { id: string; kind: string; name: string; labelColor?: string | null }[];
   /** Decimal native u64s: never round document/revision identities in JS. */
   document: string | null;
   /** Desktop's active composition. Null for a composition stored at the root. */
@@ -138,6 +173,10 @@ export interface TimelineFrame {
   focused?: boolean;
   mode: Mode;
   showTypeBadges?: boolean;
+  /** "detailed": track headers as a pro editor draws them (badge, name, clip count, S/M). */
+  trackHeaders?: "detailed";
+  columns?: string[];
+  showColumnHeaders?: boolean;
   toolbarDensity?: "compact" | "comfortable";
   view: View;
   playing: boolean;
@@ -200,6 +239,9 @@ export type Intent =
         | "solo"
         | "shy"
         | "threeD"
+        | "motionBlur"
+        | "blendMode"
+        | "labelColor"
         | "parent"
         | "mute";
     }

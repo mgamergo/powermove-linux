@@ -1290,7 +1290,12 @@ fn aero_refused_ends_the_session_for_the_whole_app(cx: &mut gpui::TestAppContext
     let _profile = start(cx, origin, &items);
     settle(cx, |cx| crate::cloud::fact(cx)["signedIn"] == true);
     let account = cx.update(|cx| crate::cloud::aero_account(cx)).unwrap();
-    account.ended();
+    let session = account.session().unwrap();
+    let mut previous = session.clone();
+    previous.token.push('x');
+    account.ended(previous);
+    assert_eq!(account.session().as_ref(), Some(&session));
+    account.ended(session);
     settle(cx, signed_out_with_notice);
 }
 

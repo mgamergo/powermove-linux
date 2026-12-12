@@ -11,7 +11,18 @@ export interface Row {
   open: boolean;
   /** An archived step's run: its trace message, how long it worked and
    * whether it was steering (the view folds a finished turn's work). */
-  trace?: { id: string; durationMs: number | null; steering: boolean };
+  trace?: { id: string; durationMs: number | null; steering: boolean; stopped?: boolean };
+}
+export type CutKind = "pause" | "filler" | "retake" | "aside" | "other";
+export interface ReviewCut {
+  id: string;
+  kind: CutKind;
+  reason: string;
+  words: string;
+  check: "unsure" | "creative" | null;
+  time: number;
+  length: number;
+  layerId: string;
 }
 export interface ThreadSummary {
   parentId?: string | null;
@@ -39,6 +50,13 @@ export interface NativeResult {
   verificationError?: string;
   extensions?: ExtensionResult[];
 }
+export interface QueuedMessage {
+  id: string;
+  text: string;
+  attachments: number;
+  /** Its words are in the composer for an edit; Return saves it in place. */
+  editing: boolean;
+}
 export interface Snapshot {
   plan?: Json;
   result?: NativeResult | null;
@@ -50,6 +68,8 @@ export interface Snapshot {
   threads?: ThreadSummary[];
   runId: string | null;
   starting?: boolean;
+  /** Messages waiting for the turn to end, in sending order (shown above the composer). */
+  queue?: QueuedMessage[];
   nextMessageId?: string;
   phase: string;
   sendable: boolean;
@@ -93,6 +113,8 @@ export interface Snapshot {
     efforts: string[];
     /** The effort the current model runs at when none is chosen. */
     defaultEffort?: string;
+    /** The editing skills: name and one-line description. */
+    skills?: [string, string][];
   };
   slash: {
     visible: boolean;
@@ -100,6 +122,12 @@ export interface Snapshot {
     choices: { id: string; value: string | null }[];
   };
   rows: { count: number; range: [number, number]; items: Row[] };
+  /** The page's own starting suggestions (label, prompt), set by an agent
+   * that shaped the interface; Powermove's own when absent. */
+  starters?: [label: string, prompt: string][];
+  /** Cuts in the open composition still waiting for review (time: where the
+   * join sits now), and how many were kept. */
+  cutReview?: { cuts: ReviewCut[]; kept: number } | null;
 }
 /** These facts belong to the shell/provider/native input coordinator, not Panel. */
 export interface NativeFacts {
@@ -144,6 +172,9 @@ export interface NativeFacts {
   loadingHistory: boolean;
   dropTarget: boolean;
   needsAnswer: boolean;
+  /** How the running turn takes a word now: its harness reads it mid-turn
+   *  (`live`), or the turn restarts with it (`restart`). None while idle. */
+  steering?: "live" | "restart" | null;
   keyboardFocus: "composer" | "conversation" | null;
   textSelected: boolean;
   hoverRow: string | null;
@@ -169,20 +200,21 @@ export type Action =
     }
   | { type: "focus"; focused: boolean }
   | { type: "key"; key: EventDetail; composerEpoch?: number }
-  | { type: "submit"; text?: string; composerEpoch?: number }
+  | { type: "submit"; text?: string; composerEpoch?: number; queue?: boolean }
   | {
       type:
         | "attach"
         | "pickRegion"
         | "stop"
         | "newThread"
-        | "openSettings"
         | "subscribe"
         | "applyPlan"
         | "keepResult"
         | "undoResult"
         | "connect";
     }
+  /** Settings › Providers (default), Account, or Transcription (from a step that needs a speech model). */
+  | { type: "openSettings"; section?: "providers" | "account" | "transcription" }
   /** Try Again: the request before this failed turn (or the last one). */
   | { type: "retry"; id?: string }
   | {
@@ -198,9 +230,13 @@ export type Action =
         | "openAttachment"
         | "openVisual"
         | "chooseSlash"
-        | "stopTask";
+        | "stopTask"
+        | "queueRemove"
+        | "queueEdit"
+        | "queueSend";
       id: string;
     }
+  | { type: "queueSave" | "queueCancel" }
   | { type: "disclose"; id: string; open: boolean }
   | { type: "setAccess"; access: Access }
   | { type: "setProvider"; provider: string; model?: string }
@@ -211,6 +247,12 @@ export type Action =
   | { type: "answer"; step: string; skip: boolean }
   | { type: "artifact"; path: string; import: boolean }
   | { type: "openMedia"; path: string; reveal: boolean }
+  /** Review Cuts: open one (the playhead jumps to its join), hear it as it
+   * was or as joined, keep cuts, or put one back (its own Undo). */
+  | { type: "cutOpen"; id: string }
+  | { type: "cutPlay"; id: string; side: "before" | "after" }
+  | { type: "cutKeep"; ids: string[] }
+  | { type: "cutRestore"; id: string }
   | { type: "loadRows"; direction: "earlier" | "later" | "latest" };
 export interface Publication {
   generation: number;

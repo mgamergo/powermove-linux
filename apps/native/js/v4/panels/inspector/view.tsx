@@ -1,7 +1,7 @@
 import { EffectControls } from "../effect-controls/panel";
 import type { EffectsController } from "../effect-controls/controller";
 import { useLayoutEffect, useState } from "preact/hooks";
-import type { ComponentChildren } from "preact";
+import { Fragment, type ComponentChildren } from "preact";
 import {
   Checkbox,
   ColourWell,
@@ -21,8 +21,10 @@ import type { SurfaceProps } from "../../src/jsx-runtime";
 import type { SurfaceEvent } from "../../src/protocol";
 import type {
   Alignment,
+  AudioEffectCard,
   Finish,
   Binding,
+  InspectorSectionSlot,
   MenuItem,
   MorphShape,
   PartsSectionData,
@@ -30,6 +32,7 @@ import type {
   RowAction,
   Section,
   SectionAction,
+  ToolState,
   VectorAction,
   VectorAnimator,
 } from "./contracts";
@@ -91,6 +94,9 @@ const sectionActions: Partial<Record<SectionAction, string>> = {
   "freeze-frame": "Freeze Frame",
   reverse: "Reverse",
   "remove-transition": "Remove Transition",
+  "fit-frame": "Fit to Frame",
+  "fill-frame": "Fill Frame",
+  "centre-frame": "Centre in Frame",
 };
 const sectionSymbols: Partial<Record<SectionAction, string>> = {
   "refresh-fonts": "arrow.clockwise",
@@ -100,6 +106,9 @@ const sectionSymbols: Partial<Record<SectionAction, string>> = {
   "freeze-frame": "",
   reverse: "",
   "remove-transition": "",
+  "fit-frame": "",
+  "fill-frame": "",
+  "centre-frame": "",
 };
 /** What a heading action shows when its full name would not fit. */
 const sectionShort: Partial<Record<SectionAction, string>> = {
@@ -107,6 +116,9 @@ const sectionShort: Partial<Record<SectionAction, string>> = {
   "freeze-frame": "Freeze",
   reverse: "Reverse",
   "remove-transition": "Remove",
+  "fit-frame": "Fit",
+  "fill-frame": "Fill",
+  "centre-frame": "Centre",
 };
 export const alignmentButtons: {
   id: Alignment;
@@ -1226,6 +1238,27 @@ const caption = {
   fontSize: token("typography.minimum"),
 };
 
+/** An audio effect's graph, drawn by the host from `metadata.audioGraph`:
+ * the EQ's response over the field well, or a gain-reduction meter that
+ * reads what playback hears as it draws. */
+function AudioGraph({ card }: { card: AudioEffectCard }) {
+  const curve = card.graph && "curve" in card.graph;
+  return (
+    <div style={{ ...horizontal, ...vectorInset, paddingBottom: token("metrics.gap") }}>
+      <div
+        role="img"
+        label={curve ? `${card.name} response` : `${card.name} gain reduction`}
+        metadata={{ audioGraph: card.graph }}
+        style={{
+          ...well,
+          flexGrow: 1,
+          height: curve ? token("metrics.curve_editor") : token("metrics.gap"),
+        }}
+      />
+    </div>
+  );
+}
+
 function VectorActions({
   actions,
   session,
@@ -1262,53 +1295,6 @@ function VectorActions({
           {label}
         </Action>
       ))}
-    </div>
-  );
-}
-
-function VectorSource({
-  source,
-}: {
-  source: NonNullable<Section["vectorSource"]>;
-}) {
-  return (
-    <div style={vectorInset}>
-      <div
-        style={{
-          ...horizontal,
-          ...well,
-          gap: token("metrics.gap"),
-          padding: token("metrics.gap"),
-        }}
-      >
-        <text
-          attr={{ symbol: "doc" }}
-          style={{ color: token("colors.secondary") }}
-        />
-        <div style={{ ...column, overflow: "hidden" }}>
-          <text
-            title={source.fileName}
-            style={{
-              fontSize: token("typography.label"),
-              textOverflow: "ellipsis",
-              whiteSpace: "nowrap",
-            }}
-          >
-            {source.fileName}
-          </text>
-          <text
-            style={
-              source.changed
-                ? { ...caption, color: token("colors.warning") }
-                : caption
-            }
-          >
-            {source.changed
-              ? "Changed on disk"
-              : "Linked · watching for changes"}
-          </text>
-        </div>
-      </div>
     </div>
   );
 }
@@ -1561,6 +1547,442 @@ function VectorAnimatorStack({
   );
 }
 
+function activeToolKind(tool?: string): "text" | "shape" | "pen" | null {
+  switch (tool) {
+    case "text":
+    case "toolText":
+      return "text";
+    case "shape":
+    case "toolShape":
+      return "shape";
+    case "pen":
+    case "toolPen":
+      return "pen";
+    default:
+      return null;
+  }
+}
+
+const FONT_WEIGHT_OPTIONS = [
+  { v: 100, label: "Thin" },
+  { v: 200, label: "Extra Light" },
+  { v: 300, label: "Light" },
+  { v: 400, label: "Regular" },
+  { v: 500, label: "Medium" },
+  { v: 600, label: "Semi Bold" },
+  { v: 700, label: "Bold" },
+  { v: 800, label: "Extra Bold" },
+  { v: 900, label: "Black" },
+];
+
+const SHAPE_VARIANT_OPTIONS = [
+  { v: "rect", label: "Rectangle" },
+  { v: "rounded", label: "Rounded Rectangle" },
+  { v: "ellipse", label: "Ellipse" },
+  { v: "polygon", label: "Polygon" },
+  { v: "star", label: "Star" },
+];
+
+const TEXT_ALIGN_OPTIONS = [
+  { id: "left", label: "Align Left", symbol: "text.alignleft" },
+  { id: "center", label: "Align Center", symbol: "text.aligncenter" },
+  { id: "right", label: "Align Right", symbol: "text.alignright" },
+];
+
+function ToolColorRow({
+  id,
+  label,
+  binding,
+  value,
+  onChange,
+}: {
+  id: string;
+  label: string;
+  binding: string;
+  value: string;
+  onChange: (next: string) => void;
+}) {
+  return (
+    <InspectorRow id={`row:${id}`} label={label} leading={gutter}>
+      <ColourWell
+        id={`value:${id}`}
+        label={label}
+        binding={binding}
+        value={value}
+        onChange={(event) => {
+          if (typeof event.value === "string" && event.value.trim()) {
+            onChange(event.value.trim());
+          }
+        }}
+      />
+      <TextField
+        id={`hex:${id}`}
+        label={`${label} Hex`}
+        binding={`${binding}:hex`}
+        value={value}
+        style={{ fontVariantNumeric: "tabular-nums" }}
+        onChange={(event) => {
+          if (typeof event.value === "string" && event.value.trim()) {
+            onChange(event.value.trim());
+          }
+        }}
+      />
+    </InspectorRow>
+  );
+}
+
+function ToolDefaultsSection({
+  toolState,
+  session,
+}: {
+  toolState: ToolState;
+  session: InspectorSession;
+}) {
+  const kind = activeToolKind(toolState.tool);
+  const [collapsed, setCollapsed] = useState(false);
+  if (!kind) return null;
+  const title =
+    kind === "text" ? "Text Tool" : kind === "shape" ? "Shape Tool" : "Pen Tool";
+  const commit = <K extends "text" | "shape" | "pen">(
+    tool: K,
+    patch: Partial<ToolState["defaults"][K]>,
+  ) => {
+    void session.setToolDefaults(tool, patch).catch(session.onError);
+  };
+  const weightOptions = FONT_WEIGHT_OPTIONS.some(
+    (o) => o.v === toolState.defaults.text.weight,
+  )
+    ? FONT_WEIGHT_OPTIONS
+    : [
+        ...FONT_WEIGHT_OPTIONS,
+        {
+          v: toolState.defaults.text.weight,
+          label: String(toolState.defaults.text.weight),
+        },
+      ].sort((a, b) => a.v - b.v);
+
+  return (
+    <DisclosureGroup
+      id="section:tool-defaults"
+      label={title}
+      open={!collapsed}
+      onChange={(open) => setCollapsed(!open)}
+    >
+      {kind === "text" ? (
+        <>
+          <InspectorRow id="row:tool.text.font" label="Font" leading={gutter}>
+            <Action
+              id="value:tool.text.font"
+              label="Font"
+              style={menuWell}
+              menu
+              children={menuValue(toolState.defaults.text.font)}
+              onActivate={(event) =>
+                session.nativeRequest({
+                  type: "font-menu",
+                  row: "tool.text.font",
+                  anchor: event.currentTarget,
+                  current: toolState.defaults.text.font,
+                })
+              }
+            />
+          </InspectorRow>
+          <InspectorRow id="row:tool.text.weight" label="Weight" leading={gutter}>
+            <PopUpButton
+              id="value:tool.text.weight"
+              label="Weight"
+              binding="tool:text:weight"
+              value={toolState.defaults.text.weight}
+              options={weightOptions}
+              onChange={(event) => {
+                const value = Number(event.value);
+                if (Number.isFinite(value) && value > 0) {
+                  commit("text", { weight: value });
+                }
+              }}
+            />
+          </InspectorRow>
+          <InspectorRow id="row:tool.text.size" label="Size" leading={gutter}>
+            <NumberField
+              id="value:tool.text.size"
+              label="Size"
+              binding="tool:text:size"
+              value={toolState.defaults.text.size}
+              unit="px"
+              min={1}
+              step={1}
+              precision={1}
+              onChange={(event) => {
+                const value = Number(event.value);
+                if (Number.isFinite(value) && value > 0) {
+                  commit("text", { size: value });
+                }
+              }}
+            />
+          </InspectorRow>
+          <ToolColorRow
+            id="tool.text.color"
+            label="Color"
+            binding="tool:text:color"
+            value={toolState.defaults.text.color}
+            onChange={(color) => commit("text", { color })}
+          />
+          <InspectorRow id="row:tool.text.italic" label="Italic" leading={gutter}>
+            <Checkbox
+              id="value:tool.text.italic"
+              label="Italic"
+              binding="tool:text:italic"
+              value={toolState.defaults.text.italic}
+              onChange={(event) =>
+                commit("text", { italic: Boolean(event.value) })
+              }
+            />
+          </InspectorRow>
+          <InspectorRow id="row:tool.text.align" label="Alignment" leading={gutter}>
+            <SegmentedControl
+              id="value:tool.text.align"
+              label="Alignment"
+              value={toolState.defaults.text.align}
+              options={TEXT_ALIGN_OPTIONS}
+              onChange={(align) => {
+                if (align === "left" || align === "center" || align === "right") {
+                  commit("text", { align });
+                }
+              }}
+            />
+          </InspectorRow>
+          <InspectorRow id="row:tool.text.tracking" label="Tracking" leading={gutter}>
+            <NumberField
+              id="value:tool.text.tracking"
+              label="Tracking"
+              binding="tool:text:tracking"
+              value={toolState.defaults.text.tracking}
+              unit="px"
+              step={0.5}
+              precision={2}
+              onChange={(event) => {
+                const value = Number(event.value);
+                if (Number.isFinite(value)) {
+                  commit("text", { tracking: value });
+                }
+              }}
+            />
+          </InspectorRow>
+          <InspectorRow id="row:tool.text.leading" label="Leading" leading={gutter}>
+            <NumberField
+              id="value:tool.text.leading"
+              label="Leading"
+              binding="tool:text:leading"
+              value={toolState.defaults.text.leading}
+              min={0.1}
+              step={0.05}
+              precision={2}
+              onChange={(event) => {
+                const value = Number(event.value);
+                if (Number.isFinite(value) && value > 0) {
+                  commit("text", { leading: value });
+                }
+              }}
+            />
+          </InspectorRow>
+        </>
+      ) : kind === "shape" ? (
+        <>
+          <InspectorRow id="row:tool.shape.variant" label="Variant" leading={gutter}>
+            <PopUpButton
+              id="value:tool.shape.variant"
+              label="Variant"
+              binding="tool:shape:variant"
+              value={toolState.defaults.shape.variant}
+              options={SHAPE_VARIANT_OPTIONS}
+              onChange={(event) => {
+                if (typeof event.value === "string" && event.value) {
+                  commit("shape", {
+                    variant: event.value as ToolState["defaults"]["shape"]["variant"],
+                  });
+                }
+              }}
+            />
+          </InspectorRow>
+          <ToolColorRow
+            id="tool.shape.fill"
+            label="Fill"
+            binding="tool:shape:fill"
+            value={toolState.defaults.shape.fill}
+            onChange={(fill) => commit("shape", { fill })}
+          />
+          <ToolColorRow
+            id="tool.shape.stroke"
+            label="Stroke"
+            binding="tool:shape:stroke"
+            value={toolState.defaults.shape.stroke}
+            onChange={(stroke) => commit("shape", { stroke })}
+          />
+          <InspectorRow
+            id="row:tool.shape.strokeWidth"
+            label="Stroke Width"
+            leading={gutter}
+          >
+            <NumberField
+              id="value:tool.shape.strokeWidth"
+              label="Stroke Width"
+              binding="tool:shape:strokeWidth"
+              value={toolState.defaults.shape.strokeWidth}
+              unit="px"
+              min={0}
+              step={0.5}
+              precision={2}
+              onChange={(event) => {
+                const value = Number(event.value);
+                if (Number.isFinite(value) && value >= 0) {
+                  commit("shape", { strokeWidth: value });
+                }
+              }}
+            />
+          </InspectorRow>
+          <InspectorRow
+            id="row:tool.shape.cornerRadius"
+            label="Corner Radius"
+            leading={gutter}
+          >
+            <NumberField
+              id="value:tool.shape.cornerRadius"
+              label="Corner Radius"
+              binding="tool:shape:cornerRadius"
+              value={toolState.defaults.shape.cornerRadius}
+              unit="px"
+              min={0}
+              step={1}
+              precision={1}
+              onChange={(event) => {
+                const value = Number(event.value);
+                if (Number.isFinite(value) && value >= 0) {
+                  commit("shape", { cornerRadius: value });
+                }
+              }}
+            />
+          </InspectorRow>
+          <InspectorRow id="row:tool.shape.sides" label="Sides" leading={gutter}>
+            <NumberField
+              id="value:tool.shape.sides"
+              label="Sides"
+              binding="tool:shape:sides"
+              value={toolState.defaults.shape.sides}
+              min={3}
+              max={1000}
+              step={1}
+              precision={0}
+              onChange={(event) => {
+                const value = Math.round(Number(event.value));
+                if (Number.isFinite(value) && value >= 3) {
+                  commit("shape", { sides: value });
+                }
+              }}
+            />
+          </InspectorRow>
+        </>
+      ) : (
+        <>
+          <ToolColorRow
+            id="tool.pen.stroke"
+            label="Stroke"
+            binding="tool:pen:stroke"
+            value={toolState.defaults.pen.stroke}
+            onChange={(stroke) => commit("pen", { stroke })}
+          />
+          <InspectorRow
+            id="row:tool.pen.strokeWidth"
+            label="Stroke Width"
+            leading={gutter}
+          >
+            <NumberField
+              id="value:tool.pen.strokeWidth"
+              label="Stroke Width"
+              binding="tool:pen:strokeWidth"
+              value={toolState.defaults.pen.strokeWidth}
+              unit="px"
+              min={0}
+              step={0.5}
+              precision={2}
+              onChange={(event) => {
+                const value = Number(event.value);
+                if (Number.isFinite(value) && value >= 0) {
+                  commit("pen", { strokeWidth: value });
+                }
+              }}
+            />
+          </InspectorRow>
+          <ToolColorRow
+            id="tool.pen.fill"
+            label="Fill"
+            binding="tool:pen:fill"
+            value={toolState.defaults.pen.fill}
+            onChange={(fill) => commit("pen", { fill })}
+          />
+          <InspectorRow id="row:tool.pen.closed" label="Closed" leading={gutter}>
+            <Checkbox
+              id="value:tool.pen.closed"
+              label="Closed"
+              binding="tool:pen:closed"
+              value={toolState.defaults.pen.closed}
+              onChange={(event) =>
+                commit("pen", { closed: Boolean(event.value) })
+              }
+            />
+          </InspectorRow>
+        </>
+      )}
+    </DisclosureGroup>
+  );
+}
+
+function InspectorSectionSlotView({
+  entry,
+  session,
+}: {
+  entry: InspectorSectionSlot;
+  session: InspectorSession;
+  key?: string;
+}) {
+  const [collapsed, setCollapsed] = useState(!!entry.collapsed);
+  const label = entry.title ?? entry.slot;
+  return (
+    <div
+      id={`slot:${entry.slot}:${entry.id}`}
+      data-pm-slot={entry.slot}
+      role="group"
+      label={label}
+      metadata={entry.owner ? { slot: entry.slot, owner: entry.owner } : { slot: entry.slot }}
+      style={column}
+    >
+      {entry.title || entry.rows?.length || entry.text ? (
+        <DisclosureGroup
+          id={`section:slot:${entry.id}`}
+          label={label}
+          open={!collapsed}
+          onChange={(open) => setCollapsed(!open)}
+        >
+          {entry.rows?.map((row) => (
+            <Property key={row.id} row={row} session={session} />
+          ))}
+          {entry.text ? (
+            <text
+              style={{
+                color: token("colors.secondary"),
+                fontSize: token("typography.body"),
+                paddingLeft: token("metrics.inset"),
+                paddingRight: token("metrics.inset"),
+              }}
+            >
+              {entry.text}
+            </text>
+          ) : null}
+        </DisclosureGroup>
+      ) : null}
+    </div>
+  );
+}
+
 export function InspectorPanel({
   session,
   effects,
@@ -1576,6 +1998,44 @@ export function InspectorPanel({
   );
   const snapshot = session.inspect();
   const target = snapshot.target;
+  const toolState = session.toolState();
+  const allSectionSlots = (() => {
+    const merged: InspectorSectionSlot[] = [];
+    const seen = new Set<string>();
+    for (const entry of [
+      ...(snapshot.sectionSlots ?? []),
+      ...session.sectionSlots(),
+    ]) {
+      const key = `${entry.slot}:${entry.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(entry);
+    }
+    return merged;
+  })();
+  const sectionIds = new Set(snapshot.sections.map((section) => section.id));
+  const renderSlots = (slotId: string) =>
+    allSectionSlots
+      .filter((entry) => entry.slot === slotId)
+      .map((entry) => (
+        <InspectorSectionSlotView
+          key={`${entry.slot}:${entry.id}`}
+          entry={entry}
+          session={session}
+        />
+      ));
+  const trailingSlots = allSectionSlots.filter((entry) => {
+    if (entry.slot === "inspector.section:bottom") return true;
+    if (
+      entry.slot === "inspector.section:top" ||
+      entry.slot === "inspector.section:tool-defaults"
+    )
+      return false;
+    const suffix = entry.slot.startsWith("inspector.section:")
+      ? entry.slot.slice("inspector.section:".length)
+      : "";
+    return !sectionIds.has(suffix);
+  });
   const cameraNamedForType =
     target.kind === "layers" &&
     target.count === 1 &&
@@ -1646,6 +2106,11 @@ export function InspectorPanel({
       />
     ) : (
       <>
+        {renderSlots("inspector.section:top")}
+        {target.kind === "composition" && toolState ? (
+          <ToolDefaultsSection toolState={toolState} session={session} />
+        ) : null}
+        {renderSlots("inspector.section:tool-defaults")}
         {target.kind === "layers" ? (
           <>
             <div
@@ -1744,9 +2209,9 @@ export function InspectorPanel({
           </>
         ) : null}
         {snapshot.sections.map((section) => (
-          <DisclosureGroup
-            key={section.id}
-            id={`section:${section.id}`}
+          <Fragment key={section.id}>
+            <DisclosureGroup
+              id={`section:${section.id}`}
             label={section.title}
             open={!section.collapsed}
             style={
@@ -1808,6 +2273,48 @@ export function InspectorPanel({
                     session.send({ type: "vector-action", action: "add-fill" })
                   }
                 />
+              ) : section.audioMenu ? (
+                <div style={{ ...horizontal, gap: token("metrics.border") }}>
+                  {section.audioEffects?.length ? (
+                    <Action
+                      id="audio:bypass"
+                      label={
+                        section.audioBypassed
+                          ? "Turn Audio Effects Back On"
+                          : "Bypass Audio Effects"
+                      }
+                      tooltip="Before and After"
+                      children="Bypass"
+                      active={section.audioBypassed}
+                      disabled={locked}
+                      style={{
+                        paddingLeft: token("metrics.gap"),
+                        paddingRight: token("metrics.gap"),
+                        color: section.audioBypassed
+                          ? token("colors.accent")
+                          : token("colors.muted"),
+                        fontSize: token("typography.label"),
+                      }}
+                      onActivate={() =>
+                        session.send({ type: "audio-action", action: "bypass" })
+                      }
+                    />
+                  ) : null}
+                  <Action
+                    id="audio:add-effect"
+                    label="Add Audio Effect"
+                    symbol="plus"
+                    menu
+                    disabled={locked}
+                    onActivate={(event) =>
+                      session.nativeRequest({
+                        type: "audio-menu",
+                        anchor: event.currentTarget,
+                        items: section.audioMenu!,
+                      })
+                    }
+                  />
+                </div>
               ) : section.id === "effects" && effects ? (
                 <Action
                   id="inspector:add-effect"
@@ -1830,9 +2337,6 @@ export function InspectorPanel({
               ) : undefined
             }
           >
-            {section.vectorSource ? (
-              <VectorSource source={section.vectorSource} />
-            ) : null}
             {section.morph ? (
               <div
                 style={{
@@ -1921,6 +2425,35 @@ export function InspectorPanel({
                 <Property key={row.id} row={row} session={session} />
               )),
             ])}
+            {section.audioEffects?.flatMap((fx) => [
+              <InspectorRow
+                key={fx.id}
+                label={fx.name}
+                leading={gutter}
+                labelStyle={fx.on ? undefined : { color: token("colors.muted") }}
+              >
+                <Action
+                  id={`remove-audio:${fx.id}`}
+                  label={`Remove ${fx.name}`}
+                  tooltip="Remove Audio Effect"
+                  symbol="minus"
+                  disabled={locked}
+                  onActivate={() =>
+                    session.send({
+                      type: "audio-action",
+                      action: "remove",
+                      effect: fx.id,
+                    })
+                  }
+                />
+              </InspectorRow>,
+              ...(fx.graph
+                ? [<AudioGraph key={`${fx.id}:graph`} card={fx} />]
+                : []),
+              ...fx.rows.map((row) => (
+                <Property key={row.id} row={row} session={session} />
+              )),
+            ])}
             {section.masks?.flatMap((mask) => [
               <InspectorRow key={mask.id} label={mask.name} leading={gutter}>
                 <Action
@@ -1998,7 +2531,16 @@ export function InspectorPanel({
                 {section.note}
               </text>
             ) : null}
-          </DisclosureGroup>
+            </DisclosureGroup>
+            {renderSlots(`inspector.section:${section.id}`)}
+          </Fragment>
+        ))}
+        {trailingSlots.map((entry) => (
+          <InspectorSectionSlotView
+            key={`${entry.slot}:${entry.id}`}
+            entry={entry}
+            session={session}
+          />
         ))}
         {target.kind === "composition" ? (
           <text

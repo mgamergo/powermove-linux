@@ -21,6 +21,8 @@ mod svg_import;
 pub use svg_import::{SvgBlock, SvgLayer};
 
 /// Blend modes (`PM.BLENDS`).
+/// What a sounding layer carries (`audioRole`).
+pub const AUDIO_ROLES: [&str; 3] = ["dialogue", "music", "effects"];
 pub const BLEND_MODES: [&str; 9] = [
     "normal",
     "add",
@@ -96,8 +98,13 @@ pub struct LayerPatch {
     pub matte_source: Option<Option<String>>,
     /// Label color.
     pub color: Option<String>,
+    /// Optional user-assigned timeline label; Some(None) restores the type colour.
+    pub label_color: Option<Option<String>>,
     /// Timeline disclosure (`collapsed`).
     pub collapsed: Option<bool>,
+    /// What a sounding layer carries (`audioRole`): one of [`AUDIO_ROLES`];
+    /// `Some(None)` clears it. The Audio panel's quick fixes follow it.
+    pub audio_role: Option<Option<String>>,
     /// The 3D switch. Models, lights and cameras are always 3D; audio and
     /// adjustment layers cannot be.
     pub three_d: Option<bool>,
@@ -1080,8 +1087,30 @@ fn set_layer(cx: &mut Cx<'_>, layer_id: &str, p: &LayerPatch) -> Result<(), Comm
     if let Some(color) = &p.color {
         cx.set(at("color"), values::s(color))?;
     }
+    if let Some(label) = &p.label_color {
+        if let Some(label) = label {
+            if !valid_label_color(label) {
+                return Err(CommandError::Invalid("labelColor must be a label name or #rrggbb".into()));
+            }
+        }
+        cx.set(at("labelColor"), label.as_ref().map_or(Value::Null, |s| values::s(s)))?;
+    }
     if let Some(c) = p.collapsed {
         cx.set(at("collapsed"), Value::Bool(c))?;
+    }
+    if let Some(role) = &p.audio_role {
+        if !matches!(layer_type.as_str(), "audio" | "video" | "precomp") {
+            return Err(CommandError::Invalid("This layer has no sound".into()));
+        }
+        match role {
+            Some(role) if !AUDIO_ROLES.contains(&role.as_str()) => {
+                return Err(CommandError::Invalid(format!(
+                    "Unknown audio role: {role} (dialogue, music or effects)"
+                )));
+            }
+            Some(role) => cx.set(at("audioRole"), values::s(role))?,
+            None => cx.set(at("audioRole"), Value::Null)?,
+        }
     }
     if let Some(three_d) = p.three_d {
         if three_d && matches!(layer_type.as_str(), "audio" | "adjustment") {
@@ -2159,6 +2188,12 @@ fn restack(cx: &mut Cx<'_>, layer_ids: &[String], to: Restack) -> Result<(), Com
     write_layers(cx, comp.as_deref(), layers)
 }
 
+/// The eight named labels or a literal six-digit sRGB colour.
+pub fn valid_label_color(s: &str) -> bool {
+    matches!(s, "blue" | "violet" | "orange" | "red" | "yellow" | "green" | "teal" | "gray")
+        || s.strip_prefix('#').is_some_and(|hex| hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 fn patch_label(p: &LayerPatch) -> &'static str {
     let fields = [
         p.name.is_some(),
@@ -2173,7 +2208,9 @@ fn patch_label(p: &LayerPatch) -> &'static str {
         p.parent.is_some(),
         p.matte_source.is_some(),
         p.color.is_some(),
+        p.label_color.is_some(),
         p.collapsed.is_some(),
+        p.audio_role.is_some(),
         p.three_d.is_some(),
         p.scale_linked.is_some(),
         p.separate_dimensions.is_some(),
@@ -2219,9 +2256,14 @@ fn patch_label(p: &LayerPatch) -> &'static str {
             ..
         } => "Set Track Matte",
         LayerPatch { color: Some(_), .. } => "Change Label Color",
+        LayerPatch { label_color: Some(_), .. } => "Change Label Color",
         LayerPatch {
             collapsed: Some(_), ..
         } => "Toggle Layer",
+        LayerPatch {
+            audio_role: Some(_),
+            ..
+        } => "Set Audio Role",
         LayerPatch {
             three_d: Some(_), ..
         } => "Toggle 3D Layer",

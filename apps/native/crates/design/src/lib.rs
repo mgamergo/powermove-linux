@@ -11,19 +11,31 @@
 //! [`Elevation`]); motion is springs ([`motion`]); the timeline's strips are a
 //! drawn material ([`Strip`]).
 pub mod color;
+pub mod control_style;
 pub mod corner;
 pub mod dots;
+pub mod look;
 pub mod motion;
 mod recipe;
 pub mod settings;
 pub mod sketch;
 mod strip;
+pub mod theme_override;
 pub use color::mix;
 use color::oklch;
+pub use control_style::{
+    ControlInventory, ControlInventoryEntry, ControlMaterial, ControlShape, ControlStyle,
+    ControlStyleRegistry, MAX_COMPONENT_DEPTH, MAX_COMPONENT_NODES, ProtectedSurfaceEntry,
+    ResolvedControlStyle, UiComponentKind, UiComponentMount, UiComponentOption, UiComponentSpec,
+    UiMountMode, VALID_CONTROL_CLASSES, VALID_CONTROL_PRESETS, VALID_CONTROL_STYLE_KEYS,
+    VALID_CONTROL_SURFACES, VALID_CONTROL_VARIANTS, VALID_MOUNT_PREFIXES, format_hex_color,
+    is_protected_command, is_protected_ui_target, parse_hex_color,
+};
 pub use recipe::{Elevation, Shadow, Text, TextStyle};
 use serde::{Deserialize, Serialize};
 pub use settings::{Ink, PickerPalette, Settings, TextSize, TilePalette, Welcome, css, with_alpha};
 pub use strip::{GLOW_REACH, GRID_FADE, Playhead, Strip, StripState, TrimGrip};
+pub use theme_override::{ThemeOverride, TokenSchemaEntry};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Scheme {
     Light,
@@ -117,6 +129,11 @@ pub struct Colors {
     pub welcome_ground: u32,
     pub welcome_field_light: u32,
     pub welcome_field_deep: u32,
+    /// Onboarding's "Your interface" section: its violet field's light and
+    /// deep ends, and the accent its buttons and picks take there.
+    pub welcome_section_light: u32,
+    pub welcome_section_deep: u32,
+    pub welcome_section_accent: u32,
     /// Anthropic's mark colour, for the Claude Code mark.
     pub brand_claude: u32,
     /// Pure white: marks drawn over the welcome field.
@@ -239,6 +256,9 @@ impl Radii {
     pub fn around(&self, inner: f32, gap: f32) -> f32 {
         inner + gap
     }
+}
+fn default_status_workspace_symbol() -> f32 {
+    10.
 }
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Metrics {
@@ -397,6 +417,9 @@ pub struct Metrics {
     pub symbol_toolbar: f32,
     pub symbol_panel: f32,
     pub symbol_inline: f32,
+    /// Compact chevron in the 24-point status strip.
+    #[serde(default = "default_status_workspace_symbol")]
+    pub status_workspace_symbol: f32,
     /// A surface's one primary action drawn as a glyph (a composer's Send).
     pub symbol_action: f32,
     /// Minimum pointer target. Smaller glyphs get padded hit areas.
@@ -470,8 +493,40 @@ pub struct Metrics {
     pub gizmo_keyline: f32,
     /// Rotation handle stem length.
     pub rotation_stem: f32,
+    /// How far past a corner handle's grab the pointer turns the box.
+    pub rotate_reach: f32,
     /// Anchor point crosshair circle.
     pub anchor_mark: f32,
+    /// The transform box's anchor: a tiny ring (its cross reaches two
+    /// keylines past it).
+    pub transform_anchor: f32,
+    /// Opacity of the faint black shadow under the transform box's hairline
+    /// and anchor, so the near-white marks read on white footage.
+    pub gizmo_halo: f32,
+    /// That shadow's blur radius.
+    pub gizmo_halo_radius: f32,
+    /// Opacity of the transform box's near-white hairline and anchor.
+    pub gizmo_frame_opacity: f32,
+    /// Opacity of the hover outline's hairline (the layer a click selects).
+    pub gizmo_hover_opacity: f32,
+    /// Transform handle: a white rounded square.
+    pub transform_handle: f32,
+    /// The transform handle under the pointer, or held.
+    pub transform_handle_hover: f32,
+    /// Transform handle corner radius.
+    pub transform_handle_radius: f32,
+    /// Opacity of the transform handle's black hairline edge.
+    pub transform_handle_edge: f32,
+    /// Opacity of the transform handle's drop shadow.
+    pub transform_handle_shadow: f32,
+    /// ...under the pointer, or held.
+    pub transform_handle_shadow_hover: f32,
+    /// The transform handle shadow's blur radius.
+    pub transform_handle_blur: f32,
+    /// ...under the pointer, or held.
+    pub transform_handle_blur_hover: f32,
+    /// How far the transform handle's shadow drops.
+    pub transform_handle_drop: f32,
     /// Bézier tangent end circle.
     pub tangent_end: f32,
     /// Transparency checkerboard square.
@@ -578,6 +633,35 @@ pub struct Translucency {
     /// rows keep their contrast over any content (a dark viewer in light).
     pub glass_menu: f32,
 }
+/// The agent's glow in the viewer's surround ([`Tokens::agent_glow`]): the
+/// agent's colour drifting in from the corners while it edits the picture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AgentGlow {
+    /// The hot colour at a corner: the agent's (accent).
+    pub color: u32,
+    /// The colour its light cools to as it falls off: the accent's deeper
+    /// red, at full chroma. Dim orange is brown, dim red-orange still reads
+    /// as warm light, so the tail leans red instead of fading the orange.
+    pub ember: u32,
+    /// Opacity at a corner of the surround.
+    pub peak: f32,
+    /// How far a corner's glow reaches, as a share of the viewer's shorter side.
+    pub reach: f32,
+    /// An edit must have run this long (s) before the glow shows.
+    pub delay: f64,
+    pub fade_in: motion::Spring,
+    pub fade_out: motion::Spring,
+    /// Leaving for a drag, a scrub or playback.
+    pub hide: motion::Spring,
+    /// Reduce Motion: a plain cross-fade of this length (s), no drift.
+    pub reduced: f64,
+    /// Held after the last write (s) while the edit settles.
+    pub tail: f64,
+    /// One slow drift of the corners (s).
+    pub drift: f64,
+    /// How far a corner drifts, as a share of its reach.
+    pub sway: f32,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Motion {
     pub enter: f64,
@@ -666,6 +750,12 @@ pub struct Tokens {
     pub ink: Ink,
     /// The welcome window and the sign-in sheet ([`Welcome`]).
     pub welcome: Welcome,
+    #[serde(skip)]
+    viewer_patched: bool,
+    /// The theme's control recipes, resolved for these tokens' scope
+    /// ([`look`]). Not a token: never serialized, stock by default.
+    #[serde(skip)]
+    pub look: look::Look,
 }
 /// Layer colours, dark then light: the body of a kind badge and the hue a
 /// strip takes. Text on them is `text`.
@@ -820,6 +910,9 @@ impl Colors {
             welcome_ground: 0x131212,
             welcome_field_light: 0xff7a2e,
             welcome_field_deep: 0xa3301a,
+            welcome_section_light: 0x8f7bff,
+            welcome_section_deep: 0x241276,
+            welcome_section_accent: 0x7c5cff,
             brand_claude: 0xd97757,
             white: 0xffffff,
             black: 0x000000,
@@ -838,37 +931,67 @@ pub const CODE_FONT: &str = "Menlo";
 pub struct PatchError(pub String);
 
 macro_rules! patchable {
-    ($($group:ident . $field:ident : $kind:ident),* $(,)?) => {
-        /// Every field a theme may patch, as `group.field`. The JS theme pipeline's
-        /// `native` targets must be a subset of this list (see `tests/spec.rs`).
-        pub const PATCHABLE: &[&str] = &[$(concat!(stringify!($group), ".", stringify!($field))),*];
+    ($($($seg:ident).+ : $kind:ident),* $(,)?) => {
+        /// Every field a theme may patch, as `group.field` (or `group.sub.field`). The JS
+        /// theme pipeline's `native` targets must be a subset of this list (see `tests/spec.rs`).
+        pub const PATCHABLE: &[&str] = &[$(patchable!(@key $($seg).+)),*];
         /// Current value of a patchable field (`"metrics.gap"` → 6), as the theme
         /// pipeline's `environment.nativeTokens` expects. `None` for other names.
         pub fn field(&self, name: &str) -> Option<f64> {
-            match name {
-                $(concat!(stringify!($group), ".", stringify!($field)) => Some(self.$group.$field as f64),)*
+            match Self::canonical_token_name(name) {
+                $(patchable!(@key $($seg).+) => Some(patchable!(@get self, $($seg).+) as f64),)*
                 _ => None,
             }
         }
         fn set_field(&mut self, name: &str, value: f64) -> Result<(), PatchError> {
-            match name {
-                $(concat!(stringify!($group), ".", stringify!($field)) => {
-                    patchable!(@set self.$group.$field, $kind, value, name)
+            if name == "colors.clip" {
+                patchable!(@assign self.colors.labels.blue, color, value, name)?;
+                self.colors.labels.gray = self.colors.labels.blue;
+                return Ok(());
+            }
+            match Self::canonical_token_name(name) {
+                $(patchable!(@key $($seg).+) => {
+                    patchable!(@set self, $($seg).+, $kind, value, name)
                 })*
                 _ => Err(PatchError(format!("unknown token {name}"))),
             }
         }
     };
-    (@set $target:expr, color, $value:ident, $name:ident) => {{
+    (@key $a:ident . $b:ident) => {
+        concat!(stringify!($a), ".", stringify!($b))
+    };
+    (@key $a:ident . $b:ident . $c:ident) => {
+        concat!(stringify!($a), ".", stringify!($b), ".", stringify!($c))
+    };
+    (@get $this:ident, $a:ident . $b:ident) => {
+        $this.$a.$b
+    };
+    (@get $this:ident, $a:ident . $b:ident . $c:ident) => {
+        $this.$a.$b.$c
+    };
+    (@set $this:ident, $a:ident . $b:ident, $kind:ident, $value:ident, $name:ident) => {
+        patchable!(@assign $this.$a.$b, $kind, $value, $name)
+    };
+    (@set $this:ident, $a:ident . $b:ident . $c:ident, $kind:ident, $value:ident, $name:ident) => {
+        patchable!(@assign $this.$a.$b.$c, $kind, $value, $name)
+    };
+    (@assign $target:expr, color, $value:ident, $name:ident) => {{
         if !((0. ..=16_777_215.).contains(&$value) && $value.fract() == 0.) {
             return Err(PatchError(format!("{} needs an opaque 0xRRGGBB colour", $name)));
         }
         $target = $value as u32;
         Ok(())
     }};
-    (@set $target:expr, size, $value:ident, $name:ident) => {{
+    (@assign $target:expr, size, $value:ident, $name:ident) => {{
         if !($value.is_finite() && $value >= 0.) {
             return Err(PatchError(format!("{} needs a finite, non-negative size", $name)));
+        }
+        $target = $value as f32;
+        Ok(())
+    }};
+    (@assign $target:expr, alpha, $value:ident, $name:ident) => {{
+        if !($value.is_finite() && (0. ..=1.).contains(&$value)) {
+            return Err(PatchError(format!("{} needs a finite opacity in 0..=1", $name)));
         }
         $target = $value as f32;
         Ok(())
@@ -879,11 +1002,42 @@ impl Tokens {
     /// the window ground, as the viewer's own header bar shows it, so the
     /// canvas sits inside its panel instead of in a darker hole.
     pub fn viewer_surround(&self) -> u32 {
-        color::mix(
-            self.colors.window,
-            self.colors.panel,
-            self.translucency.panel,
-        )
+        if self.viewer_patched || self.colors.viewer != Colors::of(self.scheme).viewer {
+            self.colors.viewer
+        } else {
+            color::mix(
+                self.colors.window,
+                self.colors.panel,
+                self.translucency.panel,
+            )
+        }
+    }
+    /// The glow around the viewer's picture while an agent edits it.
+    pub fn agent_glow(&self) -> AgentGlow {
+        let dark = self.scheme == Scheme::Dark;
+        AgentGlow {
+            color: self.colors.accent,
+            ember: if dark {
+                oklch(0.6, 0.22, 27.)
+            } else {
+                oklch(0.6, 0.21, 30.)
+            },
+            // Laid over the surround at full chroma, close to the corners:
+            // a screen blend, a whitened core or a reach along the edges
+            // turns the orange to a brown frame.
+            peak: if dark { 0.5 } else { 0.22 },
+            reach: 0.3,
+            delay: 0.15,
+            // Critically damped: visibly there in about 300 ms, gone in
+            // about 400 ms, settled a little after.
+            fade_in: motion::Spring::settling(0.55),
+            fade_out: motion::Spring::settling(0.75),
+            hide: motion::Spring::settling(self.motion.exit),
+            reduced: self.motion.reduced,
+            tail: 0.3,
+            drift: 13.,
+            sway: 0.08,
+        }
     }
     /// Header, the idle composer (one line of draft over its row of
     /// controls, inside its edge and padding) and the bottom inset.
@@ -1012,6 +1166,7 @@ impl Tokens {
                 symbol_toolbar: 14.,
                 symbol_panel: 14.,
                 symbol_inline: 12.,
+                status_workspace_symbol: default_status_workspace_symbol(),
                 symbol_action: 20.,
                 hit: 24.,
                 popover_width: 260.,
@@ -1053,7 +1208,38 @@ impl Tokens {
                 gizmo_handle: 7.,
                 gizmo_keyline: 1.,
                 rotation_stem: 18.,
+                rotate_reach: 14.,
                 anchor_mark: 11.,
+                transform_anchor: 5.,
+                gizmo_halo: if accessibility.increase_contrast {
+                    0.7
+                } else {
+                    0.45
+                },
+                gizmo_halo_radius: 1.,
+                gizmo_frame_opacity: if accessibility.increase_contrast {
+                    1.
+                } else {
+                    0.88
+                },
+                gizmo_hover_opacity: if accessibility.increase_contrast {
+                    0.7
+                } else {
+                    0.5
+                },
+                transform_handle: 6.,
+                transform_handle_hover: 7.5,
+                transform_handle_radius: 1.25,
+                transform_handle_edge: if accessibility.increase_contrast {
+                    0.45
+                } else {
+                    0.2
+                },
+                transform_handle_shadow: 0.32,
+                transform_handle_shadow_hover: 0.5,
+                transform_handle_blur: 1.5,
+                transform_handle_blur_hover: 2.5,
+                transform_handle_drop: 0.5,
                 tangent_end: 6.,
                 checker: 8.,
                 pasteboard_opacity: 0.35,
@@ -1130,6 +1316,7 @@ impl Tokens {
             text_size: TextSize::new(),
             ink: Ink::new(),
             welcome: Welcome::new(),
+            look: Default::default(),
             translucency: {
                 // Two surface tones per appearance. Chrome (the title bar
                 // band, the sidebar's glass and the ground around the
@@ -1179,6 +1366,7 @@ impl Tokens {
                     },
                 }
             },
+            viewer_patched: false,
         };
         tokens.enforce_accessibility();
         tokens.derive_fills();
@@ -1246,6 +1434,27 @@ impl Tokens {
             Scheme::Light => (0.08, 0.12, 0.16),
         };
     }
+    /// Resolves friendly clip-colour aliases to their canonical patchable token name.
+    pub fn canonical_token_name(name: &str) -> &str {
+        match name {
+            "colors.clip" | "colors.clip_video" | "colors.clipVideo" => "colors.labels.blue",
+            "colors.clip_audio" | "colors.clipAudio" => "colors.labels.green",
+            "colors.clip_text" | "colors.clipText" | "colors.clip_title" => "colors.labels.violet",
+            other => other,
+        }
+    }
+    /// Expands a friendly clip-colour alias into every canonical patchable token it targets.
+    pub fn resolve_token_targets(name: &str) -> &'static [&'static str] {
+        match name {
+            "colors.clip" => &["colors.labels.blue", "colors.labels.gray"],
+            "colors.clip_video" | "colors.clipVideo" => &["colors.labels.blue"],
+            "colors.clip_audio" | "colors.clipAudio" => &["colors.labels.green"],
+            "colors.clip_text" | "colors.clipText" | "colors.clip_title" => {
+                &["colors.labels.violet"]
+            }
+            _ => &[],
+        }
+    }
     patchable! {
         colors.window: color, colors.panel: color, colors.panel_secondary: color,
         colors.viewer: color, colors.field: color, colors.floating: color,
@@ -1256,6 +1465,9 @@ impl Tokens {
         colors.accent_text: color, colors.accent_wash: color, colors.verified: color,
         colors.danger: color,
         colors.warning: color, colors.success: color,
+        colors.labels.blue: color, colors.labels.violet: color, colors.labels.orange: color,
+        colors.labels.red: color, colors.labels.yellow: color, colors.labels.green: color,
+        colors.labels.teal: color, colors.labels.gray: color,
         metrics.gap: size, metrics.inset: size, metrics.panel_radius: size,
         metrics.control_radius: size, metrics.inner_radius: size, metrics.header: size,
         metrics.tab: size, metrics.pill_radius: size, metrics.pill_inset: size,
@@ -1263,6 +1475,12 @@ impl Tokens {
         metrics.agent_attachment: size, metrics.agent_attachment_sent: size,
         metrics.row: size, metrics.control: size, metrics.field: size,
         metrics.value_column: size, metrics.border: size, metrics.track_row: size,
+        metrics.layer_column: size, metrics.keyframe: size, metrics.toolbar: size,
+        metrics.sidebar: size,
+        radius.base: size, radius.xs: size, radius.sm: size,
+        radius.md: size, radius.lg: size, radius.xl: size,
+        space.hair: size, space.xs: size, space.sm: size, space.md: size,
+        space.lg: size, space.xl: size, space.xxl: size, space.section: size,
         typography.minimum: size, typography.body: size, typography.label: size,
         typography.title: size, typography.reading: size, typography.heading: size,
         typography.display: size,
@@ -1271,6 +1489,20 @@ impl Tokens {
         metrics.kind_badge: size,
         metrics.thumbnail_min: size,
         metrics.status_dot: size,
+        translucency.window: alpha,
+        translucency.panel: alpha,
+        translucency.hover: alpha,
+        translucency.selected: alpha,
+        translucency.pressed: alpha,
+        translucency.edge: alpha,
+        translucency.faint: alpha,
+        metrics.dock_gap: size,
+        metrics.status: size,
+        metrics.ruler: size,
+        metrics.playhead: size,
+        metrics.clip_radius: size,
+        colors.viewer_guide: color,
+        colors.viewer_grid: color,
     }
     /// Apply a translated theme's `nativePatch` (field name → number). Fields are
     /// applied in order; accessibility overrides are re-applied afterwards, so a
@@ -1280,11 +1512,21 @@ impl Tokens {
         patch: impl IntoIterator<Item = (&'a str, f64)>,
     ) -> Result<(), PatchError> {
         let mut next = self.clone();
+        let mut has_dock_gap = false;
         for (name, value) in patch {
             next.set_field(name, value)?;
+            if name == "metrics.dock_gap" {
+                has_dock_gap = true;
+            }
             // v1 themes have one gap (`--gap`): it spaces the docks too.
-            if name == "metrics.gap" {
+            if name == "metrics.gap" && !has_dock_gap {
                 next.metrics.dock_gap = next.metrics.gap;
+            }
+            if name == "colors.window" {
+                next.translucency.ground = next.colors.window;
+            }
+            if name == "colors.viewer" {
+                next.viewer_patched = true;
             }
         }
         next.enforce_accessibility();
@@ -1358,6 +1600,8 @@ pub mod workspace {
     pub const DEFAULT_RIGHT: f32 = 300.;
     pub const DEFAULT_TIMELINE: f32 = 344.;
     pub const DEFAULT_EFFECTS: f32 = 268.;
+    /// The Agent, pinned under Effects in the Default workspace.
+    pub const DEFAULT_AGENT: f32 = 280.;
 }
 
 /// One tab, wherever a strip of them shows: the window's project tabs

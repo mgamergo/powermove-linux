@@ -18,6 +18,7 @@ export type Capability =
   | "transitions"
   | "layers"
   | "toolbar"
+  | "toolbar.declare"
   | "toolbar.modify"
   | "toolbar.contributeAddItem"
   | "panelHeader"
@@ -115,6 +116,10 @@ export interface BuiltinEnv {
   media?: Media;
   /** Layer 6: Finder reveal, open files/URLs, and command execution. */
   shell?: Shell;
+  /** The viewer: skim it to a time, as a timeline's skimmer does. */
+  viewer?: Viewer;
+  /** Messages between extensions (a browser telling a timeline what to edit). */
+  messages?: Messages;
 }
 
 /** Context passed to `export function activate(ctx: ActivateContext)`. */
@@ -147,6 +152,8 @@ export interface ActivateContext {
   clipboard: Clipboard;
   media: Media;
   shell: Shell;
+  viewer: Viewer;
+  messages: Messages;
 }
 
 // ---- Layer 1: Shell & Window Chrome Hooks ------------------------------------
@@ -176,7 +183,14 @@ export interface ToolbarMenuItem {
 
 export interface ToolbarItem {
   id: string;
-  label: string;
+  /** Leave it out (with an `icon`) for an icon-only button; `tooltip` names it. */
+  label?: string;
+  /** Items sharing a group, in order, draw as one capsule of segments
+   * (Final Cut's toolbar clusters) instead of separate buttons. */
+  group?: string;
+  /** `"panels.<id>"`: the button is lit while that panel is in the window
+   * (a Browser or Inspector switch). */
+  stateKey?: string;
   /** SF Symbol name (e.g. "sparkles", "folder", "wand.and.stars"). */
   icon?: string;
   tooltip?: string;
@@ -190,6 +204,16 @@ export interface ToolbarItem {
   onClick?: () => unknown;
 }
 
+export type ToolSegment =
+  | "toolSelect"
+  | "toolAnchor"
+  | "toolShape"
+  | "toolPen"
+  | "toolText"
+  | "toolHand"
+  | "toolZoom"
+  | "toolRotate";
+
 export interface ToolbarPatch {
   hidden?: boolean;
   label?: string;
@@ -197,6 +221,8 @@ export interface ToolbarPatch {
   tooltip?: string;
   badge?: string;
   order?: number;
+  /** "tools" only: the tools its segments show, in order (stock: the first five). */
+  segments?: ToolSegment[];
 }
 
 export interface ToolbarAddItem {
@@ -208,7 +234,43 @@ export interface ToolbarAddItem {
   onClick: () => unknown;
 }
 
+/** The ordered native toolbar declaration, exclusively owned by the toolbar built-in or its fork. */
+export type ToolbarBuiltinId = ToolbarTarget | "settings";
+export interface ToolbarDeclarationAction {
+  id: string;
+  label: string;
+  icon?: string;
+  tooltip?: string;
+  command?: string;
+  args?: Json[];
+  enabled?: boolean;
+  selected?: boolean;
+  /** Follow native command availability or a checked menu command/current tool. */
+  enabledWhen?: string;
+  selectedWhen?: string;
+}
+export interface ToolbarDeclarationItem
+  extends Omit<ToolbarDeclarationAction, "label"> {
+  kind:
+    | `builtin:${ToolbarBuiltinId}`
+    | "button"
+    | "toggle"
+    | "segmented"
+    | "menu"
+    | "label"
+    | "space"
+    | "flexibleSpace"
+    | "group";
+  label?: string;
+  placement?: "leading" | "center" | "trailing";
+  /** Overrides the placement's centering behavior, not the array order. */
+  centered?: boolean;
+  visible?: boolean;
+  items?: ToolbarDeclarationAction[];
+}
+
 export interface Toolbar {
+  declare(items: ToolbarDeclarationItem[]): void;
   contribute(item: ToolbarItem): () => void;
   modify(target: ToolbarTarget, patch: ToolbarPatch): () => void;
   contributeAddItem(item: ToolbarAddItem): () => void;
@@ -245,6 +307,10 @@ export interface UiSurfaces {
   statusBarTargets: StatusBarTarget[];
   statusBarSides: StatusBarSide[];
   slots: (SlotName | "panel:<panelId>.top" | "panel:<panelId>.bottom")[];
+  inspectorSectionSlots?: (
+    | InspectorSectionSlotId
+    | "inspector.section:<sectionId>"
+  )[];
   contextMenus: ContextMenuLocation[];
   replaceablePanels: string[];
   excluded: string[];
@@ -353,16 +419,286 @@ export interface ToolDefinition {
   onKeyDown?: (event: ToolKeyEvent) => unknown;
 }
 
+export type TextAlign = "left" | "center" | "right";
+
+export interface TextToolDefaults {
+  font: string;
+  weight: number;
+  size: number;
+  color: string;
+  italic: boolean;
+  align: TextAlign;
+  tracking: number;
+  leading: number;
+}
+
+export type ShapeToolVariant =
+  | "rect"
+  | "rounded"
+  | "ellipse"
+  | "polygon"
+  | "star"
+  | "line";
+
+export interface ShapeToolDefaults {
+  variant: ShapeToolVariant;
+  fill: string;
+  stroke: string;
+  strokeWidth: number;
+  cornerRadius: number;
+  sides: number;
+}
+
+export interface PenToolDefaults {
+  stroke: string;
+  strokeWidth: number;
+  fill: string;
+  closed: boolean;
+}
+
+export interface ToolDefaults {
+  text: TextToolDefaults;
+  shape: ShapeToolDefaults;
+  pen: PenToolDefaults;
+}
+
+export type ToolKind = keyof ToolDefaults;
+
+export interface ToolState {
+  tool: string;
+  toolShape: string;
+  defaults: ToolDefaults;
+}
+
+export const DEFAULT_TOOL_STATE: ToolState = {
+  tool: "select",
+  toolShape: "rect",
+  defaults: {
+    text: {
+      font: "SF Pro Display",
+      weight: 600,
+      size: 128,
+      color: "#F2F2F2",
+      italic: false,
+      align: "left",
+      tracking: -2,
+      leading: 1.1,
+    },
+    shape: {
+      variant: "rect",
+      fill: "#4F8EF7",
+      stroke: "#FFFFFF",
+      strokeWidth: 0,
+      cornerRadius: 12,
+      sides: 5,
+    },
+    pen: {
+      stroke: "#F2F2F2",
+      strokeWidth: 4,
+      fill: "none",
+      closed: false,
+    },
+  },
+};
+
+const VALID_SHAPE_VARIANTS = new Set<ShapeToolVariant>([
+  "rect",
+  "rounded",
+  "ellipse",
+  "polygon",
+  "star",
+  "line",
+]);
+
+export function normalizeToolState(raw: unknown): ToolState {
+  const src =
+    raw && typeof raw === "object" && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>)
+      : {};
+  const defaults =
+    src.defaults &&
+    typeof src.defaults === "object" &&
+    !Array.isArray(src.defaults)
+      ? (src.defaults as Record<string, unknown>)
+      : {};
+  const textRaw =
+    defaults.text &&
+    typeof defaults.text === "object" &&
+    !Array.isArray(defaults.text)
+      ? (defaults.text as Record<string, unknown>)
+      : {};
+  const shapeRaw =
+    defaults.shape &&
+    typeof defaults.shape === "object" &&
+    !Array.isArray(defaults.shape)
+      ? (defaults.shape as Record<string, unknown>)
+      : {};
+  const penRaw =
+    defaults.pen &&
+    typeof defaults.pen === "object" &&
+    !Array.isArray(defaults.pen)
+      ? (defaults.pen as Record<string, unknown>)
+      : {};
+  const toolShape =
+    typeof src.toolShape === "string" && src.toolShape
+      ? src.toolShape
+      : DEFAULT_TOOL_STATE.toolShape;
+  const shapeVariantRaw =
+    typeof shapeRaw.variant === "string" ? shapeRaw.variant : toolShape;
+  const variant = VALID_SHAPE_VARIANTS.has(shapeVariantRaw as ShapeToolVariant)
+    ? (shapeVariantRaw as ShapeToolVariant)
+    : DEFAULT_TOOL_STATE.defaults.shape.variant;
+  const align =
+    textRaw.align === "center" || textRaw.align === "right"
+      ? textRaw.align
+      : "left";
+
+  return {
+    tool:
+      typeof src.tool === "string" && src.tool
+        ? src.tool
+        : DEFAULT_TOOL_STATE.tool,
+    toolShape,
+    defaults: {
+      text: {
+        font:
+          typeof textRaw.font === "string" && textRaw.font
+            ? textRaw.font
+            : DEFAULT_TOOL_STATE.defaults.text.font,
+        weight:
+          typeof textRaw.weight === "number" && Number.isFinite(textRaw.weight)
+            ? textRaw.weight
+            : DEFAULT_TOOL_STATE.defaults.text.weight,
+        size:
+          typeof textRaw.size === "number" && Number.isFinite(textRaw.size)
+            ? textRaw.size
+            : DEFAULT_TOOL_STATE.defaults.text.size,
+        color:
+          typeof textRaw.color === "string" && textRaw.color
+            ? textRaw.color
+            : DEFAULT_TOOL_STATE.defaults.text.color,
+        italic:
+          typeof textRaw.italic === "boolean"
+            ? textRaw.italic
+            : DEFAULT_TOOL_STATE.defaults.text.italic,
+        align,
+        tracking:
+          typeof textRaw.tracking === "number" &&
+          Number.isFinite(textRaw.tracking)
+            ? textRaw.tracking
+            : DEFAULT_TOOL_STATE.defaults.text.tracking,
+        leading:
+          typeof textRaw.leading === "number" &&
+          Number.isFinite(textRaw.leading)
+            ? textRaw.leading
+            : DEFAULT_TOOL_STATE.defaults.text.leading,
+      },
+      shape: {
+        variant,
+        fill:
+          typeof shapeRaw.fill === "string" && shapeRaw.fill
+            ? shapeRaw.fill
+            : DEFAULT_TOOL_STATE.defaults.shape.fill,
+        stroke:
+          typeof shapeRaw.stroke === "string" && shapeRaw.stroke
+            ? shapeRaw.stroke
+            : DEFAULT_TOOL_STATE.defaults.shape.stroke,
+        strokeWidth:
+          typeof shapeRaw.strokeWidth === "number" &&
+          Number.isFinite(shapeRaw.strokeWidth)
+            ? shapeRaw.strokeWidth
+            : DEFAULT_TOOL_STATE.defaults.shape.strokeWidth,
+        cornerRadius:
+          typeof shapeRaw.cornerRadius === "number" &&
+          Number.isFinite(shapeRaw.cornerRadius)
+            ? shapeRaw.cornerRadius
+            : DEFAULT_TOOL_STATE.defaults.shape.cornerRadius,
+        sides:
+          typeof shapeRaw.sides === "number" && Number.isFinite(shapeRaw.sides)
+            ? Math.round(shapeRaw.sides)
+            : DEFAULT_TOOL_STATE.defaults.shape.sides,
+      },
+      pen: {
+        stroke:
+          typeof penRaw.stroke === "string" && penRaw.stroke
+            ? penRaw.stroke
+            : DEFAULT_TOOL_STATE.defaults.pen.stroke,
+        strokeWidth:
+          typeof penRaw.strokeWidth === "number" &&
+          Number.isFinite(penRaw.strokeWidth)
+            ? penRaw.strokeWidth
+            : DEFAULT_TOOL_STATE.defaults.pen.strokeWidth,
+        fill:
+          typeof penRaw.fill === "string" && penRaw.fill
+            ? penRaw.fill
+            : DEFAULT_TOOL_STATE.defaults.pen.fill,
+        closed:
+          typeof penRaw.closed === "boolean"
+            ? penRaw.closed
+            : DEFAULT_TOOL_STATE.defaults.pen.closed,
+      },
+    },
+  };
+}
+
+export function createToolClient(
+  host: HostClient,
+): Pick<Tools, "getState" | "setDefaults"> {
+  return {
+    async getState() {
+      const ack = await host.query("project", ["tool"]);
+      return normalizeToolState(ack.value);
+    },
+    async setDefaults(tool, patch) {
+      const ack = await host.command("tool.setDefaults", {
+        tool,
+        patch: patch as unknown as Json,
+      });
+      return normalizeToolState(ack.value);
+    },
+  };
+}
+
+export function normalizeInspectorSectionSlot(
+  sectionId: string,
+): InspectorSectionSlotId {
+  if (typeof sectionId !== "string" || !sectionId) {
+    throw new Error("slots.inspectorSection needs a non-empty section id");
+  }
+  return (
+    sectionId.startsWith("inspector.section:")
+      ? sectionId
+      : `inspector.section:${sectionId}`
+  ) as InspectorSectionSlotId;
+}
+
 export interface Tools {
   register(tool: ToolDefinition): () => void;
   activate(id: string | null): void;
+  getState(): Promise<ToolState>;
+  setDefaults<K extends ToolKind>(
+    tool: K,
+    patch: Partial<ToolDefaults[K]>,
+  ): Promise<ToolState>;
 }
 
 // ---- Layer 3: Composable Slots Inside Built-in Panels ------------------------
 
+export type InspectorSectionSlotId =
+  | "inspector.section:top"
+  | "inspector.section:tool-defaults"
+  | "inspector.section:composition"
+  | "inspector.section:content"
+  | "inspector.section:transform"
+  | "inspector.section:effects"
+  | "inspector.section:masks"
+  | "inspector.section:bottom"
+  | `inspector.section:${string}`;
+
 export type SlotName =
   | "inspector.top"
   | "inspector.bottom"
+  | InspectorSectionSlotId
   | "timeline.toolbar"
   | "timeline.footer"
   | "viewer.hud"
@@ -414,6 +750,8 @@ export interface Slots {
   /** Render a live native UI component into a built-in panel slot without forking. */
   contribute(slot: SlotId, component: () => unknown): () => void;
   inspector(component: () => unknown, position?: "top" | "bottom"): () => void;
+  /** Contribute a non-destructive inline section inside Properties (`inspector.section:<sectionId>`). */
+  inspectorSection(sectionId: string, component: () => unknown): () => void;
   timelineToolbar(component: () => unknown): () => void;
   timelineFooter(component: () => unknown): () => void;
   viewerHud(component: () => unknown): () => void;
@@ -469,6 +807,7 @@ export type EditorEventName =
   | "document"
   | "layout"
   | "tool"
+  | "skimming"
   | "command"
   | "exportStart"
   | "exportComplete";
@@ -560,7 +899,10 @@ export interface ListDirResult {
 
 export interface Fs {
   homeDir(): Promise<string>;
-  listDir(path?: string, opts?: { includeHidden?: boolean }): Promise<ListDirResult>;
+  listDir(
+    path?: string,
+    opts?: { includeHidden?: boolean },
+  ): Promise<ListDirResult>;
   stat(path: string): Promise<FileStat | null>;
   exists(path: string): Promise<boolean>;
   readText(path: string, opts?: { maxBytes?: number }): Promise<string>;
@@ -633,7 +975,11 @@ export interface Shell {
   revealInFinder(path: string): Promise<void>;
   openPath(path: string): Promise<boolean>;
   openUrl(url: string): Promise<boolean>;
-  exec(program: string, args?: string[], opts?: ExecOptions): Promise<ExecResult>;
+  exec(
+    program: string,
+    args?: string[],
+    opts?: ExecOptions,
+  ): Promise<ExecResult>;
 }
 
 // ---- Existing v4 Interfaces --------------------------------------------------
@@ -647,6 +993,7 @@ export interface Timeline {
     keyframeSize?: number;
     showLayerNumbers?: boolean;
     showTypeBadges?: boolean;
+    magneticStyle?: boolean;
     toolbarDensity?: "compact" | "normal" | "comfortable";
     surfaceOrder?: "normal" | "reversed";
   }): void;
@@ -692,13 +1039,83 @@ export type MenuContribution =
       submenu?: MenuContribution[];
     };
 
+/** A colour in a control recipe: `"#rrggbb"` or a colour token (`"colors.accent"`). */
+export type LookPaint = `#${string}` | `colors.${string}`;
+/** Control recipes a theme restyles, one family per control both the GPUI
+ * kit and V4's drawn kit draw. An AppKit checkbox keeps the system's mark. */
+export interface LookControls {
+  /** The checked box and the unchecked box's outline. */
+  checkbox?: { ink?: LookPaint; on?: { ink?: LookPaint } };
+  /** A determinate bar: its track and its travelled part. */
+  progress?: { track?: LookPaint; fill?: LookPaint };
+  /** A disclosure chevron. */
+  disclosure?: { ink?: LookPaint };
+  /** A selected row's fill (the text on it keeps 4.5:1). */
+  row?: { selected?: { fill?: LookPaint } };
+  /** The AppKit slider's public knobs (`fill`: its track fill). */
+  slider?: { native?: { fill?: LookPaint } };
+}
+/** Drawn materials a theme sets (unset fields keep stock). `playhead` and
+ * `strip` draw on the timeline (paused and playing alike; the playhead's pin
+ * is also its hit target), `guides` on the picture in both viewers. */
+export interface LookMaterials {
+  playhead?: { color?: LookPaint; width?: number; head?: number };
+  strip?: { radius?: number };
+  guides?: { color?: LookPaint; safe?: LookPaint };
+}
 export interface Themes {
+  /** Registers a theme. `controls` restyle controls window-wide and
+   * `scopes["panel:<id>"].controls` inside one panel; a scope's field beats
+   * the window's in that panel, state by state. An invalid recipe throws and
+   * nothing registers. */
   register(theme: {
     id: string;
     title: string;
-    tokens: Record<string, string | number>;
+    tokens?: Record<string, string | number>;
+    controls?: LookControls;
+    materials?: LookMaterials;
+    scopes?: Record<
+      | `panel:${string}`
+      | "timeline"
+      | "viewer"
+      | "inspector"
+      | "agentPanel"
+      | "panel",
+      { controls?: LookControls; materials?: LookMaterials }
+    >;
   }): () => void;
+  /** Asks to show this extension's theme, unless the person has chosen a
+   * look; acts once per published source. `null` withdraws your request. */
   activate(id: string | null): void;
+}
+
+/** Messages between extensions, by channel: what one sends, every
+ * extension listening on that channel gets, at once. */
+export interface Messages {
+  send(channel: string, data?: Json): Promise<unknown>;
+  /** `from` is the sending panel's id. Returns a disposer. */
+  on(
+    channel: string,
+    handler: (data: Json, from: string) => unknown,
+  ): () => void;
+}
+
+/** The editor's viewer. */
+export interface Viewer {
+  /** Show the frame at `time` (composition seconds) without moving the
+   * playhead, as a timeline's skimmer does; `null` lets go (the viewer shows
+   * the playhead's frame again). Space plays from the skimmer while it is on. */
+  skim(time: number | null): Promise<unknown>;
+  /** The person's View ▸ Skimming and Audio Skimming choices, the ones the
+   * menu checks and the skimmer follows (`events.on("skimming")` hears them
+   * change). */
+  skimming(): Promise<{ skimming: boolean; audioSkimming: boolean }>;
+  /** Turns them on or off, as the menu does: one saved choice, the menu's
+   * checkmarks follow. A skim while skimming is off shows nothing. */
+  setSkimming(state: {
+    skimming?: boolean;
+    audioSkimming?: boolean;
+  }): Promise<unknown>;
 }
 
 export interface Commands {

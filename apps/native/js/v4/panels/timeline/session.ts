@@ -57,12 +57,22 @@ export class TimelineSession {
     return result;
   }
   private async read(): Promise<void> {
+    const previous = this.current;
     const frame = checkFrame(
-      await this.model.inspect(this.window),
+      await this.model.inspect({
+        ...this.window,
+        ...(previous?.layers ? { knownLayers: {
+          document: previous.document, composition: previous.composition ?? null,
+          revision: previous.revision,
+        } } : {}),
+      }),
       this.window,
     );
     if (!this.accepting) return;
     const next = new Set<string>();
+    if (!frame.layers && previous?.document === frame.document &&
+        previous?.composition === frame.composition && previous?.revision === frame.revision)
+      frame.layers = previous.layers;
     for (const row of frame.window.rows) {
       if (row.kind !== "property") continue;
       for (const number of [
@@ -173,10 +183,14 @@ export class TimelineSession {
     });
   }
   /** Event callbacks cannot return promises to native. Rejections remain visible
-   * through lastError/onError; no product error copy is invented here.
+   * through lastError/onError; no product error copy is invented here. The
+   * promise settles once the host has applied the intent and its frame is
+   * read (a control that shows a choice before the host does waits on it).
    */
-  send = (intent: Intent): void => {
-    void this.act(intent).catch((error) => this.report(error));
+  send = (intent: Intent): Promise<void> => {
+    const applied = this.act(intent);
+    applied.catch((error) => this.report(error));
+    return applied;
   };
   private cleanup(): Promise<void> {
     return (this.resourceRetirement ??= this.releaseResources());

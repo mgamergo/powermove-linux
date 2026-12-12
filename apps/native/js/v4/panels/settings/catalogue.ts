@@ -52,10 +52,15 @@ export const sectionCopy: Record<
   providers: {
     title: "Providers",
     description:
-      "Sign in once; every agent that can use a provider does. Keys stay in your Keychain.",
+      "Accounts and API keys for Powermove’s built-in Agent. Keys stay in your Keychain.",
     symbol: "key",
   },
-  agents: { title: "Agents", description: "", symbol: "sparkles" },
+  agents: {
+    title: "Agents",
+    description:
+      "Permissions for Powermove’s Agent, and MCP connections for external agent apps.",
+    symbol: "sparkles",
+  },
   privacy: {
     title: "Privacy",
     description: "What Powermove shares to get better.",
@@ -69,8 +74,8 @@ export const sectionCopy: Record<
     symbol: "waveform.and.mic",
   },
   extensions: {
-    title: "Extensions",
-    description: "Manage extensions and turn them on or off.",
+    title: "Mods & Extensions",
+    description: "Manage live interface mods, built-in forks, and installed extensions.",
     symbol: "puzzlepiece.extension",
   },
 };
@@ -106,6 +111,9 @@ export interface Row {
   error?: string;
   action?: string;
   actionLabel?: string;
+  /** A download under way beside its action (a runtime's first download):
+   *  0–1, or null while the total is unknown or it verifies and installs. */
+  progress?: number | null;
   profileKey?: string;
   // Native Bindings leases are supplied by the host, never invented by a panel.
   binding?: string;
@@ -122,7 +130,9 @@ const choices = (values: (string | [Json, string])[]): Option[] =>
   values.map((v) =>
     typeof v === "string" ? { v, label: v } : { v: v[0], label: v[1] },
   );
-export function generalRows(multiWindow: boolean): Row[] {
+/** Settings › General's rows. `updates`: this app updates itself (a release
+ *  with Sparkle; never Powermove Preview or a development build). */
+export function generalRows(multiWindow: boolean, updates = false): Row[] {
   return [
     {
       id: "appearance",
@@ -214,6 +224,21 @@ export function generalRows(multiWindow: boolean): Row[] {
             value: true,
             profileKey: "restoreWindows",
             detail: "Open only the project you were last working on.",
+          },
+        ]
+      : []),
+    ...(updates
+      ? [
+          {
+            id: "auto-update",
+            section: "general" as const,
+            group: "Updates",
+            label: "Download Updates Automatically",
+            control: "switch" as const,
+            value: true,
+            profileKey: "autoDownloadUpdates",
+            detail:
+              "New versions download in the background and install when you quit.",
           },
         ]
       : []),
@@ -454,6 +479,7 @@ export function accountRows(): Row[] {
 // What an extension is, in the order the list shows them (v1.3.2's groups).
 export const extensionTypes = [
   "All Types",
+  "Built-in Forks",
   "Effects",
   "Panels",
   "Appearance",

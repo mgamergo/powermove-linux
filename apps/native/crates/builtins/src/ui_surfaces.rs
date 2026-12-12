@@ -12,6 +12,18 @@ pub(crate) const TOOLBAR_TARGETS: [&str; 7] = [
     "export",
     "panelLibrary",
 ];
+/// The tools the toolbar's Tools item can show, in `toolbar.modify("tools",
+/// { segments })`; stock shows the first five.
+pub(crate) const TOOL_SEGMENTS: [&str; 8] = [
+    "toolSelect",
+    "toolAnchor",
+    "toolShape",
+    "toolPen",
+    "toolText",
+    "toolHand",
+    "toolZoom",
+    "toolRotate",
+];
 const TOOLBAR_ZONES: [&str; 4] = ["leading", "center", "after-add", "trailing"];
 const STATUS_BAR_TARGETS: [&str; 4] = ["state", "offline", "dimensions", "workspace"];
 const STATUS_BAR_SIDES: [&str; 3] = ["left", "center", "right"];
@@ -76,6 +88,39 @@ pub const BUILTIN_SLOTS: [&str; 44] = [
     "store.bottom",
 ];
 
+/// Inline Properties panel section slot IDs for non-destructive extension augmentation.
+pub const INSPECTOR_SECTION_SLOTS: [&str; 8] = [
+    "inspector.section:top",
+    "inspector.section:tool-defaults",
+    "inspector.section:composition",
+    "inspector.section:content",
+    "inspector.section:transform",
+    "inspector.section:effects",
+    "inspector.section:masks",
+    "inspector.section:bottom",
+];
+
+/// Matches explicit and custom `inspector.section:<sectionId>` inline Properties slots.
+pub fn is_inspector_section_slot(id: &str) -> bool {
+    if is_protected_surface(id) {
+        return false;
+    }
+    if INSPECTOR_SECTION_SLOTS.contains(&id) {
+        return true;
+    }
+    let Some(section) = id.strip_prefix("inspector.section:") else {
+        return false;
+    };
+    !section.is_empty()
+        && !is_protected_surface(section)
+        && section.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+}
+
 /// Settings and its descendants are reserved for Powermove.
 pub fn is_protected_surface(id: &str) -> bool {
     id.eq_ignore_ascii_case("settings")
@@ -87,12 +132,12 @@ pub fn is_protected_surface(id: &str) -> bool {
             })
 }
 
-/// Accepts a named slot or a safe panel id followed by `.top` or `.bottom`.
+/// Accepts a named slot, an inline `inspector.section:*` slot, or a safe panel id followed by `.top` or `.bottom`.
 pub fn is_valid_slot(slot: &str) -> bool {
     if is_protected_surface(slot) {
         return false;
     }
-    if BUILTIN_SLOTS.contains(&slot) {
+    if BUILTIN_SLOTS.contains(&slot) || is_inspector_section_slot(slot) {
         return true;
     }
     let Some((panel, "top" | "bottom")) =
@@ -123,6 +168,10 @@ pub(crate) fn surfaces() -> Value {
         .into_iter()
         .chain(["panel:<panelId>.top", "panel:<panelId>.bottom"])
         .collect();
+    let inspector_section_slots: Vec<_> = INSPECTOR_SECTION_SLOTS
+        .into_iter()
+        .chain(["inspector.section:<sectionId>"])
+        .collect();
     let replaceable_panels: Vec<_> = BUILTIN_PANELS
         .iter()
         .map(|p| p.id.as_str())
@@ -130,10 +179,12 @@ pub(crate) fn surfaces() -> Value {
         .collect();
     json!({
         "toolbarTargets": TOOLBAR_TARGETS,
+        "toolSegments": TOOL_SEGMENTS,
         "toolbarZones": TOOLBAR_ZONES,
         "statusBarTargets": STATUS_BAR_TARGETS,
         "statusBarSides": STATUS_BAR_SIDES,
         "slots": slots,
+        "inspectorSectionSlots": inspector_section_slots,
         "contextMenus": CONTEXT_MENUS,
         "replaceablePanels": replaceable_panels,
         "excluded": ["settings"],
@@ -179,6 +230,16 @@ impl Contributions {
     }
 }
 
+/// One to eight distinct tools from [`TOOL_SEGMENTS`].
+fn tool_segments(value: &Value) -> bool {
+    value.as_array().is_some_and(|list| {
+        (1..=TOOL_SEGMENTS.len()).contains(&list.len())
+            && list.iter().enumerate().all(|(i, tool)| {
+                tool.as_str().is_some_and(|t| TOOL_SEGMENTS.contains(&t)) && !list[..i].contains(tool)
+            })
+    })
+}
+
 pub(crate) fn validate(operation: &str, input: &Value) -> Result<Vec<Value>> {
     let (limit, error) = match operation {
         "toolbar.set" => (
@@ -215,7 +276,14 @@ pub(crate) fn validate(operation: &str, input: &Value) -> Result<Vec<Value>> {
         let valid = match operation {
             "toolbar.set" => {
                 short_text(&item["id"])
-                    && short_text(&item["label"])
+                    // An icon-only button needs no label (its tooltip names it).
+                    && (short_text(&item["label"])
+                        || (item["icon"].is_string()
+                            && (item["label"].is_null() || item["label"].as_str().is_some_and(|l| l.len() <= 64))))
+                    && optional(item, "group", short_text)
+                    && optional(item, "stateKey", |v| {
+                        v.as_str().is_some_and(|s| s.starts_with("panels.") && s.len() <= 80)
+                    })
                     && optional(item, "zone", |v| one_of(v, &TOOLBAR_ZONES))
                     && optional(item, "variant", |v| {
                         one_of(v, &["default", "accent", "subtle"])
@@ -225,10 +293,12 @@ pub(crate) fn validate(operation: &str, input: &Value) -> Result<Vec<Value>> {
                     && optional(item, "menu", |v| valid_menu(v, 0))
             }
             "toolbar.modify.set" => {
+                let tools = target(item, "target")? == "tools";
                 TOOLBAR_TARGETS.contains(&target(item, "target")?)
                     && strings(item, &["label", "icon", "tooltip", "badge"])
                     && optional(item, "hidden", Value::is_boolean)
                     && optional(item, "order", integer)
+                    && optional(item, "segments", |v| tools && tool_segments(v))
             }
             "toolbar.addMenu.set" => {
                 short_text(&item["id"])
@@ -318,4 +388,42 @@ fn valid_menu(value: &Value, depth: usize) -> bool {
                         && optional(item, "submenu", |v| valid_menu(v, depth + 1))
                 })
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn inspector_section_slots_are_validated_and_advertised() {
+        for slot in INSPECTOR_SECTION_SLOTS {
+            assert!(is_inspector_section_slot(slot), "{slot}");
+            assert!(is_valid_slot(slot), "{slot}");
+        }
+        assert!(is_inspector_section_slot("inspector.section:custom-plugin"));
+        assert!(is_valid_slot("inspector.section:custom_1"));
+        assert!(!is_inspector_section_slot("inspector.section:"));
+        assert!(!is_inspector_section_slot("inspector.section:settings"));
+        assert!(!is_inspector_section_slot("inspector.section:../bad"));
+        assert!(!is_inspector_section_slot("inspector.top"));
+        assert!(!is_valid_slot("inspector.section:settings.sub"));
+        let catalog = surfaces();
+        let advertised = catalog["inspectorSectionSlots"].as_array().unwrap();
+        for slot in INSPECTOR_SECTION_SLOTS {
+            assert!(advertised.contains(&json!(slot)));
+        }
+        assert!(advertised.contains(&json!("inspector.section:<sectionId>")));
+    }
+
+    #[test]
+    fn the_tools_patch_takes_one_to_eight_known_tools_once_each() {
+        let patch = |segments: Value| json!([{ "target": "tools", "segments": segments }]);
+        let ok = |input: Value| validate("toolbar.modify.set", &input).is_ok();
+        assert!(ok(patch(json!(["toolHand", "toolSelect", "toolZoom"]))));
+        assert!(ok(patch(json!(TOOL_SEGMENTS))));
+        assert!(!ok(patch(json!([]))), "no tools");
+        assert!(!ok(patch(json!(["toolSelect", "toolSelect"]))), "a tool twice");
+        assert!(!ok(patch(json!(["toolBend"]))), "not a toolbar tool");
+        assert!(!ok(json!([{ "target": "export", "segments": ["toolHand"] }])), "only tools has segments");
+        assert_eq!(surfaces()["toolSegments"], json!(TOOL_SEGMENTS));
+    }
 }

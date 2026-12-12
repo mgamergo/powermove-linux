@@ -63,38 +63,105 @@ pub fn opens_in_place(command: &str) -> bool {
 /// New Project, a new window, Recent (names only, the one shown left out),
 /// Rename, Show in Finder and Close Project, which closes to Home.
 pub fn project_menu_entries(current: &str, recent: &[(String, String)]) -> Vec<MenuEntry> {
-    let mut items = vec![
-        MenuEntry::item("Home", "projects"),
-        MenuEntry::item("Open…", "open"),
-        MenuEntry::item("New Project", "newProject"),
-        MenuEntry::item("New Window", "newWindow"),
-    ];
-    let others: Vec<&(String, String)> = recent
-        .iter()
-        .filter(|(_, name)| name != current)
-        .take(PROJECT_MENU_RECENT)
-        .collect();
-    if !others.is_empty() {
-        items.push(MenuEntry::separator());
-        items.push(MenuEntry {
-            enabled: false,
-            ..MenuEntry::item("Recent", "")
-        });
-        for (id, name) in others {
-            items.push(MenuEntry::item(
-                name.clone(),
-                format!("openRecentProject:{id}"),
-            ));
+    project_menu_entries_with(current, recent, None)
+}
+/// Powermove's project menu, as `chrome.toolbar.projectMenu` items.
+fn default_project_menu() -> Vec<serde_json::Value> {
+    use serde_json::json;
+    vec![
+        json!({"builtin": "home"}),
+        json!({"builtin": "open"}),
+        json!({"builtin": "newProject"}),
+        json!({"builtin": "newWindow"}),
+        json!({"separator": true}),
+        json!({"builtin": "recent"}),
+        json!({"separator": true}),
+        json!({"builtin": "rename"}),
+        json!({"builtin": "revealInFinder"}),
+        json!({"separator": true}),
+        json!({"builtin": "close"}),
+    ]
+}
+/// The project name's menu with `chrome.toolbar.projectMenu` applied: its
+/// own items (builtins, separators, custom commands) and the Recent block's
+/// visibility and length. `None` is Powermove's menu.
+pub fn project_menu_entries_with(
+    current: &str,
+    recent: &[(String, String)],
+    menu: Option<&crate::control_plane::ProjectMenuOverride>,
+) -> Vec<MenuEntry> {
+    let count = menu
+        .and_then(|m| m.recent_count)
+        .map_or(PROJECT_MENU_RECENT, usize::from);
+    let show_recent = menu.and_then(|m| m.recent) != Some(false);
+    let defaults;
+    let items: &[serde_json::Value] = match menu.and_then(|m| m.items.as_ref()) {
+        Some(items) => items,
+        None => {
+            defaults = default_project_menu();
+            &defaults
+        }
+    };
+    let separator = |entries: &mut Vec<MenuEntry>| {
+        // Never a leading or a doubled separator.
+        if entries.last().is_some_and(|e: &MenuEntry| !e.label.is_empty()) {
+            entries.push(MenuEntry::separator());
+        }
+    };
+    let mut entries = Vec::new();
+    for item in items {
+        if item.get("separator").and_then(serde_json::Value::as_bool) == Some(true) {
+            separator(&mut entries);
+            continue;
+        }
+        let label = item.get("label").and_then(serde_json::Value::as_str);
+        if let Some(builtin) = item.get("builtin").and_then(serde_json::Value::as_str) {
+            let (default_label, command) = match builtin {
+                "home" => ("Home", "projects"),
+                "open" => ("Open…", "open"),
+                "newProject" => ("New Project", "newProject"),
+                "newWindow" => ("New Window", "newWindow"),
+                "rename" => ("Rename Project…", "renameProject"),
+                "revealInFinder" => ("Show in Finder", "revealProject"),
+                "projectSettings" => ("Project Settings…", "projectSettings"),
+                "export" => ("Export…", "export"),
+                "close" => ("Close Project", "closeProject"),
+                "recent" => {
+                    let others: Vec<&(String, String)> = recent
+                        .iter()
+                        .filter(|(_, name)| name != current)
+                        .take(count)
+                        .collect();
+                    if show_recent && !others.is_empty() {
+                        entries.push(MenuEntry {
+                            enabled: false,
+                            ..MenuEntry::item(label.unwrap_or("Recent").to_owned(), "")
+                        });
+                        for (id, name) in others {
+                            entries.push(MenuEntry::item(
+                                name.clone(),
+                                format!("openRecentProject:{id}"),
+                            ));
+                        }
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            entries.push(MenuEntry::item(label.unwrap_or(default_label).to_owned(), command));
+            continue;
+        }
+        if let (Some(label), Some(command)) =
+            (label, item.get("command").and_then(serde_json::Value::as_str))
+            && pm_design::is_protected_command(command).is_none()
+        {
+            entries.push(MenuEntry::item(label.to_owned(), command.to_owned()));
         }
     }
-    items.extend([
-        MenuEntry::separator(),
-        MenuEntry::item("Rename Project…", "renameProject"),
-        MenuEntry::item("Show in Finder", "revealProject"),
-        MenuEntry::separator(),
-        MenuEntry::item("Close Project", "closeProject"),
-    ]);
-    items
+    while entries.last().is_some_and(|e| e.label.is_empty()) {
+        entries.pop();
+    }
+    entries
 }
 /// How many recent projects the name's menu lists.
 pub const PROJECT_MENU_RECENT: usize = 5;
@@ -107,7 +174,13 @@ pub struct Equivalent {
     pub label: String,
 }
 pub fn equivalents() -> Vec<Equivalent> {
-    serde_json::from_str(include_str!("../data/menu-equivalents.json")).unwrap()
+    equivalents_ref().to_vec()
+}
+fn equivalents_ref() -> &'static [Equivalent] {
+    static EQUIVALENTS: std::sync::OnceLock<Vec<Equivalent>> = std::sync::OnceLock::new();
+    EQUIVALENTS.get_or_init(|| {
+        serde_json::from_str(include_str!("../data/menu-equivalents.json")).unwrap()
+    })
 }
 /// A command whose key the menu bar itself matches (Save, Undo). A key the
 /// person records for it becomes the menu item's own (`menus`).
@@ -121,15 +194,11 @@ pub fn is_fixed(command: &str) -> bool {
 }
 /// The key a menu-bar command has when the person has not changed it.
 pub fn equivalent_accelerator(command: &str) -> Option<String> {
-    let command = if command == "closeProject" {
-        "closeTab"
-    } else {
-        command
-    };
-    equivalents()
-        .into_iter()
+    let command = if command == "closeProject" { "closeTab" } else { command };
+    equivalents_ref()
+        .iter()
         .find(|e| e.command == command)
-        .map(|e| e.accelerator)
+        .map(|e| e.accelerator.clone())
 }
 #[derive(Clone, Debug)]
 pub struct Item {
@@ -251,12 +320,39 @@ pub fn tools() -> Vec<Item> {
     .map(|(l, c)| Item::registered(&keymap, l, c, json!([])))
     .collect()
 }
-/// The native timeline's persistent edit tools.
+/// The native timeline's persistent edit tools: command, label, the key the
+/// timeline answers, glyph, the row's tooltip. Timeline ▸ Tools and the
+/// toolbar's Select segment list them.
+pub const TIMELINE_TOOLS: [(&str, &str, &str, &str, &str); 3] = [
+    ("timeline.tool:selection", "Select", "V", "cursorarrow", ""),
+    ("timeline.tool:split", "Blade", "C", "timeline.blade", ""),
+    (
+        "timeline.tool:roll",
+        "Roll",
+        "",
+        "timeline.trim",
+        "Or ⌥-drag a cut with the Select tool",
+    ),
+];
+/// The native timeline's edit tools in Timeline ▸ Tools, displaying shortcuts from the active keymap.
 pub fn timeline_tools() -> Vec<Item> {
+    let keymap = crate::keymap::current();
+    let item = |label: &str, command: &str, fallback: Option<&str>| {
+        let mut row = Item::registered(&keymap, label, command, json!([]));
+        if row.chord.is_empty()
+            && let Some(alt) = fallback
+        {
+            row.chord = Item::registered(&keymap, label, alt, json!([])).chord;
+        }
+        row
+    };
     vec![
-        Item::command("Selection", "timeline.tool:selection", "V"),
-        Item::command("Roll — or ⌥-drag a cut", "timeline.tool:roll", ""),
-        Item::command("Split (C)", "timeline.tool:split", "C"),
+        item("Select", "timeline.tool:selection", Some("toolSelect")),
+        item("Blade", "timeline.tool:split", None),
+        item("Ripple Edit", "timeline.tool:ripple", None),
+        item("Roll", "timeline.tool:roll", None),
+        item("Slip", "timeline.tool:slip", None),
+        item("Slide", "timeline.tool:slide", None),
     ]
 }
 /// Items of View ▸ 3D (3d-studio.md §2): the viewer's 3D group as menu items,
@@ -384,7 +480,18 @@ pub fn chord_for(command: &str) -> Option<String> {
         .find(|i| i.command == command && i.args.is_empty() && !i.chord.is_empty())
         .map(|i| i.chord)
 }
+/// The app's name in its menu (Powermove, or Powermove Preview) and whether
+/// it takes updates; the app sets it once, before the menu bar is built.
+static APP: std::sync::OnceLock<(&'static str, bool)> = std::sync::OnceLock::new();
+pub fn set_app(name: &'static str, updates: bool) {
+    let _ = APP.set((name, updates));
+}
+/// The app's name (Powermove, or Powermove Preview).
+pub fn app_name() -> &'static str {
+    APP.get().map_or("Powermove", |(name, _)| name)
+}
 pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
+    let (app, updates) = APP.get().copied().unwrap_or(("Powermove", true));
     let eq = equivalents();
     // The menu bar matches these keys itself: the person's key, once they
     // record one (or none, once they remove it), else the item's own.
@@ -407,17 +514,21 @@ pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
     let k = Item::command;
     let mut menus = vec![
         (
-            "Powermove",
-            vec![
-                Item::role("About Powermove", "orderFrontStandardAboutPanel:", ""),
+            app,
+            [
+                Item::role(&format!("About {app}"), "orderFrontStandardAboutPanel:", ""),
                 Item::command("Check for Updates…", "checkForUpdates", ""),
                 Item::command("What’s New…", "whatsNew", ""),
+            ]
+            .into_iter()
+            .filter(|i| updates || i.command != "checkForUpdates")
+            .chain([
                 sep(),
                 m("settings"),
                 sep(),
                 Item::role("Services", "services", ""),
                 sep(),
-                Item::role("Hide Powermove", "hide:", "Command+H"),
+                Item::role(&format!("Hide {app}"), "hide:", "Command+H"),
                 Item::role("Hide Others", "hideOtherApplications:", "Command+Alt+H"),
                 Item::role("Show All", "unhideAllApplications:", ""),
                 sep(),
@@ -426,8 +537,9 @@ pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
                 // question) up (PM-464). The app's quit delegate answers this
                 // action at the end of the responder chain and hands it to the
                 // quit coordinator, which says what holds the quit.
-                Item::role("Quit Powermove", QUIT_ACTION, "Command+Q"),
-            ],
+                Item::role(&format!("Quit {app}"), QUIT_ACTION, "Command+Q"),
+            ])
+            .collect(),
         ),
         (
             "File",
@@ -533,7 +645,7 @@ pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
                 k("Hide/Show Selected Layers", "toggleVisibility", ""),
                 k("Solo Selected Layers", "toggleSolo", ""),
                 k("Shy Selected Layers", "toggleShy", ""),
-                k("Fit to Composition", "fitToComposition", ""),
+                k("Fit Duration to Composition", "fitToComposition", ""),
                 k("Separate Audio", "separateAudio", ""),
                 sep(),
                 k("Edit Keyframe Value…", "keyframeValue", ""),
@@ -591,6 +703,9 @@ pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
                 sep(),
                 r("Add Default Transition", "addDefaultTransition"),
                 sep(),
+                r_args("Fit to Frame", "frameLayers", json!(["fit"])),
+                r_args("Fill Frame", "frameLayers", json!(["fill"])),
+                r_args("Centre in Frame", "frameLayers", json!(["centre"])),
                 r("Center Anchor Point", "centerAnchor"),
                 r("Edit Text", "text.editSelected"),
                 r("Delete", "delete"),
@@ -602,6 +717,8 @@ pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
             vec![
                 Item::command("Tools", "timelineTools", ""),
                 r("Add Default Transition", "addDefaultTransition"),
+                r("Move Clip Up a Track", "timeline.moveTrackUp"),
+                r("Move Clip Down a Track", "timeline.moveTrackDown"),
                 sep(),
                 r("Play/Pause", "play"),
                 r("Shuttle Reverse", "shuttleBackward"),
@@ -683,6 +800,10 @@ pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
                 k("Slip Tool", "timeline.tool:slip", ""),
                 k("Slide Tool", "timeline.tool:slide", ""),
                 k("Timeline Snapping", "timeline.toggleSnapping", ""),
+                k("Link Clips", "timeline.toggleLink", ""),
+                k("Insert Clip", "timeline.insertClip", ""),
+                k("Overwrite Clip", "timeline.overwriteClip", ""),
+                k("Append to Storyline", "timeline.appendClip", ""),
                 k("Hide Shy Layers", "timeline.toggleShy", ""),
                 k("Value Graph", "graph.value", ""),
                 k("Speed Graph", "graph.speed", ""),
@@ -692,6 +813,9 @@ pub fn menus() -> Vec<(&'static str, Vec<Item>)> {
                 Item::command("Tools", "tools", ""),
                 r_args("2D / 3D", "studio.view", json!(["look", "toggle"])),
                 Item::command("3D", "view3d", ""),
+                sep(),
+                // Suppresses every extension look, under any look (§5).
+                Item::command("Reset Look to Powermove", "look.reset", ""),
                 sep(),
                 Item::command("Show/Hide Sidebar", "toggleSidebar", ""),
                 Item::command("Show/Hide Inspector", "toggleInspector", ""),

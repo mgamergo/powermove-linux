@@ -236,24 +236,23 @@ fn gui_mode_window_binding_places_projects_and_start_session_can_save() {
 }
 
 #[test]
-fn linux_tool_catalog_does_not_advertise_missing_engine_tools() {
+fn linux_catalog_exposes_engine_tools_and_builtin_effects() {
     let tools = pm_mcp::catalog::served_tools();
     for name in [
         "render_frames",
-        "render_effect_lab",
         "probe_media",
         "sample_media_frames",
         "media_contact_sheet",
         "media_waveform",
         "export_video",
         "transcribe_media",
+        "render_effect_lab",
     ] {
         assert!(
-            !tools.iter().any(|tool| tool["name"] == name),
-            "{name} is advertised without a Linux engine"
+            tools.iter().any(|tool| tool["name"] == name),
+            "{name} is missing from the Linux catalog"
         );
     }
-    assert!(tools.iter().any(|tool| tool["name"] == "list_projects"));
 }
 
 #[test]

@@ -121,10 +121,6 @@ fn a_new_user_gets_onboarding_and_no_migration() {
     // Begin is enabled from the first frame, and skips the animation.
     assert_eq!(welcome.default_action(), Some("begin"));
     flow.action("begin");
-    titled(&flow.frame(), "Choose your timeline");
-    flow.action("choose:tracks");
-    assert_eq!(flow.frame().chosen.as_deref(), Some("tracks"));
-    flow.action("continue");
     // The Powermove account, before the agents: an email first, Continue
     // waiting for one that could be an address, and Not now.
     let account = flow.frame();
@@ -148,11 +144,13 @@ fn a_new_user_gets_onboarding_and_no_migration() {
     flow.action("back");
     titled(&flow.frame(), "Create your account");
     flow.action("back");
-    titled(&flow.frame(), "Choose your timeline");
-    flow.action("continue");
+    titled(&flow.frame(), "Welcome to Powermove");
+    flow.action("begin");
     flow.action("not_now");
     flow.action("choose:claude");
     flow.action("continue");
+    titled(&flow.frame(), "Made for how you work");
+    flow.action("skip");
     titled(&flow.frame(), "Speech to text");
     flow.action("continue");
     titled(&flow.frame(), "You’re all set");
@@ -160,7 +158,7 @@ fn a_new_user_gets_onboarding_and_no_migration() {
     let [Effect::Enter(Some(choices))] = &effects[..] else {
         panic!("{effects:?}");
     };
-    assert_eq!(choices["timelineMode"], "tracks");
+    assert_eq!(choices["timelineMode"], "layers");
     assert_eq!(choices["agent"]["provider"], "claude");
     assert_eq!(choices["workspaceImport"], serde_json::Value::Null);
     // Nothing is saved until the end: a closed window runs onboarding again.
@@ -184,6 +182,7 @@ fn once_the_app_has_opened_no_first_run_window_shows_again() {
         "not_now",
         "choose:claude",
         "continue",
+        "skip",
         "continue",
         "continue",
     ] {
@@ -217,7 +216,7 @@ fn bringing_a_workspace_records_the_opt_in_and_back_reaches_welcome() {
     flow.action("begin");
     flow.action("back");
     titled(&flow.frame(), "Welcome to Powermove");
-    for action in ["begin", "continue", "not_now", "continue"] {
+    for action in ["begin", "continue", "not_now", "continue", "skip"] {
         flow.action(action);
     }
     titled(&flow.frame(), "Speech to text");
@@ -268,12 +267,12 @@ fn an_existing_user_gets_the_copy_then_the_intro_and_every_step_then_home() {
     assert!(welcome.animate);
     titled(&welcome, "Welcome to Powermove");
     flow.action("begin");
-    titled(&flow.frame(), "Choose your timeline");
-    flow.action("continue");
     titled(&flow.frame(), "Create your account");
     flow.action("not_now");
     titled(&flow.frame(), "Choose your agent");
     flow.action("continue");
+    titled(&flow.frame(), "Made for how you work");
+    flow.action("skip");
     titled(&flow.frame(), "Speech to text");
     flow.action("continue");
     titled(&flow.frame(), "You’re all set");
@@ -297,7 +296,7 @@ fn a_quit_in_the_steps_after_the_copy_brings_them_back_until_they_finish() {
     assert!(start(&mut flow).is_empty());
     titled(&flow.frame(), "Welcome to Powermove");
     flow.action("begin");
-    titled(&flow.frame(), "Choose your timeline");
+    titled(&flow.frame(), "Create your account");
     // Quit here. The copy is done and the original app's marker came
     // across; the next launch still leads to the steps.
     drop(flow);
@@ -312,6 +311,7 @@ fn a_quit_in_the_steps_after_the_copy_brings_them_back_until_they_finish() {
     flow.action("continue");
     flow.action("not_now");
     flow.action("continue");
+    flow.action("skip");
     flow.action("continue");
     let effects = flow.action("continue");
     let [Effect::Enter(Some(choices))] = &effects[..] else {
@@ -848,6 +848,7 @@ fn a_failed_library_stays_on_a_gate_and_retries_with_the_same_choices() {
     flow.action("not_now");
     flow.action("choose:claude");
     flow.action("continue");
+    flow.action("skip");
     flow.action("continue");
     let effects = flow.action("continue");
     let [Effect::Enter(Some(chosen))] = &effects[..] else {
@@ -1373,13 +1374,12 @@ fn each_review_frame_shows_on_its_own_and_its_buttons_do_nothing() {
     assert_eq!(frame.default_action(), Some("open_native"));
 }
 
-/// A flow on the account step (Welcome, then the timeline's Continue).
+/// A flow on the account step (the Welcome's Begin).
 fn on_account() -> (tempfile::TempDir, Flow) {
     let (temp, home) = home();
     let mut flow = Flow::new(plan(&home));
     assert!(start(&mut flow).is_empty());
     flow.action("begin");
-    flow.action("continue");
     titled(&flow.frame(), "Create your account");
     (temp, flow)
 }
@@ -1616,15 +1616,17 @@ fn change_and_escape_go_back_to_the_email_as_typed() {
     titled(&flow.frame(), "Create your account");
     // From the email, Back leaves the step.
     flow.action("back");
-    titled(&flow.frame(), "Choose your timeline");
+    titled(&flow.frame(), "Welcome to Powermove");
 }
 #[test]
 fn chosen_speech_models_download_in_the_order_asked() {
     let (_temp, mut flow) = on_account();
     flow.action("not_now");
     flow.action("continue");
+    flow.action("skip");
     titled(&flow.frame(), "Speech to text");
-    let ids: Vec<String> = flow.frame().choices.iter().map(|c| c.id.clone()).collect();
+    // The models, after Powermove Cloud's row (Free: Local is chosen).
+    let ids: Vec<String> = flow.frame().choices.iter().skip(1).map(|c| c.id.clone()).collect();
     flow.action(&format!("pill:{}", ids[6]));
     flow.action(&format!("pill:{}", ids[0]));
     flow.action(&format!("pill:{}", ids[2]));
@@ -1642,12 +1644,17 @@ fn chosen_speech_models_download_in_the_order_asked() {
         .map(|c| c.id.clone())
         .collect();
     assert_eq!(queued, [ids[0].clone(), ids[6].clone()]);
+    // Cloud, then Local again: the pick is kept and saved.
+    flow.action("segment:cloud");
+    assert_eq!(flow.frame().segments.unwrap().chosen, "cloud");
+    flow.action("segment:local");
     flow.action("continue");
     let effects = flow.action("continue");
     let [Effect::Enter(Some(choices))] = &effects[..] else {
         panic!("{effects:?}");
     };
     assert_eq!(choices["speechModels"], json!([ids[6], ids[0]]));
+    assert_eq!(choices["speechSource"], "local");
 }
 /// Aero runs on the Powermove account: its Connect on the agent step goes
 /// back to the account step's sign-in, never to a ChatGPT sign-in.
@@ -1854,7 +1861,7 @@ fn back_from_the_browser_cancels_google() {
         titled(&flow.frame(), "Create your account");
         // Back again leaves the step, as ever.
         flow.action("back");
-        titled(&flow.frame(), "Choose your timeline");
+        titled(&flow.frame(), "Welcome to Powermove");
     }
     let (_temp, mut flow) = on_account();
     flow.action("google");
@@ -1872,7 +1879,7 @@ fn on_the_last_step() -> (tempfile::TempDir, Flow) {
     let (temp, home) = home();
     let mut flow = Flow::new(plan(&home));
     start(&mut flow);
-    for id in ["begin", "continue", "not_now", "continue"] {
+    for id in ["begin", "continue", "not_now", "continue", "skip"] {
         flow.action(id);
     }
     titled(&flow.frame(), "Speech to text");
@@ -2102,4 +2109,354 @@ fn the_invitations_take_tab_and_space_and_return_stays_open_powermove() {
             "continue"
         ]
     );
+}
+/// Onboarding looks for models other apps keep under the plan's own home
+/// (never this process's real one), on a worker, and the speech step offers
+/// a copy Hex has. A sparse file of the right size stands in for the model:
+/// the offer needs its name and size; the store checks its bytes later.
+#[test]
+fn onboarding_finds_a_model_hex_keeps_under_its_home() {
+    let (_temp, home) = home();
+    let plan = plan(&home);
+    assert!(plan.onboard);
+    let catalog = pm_transcribe::store::catalog();
+    let parakeet = &catalog[0].files[0];
+    let folder = home.join("Library/Application Support/hex/models");
+    fs::create_dir_all(&folder).unwrap();
+    let file = fs::File::create(folder.join(&parakeet.name)).unwrap();
+    file.set_len(parakeet.size).unwrap();
+    let flow = Flow::new(plan);
+    let started = Instant::now();
+    while flow.choices.found.get().is_none() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "never finished"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        flow.choices.found.get().unwrap(),
+        &std::collections::BTreeMap::from([(catalog[0].id.clone(), "Hex")])
+    );
+    let none = Default::default();
+    let frame = step_frame(Onboard::Transcription, &flow.choices, &none, None, None);
+    assert_eq!(frame.choices[1].pill.as_deref(), Some("Use Hex’s Copy"));
+}
+
+/// "Your interface": the intro, what they make, how much they have edited,
+/// the editors picked, their strengths and words, a model, Send; the plan
+/// shows; Skip and Back pass a section never shown; the sent mash, every
+/// answer with it, is kept for the editor that opens next.
+#[test]
+fn the_editor_mash_is_picked_edited_and_sent_with_the_choices() {
+    let (_temp, mut flow) = on_account();
+    flow.action("not_now");
+    flow.action("choose:claude");
+    flow.action("continue");
+    let frame = flow.frame();
+    titled(&frame, "Made for how you work");
+    assert!(frame.section, "the section's own field and accent");
+    assert_eq!(frame.preview.as_deref(), Some("agent-closeup"));
+    flow.action("continue");
+    let frame = flow.frame();
+    titled(&frame, "What will you make?");
+    assert_eq!(frame.default_action(), None, "Continue waits for a pick");
+    flow.action("continue");
+    titled(&flow.frame(), "What will you make?");
+    flow.action("choose:youtube");
+    flow.action("choose:short-form");
+    flow.action("continue");
+    let frame = flow.frame();
+    titled(&frame, "How much have you edited?");
+    assert!(!frame.multi);
+    flow.action("choose:pro");
+    assert_eq!(flow.frame().chosen.as_deref(), Some("pro"));
+    flow.action("continue");
+    // Editing for a living: how they want to work, before their editor.
+    titled(&flow.frame(), "How do you want to work?");
+    assert_eq!(flow.frame().default_action(), None, "Continue waits for an answer");
+    flow.action("back");
+    titled(&flow.frame(), "How much have you edited?");
+    flow.action("continue");
+    flow.action("choose:both");
+    flow.action("continue");
+    let frame = flow.frame();
+    titled(&frame, "Switching from?");
+    assert!(!frame.multi && frame.chosen.is_none(), "one editor");
+    assert_eq!(frame.default_action(), None, "Continue waits for an editor");
+    flow.action("continue");
+    titled(&flow.frame(), "Switching from?");
+    flow.action("choose:capcut");
+    flow.action("choose:davinci-resolve");
+    let frame = flow.frame();
+    assert_eq!(frame.chosen.as_deref(), Some("davinci-resolve"), "the last pick replaces");
+    assert_eq!(frame.preview.as_deref(), Some("stack:davinci-resolve"));
+    flow.action("continue");
+    let frame = flow.frame();
+    titled(&frame, "What do you love about it?");
+    assert_eq!(frame.chips.len(), 1, "its strengths");
+    // The agent chosen on the step before picks the model.
+    let request = frame.request.clone().expect("the Agent panel's composer");
+    assert_eq!(request.model, "Opus 5.5");
+    assert_eq!(request.effort.as_deref(), Some("High"));
+    assert_eq!(request.efforts.len(), 5, "Claude's five levels");
+    assert!(request.text.starts_with("I make "), "the composer holds the prompt");
+    assert!(request.sent.is_none());
+    // Claude isn't signed in: the primary connects it first, and Send
+    // (the composer's square) sends nothing yet.
+    assert_eq!(frame.default_action(), Some("pill:claude:claude-opus-5-5"));
+    assert!(!request.can_send);
+    flow.action("send");
+    assert!(flow.frame().request.unwrap().sent.is_none(), "no send before a sign-in");
+    let effects = flow.action("pill:claude:claude-opus-5-5");
+    assert!(
+        matches!(effects[..], [Effect::Connect(pm_agents::Provider::Claude)]),
+        "{effects:?}"
+    );
+    flow.message(Message::Account(
+        pm_agents::Provider::Claude,
+        Some("Connected · ana@example.com".into()),
+    ));
+    flow.action("choose:claude:claude-sonnet-5-5");
+    flow.action("effort:max");
+    assert_eq!(flow.frame().request.unwrap().effort.as_deref(), Some("Max"));
+    // A chip names that strength in the prompt.
+    flow.action("chip:davinci-resolve:0");
+    assert!(flow.frame().request.unwrap().text.contains("DaVinci Resolve (page bar)"));
+    flow.action("field:request:Resolve’s page bar. I live on P, S, R, T.");
+    let frame = flow.frame();
+    assert_eq!(frame.request.as_ref().unwrap().model, "Sonnet 5.5");
+    assert!(frame.request.as_ref().unwrap().can_send);
+    assert_eq!(frame.default_action(), Some("send"), "a prompt to send: Send");
+    // Send: the plan shows beside the check, Continue Setup moves on.
+    flow.action("send");
+    let frame = flow.frame();
+    titled(&frame, "Your agent is on it");
+    assert!(frame.request.as_ref().unwrap().sent.as_ref().unwrap().check);
+    let tasks = frame.tasks.clone().expect("the plan");
+    assert!(tasks.title.starts_with("Sonnet 5.5’s plan"));
+    assert!(tasks.items.iter().any(|(t, _)| t == "Page bar, from DaVinci Resolve"));
+    assert!(!tasks.items.iter().any(|(t, _)| t.contains("After Effects")));
+    assert!(tasks.items.iter().any(|(t, _)| t == "9:16 and 16:9 canvas presets"));
+    assert_eq!(frame.default_action(), Some("continue"));
+    assert!(
+        frame.agent.is_none(),
+        "no corner button on the request itself"
+    );
+    flow.action("continue");
+    let frame = flow.frame();
+    titled(&frame, "Speech to text");
+    assert!(!frame.section, "past the section: the orange field again");
+    assert!(frame.agent.is_some(), "the agent's corner button");
+    flow.action("continue");
+    let frame = flow.frame();
+    assert!(frame.agent.is_some(), "on the last step too");
+    // The corner button goes back to the progress; Continue Setup returns
+    // to the step it was pressed on.
+    flow.action("agent");
+    titled(&flow.frame(), "Your agent is on it");
+    flow.action("continue");
+    assert!(flow.frame().choices.iter().any(|c| c.id == "discord"));
+    // Back keeps the edit; Edit Request takes the send back.
+    flow.action("back");
+    flow.action("back");
+    flow.action("edit");
+    let frame = flow.frame();
+    titled(&frame, "What do you love about it?");
+    assert_eq!(
+        frame.request.unwrap().text,
+        "Resolve’s page bar. I live on P, S, R, T."
+    );
+    flow.action("send");
+    flow.action("continue");
+    flow.action("continue");
+    let effects = flow.action("continue");
+    let [Effect::Enter(Some(choices))] = &effects[..] else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(
+        choices["interfaceMash"],
+        json!({
+            "editors": ["davinci-resolve"],
+            "purposes": ["youtube", "short-form"],
+            "level": "pro",
+            "control": "both",
+            "strengths": ["davinci-resolve:0"],
+            "provider": "claude",
+            "model": "claude-sonnet-5-5",
+            "effort": "max",
+            "prompt": "Resolve’s page bar. I live on P, S, R, T.",
+        })
+    );
+}
+#[test]
+fn a_skipped_mash_is_not_sent_and_back_passes_it() {
+    let (_temp, mut flow) = on_account();
+    flow.action("not_now");
+    flow.action("continue");
+    titled(&flow.frame(), "Made for how you work");
+    flow.action("skip");
+    titled(&flow.frame(), "Speech to text");
+    flow.action("back");
+    titled(&flow.frame(), "Made for how you work");
+    flow.action("continue");
+    flow.action("choose:film");
+    flow.action("continue");
+    flow.action("choose:regular");
+    flow.action("continue");
+    flow.action("choose:control");
+    flow.action("continue");
+    flow.action("choose:capcut");
+    flow.action("continue");
+    titled(&flow.frame(), "What do you love about it?");
+    flow.action("skip");
+    titled(&flow.frame(), "Speech to text");
+    flow.action("back");
+    titled(&flow.frame(), "What do you love about it?");
+    flow.action("skip");
+    flow.action("continue");
+    let effects = flow.action("continue");
+    let [Effect::Enter(Some(choices))] = &effects[..] else {
+        panic!("{effects:?}");
+    };
+    assert!(choices.get("interfaceMash").is_none());
+}
+
+/// New to editing: no "Switching from?", the composer alone, and Back
+/// passes the step it never showed.
+#[test]
+fn new_to_editing_skips_switching_from() {
+    let (_temp, mut flow) = on_account();
+    flow.action("not_now");
+    flow.action("continue");
+    flow.action("continue");
+    flow.action("choose:short-form");
+    flow.action("continue");
+    flow.action("choose:new");
+    flow.action("continue");
+    let frame = flow.frame();
+    titled(&frame, "Any finishing touches?");
+    assert!(frame.chips.is_empty());
+    flow.action("back");
+    titled(&flow.frame(), "How much have you edited?");
+}
+
+/// Review pictures of onboarding steps on the stage, as the window draws
+/// them: `PM_ONBOARD_SHOTS=<folder> cargo test -p pm-native-app
+/// capture_onboarding_steps -- --ignored`.
+#[test]
+#[ignore = "writes review captures"]
+fn capture_onboarding_steps() {
+    use gpui::{AppContext, HeadlessAppContext, px, size};
+    use pm_design::{Accessibility, Scheme, Tokens};
+    let Some(dir) = std::env::var_os("PM_ONBOARD_SHOTS") else {
+        return;
+    };
+    fs::create_dir_all(&dir).unwrap();
+    let mut accounts = std::collections::BTreeMap::new();
+    accounts.insert(
+        "claude".to_owned(),
+        "Connected · ana@example.com".to_owned(),
+    );
+    for (name, frame) in onboarding_review_frames(&accounts) {
+        // The sent request's editor, a few seconds into generating.
+        let clock = if name.contains("sent") || name.contains("on-it") { 3.2 } else { 1. };
+        objc2::rc::autoreleasepool(|_| {
+            let tokens = Tokens::new(Scheme::Dark, Accessibility::default());
+            let m = tokens.metrics;
+            let mut cx = HeadlessAppContext::with_platform(
+                Arc::new(
+                    gpui_parley::ParleyTextSystem::new(gpui_parley::SystemFonts::Load)
+                        .with_automatic_optical_sizing(),
+                ),
+                Arc::new(()),
+                || {
+                    Some(Box::new(
+                        gpui_apple::metal_renderer::MetalHeadlessRenderer::new(),
+                    ))
+                },
+            );
+            let window = cx
+                .open_window(size(px(m.welcome_width), px(m.welcome_height)), |_, cx| {
+                    cx.new(|cx| {
+                        let mut view = pm_shell::welcome_view::WelcomeView::new(
+                            tokens.clone(),
+                            frame,
+                            Rc::new(|_, _| {}),
+                            cx,
+                        );
+                        view.stage = true;
+                        view.clock = Some(clock);
+                        view
+                    })
+                })
+                .unwrap();
+            let mut image = None;
+            for _ in 0..3 {
+                cx.update_window(window.into(), |_, window, _| window.refresh())
+                    .unwrap();
+                cx.run_until_parked();
+                image = cx.capture_screenshot(window.into()).ok();
+            }
+            image
+                .unwrap()
+                .save(std::path::Path::new(&dir).join(format!("{name}.png")))
+                .unwrap();
+        });
+    }
+}
+
+fn onboarding_review_frames(
+    accounts: &std::collections::BTreeMap<String, String>,
+) -> Vec<(String, Frame)> {
+    use pm_services::surface_backing::onboarding::Step as Onboard;
+    let with = |mash: &crate::first_run_mash::Mash| {
+        let mut c = Choices {
+            agent: "claude".into(),
+            agent_picked: true,
+            ..Choices::default()
+        };
+        c.mash = mash.clone();
+        c
+    };
+    let mut m = crate::first_run_mash::Mash::default();
+    let choices = with(&m);
+    m.toggle_purpose("youtube");
+    m.toggle_purpose("short-form");
+    let purposes = with(&m);
+    m.set_level("pro");
+    let level = with(&m);
+    m.pick("davinci-resolve");
+    let resolve = with(&m);
+    let mut f = m.clone();
+    f.pick("final-cut-pro");
+    let fcp = with(&f);
+    m.toggle_chip("davinci-resolve:0");
+    let chips = with(&m);
+    m.model = Some("claude:claude-sonnet-5-5".into());
+    m.edited = Some(format!("{}. I live on P, S, R, T.", m.words()));
+    let sonnet = with(&m);
+    m.sent = true;
+    let sent = with(&m);
+    [
+        ("01-agent", Onboard::Agent, &choices),
+        ("02-your-interface", Onboard::InterfaceIntro, &choices),
+        ("03-what-will-you-make", Onboard::Purpose, &purposes),
+        ("04-how-much-edited", Onboard::Expertise, &level),
+        ("05a-switch-from-none", Onboard::SwitchFrom, &level),
+        ("05b-switch-from-resolve", Onboard::SwitchFrom, &resolve),
+        ("05c-switch-from-fcp", Onboard::SwitchFrom, &fcp),
+        ("06a-love-empty", Onboard::Mashup, &resolve),
+        ("06b-love-chips", Onboard::Mashup, &chips),
+        ("06c-love-typed-sonnet", Onboard::Mashup, &sonnet),
+        ("07-agent-on-it", Onboard::Mashup, &sent),
+        ("08-speech-agent-button", Onboard::Transcription, &sent),
+    ]
+    .into_iter()
+    .map(|(name, step, choices)| {
+        let mut frame = step_frame(step, choices, accounts, Some("ana@example.com"), None);
+        frame.agent = crate::first_run_mash::agent_button(&choices.mash, step);
+        (name.to_owned(), frame)
+    })
+    .collect()
 }

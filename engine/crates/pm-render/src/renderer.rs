@@ -312,12 +312,9 @@ fn build_options(
         read_ahead: request.read_ahead && !request.export,
         keep_empty_groups: request.depth_id,
         compat_probe_only: false,
-        focus_group: (!request.export)
-            .then(|| request.focus_group.clone())
-            .flatten(),
-        point_edit_layer: (!request.export && request.viewer)
-            .then(|| request.point_edit_layer.clone())
-            .flatten(),
+        focus_group: (!request.export).then(|| request.focus_group.clone()).flatten(),
+        point_edit_layer: (!request.export && request.viewer).then(|| request.point_edit_layer.clone()).flatten(),
+        export: request.export,
     }
 }
 
@@ -503,6 +500,10 @@ pub struct Renderer {
     /// ([`Renderer::set_draw_reuse`], `crate::reuse`).
     reuse: crate::reuse::DrawReuse,
     reuse_enabled: bool,
+    /// Export-scoped reuse (draw reuse, GPU frame prefix, and group cache),
+    /// isolated from preview state via [`Renderer::begin_export_reuse`] /
+    /// [`Renderer::end_export_reuse`].
+    export_reuse: bool,
     /// See [`Renderer::set_isolate_layers`].
     isolate_layers: bool,
     /// See [`Renderer::set_early_target_release`].
@@ -589,6 +590,7 @@ impl Renderer {
             compat: None,
             reuse: crate::reuse::DrawReuse::new(),
             reuse_enabled: false,
+            export_reuse: false,
             isolate_layers: false,
             early_target_release: true,
             #[cfg(test)]
@@ -621,6 +623,25 @@ impl Renderer {
     /// (they are validated by revision when it is on again).
     pub fn set_draw_reuse(&mut self, enabled: bool) {
         self.reuse_enabled = enabled;
+    }
+
+    /// Enables export-scoped reuse (draw reuse, GPU frame prefix, and offscreen
+    /// group cache) isolated from any prior preview/viewer caches. Clears all
+    /// reuse caches immediately so preview state can never taint an export.
+    pub fn begin_export_reuse(&mut self) {
+        self.reuse.clear();
+        self.prefix.clear(&mut self.pool);
+        self.groups.clear();
+        self.export_reuse = true;
+    }
+
+    /// Disables export-scoped reuse and releases all retained GPU prefix and
+    /// group targets back to the pool.
+    pub fn end_export_reuse(&mut self) {
+        self.export_reuse = false;
+        self.reuse.clear();
+        self.prefix.clear(&mut self.pool);
+        self.groups.clear();
     }
 
     /// Whether a draw list's missing coverage scenes render together
@@ -2570,6 +2591,11 @@ impl Renderer {
         // Channels found in this document are kept across its frames while
         // it is unchanged (`pm_eval` `channel_memo`).
         self.open_channel_memo(document);
+        let allow_reuse = if request.export {
+            self.export_reuse
+        } else {
+            self.reuse_enabled
+        };
         let (mut plan, build) = plan::build_reusing(
             &mut self.evaluator,
             &comp,
@@ -2595,20 +2621,21 @@ impl Renderer {
                 )
             },
             self.compat.as_deref(),
-            (self.reuse_enabled && !request.export).then_some(&mut self.reuse),
+            allow_reuse.then_some(&mut self.reuse),
         );
         self.evaluator.close_channel_memo();
         if !request.background {
             plan.background = Background::Transparent;
         }
         let quads = LayerQuad::of_plan(&plan);
-        // The viewer can preserve an accumulator underneath an adjustment.
-        // Depth/id and sliced or exported frames require every draw.
-        let prefix = self.reuse_enabled
+        // Preserve an unchanged GPU accumulator prefix underneath animated
+        // layers (viewer gestures and export-scoped frames; depth/id, sliced,
+        // and banded export regions draw every layer directly).
+        let prefix = allow_reuse
             && depth_id.is_none()
             && !request.depth_id
-            && !request.export
-            && self.effects.slices.is_none();
+            && self.effects.slices.is_none()
+            && !(request.export && request.region.is_some());
         let mut failures = build.failures;
         let svg_layers = build.svg_layers;
         let mut planned_unsupported = build.unsupported;
@@ -2694,6 +2721,7 @@ impl Renderer {
             view: plan.view,
             sampling: request.sampling,
             final_output: request.output_kind == crate::OutputKind::Final,
+            export: request.export,
         });
         if let Some(key) = &prefix_key {
             self.groups.begin(key, self.prefix.bytes());
@@ -2818,7 +2846,7 @@ impl Renderer {
             let held = exec.effects.watchdog.take_held();
             // A frame that gave way never reaches the caller's target.
             let abandoned = exec.effects.slices.as_ref().is_some_and(|s| s.stopped());
-            let complete = !exec.media.still_pending
+            let complete = !exec.media.media_pending
                 && exec.unsupported.is_empty()
                 && exec.fallback_pending.is_empty()
                 && exec.effects.fallback.pending.is_empty()
@@ -2917,7 +2945,7 @@ impl Renderer {
             && !held
             && pending.is_empty()
             && unsupported.is_empty()
-            && !self.media.still_pending
+            && !self.media.media_pending
             && self.effects.fallback.fatal.is_none();
         self.shaders.output.submitted(&self.queue, complete);
         self.binds.end_frame();
@@ -2930,7 +2958,7 @@ impl Renderer {
                 && pending.is_empty()
                 && !abandoned
                 && !held
-                && !self.media.still_pending
+                && !self.media.media_pending
                 && self.effects.fallback.fatal.is_none()
             {
                 self.groups.finish();
@@ -2994,7 +3022,7 @@ impl Renderer {
                 pending.iter().map(|r| (**r).clone()).collect(),
             ));
         }
-        if self.media.still_pending {
+        if self.media.media_pending {
             return Err(RenderError::MediaPending);
         }
         Ok(Rendered {
@@ -3100,6 +3128,9 @@ impl Renderer {
     /// frame, and on [`Self::trim`]).
     pub fn release_frame_reuse(&mut self) {
         self.frame_reuse = FrameReuse::default();
+        if self.export_reuse {
+            self.end_export_reuse();
+        }
     }
 
     /// Reads the depth and id surface back (r depth, g/b id − 1, a coverage).

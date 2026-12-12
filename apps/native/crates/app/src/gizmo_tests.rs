@@ -53,6 +53,10 @@ struct Recorder {
     svg_drop_point: Cell<Option<[f64; 2]>>,
     /// Where each outline was placed over the viewer.
     placements: RefCell<Vec<Option<crate::gizmo_layer::Placement>>>,
+    /// What each outline shows (`Host::depicts`).
+    depicts: RefCell<Vec<crate::gizmo_layer::Depicts>>,
+    /// The viewer's outline lock, fed as the app's viewer feeds it.
+    lock: crate::gizmo_layer::Lock,
     /// Focused group changes requested by double-clicking a group or empty canvas.
     focused_groups: RefCell<Vec<Option<String>>>,
 }
@@ -177,11 +181,32 @@ impl Host for Recording {
         at: Option<crate::gizmo_layer::Placement>,
         _: &mut App,
     ) {
+        self.0.lock.draw(crate::gizmo_layer::Drawing {
+            depicts: self
+                .0
+                .depicts
+                .borrow()
+                .last()
+                .copied()
+                .filter(|_| at.is_some())
+                .unwrap_or(crate::gizmo_layer::Depicts::Now),
+            lines: lines.clone(),
+            marks: vec![],
+            at,
+            scale: 2.,
+            since: std::time::Instant::now(),
+        });
         *self.0.lines.borrow_mut() = lines;
         self.0.placements.borrow_mut().push(at);
     }
+    fn outline_lock(&self, _: &App) -> Option<crate::gizmo_layer::Lock> {
+        Some(self.0.lock.clone())
+    }
     fn marks(&self, marks: Vec<crate::gizmo_layer::Mark>, _: &mut App) {
         *self.0.marks.borrow_mut() = marks;
+    }
+    fn depicts(&self, depicts: crate::gizmo_layer::Depicts, _: &mut App) {
+        self.0.depicts.borrow_mut().push(depicts);
     }
     fn navigate(&self, change: Navigate, _: &mut App) {
         self.0.navigation.borrow_mut().push(change);
@@ -294,6 +319,48 @@ fn a_corner_resizes_a_shape_instead_of_scaling_it(cx: &mut TestAppContext) {
     );
     s.undo(cx);
     assert_eq!(s.pose().corners, before.corners);
+}
+/// The owner's case: a picture whose top sits on the frame's top edge; its
+/// bottom handles are dragged to just short of the frame's bottom edge.
+#[gpui::test]
+fn a_bottom_handle_lands_the_bottom_edge_on_the_frame(cx: &mut TestAppContext) {
+    // The 100 × 100 picture at the top of the 640 × 360 frame.
+    let top = project().replace(r#""position.y":{"v":150"#, r#""position.y":{"v":50"#);
+    for (handle, by) in [(5, [0., 257.]), (4, [257., 257.]), (6, [-257., 257.])] {
+        let mut s = stage_on(cx, &top);
+        let before = s.pose();
+        assert_eq!(before.corners[0][1], 0.);
+        let from = s.point_of(before.handle(handle));
+        s.drag(cx, from, point(px(by[0]), px(by[1])), Modifiers::none());
+        let after = s.pose();
+        // The top stays and the bottom sticks to the frame's bottom edge;
+        // the picture keeps its aspect.
+        assert!(after.corners[0][1].abs() < 1e-6, "{handle}: {:?}", after.corners);
+        assert!((after.corners[2][1] - 360.).abs() < 1e-6, "{handle}: {:?}", after.corners);
+        let width = after.corners[1][0] - after.corners[0][0];
+        assert!((width - 360.).abs() < 1e-6, "{handle}: {:?}", after.corners);
+        s.undo(cx);
+        assert_eq!(s.pose().corners, before.corners);
+    }
+}
+/// A side handle snaps its edge to the frame's centre line or edge; Command
+/// drags freely.
+#[gpui::test]
+fn a_side_handle_snaps_its_edge_and_command_lets_it_go(cx: &mut TestAppContext) {
+    let solid = project_of("solid");
+    let mut s = stage_on(cx, &solid);
+    let before = s.pose();
+    // The right edge (300) to just short of the frame's centre (320).
+    let from = s.point_of(before.handle(3));
+    s.drag(cx, from, point(px(17.), px(0.)), Modifiers::none());
+    let after = s.pose();
+    assert!((after.corners[1][0] - 320.).abs() < 1e-6, "{:?}", after.corners);
+    assert_eq!(after.corners[0][0], before.corners[0][0]);
+    assert_eq!(after.corners[2][1], before.corners[2][1], "no aspect kept");
+    s.undo(cx);
+    let from = s.point_of(before.handle(3));
+    s.drag(cx, from, point(px(17.), px(0.)), Modifiers::command());
+    assert!((s.pose().corners[1][0] - 317.).abs() < 1e-6);
 }
 /// Two side-by-side squares for picking.
 fn pair() -> String {
@@ -412,25 +479,99 @@ fn the_engine_receives_a_box_and_handles_for_the_selection(cx: &mut TestAppConte
     let lines = s.recorder.lines.borrow();
     assert!(lines.len() >= 4, "{} lines", lines.len());
     assert!(lines.iter().all(|l| l.ends.iter().all(|v| v.is_finite())));
-    // viewer-chrome.md: eight accent-filled handles keylined dark, a round
-    // knob on the dark with an accent ring, the anchor's rings, and the
-    // box's dark keyline drawn under its accent line.
+    // viewer-chrome.md: the box as four
+    // device-pixel near-white hairlines (its lines only clear geometry),
+    // eight small pure-white handles that turn with the box, a hairline grey
+    // edge and a dropped shadow, no knob, a tiny white anchor; no colour.
     let marks = s.recorder.marks.borrow();
     let t = tokens();
-    let accent = {
-        let c = t.colors.accent;
-        [((c >> 16) & 255) as f32 / 255., ((c >> 8) & 255) as f32 / 255., (c & 255) as f32 / 255., 1.]
-    };
-    let squares: Vec<_> = marks.iter().filter(|m| m.shape == Shape::Square).collect();
-    assert_eq!(squares.len(), 8);
-    assert!(squares.iter().all(|m| m.fill == Some(accent) && m.stroke.is_some() && !m.under));
-    assert!(squares.iter().all(|m| m.size == t.metrics.gizmo_handle));
+    assert!(
+        lines.iter().all(|l| l.color[3] == 0.),
+        "the box draws as marks"
+    );
+    let handles: Vec<_> = marks
+        .iter()
+        .filter(|m| matches!(m.shape, Shape::Turned(..)))
+        .collect();
+    assert_eq!(handles.len(), 8);
+    assert!(
+        handles
+            .iter()
+            .all(|m| m.fill == Some([1., 1., 1., 1.]) && m.width == 0. && !m.under)
+    );
+    assert!(handles.iter().all(|m| m.size == t.metrics.transform_handle));
+    assert!(
+        handles
+            .iter()
+            .all(|m| m.halo.is_some_and(|h| h.offset > 0.)),
+        "a drop shadow"
+    );
+    let hairlines: Vec<_> = marks.iter().filter(|m| m.under).collect();
+    assert_eq!(hairlines.len(), 4, "one hairline per edge");
+    assert!(
+        hairlines
+            .iter()
+            .all(|m| m.width == 0. && m.stroke.is_some_and(|c| c[..3] == [1., 1., 1.]))
+    );
     let circles: Vec<_> = marks.iter().filter(|m| m.shape == Shape::Circle).collect();
-    assert_eq!(circles.len(), 3, "the knob and the anchor's two rings");
-    assert!(circles.iter().any(|m| m.fill.is_some() && m.stroke == Some(accent)), "the knob");
-    let keylines = marks.iter().filter(|m| matches!(m.shape, Shape::To(_))).count();
-    assert_eq!(keylines, 4);
-    assert!(marks.iter().filter(|m| matches!(m.shape, Shape::To(_))).all(|m| m.under));
+    assert_eq!(circles.len(), 1, "the anchor's ring, and no rotation knob");
+    assert_eq!(circles[0].size, t.metrics.transform_anchor);
+    assert!(
+        handles
+            .iter()
+            .all(|m| m.shape == Shape::Turned(0., t.metrics.transform_handle_radius))
+    );
+    let colourful = |c: &[f32; 4]| c[0] != c[1] || c[1] != c[2];
+    assert!(
+        !marks
+            .iter()
+            .any(|m| m.fill.iter().chain(&m.stroke).any(colourful)),
+        "no colour"
+    );
+}
+/// The handle under the pointer grows a little (with a deeper shadow), and
+/// goes back once the pointer leaves it; a press keeps it so for the drag.
+#[gpui::test]
+fn the_handle_under_the_pointer_lights_up(cx: &mut TestAppContext) {
+    use crate::gizmo_layer::Shape;
+    let mut s = stage(cx);
+    let lit = |s: &Stage| {
+        s.recorder
+            .marks
+            .borrow()
+            .iter()
+            .filter(|m| {
+                matches!(m.shape, Shape::Turned(..)) && m.size > tokens().metrics.transform_handle
+            })
+            .count()
+    };
+    assert_eq!(lit(&s), 0);
+    let (center, corner, _) = s.points();
+    let p = s.point_of(corner);
+    s.vcx.simulate_mouse_move(p, None, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(lit(&s), 1, "the bottom-right handle");
+    let p = s.point_of(center);
+    s.vcx.simulate_mouse_move(p, None, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(lit(&s), 0);
+    let from = s.point_of(corner);
+    s.vcx.simulate_mouse_move(from, None, Modifiers::none());
+    s.vcx
+        .simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    s.vcx.simulate_mouse_move(
+        from + point(px(20.), px(20.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+    assert_eq!(lit(&s), 1, "held through the drag");
+    s.vcx.simulate_mouse_up(
+        from + point(px(20.), px(20.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
 }
 #[gpui::test]
 fn dragging_the_body_moves_the_layer_and_undo_restores_it(cx: &mut TestAppContext) {
@@ -445,12 +586,17 @@ fn dragging_the_body_moves_the_layer_and_undo_restores_it(cx: &mut TestAppContex
     s.undo(cx);
     assert_eq!(s.pose().position, before.position);
 }
-/// A move's outline is at the pointer as each move event lands, before the
-/// kernel has published the step and the pose is read back (on a large
-/// project that read trailed the pointer by many frames).
+/// A move's outline follows the pointer as a drag step of its own: drawn as
+/// each move event lands, it goes on screen only with the picture of the
+/// revision the kernel gives that step, never before it (it ran ahead of the
+/// layer it outlines by several frames when it was put on screen at once).
 #[gpui::test]
-fn a_moves_outline_follows_the_pointer_before_the_kernel_answers(cx: &mut TestAppContext) {
+fn a_moves_outline_waits_for_the_picture_of_its_step(cx: &mut TestAppContext) {
+    use crate::gizmo_layer::Depicts;
     let mut s = stage(cx);
+    let lock = s.recorder.lock.clone();
+    let base = s.rig.kernel.published(PROJECT).unwrap().snapshot.revision;
+    lock.retired(base);
     let (body, ..) = s.points();
     let from = s.point_of([body[0] + 30., body[1] + 30.]);
     let first = |s: &Stage| s.recorder.lines.borrow()[0].ends;
@@ -460,7 +606,7 @@ fn a_moves_outline_follows_the_pointer_before_the_kernel_answers(cx: &mut TestAp
     let to = from + point(px(40.), px(-10.));
     s.vcx
         .simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
-    // No settle: the kernel's step and the read back have not run.
+    // Drawn at the pointer before the kernel answers, as a step...
     let moved = first(&s);
     let comp = |n: f32, side: usize| f64::from(n) * [640., 360.][side];
     assert!(
@@ -471,8 +617,48 @@ fn a_moves_outline_follows_the_pointer_before_the_kernel_answers(cx: &mut TestAp
         (comp(moved[1], 1) - comp(before[1], 1) + 10.).abs() < 0.01,
         "{before:?} -> {moved:?}"
     );
+    assert!(matches!(s.recorder.depicts.borrow().last(), Some(Depicts::Step(_))));
+    // ...that no picture puts on screen before its answer.
+    let shown = lock.shown().len();
+    lock.presented(base + 100);
+    assert_eq!(lock.shown().len(), shown, "never ahead of the picture");
+    let surface = s.surface.clone();
+    settle(cx, move |cx| surface.read_with(cx, |g, _| g.idle()));
+    let published = s.rig.kernel.published(PROJECT).unwrap().snapshot.revision;
+    assert!(published > base);
+    lock.presented(published - 1);
+    assert_eq!(lock.shown().len(), shown, "an earlier picture keeps the earlier box");
+    lock.presented(published);
+    assert_eq!(lock.shown().last(), Some(&Some(published)));
     s.vcx
         .simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    let surface = s.surface.clone();
+    settle(cx, move |cx| surface.read_with(cx, |g, _| g.idle()));
+}
+/// A corner drag's box is read back from the kernel's publication: it shows
+/// that publication's revision, as the picture under it does.
+#[gpui::test]
+fn a_scales_box_shows_the_revision_it_was_read_from(cx: &mut TestAppContext) {
+    let mut s = stage(cx);
+    let (_, corner, _) = s.points();
+    let at = s.point_of(corner);
+    s.vcx
+        .simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+    s.vcx
+        .simulate_mouse_move(at + point(px(30.), px(20.)), MouseButton::Left, Modifiers::none());
+    let surface = s.surface.clone();
+    settle(cx, move |cx| surface.read_with(cx, |g, _| g.idle()));
+    s.refresh(cx);
+    let published = s.rig.kernel.published(PROJECT).unwrap().snapshot.revision;
+    assert_eq!(
+        s.recorder.depicts.borrow().last(),
+        Some(&crate::gizmo_layer::Depicts::Revision(published))
+    );
+    s.vcx.simulate_mouse_up(
+        at + point(px(30.), px(20.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
     let surface = s.surface.clone();
     settle(cx, move |cx| surface.read_with(cx, |g, _| g.idle()));
 }
@@ -799,12 +985,16 @@ fn the_hand_tool_drags_the_view_without_editing(cx: &mut TestAppContext) {
     assert_eq!(s.pose().position, before.position);
 }
 /// The cursor says what a press does (viewer.ts updateStageCursor): move
-/// inside the selection, rotate on its rotate handle and with the Rotate
-/// tool, zoom in with the Zoom tool and zoom out while ⌥ is held.
+/// inside the selection, turn just outside a corner (its arc wrapping that
+/// corner) and with the Rotate tool, zoom in with the Zoom tool and zoom out
+/// while ⌥ is held.
 #[gpui::test]
 fn the_viewer_cursor_says_what_a_press_does(cx: &mut TestAppContext) {
     let mut s = stage(cx);
     let (center, _, rotate) = s.points();
+    let c = s.pose().corners;
+    let mid = [(c[0][0] + c[2][0]) / 2., (c[0][1] + c[2][1]) / 2.];
+    let toward = |p: [f64; 2]| (p[1] - mid[1]).atan2(p[0] - mid[0]).to_degrees();
     let mut at = |s: &mut Stage, comp: [f64; 2], m: Modifiers| {
         let p = s.point_of(comp);
         s.vcx.simulate_mouse_move(p, None, m);
@@ -812,15 +1002,26 @@ fn the_viewer_cursor_says_what_a_press_does(cx: &mut TestAppContext) {
         s.surface.read_with(&s.vcx, |g, _| g.cursor_style())
     };
     assert_eq!(at(&mut s, center, Modifiers::none()), CursorStyle::Move);
-    assert_eq!(at(&mut s, rotate, Modifiers::none()), CursorStyle::Rotate);
-    assert_eq!(
-        at(&mut s, [-15., -15.], Modifiers::none()),
-        CursorStyle::Arrow
+    let top_right = crate::gizmo::rotate_cursor(toward(c[1]));
+    assert!(
+        matches!(top_right, CursorStyle::Custom(_)),
+        "AppKit draws the turn cursor"
     );
+    assert_eq!(at(&mut s, rotate, Modifiers::none()), top_right);
+    // Outside the bottom-left corner the arc wraps that corner instead.
+    let m = tokens().metrics;
+    let out = f64::from(m.hit / 2. + m.rotate_reach / 2.) / 2f64.sqrt();
+    let bottom_left = at(&mut s, [c[3][0] - out, c[3][1] + out], Modifiers::none());
+    assert_eq!(bottom_left, crate::gizmo::rotate_cursor(toward(c[3])));
+    assert_ne!(bottom_left, top_right);
+    // Further out than the turn zone, nothing.
+    let far = f64::from(m.hit + m.rotate_reach) + 4.;
+    let away = [c[0][0] - far, c[0][1] - far];
+    assert_eq!(at(&mut s, away, Modifiers::none()), CursorStyle::Arrow);
     s.recorder.tool.set(Some(Tool::Rotate));
     assert_eq!(
-        at(&mut s, [-15., -15.], Modifiers::none()),
-        CursorStyle::Rotate
+        at(&mut s, away, Modifiers::none()),
+        crate::gizmo::rotate_cursor(-45.)
     );
     s.recorder.tool.set(Some(Tool::Zoom));
     assert_eq!(at(&mut s, center, Modifiers::none()), CursorStyle::ZoomIn);
@@ -844,7 +1045,12 @@ fn viewer_tool_menu_and_shortcuts_keep_hand_zoom_and_rotate_available(cx: &mut T
     for (key, command, tool, cursor) in [
         ("h", "toolHand", Tool::Hand, CursorStyle::OpenHand),
         ("z", "toolZoom", Tool::Zoom, CursorStyle::ZoomIn),
-        ("w", "toolRotate", Tool::Rotate, CursorStyle::Rotate),
+        (
+            "w",
+            "toolRotate",
+            Tool::Rotate,
+            crate::gizmo::rotate_cursor(-45.),
+        ),
     ] {
         let item = tools.iter().find(|item| item.command == command).unwrap();
         assert_eq!(item.chord, key);
@@ -924,6 +1130,38 @@ fn the_zoom_tool_keeps_the_point_under_the_pointer(cx: &mut TestAppContext) {
     assert_eq!(zoom, 2.);
     // 200, 100 from centre now lands 400, 200 out: the view moves back by that.
     assert_eq!(pan, [-200., -100.]);
+}
+/// A trackpad's two-finger drag pans the 2D viewer with the fingers, and keeps
+/// gliding through the momentum after they lift; a mouse wheel still zooms.
+#[gpui::test]
+fn a_two_finger_drag_pans_the_viewer(cx: &mut TestAppContext) {
+    let mut s = stage(cx);
+    let at = s.point_of([300., 100.]);
+    let scroll = |dx: f32, dy: f32, is_momentum: bool| gpui::ScrollWheelEvent {
+        is_momentum,
+        position: at,
+        delta: gpui::ScrollDelta::Pixels(point(px(dx), px(dy))),
+        modifiers: Modifiers::none(),
+        touch_phase: gpui::TouchPhase::Moved,
+    };
+    s.vcx.simulate_event(scroll(12., -5., false));
+    s.vcx.simulate_event(scroll(3., -1., true));
+    s.vcx.simulate_event(gpui::ScrollWheelEvent {
+        is_momentum: false,
+        position: at,
+        delta: gpui::ScrollDelta::Lines(point(0., 1.)),
+        modifiers: Modifiers::none(),
+        touch_phase: gpui::TouchPhase::Moved,
+    });
+    let navigation = s.recorder.navigation.borrow().clone();
+    assert_eq!(
+        navigation[..2],
+        [
+            Navigate::Pan(point(px(12.), px(-5.))),
+            Navigate::Pan(point(px(3.), px(-1.))),
+        ]
+    );
+    assert!(matches!(navigation[2..], [Navigate::Zoom { .. }]), "{navigation:?}");
 }
 /// The app's state and its delegate in the shape that panicked: the owner holds
 /// the surface, updates it during its own update, and the host reads the owner.
@@ -1943,6 +2181,31 @@ fn the_common_box_scales_a_multiple_selection(cx: &mut TestAppContext) {
     let poses = s.surface.read_with(&s.vcx, |g, _| g.poses());
     assert!(poses.iter().all(|p| p.scale == [100., 100.]));
 }
+/// A selection's common box snaps as one layer's does: its right handle
+/// dragged to just short of the frame's right edge lands on it (both layers
+/// scaled by one factor); Command drags freely.
+#[gpui::test]
+fn the_common_box_handle_snaps_its_edge_and_command_lets_it_go(cx: &mut TestAppContext) {
+    for command in [false, true] {
+        let mut s = stage_on(cx, &pair());
+        select_ids(&mut s, cx, &["l0", "l1"]);
+        let surface = s.surface.clone();
+        settle(cx, move |cx| surface.read_with(cx, |g, _| g.poses().len() == 2));
+        let right = |s: &Stage| {
+            s.surface.read_with(&s.vcx, |g, _| {
+                g.poses().iter().flat_map(|p| p.corners).map(|c| c[0]).fold(f64::MIN, f64::max)
+            })
+        };
+        // The box spans 100…500 × 100…200; its right edge goes to 637.
+        assert_eq!(right(&s), 500.);
+        let at = s.point_of([500., 150.]);
+        let modifiers = if command { Modifiers::command() } else { Modifiers::none() };
+        s.drag(cx, at, point(px(137.), px(0.)), modifiers);
+        // Free, the edge goes where the pointer does (sizes round to 1/1000).
+        let (want, within) = if command { (637., 1e-2) } else { (640., 1e-6) };
+        assert!((right(&s) - want).abs() < within, "command {command}: {}", right(&s));
+    }
+}
 
 fn world(kernel: &pm_kernel::KernelHandle, id: &str) -> [f64; 6] {
     let p = kernel.published(PROJECT).unwrap();
@@ -2374,7 +2637,7 @@ fn a_selection_in_a_zero_size_or_far_off_composition_publishes_drawable_overlays
                 "taken as they came, these lines are refused"
             );
         }
-        let guides = crate::viewer2::overlay_lines(true, true);
+        let guides = crate::viewer2::overlay_lines(true, true, &Default::default());
         // Never fails and never panics, whatever the lines hold.
         let _published =
             OverlayGeometry::lossy(guides.iter().copied().chain(lines.iter().copied()));
@@ -4719,6 +4982,8 @@ fn double_clicking_group_in_viewer_focuses_it_and_empty_canvas_exits(cx: &mut Te
 }
 #[path = "drag_latency_viewer_tests.rs"]
 mod drag_latency_metrics;
+#[path = "agent_glow_drag_tests.rs"]
+mod agent_glow_drag;
 
 #[gpui::test]
 fn vector_pen_finish_stays_ready_then_escape_returns_to_move(cx: &mut TestAppContext) {

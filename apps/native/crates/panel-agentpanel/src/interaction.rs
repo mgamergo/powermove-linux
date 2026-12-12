@@ -131,6 +131,10 @@ impl Panel {
             .into_iter()
             .find(|c| c.id == id)
             .ok_or_else(|| Error::UnknownId(id.into()))?;
+        if let (SlashAction::Skill, Some(name)) = (&choice.action, &choice.value) {
+            self.draft_mut(thread)?.set_text(&format!("/{name} "), now)?;
+            return Ok(None);
+        }
         if choice.value.is_none() {
             let prefix = match choice.action {
                 SlashAction::Model => Some("/model "),
@@ -163,9 +167,13 @@ impl Panel {
                 EffectKind::SelectProvider(choice.value.ok_or(Error::Stale)?),
             ))),
             SlashAction::Attach => Ok(Some(self.effect(target, EffectKind::ChooseFiles))),
-            SlashAction::Settings => Ok(Some(self.effect(target, EffectKind::OpenSettings))),
+            SlashAction::Settings => Ok(Some(self.effect(
+                target,
+                EffectKind::OpenSettings(crate::model::SettingsPage::Providers),
+            ))),
             SlashAction::New => Ok(Some(self.effect(target, EffectKind::NewThread))),
             SlashAction::Stop => self.stop(thread).map(Some),
+            SlashAction::Skill => Ok(None),
         }
     }
 }

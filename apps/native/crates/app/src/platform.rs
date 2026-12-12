@@ -116,7 +116,7 @@ pub(crate) fn opens_urls(debug: bool, lane: bool) -> bool {
 /// whether the real handoff is blocked. Keeping this policy beside the
 /// contract makes the macOS and Linux openers byte-for-byte equivalent here.
 pub(crate) fn blocked_url_open(url: &str, debug: bool, lane: bool) -> bool {
-    if opens_urls(debug, lane) {
+    if opens_urls(debug, lane) || std::env::var_os("PM_NATIVE_ALLOW_BROWSER").as_deref() == Some(std::ffi::OsStr::new("1")) {
         return false;
     }
     eprintln!("Powermove (development build) would open: {url}");
@@ -141,14 +141,44 @@ pub(crate) use macos::*;
 
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::media_document;
+
+/// Folder results can only be revealed. Recheck the folder and its direct
+/// children on the file worker in case a link replaced either since listing.
+pub(crate) fn reply_document(
+    path: &Path,
+    folder: bool,
+    parent: Option<&Path>,
+) -> Result<PathBuf, &'static str> {
+    const MOVED: &str = "That file or folder couldn’t be found. It may have moved.";
+    let directory = |p: &Path| {
+        if !p.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            return Err(MOVED);
+        }
+        p.canonicalize().map_err(|_| MOVED)
+    };
+    if folder {
+        return directory(path);
+    }
+    let file = media_document(path)?;
+    if let Some(parent) = parent
+        && (file.parent() != Some(directory(parent)?.as_path())
+            || !path.symlink_metadata().is_ok_and(|m| m.is_file()))
+    {
+        return Err(MOVED);
+    }
+    Ok(file)
+}
 
 #[cfg(target_os = "linux")]
 pub(crate) fn open_url(url: &str) -> bool {
     if blocked_url_open(url, cfg!(debug_assertions), lane_launch()) {
         return true;
     }
+    let normalized = url::Url::parse(url).map(|u| u.to_string()).unwrap_or_else(|_| url.to_owned());
     std::process::Command::new("xdg-open")
-        .arg(url)
+        .arg(normalized)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -354,4 +384,224 @@ pub(crate) fn paths_named_in(
     _folder: Option<&std::path::Path>,
 ) -> async_channel::Receiver<Option<PathBuf>> {
     unavailable_path_answer()
+}
+
+/// Strips a trailing `:line` or `:line:col` suffix from a path string.
+fn strip_line_col_suffix(raw: &str) -> Option<&str> {
+    let (prefix, last) = raw.rsplit_once(':')?;
+    if last.is_empty() || !last.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if let Some((earlier, prev)) = prefix.rsplit_once(':') {
+        if !prev.is_empty() && prev.bytes().all(|b| b.is_ascii_digit()) && !earlier.is_empty() {
+            return Some(earlier);
+        }
+    }
+    (!prefix.is_empty()).then_some(prefix)
+}
+
+/// Resolves a `file://` URL, absolute path, or `~/…` path (with optional
+/// `#L10-L20` fragment or `:line[:col]` suffix) to a filesystem path.
+pub(crate) fn resolve_local_link_path(raw: &str, home: Option<&std::path::Path>) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let candidate = if let Ok(parsed) = url::Url::parse(trimmed) {
+        if parsed.scheme() != "file" {
+            return None;
+        }
+        parsed.to_file_path().ok()?
+    } else {
+        let without_fragment = trimmed.split('#').next().unwrap_or(trimmed);
+        if let Some(rest) = without_fragment.strip_prefix("~/") {
+            home?.join(rest)
+        } else if without_fragment.starts_with('/') && !without_fragment.starts_with("//") {
+            PathBuf::from(without_fragment)
+        } else {
+            return None;
+        }
+    };
+    if candidate.exists() {
+        return Some(candidate);
+    }
+    if let Some(as_str) = candidate.to_str() {
+        if let Some(stripped) = strip_line_col_suffix(as_str) {
+            let trimmed_path = PathBuf::from(stripped);
+            if trimmed_path.exists() {
+                return Some(trimmed_path);
+            }
+        }
+    }
+    Some(candidate)
+}
+
+/// True when `path` is an executable file, script, or macOS bundle/installer
+/// that must never be launched directly from an agent prose link.
+pub(crate) fn is_bundle_or_executable(path: &std::path::Path, metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    if metadata.is_file() && metadata.permissions().mode() & 0o111 != 0 {
+        return true;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    matches!(
+        ext.as_deref(),
+        Some(
+            "app"
+                | "desktop"
+                | "appimage"
+                | "command"
+                | "tool"
+                | "workflow"
+                | "action"
+                | "pkg"
+                | "mpkg"
+                | "dmg"
+                | "scpt"
+                | "applescript"
+                | "osascript"
+                | "prefpane"
+                | "qlgenerator"
+                | "kext"
+                | "plugin"
+                | "bundle"
+                | "xpc"
+                | "framework"
+                | "sh"
+                | "zsh"
+                | "bash"
+                | "csh"
+                | "ksh"
+                | "fish"
+                | "py"
+                | "rb"
+                | "pl"
+                | "jar"
+                | "exe"
+                | "bat"
+                | "cmd"
+                | "msi"
+        )
+    )
+}
+
+/// Safely opens a local file or folder linked from agent prose.
+/// Safe regular documents/media open in their registered viewer (never as an app),
+/// plain directories open in the file manager, and executables/bundles/unknown types are
+/// revealed without executing. Run off the main thread.
+pub fn open_local_link(raw: &str) -> Result<(), &'static str> {
+    if lane_launch() {
+        eprintln!("Powermove (lane build) would open local link: {raw}");
+        if let Some(log) = std::env::var_os("PM_FAKE_URL_LOG") {
+            use std::io::Write;
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log)
+            {
+                let _ = writeln!(file, "{raw}");
+            }
+        }
+        return Ok(());
+    }
+    const MOVED: &str = "That file couldn’t be found. It may have moved.";
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let candidate = resolve_local_link_path(raw, home.as_deref()).ok_or(MOVED)?;
+    let resolved = std::fs::canonicalize(&candidate).map_err(|_| MOVED)?;
+    let metadata = std::fs::symlink_metadata(&resolved).map_err(|_| MOVED)?;
+    if is_bundle_or_executable(&resolved, &metadata) {
+        reveal(&resolved);
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // There is no Launch Services document-only handoff on Linux.
+        // Reveal an unknown type instead of letting a desktop handler run it.
+        let document = resolved.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
+            matches!(ext.to_ascii_lowercase().as_str(),
+                "pmv" | "pdf" | "txt" | "md" | "csv" | "json" | "srt" | "vtt"
+                | "png" | "jpg" | "jpeg" | "gif" | "bmp" | "tiff" | "tif" | "svg"
+                | "webp" | "heic" | "avif" | "exr" | "mp4" | "mov" | "mkv" | "m4v"
+                | "webm" | "avi" | "wav" | "aac" | "flac" | "ogg" | "mp3" | "m4a")
+        });
+        if metadata.is_dir() || (metadata.is_file() && document) {
+            let uri = url::Url::from_file_path(&resolved).map_err(|_| MOVED)?;
+            if std::process::Command::new("xdg-open")
+                .arg(uri.as_str())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+            {
+                return Ok(());
+            }
+        }
+        reveal(&resolved);
+    }
+    #[cfg(target_os = "macos")]
+    if metadata.is_dir() {
+        objc2::rc::autoreleasepool(|_| {
+            if let Some(url) = objc2_foundation::NSURL::from_file_path(&resolved) {
+                if !objc2_app_kit::NSWorkspace::sharedWorkspace().openURL(&url) {
+                    reveal(&resolved);
+                }
+            }
+        });
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    if !open_document(&resolved) {
+        reveal(&resolved);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod local_link_tests {
+    #[test]
+    fn local_link_resolution_handles_file_urls_tilde_and_line_suffixes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Do anything.txt");
+        std::fs::write(&file, "hello").unwrap();
+
+        let with_line = format!("{}:42:7", file.display());
+        assert_eq!(
+            super::resolve_local_link_path(&with_line, Some(dir.path())),
+            Some(file.clone())
+        );
+
+        let with_hash = format!("{}#L10-L20", file.display());
+        assert_eq!(
+            super::resolve_local_link_path(&with_hash, Some(dir.path())),
+            Some(file.clone())
+        );
+
+        let file_url = url::Url::from_file_path(&file).unwrap().to_string();
+        assert_eq!(
+            super::resolve_local_link_path(&format!("{file_url}#L5"), Some(dir.path())),
+            Some(file.clone())
+        );
+
+        assert_eq!(
+            super::resolve_local_link_path("~/Do anything.txt", Some(dir.path())),
+            Some(file.clone())
+        );
+
+        let meta = std::fs::symlink_metadata(&file).unwrap();
+        assert!(!super::is_bundle_or_executable(&file, &meta));
+
+        let script = dir.path().join("run.sh");
+        std::fs::write(&script, "#!/bin/sh\n").unwrap();
+        let script_meta = std::fs::symlink_metadata(&script).unwrap();
+        assert!(super::is_bundle_or_executable(&script, &script_meta));
+
+        let app_dir = dir.path().join("Fake.app");
+        std::fs::create_dir(&app_dir).unwrap();
+        let app_meta = std::fs::symlink_metadata(&app_dir).unwrap();
+        assert!(super::is_bundle_or_executable(&app_dir, &app_meta));
+    }
 }

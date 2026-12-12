@@ -528,6 +528,7 @@ impl ControlHandle {
 /// row's value, a switch its state, a search its text and navigation keys).
 pub struct GpuiControl {
     core: ControlCore,
+    style: Option<pm_design::ResolvedControlStyle>,
     tokens: Tokens,
     motion: Motion<u64>,
     sender: async_channel::Sender<Value>,
@@ -549,6 +550,7 @@ impl GpuiControl {
     pub fn new(handle: ControlHandle, cx: &mut Context<Self>) -> Self {
         Self {
             core: handle.core,
+            style: None,
             tokens: handle.tokens,
             motion: Motion::default(),
             sender: handle.sender,
@@ -575,8 +577,26 @@ impl GpuiControl {
     }
 
     pub fn set_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        self.core.set_enabled(enabled);
+        self.core.spec.disabled = !enabled;
+        self.core.set_enabled(enabled && !self.style.as_ref().is_some_and(|s| s.disabled || s.hidden));
         cx.notify();
+    }
+
+    pub(crate) fn apply_theme(
+        &mut self,
+        style: Option<(Tokens, pm_design::ResolvedControlStyle)>,
+        look: Option<pm_design::look::Styles>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((tokens, resolved)) = style {
+            self.tokens = tokens;
+            self.style = resolved.has_override.then_some(resolved);
+            self.set_enabled(!self.core.spec.disabled, cx);
+        }
+        if let Some(styles) = look {
+            self.tokens.look.styles = styles;
+            cx.notify();
+        }
     }
 
     pub fn set_label(&mut self, label: &str, cx: &mut Context<Self>) {
@@ -691,7 +711,8 @@ impl GpuiControl {
 impl Render for GpuiControl {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.motion.frame(window);
-        let kit = Kit::new(&self.tokens, &self.motion, Self::motion_of, window, cx);
+        let mut kit = Kit::new(&self.tokens, &self.motion, Self::motion_of, window, cx);
+        kit.native_style = self.style.clone();
         let (width, height) = self.measure();
         let content = match self.spec().kind {
             Kind::Push | Kind::PopupTrigger => self.push(&kit, cx).into_any_element(),
@@ -710,6 +731,7 @@ impl Render for GpuiControl {
             .w(px(width))
             .h(px(height))
             .when(!self.core.enabled, |d| d.opacity(0.45))
+            .when(self.style.as_ref().is_some_and(|s| s.hidden), |d| d.hidden())
             .child(content)
     }
 }

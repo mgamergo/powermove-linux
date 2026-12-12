@@ -27,6 +27,7 @@ pub struct MenuState {
     pub disabled: std::collections::BTreeSet<String>,
     /// Local workspace history (undo, redo) while the shell owns focus.
     pub workspace_history: [bool; 2],
+    pub interface_history: [bool; 2],
     #[cfg(target_os = "linux")]
     pub project_history: [Option<String>; 2],
     /// Why Add Default Transition is disabled at the current cut.
@@ -44,3 +45,14 @@ pub(crate) struct NativePanelGeometry {
     pub clips: Vec<(String, crate::layout::Rect)>,
     pub fades: Vec<(String, [f64; 2])>,
 }
+
+pub(crate) const TOOLS: [(&str, &str, &str); 8] = [
+    ("toolSelect", "cursorarrow", "Select (V)"),
+    ("toolAnchor", "scope", "Anchor (Y)"),
+    ("toolShape", "square.on.circle", "Shape (Q)"),
+    ("toolPen", "pencil.tip", "Pen (G)"),
+    ("toolText", "textformat", "Text (⌘T)"),
+    ("toolHand", "hand.raised", "Hand (H)"),
+    ("toolZoom", "magnifyingglass", "Zoom (Z)"),
+    ("toolRotate", "rotate.right", "Rotate (W)"),
+];

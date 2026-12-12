@@ -56,13 +56,17 @@ impl Drop for Ticket {
 }
 impl McpSession {
     pub(super) fn take_hold(&mut self, wait: bool) -> Result<bool> {
+        self.take_hold_for(wait.then(|| Duration::from_millis(crate::coedit::TOOL_WAIT_MS)))
+    }
+    /// Takes a held write's outcome when it has one, waiting up to `wait`.
+    pub(super) fn take_hold_for(&mut self, wait: Option<Duration>) -> Result<bool> {
         let Some(pending) = self.pending.take() else {
             return Ok(true);
         };
-        let result = if wait {
+        let result = if let Some(wait) = wait {
             pending
                 .receive
-                .recv_timeout(Duration::from_millis(crate::coedit::TOOL_WAIT_MS))
+                .recv_timeout(wait)
                 .map_err(|error| match error {
                     mpsc::RecvTimeoutError::Timeout => mpsc::TryRecvError::Empty,
                     mpsc::RecvTimeoutError::Disconnected => mpsc::TryRecvError::Disconnected,
@@ -86,6 +90,12 @@ impl McpSession {
                 Ok(false)
             }
             Err(_) => Err(Error::unavailable("held MCP write worker stopped")),
+        }
+    }
+    /// Asks a held write to drop instead of landing.
+    pub(super) fn cancel_pending(&self) {
+        if let Some(pending) = &self.pending {
+            pending.cancel.store(true, Ordering::Release);
         }
     }
     pub(super) fn cancel_hold(&mut self) {
@@ -196,6 +206,31 @@ impl McpSession {
                     .peek_undo()
                     .map(|r| r.forward.iter().map(|op| op.path().to_vec()).collect())
                     .unwrap_or_default()
+            } else if name == "edit_layer_strips" || name == "edit_video" {
+                catalog::validate(name, args)?;
+                let p = automation.read_document(&project)?;
+                let body = if name == "edit_layer_strips" {
+                    crate::strips::plan(&p, args, active.time)?.body
+                } else {
+                    crate::video::plan(&p, &project, args, automation.media_registry.as_deref())?
+                        .body
+                };
+                match body {
+                    pm_kernel::WriteBody::Commands(commands) => {
+                        let mut scratch = pm_kernel::DocumentStore::scratch(&view.snapshot);
+                        scratch
+                            .transact("Held write", Origin::Mcp, &commands)
+                            .map_err(Error::kernel)?;
+                        scratch
+                            .history()
+                            .peek_undo()
+                            .map(|r| r.forward.iter().map(|op| op.path().to_vec()).collect())
+                            .unwrap_or_default()
+                    }
+                    pm_kernel::WriteBody::Ops(ops) => {
+                        ops.iter().map(|op| op.path().to_vec()).collect()
+                    }
+                }
             } else {
                 vec![Vec::new()]
             };
@@ -257,7 +292,26 @@ impl McpSession {
             panel_lease: None,
             aero_project: None,
             aero_revision: None,
+            aero_captions: false,
             rolled_back: false,
+            script_deadline: None,
+            script_halt: None,
+            connection_lost: Arc::default(),
+            defer_reads: false,
+            deferred: None,
+            script_shown: Vec::new(),
+            script_not_shown: 0,
+            progress_sink: None,
+            script_frames: Arc::new(Mutex::new(FrameStore::default())),
+            script_state: std::collections::BTreeMap::new(),
+            script_overflow: None,
+            script_focus: None,
+            seen_comp: None,
+            presenting: false,
+            presented: Vec::new(),
+            control_plane: crate::control_plane::SessionControlPlane::default(),
+            script_ui: None,
+            ui: self.ui.clone(),
         };
         let (send, receive) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -450,19 +504,34 @@ impl McpSession {
         // The first result waits up to four seconds. Later calls report held
         // until the worker's single queued write resolves.
         let pending = self.pending.take().unwrap();
+        let started = Instant::now();
         match pending
             .receive
             .recv_timeout(Duration::from_millis(crate::coedit::TOOL_WAIT_MS))
         {
             Ok((active, result)) => {
+                if let Some(deadline) = self.script_deadline.as_mut() {
+                    *deadline += started.elapsed();
+                }
                 self.active = active;
                 result.map(Some)
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Some(deadline) = self.script_deadline.as_mut() {
+                    *deadline += started.elapsed();
+                }
                 self.pending = Some(pending);
-                Ok(Some(
-                    json!({"status":"held","reason":"The user is editing this value. Your change will resolve when they finish; do not retry it."}),
-                ))
+                if self.script_deadline.is_some() {
+                    Ok(Some(json!({
+                        "status": "held_by_user_input",
+                        "heldByUserInput": true,
+                        "reason": "The user is editing this value. Write held by user input and decoupled from script timeout; do not retry it."
+                    })))
+                } else {
+                    Ok(Some(
+                        json!({"status":"held","reason":"The user is editing this value. Your change will resolve when they finish; do not retry it."}),
+                    ))
+                }
             }
             Err(_) => Err(Error::unavailable("held write worker stopped")),
         }

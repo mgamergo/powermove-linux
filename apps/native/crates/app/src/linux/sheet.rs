@@ -1124,6 +1124,7 @@ impl SheetPresenter {
         spec: &crate::seams::sheet::SheetButtonSpec,
         enabled: bool,
         focus: Option<&FocusHandle>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let spec = spec.clone();
@@ -1168,16 +1169,21 @@ impl SheetPresenter {
                 tokens.colors.text
             }))
             .child(if spec.id == "link" {
-                if self
+                let linked = self
                     .active()
                     .and_then(|(_, state)| state.borrow().toggles.get(&spec.id).copied())
-                    .unwrap_or(spec.selected)
-                {
-                    "⇄"
-                } else {
-                    "⨯"
-                }
-                .into_any_element()
+                    .unwrap_or(spec.selected);
+                pm_shell::symbol::symbol(
+                    "link",
+                    tokens.metrics.symbol_panel,
+                    pm_shell::symbol::Weight::Regular,
+                    if linked && enabled {
+                        tokens.colors.text
+                    } else {
+                        tokens.colors.muted
+                    },
+                    window,
+                )
             } else {
                 spec.label.clone().into_any_element()
             })
@@ -1363,7 +1369,14 @@ impl SheetPresenter {
                         };
                         pair =
                             pair.child(div().w(px(control_width)).flex().justify_center().child(
-                                self.button_element(sheet, button, enabled, focus.as_ref(), cx),
+                                self.button_element(
+                                    sheet,
+                                    button,
+                                    enabled,
+                                    focus.as_ref(),
+                                    window,
+                                    cx,
+                                ),
                             ));
                     } else if !row.unit.is_empty() {
                         pair = pair.child(div().text_color(rgb(muted)).child(row.unit.clone()));
@@ -1702,7 +1715,7 @@ impl Render for SheetPresenter {
                 } else {
                     None
                 };
-                self.button_element(sheet, button, enabled, focus.as_ref(), cx)
+                self.button_element(sheet, button, enabled, focus.as_ref(), window, cx)
                     .into_any_element()
             })
             .collect::<Vec<_>>();

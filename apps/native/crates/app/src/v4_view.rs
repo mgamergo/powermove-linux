@@ -6,6 +6,7 @@ use crate::v4_compile::{Kit, NodeView, Prepared, TokenTable};
 use crate::v4_control::{control_kind, control_options};
 use gpui::{prelude::*, *};
 use pm_builtins::{Builtins, Publication};
+use pm_design::look::{Host, Slot};
 use pm_engine_service::audio::GainPreview;
 use pm_shell::text::{TextEvent, TextField, TextKind};
 use pm_surface::{
@@ -86,6 +87,9 @@ pub struct Outline {
     scroll_y: Cell<f32>,
     recorded_scroll_y: Cell<f32>,
     pub column: Cell<f32>,
+    /// The band the change bar docks in over the bottom bar: the rows stop
+    /// above it, as the tracks do.
+    dock: Cell<f32>,
     handle: ScrollHandle,
     rows: Cell<(usize, usize)>,
     scene: RefCell<Option<Arc<pm_panel_timeline::render::Scene>>>,
@@ -367,6 +371,15 @@ impl Outline {
         }
         stepped
     }
+    /// The change bar's band over the bottom bar (0 when none docks there).
+    pub fn set_dock(&self, dock: f32, cx: &mut App) {
+        if self.dock.replace(dock) == dock {
+            return;
+        }
+        if let Some(view) = self.view.borrow().as_ref().and_then(|v| v.upgrade()) {
+            view.update(cx, |_, cx| cx.notify());
+        }
+    }
     pub fn scrolled(&self, scroll_y: f32, column: f32, rows: Option<(usize, usize)>, cx: &mut App) {
         let mounted = rows.unwrap_or((0, 0));
         let changed = self.rows.replace(mounted) != mounted;
@@ -538,6 +551,8 @@ pub struct SurfaceView {
     build_painted: Cell<u64>,
     pub runtime: Arc<Builtins>,
     pub publication: Publication,
+    chrome_mounts: pm_shell::integration::ChromeMounts,
+    chrome_mount_stamp: Value,
     table: Arc<TokenTable>,
     pub(crate) prepared: Rc<Prepared>,
     window: AnyWindowHandle,
@@ -551,6 +566,7 @@ pub struct SurfaceView {
     /// AppKit controls (like Timeline's `Layers | Tracks` switch) bleed through.
     colour_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     controls: BTreeMap<Id, Entity<crate::v4_control::NativeControl>>,
+    control_kinds: BTreeMap<Id, crate::v4_control::Kind>,
     /// Rows of a long scroller left out of a frame (`v4_cull`).
     cull: cull::Cull,
     /// Pop-ups whose rows the host lists, by the source they were given.
@@ -582,6 +598,12 @@ pub struct SurfaceView {
     /// Counts demand changes, so only the last one's settle draws again.
     demand_changes: u64,
     anchors: Rc<RefCell<HashMap<Id, Bounds<Pixels>>>>,
+    /// The last size each `onResize` canvas was told of.
+    sizes: Rc<RefCell<HashMap<Id, (f32, f32)>>>,
+    /// Frames still to draw after a new tree: its native controls take their
+    /// places and focus from a paint after the one that laid them out, and
+    /// an idle window draws no other.
+    settle: u8,
     truncated: Rc<RefCell<HashMap<Id, bool>>>,
     /// The height a sheet's body wants, measured as it is laid out.
     sheet_fit: Rc<std::cell::Cell<f32>>,
@@ -665,6 +687,12 @@ pub struct SurfaceView {
     /// Told when a new tree is installed: the timeline's native timecode
     /// layer steps aside while its time field is open, and back after.
     pub(crate) installed: Option<async_channel::Sender<()>>,
+    /// The host draws no header for this panel (an extension hid it with
+    /// `panelHeader.modify`): the header's subtree counts as hidden.
+    header_hidden: bool,
+    /// Nodes hidden themselves or under a hidden ancestor (or the hidden
+    /// header). They keep no native control and no anchor.
+    hidden: BTreeSet<Id>,
     /// The panel sits in a body that scrolls (every side panel): its root
     /// is at least the body (`fit`) and grows with content taller than it,
     /// whose height (`natural`) sizes the body's content, so the body has
@@ -757,8 +785,31 @@ impl SurfaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let table = Arc::new(TokenTable::new(tokens));
-        let prepared = Rc::new(Prepared::new(publication.surface.clone(), &table));
+        Self::new_with_controls(
+            runtime,
+            publication,
+            tokens,
+            pm_design::ControlStyleRegistry::default(),
+            natives,
+            window,
+            cx,
+        )
+    }
+    pub fn new_with_controls(
+        runtime: Arc<Builtins>,
+        publication: Publication,
+        tokens: pm_design::Tokens,
+        controls: pm_design::ControlStyleRegistry,
+        natives: Natives,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let table = Arc::new(TokenTable::with_controls(tokens, controls));
+        let prepared = Rc::new(Prepared::new_for_panel(
+            publication.surface.clone(),
+            &publication.panel,
+            &table,
+        ));
         if publication.panel == "timeline" {
             *natives.outline.layout.borrow_mut() =
                 TimelineOutline::from_surface(&publication, &prepared);
@@ -785,6 +836,8 @@ impl SurfaceView {
             build_painted: Cell::new(u64::MAX),
             runtime,
             publication,
+            chrome_mounts: Default::default(),
+            chrome_mount_stamp: Value::Null,
             table,
             prepared,
             window: (*window).window_handle(),
@@ -795,6 +848,7 @@ impl SurfaceView {
             colour: None,
             colour_bounds: Rc::new(Cell::new(None)),
             controls: BTreeMap::new(),
+            control_kinds: BTreeMap::new(),
             cull: Default::default(),
             row_sources: HashMap::new(),
             disclosures: HashMap::new(),
@@ -828,6 +882,8 @@ impl SurfaceView {
             origin: Rc::new(Cell::new(Point::default())),
             demand_changes: 0,
             anchors: Default::default(),
+            sizes: Default::default(),
+            settle: 0,
             truncated: Default::default(),
             sheet_fit: Default::default(),
             follow: Default::default(),
@@ -872,6 +928,8 @@ impl SurfaceView {
             focus_requested: None,
             reveal: None,
             installed: None,
+            header_hidden: false,
+            hidden: BTreeSet::new(),
             grows: false,
             fit: Cell::new(0.),
             natural: Rc::new(Cell::new(0.)),
@@ -1059,6 +1117,7 @@ impl SurfaceView {
                 .map(|(id, f)| (*id, f.read(cx).value().to_owned()))
                 .collect();
             self.controls.clear();
+            self.control_kinds.clear();
             self.fields.clear();
             self.leases.clear();
             self.option_sets.clear();
@@ -1087,6 +1146,9 @@ impl SurfaceView {
     pub fn tokens(&self) -> &pm_design::Tokens {
         &self.table.tokens
     }
+    pub fn controls(&self) -> &pm_design::ControlStyleRegistry {
+        &self.table.controls
+    }
     /// How many publications this view has shown; it grows when the panel's
     /// tree changes.
     pub fn shown(&self) -> u64 {
@@ -1105,28 +1167,134 @@ impl SurfaceView {
             );
         }
         self.received = Some(publication.clone());
-        let table = self
-            .compile_wanted
-            .as_ref()
-            .map(|(_, table)| table)
-            .or_else(|| {
-                self.outline_waiting
-                    .as_ref()
-                    .filter(|compiled| compiled.ticket == self.latest)
-                    .map(|compiled| &compiled.table)
-            })
-            .or_else(|| {
-                self.parked
-                    .as_ref()
-                    .filter(|compiled| compiled.ticket == self.latest)
-                    .map(|compiled| &compiled.table)
-            })
-            .unwrap_or(&self.table)
-            .clone();
+        let table = self.desired_table().clone();
         self.compile(publication, table, cx);
     }
+    fn desired_table(&self) -> &Arc<TokenTable> {
+        self.compile_wanted
+            .as_ref()
+            .map(|(_, table)| table)
+            .or_else(|| self.outline_waiting.as_ref()
+                .filter(|compiled| compiled.ticket == self.latest).map(|compiled| &compiled.table))
+            .or_else(|| self.parked.as_ref()
+                .filter(|compiled| compiled.ticket == self.latest).map(|compiled| &compiled.table))
+            .unwrap_or(&self.table)
+    }
     pub fn retheme(&mut self, tokens: pm_design::Tokens, cx: &mut Context<Self>) {
-        let table = Arc::new(TokenTable::new(tokens));
+        let controls = self.desired_table().controls.clone();
+        self.retheme_with_controls(tokens, controls, cx);
+    }
+    pub fn set_header_hidden_deferred(&mut self, hidden: bool, cx: &mut Context<Self>) {
+        if self.header_hidden == hidden {
+            return;
+        }
+        self.header_hidden = hidden;
+        self.refresh_hidden();
+        if let Some(installed) = &self.installed {
+            let _ = installed.try_send(());
+        }
+        let window = self.window;
+        let view = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let _ = cx.update_window(window, |_, window, cx| {
+                let _ = view.update(cx, |v, cx| {
+                    v.reconcile(window, cx);
+                    cx.notify();
+                });
+            });
+        });
+    }
+
+    /// Live UI DevTools tree inspection for agents (`pm.panels.inspectTree`).
+    /// Never exposes the protected Settings surface.
+    pub fn inspect_tree(&self, max_depth: usize) -> Value {
+        if self.publication.panel.eq_ignore_ascii_case("settings")
+            || pm_design::is_protected_ui_target(&self.publication.panel).is_some()
+        {
+            return json!({
+                "panel": self.publication.panel,
+                "protected": true,
+            });
+        }
+        let limit = max_depth.clamp(1, 12);
+        let anchors = self.anchors.borrow();
+        let surface = &self.publication.surface;
+        fn walk(
+            view: &SurfaceView,
+            surface: &pm_surface::Surface,
+            anchors: &HashMap<Id, Bounds<Pixels>>,
+            id: Id,
+            depth: usize,
+            limit: usize,
+        ) -> Value {
+            let Some(nv) = view.prepared.node(id) else {
+                return Value::Null;
+            };
+            let raw = surface.node(id);
+            let prop_id = raw
+                .and_then(|n| n.props.get("id"))
+                .and_then(Value::as_str);
+            let label = raw
+                .and_then(|n| n.props.get("label"))
+                .and_then(Value::as_str)
+                .or_else(|| nv.text.as_deref());
+            let bounds = anchors.get(&id).map(|b| {
+                json!({
+                    "x": f32::from(b.origin.x),
+                    "y": f32::from(b.origin.y),
+                    "w": f32::from(b.size.width),
+                    "h": f32::from(b.size.height),
+                })
+            });
+            let children: Vec<Value> = if depth < limit {
+                nv.children
+                    .iter()
+                    .map(|&cid| walk(view, surface, anchors, cid, depth + 1, limit))
+                    .filter(|v| !v.is_null())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            json!({
+                "nodeId": id,
+                "id": prop_id,
+                "type": raw.map(|n| n.r#type.as_str()),
+                "component": nv.component.map(|c| format!("{c:?}")),
+                "label": label,
+                "hidden": nv.hidden,
+                "nativeControl": view.controls.contains_key(&id),
+                "bounds": bounds,
+                "childCount": nv.children.len(),
+                "children": children,
+            })
+        }
+        let root_id: Option<Id> = self.prepared.node(0).map(|_| 0);
+        json!({
+            "panel": self.publication.panel,
+            "headerHidden": self.header_hidden,
+            "headerNodeId": self.prepared.header,
+            "rootNodeId": root_id,
+            "nodeCount": self.prepared.nodes.len(),
+            "nativeControlCount": self.controls.len(),
+            "tree": root_id.map(|r| walk(self, surface, &anchors, r, 0, limit)),
+        })
+    }
+
+    pub fn retheme_with_controls(
+        &mut self,
+        tokens: pm_design::Tokens,
+        controls: pm_design::ControlStyleRegistry,
+        cx: &mut Context<Self>,
+    ) {
+        // A panel can render every frame while its new look is compiling.
+        // Don't supersede that ticket with identical requests: the old
+        // installed outline otherwise stays visible indefinitely.
+        let wanted = self.desired_table();
+        if wanted.tokens == tokens && wanted.controls == controls {
+            return;
+        }
+        self.apply_control_styles_to_live_controls(&controls, &tokens, cx);
+        let table = Arc::new(TokenTable::with_controls(tokens, controls));
         // The newest tree handed over, wherever it is: its compile is
         // superseded by this one (only the newest ticket installs), and a
         // later commit equal to it is not published again (PM-698 review).
@@ -1135,6 +1303,62 @@ impl SurfaceView {
             .clone()
             .unwrap_or_else(|| self.publication.clone());
         self.compile(publication, table, cx);
+    }
+    fn apply_control_styles_to_live_controls(
+        &self,
+        controls: &pm_design::ControlStyleRegistry,
+        tokens: &pm_design::Tokens,
+        cx: &mut Context<Self>,
+    ) {
+        for (&id, control) in &self.controls {
+            let Some(&kind) = self.control_kinds.get(&id) else {
+                continue;
+            };
+            let resolved = self.resolve_native_control_style_for_node(id, kind, controls, tokens);
+            control.update(cx, |c, _| {
+                c.apply_resolved_style(&resolved, tokens);
+            });
+        }
+    }
+    fn resolve_native_control_style_for_node(
+        &self,
+        id: Id,
+        kind: crate::v4_control::Kind,
+        controls: &pm_design::ControlStyleRegistry,
+        tokens: &pm_design::Tokens,
+    ) -> pm_design::ResolvedControlStyle {
+        let node_id = self
+            .publication
+            .surface
+            .node(id)
+            .and_then(|n| n.props.get("id"))
+            .and_then(Value::as_str);
+        if node_id.is_some_and(|nid| pm_design::is_protected_ui_target(nid).is_some()) {
+            return pm_design::ResolvedControlStyle::unmodified(tokens);
+        }
+        resolve_native_control_style(controls, tokens, &self.publication.panel, kind, node_id)
+    }
+    fn resolve_tooltip_style(&self, id: Id) -> Option<pm_design::ResolvedControlStyle> {
+        if self.table.controls.is_empty()
+            || self.publication.panel.eq_ignore_ascii_case("settings")
+            || pm_design::is_protected_ui_target(&self.publication.panel).is_some()
+        {
+            return None;
+        }
+        if self
+            .publication
+            .surface
+            .node(id)
+            .and_then(|n| n.props.get("id"))
+            .and_then(Value::as_str)
+            .is_some_and(|node_id| pm_design::is_protected_ui_target(node_id).is_some())
+        {
+            return None;
+        }
+        let controls = &self.table.controls;
+        let tokens = &self.table.tokens;
+        let resolved = controls.resolve(tokens, "popover", "popover", "kit.tooltip");
+        resolved.has_override.then_some(resolved)
     }
     fn compile(
         &mut self,
@@ -1163,7 +1387,11 @@ impl SurfaceView {
                 .background_executor()
                 .spawn(async move {
                     let started = std::time::Instant::now();
-                    let prepared = Prepared::new(source.surface.clone(), &worker);
+                    let prepared = Prepared::new_for_panel(
+                        source.surface.clone(),
+                        &source.panel,
+                        &worker,
+                    );
                     let outline = TimelineOutline::from_surface(&source, &prepared);
                     if crate::diag::enabled() {
                         crate::diag::line(serde_json::json!({"ui": "prepared",
@@ -1250,10 +1478,14 @@ impl SurfaceView {
             note_host_clock("panel.install");
         }
         self.parked = None;
+        self.settle = 3;
         self.shown = compiled.ticket;
         if self.publication.generation != compiled.publication.generation {
             // Another realm's tree: its node ids are not the last frame's.
             self.painted_groups.borrow_mut().clear();
+            // Its canvases are told their size afresh (`onResize`): the new
+            // script has heard nothing yet, though the bounds are the same.
+            self.sizes.borrow_mut().clear();
             self.wheel_finish(false, cx);
             self.restart(cx);
         }
@@ -1337,6 +1569,7 @@ impl SurfaceView {
         self.pending_ranges.clear();
         self.pending_samples.clear();
         self.controls.clear();
+        self.control_kinds.clear();
         self.fields.clear();
         self.scrolls.clear();
         self.follow.get_mut().clear();
@@ -1348,6 +1581,7 @@ impl SurfaceView {
         self.subscriptions.clear();
         self.focus_events.clear();
         self.anchors.borrow_mut().clear();
+        self.hidden.clear();
         self.truncated.borrow_mut().clear();
         self.capture = None;
         self.scrub = None;
@@ -1357,17 +1591,88 @@ impl SurfaceView {
         self.pointer_move = None;
         self.error = None;
     }
+    /// Recomputes which nodes are effectively hidden and lets go of what
+    /// they held: their native controls and fields (a cached paint would
+    /// otherwise keep them on screen) and their anchors (the timeline's
+    /// native clock would otherwise stay where it was last drawn).
+    fn refresh_hidden(&mut self) {
+        let mut hidden = BTreeSet::new();
+        let mut stack = vec![(0, false)];
+        while let Some((id, under)) = stack.pop() {
+            let Some(node) = self.prepared.node(id) else { continue };
+            let off = under || node.hidden || (self.header_hidden && self.prepared.header == Some(id));
+            if off {
+                hidden.insert(id);
+            }
+            if let Some(surface) = self.publication.surface.node(id) {
+                stack.extend(surface.children.iter().map(|&child| (child, off)));
+            }
+        }
+        self.hidden = hidden;
+        let hidden = &self.hidden;
+        self.controls.retain(|id, _| !hidden.contains(id));
+        let (project, panel) = (self.runtime.project_id(), &self.publication.panel);
+        self.fields.retain(|id, _| {
+            let shown = !hidden.contains(id);
+            if !shown {
+                pm_mcp::coedit::touch_field(project, &format!("{panel}/{id}"), false);
+            }
+            shown
+        });
+        self.anchors.borrow_mut().retain(|id, _| !hidden.contains(id));
+    }
+    /// The host shows or hides this panel's header. Its controls and the
+    /// timeline clock follow at once; shown again, the controls are made
+    /// again after this frame.
+    pub fn set_header_hidden(&mut self, hidden: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.header_hidden == hidden || self.prepared.header.is_none() {
+            self.header_hidden = hidden;
+            return;
+        }
+        self.header_hidden = hidden;
+        self.refresh_hidden();
+        if let Some(installed) = &self.installed {
+            let _ = installed.try_send(());
+        }
+        cx.defer_in(window, |v, window, cx| {
+            v.reconcile(window, cx);
+            cx.notify();
+        });
+    }
     fn reconcile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.announce_statuses(window);
+        self.refresh_hidden();
         let prepared = self.prepared.clone();
         let live = |id: &Id| prepared.nodes.contains_key(id);
+        let hidden = self.hidden.clone();
+        let header_root = self.header_hidden.then_some(prepared.header).flatten();
+        let in_hidden_header = |start: Id| -> bool {
+            let Some(hdr) = header_root else {
+                return false;
+            };
+            let mut cur = Some(start);
+            while let Some(nid) = cur {
+                if nid == hdr {
+                    return true;
+                }
+                cur = prepared.node(nid).and_then(|n| n.parent);
+            }
+            false
+        };
+        let live_visible = |id: &Id| {
+            prepared.node(*id).is_some_and(|n| !n.hidden)
+                && !hidden.contains(id)
+                && !in_hidden_header(*id)
+        };
         if self.colour.as_ref().is_some_and(|(id,_,_)| !live(id) || self.leases.get(id) != prepared.node(*id).map(|n| &n.binding)) {
             if let Some((_,picker,_))=self.colour.take() {picker.update(cx,|p,_|p.cancel_pending());}
         self.colour_bounds.set(None);
             if self.scrub_busy || self.scrub_gesture.is_some() || !self.scrub_ops.is_empty() {self.scrub_ops.push_back(ScrubOp::Finish(false));self.scrub_pump(cx);}
         }
 
-        self.controls.retain(|id, _| live(id));
+        self.controls.retain(|id, _| live_visible(id));
+        self.control_kinds.retain(|id, _| live_visible(id));
+        self.anchors.borrow_mut().retain(|id, _| live_visible(id));
         if self.pressed.is_some_and(|id| !live(&id)) {
             self.pressed = None;
         }
@@ -1415,6 +1720,10 @@ impl SurfaceView {
             let Some(node) = surface.node(id) else {
                 continue;
             };
+            // Shown again, it mounts afresh.
+            if hidden.contains(&id) {
+                continue;
+            }
             let lease = view.binding.clone();
             // A segmented control's choices are its segment children.
             let options = if view.component == Some(Component::SegmentedControl) {
@@ -1436,14 +1745,14 @@ impl SurfaceView {
                 self.subscriptions.remove(&id);
                 self.fields.remove(&id);
                 self.controls.remove(&id);
+                self.control_kinds.remove(&id);
                 self.leases.insert(id, lease.clone());
                 self.option_sets.insert(id, options);
             }
             if view.scroll_y || view.scroll_x {
                 self.scrolls.entry(id).or_default();
             }
-            let kind = self
-                .appkit
+            let kind = (!view.hidden && !in_hidden_header(id) && self.appkit)
                 .then(|| control_kind(&self.publication.panel, node))
                 .flatten();
             if let Some(kind) = kind {
@@ -1734,7 +2043,15 @@ impl SurfaceView {
         let authored_style = node.props.get("style").unwrap_or(&Value::Null);
         let popup_width = self.table.number(&authored_style["width"]);
         let popup_minimum = self.table.number(&authored_style["minWidth"]);
-        if let Some(control) = self.controls.get(&id) {
+        if let Some(control) = self.controls.get(&id).cloned() {
+            self.control_kinds.insert(id, kind);
+            let resolved = self.resolve_native_control_style_for_node(
+                id,
+                kind,
+                &self.table.controls,
+                &self.table.tokens,
+            );
+            let tokens = &self.table.tokens;
             control.update(cx, |v, _| {
                 v.display(display.as_deref());
                 v.set_tab_index(view.tab_index.unwrap_or(0));
@@ -1752,7 +2069,13 @@ impl SurfaceView {
                 Some((options, _, _)) => options.clone(),
                 None => control_options(kind, node),
             };
-            control.update(cx, |v, cx| v.update(&value, &options, view.disabled, cx));
+            let styles = self.table.tokens.look.styles;
+            control.update(cx, |v, cx| {
+                v.update(&value, &options, view.disabled, cx);
+                // A look change (a retheme) reaches the AppKit knobs.
+                v.apply_look(&styles);
+                v.apply_resolved_style(&resolved, tokens);
+            });
             // A filter the panel's host applied shows even mid-typing.
             if let Some(revision) = node
                 .props
@@ -1804,6 +2127,12 @@ impl SurfaceView {
                 .and_then(|e| e.get("default"))
                 == Some(&Value::Bool(true));
         let tokens = self.table.tokens.clone();
+        let resolved = self.resolve_native_control_style_for_node(
+            id,
+            kind,
+            &self.table.controls,
+            &tokens,
+        );
         let disabled = view.disabled;
         let control = cx.new(|cx| {
             let mut control = crate::v4_control::NativeControl::new(
@@ -1831,13 +2160,18 @@ impl SurfaceView {
                     // Every segmented control is the kit's one: the system's
                     // Liquid Glass capsule (PM-409); large as a header's mode
                     // switch, small in a row's value well.
-                    glass: header_switch,
+                    glass: header_switch
+                        && !resolved.wants_flat_native_replacement()
+                        && !resolved.material.is_flat_or_solid(),
                 },
                 &tokens,
                 window,
                 cx,
             );
             control.set_tab_index(view.tab_index.unwrap_or(0));
+            if resolved.has_override {
+                control.apply_resolved_style(&resolved, &tokens);
+            }
             control
         });
         let generation = self.publication.generation;
@@ -1915,6 +2249,7 @@ impl SurfaceView {
             control.read(cx).placeholder(&placeholder);
         }
         self.controls.insert(id, control);
+        self.control_kinds.insert(id, kind);
     }
     /// The ink a panel gave a field's value (the accent on a value an
     /// expression drives).
@@ -1963,8 +2298,26 @@ impl SurfaceView {
             .get("metadata")
             .and_then(|m| m.get("composerSending"))
             .and_then(Value::as_str);
+        let composer = node
+            .props
+            .get("metadata")
+            .is_some_and(|m| m.get("submitOnReturn") == Some(&Value::Bool(true)));
+        let field_bare = interface_field_bare(
+            view.bare, node.r#type == "textarea" && composer, view.control_style.as_ref());
         if let Some(field) = self.fields.get(&id) {
-            let tokens = self.table.tokens.clone();
+            let mut tokens = self.table.tokens.clone();
+            let mut ink = Self::ink(view);
+            if let Some(cs) = view.control_style.as_ref().filter(|cs| cs.has_override) {
+                tokens.metrics.control_radius = cs.radius;
+                tokens.metrics.inner_radius = cs.radius;
+                if let Some(h) = cs.height {
+                    tokens.metrics.field = h;
+                }
+                if let Some(px_val) = cs.padding_x {
+                    tokens.metrics.gap = px_val;
+                }
+                ink = cs.text_color.or(ink);
+            }
             // A value the panel's host set (`metadata.hostValue`) replaces
             // the text even mid-edit; nothing else does.
             let host = node
@@ -1972,11 +2325,13 @@ impl SurfaceView {
                 .get("metadata")
                 .and_then(|m| m.get("hostValue"))
                 .and_then(Value::as_u64);
-            let ink = Self::ink(view);
             let input_in_flight = self.in_flight_inputs.get(&id).copied().unwrap_or(0) > 0;
             field.update(cx, |f, cx| {
                 f.set_tokens(tokens);
                 f.set_ink(ink);
+                // The field is reused after a retheme. Reset the bare
+                // flag too when the enclosing custom fill disappears.
+                f.set_bare(field_bare);
                 f.set_placeholder(&placeholder);
                 f.set_unit(unit);
                 let epoch_advanced = composer_epoch
@@ -1998,10 +2353,6 @@ impl SurfaceView {
             .get("label")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let composer = node
-            .props
-            .get("metadata")
-            .is_some_and(|m| m.get("submitOnReturn") == Some(&Value::Bool(true)));
         // A form's field (Settings, `metadata.form`): AppKit's bordered field
         // shown at all times; a number one may carry a stepper.
         let meta = node.props.get("metadata");
@@ -2020,17 +2371,29 @@ impl SurfaceView {
         } else {
             TextKind::DenseText
         };
-        let tokens = self.table.tokens.clone();
+        let mut tokens = self.table.tokens.clone();
+        let mut ink = Self::ink(view);
+        if let Some(cs) = view.control_style.as_ref().filter(|cs| cs.has_override) {
+            tokens.metrics.control_radius = cs.radius;
+            tokens.metrics.inner_radius = cs.radius;
+            if let Some(h) = cs.height {
+                tokens.metrics.field = h;
+            }
+            if let Some(px_val) = cs.padding_x {
+                tokens.metrics.gap = px_val;
+            }
+            ink = cs.text_color.or(ink);
+        }
         let field = cx.new(|cx| {
             let mut field = TextField::new(kind, label, &value, tokens, window, cx);
             // A composer's panel draws the surface it is written on; a
             // colour's hex stands in its row's well.
-            field.set_bare(kind == TextKind::Composer || view.bare);
+            field.set_bare(field_bare);
             field.set_inline_name(node.props.get("metadata").and_then(|m| m.get("inlineRename")) == Some(&Value::Bool(true)));
             if view.code {
                 field.set_code(pm_design::MONO_FONT);
             }
-            field.set_ink(Self::ink(view));
+            field.set_ink(ink);
             field.set_placeholder(&placeholder);
             field.set_unit(unit);
             field.set_stepper(stepper);
@@ -2557,6 +2920,20 @@ impl SurfaceView {
                 .map_or_else(|| format!("n{}", n.id), |s| s.to_string())
         })
     }
+    /// What a native control is kept by across publications: its node, its
+    /// lease and its option set (`reconcile` makes a new one when any
+    /// changes), and the layout its slot is placed by.
+    #[cfg(test)]
+    pub fn control_key(&self, semantic: &str) -> Option<(Id, Option<SharedString>, Value, String)> {
+        let id = *self.prepared.semantics.get(semantic)?;
+        let layout = format!("{:?}", self.prepared.node(id)?.style);
+        Some((
+            id,
+            self.leases.get(&id)?.clone(),
+            self.option_sets.get(&id)?.clone(),
+            layout,
+        ))
+    }
     #[cfg(test)]
     pub fn semantic_id_starting(&self, prefix: &str) -> Option<String> {
         self.prepared
@@ -2564,6 +2941,11 @@ impl SurfaceView {
             .keys()
             .find(|k| k.starts_with(prefix))
             .cloned()
+    }
+    /// Whether node `id` and its ancestors are shown (the host's header too).
+    #[cfg(test)]
+    pub fn node_shown(&self, id: Id) -> bool {
+        !self.hidden.contains(&id)
     }
     pub fn has_header(&self) -> bool {
         self.prepared.header.is_some()
@@ -2848,6 +3230,11 @@ impl SurfaceView {
         for field in self.fields.values() {
             field.read(cx).keep(window);
         }
+        // The timeline surface's own slot (its change bar), when its cached
+        // paint was replayed.
+        if let Some(surface) = self.natives.outline.surface.borrow().as_ref().and_then(|s| s.upgrade()) {
+            surface.read(cx).keep_native_slots(cx);
+        }
         if let Some((_, picker, _)) = &self.colour {
             if let Some(bounds) = self.colour_bounds.get() {
                 pm_shell::native_control::occlude_native_overlay(bounds, window);
@@ -3001,9 +3388,33 @@ impl SurfaceView {
         &mut self,
         id: Id,
         event: &'static str,
-        detail: EventDetail,
+        mut detail: EventDetail,
         cx: &mut Context<Self>,
     ) {
+        // On a drawn canvas: where in it, in its own points. A hover move's
+        // `{ u, v }` keeps them: without them a skimming canvas read 0 (its
+        // start) on every move, and held the viewer there.
+        if self.prepared.node(id).is_some_and(|n| n.draw.is_some())
+            && let (Some(b), Some(x), Some(y)) =
+                (self.anchors.borrow().get(&id).copied(), detail.x, detail.y)
+        {
+            let origin = self.origin.get();
+            let mut value = match detail.value.take() {
+                Some(serde_json::Value::Object(o)) => o,
+                Some(other) => {
+                    detail.value = Some(other);
+                    serde_json::Map::new()
+                }
+                None => serde_json::Map::new(),
+            };
+            if detail.value.is_none() {
+                value.insert("x".into(), (x + f32::from(origin.x - b.origin.x) as f64).into());
+                value.insert("y".into(), (y + f32::from(origin.y - b.origin.y) as f64).into());
+                value.insert("width".into(), (f32::from(b.size.width) as f64).into());
+                value.insert("height".into(), (f32::from(b.size.height) as f64).into());
+                detail.value = Some(serde_json::Value::Object(value));
+            }
+        }
         #[cfg(test)]
         self.log.push((id, event.into(), detail.clone()));
         let p = &self.publication;
@@ -3054,6 +3465,34 @@ impl SurfaceView {
         });
         self.pending_ranges.insert(id, (request, task));
     }
+    /// Convert a point from the surface's event coordinates to window points.
+    pub(crate) fn window_point(&self, x: f32, y: f32) -> Point<Pixels> {
+        let origin = self.origin.get();
+        point(origin.x + px(x), origin.y + px(y))
+    }
+
+    /// Native editor components are mounted at authored chrome placeholders.
+    pub(crate) fn set_chrome_mounts(
+        &mut self,
+        mounts: pm_shell::integration::ChromeMounts,
+        stamp: Value,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = self.chrome_mount_stamp != stamp;
+        self.chrome_mounts = mounts;
+        self.chrome_mount_stamp = stamp;
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Chrome's workspace button participates in the shell's native focus loop.
+    pub(crate) fn bind_chrome_focus(&mut self, semantic: &str, focus: FocusHandle) {
+        if let Some(id) = self.prepared.semantics.get(semantic).copied() {
+            self.focus.insert(id, focus);
+        }
+    }
+
     /// Where an anchor node was last drawn (window points).
     pub fn anchor_bounds(&self, id: Id) -> Option<Bounds<Pixels>> {
         self.anchors.borrow().get(&id).copied()
@@ -3066,7 +3505,23 @@ impl SurfaceView {
         width: Pixels,
     ) -> Option<Bounds<Pixels>> {
         let (id, transport) = self.prepared.timeline_time?;
-        if self.field_open("timeline:time") {
+        if self.field_open("timeline:time") || self.hidden.contains(&id) || self.hidden.contains(&transport) {
+            return None;
+        }
+        let is_hidden = |start: Id| {
+            let mut cur = Some(start);
+            while let Some(nid) = cur {
+                let Some(node) = self.prepared.node(nid) else {
+                    return true;
+                };
+                if node.hidden {
+                    return true;
+                }
+                cur = node.parent;
+            }
+            false
+        };
+        if is_hidden(id) || is_hidden(transport) {
             return None;
         }
         let time = self.anchor_bounds(id)?;
@@ -4537,6 +4992,12 @@ impl SurfaceView {
             }
             offset += content.len() + 1;
         }
+        let links = self
+            .prepared
+            .node(id)
+            .and_then(|n| n.rich.as_ref())
+            .map(|r| r.links.iter().map(|(range, _)| range.clone()).collect())
+            .unwrap_or_default();
         crate::v4_quote::Selectable {
             block: crate::v4_quote::Block {
                 owner,
@@ -4549,6 +5010,7 @@ impl SurfaceView {
             id,
             selection: self.quote_selection.clone(),
             color: gpui::rgb_to_hsla(rgb(self.table.tokens.colors.selected_fill)),
+            links,
         }
         .into_any_element()
     }
@@ -4671,6 +5133,9 @@ impl SurfaceView {
         }
         if let Some(thumbnail) = &node.vector_thumbnail {
             children.push(thumbnail.clone().element(&self.table.tokens));
+        }
+        if let Some(graph) = &node.audio_graph {
+            children.push(graph.clone().element(&self.table.tokens));
         }
         self.element_close(id, element, children, window, cx)
     }
@@ -4966,8 +5431,14 @@ impl SurfaceView {
         let Some(node) = self.prepared.node(id) else {
             return Err(div().into_any_element());
         };
-        if node.hidden {
+        if node.hidden || self.hidden.contains(&id) {
             return Err(div().into_any_element());
+        }
+        if let Some(semantic) = node.semantic.as_deref()
+            && self.prepared.semantics.get(semantic) == Some(&id)
+            && let Some(mount) = self.chrome_mounts.get(semantic)
+        {
+            return Err(mount());
         }
         if let Some(control) = self.controls.get(&id) {
             // A control whose node may shrink gives way (and truncates)
@@ -5007,6 +5478,12 @@ impl SurfaceView {
                 div().flex_none()
             };
             let mut slot = slot.id(("v4-control", id));
+            if let Some(cs) = node.control_style.as_ref().filter(|cs| cs.has_override) {
+                slot = slot.rounded(px(cs.radius));
+                if (cs.opacity - 1.0).abs() > f32::EPSILON {
+                    slot = slot.opacity(cs.opacity);
+                }
+            }
             if self.publication.surface.node(id).is_some_and(|n| {
                 n.props
                     .get("metadata")
@@ -5182,7 +5659,25 @@ impl SurfaceView {
                 .text_system()
                 .shape_line(sample.clone(), size, &[run])
                 .width;
-            element = element.min_w(width);
+            let px_of = |l: Option<DefiniteLength>| match l {
+                Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(p))) => p,
+                _ => px(0.),
+            };
+            let border_of = |l: Option<AbsoluteLength>| match l {
+                Some(AbsoluteLength::Pixels(p)) => p,
+                _ => px(0.),
+            };
+            let pad_x = px_of(node.style.padding.left) + px_of(node.style.padding.right);
+            let border_x =
+                border_of(node.style.border_widths.left) + border_of(node.style.border_widths.right);
+            // When flat/bordered styling wraps a fixed-width readout like `00:00:00:00`,
+            // give the glyph run breathing room inside the border so the right digit never clips.
+            let extra = if border_x > px(0.) {
+                pad_x.max(px(12.)) + border_x
+            } else {
+                pad_x
+            };
+            element = element.min_w(width + extra);
         }
         if let Some((labels, room)) = &node.fits_labels {
             let mut text = window.text_style();
@@ -5236,7 +5731,13 @@ impl SurfaceView {
             };
             // A scroll region with a max height (a sheet body) keeps its
             // content height up to that cap; panel scrollers fill their dock.
-            element = if node.style.max_size.height.is_some() {
+            element = if self.publication.panel == "agent"
+                && self.publication.surface.node(id).is_some_and(|n| {
+                    n.props.get("metadata").is_some_and(|m| m["agentFileList"] == true)
+                })
+            {
+                element.flex_none().h(px(4. * self.table.tokens.metrics.agent_attachment))
+            } else if node.style.max_size.height.is_some() {
                 element.flex_grow(1.).flex_shrink(1.)
             } else if self.grows {
                 // In a body that scrolls the panel's height comes from its
@@ -5463,6 +5964,30 @@ impl SurfaceView {
             }
             element = element.opacity(amount);
         }
+        // Animate real layout height so the existing conversation anchor follows
+        // expansion at the bottom and preserves the position of a reader above it.
+        if self.publication.panel == "agent"
+            && let Some(kit) = self.publication.surface.node(id)
+                .and_then(|n| n.props.get("metadata")).and_then(|m| m.get("pmKit"))
+            && let Some(open) = kit["agentFolder"].as_bool()
+        {
+            use pm_design::motion::{Animated, Spring};
+            let mut values = self.motion.values.borrow_mut();
+            let value = values.entry(id | FOLDER_KEY).or_insert_with(|| Animated::unit(0.));
+            let target = if open { 1. } else { 0. };
+            if self.table.tokens.accessibility.reduce_motion {
+                value.snap([target]);
+            } else if value.target[0] != target {
+                value.to(target, Spring::settling(0.18));
+            }
+            if value.moving() {
+                window.request_animation_frame();
+            }
+            let amount = value.get().clamp(0., 1.);
+            let rows = kit["rows"].as_u64().unwrap_or_default().min(4);
+            let height = self.table.tokens.metrics.agent_attachment * rows as f32;
+            element = element.flex_none().overflow_hidden().h(px(height * amount)).opacity(amount);
+        }
         // A floating surface springs in when it appears and out while its
         // panel keeps it for the exit (`pmKit.closing`): opacity, and a
         // short rise from `motion.start_scale` worth of its height.
@@ -5564,6 +6089,7 @@ impl SurfaceView {
                             v.keyboard_focused_user_message = None;
                             cx.notify();
                         }
+                        let down_link = v.quote_link(id, event.position);
                         let at = v.quote_selection.borrow().hit(id, event.position);
                         if let Some(at) = at {
                             if let Some(focus) = v.focus.get(&id) {
@@ -5575,12 +6101,16 @@ impl SurfaceView {
                             selected.anchor = at;
                             selected.head = at;
                             selected.dragging = true;
+                            selected.down_position = Some(event.position);
+                            selected.down_link = down_link;
                             if event.click_count == 2 {
                                 let text = selected.text(id);
                                 let word = crate::v4_quote::word_range(&text, at);
                                 selected.anchor = word.start;
                                 selected.head = word.end;
                                 selected.dragging = false;
+                                selected.down_position = None;
+                                selected.down_link = None;
                             }
                             drop(selected);
                             v.publish_quote(id, cx);
@@ -5603,17 +6133,32 @@ impl SurfaceView {
                 .on_mouse_up(
                     MouseButton::Left,
                     cx.listener(move |v, event: &MouseUpEvent, _, cx| {
-                        let click = {
+                        let (click, down_link, small_slop) = {
                             let mut selection = v.quote_selection.borrow_mut();
+                            let down_pos = selection.down_position.take();
+                            let down_link = selection.down_link.take();
+                            let small_slop = down_pos.is_some_and(|p| {
+                                (event.position.x - p.x).abs() <= px(4.)
+                                    && (event.position.y - p.y).abs() <= px(4.)
+                            });
                             let click = selection.dragging
                                 && selection.owner == Some(id)
-                                && selection.range().is_empty()
-                                && selection.hit(id, event.position) == Some(selection.anchor);
+                                && ((selection.range().is_empty()
+                                    && selection.hit(id, event.position) == Some(selection.anchor))
+                                    || (down_link.is_some() && small_slop));
+                            if click {
+                                selection.head = selection.anchor;
+                            }
                             selection.dragging = false;
-                            click
+                            (click, down_link, small_slop)
                         };
-                        if click && let Some(href) = v.quote_link(id, event.position) {
-                            crate::platform::open_url(&href);
+                        if click {
+                            let up_link = v.quote_link(id, event.position);
+                            let href = up_link.or_else(|| small_slop.then_some(down_link).flatten());
+                            if let Some(href) = href {
+                                v.publish_quote(id, cx);
+                                open_prose_link(&href, cx);
+                            }
                         }
                         cx.notify();
                     }),
@@ -5624,6 +6169,8 @@ impl SurfaceView {
                             let mut selected = v.quote_selection.borrow_mut();
                             selected.head = selected.anchor;
                             selected.dragging = false;
+                            selected.down_position = None;
+                            selected.down_link = None;
                         }
                         v.publish_quote(id, cx);
                         cx.notify();
@@ -5632,7 +6179,10 @@ impl SurfaceView {
                 .on_mouse_up_out(
                     MouseButton::Left,
                     cx.listener(move |v, _, _, cx| {
-                        v.quote_selection.borrow_mut().dragging = false;
+                        let mut selected = v.quote_selection.borrow_mut();
+                        selected.dragging = false;
+                        selected.down_position = None;
+                        selected.down_link = None;
                         cx.notify();
                     }),
                 );
@@ -5719,7 +6269,36 @@ impl SurfaceView {
             0.
         };
         let pressed = self.pressed == Some(id) && own_wash;
-        if (wash > 0. || pressed) && !node.disabled {
+        if let Some(cs) = node.control_style.as_ref().filter(|cs| cs.has_override) {
+            if pressed && let Some(atc) = cs.active_text_color {
+                element = element.text_color(rgb(atc));
+            }
+            if cs.shadow == Some(false) {
+                element.style().box_shadow = None;
+            }
+            if (wash > 0. || pressed) && !node.disabled {
+                let mut layer = div().absolute().inset_0();
+                layer.style().corner_radii = node.style.corner_radii.clone();
+                if pressed && let Some(af) = cs.active_fill {
+                    children.push(layer.bg(rgb(af)).into_any_element());
+                } else if wash > 0. && let Some(hf) = cs.hover_fill {
+                    let alpha = if cs.reduce_motion { 1.0 } else { wash };
+                    children.push(layer.bg(pm_shell::kit::ink(hf, alpha)).into_any_element());
+                } else {
+                    let t = &self.table.tokens;
+                    let alpha = if pressed {
+                        (t.translucency.selected * 255.).round() as u32
+                    } else {
+                        (t.translucency.hover * wash * 255.).round() as u32
+                    };
+                    children.push(
+                        layer
+                            .bg(rgba(t.colors.text << 8 | alpha))
+                            .into_any_element(),
+                    );
+                }
+            }
+        } else if (wash > 0. || pressed) && !node.disabled {
             let t = &self.table.tokens;
             let alpha = if pressed {
                 (t.translucency.selected * 255.).round() as u32
@@ -5770,6 +6349,43 @@ impl SurfaceView {
             children.push(div().flex_none().h(px(after as f32)).into_any_element());
         }
         children.extend(self.cull.record(id));
+        // An extension's own drawing (`<canvas ops>`), with its bounds kept
+        // so its pointer events say where in it they land; `onResize` hears
+        // of each new size.
+        if let Some(ops) = &node.draw {
+            let anchors = self.anchors.clone();
+            let resized = node.events.resize.then(|| (cx.entity().downgrade(), self.sizes.clone()));
+            children.push(
+                canvas(
+                    move |bounds, _, cx| {
+                        anchors.borrow_mut().insert(id, bounds);
+                        if let Some((view, sizes)) = &resized {
+                            let size = (f32::from(bounds.size.width).round(), f32::from(bounds.size.height).round());
+                            if sizes.borrow_mut().insert(id, size) != Some(size) {
+                                let view = view.clone();
+                                cx.defer(move |cx| {
+                                    let _ = view.update(cx, |v, cx| {
+                                        let detail = EventDetail {
+                                            value: Some(serde_json::json!({ "width": size.0, "height": size.1 })),
+                                            ..Default::default()
+                                        };
+                                        v.send(id, "resize", detail, cx);
+                                    });
+                                });
+                            }
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0()
+                .into_any_element(),
+            );
+            children.push(crate::v4_draw::element(
+                ops,
+                &SharedString::from(pm_design::MONO_FONT),
+            ));
+        }
         if let Some(surface) = &node.native
             && let Some(view) = self.natives.views.borrow().get(surface.as_ref())
         {
@@ -5855,7 +6471,7 @@ impl SurfaceView {
             .top_0()
             .left_0()
             .right_0()
-            .bottom_0()
+            .bottom(px(outline.dock.get()))
             .overflow_y_scroll()
             .track_scroll(&outline.handle)
             .scroll_layer_driven()
@@ -5987,7 +6603,7 @@ impl SurfaceView {
                 .map(str::to_owned);
         }
         Some(match &node.unit {
-            Some(unit) if !text.is_empty() => format!("{text} {unit}"),
+            Some(unit) if !text.is_empty() => pm_shell::text::with_unit(&text, unit),
             _ => text,
         })
     }
@@ -6305,6 +6921,55 @@ impl SurfaceView {
                     v.end_drag(cx);
                 }));
         }
+        // Items dragged from any panel (`data-pm-drop="items"`): moves over
+        // it are `dragover` and the release is `drop`, each saying where in
+        // it (`x`, `y`, its own points), what (`item`, `label`) and from
+        // which panel.
+        if events.item_drop {
+            let target = rgb(self.table.tokens.colors.selected_fill);
+            let anchors = self.anchors.clone();
+            let detail_of = move |drag: &PanelDrag, at: Point<Pixels>, bounds: Option<Bounds<Pixels>>| {
+                let (x, y) = bounds.map_or((0., 0.), |b| {
+                    (f32::from(at.x - b.origin.x) as f64, f32::from(at.y - b.origin.y) as f64)
+                });
+                EventDetail {
+                    value: Some(serde_json::json!({
+                        "x": x, "y": y,
+                        "item": drag.item.as_ref().map(|s| s.to_string()),
+                        "label": drag.label.to_string(),
+                        "panel": drag.panel,
+                    })),
+                    ..Default::default()
+                }
+            };
+            let over = detail_of.clone();
+            element = element
+                .child(
+                    canvas(
+                        move |bounds, _, _| {
+                            anchors.borrow_mut().insert(id, bounds);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+                .on_drag_over::<PanelDrag>(move |style, _, _, _| style.bg(target))
+                .on_drag_move(cx.listener(move |v, event: &DragMoveEvent<PanelDrag>, _, cx| {
+                    if !event.bounds.contains(&event.event.position) {
+                        return;
+                    }
+                    let detail = over(event.drag(cx), event.event.position, Some(event.bounds));
+                    v.send(id, "dragover", detail, cx);
+                }))
+                .on_drop(cx.listener(move |v, drag: &PanelDrag, window, cx| {
+                    cx.stop_propagation();
+                    let bounds = v.anchors.borrow().get(&id).copied();
+                    let detail = detail_of(drag, window.mouse_position(), bounds);
+                    v.send(id, "drop", detail, cx);
+                    v.end_drag(cx);
+                }));
+        }
         // A panel item lifts after the drag threshold: the panel learns of
         // it (`dragstart`), and the timeline, the viewer and the panel's own
         // targets take it.
@@ -6504,7 +7169,7 @@ impl SurfaceView {
         }
         let group = node.hover_group;
         if wash || events.hover || group {
-            element = element.on_hover(cx.listener(move |v, hovered: &bool, _, cx| {
+            element = element.on_hover(cx.listener(move |v, hovered: &bool, window, cx| {
                 // The pointer crossed a group: draw again, which finds the
                 // groups under it (`hovered_groups`).
                 if group {
@@ -6522,9 +7187,53 @@ impl SurfaceView {
                     } else {
                         "pointerleave"
                     };
-                    v.pointer(id, event, EventDetail::default(), cx);
+                    // Where the pointer came in or left, as a browser's
+                    // mouseenter says (a skimming canvas starts there).
+                    let detail =
+                        v.detail(window.mouse_position(), None, 0, 0, window.modifiers());
+                    v.pointer(id, event, detail, cx);
                 }
             }));
+        }
+        // A node that follows the pointer while hovered (`onPointerEnter`,
+        // `onPointerMove`: a browser's skimming filmstrip) gets its moves
+        // with no button down too, `value` saying where across it the
+        // pointer is (`{ u, v }`, 0 to 1).
+        if events.hover && events.pointer_move {
+            let anchors = self.anchors.clone();
+            element = element
+                .child(
+                    canvas(
+                        move |bounds, _, _| {
+                            anchors.borrow_mut().insert(id, bounds);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+                .on_mouse_move(cx.listener(move |v, event: &MouseMoveEvent, _, cx| {
+                    if event.pressed_button.is_some() || v.capture.is_some() {
+                        return;
+                    }
+                    let Some(b) = v.anchors.borrow().get(&id).copied() else {
+                        return;
+                    };
+                    if !b.contains(&event.position) {
+                        return;
+                    }
+                    let along = |p: Pixels, o: Pixels, len: Pixels| {
+                        (f32::from(p - o) / f32::from(len).max(1.)).clamp(0., 1.) as f64
+                    };
+                    let detail = EventDetail {
+                        value: Some(serde_json::json!({
+                            "u": along(event.position.x, b.origin.x, b.size.width),
+                            "v": along(event.position.y, b.origin.y, b.size.height),
+                        })),
+                        ..v.detail(event.position, None, 0, 0, event.modifiers)
+                    };
+                    v.pointer(id, "pointermove", detail, cx);
+                }));
         }
         if events.wheel {
             element = element.on_scroll_wheel(cx.listener(
@@ -6570,10 +7279,16 @@ impl SurfaceView {
         // covers its neighbours.
         if let Some(title) = self.tooltip_title(node.id) {
             let tokens = self.table.tokens.clone();
+            let resolved = self.resolve_tooltip_style(node.id);
             let (source, id) = (cx.entity().downgrade(), node.id);
             element = element.tooltip(move |_, cx| {
-                let (title, tokens, source) = (title.clone(), tokens.clone(), source.clone());
-                cx.new(|_| Tooltip::following(source, id, title, tokens))
+                let (title, tokens, source, resolved) = (
+                    title.clone(),
+                    tokens.clone(),
+                    source.clone(),
+                    resolved.clone(),
+                );
+                cx.new(|_| Tooltip::following_with_style(source, id, title, tokens, resolved))
                     .into()
             });
         }
@@ -6782,7 +7497,24 @@ impl SurfaceView {
             );
         }
         match &node.kit {
+            // The drawn check (no AppKit slot): the look's checkbox family,
+            // `secondary` in the stock look; the mark is cut out of the box.
             Kit::Check(on) => {
+                let look_color = t.look_ink(Slot::checkbox_ink(*on), Host::V4).rgb;
+                let color = if let Some(cs) = node.control_style.as_ref().filter(|cs| cs.has_override) {
+                    if *on {
+                        cs.selected_fill
+                            .or(cs.accent)
+                            .or(cs.text_color)
+                            .unwrap_or(look_color)
+                    } else {
+                        cs.text_color
+                            .or(cs.muted_text_color)
+                            .unwrap_or(look_color)
+                    }
+                } else {
+                    look_color
+                };
                 element = element.child(pm_shell::symbol::symbol(
                     if *on {
                         "checkmark.square.fill"
@@ -6791,7 +7523,7 @@ impl SurfaceView {
                     },
                     t.metrics.symbol_panel,
                     pm_shell::symbol::Weight::Regular,
-                    t.colors.secondary,
+                    color,
                     window,
                 ));
             }
@@ -6836,8 +7568,8 @@ impl SurfaceView {
             Kit::QueueProgress { value, ring } => {
                 if *ring {
                     let value = *value;
-                    let accent = t.colors.accent;
-                    let track = t.colors.field;
+                    let accent = t.look_ink(Slot::ProgressFill, Host::V4).rgb;
+                    let track = t.look_ink(Slot::ProgressTrack, Host::V4).rgb;
                     let stroke = t.metrics.export_job_progress_height;
                     let side = t.metrics.symbol_panel;
                     element = element.child(canvas(|_,_,_|(), move |bounds,_,window,_| {
@@ -6854,19 +7586,21 @@ impl SurfaceView {
                         }
                     }).size(px(side)).flex_none());
                 } else {
+                    let (track, fill) = (t.look_ink(Slot::ProgressTrack, Host::V4).rgb, t.look_ink(Slot::ProgressFill, Host::V4).rgb);
                     element = element.child(div().h(px(t.metrics.export_job_progress_height)).w_full()
-                        .rounded(px(t.metrics.border)).overflow_hidden().bg(rgb(t.colors.field))
-                        .child(div().h_full().w(relative(*value)).bg(rgb(t.colors.accent))));
+                        .rounded(px(t.metrics.border)).overflow_hidden().bg(rgb(track))
+                        .child(div().h_full().w(relative(*value)).bg(rgb(fill))));
                 }
             }
+            // Track and fill are the look's progress family.
             Kit::Progress(Some(value)) => {
                 let track = div()
                     .h(px(t.metrics.inner_radius))
                     .w_full()
                     .rounded(px(t.metrics.inner_radius / 2.))
                     .overflow_hidden()
-                    .bg(rgb(t.colors.field))
-                    .child(div().h_full().w(relative(*value)).bg(rgb(t.colors.accent)));
+                    .bg(rgb(t.look_ink(Slot::ProgressTrack, Host::V4).rgb))
+                    .child(div().h_full().w(relative(*value)).bg(rgb(t.look_ink(Slot::ProgressFill, Host::V4).rgb)));
                 element = element.child(track);
             }
             Kit::Gizmo {
@@ -6927,12 +7661,34 @@ impl SurfaceView {
                             },
                             t.metrics.symbol_inline,
                             pm_shell::symbol::Weight::Regular,
-                            t.colors.muted,
+                            t.look_ink(Slot::DisclosureInk, Host::V4).rgb,
                             window,
                         )),
                 );
             }
             Kit::Secure | Kit::Anchored { .. } | Kit::None => {}
+        }
+        // Opened content springs in where it stands: from clear and a gap
+        // above its place, once, as the disclosure opens it.
+        if node.reveal {
+            let amount = {
+                let mut values = self.motion.values.borrow_mut();
+                let value = values.entry(node.id | REVEAL_KEY).or_insert_with(|| {
+                    let mut value = pm_design::motion::Animated::unit(0.);
+                    value.to(1., t.spring(pm_design::motion::Preset::Enter));
+                    value
+                });
+                if value.moving() {
+                    window.request_animation_frame();
+                }
+                value.get().clamp(0., 1.)
+            };
+            if amount < 1. {
+                element = element
+                    .opacity(amount)
+                    .relative()
+                    .top(px((amount - 1.) * t.metrics.gap));
+            }
         }
         // A symbol leading a line of text stands in the text's leading
         // inset, level with its first line; the words keep the width and
@@ -6955,7 +7711,7 @@ impl SurfaceView {
             };
             // A chevron whose menu is open turns to point up, on a spring
             // a second press interrupts.
-            let degrees = node.turn.map_or(0., |up| {
+            let degrees = node.turn.or(node.disclose).map_or(0., |up| {
                 // Its own key: the same chevron may also be a pill's reveal.
                 let key = node.id | TURN_KEY;
                 let spring = t.spring(pm_design::motion::Preset::Layout);
@@ -6974,12 +7730,21 @@ impl SurfaceView {
                 {
                     window.request_animation_frame();
                 }
-                pm_shell::pill::turn_degrees(amount)
+                if node.disclose.is_some() {
+                    pm_shell::pill::turn_degrees(amount / 2.)
+                } else {
+                    pm_shell::pill::turn_degrees(amount)
+                }
             });
+            let weight = if self.publication.panel == "status-bar" {
+                pm_shell::symbol::Weight::Medium
+            } else {
+                pm_shell::symbol::Weight::Regular
+            };
             let glyph = pm_shell::symbol::symbol_turned(
                 symbol,
                 node.symbol_size,
-                pm_shell::symbol::Weight::Regular,
+                weight,
                 ink,
                 degrees,
                 window,
@@ -7009,6 +7774,19 @@ impl SurfaceView {
         }
         if let Some(text) = &node.text {
             if node.component == Some(Component::PopUpButton) {
+                let chevron_color = if node.disabled {
+                    node.control_style
+                        .as_ref()
+                        .filter(|cs| cs.has_override)
+                        .and_then(|cs| cs.muted_text_color)
+                        .unwrap_or(t.colors.muted)
+                } else {
+                    node.control_style
+                        .as_ref()
+                        .filter(|cs| cs.has_override)
+                        .and_then(|cs| cs.muted_text_color.or(cs.text_color))
+                        .unwrap_or(t.colors.secondary)
+                };
                 // Native slots return before decoration. This is the kit's
                 // real non-AppKit rendering, using the same published title.
                 element = element
@@ -7018,7 +7796,7 @@ impl SurfaceView {
                         "chevron.up.chevron.down",
                         t.metrics.symbol_inline,
                         pm_shell::symbol::Weight::Regular,
-                        if node.disabled { t.colors.muted } else { t.colors.secondary },
+                        chevron_color,
                         window,
                     ));
             } else {
@@ -7034,9 +7812,9 @@ impl SurfaceView {
                 element = element.child(
                     InteractiveText::new(("prose-link", node.id), text).on_click(
                         links.iter().map(|(range, _)| range.clone()).collect(),
-                        move |index, _, _| {
+                        move |index, _, cx| {
                             if let Some((_, href)) = links.get(index) {
-                                crate::platform::open_url(href);
+                                open_prose_link(href, cx);
                             }
                         },
                     ),
@@ -7049,7 +7827,7 @@ impl SurfaceView {
             if let Some(unit) = &node.unit {
                 element = element.child(
                     div()
-                        .ml(px(t.space.hair))
+                        .ml(px(pm_shell::text::unit_gap(unit, t.space.hair)))
                         .text_color(rgb(t.colors.muted))
                         .child(unit.clone()),
                 );
@@ -7080,6 +7858,28 @@ impl SurfaceView {
             .when(in_row && own.is_none(), |d| d.flex_1())
             .when(!in_row, |d| d.flex_none().w_full())
             .min_w(px(0.))
+            .when_some(
+                node.control_style.as_ref().filter(|cs| cs.has_override),
+                |mut d, cs| {
+                    d = d.rounded(px(cs.radius));
+                    if let Some(fill) = cs.fill {
+                        d = d.bg(rgb(fill));
+                    }
+                    if let Some(bc) = cs.border_color {
+                        d = d.border_color(rgb(bc));
+                    }
+                    if cs.border_width > 0.0 {
+                        d = d.border(px(cs.border_width));
+                    }
+                    if (cs.opacity - 1.0).abs() > f32::EPSILON {
+                        d = d.opacity(cs.opacity);
+                    }
+                    if cs.shadow == Some(false) {
+                        d.style().box_shadow = None;
+                    }
+                    d
+                },
+            )
             .child(field.clone())
             .children(self.probe(id));
         if let Some(ax) = &node.ax {
@@ -7255,6 +8055,9 @@ fn file_drop(paths: &[std::path::PathBuf], alt: bool) -> EventDetail {
 const TURN_KEY: Id = 1 << 62;
 /// Marks a split pill part's lit (brightening) value in the motion values.
 const LIT_KEY: Id = 1 << 61;
+/// Marks a revealed node's spring-in value in the motion values.
+const REVEAL_KEY: Id = 1 << 60;
+const FOLDER_KEY: Id = 1 << 59;
 
 /// A token colour as GPUI holds it, back to 0xRRGGBB.
 fn ink_of(color: Hsla) -> u32 {
@@ -7265,6 +8068,10 @@ fn ink_of(color: Hsla) -> u32 {
 
 impl Render for SurfaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.settle > 0 {
+            self.settle -= 1;
+            window.request_animation_frame();
+        }
         // Split pills set their parts' ink again as they are built.
         self.pill_ink.borrow_mut().clear();
         let painted = std::mem::take(&mut *self.painted_groups.borrow_mut());
@@ -7436,6 +8243,7 @@ impl Render for SurfaceView {
 pub(crate) struct Tooltip {
     title: SharedString,
     tokens: pm_design::Tokens,
+    resolved: Option<pm_design::ResolvedControlStyle>,
     /// The node it describes: its title is read again at each draw, so a
     /// press that changes it (a disclosure's Expand to Collapse, applied when
     /// the panel republishes) never leaves the old words up while hovered.
@@ -7449,9 +8257,20 @@ impl Tooltip {
         title: SharedString,
         tokens: pm_design::Tokens,
     ) -> Self {
+        Self::following_with_style(view, id, title, tokens, None)
+    }
+    /// A tooltip for node `id` of `view` with an optional resolved control style.
+    pub(crate) fn following_with_style(
+        view: WeakEntity<SurfaceView>,
+        id: Id,
+        title: SharedString,
+        tokens: pm_design::Tokens,
+        resolved: Option<pm_design::ResolvedControlStyle>,
+    ) -> Self {
         Self {
             title,
             tokens,
+            resolved,
             source: Some((view, id)),
         }
     }
@@ -7476,7 +8295,13 @@ impl Render for Tooltip {
             Some((name, help)) => (SharedString::from(name.to_owned()), Some(help.to_owned())),
             None => (self.title.clone(), None),
         };
-        div()
+        let help_color = self
+            .resolved
+            .as_ref()
+            .filter(|cs| cs.has_override)
+            .and_then(|cs| cs.muted_text_color.or(cs.text_color))
+            .unwrap_or(t.colors.secondary);
+        let mut bubble = div()
             .flex()
             .flex_col()
             .px(px(t.metrics.gap))
@@ -7492,8 +8317,44 @@ impl Render for Tooltip {
             .max_w(px(t.metrics.value_column * 2.))
             .child(name)
             .when_some(help, |d, help| {
-                d.child(div().text_color(rgb(t.colors.secondary)).child(help))
-            })
+                d.child(div().text_color(rgb(help_color)).child(help))
+            });
+        if let Some(cs) = self.resolved.as_ref().filter(|cs| cs.has_override) {
+            bubble = bubble.rounded(px(cs.radius));
+            if let Some(fill) = cs.fill {
+                if cs.material.is_glass()
+                    && let Some(alpha) = cs.glass_opacity
+                {
+                    bubble = bubble.bg(pm_shell::kit::ink(fill, alpha));
+                } else {
+                    bubble = bubble.bg(rgb(fill));
+                }
+            } else if cs.material.is_glass()
+                && let Some(tint) = cs.glass_tint
+            {
+                bubble = bubble.bg(pm_shell::kit::ink(tint, cs.glass_opacity.unwrap_or(0.68)));
+            }
+            if let Some(bc) = cs.border_color {
+                let bw = if cs.border_width > 0.0 {
+                    cs.border_width
+                } else {
+                    t.metrics.border.max(1.0)
+                };
+                bubble = bubble.border(px(bw)).border_color(rgb(bc));
+            } else if cs.border_width > 0.0 {
+                bubble = bubble.border(px(cs.border_width));
+            }
+            if let Some(tc) = cs.text_color {
+                bubble = bubble.text_color(rgb(tc));
+            }
+            if (cs.opacity - 1.0).abs() > f32::EPSILON {
+                bubble = bubble.opacity(cs.opacity);
+            }
+            if cs.shadow == Some(false) {
+                bubble = bubble.shadow_none();
+            }
+        }
+        bubble
     }
 }
 /// What to announce: statuses that appeared or changed since the last frame,
@@ -7516,6 +8377,26 @@ pub(crate) fn status_announcements(
     };
     *seen = Some(current);
     messages
+}
+/// Opens a validated prose link: web/mailto links go to the browser/mail app,
+/// while local paths and `file://` URLs are resolved off the main thread and
+/// opened safely as documents/folders (or revealed in Finder for executables).
+fn open_prose_link(href: &str, cx: &App) {
+    match crate::v4_compile::classify_prose_link(href) {
+        Some(crate::v4_compile::ProseLink::Web(url)) => {
+            crate::platform::open_url(&url);
+        }
+        Some(crate::v4_compile::ProseLink::LocalFile(raw)) => {
+            cx.background_executor()
+                .spawn(async move {
+                    if let Err(err) = crate::platform::open_local_link(&raw) {
+                        eprintln!("Powermove: could not open link `{raw}`: {err}");
+                    }
+                })
+                .detach();
+        }
+        None => {}
+    }
 }
 /// A paragraph of styled runs: bold and italic as the system font draws
 /// them, code on a quiet fill, links in the accent's text ink.
@@ -7542,7 +8423,13 @@ fn rich_text(
                 style.color = Some(ink(t.colors.text));
             }
             if bits & Rich::LINK != 0 {
-                style.color = Some(ink(t.colors.accent_text));
+                let link_ink = ink(t.colors.accent_text);
+                style.color = Some(link_ink);
+                style.underline = Some(UnderlineStyle {
+                    thickness: px(1.),
+                    color: Some(link_ink),
+                    wavy: false,
+                });
             }
             let mut boundaries = vec![range.start, range.end];
             if let Some(selected) = &selected {
@@ -7589,6 +8476,104 @@ fn segments(surface: &pm_surface::Surface, node: &pm_surface::Node) -> (Vec<Valu
         ids.push(child.id);
     }
     (options, selected, ids)
+}
+fn v4_control_surface(panel_name: &str) -> &'static str {
+    match panel_name {
+        "inspector" | "layer-effects" => "inspector",
+        "timeline" => "timeline",
+        "viewer" => "viewer",
+        "settings" => "settings",
+        _ => "panel",
+    }
+}
+
+fn has_control_override_entry(controls: &pm_design::ControlStyleRegistry, id: &str) -> bool {
+    controls.controls.get(id).is_some_and(|s| !s.is_empty())
+        || controls.controls.iter().any(|(pattern, style)| {
+            !style.is_empty()
+                && pattern
+                    .strip_suffix('*')
+                    .is_some_and(|prefix| id.starts_with(prefix))
+        })
+}
+
+fn interface_field_bare(
+    bare: bool, composer: bool, style: Option<&pm_design::ResolvedControlStyle>,
+) -> bool {
+    bare || composer || style.is_some_and(|cs| cs.has_override && cs.fill.is_some())
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn interface_field_fill_does_not_stick_after_reset() {
+    let tokens = pm_design::Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility::default());
+    let mut style = pm_design::ResolvedControlStyle::unmodified(&tokens);
+    style.has_override = true;
+    style.fill = Some(0x222222);
+    assert!(interface_field_bare(false, false, Some(&style)));
+    assert!(!interface_field_bare(false, false, None));
+    assert!(interface_field_bare(true, false, None));
+    assert!(interface_field_bare(false, true, None));
+}
+
+fn resolve_native_control_style(
+    controls: &pm_design::ControlStyleRegistry,
+    tokens: &pm_design::Tokens,
+    panel: &str,
+    kind: crate::v4_control::Kind,
+    node_id: Option<&str>,
+) -> pm_design::ResolvedControlStyle {
+    use crate::v4_control::Kind;
+    if controls.is_empty()
+        || panel.eq_ignore_ascii_case("settings")
+        || pm_design::is_protected_ui_target(panel).is_some()
+    {
+        return pm_design::ResolvedControlStyle::unmodified(tokens);
+    }
+    let (class, native_id, v4_id) = match kind {
+        Kind::Popup | Kind::PopupTrigger => ("select", "native.popup", "v4.select"),
+        Kind::Segmented => ("segmented", "native.segmented", "v4.segmented"),
+        Kind::Slider => ("slider", "native.slider", "v4.slider"),
+        Kind::Push => ("button", "native.button", "v4.button"),
+        Kind::Checkbox | Kind::Radio => ("checkbox", "native.button", "v4.checkbox"),
+        Kind::Search => ("input", "native.search", "v4.input"),
+        Kind::Text => ("input", "native.text", "v4.input"),
+        Kind::Well => ("button", "native.well", "v4.button"),
+        Kind::Switch => ("switch", "native.switch", "v4.switch"),
+    };
+    let effective_class = match kind {
+        Kind::Popup | Kind::PopupTrigger
+            if !controls.classes.contains_key("select")
+                && controls.classes.contains_key("popup") =>
+        {
+            "popup"
+        }
+        Kind::Search
+            if !controls.classes.contains_key("input")
+                && controls.classes.contains_key("search") =>
+        {
+            "search"
+        }
+        _ => class,
+    };
+    let surface = v4_control_surface(panel);
+    let normalized_node_id = node_id.map(|nid| nid.replace(':', "."));
+    let target_id = if let Some(nid) = node_id
+        && has_control_override_entry(controls, nid)
+    {
+        nid
+    } else if let Some(norm) = normalized_node_id.as_deref()
+        && has_control_override_entry(controls, norm)
+    {
+        norm
+    } else if has_control_override_entry(controls, native_id) {
+        native_id
+    } else if has_control_override_entry(controls, v4_id) {
+        v4_id
+    } else {
+        node_id.unwrap_or(native_id)
+    };
+    controls.resolve(tokens, effective_class, surface, target_id)
 }
 fn modified(modifiers: Modifiers) -> EventDetail {
     EventDetail {
@@ -7812,6 +8797,25 @@ mod tests {
     use serde_json::json;
 
     #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn interface_retheme_does_not_restart_identical_pending_compile(cx: &mut gpui::TestAppContext) {
+        use crate::v4_view_tests::{rig, publication, window};
+        let rig = rig("inspector", 1);
+        let (view, mut vcx) = window(cx, &rig, publication(&rig), Default::default());
+        view.update(&mut vcx, |v, cx| {
+            let mut tokens = v.tokens().clone();
+            tokens.metrics.control_radius += 1.;
+            let controls = v.controls().clone();
+            v.retheme_with_controls(tokens.clone(), controls.clone(), cx);
+            let ticket = v.latest;
+            for _ in 0..16 {
+                v.retheme_with_controls(tokens.clone(), controls.clone(), cx);
+            }
+            assert_eq!(v.latest, ticket);
+            assert_eq!(v.desired_table().tokens, tokens);
+        });
+    }
+
     #[gpui::test]
     fn queue_busy_range_is_marked_sent_only_after_ack(cx: &mut gpui::TestAppContext) {
         use crate::v4_view_tests::{rig, settle, window};
@@ -8050,7 +9054,7 @@ fn button_held() -> bool {
     }
     #[cfg(target_os = "macos")]
     {
-        if cfg!(test) {
+        if cfg!(test) || crate::session::DISPATCHING.get().is_some() {
             true
         } else {
             pm_shell::left_button_held()

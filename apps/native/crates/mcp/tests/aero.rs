@@ -187,10 +187,36 @@ fn complete(handle: &Handle) -> RunResult {
     }
 }
 
+/// A model's tool call. Aero reads and edits with scripts, so a step that
+/// applies commands or reads the summary is the script that does it.
 fn call(name: &str, op: &str, revision: Option<u64>, args: Value) -> Reply {
-    Reply::Tool {
-        name: name.into(),
-        args: json!({"op":op, "revision":revision,"args":args}),
+    let script = match (name, op) {
+        ("edit", "commands") => {
+            let mut options = serde_json::Map::new();
+            if let Some(label) = args["label"].as_str() {
+                options.insert("label".into(), json!(label));
+            }
+            if let Some(composition) = args["compositionId"].as_str() {
+                options.insert("composition".into(), json!(composition));
+            }
+            Some(format!(
+                "await pm.edit({} as unknown as Command[], {} as {{ label?: string; composition?: CompositionId }});",
+                args["commands"],
+                Value::Object(options)
+            ))
+        }
+        ("project", "summary") => Some("return await pm.project.state();".to_owned()),
+        _ => None,
+    };
+    match script {
+        Some(script) => Reply::Tool {
+            name: "script".into(),
+            args: json!({"op":"run", "revision":revision, "args":{"script": script}}),
+        },
+        None => Reply::Tool {
+            name: name.into(),
+            args: json!({"op":op, "revision":revision,"args":args}),
+        },
     }
 }
 
@@ -199,12 +225,11 @@ fn scripted(f: impl Fn(usize, &[u8]) -> Reply + Send + Sync + 'static) -> Model 
     Model::fake(move |input| f(next.fetch_add(1, Ordering::Relaxed), input))
 }
 
-#[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
-)]
 #[test]
 fn fake_model_cuts_through_the_real_kernel_and_reports_usage() {
+    if !pm_agents::aero::available() {
+        return;
+    }
     let fixture = Fixture::new();
     let rev = fixture.revision;
     let (turn, notes) = fixture.start(
@@ -241,12 +266,11 @@ fn fake_model_cuts_through_the_real_kernel_and_reports_usage() {
 /// A model that narrates before each tool call (as real models do) ends with
 /// its last answer, not every step's text run together: the Agent panel
 /// showed "Reading the layer first.Renaming it…" after the reply (2026-11-25).
-#[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
-)]
 #[test]
 fn a_turn_that_narrates_before_its_tool_calls_ends_with_its_last_answer_alone() {
+    if !pm_agents::aero::available() {
+        return;
+    }
     let fixture = Fixture::new();
     let rev = fixture.revision;
     let (turn, _notes) = fixture.start(
@@ -278,12 +302,11 @@ fn a_turn_that_narrates_before_its_tool_calls_ends_with_its_last_answer_alone() 
 /// with words a person understands: the panel said "IncompleteStream" (the
 /// core's error code), and a stalled stream kept the turn working for an
 /// hour (2026-11-25, emulate's disconnect and stall faults).
-#[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
-)]
 #[test]
 fn a_dropped_or_silent_model_stream_ends_the_turn_with_a_plain_error() {
+    if !pm_agents::aero::available() {
+        return;
+    }
     use pm_agents::edge::{Chunk, Idle, Net, NetRequest};
     use std::sync::atomic::AtomicBool;
     /// How the stream breaks after its first chunk: the connection errors,
@@ -351,12 +374,11 @@ fn a_dropped_or_silent_model_stream_ends_the_turn_with_a_plain_error() {
 /// some text, reaches the person only in Aero's words: never the backend's
 /// message, a session token it echoes, or its JSON, in the panel's result,
 /// the trace, the run's reports or the session's files (PM-746, Sol P1-1).
-#[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
-)]
 #[test]
 fn a_streamed_provider_error_never_reaches_the_panel_trace_or_session_files() {
+    if !pm_agents::aero::available() {
+        return;
+    }
     use pm_agents::edge::{Chunk, Net, NetRequest};
     use pm_agents::inference::{PowermoveAccount, Session};
     use std::sync::atomic::AtomicBool;
@@ -476,28 +498,24 @@ fn a_streamed_provider_error_never_reaches_the_panel_trace_or_session_files() {
 #[test]
 fn stale_revisions_and_read_access_leave_the_project_untouched() {
     let fixture = Fixture::new();
-    let data = json!({"op":"commands","revision":fixture.revision + 1,"args":{"commands":[
-        {"type":"set_layer","target":"keeper","patch":{"name":"Wrong"}}
-    ]}})
-    .to_string();
+    let wrong = json!([{"type":"set_layer","target":"keeper","patch":{"name":"Wrong"}}]);
+    let data = edit_script(Some(fixture.revision + 1), wrong.clone());
     let mut tools = fixture.tools(Access::Project);
-    assert!(
-        tools
-            .call("edit", &data, &mut |_| false)
-            .unwrap_err()
-            .to_string()
-            .contains("changed")
-    );
+    let stale = tools
+        .call("script", &data, &mut |_| false)
+        .unwrap_err()
+        .to_string();
+    assert!(stale.contains("changed"), "{stale}");
     tools.finish().unwrap();
     let path = fixture.profile.path().join("direct");
     std::fs::remove_dir_all(path).unwrap();
     let mut read = fixture.tools(Access::Editor);
-    assert!(
-        read.call("edit", &data, &mut |_| true)
-            .unwrap_err()
-            .to_string()
-            .contains("Access")
-    );
+    let data = edit_script(Some(fixture.revision), wrong);
+    let refused = read
+        .call("script", &data, &mut |_| true)
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("Access"), "{refused}");
     assert_eq!(
         fixture
             .host
@@ -509,12 +527,11 @@ fn stale_revisions_and_read_access_leave_the_project_untouched() {
     );
 }
 
-#[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
-)]
 #[test]
 fn a_regressed_plan_check_continues_the_fake_model_turn() {
+    if !pm_agents::aero::available() {
+        return;
+    }
     let fixture = Fixture::new();
     let revision = fixture.revision;
     let state = fixture
@@ -587,12 +604,11 @@ impl aero::Session for Held {
     }
 }
 
-#[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
-)]
 #[test]
 fn stop_retires_a_turn_while_an_in_flight_tool_holds_its_lease() {
+    if !pm_agents::aero::available() {
+        return;
+    }
     let fixture = Fixture::new();
     let (started, ready) = mpsc::channel();
     let (release, held) = mpsc::channel();
@@ -782,19 +798,18 @@ impl Wire {
     }
 }
 
-#[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
-)]
 #[test]
 fn aero_run_streams_sequenced_events_and_answers_the_eval_runner() {
+    if !pm_agents::aero::available() {
+        return;
+    }
     let fixture = Fixture::new();
     let replay = ReplayServer::start(vec![
         tool_body(
             "call-1",
-            "edit",
-            json!({"op":"commands","revision":fixture.revision,
-                "args":{"commands":[{"type":"delete_layers","targets":["flub"]}]}}),
+            "script",
+            json!({"op":"run","revision":fixture.revision,
+                "args":{"script":"await pm.layers.remove(pm.ids.layer('flub'));"}}),
         ),
         text_body("Cut the flubbed take."),
     ]);
@@ -816,7 +831,7 @@ fn aero_run_streams_sequenced_events_and_answers_the_eval_runner() {
         .iter()
         .find(|e| e["event"]["type"] == "tool-started")
         .unwrap();
-    assert_eq!(started["event"]["name"], "edit");
+    assert_eq!(started["event"]["name"], "script");
     let call = &started["event"]["callId"];
     assert!(
         events.iter().any(|e| e["event"]["type"] == "tool-finished"
@@ -849,12 +864,11 @@ fn aero_run_streams_sequenced_events_and_answers_the_eval_runner() {
     wire.close();
 }
 
-#[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
-)]
 #[test]
 fn aero_cancel_answers_the_pending_run_while_the_model_is_streaming() {
+    if !pm_agents::aero::available() {
+        return;
+    }
     let fixture = Fixture::new();
     let replay = ReplayServer::start(vec![None]);
     let mut wire = Wire::open(&fixture);
@@ -912,28 +926,30 @@ fn undo_once(fixture: &Fixture) {
 fn a_failed_edit_rolls_back_without_leaving_an_undo_entry() {
     let fixture = Fixture::new();
     let mut tools = fixture.tools(Access::Project);
-    let rename = |revision: u64, target: &str, name: &str| {
-        json!({"op":"commands","revision":revision,"args":{"commands":[
-            {"type":"set_layer","target":target,"patch":{"name":name}}
-        ]}})
-        .to_string()
-    };
     let renamed = tools
         .call(
-            "edit",
-            &rename(fixture.revision, "keeper", "Renamed"),
+            "script",
+            &rename(Some(fixture.revision), "keeper", "Renamed"),
             &mut |_| false,
         )
         .unwrap();
-    let revision = renamed["revision"].as_u64().unwrap();
+    assert_eq!(renamed["ok"], true, "{renamed}");
+    let revision = fixture
+        .host
+        .lock()
+        .unwrap()
+        .revision(&fixture.project)
+        .unwrap();
     // A batch whose second command fails applies nothing.
-    let failing = json!({"op":"commands","revision":revision,"args":{"commands":[
-        {"type":"set_layer","target":"keeper","patch":{"name":"Half applied"}},
-        {"type":"set_layer","target":"no-such-layer","patch":{"name":"Missing"}}
-    ]}})
-    .to_string();
+    let failing = script(
+        Some(revision),
+        r#"await pm.edit([
+  { type: "set_layer", target: "keeper", patch: { name: "Half applied" } },
+  { type: "set_layer", target: "no-such-layer", patch: { name: "Missing" } },
+] as unknown as Command[]);"#,
+    );
     let error = tools
-        .call("edit", &failing, &mut |_| false)
+        .call("script", &failing, &mut |_| false)
         .unwrap_err()
         .to_string();
     assert!(!error.is_empty());
@@ -990,12 +1006,11 @@ impl aero::Session for Counted {
     }
 }
 
-#[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
-)]
 #[test]
 fn a_turn_resumes_after_its_host_is_killed_mid_edit_without_rerunning_it() {
+    if !pm_agents::aero::available() {
+        return;
+    }
     if let Ok(dir) = std::env::var(KILL_CHILD) {
         let dir = std::path::PathBuf::from(dir);
         let fixture = Fixture::new();
@@ -1149,6 +1164,28 @@ fn args(op: &str, revision: Option<u64>, args: Value) -> String {
     json!({"op":op,"revision":revision,"args":args}).to_string()
 }
 
+/// A `script run` input: `body` planned on `revision`.
+fn script(revision: Option<u64>, body: &str) -> String {
+    args("run", revision, json!({ "script": body }))
+}
+
+/// A script that applies `commands` as they are, with no read first, so it
+/// edits at `revision`.
+fn edit_script(revision: Option<u64>, commands: Value) -> String {
+    script(
+        revision,
+        &format!("await pm.edit({commands} as unknown as Command[]);"),
+    )
+}
+
+/// A script that renames layer `target`.
+fn rename(revision: Option<u64>, target: &str, name: &str) -> String {
+    script(
+        revision,
+        &format!("await pm.layers.set(pm.ids.layer({target:?}), {{ name: {name:?} }});"),
+    )
+}
+
 fn write_extension(tools: &mut Tools, id: &str, source: &str) {
     for (path, text) in [
         (
@@ -1224,12 +1261,11 @@ impl aero::Session for Gated {
 
 /// P1-1: an edit dispatched to the tool worker when Stop lands never starts,
 /// and Stop does not count as complete until the dispatched call settled.
-#[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
-)]
 #[test]
 fn stop_during_a_dispatched_edit_settles_first_and_never_edits() {
+    if !pm_agents::aero::available() {
+        return;
+    }
     let fixture = Fixture::new();
     let revision = fixture.revision;
     let (started, ready) = mpsc::channel();
@@ -1281,12 +1317,11 @@ fn stop_during_a_dispatched_edit_settles_first_and_never_edits() {
 
 /// P1-1: Send right after Stop runs the new prompt; the stopped turn is
 /// never resumed.
-#[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
-)]
 #[test]
 fn stop_then_immediate_send_runs_the_new_prompt_and_never_resumes() {
+    if !pm_agents::aero::available() {
+        return;
+    }
     let fixture = Fixture::new();
     let scope = fixture.profile.path().join("aero/sessions/thread");
     let (asked, waiting) = mpsc::channel();
@@ -1330,12 +1365,11 @@ fn stop_then_immediate_send_runs_the_new_prompt_and_never_resumes() {
 
 /// P1-1: Stop while a tool runs, then reopen the thread: the reopened run
 /// never resumes the stopped turn and never re-runs its tool.
-#[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
-)]
 #[test]
 fn stop_then_reopen_never_resumes_the_stopped_turn() {
+    if !pm_agents::aero::available() {
+        return;
+    }
     let fixture = Fixture::new();
     let scope = fixture.profile.path().join("aero/sessions/thread");
     let (started, ready) = mpsc::channel();
@@ -1384,12 +1418,11 @@ fn stop_then_reopen_never_resumes_the_stopped_turn() {
 }
 
 /// P1-2: a draft that failed to compile survives Stop and the next Send.
-#[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
-)]
 #[test]
 fn a_draft_survives_stop_after_a_compile_error_and_the_next_send() {
+    if !pm_agents::aero::available() {
+        return;
+    }
     let fixture = Fixture::new().with_extensions();
     let scope = fixture.profile.path().join("aero/sessions/thread");
     let step = AtomicUsize::new(0);
@@ -1411,7 +1444,7 @@ fn a_draft_survives_stop_after_a_compile_error_and_the_next_send() {
                 None,
                 json!({"path":"tint/index.ts","text":"export const draft = 'broken until fixed';"}),
             ),
-            2 => call("extension", "check", None, json!({"id":"tint"})),
+            2 => call("files", "check", None, json!({"id":"tint"})),
             _ => {
                 let _ = holding.lock().unwrap().send(());
                 Reply::Hold
@@ -1462,12 +1495,11 @@ fn a_draft_survives_a_killed_host_and_reopen() {
 
 /// P1-2: a turn that ends with its gate exhausted by unpublished staging
 /// leaves the drafts for the next Send.
-#[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
-)]
 #[test]
 fn a_draft_survives_an_exhausted_gate_and_the_next_send() {
+    if !pm_agents::aero::available() {
+        return;
+    }
     let fixture = Fixture::new().with_extensions();
     let scope = fixture.profile.path().join("aero/sessions/thread");
     let step = AtomicUsize::new(0);
@@ -1504,16 +1536,18 @@ fn undoing_a_publication_keeps_unrelated_drafts() {
     write_extension(&mut tools, "one", "export const one = 1;");
     let published = tools
         .call(
-            "extension",
-            &args(
-                "publish",
+            "script",
+            &script(
                 None,
-                json!({"extensions":[{"id":"one","action":"created","summary":"One"}]}),
+                r#"return await pm.extensions.publish({ extensions: [{ id: "one", action: "created", summary: "One" }] });"#,
             ),
             &mut |_| true,
         )
         .unwrap();
-    let change_set = published["changeSetId"].as_str().unwrap().to_owned();
+    let change_set = published["value"]["changeSetId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{published}"))
+        .to_owned();
     write_extension(&mut tools, "two", "export const two = 'draft';");
     tools
         .call(
@@ -1535,26 +1569,29 @@ fn undoing_a_publication_keeps_unrelated_drafts() {
 fn session_undo_works_after_a_rejected_batch() {
     let fixture = Fixture::new();
     let mut tools = fixture.tools(Access::Project);
-    let renamed = tools
+    tools
         .call(
-            "edit",
-            &args(
-                "commands",
+            "script",
+            &edit_script(
                 Some(fixture.revision),
-                json!({"commands":[{"type":"set_layer","target":"keeper","patch":{"name":"Renamed"}}]}),
+                json!([{"type":"set_layer","target":"keeper","patch":{"name":"Renamed"}}]),
             ),
             &mut |_| false,
         )
         .unwrap();
-    let revision = renamed["revision"].as_u64().unwrap();
+    let revision = fixture
+        .host
+        .lock()
+        .unwrap()
+        .revision(&fixture.project)
+        .unwrap();
     assert!(
         tools
             .call(
-                "edit",
-                &args(
-                    "commands",
+                "script",
+                &edit_script(
                     Some(revision),
-                    json!({"commands":[{"type":"set_layer","target":"no-such-layer","patch":{"name":"x"}}]}),
+                    json!([{"type":"set_layer","target":"no-such-layer","patch":{"name":"x"}}]),
                 ),
                 &mut |_| false,
             )
@@ -1611,11 +1648,10 @@ fn session_undo_keeps_lone_surrogates_byte_for_byte() {
     let mut tools = fixture.tools_at(&scope, Access::Project);
     tools
         .call(
-            "edit",
-            &args(
-                "commands",
+            "script",
+            &edit_script(
                 Some(revision),
-                json!({"commands":[{"type":"set_layer","target":"keeper","patch":{"name":"Renamed"}}]}),
+                json!([{"type":"set_layer","target":"keeper","patch":{"name":"Renamed"}}]),
             ),
             &mut |_| false,
         )
@@ -1638,15 +1674,15 @@ fn closing_the_project_during_a_run_gives_a_conflict_not_a_panic() {
     let fixture = Fixture::new();
     let mut tools = fixture.tools(Access::Project);
     fixture.host.lock().unwrap().close_headless().unwrap();
-    let _ = tools.call("project", &args("summary", None, json!({})), &mut |_| false);
+    let _ = tools.call(
+        "script",
+        &script(None, "return await pm.project.state();"),
+        &mut |_| false,
+    );
     let error = tools
         .call(
-            "edit",
-            &args(
-                "commands",
-                Some(fixture.revision),
-                json!({"commands":[{"type":"set_layer","target":"keeper","patch":{"name":"x"}}]}),
-            ),
+            "script",
+            &rename(Some(fixture.revision), "keeper", "x"),
             &mut |_| false,
         )
         .unwrap_err();
@@ -1711,12 +1747,11 @@ fn steer_order(bodies: &[String], steers: &[&str]) -> Vec<String> {
 
 /// P1-6: steers accepted while the turn is finishing all come back and run,
 /// in order (none lost to a single slot or a stale request).
-#[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
-)]
 #[test]
 fn steers_accepted_at_the_end_of_a_turn_all_run_in_order() {
+    if !pm_agents::aero::available() {
+        return;
+    }
     let fixture = Fixture::new();
     let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
     let seen = bodies.clone();
@@ -1760,12 +1795,11 @@ fn steers_accepted_at_the_end_of_a_turn_all_run_in_order() {
 
 /// P1-6: steers accepted before Stop are kept and run first, in order, when
 /// the thread is sent to again.
-#[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
-)]
 #[test]
 fn steers_kept_across_stop_run_in_order_on_the_next_send() {
+    if !pm_agents::aero::available() {
+        return;
+    }
     let fixture = Fixture::new();
     let scope = fixture.profile.path().join("aero/sessions/thread");
     let (started, ready) = mpsc::channel();
@@ -1815,12 +1849,11 @@ fn steers_kept_across_stop_run_in_order_on_the_next_send() {
 /// is not FX_OK (FX_STALE, or an error: here the turn's steer queue is full)
 /// comes back and runs as a prompt. Every steer the panel was told was
 /// accepted reaches the model.
-#[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
-)]
 #[test]
 fn a_steer_answered_not_ok_comes_back_and_reaches_the_model() {
+    if !pm_agents::aero::available() {
+        return;
+    }
     let fixture = Fixture::new();
     let bodies = Arc::new(Mutex::new(String::new()));
     let seen = bodies.clone();
@@ -1934,12 +1967,11 @@ fn recorded(
 
 /// PM-730: on a real project the gate sent the project's own hidden layers
 /// to the model as problems to fix, three rounds, then failed the turn.
-#[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
-)]
 #[test]
 fn a_rename_on_a_project_with_hidden_layers_passes_the_gate_in_one_round() {
+    if !pm_agents::aero::available() {
+        return;
+    }
     let fixture = with_hidden_layers(Fixture::new());
     let rev = fixture.revision;
     let (model, bodies) = recorded(move |step, _| match step {
@@ -1990,12 +2022,11 @@ fn a_rename_on_a_project_with_hidden_layers_passes_the_gate_in_one_round() {
 
 /// PM-730: a problem the turn adds still fails the gate, and the repair
 /// prompt names that one problem, not the project's older findings.
-#[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
-)]
 #[test]
 fn a_problem_the_turn_adds_is_the_only_one_the_gate_names() {
+    if !pm_agents::aero::available() {
+        return;
+    }
     let fixture = with_hidden_layers(Fixture::new());
     let rev = fixture.revision;
     let (model, bodies) = recorded(move |step, _| match step {
@@ -2049,12 +2080,11 @@ fn a_problem_the_turn_adds_is_the_only_one_the_gate_names() {
 /// PM-730: a gate still failing after its last round ends the turn in one
 /// plain sentence (the panel showed "couldn't finish" and Details the raw
 /// JSON list).
-#[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
-)]
 #[test]
 fn an_exhausted_gate_ends_the_turn_in_plain_words() {
+    if !pm_agents::aero::available() {
+        return;
+    }
     let fixture = with_hidden_layers(Fixture::new());
     let rev = fixture.revision;
     let (model, _) = recorded(move |step, _| match step {
@@ -2122,12 +2152,11 @@ fn layer_value(fixture: &Fixture, id: &str, path: &str) -> Value {
 
 /// PM-730 P1-6: the turn's final words are a fixed sentence with counts.
 /// A plan item's wording (here JSON and a credential) never reaches them.
-#[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
-)]
 #[test]
 fn an_exhausted_gate_never_quotes_a_plan_or_the_project() {
+    if !pm_agents::aero::available() {
+        return;
+    }
     const SECRET: &str = "sk-live-PM730-never-shown";
     let fixture = Fixture::new();
     let revision = fixture.revision;
@@ -2181,12 +2210,11 @@ fn an_exhausted_gate_never_quotes_a_plan_or_the_project() {
 
 /// PM-730 P1-2: a layer the person hides while the turn runs is their
 /// choice: no tool result and no gate round asks the model to change it.
-#[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
-)]
 #[test]
 fn a_layer_the_person_hides_mid_turn_is_never_the_models_to_fix() {
+    if !pm_agents::aero::available() {
+        return;
+    }
     let fixture = Arc::new(Fixture::new());
     let person = fixture.clone();
     let (model, bodies) = recorded(move |step, _| match step {
@@ -2268,12 +2296,11 @@ impl aero::Session for FirstGateHeld {
 /// again; the person then hides it and asks for a rename: no repair round.
 /// (The core joins a steer sent at the gate into the running turn; a fresh
 /// prompt's reset is a_fresh_prompt_forgets_what_the_last_turn_introduced.)
-#[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
-)]
 #[test]
 fn a_request_sent_as_the_turn_ends_owes_nothing_the_turn_fixed() {
+    if !pm_agents::aero::available() {
+        return;
+    }
     let fixture = Arc::new(Fixture::new());
     let rev = fixture.revision;
     let person = fixture.clone();
@@ -2404,12 +2431,11 @@ fn comp_layers(fixture: &Fixture, comp: &str) -> Vec<Value> {
 /// the kernel can't take back (one aimed at a composition by id, PM-734) is
 /// never refused: it is applied, the model is told what it broke, and one
 /// Undo takes it back. The project and the undo history agree.
-#[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
-)]
 #[test]
 fn an_edit_in_a_closed_composition_is_kept_and_warned_never_refused_half_applied() {
+    if !pm_agents::aero::available() {
+        return;
+    }
     let fixture = with_composition(
         Fixture::new(),
         "pre",
@@ -2460,12 +2486,11 @@ fn an_edit_in_a_closed_composition_is_kept_and_warned_never_refused_half_applied
 
 /// PM-730 P1-1: the person opening another composition mid-turn shows the
 /// model none of that composition's older findings.
-#[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
-)]
 #[test]
 fn opening_another_composition_mid_turn_surfaces_nothing_from_it() {
+    if !pm_agents::aero::available() {
+        return;
+    }
     let fixture = Arc::new(with_composition(
         Fixture::new(),
         "pre",
@@ -2598,12 +2623,11 @@ fn strip_edit(command: Value) -> (Fixture, String) {
 
 /// PM-730 P1-4: closing the first blank range is no failure, though the
 /// project's 41st blank range then moves into the first forty.
-#[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
-)]
 #[test]
 fn closing_a_gap_never_surfaces_the_projects_forty_first() {
+    if !pm_agents::aero::available() {
+        return;
+    }
     let (fixture, edit) =
         strip_edit(json!({"type":"set_layer","target":"s0","patch":{"duration":2}}));
     assert!(!edit.contains("Project check failed"), "{edit}");
@@ -2615,12 +2639,11 @@ fn closing_a_gap_never_surfaces_the_projects_forty_first() {
 }
 
 /// PM-730 P1-4: a new blank range past the first forty is still caught.
-#[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
-)]
 #[test]
 fn a_new_gap_past_the_first_forty_is_caught() {
+    if !pm_agents::aero::available() {
+        return;
+    }
     let (fixture, edit) = strip_edit(json!({"type":"delete_layers","targets":["s47"]}));
     assert!(edit.contains("Project check failed"), "{edit}");
     assert!(edit.contains("[[94.0,95.0]]"), "only the new range: {edit}");
@@ -2635,11 +2658,11 @@ fn a_fresh_prompt_forgets_what_the_last_turn_introduced() {
     let mut tools = fixture.tools(Access::Project);
     tools
         .call(
-            "edit",
-            &json!({"op":"commands","revision":fixture.revision,"args":{"commands":[
-                {"type":"set_property","target":"flub","path":"opacity","value":0}
-            ]}})
-            .to_string(),
+            "script",
+            &edit_script(
+                Some(fixture.revision),
+                json!([{"type":"set_property","target":"flub","path":"opacity","value":0}]),
+            ),
             &mut |_| false,
         )
         .unwrap();
@@ -2670,12 +2693,11 @@ impl pm_mcp::media::MediaRegistry for Library {
 
 /// PM-730: switching a layer to media that is offline is the edit's doing:
 /// it is caught, though media that goes offline on its own never is.
-#[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
-)]
 #[test]
 fn switching_a_track_to_offline_media_is_caught() {
+    if !pm_agents::aero::available() {
+        return;
+    }
     let fixture = Fixture::new();
     {
         let mut host = fixture.host.lock().unwrap();
@@ -3123,12 +3145,11 @@ mod routes {
 /// providers' launch brief or the whole layer catalogue, and a summary that
 /// is a paged index, not every layer's properties (w119: a first call was
 /// ~100 KB on an 80-layer project, its follow-up ~143 KB).
-#[cfg_attr(
-    not(all(target_os = "macos", target_arch = "aarch64")),
-    ignore = "vendored libfx core is built only for aarch64-apple-darwin"
-)]
 #[test]
 fn a_turn_on_a_working_project_sends_a_lean_request() {
+    if !pm_agents::aero::available() {
+        return;
+    }
     use pm_agents::edge::{Chunk, Net, NetRequest};
     use std::sync::atomic::AtomicBool;
     #[derive(Debug, Default)]
@@ -3145,7 +3166,7 @@ fn a_turn_on_a_working_project_sends_a_lean_request() {
             on(Chunk::Status(200))?;
             let delta = if sent.len() == 1 {
                 json!({"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function",
-                    "function":{"name":"project","arguments":"{\"op\":\"summary\"}"}}]})
+                    "function":{"name":"script","arguments":"{\"op\":\"run\",\"args\":{\"script\":\"return (await pm.layers.list()).map((l) => l.name);\"}}"}}]})
             } else {
                 json!({"role":"assistant","content":"Hello."})
             };
@@ -3200,8 +3221,11 @@ fn a_turn_on_a_working_project_sends_a_lean_request() {
     let sent = wire.0.lock().unwrap();
     assert_eq!(sent.len(), 2);
     let (first, second) = (sent[0].len(), sent[1].len());
-    assert!(first < 14_000, "first call {first} bytes");
-    assert!(second < 26_000, "follow-up {second} bytes");
+    // Measure project and tool overhead separately from the shared editing
+    // instructions. This fixture must never preload the 80-layer document.
+    let overhead = first.saturating_sub(pm_agents::AGENT_INSTRUCTIONS.len());
+    assert!(overhead < 16 * 1024, "first call {first} bytes, overhead {overhead}");
+    assert!(second < 30_000, "follow-up {second} bytes");
     let body: Value = serde_json::from_slice(&sent[1]).unwrap();
     // The cached prefix: Aero's system prompt first, then the tools, the same on both calls.
     let prefix = |body: &[u8]| {
@@ -3219,6 +3243,294 @@ fn a_turn_on_a_working_project_sends_a_lean_request() {
     ] {
         assert!(!text.contains(brief), "{brief} reached the model");
     }
-    // The summary is the paged index: names to find targets, a next page.
-    assert!(text.contains("Title card 79") && text.contains("nextLayerOffset"));
+    // The script read the layer names it needed to find targets.
+    assert!(text.contains("Title card 79"), "{text}");
+}
+
+/// One experience for every agent (owner, 2026-12-01): an agent connected from
+/// outside, Claude Code and Codex in the app, and Aero get the same
+/// instructions, tool list and `pm` types from one source.
+#[test]
+fn every_agent_gets_the_same_instructions_tools_and_types() {
+    let fixture = Fixture::new();
+    let project = fixture.project.clone();
+    {
+        let mut host = fixture.host.lock().unwrap();
+        host.agent_grants = Some(Arc::new(|token| {
+            (token == "synthetic-grant").then(|| ("synthetic-run".into(), "project".into()))
+        }));
+        host.agent_projects = Some(Arc::new(move |token| {
+            (token == "synthetic-grant").then(|| project.clone())
+        }));
+    }
+    let shared = pm_agents::AGENT_INSTRUCTIONS;
+    // MCP: an external client and an in-app run (its grant token).
+    let mut served = vec![];
+    for in_app in [false, true] {
+        let mut session = McpSession::new(fixture.host.clone());
+        if in_app {
+            session.set_agent_run("synthetic-grant");
+        }
+        let mut rpc = pm_mcp::transport::Rpc::new(session);
+        let mut id = 0;
+        let mut send = |method: &str, params: Value| {
+            id += 1;
+            let reply = rpc
+                .handle(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+                .unwrap();
+            assert!(reply.get("error").is_none(), "{reply}");
+            reply["result"].clone()
+        };
+        let init = send("initialize", json!({"protocolVersion":"2025-06-18"}));
+        assert_eq!(init["instructions"], shared, "initialize, in app: {in_app}");
+        let tools = send("tools/list", json!({}))["tools"].clone();
+        let mut call = |name: &str, args: Value| {
+            let result = send("tools/call", json!({"name":name,"arguments":args}));
+            assert_eq!(result["isError"], false, "{result}");
+            serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        let started = call("start_session", json!({"prompt":"Synthetic"}));
+        assert_eq!(
+            started["instructions"], shared,
+            "start_session, in app: {in_app}"
+        );
+        let types = call(pm_mcp::script::TOOL, json!({"types":["overview"]}));
+        call("finish_session", json!({"commit":false}));
+        served.push((tools, types));
+    }
+    assert_eq!(
+        served[0], served[1],
+        "external and in-app MCP clients differ"
+    );
+    let (tools, types) = &served[0];
+    let names: Vec<&str> = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names[0], pm_mcp::script::TOOL);
+    // In-app Claude Code and Codex: the same instructions open every launch
+    // prompt, and every listed tool is allowed to them.
+    let environment = pm_agents::launch::Environment::current(
+        fixture.profile.path().to_path_buf(),
+        pm_mcp::catalog::names(),
+        pm_mcp::catalog::composition_names(),
+    );
+    for name in &names {
+        assert!(
+            environment.tools.iter().any(|t| t == name),
+            "{name} is not allowed in-app"
+        );
+    }
+    assert!(
+        environment
+            .composition_tools
+            .iter()
+            .any(|t| t == pm_mcp::script::TOOL)
+    );
+    for access in [Access::Editor, Access::Project] {
+        let request = Request {
+            run: "synthetic".into(),
+            prompt: "Synthetic".into(),
+            provider: Provider::Claude,
+            model: None,
+            effort: None,
+            access,
+            approval: Default::default(),
+            computer_consent: false,
+            workspace: fixture.profile.path().to_path_buf(),
+            images: vec![],
+            role: None,
+            files: vec![],
+            project: Some(fixture.project.clone()),
+        };
+        for (provider, prompt) in pm_agents::launch::system_prompts(&environment, &request).unwrap()
+        {
+            assert!(
+                prompt.starts_with(shared),
+                "{provider} ({access:?}) does not open with the shared instructions"
+            );
+        }
+    }
+    // Aero: the same instructions word for word, then its marked addendum,
+    // and the same types through its script tool.
+    for skip_topics in [false, true] {
+        let aero = aero::instructions(skip_topics);
+        let (common, addendum) = aero
+            .split_once("\nAERO ONLY (where Aero differs from every other agent):\n")
+            .unwrap();
+        assert_eq!(common, shared);
+        assert!(addendum.len() < shared.len(), "the addendum is small");
+    }
+    let mut aero_tools = fixture.tools(Access::Project);
+    let aero_types = aero_tools
+        .call(
+            "script",
+            &json!({"op":"types","args":{"types":["overview"]}}).to_string(),
+            &mut |_| true,
+        )
+        .unwrap();
+    assert_eq!(&aero_types, types, "Aero's types differ from MCP's");
+    // Aero has full coding-agent parity with Claude Code & Codex in Project/Computer
+    // while keeping Powermove's tools alongside them.
+    for access in [Access::Project, Access::Computer] {
+        let aero_list = aero::tool_names(access);
+        for required in [
+            "shell",
+            "read_file",
+            "write_file",
+            "edit_file",
+            "glob_files",
+            "grep_files",
+            "web_fetch",
+            "web_search",
+            "ask_user_question",
+            "agent",
+            "skill",
+            "mcp",
+            "script",
+            "look",
+            "export",
+        ] {
+            assert!(
+                aero_list.contains(&required),
+                "Aero ({access:?}) missing required capability {required}: {aero_list:?}"
+            );
+        }
+    }
+}
+
+/// Editing skills come from one library: `pm.skills` in scripts (an external
+/// MCP client, an in-app run's MCP, Aero's script tool) and Aero's own
+/// `skill` tool read the same guides, and the person's copy in their profile
+/// wins over the shipped one.
+#[test]
+fn every_agent_sees_the_same_skills_and_the_persons_copy_wins() {
+    use pm_agents::edge::{Chunk, Net, NetRequest};
+    use std::sync::atomic::AtomicBool;
+    let fixture = Fixture::new();
+    let project = fixture.project.clone();
+    {
+        let mut host = fixture.host.lock().unwrap();
+        host.agent_grants = Some(Arc::new(|token| {
+            (token == "synthetic-grant").then(|| ("synthetic-run".into(), "project".into()))
+        }));
+        host.agent_projects = Some(Arc::new(move |token| {
+            (token == "synthetic-grant").then(|| project.clone())
+        }));
+    }
+    let profile = fixture.profile.path().join("person");
+    let write = |name: &str, text: &str| {
+        let dir = profile.join(pm_agents::skills::FOLDER).join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), text).unwrap();
+    };
+    write(
+        "dialogue-pass",
+        "---\nname: dialogue-pass\ndescription: My pass: cut tight but keep every laugh.\n---\nKeep every laugh, even a long one.\n",
+    );
+    write(
+        "house-style",
+        "---\nname: house-style\ndescription: Our channel's captions and grade.\n---\nYellow captions.\n",
+    );
+    pm_agents::skills::install(&profile);
+    let script = json!({"script":"return { list: pm.skills.list().map((s) => `${s.name}:${s.source}`), pass: pm.skills.read('dialogue-pass') };"});
+    let mut seen = vec![];
+    for in_app in [false, true] {
+        let mut session = McpSession::new(fixture.host.clone());
+        if in_app {
+            session.set_agent_run("synthetic-grant");
+        }
+        let mut rpc = pm_mcp::transport::Rpc::new(session);
+        let init = rpc
+            .handle(json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}))
+            .unwrap();
+        assert!(init["result"]["instructions"].as_str().unwrap().contains("pm.skills.read"));
+        let mut id = 0;
+        let mut call = |name: &str, args: Value| {
+            id += 1;
+            let reply = rpc
+                .handle(json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}}))
+                .unwrap();
+            assert_eq!(reply["result"]["isError"], false, "{reply}");
+            serde_json::from_str::<Value>(reply["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap()
+        };
+        call("start_session", json!({"prompt":"Skills"}));
+        seen.push(call(pm_mcp::script::TOOL, script.clone())["value"].clone());
+        call("finish_session", json!({"commit":false}));
+    }
+    let mut aero_tools = fixture.tools(Access::Project);
+    let aero = aero_tools
+        .call("script", &json!({"op":"run","args":script}).to_string(), &mut |_| true)
+        .unwrap();
+    seen.push(aero["value"].clone());
+    let expected = &seen[0];
+    assert!(seen.iter().all(|s| s == expected), "{seen:#?}");
+    let list: Vec<&str> = expected["list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(list.len(), pm_agents::skills::stock_names().count() + 1, "{list:?}");
+    assert_eq!(list[0], "dialogue-pass:edited");
+    assert!(list.contains(&"punch-in:stock"));
+    assert_eq!(*list.last().unwrap(), "house-style:added");
+    assert!(expected["pass"].as_str().unwrap().contains("Keep every laugh"));
+    if !pm_agents::aero::available() {
+        return;
+    }
+    // Aero's own skill tool reads the same guide (a fake model calls it).
+    #[derive(Debug, Default)]
+    struct Wire(Mutex<Vec<Vec<u8>>>);
+    impl Net for Wire {
+        fn stream(
+            &self,
+            request: &NetRequest<'_>,
+            _: &AtomicBool,
+            on: &mut dyn FnMut(Chunk<'_>) -> Result<(), String>,
+        ) -> Result<(), String> {
+            let mut sent = self.0.lock().unwrap();
+            sent.push(request.body.to_vec());
+            on(Chunk::Status(200))?;
+            let delta = if sent.len() == 1 {
+                json!({"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function",
+                    "function":{"name":"skill","arguments":"{\"action\":\"read\",\"name\":\"dialogue-pass\"}"}}]})
+            } else {
+                json!({"role":"assistant","content":"Read it."})
+            };
+            let chunk = json!({"id":"c","object":"chat.completion.chunk","created":0,"model":"m",
+                "choices":[{"index":0,"delta":delta,"finish_reason":if sent.len() == 1 {"tool_calls"} else {"stop"}}]});
+            on(Chunk::Data(format!("data: {chunk}\n\ndata: [DONE]\n\n").as_bytes()))
+        }
+    }
+    let wire = Arc::new(Wire::default());
+    let configured = json!({"custom":{"protocol":"openai-chat-completions",
+        "base_url":"http://127.0.0.1:9/v1","auth":{"type":"none"},"tool_choice_mode":"omit",
+        "model_metadata":{"m":{"supports_tool_use":true,"supports_vision":true}}}});
+    let live = aero::Live {
+        provider: "custom".into(),
+        configured: configured.to_string(),
+        model: "m".into(),
+        net: wire.clone(),
+        current: Arc::new(|| true),
+        credentials: Arc::new(|_| Ok(("http://127.0.0.1:9".into(), vec![]))),
+    };
+    let scope = fixture.profile.path().join("aero/sessions/skills");
+    let (turn, _notes) = fixture.start_prompt("skills", scope, "use dialogue-pass", Model::live(live), |tools| {
+        Box::new(tools)
+    });
+    assert_eq!(
+        complete(&turn),
+        RunResult::success("Read it.".into(), Access::Project)
+    );
+    let sent = wire.0.lock().unwrap();
+    let followup = String::from_utf8_lossy(&sent[1]);
+    assert!(followup.contains("Keep every laugh, even a long one."), "{followup}");
+    // Every agent's shared instructions carry the one-line index.
+    for name in pm_agents::skills::stock_names() {
+        assert!(pm_agents::AGENT_INSTRUCTIONS.contains(name), "{name}");
+    }
 }

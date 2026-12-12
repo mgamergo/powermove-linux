@@ -112,7 +112,7 @@ fn capture_builtin_panels() {
         }
         for (name, scheme) in [("dark", Scheme::Dark), ("light", Scheme::Light)] {
             objc2::rc::autoreleasepool(|_| {
-                let tokens = Tokens::new(scheme, Accessibility::default());
+                let mut tokens = Tokens::new(scheme, Accessibility::default());
                 let r = if let Ok(path) = std::env::var("PM_PANEL_CAPTURE_PROJECT") {
                     if std::path::Path::new(&path)
                         .extension()
@@ -130,6 +130,59 @@ fn capture_builtin_panels() {
                 } else {
                     rig(panel, 8)
                 };
+                if panel == "timeline" && std::env::var_os("PM_TIMELINE_CAPTURE_LABEL_MODE").is_some() {
+                    let columns = std::env::var("PM_TIMELINE_CAPTURE_COLUMNS").ok()
+                        .map(|raw| serde_json::from_str::<serde_json::Value>(&raw).expect("capture columns JSON"))
+                        .unwrap_or_else(|| serde_json::json!(["label","visibility","solo","lock","shy","parent"]));
+                    let columns = pm_shell::control_plane::timeline_columns(&columns).unwrap();
+                    let next = pm_model::json::parse(&serde_json::json!({
+                        "chrome":{"timeline":{"clipColorMode":"label","columns":columns,"showColumnHeaders":true}}
+                    }).to_string()).unwrap();
+                    r.kernel.call(PROJECT, pm_kernel::Request::new(
+                        pm_kernel::Caller::native(), pm_kernel::WorkspaceCall::Mutate { next, threw: None }
+                    )).wait().unwrap().unwrap();
+                    for (_, ticket) in r.runtime.publish() { wait_export_publication(ticket.unwrap()); }
+                }
+                // Capture a shipped fork on the same synthetic project, using
+                // the identical native painter and panel identity as the built-in.
+                if let Ok(mode) = std::env::var("PM_PANEL_CAPTURE_FORK") {
+                    use pm_mcp::extensions::ExtensionHost;
+                    let profile = tempfile::tempdir().unwrap();
+                    let host = crate::extension_authoring::AppExtensions::new(profile.path().to_owned());
+                    let fork =
+                        pm_mcp::extensions::fork(&host, panel, None, &profile.path().join("stage")).unwrap();
+                    let dir = std::path::PathBuf::from(fork["dir"].as_str().unwrap());
+                    assert!(matches!(mode.as_str(), "unchanged" | "edited"));
+                    if mode == "edited" {
+                        assert_eq!(panel, "inspector", "sample edit is for Properties");
+                        let path = dir.join("view.tsx");
+                        let source = std::fs::read_to_string(&path).unwrap();
+                        let original = "Select a layer to edit its properties.";
+                        assert!(source.contains(original));
+                        std::fs::write(
+                            path,
+                            source.replacen(original, "Custom Properties: select a layer.", 1),
+                        )
+                        .unwrap();
+                    }
+                    let manifest = host
+                        .manifest(
+                            &serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).unwrap())
+                                .unwrap(),
+                        )
+                        .unwrap();
+                    let compiler = pm_compat_runner::CompatRunner::new(&pm_compat_runner::initial()).unwrap();
+                    let graph = compiler
+                        .compile(&dir, manifest["entry"].as_str().unwrap(), 4)
+                        .unwrap()
+                        .to_json();
+                    drop(compiler);
+                    wait_export_publication(
+                        r.runtime
+                            .replace(panel, fork["forkId"].as_str().unwrap(), &graph)
+                            .unwrap(),
+                    );
+                }
                 let capture_time = apply_capture_selection(&r);
                 if panel == "timeline" && let Ok(layer) = std::env::var("PM_PANEL_CAPTURE_EXPAND") {
                     let ticket = r.runtime.timeline_action(serde_json::json!({"type":"disclosure", "id":pm_panel_timeline::v4::row_id(&pm_panel_timeline::RowId::Layer(layer)), "open":true})).unwrap();
@@ -252,6 +305,17 @@ fn capture_builtin_panels() {
                         serde_json::json!({"type": "mode", "mode": mode}),
                     ).unwrap());
                 }
+                if capture_timeline && let Ok(folder) = std::env::var("PM_TIMELINE_CAPTURE_FORK") {
+                    let folder = std::path::PathBuf::from(folder);
+                    let manifest: serde_json::Value = serde_json::from_slice(
+                        &std::fs::read(folder.join("manifest.json")).unwrap()).unwrap();
+                    let runner = pm_compat_runner::CompatRunner::new(&pm_compat_runner::initial()).unwrap();
+                    let graph = runner.compile(&folder, manifest["entry"].as_str().unwrap(), 4).unwrap().to_json();
+                    drop(runner);
+                    // Drop the old generation before drawing the replacement.
+                    r.runtime.take_publications();
+                    wait_export_publication(r.runtime.replace("timeline", "capture-timeline-fork", &graph).unwrap());
+                }
                 let mut first = publication(&r);
                 let hovered_job = match export_view.as_deref() {
                     Some("rendering") => Some("queue.job.3"),
@@ -307,6 +371,16 @@ fn capture_builtin_panels() {
                         node.props.get("resource").and_then(serde_json::Value::as_str) == Some(preview_key)
                     }), "the Export sheet must publish the last encoded frame");
                 }
+                let appearance = pm_panel_timeline::render::TimecodeStyle::read(
+                    &crate::builtins::timeline_style_metadata(&first.surface)["timecodeStyle"]);
+                let meta = crate::builtins::timeline_style_metadata(&first.surface);
+                let styles = Arc::new(pm_panel_timeline::render::read_clip_styles(&meta["clipStyles"]));
+                let scope = meta["document"].as_str().and_then(|s| s.parse::<u64>().ok())
+                    .map(|doc| (doc, meta["composition"].as_str().map(str::to_owned)));
+                if capture_timeline && let Some(size) = appearance.size {
+                    tokens.typography.timecode = size;
+                    tokens.metrics.ruler = tokens.metrics.ruler.max((size * tokens.typography.dense_leading).ceil());
+                }
                 let runtime = r.runtime.clone();
                 let mut cx = HeadlessAppContext::with_platform(
                     Arc::new(
@@ -340,6 +414,7 @@ fn capture_builtin_panels() {
                                 Default::default(),
                                 cx,
                             ));
+                            timeline.update(cx, |t, cx| t.set_clip_styles(styles.clone(), scope.clone(), cx));
                             natives.views.borrow_mut().insert("timeline".into(), timeline.into());
                         }
                         let view = cx.new(|cx| {
@@ -365,7 +440,11 @@ fn capture_builtin_panels() {
                 if capture_timeline {
                     // The live AppKit layer has no window in this harness.
                     // Paint its first-frame text at the same origin.
-                    let slot = crate::playback::timecode_slot(&timeline_tokens);
+                    let weight = appearance.weight.unwrap_or(500.);
+                    let slot = crate::playback::styled_timecode_slot(&timeline_tokens, timeline_tokens.typography.timecode, weight);
+                    let mut clock_tokens = timeline_tokens.clone();
+                    clock_tokens.colors.text = appearance.color.unwrap_or(clock_tokens.colors.text);
+                    clock_tokens.typography.medium_weight = weight;
                     let fps = crate::session::published_rate(
                         &r.kernel.published(PROJECT).unwrap(),
                     ).to_f64();
@@ -376,7 +455,7 @@ fn capture_builtin_panels() {
                         frame.timecode = Some((
                             bounds.left(),
                             bounds.center().y - px(timeline_tokens.metrics.ruler / 2.),
-                            timeline_tokens,
+                            clock_tokens,
                             crate::captions_panel::timecode(capture_time, fps),
                         ));
                         cx.notify();
@@ -632,6 +711,211 @@ fn capture_track_disclosure() {
 }
 
 /// The panel on solid `colors.panel`, as Reduce Transparency shows it.
+/// Looks slice 1, the V4 host: the drawn check (a panel with no AppKit slot)
+/// paints the look's checkbox ink, the stock look and an empty recipe paint
+/// the same pixels as main, another panel's scope paints nothing here, and a
+/// recipe-only change (tokens otherwise equal) paints again. Both
+/// appearances. `PM_LOOK_CAPTURE=<dir>` keeps the pictures.
+#[test]
+fn a_checkbox_recipe_reaches_the_drawn_v4_check() {
+    use crate::v4_view_tests::{node_ops, synthetic};
+    use pm_design::look::Recipes;
+    use serde_json::json;
+    let dir = std::env::var("PM_LOOK_CAPTURE").ok();
+    let r = rig("inspector", 1);
+    let _ = publication(&r);
+    let mut ops = node_ops(1, 0, "div", json!({"style":{"width":160,"height":48,"display":"flex","flexDirection":"row","gap":12,"padding":12}}), &[]);
+    ops.extend(node_ops(2, 1, "button", json!({"id":"on","data-pm-component":"checkbox","control":"toggle","role":"checkbox","aria-checked":true,"label":"On","value":true}), &[]));
+    ops.extend(node_ops(3, 1, "button", json!({"id":"off","data-pm-component":"checkbox","control":"toggle","role":"checkbox","aria-checked":false,"label":"Off","value":false}), &[]));
+    let mut first = synthetic(&r, ops);
+    first.panel = "inspector".into();
+    let look = |theme: serde_json::Value| Arc::new(Recipes::parse(&theme).unwrap());
+    let shot = |tokens: Tokens| -> image::RgbaImage {
+        let runtime = r.runtime.clone();
+        let first = first.clone();
+        let mut cx = HeadlessAppContext::with_platform(
+            Arc::new(gpui_parley::ParleyTextSystem::new(gpui_parley::SystemFonts::Load).with_automatic_optical_sizing()),
+            Arc::new(()),
+            || Some(Box::new(gpui_apple::metal_renderer::MetalHeadlessRenderer::new())),
+        );
+        let fill = tokens.colors.panel;
+        let window = cx
+            .open_window(size(px(160.), px(48.)), |window, cx| {
+                let view = cx.new(|cx| SurfaceView::new(runtime, first, tokens, Natives::default(), window, cx));
+                cx.new(|_| Frame { view, fill, timecode: None })
+            })
+            .unwrap();
+        for _ in 0..20 {
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        cx.capture_screenshot(window.into()).unwrap()
+    };
+    let has = |image: &image::RgbaImage, f: &dyn Fn(u8, u8, u8) -> bool| image.pixels().any(|p| f(p[0], p[1], p[2]));
+    for (name, scheme) in [("dark", Scheme::Dark), ("light", Scheme::Light)] {
+        objc2::rc::autoreleasepool(|_| {
+            let stock = Tokens::new(scheme, Accessibility::default());
+            let with = |theme| stock.clone().with_recipes(look(theme)).panel("inspector");
+            let base = shot(stock.panel("inspector"));
+            let empty = shot(with(json!({"controls":{}})));
+            let red = shot(with(json!({"controls":{"checkbox":{"ink":"#ff3b30"}}})));
+            let elsewhere = shot(with(json!({"scopes":{"panel:mixer":{"controls":{"checkbox":{"ink":"#ff3b30"}}}}})));
+            let blue = shot(with(json!({"controls":{"checkbox":{"ink":"#ff3b30"}},
+                "scopes":{"panel:inspector":{"controls":{"checkbox":{"ink":"#0a84ff"}}}}})));
+            if let Some(dir) = &dir {
+                std::fs::create_dir_all(dir).unwrap();
+                for (n, i) in [("stock", &base), ("red", &red), ("elsewhere", &elsewhere), ("scoped-blue", &blue)] {
+                    i.save(format!("{dir}/v4-check-{n}-{name}.png")).unwrap();
+                }
+            }
+            let redish = |r: u8, g: u8, b: u8| r > 200 && g < 110 && b < 110;
+            let blueish = |r: u8, g: u8, b: u8| b > 200 && r < 80 && g > 90;
+            assert!(!has(&base, &redish) && !has(&base, &blueish), "{name}: stock draws no recipe ink");
+            assert_eq!(base.as_raw(), empty.as_raw(), "{name}: an empty recipe is stock, pixel for pixel");
+            assert_eq!(base.as_raw(), elsewhere.as_raw(), "{name}: another panel's scope paints nothing here");
+            assert!(has(&red, &redish), "{name}: the window-wide ink reaches the drawn check");
+            assert!(has(&blue, &blueish) && !has(&blue, &redish), "{name}: the panel's scope beats the window's");
+            // Only the checks change.
+            let changed = base.pixels().zip(red.pixels()).filter(|(a, b)| a != b).count();
+            assert!(changed > 0 && changed < (base.width() * base.height() / 3) as usize, "{name}: {changed} pixels changed");
+        });
+    }
+}
+
+/// Looks slice 4: one fixture per shared recipe family, reaching both
+/// hosts. The same theme restyles the GPUI kit (`Kit::check`, `progress`,
+/// `disclosure`, `row`) and V4's drawn kit (check, progress row, disclosure
+/// chevron, selected row) in the inspector's scope. Per family and
+/// appearance: the stock look and an empty recipe paint the same bytes,
+/// another panel's scope paints nothing here, and the recipe's paint
+/// reaches the host. `PM_LOOK_CAPTURE=<dir>` keeps the pictures.
+#[test]
+fn recipe_families_reach_both_hosts() {
+    use crate::v4_view_tests::{node_ops, synthetic};
+    use pm_design::look::Recipes;
+    use serde_json::{Value, json};
+    let dir = std::env::var("PM_LOOK_CAPTURE").ok();
+    let r = rig("inspector", 1);
+    let _ = publication(&r);
+    let (w, h) = (200., 120.);
+    let mut ops = node_ops(1, 0, "div", json!({"style":{"width":w,"height":h,"display":"flex","flexDirection":"column","gap":8,"padding":12}}), &[]);
+    ops.extend(node_ops(2, 1, "div", json!({"style":{"display":"flex","flexDirection":"row","gap":12,"height":24}}), &[]));
+    ops.extend(node_ops(3, 2, "button", json!({"id":"on","data-pm-component":"checkbox","control":"toggle","role":"checkbox","aria-checked":true,"label":"On","value":true}), &[]));
+    ops.extend(node_ops(4, 2, "button", json!({"id":"off","data-pm-component":"checkbox","control":"toggle","role":"checkbox","aria-checked":false,"label":"Off","value":false}), &[]));
+    ops.extend(node_ops(5, 2, "button", json!({"id":"more","data-pm-component":"disclosure-button","aria-expanded":false,"label":"More"}), &[]));
+    ops.extend(node_ops(6, 1, "div", json!({"data-pm-component":"progress-row","aria-valuenow":0.6,"style":{"width":160,"height":8}}), &[]));
+    ops.extend(node_ops(7, 1, "div", json!({"data-pm-component":"list-item","aria-selected":true,"style":{"width":160,"height":24}}), &[]));
+    let mut first = synthetic(&r, ops);
+    first.panel = "inspector".into();
+    let open = || {
+        HeadlessAppContext::with_platform(
+            Arc::new(gpui_parley::ParleyTextSystem::new(gpui_parley::SystemFonts::Load).with_automatic_optical_sizing()),
+            Arc::new(()),
+            || Some(Box::new(gpui_apple::metal_renderer::MetalHeadlessRenderer::new())),
+        )
+    };
+    let settle = |cx: &mut HeadlessAppContext| {
+        for _ in 0..20 {
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+    let v4 = |tokens: Tokens| -> image::RgbaImage {
+        let (runtime, first) = (r.runtime.clone(), first.clone());
+        let mut cx = open();
+        let fill = tokens.colors.panel;
+        let window = cx
+            .open_window(size(px(w), px(h)), |window, cx| {
+                let view = cx.new(|cx| SurfaceView::new(runtime, first, tokens, Natives::default(), window, cx));
+                cx.new(|_| Frame { view, fill, timecode: None })
+            })
+            .unwrap();
+        settle(&mut cx);
+        cx.capture_screenshot(window.into()).unwrap()
+    };
+    let kit = |tokens: Tokens| -> image::RgbaImage {
+        let mut cx = open();
+        let window = cx
+            .open_window(size(px(w), px(h)), |_, cx| cx.new(|_| KitFamilies { t: tokens, motion: Default::default() }))
+            .unwrap();
+        settle(&mut cx);
+        cx.capture_screenshot(window.into()).unwrap()
+    };
+    let near = |c: u32| {
+        move |p: &image::Rgba<u8>| {
+            let [r, g, b] = [(c >> 16) as u8, (c >> 8) as u8, c as u8];
+            p[0].abs_diff(r) < 24 && p[1].abs_diff(g) < 24 && p[2].abs_diff(b) < 24
+        }
+    };
+    const RED: u32 = 0xff3b30;
+    const GREEN: u32 = 0x30d158;
+    const BLUE: u32 = 0x0a84ff;
+    for (name, scheme) in [("dark", Scheme::Dark), ("light", Scheme::Light)] {
+        // A selection fill keeps 4.5:1 for the text on it: dark text in light.
+        let row = if scheme == Scheme::Dark { 0x0a3d91 } else { 0x9ecbff };
+        let families: [(&str, Value, Vec<u32>); 4] = [
+            ("checkbox", json!({"checkbox":{"ink":"#ff3b30"}}), vec![RED]),
+            ("progress", json!({"progress":{"track":"#30d158","fill":"#ff3b30"}}), vec![GREEN, RED]),
+            ("disclosure", json!({"disclosure":{"ink":"#0a84ff"}}), vec![BLUE]),
+            ("row", json!({"row":{"selected":{"fill":format!("#{row:06x}")}}}), vec![row]),
+        ];
+        objc2::rc::autoreleasepool(|_| {
+            let stock = Tokens::new(scheme, Accessibility::default());
+            let with = |theme: Value| stock.clone().with_recipes(Arc::new(Recipes::parse(&theme).unwrap())).panel("inspector");
+            for (host, shot) in [("v4", &v4 as &dyn Fn(Tokens) -> image::RgbaImage), ("kit", &kit)] {
+                let base = shot(stock.panel("inspector"));
+                assert_eq!(base.as_raw(), shot(with(json!({"controls":{}}))).as_raw(), "{host} {name}: an empty recipe is stock");
+                for (family, controls, colours) in &families {
+                    let styled = shot(with(json!({"controls": controls})));
+                    let elsewhere = shot(with(json!({"scopes":{"panel:mixer":{"controls": controls}}})));
+                    let scoped = shot(with(json!({"scopes":{"panel:inspector":{"controls": controls}}})));
+                    if let Some(dir) = &dir {
+                        std::fs::create_dir_all(dir).unwrap();
+                        base.save(format!("{dir}/{host}-stock-{name}.png")).unwrap();
+                        styled.save(format!("{dir}/{host}-{family}-{name}.png")).unwrap();
+                    }
+                    assert_eq!(base.as_raw(), elsewhere.as_raw(), "{host} {family} {name}: another panel's scope paints nothing here");
+                    assert_eq!(styled.as_raw(), scoped.as_raw(), "{host} {family} {name}: the inspector's scope paints as the window's");
+                    for &c in colours {
+                        assert!(!base.pixels().any(near(c)), "{host} {family} {name}: stock draws no #{c:06x}");
+                        let n = styled.pixels().filter(|p| near(c)(p)).count();
+                        assert!(n > 4, "{host} {family} {name}: #{c:06x} reaches the host ({n} px)");
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// The GPUI kit's family controls, as a GPUI panel draws them.
+struct KitFamilies {
+    t: Tokens,
+    motion: pm_shell::motion::Motion<u64>,
+}
+impl gpui::Render for KitFamilies {
+    fn render(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use gpui::{ParentElement, Styled};
+        let kit = pm_shell::kit::Kit::new(&self.t, &self.motion, |v: &mut Self| &mut v.motion, window, cx);
+        gpui::div()
+            .size_full()
+            .bg(gpui::rgb(self.t.colors.panel))
+            .p(px(12.))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                gpui::div()
+                    .flex()
+                    .gap(px(12.))
+                    .child(kit.check("on", true, false))
+                    .child(kit.check("off", false, false))
+                    .child(kit.disclosure(false)),
+            )
+            .child(gpui::div().w(px(160.)).flex().flex_col().child(kit.progress(Some(0.6))))
+            .child(kit.row("selected", true).w(px(160.)))
+    }
+}
+
 struct Frame {
     view: gpui::Entity<SurfaceView>,
     fill: u32,
@@ -654,7 +938,7 @@ impl gpui::Render for Frame {
                     .h(px(tokens.metrics.ruler)).flex().items_center()
                     .text_color(gpui::rgb(tokens.colors.text))
                     .text_size(px(tokens.typography.timecode))
-                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .font_weight(gpui::FontWeight(tokens.typography.medium_weight))
                     .child(timecode.clone())
             }))
     }

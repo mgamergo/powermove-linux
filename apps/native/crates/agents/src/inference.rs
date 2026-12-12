@@ -66,9 +66,9 @@ impl std::fmt::Debug for Session {
 /// time it is asked for (a sign-out or another account is seen at once).
 pub trait PowermoveAccount: Send + Sync + std::fmt::Debug {
     fn session(&self) -> Option<Session>;
-    /// Powermove refused this session (401): the app forgets it, as Sign
-    /// Out does, and shows signed out everywhere.
-    fn ended(&self) {}
+    /// Forget a refused session (401) only if it is still current. The user
+    /// may have switched accounts while the request was in flight.
+    fn ended(&self, _rejected: Session) {}
 }
 
 /// A calendar day (UTC): year, month, day.
@@ -135,6 +135,9 @@ pub struct Billing {
     pub extra: Option<Extra>,
     /// None when extra usage isn't sold (or before it shipped).
     pub extra_pack: Option<ExtraPack>,
+    /// This period's credits that transcription used (Powermove Cloud), out
+    /// of `used`: the rest is inference. Zero from a backend before it.
+    pub transcription: u64,
 }
 /// What `GET /v2/billing` said.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -306,7 +309,7 @@ pub fn standing(env: &Environment) -> Standing {
     };
     let ended = || {
         if let Some(account) = env.powermove.as_ref() {
-            account.ended();
+            account.ended(session);
         }
         Standing::SignedOut
     };
@@ -469,6 +472,7 @@ pub fn parse_billing(status: u16, body: &[u8]) -> Result<BillingAnswer, String> 
         plans,
         extra,
         extra_pack,
+        transcription: value["usage"]["transcription"].as_u64().unwrap_or(0),
     }))
 }
 /// `YYYY-MM-DD`.
@@ -713,7 +717,7 @@ pub fn live_in(
             // The backend refused this bearer: there is no other to try,
             // and the app forgets it.
             if rejected.is_some_and(|r| r == bearer) {
-                account.ended();
+                account.ended(session);
                 return Err(SIGN_IN_AGAIN.into());
             }
             let mut headers = vec![
@@ -1189,6 +1193,7 @@ mod tests {
             plans: vec![],
             extra: None,
             extra_pack: None,
+            transcription: 0,
         };
         assert_eq!(billing(0, 0).low_credits(), None);
         assert_eq!(billing(1000, 1000).low_credits(), None);

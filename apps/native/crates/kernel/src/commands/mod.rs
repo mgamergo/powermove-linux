@@ -131,7 +131,7 @@ pub use scene3d::Scene3dCommand;
 pub use spine::check_lock;
 pub use text::TextCommand;
 pub use timing::TimingCommand;
-pub use transform::TransformCommand;
+pub use transform::{FrameFit, TransformCommand};
 pub use vector::VectorCommand;
 
 /// Who is asking (`ORIGIN_TRUST` in `editing.ts`). Human origins may unlock a

@@ -4,11 +4,12 @@
 //! scope. The app opens `{origin}/v1/human?ticket=…` in the browser (the
 //! page carries only the ticket, never the session or the email), polls
 //! `POST /v1/human/result` until the check passes, then retries the request
-//! once with `X-Powermove-Human: <clearance>`. The clearance is kept for its
-//! validity under the profile (`cloud/human/`), never in the Keychain, and
-//! the header only ever goes to the registry's own origin.
+//! once with `X-Powermove-Human: <clearance>`. Only the registry's own
+//! origin receives the header. Linux keeps the clearance in memory.
+#[cfg(target_os = "macos")]
+use std::path::PathBuf;
 use std::{
-    path::{Path, PathBuf},
+    path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -79,10 +80,33 @@ pub(crate) fn expires_ms(clearance: &str) -> Option<u64> {
     value["expires"].as_f64().map(|ms| ms as u64)
 }
 
+/// The account worker owns one profile and one immutable registry origin.
+#[cfg(target_os = "linux")]
+pub(crate) struct Clearances(Option<(String, String, u64)>);
+#[cfg(target_os = "linux")]
+impl Clearances {
+    pub(crate) fn new(_: &Path) -> Self {
+        Self(None)
+    }
+    pub(crate) fn get(&self, _: &str, scope: &str, now_ms: u64) -> Option<String> {
+        let (key, clearance, expires) = self.0.as_ref()?;
+        (key == scope && *expires > now_ms + 60_000).then(|| clearance.clone())
+    }
+    pub(crate) fn put(&mut self, _: &str, scope: &str, clearance: &str, now_ms: u64) {
+        let expires = expires_ms(clearance).unwrap_or(now_ms + 9 * 60_000);
+        self.0 = Some((scope.into(), clearance.into(), expires));
+    }
+    pub(crate) fn forget(&mut self, _: &str, _: &str) {
+        self.0 = None;
+    }
+}
+
 /// The clearances this profile remembers: one file per origin and scope.
+#[cfg(target_os = "macos")]
 pub(crate) struct Clearances {
     dir: PathBuf,
 }
+#[cfg(target_os = "macos")]
 impl Clearances {
     pub(crate) fn new(profile: &Path) -> Self {
         Self {

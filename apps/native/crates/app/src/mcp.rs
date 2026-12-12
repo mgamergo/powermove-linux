@@ -1,5 +1,6 @@
 //! App-owned MCP connections. Every tool runs through `McpSession` on an MCP
 //! worker, against the app's actor. This layer adds the app's session fence.
+use pm_agents::aero::Session;
 use pm_kernel::{session::*, *};
 pub use pm_mcp::app_host::{Host, Operation};
 use pm_mcp::{Automation, Error, McpSession, Result, transport::ToolConnection};
@@ -65,9 +66,255 @@ pub(crate) fn aero_launcher() -> pm_agents::aero::Launcher {
             request.access,
             Some(token),
         )
-        .map(|tools| Box::new(tools) as Box<dyn pm_agents::aero::Session>)
+        .map(|tools| Box::new(Scripted(tools)) as Box<dyn pm_agents::aero::Session>)
         .map_err(|e| e.to_string())
     }))
+}
+
+/// Agent scripts running now (MCP `run_script`, Aero `script`), counted for
+/// the viewer's agent glow (`agent_glow`).
+pub mod agent_scripts {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    static RUNNING: AtomicUsize = AtomicUsize::new(0);
+    static STARTED: AtomicU64 = AtomicU64::new(0);
+
+    /// Agent scripts running now, and how many have started so far.
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub struct Scripts {
+        pub running: usize,
+        pub generation: u64,
+    }
+    pub fn scripts() -> Scripts {
+        Scripts {
+            running: RUNNING.load(Ordering::Acquire),
+            generation: STARTED.load(Ordering::Acquire),
+        }
+    }
+
+    /// Held for as long as an agent's script runs.
+    pub struct Running(());
+    impl Drop for Running {
+        fn drop(&mut self) {
+            RUNNING.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    /// An agent script starts (MCP `run_script`, Aero `script` `run`).
+    pub fn script() -> Running {
+        STARTED.fetch_add(1, Ordering::AcqRel);
+        RUNNING.fetch_add(1, Ordering::AcqRel);
+        Running(())
+    }
+    /// Aero names its script tool `script`, run by `op: "run"`.
+    pub fn is_aero_script(tool: &str, input: &str) -> bool {
+        tool == "script"
+            && serde_json::from_str::<serde_json::Value>(input).is_ok_and(|v| v["op"] == "run")
+    }
+}
+
+/// Aero's tools, with its `script` runs counted for the viewer's agent glow.
+struct Scripted(pm_mcp::session::aero_tools::Tools);
+impl pm_agents::aero::Session for Scripted {
+    fn context(&mut self) -> std::result::Result<Value, String> {
+        Session::context(&mut self.0)
+    }
+    fn call(
+        &mut self,
+        tool: &str,
+        input: &str,
+        approve: &mut dyn FnMut(&str) -> bool,
+    ) -> std::result::Result<pm_agents::aero::ToolResult, String> {
+        let _running =
+            agent_scripts::is_aero_script(tool, input).then(agent_scripts::script);
+        Session::call(&mut self.0, tool, input, approve)
+    }
+    fn failures(&mut self) -> Vec<pm_agents::aero::Failure> {
+        Session::failures(&mut self.0)
+    }
+    fn finish(&mut self) -> std::result::Result<(), String> {
+        Session::finish(&mut self.0)
+    }
+    fn halt(&mut self, flag: Arc<std::sync::atomic::AtomicBool>) {
+        Session::halt(&mut self.0, flag)
+    }
+    fn is_paused(&self) -> bool {
+        Session::is_paused(&self.0)
+    }
+    fn begin(&mut self) {
+        Session::begin(&mut self.0)
+    }
+    fn routed(&self, tool: &str, input: &str) -> Option<String> {
+        Session::routed(&self.0, tool, input)
+    }
+    fn label(&self, tool: &str, input: &str) -> Option<String> {
+        Session::label(&self.0, tool, input)
+    }
+}
+
+/// Live GPUI bridge delegate for `pm_mcp::services::McpServices` when running inside the app.
+pub(crate) struct LiveBridgeServices;
+
+impl pm_mcp::services::McpServices for LiveBridgeServices {
+    fn control_call(
+        &self,
+        project: Option<&str>,
+        op: &str,
+        args: &serde_json::Value,
+    ) -> Option<Result<serde_json::Value>> {
+        crate::panel_bridge::live_bridge().and_then(|bridge| bridge.control_call(project, op, args))
+    }
+
+    fn capture_ui_snapshot(&self, project: Option<&str>) -> Option<Result<serde_json::Value>> {
+        crate::panel_bridge::live_bridge().and_then(|bridge| bridge.capture_ui_snapshot(project))
+    }
+
+    fn record_ui_history(&self, project: Option<&str>, before: &serde_json::Value, after: &serde_json::Value) -> Option<Result<()>> {
+        crate::panel_bridge::live_bridge().and_then(|bridge| {
+            bridge.control_call(project, "ui.history.record", &serde_json::json!({"before":before,"after":after}))
+                .map(|result|result.map(|_| ()))
+        })
+    }
+
+    fn restore_ui_snapshot(
+        &self,
+        project: Option<&str>,
+        snapshot: &serde_json::Value,
+    ) -> Option<Result<()>> {
+        crate::panel_bridge::live_bridge()
+            .and_then(|bridge| bridge.restore_ui_snapshot(project, snapshot))
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[path = "mcp_export.rs"]
+mod export;
+#[cfg(target_os = "linux")]
+#[path = "mcp_import.rs"]
+mod import;
+
+#[cfg(target_os = "linux")]
+struct LinuxEngine {
+    progress: Mutex<std::collections::HashMap<u64, pm_mcp::export_jobs::Progress>>,
+    host: Arc<Host>,
+    desktop: Option<Arc<dyn pm_engine_service::runtime::EngineHost>>,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxEngine {
+    fn connect(
+        automation: &mut Automation,
+        host: Arc<Host>,
+        desktop: Option<Arc<dyn pm_engine_service::runtime::EngineHost>>,
+    ) {
+        let engine = Arc::new(Self { host, desktop, progress: Default::default() });
+        automation.export_child = engine.clone();
+        automation.media_importer = Some(engine.clone());
+        automation.media_registry = Some(engine.clone());
+        automation.threads = Some(engine.clone());
+        automation.engine = Some(engine);
+    }
+
+    fn published_at(&self, id: &str, document: u64, revision: u64) -> Result<Arc<Published>> {
+        self.host.kernel.published(id)
+            .filter(|p| p.snapshot.doc_id == document && p.revision() == revision)
+            .ok_or_else(|| Error::conflict("The composition changed during engine work"))
+    }
+
+    fn published(&self, frozen: &pm_mcp::services::FrozenProject) -> Result<Arc<Published>> {
+        let mut published = self.published_at(&frozen.project_id, frozen.document_id, frozen.revision)?;
+        if let Some(comp) = frozen.project["compId"].as_str()
+            && published.snapshot.open_comp().as_deref() != Some(comp)
+        {
+            let targeted = pm_mcp::automation::composition_snapshot(&published.snapshot, comp)?;
+            Arc::make_mut(&mut published).snapshot = targeted;
+        }
+        Ok(published)
+    }
+
+    fn capture_frames(
+        &self,
+        p: &Published,
+        times: &[f64],
+        size: [u32; 2],
+        deadline: Option<std::time::Duration>,
+    ) -> anyhow::Result<Vec<Vec<u8>>> {
+        // Headless MCP has no window device. Only create a GPU and font
+        // broker if a caller requests a rendered frame.
+        let fonts;
+        let headless;
+        let engine = if let Some(desktop) = &self.desktop {
+            desktop.as_ref()
+        } else {
+            let gpu = pm_gpu::device::Gpu::new("Powermove MCP capture")?;
+            fonts = crate::linux::engine::Fonts::start()?;
+            headless = pm_engine_service::runtime::LinuxEngineHost::new(
+                gpu.device, gpu.queue, fonts.render(),
+            )?;
+            &headless
+        };
+        crate::poster::capture_frames(engine, &self.host.profile, p, times, size, deadline)
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[path = "mcp_media.rs"]
+pub(crate) mod media_io;
+
+#[cfg(target_os = "linux")]
+impl LinuxEngine {
+    fn lab_definition(
+        &self,
+        request: &pm_mcp::effect_lab::Request,
+        context: &pm_mcp::effect_lab::Context,
+        _stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<pm_protocol::definitions::DefinitionSnapshot> {
+        use pm_protocol::definitions::{DefinitionKind, DefinitionOrigin};
+        if request.extension_id.is_some()
+            || context.stage.as_ref().is_some_and(|stage| {
+                pm_mcp::extensions::is_draft(stage, &request.effect_id)
+            })
+        {
+            return Err(Error::invalid(crate::seams::extensions::LINUX_UNAVAILABLE));
+        }
+        pm_render::effects::versions::builtin_snapshot()
+            .definitions
+            .into_iter()
+            .find(|definition| {
+                definition.kind == DefinitionKind::Effect
+                    && matches!(definition.origin, DefinitionOrigin::BuiltIn)
+                    && definition.id.as_str() == request.effect_id
+            })
+            .ok_or_else(|| Error::invalid(format!(
+                "Unknown built-in effect {}. Linux can only preview built-in effects.",
+                request.effect_id
+            )))
+    }
+
+    fn snapshot_frames(
+        &self,
+        request: &pm_mcp::CaptureRequest,
+        frozen: &pm_mcp::services::FrozenProject,
+    ) -> Result<Vec<Vec<u8>>> {
+        let p = self.published(frozen)?;
+        let (w, h) = pm_export::render::composition_size(
+            &p.snapshot.document, &p.snapshot.render_comp(),
+        ).map_err(export::failed)?;
+        let scale = (f64::from(request.width.clamp(160, 8192)) / f64::from(w))
+            .min(8192. / f64::from(h)).min(1.);
+        let size = [w, h].map(|v| ((f64::from(v) * scale).round() as u32).max(2));
+        self.capture_frames(&p, &request.times, size, None).map_err(export::failed)
+    }
+
+    fn sheet_frames(
+        &self,
+        request: &pm_mcp::media_tools::SheetRequest,
+        times: &[f64],
+    ) -> Result<Vec<Vec<u8>>> {
+        let p = self.published(&request.request.snapshot)?;
+        let size = [request.plan.cell_width, request.plan.cell_height];
+        self.capture_frames(&p, times, size, Some(std::time::Duration::from_secs(45)))
+            .map_err(export::failed)
+    }
 }
 
 /// The tool host shared by every connection to this app.
@@ -83,11 +330,22 @@ impl Tools {
         let _ = COMPLETION_HOST.set(self.host.clone());
     }
     pub fn new(host: Arc<Host>, exports: PathBuf) -> Self {
+        let mut automation = Automation::attached(host.clone(), exports);
+        automation.services = Some(Arc::new(LiveBridgeServices));
+        #[cfg(target_os = "linux")]
+        {
+            LinuxEngine::connect(&mut automation, host.clone(), None);
+        }
         Self {
-            automation: Arc::new(Mutex::new(Automation::attached(host.clone(), exports))),
+            automation: Arc::new(Mutex::new(automation)),
             host,
         }
     }
+    #[cfg(target_os = "linux")]
+    pub fn connect_engine(&self, engine: Arc<dyn pm_engine_service::runtime::EngineHost>) {
+        LinuxEngine::connect(&mut self.automation.lock().unwrap(), self.host.clone(), Some(engine));
+    }
+
     pub fn connect(&self) -> Connection {
         Connection {
             host: self.host.clone(),
@@ -100,71 +358,133 @@ pub struct Connection {
     session: McpSession,
 }
 impl Connection {
-    /// UI open/close and session-changing MCP requests take the exclusive
-    /// fence; inspection, capture, panel, and render tools take a shared fence
-    /// so parallel agent calls and subagents never reject each other with
-    /// "A project operation is in progress".
-    fn admit(&self, name: &str, wait: bool) -> Result<Option<Operation>> {
-        const UNFENCED: [&str; 9] = [
-            "export_video",
-            "apply_commands",
-            "edit_layer_strips",
-            "edit_video",
-            "edit_3d",
-            "list_projects",
-            "store_search",
-            "store_extension",
-            "store_source",
-        ];
-        const EXCLUSIVE: [&str; 4] = [
-            "open_project",
-            "create_project",
-            "manage_project",
-            "save_project",
-        ];
-        let acquire = || {
-            if EXCLUSIVE.contains(&name) {
-                self.host.try_operation()
-            } else {
-                self.host.try_shared_operation()
-            }
-        };
-        let operation = if UNFENCED.contains(&name) {
-            None
-        } else if let Some(op) = acquire() {
-            Some(op)
-        } else if wait
-            && !self.host.closing.load(Ordering::Acquire)
-            && !self.host.is_awaiting_recovery()
-        {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            let mut acquired = None;
-            while std::time::Instant::now() < deadline {
-                if self.host.closing.load(Ordering::Acquire) || self.host.is_awaiting_recovery() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(25));
-                if let Some(op) = acquire() {
-                    acquired = Some(op);
-                    break;
-                }
-            }
-            Some(acquired.ok_or_else(|| self.host.fenced())?)
-        } else {
-            Some(acquire().ok_or_else(|| self.host.fenced())?)
-        };
-        if self.host.closing.load(Ordering::Acquire) {
-            return Err(Error::conflict(
-                "The app is closing. Finish or cancel the close first.",
-            ));
-        }
-        Ok(operation)
+    fn admit(&self, name: &str, args: &Value, wait: bool) -> Result<Option<Operation>> {
+        let active = self.session.active_project();
+        admit_for(&self.host, name, args, active, wait)
     }
     #[cfg(test)]
     pub fn dispatch(&mut self, name: &str, args: &Value) -> Result<Value> {
-        let _operation = self.admit(name, false)?;
+        let _operation = self.admit(name, args, false)?;
         self.session.dispatch(name, args)
     }
+}
+/// Resolves the recovery target for `name` using the exact same project routing
+/// that `McpSession::dispatch` uses, so an ignored `projectId` argument can
+/// never bypass a recovering key window.
+/// - `None`: tool never touches a recovering project (`list_projects`, Store reads,
+///   `create_project`, `manage_project(list|create)`).
+/// - `Some(Some(project_id))`: check whether `project_id` is recovering.
+/// - `Some(None)`: check whether the active target window itself is recovering.
+fn recovery_target<'a>(
+    name: &str,
+    args: &'a Value,
+    active_project: Option<&'a str>,
+) -> Option<Option<&'a str>> {
+    match name {
+        "list_projects" | "store_search" | "store_extension" | "store_source" | "create_project" => {
+            None
+        }
+        "open_project" => Some(args.get("projectId").and_then(Value::as_str)),
+        "manage_project" => match args.get("operation").and_then(Value::as_str) {
+            Some("list" | "create") => None,
+            _ => Some(
+                args.get("projectId")
+                    .and_then(Value::as_str)
+                    .or(active_project),
+            ),
+        },
+        // `start_session` and all session-bound tools ignore `args["projectId"]`:
+        // they route strictly to the pinned active project or active target window.
+        _ => Some(active_project),
+    }
+}
+
+/// UI open/close and session-changing MCP requests take the exclusive
+/// fence; inspection, capture, panel, and render tools take a shared fence
+/// so parallel agent calls and subagents never reject each other with
+/// "A project operation is in progress". `run_script` takes none itself:
+/// each of its calls is admitted here as a direct call is, so opening or
+/// closing a project waits for one call, never for the whole script.
+fn admit_for(
+    host: &Host,
+    name: &str,
+    args: &Value,
+    active_project: Option<&str>,
+    wait: bool,
+) -> Result<Option<Operation>> {
+    const UNFENCED: [&str; 10] = [
+        "run_script",
+        "export_video",
+        "apply_commands",
+        "edit_layer_strips",
+        "edit_video",
+        "edit_3d",
+        "list_projects",
+        "store_search",
+        "store_extension",
+        "store_source",
+    ];
+    const EXCLUSIVE: [&str; 4] = [
+        "open_project",
+        "create_project",
+        "manage_project",
+        "save_project",
+    ];
+    let target = recovery_target(name, args, active_project);
+    let check_recovery = || -> Result<()> {
+        if let Some(project) = target
+            && let Some(err) = host.recovering_error_for(project)
+        {
+            return Err(err);
+        }
+        Ok(())
+    };
+    check_recovery()?;
+    let acquire = || {
+        if EXCLUSIVE.contains(&name) {
+            let op = host.try_operation();
+            if op.is_some() {
+                host.exclusive_for(name);
+            }
+            op
+        } else {
+            host.try_shared_operation()
+        }
+    };
+    // Finishing waits out a save or an open another call is making (w237:
+    // two finish_session calls failed while a parallel save wrote for 5-7 s).
+    let patience = if name == "finish_session" { 120 } else { 2 };
+    let operation = if UNFENCED.contains(&name) {
+        None
+    } else if let Some(op) = acquire() {
+        Some(op)
+    } else if wait && !host.closing.load(Ordering::Acquire) && !host.is_awaiting_recovery() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(patience);
+        let mut acquired = None;
+        while std::time::Instant::now() < deadline {
+            if host.closing.load(Ordering::Acquire) || host.is_awaiting_recovery() {
+                break;
+            }
+            check_recovery()?;
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            if let Some(op) = acquire() {
+                acquired = Some(op);
+                break;
+            }
+        }
+        Some(acquired.ok_or_else(|| host.fenced())?)
+    } else {
+        Some(acquire().ok_or_else(|| host.fenced())?)
+    };
+    // Re-check after acquiring the fence to close any TOCTOU window where the
+    // target project entered recovery while this caller waited for `Operation`.
+    check_recovery()?;
+    if host.closing.load(Ordering::Acquire) {
+        return Err(Error::conflict(
+            "The app is closing. Finish or cancel the close first.",
+        ));
+    }
+    Ok(operation)
 }
 impl ToolConnection for Connection {
     fn bind_agent_run(&mut self, run: &str) {
@@ -177,10 +497,25 @@ impl ToolConnection for Connection {
         if name != "finish_session" {
             self.session.wait_for_pause()?;
         }
-        Ok(match self.admit(name, true) {
+        if name == pm_mcp::script::TOOL {
+            let _running = agent_scripts::script();
+            let host = self.host.clone();
+            return Ok(self.session.call_script_with(&args, |session, name, args| {
+                let _operation =
+                    admit_for(&host, name, &args, session.active_project(), true)?;
+                session.script_call(name, args)
+            }));
+        }
+        Ok(match self.admit(name, &args, true) {
             Ok(_operation) => self.session.call(name, args),
             Err(error) => pm_mcp::failure(error),
         })
+    }
+    fn set_progress(&mut self, sink: Option<Box<dyn FnMut(Value) + Send>>) {
+        ToolConnection::set_progress(&mut self.session, sink);
+    }
+    fn lost_flag(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        Some(self.session.connection_lost())
     }
     fn disconnect(&mut self) -> Result<()> {
         self.session.close()

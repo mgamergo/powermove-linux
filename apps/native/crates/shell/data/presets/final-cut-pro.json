@@ -267,6 +267,63 @@
    "keys": [
     "cmd+alt+k"
    ]
+  },
+  {
+   "command": "compositionSettings",
+   "args": [],
+   "keys": [
+    "cmd+alt+shift+k",
+    "ctrl+alt+k"
+   ]
+  },
+  {
+   "command": "timeline.toggleLink",
+   "args": [],
+   "keys": [
+    "ctrl+shift+s"
+   ]
+  },
+  {
+   "command": "timeline.insertClip",
+   "args": [],
+   "keys": [
+    "w"
+   ]
+  },
+  {
+   "command": "timeline.overwriteClip",
+   "args": [],
+   "keys": [
+    "d"
+   ]
+  },
+  {
+   "command": "timeline.appendClip",
+   "args": [],
+   "keys": [
+    "e"
+   ]
+  },
+  {
+   "command": "timeline.tool:split",
+   "args": [],
+   "keys": [
+    "b"
+   ]
+  },
+  {
+   "command": "timeline.zoomIn",
+   "args": [],
+   "keys": [
+    "cmd+="
+   ]
+  },
+  {
+   "command": "timeline.zoomOut",
+   "args": [],
+   "keys": [
+    "cmd+-"
+   ]
   }
  ]
 }

@@ -19,6 +19,10 @@ struct DispatchTrace {
 impl Global for DispatchTrace {}
 
 pub(crate) fn record(command: &Command, cx: &gpui::App) {
+    // A panel wake-up may interleave with a key press. It carries no key token.
+    if command.name == "v4.platform" && command.token.is_none() {
+        return;
+    }
     if let Some(trace) = cx.try_global::<DispatchTrace>() {
         trace.commands.borrow_mut().push(command.clone());
     }
@@ -219,6 +223,38 @@ async fn open_fixture(
     .await
 }
 
+fn add_layer(
+    kind: &str,
+    name: Option<String>,
+    time: f64,
+    duration: Option<f64>,
+    content: pm_model::Map,
+) -> (String, pm_kernel::Command) {
+    use pm_kernel::{LayerCommand, commands::layers::AddLayer};
+    let id = pm_kernel::new_id("L");
+    let command = LayerCommand::Add(Box::new(AddLayer {
+        id: id.clone(),
+        layer_type: kind.into(),
+        comp: None,
+        name,
+        from: None,
+        duration,
+        content,
+        properties: pm_model::Map::new(),
+        color: None,
+        index: None,
+        parent: None,
+        blend: None,
+        motion_blur: None,
+        visible: None,
+        shy: None,
+        collapsed: None,
+        track: None,
+        time,
+    }));
+    (id, command.into())
+}
+
 fn prepare_command(
     window: Workspace,
     editor: &Entity<Controller>,
@@ -253,7 +289,7 @@ async fn check(
     let held = case["held"].as_bool().unwrap_or(false);
     let expected = !held || case["repeat"] == true;
     let mut project_json = project::new_project();
-    let (_, pm_kernel::Command::Layer(pm_kernel::LayerCommand::Add(mut add))) = project::add_layer(
+    let (_, pm_kernel::Command::Layer(pm_kernel::LayerCommand::Add(mut add))) = add_layer(
         "solid",
         Some("Fixture layer".into()),
         0.,
@@ -416,7 +452,7 @@ async fn group_split(
     let mut commands = Vec::new();
     for (index, name) in ["Back", "Middle", "Front"].into_iter().enumerate() {
         let (_, pm_kernel::Command::Layer(pm_kernel::LayerCommand::Add(mut layer))) =
-            project::add_layer("solid", Some(name.into()), 0., Some(8.), Default::default())
+            add_layer("solid", Some(name.into()), 0., Some(8.), Default::default())
         else {
             unreachable!()
         };

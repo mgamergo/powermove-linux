@@ -58,6 +58,12 @@ pub fn build(b: *std.Build) void {
             .pic = true,
         }),
     });
+    if (target.result.os.tag == .linux) {
+        lib.root_module.addCSourceFile(.{
+            .file = b.path("src/panic_guard_linux.c"),
+            .flags = &.{"-fvisibility=hidden"},
+        });
+    }
     lib.bundle_compiler_rt = false;
     lib.bundle_ubsan_rt = false;
     lib.root_module.addImport("build_options", options_module);

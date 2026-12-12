@@ -1,6 +1,6 @@
 //! Linux desktop entry points and profile bootstrap.
 use super::project;
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, ensure};
 #[cfg(test)]
 use pm_kernel::{KernelActor, KernelConfig};
 use std::{ffi::OsStr, path::PathBuf};
@@ -37,20 +37,18 @@ pub(crate) fn start_backup_maintenance(profile: &std::path::Path) {
 }
 
 pub(crate) fn launch_path(arg: &OsStr) -> Result<PathBuf> {
-    let Some(text) = arg.to_str() else {
-        return Ok(PathBuf::from(arg));
-    };
-    if text.contains("://") {
+    let path = if let Some(text) = arg.to_str().filter(|text| text.contains("://")) {
         let url = url::Url::parse(text).context("Invalid project URI")?;
         ensure!(
             url.scheme() == "file",
             "Open a local file path or file:// URI"
         );
-        return url
-            .to_file_path()
-            .map_err(|_| anyhow::anyhow!("Invalid file:// URI"));
-    }
-    Ok(PathBuf::from(arg))
+        url.to_file_path()
+            .map_err(|_| anyhow::anyhow!("Invalid file:// URI"))?
+    } else {
+        PathBuf::from(arg)
+    };
+    Ok(project::absolute_file_path(&path))
 }
 
 fn permanent_mcp_directory_error(error: &pm_mcp::Error) -> bool {
@@ -101,18 +99,6 @@ pub(crate) fn mcp_server_worker(
     }
 }
 
-pub(crate) fn parse_project_argument(path: &std::path::Path) -> Result<PathBuf> {
-    let text = path.to_string_lossy();
-    let path = if text.starts_with("file://") {
-        let url = url::Url::parse(&text).context("The file URI is not valid")?;
-        url.to_file_path()
-            .map_err(|_| anyhow::anyhow!("The file URI is not a local path"))?
-    } else {
-        PathBuf::from(path)
-    };
-    Ok(project::absolute_file_path(&path))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,7 +121,7 @@ mod tests {
 
     #[test]
     fn relative_project_arguments_are_absolutized_before_use() {
-        let absolute = parse_project_argument(std::path::Path::new("relative.pmv")).unwrap();
+        let absolute = launch_path(OsStr::new("relative.pmv")).unwrap();
         assert!(absolute.is_absolute());
         assert_eq!(
             absolute,
@@ -147,7 +133,8 @@ mod tests {
     fn file_uri_project_arguments_are_absolutized_before_use() {
         let target = std::env::current_dir().unwrap().join("uri project.pmv");
         let uri = url::Url::from_file_path(&target).unwrap();
-        let absolute = parse_project_argument(std::path::Path::new(uri.as_str())).unwrap();
+        assert!(launch_path(OsStr::new("https://example.com/example.pmv")).is_err());
+        let absolute = launch_path(OsStr::new(uri.as_str())).unwrap();
         assert_eq!(absolute, project::absolute_file_path(&target));
     }
 
@@ -162,29 +149,6 @@ mod tests {
         }
         let retryable = pm_mcp::Error::from(std::io::Error::from_raw_os_error(libc::EAGAIN));
         assert!(!permanent_mcp_directory_error(&retryable));
-    }
-}
-
-#[cfg(test)]
-mod launch_path_tests {
-    use super::launch_path;
-    use std::{ffi::OsStr, path::PathBuf};
-
-    #[test]
-    fn launch_paths_accept_paths_and_file_uris() {
-        assert_eq!(
-            launch_path(OsStr::new("/tmp/example.pmv")).unwrap(),
-            PathBuf::from("/tmp/example.pmv")
-        );
-        assert_eq!(
-            launch_path(OsStr::new("file:///tmp/example%20project.pmv")).unwrap(),
-            PathBuf::from("/tmp/example project.pmv")
-        );
-    }
-
-    #[test]
-    fn launch_paths_refuse_non_file_uris() {
-        assert!(launch_path(OsStr::new("https://example.com/example.pmv")).is_err());
     }
 }
 

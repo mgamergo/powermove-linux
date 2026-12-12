@@ -248,6 +248,17 @@ impl ProviderRuns {
                 )
         })
     }
+    /// The final reply of a held successful turn (what the run is about to
+    /// settle on), for host completion checks.
+    pub fn held_text(&self, run: &str) -> Option<&str> {
+        self.runs.iter().find_map(|r| match &r.held {
+            Some(Event::Completed {
+                result: RunResult::Success { text, .. },
+                ..
+            }) if r.target.run.as_deref() == Some(run) => Some(text.as_str()),
+            _ => None,
+        })
+    }
     pub fn complete(&mut self, run: &str) {
         if let Some(running) = self.live_mut(run).filter(|r| r.held.is_some()) {
             running.release = true;
@@ -473,6 +484,17 @@ impl ProviderRuns {
                 && running.held.is_none()
                 && running.actions.is_empty()
                 && running.handle.supports_live_steering()
+        })
+    }
+    /// Whether a word for this run must restart it: it still runs, on a
+    /// harness that reads nothing mid-turn (`codex exec`). Elsewhere a word
+    /// goes in live, or waits in the queue while the run can't take it now
+    /// (finishing, or a word already on its way).
+    pub fn restarts_to_steer(&self, run: &str) -> bool {
+        self.runs.iter().any(|running| {
+            running.target.run.as_deref() == Some(run)
+                && !running.finished
+                && !running.handle.supports_live_steering()
         })
     }
     /// Whether this unfinished run can take direction.

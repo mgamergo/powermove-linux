@@ -11,7 +11,11 @@ mod spotlight;
 mod tab_scroll;
 pub(crate) use crate::host_contract::NativePanelGeometry;
 pub use crate::host_contract::{Command, MenuState};
-pub use crate::menu::{MenuEntry, opens_in_place, project_menu_entries};
+pub use crate::menu::{MenuEntry, opens_in_place, project_menu_entries, project_menu_entries_with};
+#[path = "toolbar_source.rs"]
+mod toolbar_source;
+#[doc(hidden)]
+pub use toolbar_source::probe_toolbar_source;
 use coedit_presence::CoeditPresence;
 pub use flowchart::FlowchartRow;
 use tab_scroll::{TabLayout, TabScroll};
@@ -34,11 +38,13 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::*;
-use objc2_foundation::{NSArray, NSDate, NSNumber, NSPoint, NSRect, NSSize, NSString};
-use objc2_quartz_core::{
-    CAGradientLayer, CAMediaTimingFunction, CATransaction, kCAMediaTimingFunctionEaseOut,
+use objc2_foundation::{NSArray, NSDate, NSEdgeInsets, NSNumber, NSPoint, NSRect, NSSize, NSString};
+use objc2_quartz_core::{CAGradientLayer, CAMediaTimingFunction, CATransaction, kCAMediaTimingFunctionEaseOut};
+use pm_design::{
+    Accessibility, ControlMaterial, ControlShape, ControlStyleRegistry, Material,
+    ResolvedControlStyle, Scheme, Surface, Tokens, UiComponentKind, UiComponentSpec,
+    UiMountMode, is_protected_command,
 };
-use pm_design::{Accessibility, Material, Scheme, Surface, Tokens};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     cell::{Cell, RefCell},
@@ -71,6 +77,9 @@ thread_local! {
     static HOME_WINDOWS:RefCell<std::collections::HashSet<isize>>=RefCell::new(Default::default());
     /// Menu delegates must outlive their menus (NSMenu.delegate is weak).
     static MENU_DELEGATES:RefCell<Vec<Retained<MenuDelegate>>>=const{RefCell::new(Vec::new())};
+    /// The toolbar's segment menus' delegates (a menu holds its delegate
+    /// weakly); kept apart from the menu bar's, which a rebuild clears.
+    static TOOLBAR_MENU_DELEGATES:RefCell<Vec<Retained<MenuDelegate>>>=const{RefCell::new(Vec::new())};
     /// The context menu being tracked, so a test driver can cancel it.
     static OPEN_MENU:RefCell<Option<Retained<NSMenu>>>=const{RefCell::new(None)};
     /// View ▸ 3D items with their (group, value), for checkmarks.
@@ -147,9 +156,12 @@ fn history_item_title(index: usize, field: bool, workspace: bool, project: Optio
         project.map_or_else(|| verb.to_owned(), |label| format!("{verb} {label}"))
     }
 }
-fn history_title(item: &NSMenuItem, index: usize, field: bool, workspace: bool) {
-    let title = PROJECT_HISTORY
-        .with(|h| history_item_title(index, field, workspace, h.borrow()[index].as_deref()));
+fn history_title(item: &NSMenuItem, index: usize, field: bool, workspace: bool, interface: bool) {
+    let title = if interface && !field {
+        format!("{} Interface changes", ["Undo", "Redo"][index])
+    } else {
+        PROJECT_HISTORY.with(|h| history_item_title(index, field, workspace, h.borrow()[index].as_deref()))
+    };
     // Every publication names Undo and Redo again; a title set to itself
     // still makes the menu bar lay out and redraw on the main thread.
     if item.title().to_string() != title {
@@ -179,7 +191,7 @@ pub fn history_titles(undo: Option<&str>, redo: Option<&str>) {
                 continue;
             }
             if let Some(item) = menu.itemAtIndex(index as isize) {
-                history_title(&item, index, false, state.workspace_history[index]);
+                history_title(&item, index, false, state.workspace_history[index], state.interface_history[index]);
                 let enabled = label.is_some() || state.workspace_history[index];
                 if item.isEnabled() != enabled {
                     item.setEnabled(enabled);
@@ -497,7 +509,41 @@ pub fn app_appearance(t: &Tokens) {
 /// (so AppKit's sliding fullscreen menu/toolbar overlay never composites
 /// transparently over the panel headers underneath).
 fn apply_ground(window: &NSWindow, backdrop: &NSView, t: &Tokens, fullscreen: bool) {
-    let translucent = t.translucent() && !fullscreen;
+    apply_ground_with_controls(
+        window,
+        backdrop,
+        t,
+        fullscreen,
+        &ControlStyleRegistry::default(),
+    );
+}
+
+fn apply_ground_with_controls(
+    window: &NSWindow,
+    backdrop: &NSView,
+    t: &Tokens,
+    fullscreen: bool,
+    controls: &ControlStyleRegistry,
+) {
+    let resolved = controls.resolve(t, "card", "panel", "glass.backdrop");
+    if resolved.has_override
+        && (resolved.material.is_flat_or_solid() || resolved.fill.is_some())
+    {
+        backdrop.setHidden(true);
+        window.setOpaque(true);
+        let colour = if resolved.material == ControlMaterial::Transparent {
+            native_color(t.colors.window)
+        } else {
+            native_color(resolved.fill.unwrap_or(t.colors.window))
+        };
+        window.setBackgroundColor(Some(&colour));
+        return;
+    }
+    let translucent = if resolved.has_override && resolved.material.is_glass() {
+        !t.accessibility.reduce_transparency && !fullscreen
+    } else {
+        t.translucent() && !fullscreen
+    };
     backdrop.setHidden(!translucent);
     window.setOpaque(!translucent);
     let colour = if translucent {
@@ -571,8 +617,16 @@ fn style_fullscreen_toolbar(window: &NSWindow, tabs: &NSView, t: &Tokens, fullsc
     }
 }
 fn ground(window: &NSWindow, backdrop: &NSView, t: &Tokens) {
+    ground_with_controls(window, backdrop, t, &ControlStyleRegistry::default());
+}
+fn ground_with_controls(
+    window: &NSWindow,
+    backdrop: &NSView,
+    t: &Tokens,
+    controls: &ControlStyleRegistry,
+) {
     let fullscreen = window.styleMask().contains(NSWindowStyleMask::FullScreen);
-    apply_ground(window, backdrop, t, fullscreen);
+    apply_ground_with_controls(window, backdrop, t, fullscreen, controls);
 }
 /// Behind-window blur under everything in the content view; GPUI tints it
 /// with `Tokens::ground`.
@@ -593,28 +647,122 @@ pub fn rect(r: crate::layout::Rect, h: f64) -> NSRect {
         NSSize::new(r.w as f64, r.h as f64),
     )
 }
+fn surface_glass_meta(surface: Surface) -> (&'static str, &'static str, &'static str) {
+    match surface {
+        Surface::Palette => ("popover", "palette", "glass.palette"),
+        Surface::Menu => ("menu", "menu", "glass.menu"),
+        Surface::Popover => ("popover", "popover", "glass.popover"),
+        Surface::FloatingBar => ("card", "floating", "glass.floating"),
+        Surface::Toolbar => ("card", "toolbar", "glass.toolbar"),
+        Surface::Sidebar => ("card", "sidebar", "glass.sidebar"),
+        Surface::Timeline => ("card", "timeline", "glass.timelineStrip"),
+        _ => ("card", "floating", "glass.floating"),
+    }
+}
+
 pub fn material(
     mtm: MainThreadMarker,
     frame: NSRect,
     t: &Tokens,
     surface: Surface,
 ) -> Retained<NSView> {
-    match t.material(
-        surface,
-        objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some(),
-    ) {
+    material_with_controls(mtm, frame, t, surface, &ControlStyleRegistry::default(), "")
+}
+
+pub fn material_with_controls(
+    mtm: MainThreadMarker,
+    frame: NSRect,
+    t: &Tokens,
+    surface: Surface,
+    controls: &ControlStyleRegistry,
+    id: &str,
+) -> Retained<NSView> {
+    let (class, surface_name, fallback_id) = surface_glass_meta(surface);
+    let effective_id = if id.is_empty() { fallback_id } else { id };
+    let resolved = controls.resolve(t, class, surface_name, effective_id);
+    let glass_avail = objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some();
+    let kind = if t.accessibility.reduce_transparency {
+        Material::Solid
+    } else if resolved.hidden {
+        Material::Solid
+    } else if resolved.has_override && (resolved.material.is_flat_or_solid() || resolved.fill.is_some())
+    {
+        Material::Solid
+    } else if resolved.has_override && resolved.material.is_glass() {
+        if glass_avail {
+            Material::Glass
+        } else {
+            Material::VisualEffect
+        }
+    } else if resolved.wants_flat_native_replacement() {
+        Material::Solid
+    } else {
+        t.material(surface, glass_avail)
+    };
+    match kind {
         Material::Solid => {
             let v = NSBox::initWithFrame(NSBox::alloc(mtm), frame);
             v.setBoxType(NSBoxType::Custom);
-            v.setFillColor(&native_color(t.colors.floating));
-            v.setBorderColor(&native_color(t.colors.separator));
-            v.setBorderWidth(t.metrics.border as f64);
-            v.setCornerRadius(t.metrics.panel_radius as f64);
+            if resolved.hidden {
+                v.setFillColor(&NSColor::clearColor());
+                v.setBorderWidth(0.0);
+                v.setHidden(true);
+                return Retained::into_super(v);
+            }
+            let fill_rgb = if resolved.has_override {
+                resolved.fill.unwrap_or(t.colors.floating)
+            } else {
+                t.colors.floating
+            };
+            let fill_color = if resolved.has_override
+                && resolved.material == ControlMaterial::Transparent
+            {
+                NSColor::clearColor()
+            } else if resolved.has_override {
+                native_color(fill_rgb).colorWithAlphaComponent(f64::from(resolved.opacity))
+            } else {
+                native_color(fill_rgb)
+            };
+            v.setFillColor(&fill_color);
+            let border_rgb = if resolved.has_override {
+                resolved.border_color.unwrap_or(t.colors.separator)
+            } else {
+                t.colors.separator
+            };
+            let border_width = if resolved.has_override {
+                f64::from(resolved.border_width)
+            } else {
+                f64::from(t.metrics.border)
+            };
+            let radius = if resolved.has_override {
+                f64::from(resolved.radius)
+            } else {
+                f64::from(t.metrics.panel_radius)
+            };
+            v.setBorderColor(&native_color(border_rgb));
+            v.setBorderWidth(border_width);
+            v.setCornerRadius(radius);
             Retained::into_super(v)
         }
         Material::Glass => {
             let v = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), frame);
-            v.setCornerRadius(t.metrics.panel_radius as f64);
+            let radius = if resolved.has_override {
+                f64::from(resolved.radius)
+            } else {
+                f64::from(t.metrics.panel_radius)
+            };
+            v.setCornerRadius(radius);
+            if resolved.has_override {
+                if let Some(tint_rgb) = resolved.glass_tint {
+                    let alpha = f64::from(resolved.glass_opacity.unwrap_or(0.35));
+                    v.setTintColor(Some(&native_color(tint_rgb).colorWithAlphaComponent(alpha)));
+                }
+                if resolved.material == ControlMaterial::TintedGlass {
+                    v.setStyle(NSGlassEffectViewStyle::Regular);
+                } else if resolved.material == ControlMaterial::LiquidGlass {
+                    v.setStyle(NSGlassEffectViewStyle::Clear);
+                }
+            }
             let body =
                 NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::ZERO, frame.size));
             v.setContentView(Some(&body));
@@ -661,6 +809,7 @@ fn sidebar_material(
     t: &Tokens,
     width: f32,
     height: f64,
+    controls: &ControlStyleRegistry,
 ) -> Retained<NSView> {
     let [x, y, w, h] = sidebar_rect(width, height);
     let view = NSView::initWithFrame(
@@ -668,7 +817,25 @@ fn sidebar_material(
         NSRect::new(NSPoint::new(x, y), NSSize::new(w, h)),
     );
     view.setWantsLayer(true);
-    let (ground, alpha) = t.ground();
+    let resolved = controls.resolve(t, "card", "sidebar", "glass.sidebar");
+    let (ground, alpha) = if resolved.has_override
+        && (resolved.material.is_flat_or_solid() || resolved.fill.is_some())
+    {
+        let rgb = resolved.fill.unwrap_or(t.colors.window);
+        let alpha = if resolved.material == ControlMaterial::Transparent {
+            0.0
+        } else {
+            resolved.opacity
+        };
+        (rgb, alpha)
+    } else if resolved.has_override && resolved.glass_tint.is_some() {
+        (
+            resolved.glass_tint.unwrap_or(t.colors.window),
+            resolved.glass_opacity.unwrap_or(t.ground().1),
+        )
+    } else {
+        t.ground()
+    };
     if let Some(layer) = view.layer() {
         layer.setBackgroundColor(Some(
             &native_color(ground)
@@ -732,6 +899,14 @@ pub fn resize_from_top(w: &gpui::Window, height: f32, tallest: f32, cx: &mut gpu
 /// under Reduce Transparency) under the transparent GPUI view, rounded to
 /// `popover_radius`, with the system shadow. The GPUI content stays clear.
 pub fn popover_frame(w: &gpui::Window, t: &Tokens) {
+    popover_frame_with_controls(w, t, &ControlStyleRegistry::default());
+}
+
+pub fn popover_frame_with_controls(
+    w: &gpui::Window,
+    t: &Tokens,
+    controls: &ControlStyleRegistry,
+) {
     let mtm = MainThreadMarker::new().unwrap();
     let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(w).unwrap().as_raw()
     else {
@@ -746,11 +921,23 @@ pub fn popover_frame(w: &gpui::Window, t: &Tokens) {
         return;
     };
     appearance(&window, t);
+    let resolved = controls.resolve(t, "popover", "popover", "glass.popover");
     window.setOpaque(false);
     window.setBackgroundColor(Some(&NSColor::clearColor()));
-    window.setHasShadow(true);
-    let radius = t.metrics.popover_radius as f64;
-    let mat = material(mtm, content.bounds(), t, Surface::Popover);
+    window.setHasShadow(!(resolved.has_override && resolved.shadow == Some(false)));
+    let radius = if resolved.has_override {
+        f64::from(resolved.radius)
+    } else {
+        t.metrics.popover_radius as f64
+    };
+    let mat = material_with_controls(
+        mtm,
+        content.bounds(),
+        t,
+        Surface::Popover,
+        controls,
+        "glass.popover",
+    );
     mat.setAutoresizingMask(
         NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
     );
@@ -795,7 +982,20 @@ struct TargetState {
     pending_menu: RefCell<Option<PendingMenu>>,
     /// A tab-group join (leader session id, this window) for the next run-loop turn.
     join: RefCell<Option<(u64, Retained<NSWindow>)>>,
+    /// Active segment index -> index in `TOOLS` (defaults to `0..TOOLS.len()`).
+    tool_segments: RefCell<Vec<usize>>,
+    toolbar_declaration: RefCell<Option<Vec<serde_json::Value>>>,
+    toolbar_disabled: RefCell<std::collections::BTreeSet<String>>,
 }
+pub(crate) fn coedit_command(tag: isize) -> &'static str {
+    match tag {
+        1 => "agent.undoTurn",
+        2 => "agent.pause",
+        3 => "agent.stop",
+        _ => "agent",
+    }
+}
+
 define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
@@ -806,12 +1006,7 @@ define_class!(
     impl Target {
         #[unsafe(method(coedit:))]
         fn coedit(&self, sender: &NSButton) {
-            let name = match sender.tag() {
-                1 => "agent.undoTurn",
-                2 => "agent.pause",
-                3 => "agent.stop",
-                _ => "agent.steer",
-            };
+            let name = coedit_command(sender.tag());
             crate::telemetry::command(name, pm_telemetry::Via::Toolbar);
             self.send(Command { name: name.into(), args: vec![], token: None });
         }
@@ -868,18 +1063,61 @@ define_class!(
                 self.send(Command { name: name.to_string(), args: vec![], token: None });
             }
         }
+        #[unsafe(method(declaredToolbarAct:))]
+        fn declared_toolbar_act(&self, sender: &NSToolbarItem) {
+            toolbar_source::dispatch(self, &sender.itemIdentifier().to_string(), None);
+        }
+        #[unsafe(method(declaredToolbarGroup:))]
+        fn declared_toolbar_group(&self, sender: &NSToolbarItemGroup) {
+            toolbar_source::dispatch(self, &sender.itemIdentifier().to_string(), usize::try_from(sender.selectedIndex()).ok());
+        }
+        #[unsafe(method(declaredToolbarMenu:))]
+        fn declared_toolbar_menu(&self, sender: &NSMenuItem) {
+            if let Some(key) = sender.representedObject().and_then(|v| v.downcast::<NSString>().ok()) {
+                toolbar_source::dispatch(self, &key.to_string(), None);
+            }
+        }
         /// Layer 1: extension-contributed toolbar buttons carry their command in `identifier`.
         #[unsafe(method(extToolbarAct:))]
-        fn ext_toolbar_act(&self, sender: &NSButton) {
+        fn ext_toolbar_act(&self, sender: &NSView) {
             if let Some(menu) = sender.menu() {
                 let y = if sender.isFlipped() { sender.bounds().size.height } else { 0. };
                 menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::new(0., y), Some(sender));
                 return;
             }
             if let Some(id) = sender.identifier() {
-                let name = id.to_string();
-                if !name.is_empty() {
-                    self.send(Command { name, args: vec![], token: None });
+                let (name, args) = command_and_args(&id.to_string());
+                if !name.is_empty() && is_protected_command(&name).is_none() {
+                    self.send(Command { name, args, token: None });
+                }
+            }
+        }
+        /// A segment of an extension's toolbar cluster (`group`): its
+        /// command is the segment's place in the control's identifier.
+        #[unsafe(method(extGroupAct:))]
+        fn ext_group_act(&self, sender: &NSSegmentedControl) {
+            // Toggles (select-any) say which segment flipped against the lit
+            // states they were built with (its tag's bits); actions, which.
+            let segment = if sender.trackingMode() == NSSegmentSwitchTracking::SelectAny {
+                let before = sender.tag();
+                let flipped = (0..sender.segmentCount().min(62)).find(|&i| {
+                    sender.isSelectedForSegment(i) != (before >> i & 1 == 1)
+                });
+                let Some(i) = flipped else { return };
+                sender.setTag(before ^ (1 << i));
+                i
+            } else {
+                sender.selectedSegment()
+            };
+            if segment < 0 {
+                return;
+            }
+            let Some(ids) = sender.identifier() else { return };
+            let ids = ids.to_string();
+            if let Some(id) = ids.split(GROUP_SEPARATOR).nth(segment as usize) {
+                let (name, args) = command_and_args(id);
+                if !name.is_empty() && is_protected_command(&name).is_none() {
+                    self.send(Command { name, args, token: None });
                 }
             }
         }
@@ -1099,7 +1337,7 @@ define_class!(
                 {
                     let field = sheet || key_field_editing();
                     let workspace = !field && state.workspace_history[index];
-                    history_title(item, index, field, workspace);
+                    history_title(item, index, field, workspace, state.interface_history[index]);
                     workspace
                 } else {
                     false
@@ -1159,6 +1397,20 @@ define_class!(
                 let _ = tx.try_send(Command { name: "toolShape".into(), args, token: None });
             }
         }
+        /// A timeline tool from the Select segment's menu: the Select tool,
+        /// with the timeline on that edit tool.
+        #[unsafe(method(timelineTool:))]
+        fn timeline_tool(&self, sender: &NSMenuItem) {
+            let command: Option<Retained<NSString>> = unsafe {
+                sender.representedObject().map(|o| Retained::cast_unchecked(o))
+            };
+            if let (Some(command), Some(tx)) = (command, &self.ivars().sender) {
+                for name in ["toolSelect".to_owned(), command.to_string()] {
+                    crate::telemetry::command(&name, pm_telemetry::Via::Toolbar);
+                    let _ = tx.try_send(Command { name, args: vec![], token: None });
+                }
+            }
+        }
         #[unsafe(method(vectorTool:))]
         fn vector_tool(&self, sender: &NSSegmentedControl) {
             if let Some((command, _, _)) = VECTOR_TOOLS.get(sender.selectedSegment() as usize)
@@ -1175,7 +1427,23 @@ define_class!(
         }
         #[unsafe(method(tool:))]
         fn tool(&self, sender: &NSSegmentedControl) {
-            if let Some((command, _, _)) = TOOLS.get(sender.selectedSegment() as usize)
+            let selected = sender.selectedSegment();
+            let tool_index = if selected >= 0 {
+                let tag = sender.tagForSegment(selected);
+                if tag >= 0 && (tag as usize) < TOOLS.len() {
+                    tag as usize
+                } else {
+                    self.ivars()
+                        .tool_segments
+                        .borrow()
+                        .get(selected as usize)
+                        .copied()
+                        .unwrap_or(selected as usize)
+                }
+            } else {
+                usize::MAX
+            };
+            if let Some((command, _, _)) = TOOLS.get(tool_index)
                 && let Some(tx) = &self.ivars().sender {
                 let double_click = NSApplication::sharedApplication(self.mtm())
                     .currentEvent().is_some_and(|event| {
@@ -1185,6 +1453,39 @@ define_class!(
                 let command = toolbar_click_command(command, double_click);
                 crate::telemetry::command(command, pm_telemetry::Via::Toolbar);
                 let _ = tx.try_send(Command { name: command.to_string(), args: vec![], token: None });
+            }
+        }
+        #[unsafe(method(flatTool:))]
+        fn flat_tool(&self, sender: &NSButton) {
+            let tool_index = sender.tag().max(0) as usize;
+            if let Some((command, _, _)) = TOOLS.get(tool_index) {
+                let double_click = NSApplication::sharedApplication(self.mtm())
+                    .currentEvent()
+                    .is_some_and(|event| {
+                        matches!(
+                            event.r#type(),
+                            NSEventType::LeftMouseDown | NSEventType::LeftMouseUp
+                        ) && event.clickCount() == 2
+                    });
+                let command = toolbar_click_command(command, double_click);
+                crate::telemetry::command(command, pm_telemetry::Via::Toolbar);
+                self.send(Command {
+                    name: command.to_string(),
+                    args: vec![],
+                    token: None,
+                });
+            }
+        }
+        #[unsafe(method(flatVectorTool:))]
+        fn flat_vector_tool(&self, sender: &NSButton) {
+            let index = sender.tag().max(0) as usize;
+            if let Some((command, _, _)) = VECTOR_TOOLS.get(index) {
+                crate::telemetry::command(command, pm_telemetry::Via::Toolbar);
+                self.send(Command {
+                    name: (*command).into(),
+                    args: vec![],
+                    token: None,
+                });
             }
         }
     }
@@ -1204,6 +1505,9 @@ impl Target {
                     sender,
                     pending_menu: RefCell::new(None),
                     join: RefCell::new(None),
+                    tool_segments: RefCell::new(DEFAULT_TOOL_SEGMENTS.to_vec()),
+                    toolbar_declaration: RefCell::default(),
+                    toolbar_disabled: RefCell::default(),
                 })),
                 init
             ]
@@ -1619,16 +1923,52 @@ fn workspace_menu(state: &MenuState) -> Vec<Retained<NSMenuItem>> {
     items.push(named_item(mtm, "Reset Workspace", "layout:reset"));
     items
 }
-const TOOLS: [(&str, &str, &str); 5] = [
-    ("toolSelect", "cursorarrow", "Select (V)"),
-    ("toolAnchor", "scope", "Anchor (Y)"),
-    ("toolShape", "square.on.circle", "Shape (Q)"),
-    ("toolPen", "pencil.tip", "Pen (P)"),
-    ("toolText", "textformat", "Text (⌘T)"),
-];
+/// The tools the Tools item can show: stock shows the first
+/// [`STOCK_TOOLS`]; an extension picks others with `toolbar.modify("tools",
+/// { segments })`. A segment's tag is its index here.
+use crate::host_contract::TOOLS;
+const DEFAULT_TOOL_SEGMENTS: [usize; 5] = [0, 1, 2, 3, 4];
+const STOCK_TOOLS: usize = 5;
+
+fn tool_index_from_name(name: &str) -> Option<usize> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "select" | "toolselect" => Some(0),
+        "anchor" | "toolanchor" => Some(1),
+        "shape" | "toolshape" => Some(2),
+        "pen" | "toolpen" => Some(3),
+        "text" | "tooltext" => Some(4),
+        "hand" | "toolhand" => Some(5),
+        "zoom" | "toolzoom" => Some(6),
+        "rotate" | "toolrotate" => Some(7),
+        _ => None,
+    }
+}
+
+/// The segment showing `TOOLS[tool]`, if the Tools item shows it.
+fn tool_segment(control: &NSSegmentedControl, tool: isize) -> Option<isize> {
+    (0..control.segmentCount()).find(|&i| control.tagForSegment(i) == tool)
+}
+
+/// Segment `segment` shows `TOOLS[tool]`, a menu's room kept for the tools
+/// with variants.
+fn show_tool_segment(control: &SegmentedControl, segment: isize, tool: isize, tokens: &Tokens) {
+    let (_, symbol, label) = TOOLS[tool as usize];
+    control.setTag_forSegment(tool, segment);
+    control.set_segment_image(segment, &toolbar_symbol(symbol, label, tokens), label);
+    control.setToolTip_forSegment(Some(&NSString::from_str(label)), segment);
+    // Keep the symbol at the same size when a segment has a menu.
+    let width = TOOL_SEGMENT
+        + if VARIANT_SEGMENTS.contains(&tool) {
+            SEGMENT_MENU_INDICATOR
+        } else {
+            0.
+        };
+    control.setWidth_forSegment(width, segment);
+    control.setImageScaling_forSegment(NSImageScaling::ScaleNone, segment);
+}
 const VECTOR_TOOLS: [(&str, &str, &str); 4] = [
     ("toolEditPoints", "cursorarrow", "Move Points"),
-    ("toolPen", "pencil.tip", "Pen (P)"),
+    ("toolPen", "pencil.tip", "Pen (G)"),
     ("toolBend", "vector.bend", "Bend"),
     ("toolCut", "scissors", "Cut"),
 ];
@@ -1642,19 +1982,6 @@ fn toolbar_stack(mtm: MainThreadMarker, spacing: f64) -> Retained<NSStackView> {
     stack
 }
 
-fn toolbar_groups(
-    item: &NSToolbarItem,
-) -> Option<(Retained<SegmentedControl>, Retained<NSStackView>)> {
-    let stack = item.view()?.downcast::<NSStackView>().ok()?;
-    let groups = stack.arrangedSubviews().to_vec();
-    let [normal, vector] = groups.as_slice() else {
-        return None;
-    };
-    Some((
-        normal.clone().downcast().ok()?,
-        vector.clone().downcast().ok()?,
-    ))
-}
 
 fn vector_segments(group: &NSStackView) -> Option<Retained<SegmentedControl>> {
     group
@@ -1673,7 +2000,14 @@ pub const SHAPES: [(&str, &str, &str); 5] = [
     ("polygon", "Polygon", "hexagon"),
     ("star", "Star", "star"),
 ];
+/// `TOOLS` indices (and stock segments) of the tools with variant menus.
 const SHAPE_SEGMENT: isize = 2;
+/// The Select segment also holds the timeline's edit tools
+/// (`menu::TIMELINE_TOOLS`); its symbol follows the active one, as the Shape
+/// segment's follows its variant.
+const SELECT_SEGMENT: isize = 0;
+/// Segments with a variants menu and its chevron.
+const VARIANT_SEGMENTS: [isize; 2] = [SELECT_SEGMENT, SHAPE_SEGMENT];
 /// A toolbar tool segment's width, before its optional menu indicator.
 const TOOL_SEGMENT: f64 = 34.;
 /// The toolbar's symbol buttons: name (a `TOOLBAR` slot, whose index is the
@@ -1706,18 +2040,28 @@ mod strip_page_tests {
 mod toolbar_tag_tests {
     #[test]
     fn toolbar_tool_group_keeps_only_select_anchor_shape_pen_and_text() {
+        // Stock shows the first five; Hand, Zoom and Rotate are there for
+        // an extension's `segments`.
         assert_eq!(
-            &super::TOOLS.map(|(command, _, _)| command)[..],
-            &[
-                "toolSelect",
-                "toolAnchor",
-                "toolShape",
-                "toolPen",
-                "toolText"
-            ],
+            &super::TOOLS.map(|(command, _, _)| command)[..super::STOCK_TOOLS],
+            &["toolSelect", "toolAnchor", "toolShape", "toolPen", "toolText"],
+        );
+        assert_eq!(
+            &super::TOOLS.map(|(command, _, _)| command)[super::STOCK_TOOLS..],
+            &["toolHand", "toolZoom", "toolRotate"],
         );
         assert_eq!(super::TOOLS[super::SHAPE_SEGMENT as usize].0, "toolShape");
         assert!(super::TOOLBAR.contains(&"add"));
+        assert_eq!(super::tool_segments(&[]), [0, 1, 2, 3, 4]);
+        let tools = |segments: &[&str]| {
+            super::tool_segments(&[super::ExtensionToolbarMod {
+                target: "tools".into(),
+                segments: Some(segments.iter().map(|s| s.to_string()).collect()),
+                ..Default::default()
+            }])
+        };
+        assert_eq!(tools(&["toolZoom", "toolSelect", "toolZoom", "toolNope"]), [6, 0]);
+        assert_eq!(tools(&["toolNope"]), [0, 1, 2, 3, 4], "nothing known: stock");
     }
 
     #[test]
@@ -1739,6 +2083,20 @@ mod toolbar_tag_tests {
     }
     /// The bar shows every slot but Home (the strip's first cell) once, in
     /// the order the toolbar lays out.
+    /// A top-bar page tab runs its command with the page it names, as the
+    /// window's rails do; a plain command runs with none.
+    #[test]
+    fn a_toolbar_control_carries_its_command_arguments() {
+        let id = format!("workspace.activate{}{}", super::COMMAND_ARGS, serde_json::json!("ws1"));
+        assert_eq!(
+            super::command_and_args(&id),
+            ("workspace.activate".to_owned(), vec![serde_json::json!("ws1")])
+        );
+        let id = format!("agent.ask{}{}", super::COMMAND_ARGS, serde_json::json!(["Cut it", 2]));
+        assert_eq!(super::command_and_args(&id).1, vec![serde_json::json!("Cut it"), serde_json::json!(2)]);
+        assert_eq!(super::command_and_args("timeline.tool:split"), ("timeline.tool:split".to_owned(), vec![]));
+    }
+
     #[test]
     fn the_toolbar_order_holds_every_slot_once() {
         let shown: Vec<_> = super::TOOLBAR_ORDER
@@ -1811,6 +2169,7 @@ struct TabIvars {
     hovered: Cell<bool>,
     /// Carried along the strip by the pointer.
     lifted: Cell<bool>,
+    control_style: RefCell<Option<ResolvedControlStyle>>,
 }
 define_class!(
     /// One cell of the toolbar's project strip: a project tab (its title,
@@ -1889,6 +2248,7 @@ impl TabView {
                     selected: Cell::new(selected),
                     hovered: Cell::new(false),
                     lifted: Cell::new(false),
+                    control_style: RefCell::new(None),
                 })),
                 initWithFrame: frame
             ]
@@ -1945,6 +2305,12 @@ impl TabView {
             self.restyle();
         }
     }
+    fn set_control_style(&self, style: Option<ResolvedControlStyle>) {
+        if *self.ivars().control_style.borrow() != style {
+            *self.ivars().control_style.borrow_mut() = style;
+            self.restyle();
+        }
+    }
     /// The ink of the title or glyph for the cell's state, and a repaint.
     /// The showing project's title is the primary ink; every other title
     /// and glyph is muted, and a step quieter in a background window.
@@ -1953,13 +2319,33 @@ impl TabView {
             label,
             close,
             selected,
+            control_style,
             ..
         } = self.ivars();
         let active = self.window().is_none_or(|w| w.isMainWindow());
-        let ink = match (selected.get(), active) {
-            (true, true) => NSColor::labelColor(),
-            (true, false) | (false, true) => NSColor::secondaryLabelColor(),
-            (false, false) => NSColor::tertiaryLabelColor(),
+        let style_guard = control_style.borrow();
+        let custom = style_guard
+            .as_ref()
+            .filter(|s| s.wants_flat_native_replacement());
+        let ink = if let Some(s) = custom {
+            let rgb = if selected.get() {
+                s.active_text_color.or(s.text_color)
+            } else {
+                s.text_color.or(s.muted_text_color)
+            };
+            rgb.map(native_color).unwrap_or_else(|| {
+                if selected.get() {
+                    NSColor::labelColor()
+                } else {
+                    NSColor::secondaryLabelColor()
+                }
+            })
+        } else {
+            match (selected.get(), active) {
+                (true, true) => NSColor::labelColor(),
+                (true, false) | (false, true) => NSColor::secondaryLabelColor(),
+                (false, false) => NSColor::tertiaryLabelColor(),
+            }
         };
         if let Some(text) = label.downcast_ref::<NSTextField>() {
             text.setTextColor(Some(&ink));
@@ -1967,7 +2353,11 @@ impl TabView {
             button.setContentTintColor(Some(&ink));
         }
         if let Some(close) = close {
-            close.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+            let close_ink = custom
+                .and_then(|s| s.muted_text_color.or(s.text_color))
+                .map(native_color)
+                .unwrap_or_else(NSColor::secondaryLabelColor);
+            close.setContentTintColor(Some(&close_ink));
         }
         self.setNeedsDisplay(true);
     }
@@ -1982,12 +2372,59 @@ impl TabView {
             lifted,
             edited,
             attention,
+            control_style,
             ..
         } = self.ivars();
         let dark = dark_appearance(self);
         let active = self.window().is_none_or(|w| w.isMainWindow());
         let bounds = self.bounds();
-        if selected.get() || hovered.get() || lifted.get() {
+        let style_guard = control_style.borrow();
+        if let Some(s) = style_guard
+            .as_ref()
+            .filter(|s| s.wants_flat_native_replacement())
+        {
+            let radius = f64::from(s.radius);
+            let shape = || {
+                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, radius, radius)
+            };
+            let fill_rgb = if selected.get() || lifted.get() {
+                s.selected_fill.or(s.active_fill).or(s.fill)
+            } else if hovered.get() {
+                s.hover_fill.or(s.fill)
+            } else if s.material == ControlMaterial::Transparent {
+                None
+            } else {
+                s.fill
+            };
+            if let Some(rgb) = fill_rgb {
+                native_color(rgb)
+                    .colorWithAlphaComponent(f64::from(s.opacity))
+                    .setFill();
+                shape().fill();
+            }
+            if s.border_width > 0.0
+                && let Some(border_rgb) = s.border_color
+            {
+                let stroke_rect = NSRect::new(
+                    NSPoint::new(
+                        bounds.origin.x + 0.5 * f64::from(s.border_width),
+                        bounds.origin.y + 0.5 * f64::from(s.border_width),
+                    ),
+                    NSSize::new(
+                        (bounds.size.width - f64::from(s.border_width)).max(0.0),
+                        (bounds.size.height - f64::from(s.border_width)).max(0.0),
+                    ),
+                );
+                let stroke_path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                    stroke_rect,
+                    radius,
+                    radius,
+                );
+                stroke_path.setLineWidth(f64::from(s.border_width));
+                native_color(border_rgb).setStroke();
+                stroke_path.stroke();
+            }
+        } else if selected.get() || hovered.get() || lifted.get() {
             let shape = || {
                 NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
                     bounds, TAB_RADIUS, TAB_RADIUS,
@@ -2026,7 +2463,7 @@ impl TabView {
     }
 }
 /// A colour as a stop of a gradient mask (a `CGColor` in an array).
-fn mask_stop(color: &NSColor) -> Retained<AnyObject> {
+pub(crate) fn mask_stop(color: &NSColor) -> Retained<AnyObject> {
     let color = color.CGColor();
     unsafe { Retained::retain((&*color as *const _ as *mut AnyObject).cast()).unwrap() }
 }
@@ -2921,7 +3358,8 @@ const TAB_FADE: f64 = pm_design::tab::FADE as f64;
 /// window buttons), the tools' width before they exist, and the clear space
 /// kept between the strip and the tools.
 const TAB_LEADING: f64 = 92.;
-const TAB_TOOLS: f64 = TOOL_SEGMENT * TOOLS.len() as f64 + SEGMENT_MENU_INDICATOR;
+const TAB_TOOLS: f64 =
+    TOOL_SEGMENT * STOCK_TOOLS as f64 + SEGMENT_MENU_INDICATOR * VARIANT_SEGMENTS.len() as f64;
 const TAB_CLEAR: f64 = 16.;
 /// How far the pointer travels on a tab before it is a drag, not a click.
 const TAB_DRAG_SLOP: f64 = 4.;
@@ -2937,6 +3375,22 @@ struct ToolbarState {
     items: RefCell<std::collections::HashMap<String, Retained<NSToolbarItem>>>,
     baselines: RefCell<std::collections::HashMap<String, ToolbarAppearance>>,
     mods: RefCell<Vec<ExtensionToolbarMod>>,
+    /// The Tools item's two views: the tool segments and the vector group.
+    /// The item shows one at a time as its own view: AppKit sizes a
+    /// segmented control that is a toolbar item's view to the toolbar's glass
+    /// pill, and one nested in a stack at its smaller intrinsic height.
+    tool_groups: RefCell<Option<(Retained<SegmentedControl>, Retained<NSStackView>)>>,
+    select_menu: RefCell<Option<Retained<NSMenu>>>,
+    shape_menu: RefCell<Option<Retained<NSMenu>>>,
+    /// The Select and Shape variant menus, kept for a segment rebuild.
+    variant_menus: RefCell<Vec<(isize, Retained<NSMenu>)>>,
+    flat_tools: RefCell<Option<Retained<PMFlatToolsView>>>,
+    flat_items: RefCell<HashMap<String, Retained<PMFlatToolbarButton>>>,
+    add_menu: RefCell<Option<Retained<NSMenu>>>,
+    tasks_menu: RefCell<Option<Retained<NSMenu>>>,
+    stock_menu_items: RefCell<HashMap<String, Retained<NSToolbarItem>>>,
+    flat_menu_items: RefCell<HashMap<String, Retained<NSToolbarItem>>>,
+    control_styles: RefCell<ControlStyleRegistry>,
 }
 define_class!(
     #[unsafe(super(NSObject))]
@@ -2953,8 +3407,11 @@ define_class!(
         #[unsafe(method_id(toolbarAllowedItemIdentifiers:))]
         fn allowed(&self, _: &NSToolbar) -> Retained<NSArray<NSString>> {
             let mut ids = toolbar_ids().to_vec();
-            ids.push(NSString::from_str("agentPresence"));
             ids.extend(EXT_TOOLBAR_ZONES.map(|(id, _)| NSString::from_str(id)));
+            if let Some(decl) = self.ivars().target.ivars().toolbar_declaration.borrow().as_ref() {
+                ids.extend(decl.iter().filter(|item| toolbar_source::custom(item))
+                    .map(|item| NSString::from_str(toolbar_source::native_id(item))));
+            }
             NSArray::from_retained_slice(&ids)
         }
         #[unsafe(method_id(toolbar:itemForItemIdentifier:willBeInsertedIntoToolbar:))]
@@ -3081,7 +3538,7 @@ const TOOLBAR_GLYPH: f64 = 1.4;
 /// Export uses a smaller semibold SF Symbol to match the vendored glyphs.
 /// The filled version closes into a block on the accent button at 1x.
 const SF_AMONG_GLYPHS: f64 = 12.5;
-fn toolbar_symbol(s: &str, label: &str, t: &Tokens) -> Retained<NSImage> {
+pub(crate) fn toolbar_symbol(s: &str, label: &str, t: &Tokens) -> Retained<NSImage> {
     if let Some(glyph) = crate::icons::glyph(s) {
         let points = t.metrics.symbol_toolbar as f64;
         let points = if glyph.size == 1. {
@@ -3202,6 +3659,2508 @@ fn export_progress_image(percent: Option<u8>) -> Retained<NSImage> {
     image
 }
 
+fn update_shape_menu(menu: &NSMenu, variant: &str) {
+    for entry in menu.itemArray().to_vec() {
+        let on = entry
+            .representedObject()
+            .and_then(|o| o.downcast::<NSString>().ok())
+            .is_some_and(|id| id.to_string() == variant);
+        entry.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff });
+    }
+}
+
+fn show_shape_at(control: &SegmentedControl, segment: isize, variant: &str) {
+    let Some((_, label, _)) = SHAPES.iter().find(|(v, _, _)| *v == variant) else {
+        return;
+    };
+    if let Some(menu) = control.menuForSegment(segment) {
+        update_shape_menu(&menu, variant);
+    }
+    let title = format!("Shape: {label} (Q)");
+    control.setToolTip_forSegment(Some(&NSString::from_str(&title)), segment);
+}
+
+/// Checks the Shape variant in the Shape segment's menu. The segment keeps
+/// the generic shapes symbol whatever the shape (the check names it), so its
+/// symbol and highlight never change when a shape is chosen.
+fn show_shape(control: &SegmentedControl, variant: &str) {
+    let Some(segment) = tool_segment(control, SHAPE_SEGMENT) else {
+        return;
+    };
+    show_shape_at(control, segment, variant);
+}
+
+/// The Tools item's geometry as AppKit lays it out in a unified toolbar
+/// (`tests/toolbar_tools.rs` pins it to the stable look).
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolsGeometry {
+    /// The item's own view is the tool segments (not a container): AppKit
+    /// then sizes them, and the selection, to the toolbar's glass pill.
+    pub segments_are_item_view: bool,
+    pub segment_widths: Vec<f64>,
+    pub menu_segments: Vec<bool>,
+    pub control_size: (f64, f64),
+    pub border_shape_capsule: bool,
+    /// The Shape segment's symbol is the same image after choosing each shape.
+    pub shape_symbol_fixed: bool,
+}
+
+/// Builds the Tools item as a window builds it, in a unified toolbar on an
+/// off-screen window (main thread only), and reads its geometry.
+#[doc(hidden)]
+pub fn tools_geometry(mtm: MainThreadMarker) -> ToolsGeometry {
+    let tokens = crate::scale().clone();
+    let target = Target::new(mtm, vec![], None);
+    let delegate = ToolbarDelegate::new(mtm, target, tokens);
+    let toolbar = NSToolbar::initWithIdentifier(NSToolbar::alloc(mtm), &NSString::from_str("pm.tools.probe"));
+    toolbar.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            NSRect::new(NSPoint::new(-20000., -20000.), NSSize::new(1440., 900.)),
+            NSWindowStyleMask::Titled | NSWindowStyleMask::FullSizeContentView,
+            NSBackingStoreType::Buffered,
+            true,
+        )
+    };
+    unsafe { window.setReleasedWhenClosed(false) };
+    window.setToolbarStyle(NSWindowToolbarStyle::Unified);
+    window.setToolbar(Some(&toolbar));
+    window.orderBack(None);
+    if let Some(view) = window.contentView() {
+        view.layoutSubtreeIfNeeded();
+    }
+    let (control, _) = delegate.ivars().tool_groups.borrow().clone().expect("Tools item");
+    let item = toolbar.items().to_vec().into_iter()
+        .find(|i| i.itemIdentifier().to_string() == "tools").expect("Tools item");
+    let segments_are_item_view = item.view().is_some_and(|v| std::ptr::eq(&*v, &**control as &NSView));
+    let count = control.segmentCount();
+    let before = control.imageForSegment(SHAPE_SEGMENT);
+    let shape_symbol_fixed = SHAPES.iter().all(|(variant, ..)| {
+        show_shape(&control, variant);
+        let now = control.imageForSegment(SHAPE_SEGMENT);
+        matches!((&before, &now), (Some(a), Some(b)) if std::ptr::eq(&**a, &**b))
+    });
+    let border_shape_capsule = control.borderShape() == NSControlBorderShape::Capsule;
+    let frame = control.frame();
+    let geometry = ToolsGeometry {
+        segments_are_item_view,
+        segment_widths: (0..count).map(|i| control.widthForSegment(i)).collect(),
+        menu_segments: (0..count).map(|i| control.showsMenuIndicatorForSegment(i)).collect(),
+        control_size: (frame.size.width, frame.size.height),
+        border_shape_capsule,
+        shape_symbol_fixed,
+    };
+    window.close();
+    geometry
+}
+
+struct FlatToolbarButtonState {
+    style: RefCell<ResolvedControlStyle>,
+    tokens: RefCell<Tokens>,
+    selected: Cell<bool>,
+    hovered: Cell<bool>,
+    pressed: Cell<bool>,
+    is_accent: Cell<bool>,
+    externally_disabled: Cell<bool>,
+    toggles_on_click: Cell<bool>,
+    has_chevron: Cell<bool>,
+    center_chevron: Cell<bool>,
+    fixed_width: Cell<f64>,
+    desired_size: Cell<NSSize>,
+    variant_menu: RefCell<Option<Retained<NSMenu>>>,
+    click_menu: RefCell<Option<Retained<NSMenu>>>,
+    icon_view: Retained<NSImageView>,
+    label_field: Retained<NSTextField>,
+    chevron: RefCell<Option<Retained<NSImageView>>>,
+}
+
+define_class!(
+    #[unsafe(super(NSButton))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PMFlatToolbarButton"]
+    #[ivars = FlatToolbarButtonState]
+    struct PMFlatToolbarButton;
+
+    impl PMFlatToolbarButton {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: NSRect) {
+            // Rendered exclusively through crisp Retina subviews (`icon_view`,
+            // `label_field`, `chevron`) and our CALayer background/border so
+            // borderless AppKit NSButtonCell never draws blurry or unpadded art.
+        }
+
+        #[unsafe(method(setImage:))]
+        fn set_image_override(&self, image: Option<&NSImage>) {
+            unsafe {
+                let _: () = msg_send![super(self), setImage: image];
+            }
+            self.ivars().icon_view.setImage(image);
+            self.update_metrics();
+            self.paint_layer();
+        }
+
+        #[unsafe(method(setTitle:))]
+        fn set_title_override(&self, title: &NSString) {
+            unsafe {
+                let _: () = msg_send![super(self), setTitle: title];
+            }
+            self.ivars().label_field.setStringValue(title);
+            self.update_metrics();
+            self.paint_layer();
+        }
+
+        #[unsafe(method(setImagePosition:))]
+        fn set_image_position_override(&self, pos: NSCellImagePosition) {
+            unsafe {
+                let _: () = msg_send![super(self), setImagePosition: pos];
+            }
+            self.update_metrics();
+            self.paint_layer();
+        }
+
+        #[unsafe(method(layout))]
+        fn layout(&self) {
+            unsafe {
+                let _: () = msg_send![super(self), layout];
+            }
+            self.layout_subviews();
+        }
+
+        #[unsafe(method(acceptsFirstResponder))]
+        fn accepts_first_responder(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(mouseDownCanMoveWindow))]
+        fn mouse_down_can_move_window(&self) -> bool {
+            false
+        }
+
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _: Option<&NSEvent>) -> bool {
+            true
+        }
+
+        #[unsafe(method(intrinsicContentSize))]
+        fn intrinsic_content_size(&self) -> NSSize {
+            self.ivars().desired_size.get()
+        }
+
+        /// Its frame is what it paints. NSButton's bezel insets would have
+        /// Auto Layout grow the frame around a 28pt alignment rect, and the
+        /// fill with it: a tall box beside the bar's other buttons.
+        #[unsafe(method(alignmentRectInsets))]
+        fn alignment_rect_insets(&self) -> NSEdgeInsets {
+            NSEdgeInsets { top: 0., left: 0., bottom: 0., right: 0. }
+        }
+
+        #[unsafe(method(updateTrackingAreas))]
+        fn update_tracking_areas(&self) {
+            unsafe {
+                let _: () = msg_send![super(self), updateTrackingAreas];
+            }
+            for area in self.trackingAreas().to_vec() {
+                self.removeTrackingArea(&area);
+            }
+            let area = unsafe {
+                NSTrackingArea::initWithRect_options_owner_userInfo(
+                    <NSTrackingArea as objc2::AllocAnyThread>::alloc(),
+                    self.bounds(),
+                    NSTrackingAreaOptions::MouseEnteredAndExited
+                        | NSTrackingAreaOptions::ActiveAlways
+                        | NSTrackingAreaOptions::InVisibleRect,
+                    Some(self),
+                    None,
+                )
+            };
+            self.addTrackingArea(&area);
+        }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, _: &NSEvent) {
+            self.ivars().hovered.set(true);
+            self.paint_layer();
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _: &NSEvent) {
+            self.ivars().hovered.set(false);
+            self.paint_layer();
+        }
+
+        #[unsafe(method(highlight:))]
+        fn highlight(&self, highlighted: objc2::runtime::Bool) {
+            unsafe {
+                let _: () = msg_send![super(self), highlight: highlighted];
+            }
+            self.ivars().pressed.set(highlighted.as_bool());
+            self.paint_layer();
+        }
+
+        #[unsafe(method(rightMouseDown:))]
+        fn right_mouse_down(&self, event: &NSEvent) {
+            if !self.isEnabled() {
+                return;
+            }
+            if let Some(menu) = self.ivars().variant_menu.borrow().clone() {
+                self.pop_menu(&menu);
+                return;
+            }
+            unsafe {
+                let _: () = msg_send![super(self), rightMouseDown: event];
+            }
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            if !self.isEnabled() {
+                return;
+            }
+            if let Some(menu) = self.ivars().click_menu.borrow().clone() {
+                self.ivars().pressed.set(true);
+                self.paint_layer();
+                self.pop_menu(&menu);
+                self.ivars().pressed.set(false);
+                self.paint_layer();
+                return;
+            }
+            let variant_menu = self.ivars().variant_menu.borrow().clone();
+            if let Some(menu) = &variant_menu {
+                if event.modifierFlags().contains(NSEventModifierFlags::Control) {
+                    self.pop_menu(menu);
+                    return;
+                }
+            }
+            let Some(window) = self.window() else {
+                return;
+            };
+            let at = self.convertPoint_fromView(event.locationInWindow(), None);
+            let on_chevron = self.ivars().has_chevron.get()
+                && at.x >= (self.bounds().size.width - SEGMENT_MENU_INDICATOR - 4.0);
+            let show_on_click =
+                variant_menu.is_some() && (on_chevron || self.ivars().selected.get());
+            self.ivars().pressed.set(true);
+            self.paint_layer();
+            let mask = NSEventMask::LeftMouseDragged | NSEventMask::LeftMouseUp;
+            let deadline = if variant_menu.is_some() && !show_on_click {
+                NSDate::dateWithTimeIntervalSinceNow(0.45)
+            } else {
+                NSDate::distantFuture()
+            };
+            let mut timed_out = true;
+            while let Some(next) = window.nextEventMatchingMask_untilDate_inMode_dequeue(
+                mask,
+                Some(&deadline),
+                unsafe { NSEventTrackingRunLoopMode },
+                true,
+            ) {
+                let pt = self.convertPoint_fromView(next.locationInWindow(), None);
+                let inside = self.mouse_inRect(pt, self.bounds());
+                if next.r#type() == NSEventType::LeftMouseUp {
+                    timed_out = false;
+                    self.ivars().pressed.set(false);
+                    self.ivars().hovered.set(inside);
+                    if inside && self.isEnabled() {
+                        if show_on_click && let Some(menu) = &variant_menu {
+                            self.paint_layer();
+                            self.pop_menu(menu);
+                            return;
+                        }
+                        if self.ivars().toggles_on_click.get() {
+                            self.ivars().selected.set(!self.ivars().selected.get());
+                        }
+                        self.paint_layer();
+                        unsafe {
+                            self.sendAction_to(self.action(), self.target().as_deref());
+                        }
+                    } else {
+                        self.paint_layer();
+                    }
+                    return;
+                }
+                self.ivars().hovered.set(inside);
+                self.ivars().pressed.set(inside);
+                self.paint_layer();
+            }
+            if timed_out && self.ivars().pressed.get() && let Some(menu) = variant_menu {
+                self.ivars().pressed.set(false);
+                self.paint_layer();
+                self.pop_menu(&menu);
+            } else {
+                self.ivars().pressed.set(false);
+                self.paint_layer();
+            }
+        }
+
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn appearance_changed(&self) {
+            self.paint_layer();
+        }
+
+        #[unsafe(method(viewDidMoveToWindow))]
+        fn moved_to_window(&self) {
+            self.paint_layer();
+        }
+    }
+);
+
+fn appkit_font_weight(weight: f32) -> NSFontWeight {
+    unsafe {
+        if weight >= 700.0 {
+            NSFontWeightBold
+        } else if weight >= 600.0 {
+            NSFontWeightSemibold
+        } else if weight >= 500.0 {
+            NSFontWeightMedium
+        } else if weight <= 300.0 {
+            NSFontWeightLight
+        } else {
+            NSFontWeightRegular
+        }
+    }
+}
+
+impl PMFlatToolbarButton {
+    fn new(
+        mtm: MainThreadMarker,
+        tokens: &Tokens,
+        style: &ResolvedControlStyle,
+    ) -> Retained<Self> {
+        let height = f64::from(style.height.unwrap_or(tokens.metrics.control))
+            .round()
+            .max(26.0);
+        let icon_view = NSImageView::new(mtm);
+        icon_view.setImageScaling(NSImageScaling::ScaleProportionallyDown);
+        icon_view.setAccessibilityElement(false);
+        let label_field = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+        label_field.setDrawsBackground(false);
+        label_field.setBordered(false);
+        label_field.setEditable(false);
+        label_field.setSelectable(false);
+        label_field.setMaximumNumberOfLines(1);
+        label_field.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        label_field.setAccessibilityElement(false);
+
+        let btn: Retained<Self> = unsafe {
+            msg_send![
+                super(Self::alloc(mtm).set_ivars(FlatToolbarButtonState {
+                    style: RefCell::new(style.clone()),
+                    tokens: RefCell::new(tokens.clone()),
+                    selected: Cell::new(false),
+                    hovered: Cell::new(false),
+                    pressed: Cell::new(false),
+                    is_accent: Cell::new(false),
+                    externally_disabled: Cell::new(false),
+                    toggles_on_click: Cell::new(false),
+                    has_chevron: Cell::new(false),
+                    center_chevron: Cell::new(false),
+                    fixed_width: Cell::new(0.0),
+                    desired_size: Cell::new(NSSize::new(height, height)),
+                    variant_menu: RefCell::new(None),
+                    click_menu: RefCell::new(None),
+                    icon_view: icon_view.clone(),
+                    label_field: label_field.clone(),
+                    chevron: RefCell::new(None),
+                })),
+                initWithFrame: NSRect::new(NSPoint::ZERO, NSSize::new(height, height))
+            ]
+        };
+        btn.setBordered(false);
+        btn.setButtonType(NSButtonType::MomentaryChange);
+        btn.setFocusRingType(NSFocusRingType::Default);
+        btn.setWantsLayer(true);
+        btn.setControlSize(NSControlSize::Regular);
+        btn.setImageScaling(NSImageScaling::ScaleNone);
+        btn.setImagePosition(NSCellImagePosition::ImageOnly);
+        btn.addSubview(&icon_view);
+        btn.addSubview(&label_field);
+        btn.setTitle(&NSString::from_str(""));
+        btn.update_metrics();
+        btn.paint_layer();
+        btn
+    }
+
+    fn pop_menu(&self, menu: &NSMenu) {
+        let y = if self.isFlipped() {
+            self.bounds().size.height + 2.0
+        } else {
+            -2.0
+        };
+        OPEN_MENU.with(|m| *m.borrow_mut() = Some(objc2::Message::retain(menu)));
+        let _ = menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::new(0.0, y), Some(self));
+        OPEN_MENU.with(|m| m.borrow_mut().take());
+    }
+
+    fn set_selected(&self, selected: bool) {
+        if self.ivars().selected.replace(selected) != selected {
+            self.setAccessibilitySelected(selected);
+            self.paint_layer();
+        }
+    }
+
+    fn set_externally_disabled(&self, disabled: bool) {
+        self.ivars().externally_disabled.set(disabled);
+        let style_disabled = self.ivars().style.borrow().disabled;
+        self.setEnabled(!disabled && !style_disabled);
+        self.paint_layer();
+    }
+
+    fn set_is_accent(&self, accent: bool) {
+        if self.ivars().is_accent.replace(accent) != accent {
+            self.paint_layer();
+        }
+    }
+
+    fn set_toggles_on_click(&self, toggles: bool) {
+        self.ivars().toggles_on_click.set(toggles);
+    }
+
+    fn set_fixed_width(&self, width: f64) {
+        self.ivars().fixed_width.set(width);
+        self.update_metrics();
+    }
+
+    fn ensure_chevron(&self, show: bool, centered_y: bool) {
+        self.ivars().has_chevron.set(show);
+        self.ivars().center_chevron.set(centered_y);
+        if show {
+            if self.ivars().chevron.borrow().is_none() {
+                let mtm = self.mtm();
+                let config = NSImageSymbolConfiguration::configurationWithPointSize_weight(
+                    7.5,
+                    unsafe { NSFontWeightBold },
+                );
+                let base = symbol("chevron.down", "Options");
+                let img = base.imageWithSymbolConfiguration(&config).unwrap_or(base);
+                img.setTemplate(true);
+                let iv = NSImageView::imageViewWithImage(&img, mtm);
+                iv.setAccessibilityElement(false);
+                self.addSubview(&iv);
+                *self.ivars().chevron.borrow_mut() = Some(iv);
+            }
+        } else if let Some(iv) = self.ivars().chevron.borrow_mut().take() {
+            iv.removeFromSuperview();
+        }
+        self.update_metrics();
+        self.paint_layer();
+    }
+
+    fn set_variant_menu(&self, menu: Option<&NSMenu>) {
+        *self.ivars().variant_menu.borrow_mut() = menu.map(objc2::Message::retain);
+        self.ensure_chevron(menu.is_some(), false);
+    }
+
+    fn set_click_menu(&self, menu: Option<&NSMenu>, show_chevron: bool) {
+        *self.ivars().click_menu.borrow_mut() = menu.map(objc2::Message::retain);
+        self.ensure_chevron(show_chevron && menu.is_some(), true);
+    }
+
+    fn apply_resolved_style(&self, resolved: &ResolvedControlStyle, tokens: &Tokens) {
+        *self.ivars().style.borrow_mut() = resolved.clone();
+        *self.ivars().tokens.borrow_mut() = tokens.clone();
+        let ext_disabled = self.ivars().externally_disabled.get();
+        self.setEnabled(!ext_disabled && !resolved.disabled);
+        self.setHidden(resolved.hidden);
+        self.update_metrics();
+        self.paint_layer();
+    }
+
+    fn resolved_font(&self) -> Retained<NSFont> {
+        let style = self.ivars().style.borrow();
+        let tokens = self.ivars().tokens.borrow();
+        let font_size = f64::from(style.font_size.unwrap_or(tokens.typography.body));
+        match style.font_weight {
+            Some(w) => unsafe {
+                NSFont::systemFontOfSize_weight(font_size, appkit_font_weight(w))
+            },
+            None => NSFont::systemFontOfSize_weight(font_size, unsafe { NSFontWeightMedium }),
+        }
+    }
+
+    fn shows_icon(&self) -> bool {
+        self.image().is_some() && self.imagePosition() != NSCellImagePosition::NoImage
+    }
+
+    fn shows_title(&self) -> bool {
+        !self.title().is_empty() && self.imagePosition() != NSCellImagePosition::ImageOnly
+    }
+
+    fn icon_box_size(&self) -> NSSize {
+        let Some(img) = self.image() else {
+            return NSSize::ZERO;
+        };
+        let raw = img.size();
+        // Keep flat toolbar icons crisp and proportional (max 15.5pt inside 26-28pt buttons).
+        const MAX_ICON: f64 = 15.5;
+        let w = raw.width.max(1.0);
+        let h = raw.height.max(1.0);
+        let scale = (MAX_ICON / w).min(MAX_ICON / h).min(1.0);
+        NSSize::new((w * scale).round().max(12.0), (h * scale).round().max(12.0))
+    }
+
+    fn layout_subviews(&self) {
+        let b = self.bounds();
+        let w = b.size.width;
+        let h = b.size.height;
+        let has_icon = self.shows_icon();
+        let has_title = self.shows_title();
+        let has_chevron = self.ivars().has_chevron.get();
+        let chev_reserve = if has_chevron { 12.0 } else { 0.0 };
+        let content_w = (w - chev_reserve).max(0.0);
+
+        self.ivars().icon_view.setHidden(!has_icon);
+        self.ivars().label_field.setHidden(!has_title);
+
+        if has_icon && has_title {
+            let icon_sz = self.icon_box_size();
+            let gap = 5.0;
+            let text_fit = self.ivars().label_field.fittingSize();
+            let text_h = text_fit.height.ceil().min(h);
+            let max_text_w = (content_w - icon_sz.width - gap - 16.0).max(0.0);
+            let text_w = text_fit.width.ceil().min(max_text_w);
+            let group_w = icon_sz.width + gap + text_w;
+            let start_x = ((content_w - group_w) * 0.5).round().max(8.0);
+            let icon_y = ((h - icon_sz.height) * 0.5).round();
+            let text_y = ((h - text_h) * 0.5).round();
+            self.ivars().icon_view.setFrame(NSRect::new(
+                NSPoint::new(start_x, icon_y),
+                icon_sz,
+            ));
+            self.ivars().label_field.setFrame(NSRect::new(
+                NSPoint::new(start_x + icon_sz.width + gap, text_y),
+                NSSize::new(text_w, text_h),
+            ));
+        } else if has_icon {
+            let icon_sz = self.icon_box_size();
+            let icon_x = ((content_w - icon_sz.width) * 0.5).round();
+            let icon_y = ((h - icon_sz.height) * 0.5).round();
+            self.ivars().icon_view.setFrame(NSRect::new(
+                NSPoint::new(icon_x, icon_y),
+                icon_sz,
+            ));
+        } else if has_title {
+            let text_fit = self.ivars().label_field.fittingSize();
+            let text_h = text_fit.height.ceil().min(h);
+            let text_w = text_fit.width.ceil().min((content_w - 12.0).max(0.0));
+            let text_x = ((content_w - text_w) * 0.5).round();
+            let text_y = ((h - text_h) * 0.5).round();
+            self.ivars().label_field.setFrame(NSRect::new(
+                NSPoint::new(text_x, text_y),
+                NSSize::new(text_w, text_h),
+            ));
+        }
+
+        if let Some(iv) = self.ivars().chevron.borrow().as_ref() {
+            let chev_h = 8.0;
+            let y = ((h - chev_h) * 0.5).round();
+            iv.setFrame(NSRect::new(
+                NSPoint::new((w - 12.0).max(2.0), y),
+                NSSize::new(8.0, chev_h),
+            ));
+        }
+    }
+
+    fn update_metrics(&self) {
+        let style = self.ivars().style.borrow();
+        let tokens = self.ivars().tokens.borrow();
+        let height = f64::from(style.height.unwrap_or(tokens.metrics.control))
+            .round()
+            .max(26.0);
+        let pad_x = f64::from(style.padding_x.unwrap_or(10.0));
+        let fixed = self.ivars().fixed_width.get();
+        let has_icon = self.shows_icon();
+        let has_title = self.shows_title();
+        let has_chevron = self.ivars().has_chevron.get();
+        drop(style);
+        drop(tokens);
+
+        let font = self.resolved_font();
+        self.ivars().label_field.setFont(Some(&font));
+
+        let width = if fixed > 0.0 {
+            let extra_pad = f64::from(self.ivars().style.borrow().padding_x.unwrap_or(0.0));
+            fixed + extra_pad * 2.0
+        } else if has_title {
+            let text_w = self.ivars().label_field.fittingSize().width.ceil();
+            let icon_w = if has_icon {
+                self.icon_box_size().width + 5.0
+            } else {
+                0.0
+            };
+            let chev = if has_chevron { 12.0 } else { 0.0 };
+            (pad_x * 2.0 + icon_w + text_w + chev).max(height)
+        } else {
+            let extra_pad = f64::from(self.ivars().style.borrow().padding_x.unwrap_or(0.0));
+            height + if has_chevron { 10.0 } else { 0.0 } + extra_pad * 2.0
+        };
+        let sz = NSSize::new(width.round(), height.round());
+        self.ivars().desired_size.set(sz);
+        self.setFrameSize(sz);
+        self.layout_subviews();
+        self.invalidateIntrinsicContentSize();
+    }
+
+    fn paint_layer(&self) {
+        let style = self.ivars().style.borrow();
+        let tokens = self.ivars().tokens.borrow();
+        let selected = self.ivars().selected.get();
+        let pressed = self.ivars().pressed.get();
+        let hovered = self.ivars().hovered.get();
+        let enabled = self.isEnabled() && !style.disabled;
+        let is_accent = self.ivars().is_accent.get();
+
+        let fill_rgb = if !enabled {
+            style.disabled_fill.or(style.fill)
+        } else if selected {
+            style
+                .selected_fill
+                .or(style.active_fill)
+                .or(Some(if is_accent {
+                    tokens.colors.accent
+                } else {
+                    tokens.colors.selected_fill
+                }))
+        } else if pressed {
+            style
+                .active_fill
+                .or(style.selected_fill)
+                .or(style.hover_fill)
+                .or(style.fill)
+        } else if hovered {
+            style.hover_fill.or(style.fill).or(Some(tokens.colors.hover))
+        } else if style.material == ControlMaterial::Transparent {
+            None
+        } else {
+            style.fill.or(if is_accent {
+                Some(tokens.colors.accent)
+            } else {
+                None
+            })
+        };
+
+        let text_rgb = if !enabled {
+            style.muted_text_color.unwrap_or(tokens.colors.muted)
+        } else if selected || pressed {
+            style
+                .active_text_color
+                .or(style.text_color)
+                .unwrap_or(if is_accent {
+                    tokens.colors.selected_text
+                } else {
+                    tokens.colors.text
+                })
+        } else {
+            style.text_color.unwrap_or(if is_accent {
+                tokens.colors.selected_text
+            } else {
+                tokens.colors.text
+            })
+        };
+
+        let ink = native_color(text_rgb);
+        self.setContentTintColor(Some(&ink));
+        self.ivars().icon_view.setContentTintColor(Some(&ink));
+        self.ivars().label_field.setTextColor(Some(&ink));
+        if let Some(iv) = self.ivars().chevron.borrow().as_ref() {
+            iv.setContentTintColor(Some(&ink));
+        }
+        let font_size = f64::from(style.font_size.unwrap_or(tokens.typography.body));
+        let font = match style.font_weight {
+            Some(w) => unsafe {
+                NSFont::systemFontOfSize_weight(font_size, appkit_font_weight(w))
+            },
+            None => NSFont::systemFontOfSize_weight(font_size, unsafe { NSFontWeightMedium }),
+        };
+        self.ivars().label_field.setFont(Some(&font));
+        drop(style);
+        drop(tokens);
+        self.layout_subviews();
+        let style = self.ivars().style.borrow();
+
+        self.setWantsLayer(true);
+        if let Some(layer) = self.layer() {
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+            layer.setCornerRadius(f64::from(style.radius));
+            layer.setMasksToBounds(style.shadow != Some(true));
+            layer.setBackgroundColor(fill_rgb.map(|rgb| native_color(rgb).CGColor()).as_deref());
+            if style.border_width > 0.0
+                && let Some(border_rgb) = style.border_color
+            {
+                layer.setBorderWidth(f64::from(style.border_width));
+                layer.setBorderColor(Some(&native_color(border_rgb).CGColor()));
+            } else {
+                layer.setBorderWidth(0.0);
+                layer.setBorderColor(None);
+            }
+            if style.shadow == Some(true) {
+                layer.setShadowOpacity(0.22);
+                layer.setShadowRadius(4.0);
+                layer.setShadowOffset(NSSize::new(0.0, -1.0));
+            } else {
+                layer.setShadowOpacity(0.0);
+                layer.setShadowRadius(0.0);
+            }
+            CATransaction::commit();
+        }
+        self.setAlphaValue(if enabled {
+            f64::from(style.opacity)
+        } else {
+            f64::from(style.opacity) * 0.55
+        });
+    }
+}
+
+struct FlatToolsViewState {
+    target: Retained<Target>,
+    normal_stack: Retained<NSStackView>,
+    vector_stack: Retained<NSStackView>,
+    normal_buttons: RefCell<Vec<(usize, Retained<PMFlatToolbarButton>)>>,
+    vector_buttons: RefCell<Vec<(usize, Retained<PMFlatToolbarButton>)>>,
+    done_button: Retained<PMFlatToolbarButton>,
+    select_menu: RefCell<Option<Retained<NSMenu>>>,
+    shape_menu: RefCell<Option<Retained<NSMenu>>>,
+    vector_mode: Cell<bool>,
+    style: RefCell<ResolvedControlStyle>,
+    tokens: RefCell<Tokens>,
+    desired_size: Cell<NSSize>,
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PMFlatToolsView"]
+    #[ivars = FlatToolsViewState]
+    struct PMFlatToolsView;
+
+    impl PMFlatToolsView {
+        #[unsafe(method(mouseDownCanMoveWindow))]
+        fn mouse_down_can_move_window(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(intrinsicContentSize))]
+        fn intrinsic_content_size(&self) -> NSSize {
+            self.ivars().desired_size.get()
+        }
+    }
+);
+
+fn tool_ax_suffix(command: &str) -> &str {
+    match command {
+        "toolSelect" => "select",
+        "toolAnchor" => "anchor",
+        "toolShape" => "shape",
+        "toolPen" => "pen",
+        "toolText" => "text",
+        "toolHand" => "hand",
+        "toolZoom" => "zoom",
+        "toolRotate" => "rotate",
+        "toolEditPoints" => "editPoints",
+        "toolBend" => "bend",
+        "toolCut" => "cut",
+        _ => command,
+    }
+}
+
+impl PMFlatToolsView {
+    fn new(
+        mtm: MainThreadMarker,
+        target: Retained<Target>,
+        tokens: &Tokens,
+        style: &ResolvedControlStyle,
+        select_menu: Option<&NSMenu>,
+        shape_menu: Option<&NSMenu>,
+    ) -> Retained<Self> {
+        let gap = f64::from(style.gap.unwrap_or(2.0));
+        let normal_stack = toolbar_stack(mtm, gap);
+        let vector_stack = toolbar_stack(mtm, gap);
+        vector_stack.setHidden(true);
+
+        let mut vec_btns = Vec::with_capacity(VECTOR_TOOLS.len());
+        for (index, (command, glyph, label)) in VECTOR_TOOLS.iter().enumerate() {
+            let btn = PMFlatToolbarButton::new(mtm, tokens, style);
+            let img = toolbar_symbol(glyph, label, tokens);
+            img.setTemplate(true);
+            btn.setImage(Some(&img));
+            btn.setTag(index as isize);
+            unsafe {
+                btn.setTarget(Some(&target));
+                btn.setAction(Some(sel!(flatVectorTool:)));
+            }
+            btn.setToolTip(Some(&NSString::from_str(label)));
+            btn.setAccessibilityLabel(Some(&NSString::from_str(label)));
+            btn.setAccessibilityIdentifier(Some(&NSString::from_str(&format!(
+                "shell.toolbar.tools.{}",
+                tool_ax_suffix(command)
+            ))));
+            btn.set_fixed_width(TOOL_SEGMENT);
+            vector_stack.addArrangedSubview(&btn);
+            vec_btns.push((index, btn));
+        }
+        let done_button = PMFlatToolbarButton::new(mtm, tokens, style);
+        done_button.setTitle(&NSString::from_str("Done"));
+        done_button.setImagePosition(NSCellImagePosition::NoImage);
+        done_button.set_is_accent(true);
+        unsafe {
+            done_button.setTarget(Some(&target));
+            done_button.setAction(Some(sel!(vectorDone:)));
+        }
+        done_button.setToolTip(Some(&NSString::from_str("Done")));
+        done_button.setAccessibilityLabel(Some(&NSString::from_str("Done")));
+        done_button.setAccessibilityIdentifier(Some(&NSString::from_str("shell.toolbar.tools.done")));
+        done_button.update_metrics();
+        vector_stack.addArrangedSubview(&done_button);
+
+        let view: Retained<Self> = unsafe {
+            msg_send![
+                super(Self::alloc(mtm).set_ivars(FlatToolsViewState {
+                    target,
+                    normal_stack: normal_stack.clone(),
+                    vector_stack: vector_stack.clone(),
+                    normal_buttons: RefCell::new(Vec::new()),
+                    vector_buttons: RefCell::new(vec_btns),
+                    done_button,
+                    select_menu: RefCell::new(select_menu.map(objc2::Message::retain)),
+                    shape_menu: RefCell::new(shape_menu.map(objc2::Message::retain)),
+                    vector_mode: Cell::new(false),
+                    style: RefCell::new(style.clone()),
+                    tokens: RefCell::new(tokens.clone()),
+                    desired_size: Cell::new(NSSize::new(200.0, f64::from(tokens.metrics.control))),
+                })),
+                initWithFrame: NSRect::ZERO
+            ]
+        };
+        view.setWantsLayer(true);
+        view.setAccessibilityElement(false);
+        view.setAccessibilityLabel(Some(&NSString::from_str("Tools")));
+        view.setAccessibilityIdentifier(Some(&NSString::from_str("shell.toolbar.tools")));
+        view.addSubview(&normal_stack);
+        view.addSubview(&vector_stack);
+
+        let segs: Vec<usize> = view.ivars().target.ivars().tool_segments.borrow().clone();
+        view.rebuild_normal_buttons(&segs);
+        view.apply_resolved_style(style, tokens);
+        view
+    }
+
+    fn rebuild_normal_buttons(&self, tool_segments: &[usize]) {
+        let state = self.ivars();
+        let mtm = self.mtm();
+        let tokens = state.tokens.borrow().clone();
+        let style = state.style.borrow().clone();
+        for (_, btn) in state.normal_buttons.borrow().iter() {
+            state.normal_stack.removeArrangedSubview(btn);
+            btn.removeFromSuperview();
+        }
+        let mut next = Vec::with_capacity(tool_segments.len());
+        for &tool_idx in tool_segments {
+            let Some((command, symbol_name, label)) = TOOLS.get(tool_idx) else {
+                continue;
+            };
+            let btn = PMFlatToolbarButton::new(mtm, &tokens, &style);
+            let img = toolbar_symbol(symbol_name, label, &tokens);
+            img.setTemplate(true);
+            btn.setImage(Some(&img));
+            btn.setTag(tool_idx as isize);
+            unsafe {
+                btn.setTarget(Some(&state.target));
+                btn.setAction(Some(sel!(flatTool:)));
+            }
+            btn.setToolTip(Some(&NSString::from_str(label)));
+            btn.setAccessibilityLabel(Some(&NSString::from_str(label)));
+            btn.setAccessibilityIdentifier(Some(&NSString::from_str(&format!(
+                "shell.toolbar.tools.{}",
+                tool_ax_suffix(command)
+            ))));
+            let has_variants = VARIANT_SEGMENTS.contains(&(tool_idx as isize));
+            btn.set_fixed_width(
+                TOOL_SEGMENT + if has_variants { SEGMENT_MENU_INDICATOR } else { 0.0 },
+            );
+            if tool_idx as isize == SELECT_SEGMENT {
+                btn.set_variant_menu(state.select_menu.borrow().as_deref());
+            } else if tool_idx as isize == SHAPE_SEGMENT {
+                btn.set_variant_menu(state.shape_menu.borrow().as_deref());
+            }
+            state.normal_stack.addArrangedSubview(&btn);
+            next.push((tool_idx, btn));
+        }
+        *state.normal_buttons.borrow_mut() = next;
+        self.relayout();
+    }
+
+    fn apply_resolved_style(&self, resolved: &ResolvedControlStyle, tokens: &Tokens) {
+        let state = self.ivars();
+        *state.style.borrow_mut() = resolved.clone();
+        *state.tokens.borrow_mut() = tokens.clone();
+        let gap = f64::from(resolved.gap.unwrap_or(2.0));
+        state.normal_stack.setSpacing(gap);
+        state.vector_stack.setSpacing(gap);
+        for (_, btn) in state.normal_buttons.borrow().iter() {
+            btn.apply_resolved_style(resolved, tokens);
+        }
+        for (_, btn) in state.vector_buttons.borrow().iter() {
+            btn.apply_resolved_style(resolved, tokens);
+        }
+        state.done_button.apply_resolved_style(resolved, tokens);
+        if let Some(layer) = self.layer() {
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+            layer.setCornerRadius(f64::from(resolved.radius));
+            layer.setShadowOpacity(0.0);
+            CATransaction::commit();
+        }
+        self.relayout();
+    }
+
+    fn relayout(&self) {
+        let state = self.ivars();
+        let normal_size = state.normal_stack.fittingSize();
+        let vector_size = state.vector_stack.fittingSize();
+        state.normal_stack.setFrame(NSRect::new(NSPoint::ZERO, normal_size));
+        state.vector_stack.setFrame(NSRect::new(NSPoint::ZERO, vector_size));
+        let active_size = if state.vector_mode.get() {
+            vector_size
+        } else {
+            normal_size
+        };
+        state.desired_size.set(active_size);
+        self.setFrameSize(active_size);
+        self.invalidateIntrinsicContentSize();
+    }
+
+    fn sync_selection(&self, command: &str) {
+        let vector_idx = VECTOR_TOOLS.iter().position(|(c, _, _)| *c == command);
+        let is_vector = vector_idx.is_some();
+        let state = self.ivars();
+        state.vector_mode.set(is_vector);
+        state.normal_stack.setHidden(is_vector);
+        state.vector_stack.setHidden(!is_vector);
+        for (tool_idx, btn) in state.normal_buttons.borrow().iter() {
+            let active = TOOLS.get(*tool_idx).is_some_and(|(c, _, _)| *c == command);
+            btn.set_selected(active);
+        }
+        for (vec_idx, btn) in state.vector_buttons.borrow().iter() {
+            btn.set_selected(vector_idx == Some(*vec_idx));
+        }
+        self.relayout();
+    }
+
+    fn sync_enabled(&self, disabled: &std::collections::BTreeSet<String>) {
+        let state = self.ivars();
+        for (tool_idx, btn) in state.normal_buttons.borrow().iter() {
+            if let Some((cmd, _, _)) = TOOLS.get(*tool_idx) {
+                btn.set_externally_disabled(disabled.contains(*cmd));
+            }
+        }
+        for (vec_idx, btn) in state.vector_buttons.borrow().iter() {
+            if let Some((cmd, _, _)) = VECTOR_TOOLS.get(*vec_idx) {
+                btn.set_externally_disabled(disabled.contains(*cmd));
+            }
+        }
+    }
+
+    fn sync_timeline_tool(&self, glyph: &str, title: &str) {
+        let state = self.ivars();
+        let tokens = state.tokens.borrow();
+        for (tool_idx, btn) in state.normal_buttons.borrow().iter() {
+            if *tool_idx as isize == SELECT_SEGMENT {
+                let img = toolbar_symbol(glyph, title, &tokens);
+                img.setTemplate(true);
+                btn.setImage(Some(&img));
+                btn.setToolTip(Some(&NSString::from_str(title)));
+                btn.setAccessibilityLabel(Some(&NSString::from_str(title)));
+                btn.paint_layer();
+            }
+        }
+    }
+
+    fn sync_shape_variant(&self, variant: &str) {
+        let Some((_, label, _)) = SHAPES.iter().find(|(v, _, _)| *v == variant) else {
+            return;
+        };
+        let title = format!("Shape: {label} (Q)");
+        for (tool_idx, btn) in self.ivars().normal_buttons.borrow().iter() {
+            if *tool_idx as isize == SHAPE_SEGMENT {
+                btn.setToolTip(Some(&NSString::from_str(&title)));
+                btn.setAccessibilityLabel(Some(&NSString::from_str(&title)));
+            }
+        }
+    }
+
+    fn visible_button_count(&self) -> usize {
+        if self.ivars().vector_mode.get() {
+            self.ivars().vector_buttons.borrow().len() + 1
+        } else {
+            self.ivars().normal_buttons.borrow().len()
+        }
+    }
+
+    fn visible_buttons_have_tooltips_and_ax(&self) -> bool {
+        let check = |btn: &PMFlatToolbarButton| -> bool {
+            btn.toolTip().is_some_and(|t| !t.to_string().is_empty())
+                && NSAccessibility::accessibilityLabel(&**btn)
+                    .is_some_and(|l| !l.to_string().is_empty())
+                && NSAccessibility::accessibilityIdentifier(&**btn)
+                    .is_some_and(|id| !id.to_string().is_empty())
+        };
+        if self.ivars().vector_mode.get() {
+            self.ivars()
+                .vector_buttons
+                .borrow()
+                .iter()
+                .all(|(_, b)| check(b))
+                && check(&self.ivars().done_button)
+        } else {
+            !self.ivars().normal_buttons.borrow().is_empty()
+                && self
+                    .ivars()
+                    .normal_buttons
+                    .borrow()
+                    .iter()
+                    .all(|(_, b)| check(b))
+        }
+    }
+}
+
+fn component_class_for_kind(kind: UiComponentKind) -> &'static str {
+    match kind {
+        UiComponentKind::Button => "button",
+        UiComponentKind::IconButton => "iconButton",
+        UiComponentKind::Segmented => "segmented",
+        UiComponentKind::Toggle => "toggle",
+        UiComponentKind::Switch => "switch",
+        UiComponentKind::Checkbox => "checkbox",
+        UiComponentKind::Slider => "slider",
+        UiComponentKind::Input => "input",
+        UiComponentKind::Select => "select",
+        UiComponentKind::MenuButton => "menuButton",
+        UiComponentKind::TabBar => "tabBar",
+        UiComponentKind::Label => "label",
+        UiComponentKind::Badge => "badge",
+        UiComponentKind::Icon => "icon",
+        UiComponentKind::Row
+        | UiComponentKind::Column
+        | UiComponentKind::Stack
+        | UiComponentKind::Group
+        | UiComponentKind::Card
+        | UiComponentKind::Section => "card",
+        UiComponentKind::Divider | UiComponentKind::Spacer | UiComponentKind::Progress => "",
+    }
+}
+
+fn resolve_component_style(
+    tokens: &Tokens,
+    controls: &ControlStyleRegistry,
+    kind: UiComponentKind,
+    surface: &str,
+    spec: &UiComponentSpec,
+) -> ResolvedControlStyle {
+    let class = component_class_for_kind(kind);
+    let mut r = controls.resolve(tokens, class, surface, &spec.id);
+    if let Some(s) = &spec.style {
+        r.has_override = true;
+        if let Some(m) = s.material {
+            r.material = m.resolve_with_accessibility(tokens.accessibility.reduce_transparency);
+        }
+        if let Some(sh) = s.shape {
+            r.shape = sh;
+        }
+        if let Some(rad) = s.radius {
+            r.radius = rad;
+        } else if s.shape.is_some() {
+            let eff_h = s.height.or(r.height).unwrap_or(tokens.metrics.control);
+            r.radius = match r.shape {
+                ControlShape::Square => 0.0,
+                ControlShape::Capsule | ControlShape::Pill => eff_h * 0.5,
+                ControlShape::Rounded | ControlShape::Auto => tokens.metrics.control_radius,
+            };
+        }
+        if s.fill.is_some() { r.fill = s.fill; }
+        if s.hover_fill.is_some() { r.hover_fill = s.hover_fill; }
+        if s.active_fill.is_some() { r.active_fill = s.active_fill; }
+        if s.selected_fill.is_some() { r.selected_fill = s.selected_fill; }
+        if s.disabled_fill.is_some() { r.disabled_fill = s.disabled_fill; }
+        if s.text_color.is_some() { r.text_color = s.text_color; }
+        if s.active_text_color.is_some() { r.active_text_color = s.active_text_color; }
+        if s.muted_text_color.is_some() { r.muted_text_color = s.muted_text_color; }
+        if s.border_color.is_some() { r.border_color = s.border_color; }
+        if let Some(bw) = s.border_width { r.border_width = bw; }
+        if s.accent.is_some() { r.accent = s.accent; }
+        if s.glass_tint.is_some() { r.glass_tint = s.glass_tint; }
+        if s.glass_opacity.is_some() { r.glass_opacity = s.glass_opacity; }
+        if let Some(op) = s.opacity { r.opacity = op; }
+        if s.shadow.is_some() { r.shadow = s.shadow; }
+        if s.height.is_some() { r.height = s.height; }
+        if s.padding_x.is_some() { r.padding_x = s.padding_x; }
+        if s.padding_y.is_some() { r.padding_y = s.padding_y; }
+        if s.gap.is_some() { r.gap = s.gap; }
+        if s.font_size.is_some() { r.font_size = s.font_size; }
+        if s.font_weight.is_some() { r.font_weight = s.font_weight; }
+        if s.variant.is_some() { r.variant = s.variant.clone(); }
+        if let Some(h) = s.hidden { r.hidden = h; }
+        if let Some(d) = s.disabled { r.disabled = d; }
+    }
+    if !r.has_override {
+        r.fill = Some(tokens.colors.field);
+        r.hover_fill = Some(tokens.colors.hover);
+        r.selected_fill = Some(tokens.colors.selected_fill);
+        r.border_color = Some(tokens.colors.hairline);
+        r.border_width = tokens.metrics.border.max(1.0);
+    }
+    match spec.variant.as_deref() {
+        Some("accent") | Some("primary") => {
+            if r.fill.is_none() || spec.style.as_ref().is_none_or(|s| s.fill.is_none()) {
+                r.fill = Some(r.accent.unwrap_or(tokens.colors.accent));
+                r.text_color = r.text_color.or(Some(tokens.colors.selected_text));
+            }
+        }
+        Some("destructive") => {
+            if spec.style.as_ref().is_none_or(|s| s.fill.is_none()) {
+                r.fill = Some(tokens.colors.danger);
+                r.text_color = r.text_color.or(Some(tokens.colors.selected_text));
+            }
+        }
+        Some("quiet") | Some("subtle") => {
+            if spec.style.as_ref().is_none_or(|s| s.fill.is_none()) {
+                r.material = ControlMaterial::Transparent;
+                r.fill = None;
+                r.border_width = 0.0;
+            }
+        }
+        _ => {}
+    }
+    r
+}
+
+/// `registry` with every control bound to a panel (`stateKey:
+/// "panels.<id>"`) given whether that panel is docked as its value.
+fn bind_panel_state(
+    registry: &ControlStyleRegistry,
+    open: &std::collections::BTreeSet<String>,
+) -> ControlStyleRegistry {
+    fn bind(spec: &mut pm_design::UiComponentSpec, open: &std::collections::BTreeSet<String>) {
+        if let Some(panel) = spec.state_key.as_deref().and_then(|k| k.strip_prefix("panels.")) {
+            spec.value = Some(serde_json::Value::Bool(open.contains(panel)));
+        }
+        for child in &mut spec.children {
+            bind(child, open);
+        }
+    }
+    let mut bound = registry.clone();
+    for mount in bound.components.values_mut() {
+        bind(&mut mount.component, open);
+    }
+    bound
+}
+
+/// Between a toolbar cluster's segment commands in its identifier.
+const GROUP_SEPARATOR: char = '\u{1e}';
+/// A toolbar control's identifier read back as its command and arguments.
+fn command_and_args(id: &str) -> (String, Vec<serde_json::Value>) {
+    let Some((name, json)) = id.split_once(COMMAND_ARGS) else {
+        return (id.to_owned(), vec![]);
+    };
+    let args = match serde_json::from_str::<serde_json::Value>(json) {
+        Ok(serde_json::Value::Array(items)) => items,
+        Ok(other) => vec![other],
+        Err(_) => vec![],
+    };
+    (name.to_owned(), args)
+}
+
+/// Separates a toolbar control's command from its arguments in the
+/// identifier `extToolbarAct:` reads (`command` + this + JSON).
+const COMMAND_ARGS: char = '\u{1f}';
+
+fn wire_component_command(view: &NSView, target: &Target, command: Option<&str>, fallback_id: &str) {
+    wire_component_command_with(view, target, command, fallback_id, None);
+}
+
+/// As the window's own rails do (`kit`): the command runs with `args`
+/// (an array spreads into several arguments).
+fn wire_component_command_with(
+    view: &NSView,
+    target: &Target,
+    command: Option<&str>,
+    fallback_id: &str,
+    args: Option<&serde_json::Value>,
+) {
+    if let Some(cmd) = command
+        && !cmd.trim().is_empty()
+        && is_protected_command(cmd).is_none()
+    {
+        let id = match args {
+            Some(args) => format!("{cmd}{COMMAND_ARGS}{args}"),
+            None => cmd.to_owned(),
+        };
+        view.setIdentifier(Some(&NSString::from_str(&id)));
+        unsafe {
+            let _: () = msg_send![view, setTarget: target];
+            let _: () = msg_send![view, setAction: sel!(extToolbarAct:)];
+        }
+    } else {
+        view.setIdentifier(Some(&NSString::from_str(fallback_id)));
+    }
+}
+
+/// Renders a validated [`UiComponentSpec`] tree into native AppKit views for
+/// toolbar mounting.
+fn build_native_component_view(
+    mtm: MainThreadMarker,
+    target: &Target,
+    tokens: &Tokens,
+    controls: &ControlStyleRegistry,
+    spec: &UiComponentSpec,
+) -> Retained<NSView> {
+    let resolved = resolve_component_style(tokens, controls, spec.kind, "toolbar", spec);
+    let a11y_label = spec.effective_accessibility_label();
+    let tip = spec
+        .tooltip
+        .as_deref()
+        .or(spec.label.as_deref())
+        .unwrap_or(&a11y_label);
+
+    match spec.kind {
+        UiComponentKind::Row
+        | UiComponentKind::Column
+        | UiComponentKind::Stack
+        | UiComponentKind::Group
+        | UiComponentKind::Card
+        | UiComponentKind::Section => {
+            let stack = NSStackView::new(mtm);
+            let vertical = matches!(spec.kind, UiComponentKind::Column | UiComponentKind::Section);
+            stack.setOrientation(if vertical {
+                NSUserInterfaceLayoutOrientation::Vertical
+            } else {
+                NSUserInterfaceLayoutOrientation::Horizontal
+            });
+            stack.setAlignment(if vertical {
+                NSLayoutAttribute::Leading
+            } else {
+                NSLayoutAttribute::CenterY
+            });
+            stack.setSpacing(f64::from(resolved.gap.unwrap_or(tokens.space.xs)));
+            stack.setDetachesHiddenViews(true);
+            let px = f64::from(resolved.padding_x.unwrap_or(0.0));
+            let py = f64::from(resolved.padding_y.unwrap_or(0.0));
+            if px > 0.0 || py > 0.0 {
+                stack.setEdgeInsets(NSEdgeInsets {
+                    top: py,
+                    left: px,
+                    bottom: py,
+                    right: px,
+                });
+            }
+            for child in &spec.children {
+                let child_view = build_native_component_view(mtm, target, tokens, controls, child);
+                stack.addArrangedSubview(&child_view);
+            }
+            if resolved.fill.is_some() || resolved.border_width > 0.0 {
+                stack.setWantsLayer(true);
+                if let Some(layer) = stack.layer() {
+                    CATransaction::begin();
+                    CATransaction::setDisableActions(true);
+                    layer.setCornerRadius(f64::from(resolved.radius));
+                    if resolved.material != ControlMaterial::Transparent
+                        && let Some(rgb) = resolved.fill
+                    {
+                        layer.setBackgroundColor(Some(&native_color(rgb).CGColor()));
+                    }
+                    if resolved.border_width > 0.0
+                        && let Some(b) = resolved.border_color
+                    {
+                        layer.setBorderWidth(f64::from(resolved.border_width));
+                        layer.setBorderColor(Some(&native_color(b).CGColor()));
+                    }
+                    CATransaction::commit();
+                }
+            }
+            stack.setHidden(resolved.hidden);
+            stack.setAlphaValue(f64::from(resolved.opacity));
+            stack.setAccessibilityLabel(Some(&NSString::from_str(&a11y_label)));
+            stack.setAccessibilityIdentifier(Some(&NSString::from_str(&spec.id)));
+            stack.setFrameSize(stack.fittingSize());
+            Retained::into_super(stack)
+        }
+        UiComponentKind::Button | UiComponentKind::IconButton | UiComponentKind::Toggle => {
+            let btn = PMFlatToolbarButton::new(mtm, tokens, &resolved);
+            let title = if spec.kind == UiComponentKind::IconButton {
+                ""
+            } else {
+                spec.label.as_deref().unwrap_or("")
+            };
+            btn.setTitle(&NSString::from_str(title));
+            if let Some(icon) = spec.icon.as_deref()
+                && let Some(img) = extension_toolbar_image(icon, &a11y_label, tokens)
+            {
+                btn.setImage(Some(&img));
+                btn.setImagePosition(if title.is_empty() {
+                    NSCellImagePosition::ImageOnly
+                } else {
+                    NSCellImagePosition::ImageLeading
+                });
+            } else if !title.is_empty() {
+                btn.setImagePosition(NSCellImagePosition::NoImage);
+            }
+            if spec.kind == UiComponentKind::Toggle {
+                btn.set_toggles_on_click(true);
+                btn.set_selected(spec.value.as_ref().and_then(|v| v.as_bool()).unwrap_or(false));
+            } else if let Some(on) = spec.value.as_ref().and_then(|v| v.as_bool()) {
+                // A switch bound to state (a panel's docked or not) shows it.
+                btn.set_selected(on);
+            }
+            btn.setToolTip(Some(&NSString::from_str(tip)));
+            btn.setAccessibilityLabel(Some(&NSString::from_str(&a11y_label)));
+            btn.setAccessibilityIdentifier(Some(&NSString::from_str(&spec.id)));
+            wire_component_command_with(&btn, target, spec.command.as_deref(), &spec.id, spec.command_args.as_ref());
+            btn.update_metrics();
+            btn.paint_layer();
+            Retained::into_super(Retained::into_super(Retained::into_super(btn)))
+        }
+        UiComponentKind::Segmented | UiComponentKind::TabBar => {
+            let stack = toolbar_stack(mtm, f64::from(resolved.gap.unwrap_or(2.0)));
+            let selected_val = spec.value.as_ref().and_then(|v| v.as_str());
+            for opt in &spec.options {
+                let btn = PMFlatToolbarButton::new(mtm, tokens, &resolved);
+                btn.setTitle(&NSString::from_str(&opt.label));
+                if let Some(icon) = opt.icon.as_deref()
+                    && let Some(img) = extension_toolbar_image(icon, &opt.label, tokens)
+                {
+                    btn.setImage(Some(&img));
+                    btn.setImagePosition(NSCellImagePosition::ImageLeading);
+                } else {
+                    btn.setImagePosition(NSCellImagePosition::NoImage);
+                }
+                let is_sel = opt.active.unwrap_or(false) || selected_val == Some(opt.id.as_str());
+                btn.set_selected(is_sel);
+                let opt_tip = opt.tooltip.as_deref().unwrap_or(&opt.label);
+                btn.setToolTip(Some(&NSString::from_str(opt_tip)));
+                btn.setAccessibilityLabel(Some(&NSString::from_str(&opt.label)));
+                btn.setAccessibilityIdentifier(Some(&NSString::from_str(&opt.id)));
+                let cmd = opt.command.as_deref().or(spec.command.as_deref());
+                // A tab or segment runs its command with the spec's
+                // arguments, else its own id (a page bar's page).
+                let args = spec.command_args.clone().unwrap_or_else(|| serde_json::json!(opt.id));
+                wire_component_command_with(&btn, target, cmd, &opt.id, Some(&args));
+                btn.update_metrics();
+                btn.paint_layer();
+                stack.addArrangedSubview(&btn);
+            }
+            stack.setHidden(resolved.hidden);
+            stack.setAccessibilityLabel(Some(&NSString::from_str(&a11y_label)));
+            stack.setAccessibilityIdentifier(Some(&NSString::from_str(&spec.id)));
+            stack.setFrameSize(stack.fittingSize());
+            Retained::into_super(stack)
+        }
+        UiComponentKind::MenuButton => {
+            let btn = PMFlatToolbarButton::new(mtm, tokens, &resolved);
+            let title = spec.label.as_deref().unwrap_or("");
+            btn.setTitle(&NSString::from_str(title));
+            if let Some(icon) = spec.icon.as_deref()
+                && let Some(img) = extension_toolbar_image(icon, &a11y_label, tokens)
+            {
+                btn.setImage(Some(&img));
+                btn.setImagePosition(if title.is_empty() {
+                    NSCellImagePosition::ImageOnly
+                } else {
+                    NSCellImagePosition::ImageLeading
+                });
+            } else {
+                btn.setImagePosition(NSCellImagePosition::NoImage);
+            }
+            let menu = NSMenu::new(mtm);
+            menu.setAutoenablesItems(false);
+            for opt in &spec.options {
+                let cmd = opt.command.as_deref().or(spec.command.as_deref()).unwrap_or("");
+                let row = if !cmd.is_empty() && is_protected_command(cmd).is_none() {
+                    let item = named_item(mtm, &opt.label, cmd);
+                    unsafe {
+                        item.setTarget(Some(target));
+                        item.setAction(Some(sel!(extToolbarMenuAct:)));
+                    }
+                    item
+                } else {
+                    let item = named_item(mtm, &opt.label, "");
+                    item.setEnabled(false);
+                    item
+                };
+                if opt.active == Some(true) {
+                    row.setState(NSControlStateValueOn);
+                }
+                if let Some(t_str) = &opt.tooltip {
+                    row.setToolTip(Some(&NSString::from_str(t_str)));
+                }
+                menu.addItem(&row);
+            }
+            btn.set_click_menu(Some(&menu), true);
+            btn.setToolTip(Some(&NSString::from_str(tip)));
+            btn.setAccessibilityLabel(Some(&NSString::from_str(&a11y_label)));
+            btn.setAccessibilityIdentifier(Some(&NSString::from_str(&spec.id)));
+            wire_component_command_with(&btn, target, spec.command.as_deref(), &spec.id, spec.command_args.as_ref());
+            btn.update_metrics();
+            btn.paint_layer();
+            Retained::into_super(Retained::into_super(Retained::into_super(btn)))
+        }
+        UiComponentKind::Select => {
+            let popup = NSPopUpButton::initWithFrame_pullsDown(
+                NSPopUpButton::alloc(mtm),
+                NSRect::ZERO,
+                false,
+            );
+            popup.setControlSize(NSControlSize::Regular);
+            let selected_val = spec.value.as_ref().and_then(|v| v.as_str());
+            for (idx, opt) in spec.options.iter().enumerate() {
+                popup.addItemWithTitle(&NSString::from_str(&opt.label));
+                if let Some(item) = popup.itemAtIndex(idx as isize) {
+                    let cmd = opt.command.as_deref().or(spec.command.as_deref()).unwrap_or("");
+                    if !cmd.is_empty() && is_protected_command(cmd).is_none() {
+                        unsafe {
+                            item.setRepresentedObject(Some(&NSString::from_str(cmd)));
+                            item.setTarget(Some(target));
+                            item.setAction(Some(sel!(extToolbarMenuAct:)));
+                        }
+                    }
+                    if opt.active == Some(true) || selected_val == Some(opt.id.as_str()) {
+                        popup.selectItemAtIndex(idx as isize);
+                    }
+                }
+            }
+            if resolved.wants_flat_native_replacement() {
+                popup.setBordered(false);
+                popup.setWantsLayer(true);
+                if let Some(layer) = popup.layer() {
+                    layer.setCornerRadius(f64::from(resolved.radius));
+                    if let Some(rgb) = resolved.fill {
+                        layer.setBackgroundColor(Some(&native_color(rgb).CGColor()));
+                    }
+                }
+            }
+            popup.setToolTip(Some(&NSString::from_str(tip)));
+            popup.setAccessibilityLabel(Some(&NSString::from_str(&a11y_label)));
+            popup.setIdentifier(Some(&NSString::from_str(&spec.id)));
+            popup.setEnabled(!resolved.disabled);
+            popup.setHidden(resolved.hidden);
+            popup.sizeToFit();
+            Retained::into_super(Retained::into_super(Retained::into_super(popup)))
+        }
+        UiComponentKind::Switch => {
+            let sw = NSSwitch::initWithFrame(NSSwitch::alloc(mtm), NSRect::ZERO);
+            let on = spec.value.as_ref().and_then(|v| v.as_bool()).unwrap_or(false);
+            sw.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff });
+            sw.setToolTip(Some(&NSString::from_str(tip)));
+            sw.setAccessibilityLabel(Some(&NSString::from_str(&a11y_label)));
+            wire_component_command(&sw, target, spec.command.as_deref(), &spec.id);
+            sw.setEnabled(!resolved.disabled);
+            sw.setHidden(resolved.hidden);
+            sw.sizeToFit();
+            Retained::into_super(Retained::into_super(sw))
+        }
+        UiComponentKind::Checkbox => {
+            let cb = NSButton::initWithFrame(NSButton::alloc(mtm), NSRect::ZERO);
+            cb.setButtonType(NSButtonType::Switch);
+            cb.setTitle(&NSString::from_str(spec.label.as_deref().unwrap_or("")));
+            let on = spec.value.as_ref().and_then(|v| v.as_bool()).unwrap_or(false);
+            cb.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff });
+            cb.setToolTip(Some(&NSString::from_str(tip)));
+            cb.setAccessibilityLabel(Some(&NSString::from_str(&a11y_label)));
+            wire_component_command(&cb, target, spec.command.as_deref(), &spec.id);
+            cb.setEnabled(!resolved.disabled);
+            cb.setHidden(resolved.hidden);
+            cb.sizeToFit();
+            Retained::into_super(Retained::into_super(cb))
+        }
+        UiComponentKind::Slider => {
+            let slider = NSSlider::initWithFrame(
+                NSSlider::alloc(mtm),
+                NSRect::new(NSPoint::ZERO, NSSize::new(96.0, 20.0)),
+            );
+            slider.setMinValue(0.0);
+            slider.setMaxValue(1.0);
+            slider.setDoubleValue(
+                spec.value
+                    .as_ref()
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.5)
+                    .clamp(0.0, 1.0),
+            );
+            if let Some(rgb) = resolved.accent.or(resolved.selected_fill)
+                && slider.respondsToSelector(sel!(setTrackFillColor:))
+            {
+                slider.setTrackFillColor(Some(&native_color(rgb)));
+            }
+            slider.setToolTip(Some(&NSString::from_str(tip)));
+            slider.setAccessibilityLabel(Some(&NSString::from_str(&a11y_label)));
+            wire_component_command(&slider, target, spec.command.as_deref(), &spec.id);
+            slider.setEnabled(!resolved.disabled);
+            slider.setHidden(resolved.hidden);
+            Retained::into_super(Retained::into_super(slider))
+        }
+        UiComponentKind::Input => {
+            let height = f64::from(resolved.height.unwrap_or(24.0));
+            let field = NSTextField::initWithFrame(
+                NSTextField::alloc(mtm),
+                NSRect::new(NSPoint::ZERO, NSSize::new(120.0, height)),
+            );
+            field.setEditable(true);
+            field.setSelectable(true);
+            field.setControlSize(NSControlSize::Regular);
+            field.setPlaceholderString(spec.label.as_deref().map(NSString::from_str).as_deref());
+            if let Some(val) = spec.value.as_ref().and_then(|v| v.as_str()) {
+                field.setStringValue(&NSString::from_str(val));
+            }
+            if resolved.wants_flat_native_replacement() {
+                field.setBezeled(false);
+                field.setDrawsBackground(true);
+                field.setBackgroundColor(Some(&native_color(
+                    resolved.fill.unwrap_or(tokens.colors.field),
+                )));
+                field.setWantsLayer(true);
+                if let Some(layer) = field.layer() {
+                    layer.setCornerRadius(f64::from(resolved.radius));
+                    if resolved.border_width > 0.0
+                        && let Some(b) = resolved.border_color
+                    {
+                        layer.setBorderWidth(f64::from(resolved.border_width));
+                        layer.setBorderColor(Some(&native_color(b).CGColor()));
+                    }
+                }
+            } else {
+                field.setBezeled(true);
+            }
+            if let Some(rgb) = resolved.text_color {
+                field.setTextColor(Some(&native_color(rgb)));
+            }
+            field.setToolTip(Some(&NSString::from_str(tip)));
+            field.setAccessibilityLabel(Some(&NSString::from_str(&a11y_label)));
+            wire_component_command(&field, target, spec.command.as_deref(), &spec.id);
+            field.setEnabled(!resolved.disabled);
+            field.setHidden(resolved.hidden);
+            Retained::into_super(Retained::into_super(field))
+        }
+        UiComponentKind::Label | UiComponentKind::Badge => {
+            let text = spec.label.as_deref().unwrap_or(&spec.id);
+            let label = NSTextField::labelWithString(&NSString::from_str(text), mtm);
+            let size = f64::from(resolved.font_size.unwrap_or(if spec.kind == UiComponentKind::Badge {
+                tokens.typography.minimum
+            } else {
+                tokens.typography.body
+            }));
+            let font = match resolved.font_weight {
+                Some(w) => unsafe { NSFont::systemFontOfSize_weight(size, appkit_font_weight(w)) },
+                None => NSFont::systemFontOfSize(size),
+            };
+            label.setFont(Some(&font));
+            label.setTextColor(Some(&native_color(
+                resolved.text_color.unwrap_or(tokens.colors.text),
+            )));
+            label.setAccessibilityLabel(Some(&NSString::from_str(&a11y_label)));
+            label.setIdentifier(Some(&NSString::from_str(&spec.id)));
+            label.sizeToFit();
+            if spec.kind == UiComponentKind::Badge {
+                let sz = label.frame().size;
+                let wrap = NSView::initWithFrame(
+                    NSView::alloc(mtm),
+                    NSRect::new(NSPoint::ZERO, NSSize::new(sz.width + 12.0, (sz.height + 6.0).max(20.0))),
+                );
+                wrap.setWantsLayer(true);
+                if let Some(layer) = wrap.layer() {
+                    layer.setCornerRadius(f64::from(resolved.radius));
+                    layer.setBackgroundColor(Some(&native_color(
+                        resolved.fill.unwrap_or(tokens.colors.fill),
+                    ).CGColor()));
+                    if resolved.border_width > 0.0
+                        && let Some(b) = resolved.border_color
+                    {
+                        layer.setBorderWidth(f64::from(resolved.border_width));
+                        layer.setBorderColor(Some(&native_color(b).CGColor()));
+                    }
+                }
+                label.setFrameOrigin(NSPoint::new(6.0, 3.0));
+                wrap.addSubview(&label);
+                wrap.setHidden(resolved.hidden);
+                wrap
+            } else {
+                label.setHidden(resolved.hidden);
+                Retained::into_super(Retained::into_super(label))
+            }
+        }
+        UiComponentKind::Icon => {
+            let img = spec
+                .icon
+                .as_deref()
+                .and_then(|ic| extension_toolbar_image(ic, &a11y_label, tokens))
+                .unwrap_or_else(|| toolbar_symbol("sparkles", &a11y_label, tokens));
+            let iv = NSImageView::imageViewWithImage(&img, mtm);
+            iv.setContentTintColor(Some(&native_color(
+                resolved.text_color.unwrap_or(tokens.colors.text),
+            )));
+            iv.setToolTip(Some(&NSString::from_str(tip)));
+            iv.setAccessibilityLabel(Some(&NSString::from_str(&a11y_label)));
+            iv.setIdentifier(Some(&NSString::from_str(&spec.id)));
+            iv.setHidden(resolved.hidden);
+            iv.setFrameSize(NSSize::new(20.0, 20.0));
+            Retained::into_super(Retained::into_super(iv))
+        }
+        UiComponentKind::Divider => {
+            let line = NSBox::initWithFrame(
+                NSBox::alloc(mtm),
+                NSRect::new(NSPoint::ZERO, NSSize::new(1.0, 18.0)),
+            );
+            line.setBoxType(NSBoxType::Custom);
+            line.setBorderWidth(0.0);
+            line.setFillColor(&native_color(
+                resolved.border_color.unwrap_or(tokens.colors.separator),
+            ));
+            line.setHidden(resolved.hidden);
+            Retained::into_super(line)
+        }
+        UiComponentKind::Spacer => {
+            let spacer = NSView::initWithFrame(
+                NSView::alloc(mtm),
+                NSRect::new(
+                    NSPoint::ZERO,
+                    NSSize::new(f64::from(resolved.gap.unwrap_or(8.0)), 1.0),
+                ),
+            );
+            spacer.setHidden(resolved.hidden);
+            spacer
+        }
+        UiComponentKind::Progress => {
+            let bar = NSProgressIndicator::initWithFrame(
+                NSProgressIndicator::alloc(mtm),
+                NSRect::ZERO,
+            );
+            bar.setStyle(NSProgressIndicatorStyle::Spinning);
+            bar.setControlSize(NSControlSize::Small);
+            if let Some(val) = spec.value.as_ref().and_then(|v| v.as_f64()) {
+                bar.setIndeterminate(false);
+                bar.setMinValue(0.0);
+                bar.setMaxValue(1.0);
+                bar.setDoubleValue(val.clamp(0.0, 1.0));
+            } else {
+                bar.setIndeterminate(true);
+            }
+            bar.sizeToFit();
+            bar.setHidden(resolved.hidden);
+            Retained::into_super(bar)
+        }
+    }
+}
+
+/// Probe snapshot produced by [`probe_toolbar_with_controls`] for verifying
+/// flat/square replacement, capsule reset, custom component mounts, and Settings
+/// protection on the real unified `NSToolbar`.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolbarControlProbe {
+    pub tools_is_flat_replacement: bool,
+    pub tools_item_bordered: bool,
+    pub tools_border_shape_capsule: bool,
+    pub tools_corner_radius: f64,
+    pub tools_button_count: usize,
+    pub tools_has_tooltips_and_ax: bool,
+    pub add_is_flat_replacement: bool,
+    pub add_menu_item_count: usize,
+    pub add_is_menu_only: bool,
+    pub add_item_bordered: bool,
+    pub export_item_bordered: bool,
+    pub settings_item_bordered: bool,
+    pub settings_item_hidden: bool,
+    pub settings_present: bool,
+}
+
+fn count_component_buttons(view: &NSView) -> (usize, bool) {
+    if view.isHidden() {
+        return (0, true);
+    }
+    if let Some(btn) = view.downcast_ref::<PMFlatToolbarButton>() {
+        let ok = btn.toolTip().is_some_and(|t| !t.to_string().is_empty())
+            && NSAccessibility::accessibilityLabel(&**btn)
+                .is_some_and(|l| !l.to_string().is_empty())
+            && NSAccessibility::accessibilityIdentifier(&**btn)
+                .is_some_and(|id| !id.to_string().is_empty());
+        return (1, ok);
+    }
+    if let Some(btn) = view.downcast_ref::<NSButton>() {
+        let ok = NSAccessibility::accessibilityLabel(btn)
+            .is_some_and(|l| !l.to_string().is_empty());
+        return (1, ok);
+    }
+    let mut count = 0;
+    let mut all_ok = true;
+    for child in view.subviews().to_vec() {
+        let (c, ok) = count_component_buttons(&child);
+        count += c;
+        all_ok &= ok;
+    }
+    (count, all_ok)
+}
+
+fn inspect_toolbar_probe(toolbar: &NSToolbar, delegate: &ToolbarDelegate) -> ToolbarControlProbe {
+    let items = toolbar.items().to_vec();
+    let find = |id: &str| items.iter().find(|i| i.itemIdentifier().to_string() == id).cloned();
+
+    let tools_item = find("tools").expect("Tools item");
+    let tools_view = tools_item.view();
+    let flat_tools = tools_view
+        .as_ref()
+        .and_then(|v| v.downcast_ref::<PMFlatToolsView>());
+    let seg_tools = tools_view
+        .as_ref()
+        .and_then(|v| v.downcast_ref::<SegmentedControl>());
+
+    let tools_is_flat_replacement = flat_tools.is_some();
+    let tools_item_bordered = tools_item.isBordered();
+    let tools_border_shape_capsule = seg_tools.is_some_and(|c| {
+        !c.respondsToSelector(sel!(borderShape)) || c.borderShape() == NSControlBorderShape::Capsule
+    });
+    let tools_corner_radius = if let Some(flat) = flat_tools {
+        flat.ivars()
+            .normal_buttons
+            .borrow()
+            .first()
+            .and_then(|(_, b)| b.layer())
+            .map(|l| l.cornerRadius())
+            .or_else(|| flat.layer().map(|l| l.cornerRadius()))
+            .unwrap_or(0.0)
+    } else if let Some(view) = tools_view.as_ref() {
+        view.layer().map(|l| l.cornerRadius()).unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    let (tools_button_count, tools_has_tooltips_and_ax) = if let Some(flat) = flat_tools {
+        (
+            flat.visible_button_count(),
+            flat.visible_buttons_have_tooltips_and_ax(),
+        )
+    } else if let Some(seg) = seg_tools {
+        let count = seg.segmentCount().max(0) as usize;
+        let ok = count > 0
+            && NSAccessibility::accessibilityLabel(&**seg)
+                .is_some_and(|l| !l.to_string().is_empty())
+            && (0..count).all(|i| {
+                seg.toolTipForSegment(i as isize)
+                    .is_some_and(|t| !t.to_string().is_empty())
+            });
+        (count, ok)
+    } else if let Some(view) = tools_view.as_ref() {
+        let (count, ok) = count_component_buttons(view);
+        (count, count > 0 && ok)
+    } else {
+        (0, false)
+    };
+
+    let add_item = find("add").expect("Add item");
+    let add_view = add_item.view();
+    let add_flat_btn = flat_button_in(add_view.as_deref());
+    let add_is_flat_replacement = add_flat_btn.is_some();
+    let add_menu_item_count = if let Some(btn) = add_flat_btn {
+        let click_menu = btn.ivars().click_menu.borrow();
+        let canonical = delegate.ivars().add_menu.borrow();
+        match (click_menu.as_ref(), canonical.as_ref()) {
+            (Some(cm), Some(am)) if std::ptr::eq(&**cm, &**am) => {
+                am.numberOfItems().max(0) as usize
+            }
+            _ => 0,
+        }
+    } else if let Some(menu_item) = add_item.downcast_ref::<objc2_app_kit::NSMenuToolbarItem>() {
+        menu_item.menu().numberOfItems().max(0) as usize
+    } else {
+        0
+    };
+    let export_item = find("export").expect("Export item");
+    let settings_item = find("settings");
+
+    ToolbarControlProbe {
+        tools_is_flat_replacement,
+        tools_item_bordered,
+        tools_border_shape_capsule,
+        tools_corner_radius,
+        tools_button_count,
+        tools_has_tooltips_and_ax,
+        add_is_flat_replacement,
+        add_menu_item_count,
+        add_is_menu_only: add_item.downcast_ref::<objc2_app_kit::NSMenuToolbarItem>().is_some()
+            && add_item.action().is_none(),
+        add_item_bordered: add_item.isBordered(),
+        export_item_bordered: export_item.isBordered(),
+        settings_item_bordered: settings_item.as_ref().is_some_and(|i| i.isBordered()),
+        settings_item_hidden: settings_item.as_ref().is_none_or(|i| i.isHidden()),
+        settings_present: settings_item.is_some(),
+    }
+}
+
+/// Builds a unified toolbar on an offscreen window, applies `registry`, and
+/// inspects the resulting native toolbar items (`tests/toolbar_tools.rs`).
+#[doc(hidden)]
+pub fn probe_toolbar_with_controls(
+    mtm: MainThreadMarker,
+    registry: &ControlStyleRegistry,
+) -> ToolbarControlProbe {
+    let tokens = crate::scale().clone();
+    let target = Target::new(
+        mtm,
+        TOOLBAR.iter().map(|s| (s.to_string(), vec![])).collect(),
+        None,
+    );
+    let delegate = ToolbarDelegate::new(mtm, target.clone(), tokens.clone());
+    let toolbar = NSToolbar::initWithIdentifier(
+        NSToolbar::alloc(mtm),
+        &NSString::from_str("pm.tools.controls.probe"),
+    );
+    toolbar.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            NSRect::new(NSPoint::new(-20000., -20000.), NSSize::new(1440., 900.)),
+            NSWindowStyleMask::Titled | NSWindowStyleMask::FullSizeContentView,
+            NSBackingStoreType::Buffered,
+            true,
+        )
+    };
+    unsafe { window.setReleasedWhenClosed(false) };
+    window.setToolbarStyle(NSWindowToolbarStyle::Unified);
+    window.setToolbar(Some(&toolbar));
+    window.orderBack(None);
+    apply_toolbar_controls_on_delegate(
+        mtm,
+        &toolbar,
+        &delegate,
+        &target,
+        &tokens,
+        registry,
+        false,
+        "toolSelect",
+        &std::collections::BTreeSet::new(),
+        &(TOOLS[0].1, TOOLS[0].2.to_owned()),
+        "rect",
+        None,
+        None,
+    );
+    if let Some(view) = window.contentView() {
+        view.layoutSubtreeIfNeeded();
+    }
+    let probe = inspect_toolbar_probe(&toolbar, &delegate);
+    window.close();
+    probe
+}
+
+fn resolve_tab_style(tokens: &Tokens, registry: &ControlStyleRegistry) -> ResolvedControlStyle {
+    let tab = registry.resolve(tokens, "tab", "toolbar", "toolbar.title");
+    if tab.has_override {
+        return tab;
+    }
+    registry.resolve(tokens, "label", "toolbar", "toolbar.title")
+}
+
+fn zone_component_mounts<'a>(
+    registry: &'a ControlStyleRegistry,
+    zone: &str,
+) -> Vec<&'a pm_design::UiComponentMount> {
+    let prefixes: &[&str] = match zone {
+        "leading" => &["toolbar.leading"],
+        "center" => &["toolbar.center"],
+        "after-add" => &["toolbar.afterAdd", "toolbar.after-add"],
+        "trailing" => &["toolbar.trailing"],
+        _ => &[],
+    };
+    registry
+        .components
+        .iter()
+        .filter(|(k, _)| {
+            prefixes
+                .iter()
+                .any(|p| *k == *p || k.starts_with(&format!("{p}.")))
+        })
+        .map(|(_, m)| m)
+        .collect()
+}
+
+fn toolbar_menu_for(
+    delegate: &ToolbarDelegate,
+    toolbar: &NSToolbar,
+    name: &str,
+) -> Option<Retained<NSMenu>> {
+    let canonical = match name {
+        "add" => delegate.ivars().add_menu.borrow().clone(),
+        "tasks" => delegate.ivars().tasks_menu.borrow().clone(),
+        _ => None,
+    };
+    canonical.or_else(|| {
+        toolbar
+            .items()
+            .iter()
+            .find(|item| item.itemIdentifier().to_string() == name)
+            .and_then(|item| item.downcast::<objc2_app_kit::NSMenuToolbarItem>().ok())
+            .map(|item| item.menu())
+    })
+}
+
+/// `view` in a stack that centres it at its own size, as the bar's
+/// extension items sit.
+fn centered_toolbar_view(mtm: MainThreadMarker, view: &NSView) -> Retained<NSView> {
+    let stack = NSStackView::new(mtm);
+    stack.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
+    stack.setAlignment(NSLayoutAttribute::CenterY);
+    stack.setSpacing(0.);
+    // Its height is its own: a stack still stretches a view that hugs loosely.
+    view.setContentHuggingPriority_forOrientation(1000., NSLayoutConstraintOrientation::Vertical);
+    stack.addArrangedSubview(view);
+    Retained::into_super(stack)
+}
+
+/// The flat button an item shows, directly or centred in its stack.
+fn flat_button_in(view: Option<&NSView>) -> Option<Retained<PMFlatToolbarButton>> {
+    let view = view?;
+    if let Some(btn) = view.downcast_ref::<PMFlatToolbarButton>() {
+        return Some(objc2::Message::retain(btn));
+    }
+    let first = view.downcast_ref::<NSStackView>()?.arrangedSubviews().firstObject()?;
+    first.downcast::<PMFlatToolbarButton>().ok()
+}
+
+fn swap_toolbar_item_in_place(
+    toolbar: &NSToolbar,
+    delegate: &ToolbarDelegate,
+    name: &str,
+    replacement: &Retained<NSToolbarItem>,
+) {
+    delegate
+        .ivars()
+        .items
+        .borrow_mut()
+        .insert(name.to_owned(), replacement.clone());
+    if let Some(idx) = toolbar
+        .items()
+        .iter()
+        .position(|it| it.itemIdentifier().to_string() == name)
+    {
+        toolbar.removeItemAtIndex(idx as isize);
+        toolbar.insertItemWithItemIdentifier_atIndex(&NSString::from_str(name), idx as isize);
+    }
+}
+
+fn sync_flat_button_from_toolbar_item(
+    btn: &PMFlatToolbarButton,
+    name: &str,
+    item: &NSToolbarItem,
+    base: Option<&ToolbarAppearance>,
+    tokens: &Tokens,
+    target: &Target,
+    export_activity: Option<ExportActivity>,
+    shown_task_status: Option<&TaskStatus>,
+    canonical_menu: Option<&NSMenu>,
+) {
+    let image = item.image().or_else(|| base.and_then(|b| b.image.clone()));
+    btn.setImage(image.as_deref());
+    match name {
+        "add" => {
+            btn.setTitle(&NSString::from_str(""));
+            btn.setImagePosition(NSCellImagePosition::ImageOnly);
+            let fallback = if canonical_menu.is_none() {
+                item.downcast_ref::<objc2_app_kit::NSMenuToolbarItem>()
+                    .map(|m| m.menu())
+            } else {
+                None
+            };
+            btn.set_click_menu(canonical_menu.or(fallback.as_deref()), true);
+            btn.setAccessibilityIdentifier(Some(&NSString::from_str("shell.toolbar.add")));
+        }
+        "export" => {
+            let title = export_activity
+                .map(|a| a.title())
+                .unwrap_or_else(|| item.title().to_string());
+            btn.setTitle(&NSString::from_str(&title));
+            btn.setImagePosition(if title.is_empty() {
+                NSCellImagePosition::ImageOnly
+            } else {
+                NSCellImagePosition::ImageLeading
+            });
+            btn.set_is_accent(true);
+            btn.setTag(TOOLBAR.iter().position(|n| *n == "export").unwrap() as isize);
+            unsafe {
+                btn.setTarget(Some(target));
+                btn.setAction(Some(sel!(act:)));
+            }
+            btn.setAccessibilityIdentifier(Some(&NSString::from_str("shell.toolbar.export")));
+        }
+        "panelLibrary" => {
+            btn.setTitle(&NSString::from_str(""));
+            btn.setImagePosition(NSCellImagePosition::ImageOnly);
+            btn.setTag(TOOLBAR.iter().position(|n| *n == "panelLibrary").unwrap() as isize);
+            unsafe {
+                btn.setTarget(Some(target));
+                btn.setAction(Some(sel!(act:)));
+            }
+            btn.setAccessibilityIdentifier(Some(&NSString::from_str("shell.toolbar.panelLibrary")));
+        }
+        "tasks" => {
+            let title = shown_task_status
+                .map(|t| t.pill())
+                .unwrap_or_else(|| item.title().to_string());
+            btn.setTitle(&NSString::from_str(&title));
+            btn.setImagePosition(if title.is_empty() {
+                NSCellImagePosition::ImageOnly
+            } else {
+                NSCellImagePosition::ImageLeading
+            });
+            let fallback = if canonical_menu.is_none() {
+                item.downcast_ref::<objc2_app_kit::NSMenuToolbarItem>()
+                    .map(|m| m.menu())
+            } else {
+                None
+            };
+            btn.set_click_menu(canonical_menu.or(fallback.as_deref()), false);
+            btn.setAccessibilityIdentifier(Some(&NSString::from_str("shell.toolbar.tasks")));
+        }
+        _ => {}
+    }
+    let tip = item
+        .toolTip()
+        .or_else(|| base.and_then(|b| b.tooltip.clone()))
+        .unwrap_or_else(|| item.label());
+    btn.setToolTip(Some(&tip));
+    btn.setAccessibilityLabel(Some(&item.label()));
+    let _ = tokens;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_toolbar_controls_on_delegate(
+    mtm: MainThreadMarker,
+    toolbar: &NSToolbar,
+    delegate: &ToolbarDelegate,
+    target: &Target,
+    tokens: &Tokens,
+    registry: &ControlStyleRegistry,
+    aside: bool,
+    selected_tool: &str,
+    disabled_tools: &std::collections::BTreeSet<String>,
+    timeline_tool: &(&'static str, String),
+    shape_variant: &str,
+    export_activity: Option<ExportActivity>,
+    shown_task_status: Option<&TaskStatus>,
+) {
+    *delegate.ivars().control_styles.borrow_mut() = registry.clone();
+
+    let compose_mounted =
+        |mount: &pm_design::UiComponentMount, existing: &NSView| -> Retained<NSView> {
+            let mounted = build_native_component_view(mtm, target, tokens, registry, &mount.component);
+            match mount.mode {
+                UiMountMode::Replace => mounted,
+                UiMountMode::Append => {
+                    let stack = toolbar_stack(mtm, f64::from(tokens.space.xs));
+                    stack.addArrangedSubview(existing);
+                    stack.addArrangedSubview(&mounted);
+                    stack.setFrameSize(stack.fittingSize());
+                    Retained::into_super(stack)
+                }
+                UiMountMode::Prepend => {
+                    let stack = toolbar_stack(mtm, f64::from(tokens.space.xs));
+                    stack.addArrangedSubview(&mounted);
+                    stack.addArrangedSubview(existing);
+                    stack.setFrameSize(stack.fittingSize());
+                    Retained::into_super(stack)
+                }
+            }
+        };
+
+    for item in toolbar.items().to_vec() {
+        let name = item.itemIdentifier().to_string();
+        // Settings is permanently protected: never hide, restyle, interpose on, or replace it.
+        if name.eq_ignore_ascii_case("settings") {
+            continue;
+        }
+        let base = delegate.ivars().baselines.borrow().get(&name).cloned();
+        let mount = registry.components.get(&format!("toolbar.{name}"));
+
+        if name == "tools" {
+            let resolved = registry.resolve(tokens, "segmented", "toolbar", "toolbar.tools");
+            let want_flat = resolved.wants_flat_native_replacement();
+            let mapped = target.ivars().tool_segments.borrow().clone();
+            let mut item = item;
+            let is_flat_item = delegate
+                .ivars()
+                .flat_menu_items
+                .borrow()
+                .get("tools")
+                .is_some_and(|flat| std::ptr::eq(&*item, &**flat));
+            if !is_flat_item {
+                delegate
+                    .ivars()
+                    .stock_menu_items
+                    .borrow_mut()
+                    .entry("tools".into())
+                    .or_insert_with(|| item.clone());
+            }
+            if want_flat || mount.is_some() {
+                let flat_item = {
+                    let mut flat_menu_items = delegate.ivars().flat_menu_items.borrow_mut();
+                    flat_menu_items
+                        .entry("tools".into())
+                        .or_insert_with(|| {
+                            NSToolbarItem::initWithItemIdentifier(
+                                NSToolbarItem::alloc(mtm),
+                                &NSString::from_str("tools"),
+                            )
+                        })
+                        .clone()
+                };
+                if !is_flat_item || !std::ptr::eq(&*item, &*flat_item) {
+                    flat_item.setLabel(&item.label());
+                    flat_item.setToolTip(item.toolTip().as_deref());
+                    flat_item.setHidden(item.isHidden());
+                    swap_toolbar_item_in_place(toolbar, delegate, "tools", &flat_item);
+                    item = flat_item;
+                }
+            } else if is_flat_item {
+                let stock_item = delegate
+                    .ivars()
+                    .stock_menu_items
+                    .borrow()
+                    .get("tools")
+                    .cloned();
+                if let Some(stock_item) = stock_item {
+                    swap_toolbar_item_in_place(toolbar, delegate, "tools", &stock_item);
+                    item = stock_item;
+                }
+            }
+            if want_flat {
+                let mut flat_slot = delegate.ivars().flat_tools.borrow_mut();
+                let flat = flat_slot.get_or_insert_with(|| {
+                    let select_menu = delegate.ivars().select_menu.borrow().clone().or_else(|| {
+                        delegate.ivars().tool_groups.borrow().as_ref().and_then(|(normal, _)| {
+                            mapped
+                                .iter()
+                                .position(|&m| m == SELECT_SEGMENT as usize)
+                                .and_then(|seg| normal.menuForSegment(seg as isize))
+                        })
+                    });
+                    let shape_menu = delegate.ivars().shape_menu.borrow().clone().or_else(|| {
+                        delegate.ivars().tool_groups.borrow().as_ref().and_then(|(normal, _)| {
+                            mapped
+                                .iter()
+                                .position(|&m| m == SHAPE_SEGMENT as usize)
+                                .and_then(|seg| normal.menuForSegment(seg as isize))
+                        })
+                    });
+                    PMFlatToolsView::new(
+                        mtm,
+                        delegate.ivars().target.clone(),
+                        tokens,
+                        &resolved,
+                        select_menu.as_deref(),
+                        shape_menu.as_deref(),
+                    )
+                });
+                let current_segs: Vec<usize> = flat
+                    .ivars()
+                    .normal_buttons
+                    .borrow()
+                    .iter()
+                    .map(|(idx, _)| *idx)
+                    .collect();
+                if current_segs != mapped {
+                    flat.rebuild_normal_buttons(&mapped);
+                }
+                flat.apply_resolved_style(&resolved, tokens);
+                flat.sync_timeline_tool(timeline_tool.0, &timeline_tool.1);
+                flat.sync_shape_variant(shape_variant);
+                flat.sync_enabled(disabled_tools);
+                flat.sync_selection(selected_tool);
+                let flat_view: Retained<NSView> = Retained::into_super(flat.clone());
+                drop(flat_slot);
+                item.setBordered(false);
+                if let Some(mount) = mount {
+                    let composed = compose_mounted(mount, &flat_view);
+                    item.setView(Some(&composed));
+                } else {
+                    item.setView(Some(&flat_view));
+                }
+            } else if let Some(mount) = mount {
+                let fallback_view = delegate
+                    .ivars()
+                    .tool_groups
+                    .borrow()
+                    .as_ref()
+                    .map(|(normal, vector)| {
+                        let is_vec = VECTOR_TOOLS.iter().any(|(c, _, _)| *c == selected_tool);
+                        if is_vec {
+                            Retained::into_super(vector.clone())
+                        } else {
+                            Retained::into_super(Retained::into_super(Retained::into_super(
+                                normal.clone(),
+                            )))
+                        }
+                    });
+                let composed = match &fallback_view {
+                    Some(v) => compose_mounted(mount, v),
+                    None => build_native_component_view(mtm, target, tokens, registry, &mount.component),
+                };
+                item.setBordered(false);
+                item.setView(Some(&composed));
+            } else if let Some((normal, vector)) = delegate.ivars().tool_groups.borrow().clone() {
+                let is_vec = VECTOR_TOOLS.iter().any(|(c, _, _)| *c == selected_tool);
+                let shown: &NSView = if is_vec { &vector } else { &normal };
+                if item
+                    .view()
+                    .is_none_or(|current| !std::ptr::eq(&*current, shown))
+                {
+                    item.setView(Some(shown));
+                }
+                shown.setNeedsLayout(true);
+                shown.setNeedsDisplay(true);
+            }
+            let mod_hidden = toolbar_hidden(&delegate.ivars().mods.borrow(), "tools");
+            item.setHidden(aside || mod_hidden || resolved.hidden);
+            continue;
+        }
+
+        if matches!(
+            name.as_str(),
+            "add" | "export" | "panelLibrary" | "tasks"
+        ) {
+            let class = if name == "add" { "menuButton" } else { "button" };
+            let resolved = registry.resolve(tokens, class, "toolbar", &format!("toolbar.{name}"));
+            let mut item = item;
+            if matches!(name.as_str(), "add" | "tasks" | "export" | "panelLibrary") {
+                let is_stock_item = if matches!(name.as_str(), "export" | "panelLibrary") {
+                    !delegate
+                        .ivars()
+                        .flat_menu_items
+                        .borrow()
+                        .get(&name)
+                        .is_some_and(|fi| std::ptr::eq(&*item, &**fi))
+                } else {
+                    item.downcast_ref::<objc2_app_kit::NSMenuToolbarItem>()
+                        .is_some()
+                };
+                if is_stock_item {
+                    delegate
+                        .ivars()
+                        .stock_menu_items
+                        .borrow_mut()
+                        .entry(name.clone())
+                        .or_insert_with(|| item.clone());
+                }
+                if resolved.wants_flat_native_replacement() || mount.is_some() {
+                    let flat_item = {
+                        let mut flat_menu_items = delegate.ivars().flat_menu_items.borrow_mut();
+                        flat_menu_items
+                            .entry(name.clone())
+                            .or_insert_with(|| {
+                                NSToolbarItem::initWithItemIdentifier(
+                                    NSToolbarItem::alloc(mtm),
+                                    &NSString::from_str(&name),
+                                )
+                            })
+                            .clone()
+                    };
+                    if is_stock_item || !std::ptr::eq(&*item, &*flat_item) {
+                        flat_item.setLabel(&item.label());
+                        flat_item.setTitle(&item.title());
+                        flat_item.setToolTip(item.toolTip().as_deref());
+                        flat_item.setImage(item.image().as_deref());
+                        flat_item.setHidden(item.isHidden());
+                        swap_toolbar_item_in_place(toolbar, delegate, &name, &flat_item);
+                        item = flat_item;
+                    }
+                } else if !is_stock_item {
+                    let stock_item = delegate
+                        .ivars()
+                        .stock_menu_items
+                        .borrow()
+                        .get(&name)
+                        .cloned();
+                    if let Some(stock_item) = stock_item {
+                        swap_toolbar_item_in_place(toolbar, delegate, &name, &stock_item);
+                        item = stock_item;
+                    }
+                }
+            }
+            if resolved.wants_flat_native_replacement() {
+                let mut flat_items = delegate.ivars().flat_items.borrow_mut();
+                let btn = flat_items
+                    .entry(name.clone())
+                    .or_insert_with(|| PMFlatToolbarButton::new(mtm, tokens, &resolved))
+                    .clone();
+                drop(flat_items);
+                let canonical_menu = match name.as_str() {
+                    "add" => delegate.ivars().add_menu.borrow().clone(),
+                    "tasks" => delegate.ivars().tasks_menu.borrow().clone(),
+                    _ => None,
+                };
+                sync_flat_button_from_toolbar_item(
+                    &btn,
+                    &name,
+                    &item,
+                    base.as_ref(),
+                    tokens,
+                    target,
+                    export_activity,
+                    shown_task_status,
+                    canonical_menu.as_deref(),
+                );
+                btn.apply_resolved_style(&resolved, tokens);
+                let btn_view: Retained<NSView> =
+                    Retained::into_super(Retained::into_super(Retained::into_super(btn)));
+                item.setBordered(false);
+                item.setStyle(NSToolbarItemStyle::Plain);
+                item.setBackgroundTintColor(None);
+                if let Some(mount) = mount {
+                    let composed = compose_mounted(mount, &btn_view);
+                    item.setView(Some(&composed));
+                } else if flat_button_in(item.view().as_deref())
+                    .is_none_or(|b| !std::ptr::eq(Retained::as_ptr(&b).cast::<NSView>(), Retained::as_ptr(&btn_view)))
+                {
+                    // Held at its own height: the toolbar stretches an item's
+                    // view to the bar, which made a square button a tall box.
+                    item.setView(Some(&centered_toolbar_view(mtm, &btn_view)));
+                }
+            } else if let Some(mount) = mount {
+                if let Some(b) = &base {
+                    if b.bordered {
+                        if item.view().is_some() {
+                            item.setView(None);
+                        }
+                        item.setBordered(true);
+                    } else {
+                        item.setView(b.view.as_deref());
+                        item.setBordered(false);
+                    }
+                    item.setStyle(b.style);
+                    item.setBackgroundTintColor(b.background_tint_color.as_deref());
+                }
+                let mounted = if mount.mode == UiMountMode::Replace {
+                    build_native_component_view(mtm, target, tokens, registry, &mount.component)
+                } else if let Some(existing) = item.view() {
+                    compose_mounted(mount, &existing)
+                } else {
+                    build_native_component_view(mtm, target, tokens, registry, &mount.component)
+                };
+                item.setBordered(false);
+                item.setStyle(NSToolbarItemStyle::Plain);
+                item.setBackgroundTintColor(None);
+                item.setView(Some(&mounted));
+            } else if let Some(b) = &base {
+                if b.bordered {
+                    if item.view().is_some() {
+                        item.setView(None);
+                    }
+                    item.setBordered(true);
+                    // The stock Add and Tasks items are menu-only. Giving
+                    // NSMenuToolbarItem a separate action turns the compact
+                    // control into a split button, so even resetting styles
+                    // used to leave a visually different native toolbar.
+                    if item.downcast_ref::<objc2_app_kit::NSMenuToolbarItem>().is_some() {
+                        unsafe {
+                            item.setAction(None);
+                            item.setTarget(None);
+                        }
+                    } else if let Some(tag) = TOOLBAR.iter().position(|n| *n == name.as_str()) {
+                        unsafe {
+                            item.setTarget(Some(target));
+                            item.setAction(Some(sel!(act:)));
+                        }
+                        item.setTag(tag as isize);
+                    }
+                    item.setEnabled(!resolved.disabled);
+                } else {
+                    item.setView(b.view.as_deref());
+                    item.setBordered(false);
+                }
+                item.setStyle(b.style);
+                if name == "export" {
+                    item.setBackgroundTintColor(Some(&native_color(tokens.colors.accent)));
+                    if export_activity.is_none() {
+                        item.setTitle(&b.title);
+                        item.setImage(b.image.as_deref());
+                        item.setToolTip(b.tooltip.as_deref());
+                    }
+                } else {
+                    item.setBackgroundTintColor(b.background_tint_color.as_deref());
+                }
+            }
+            if resolved.hidden {
+                item.setHidden(true);
+            }
+            continue;
+        }
+
+        if name == "agent" {
+            let resolved = registry.resolve(tokens, "button", "toolbar", "toolbar.agent");
+            if let Some(mount) = mount {
+                let composed = match base.as_ref().and_then(|b| b.view.as_ref()) {
+                    Some(v) => compose_mounted(mount, v),
+                    None => build_native_component_view(mtm, target, tokens, registry, &mount.component),
+                };
+                item.setBordered(false);
+                item.setView(Some(&composed));
+            } else {
+                if let Some(b) = &base {
+                    item.setView(b.view.as_deref());
+                    item.setBordered(b.bordered);
+                }
+                if let Some(btn) = item.view().and_then(|v| v.downcast::<AgentButton>().ok()) {
+                    btn.apply_control_style(&resolved);
+                }
+            }
+            if resolved.hidden {
+                item.setHidden(true);
+            }
+            continue;
+        }
+
+        if !TOOLBAR_ORDER.contains(&name.as_str()) && base.is_some() {
+            let base = base.as_ref().unwrap();
+            if let Some(mount) = mount {
+                let mounted = if mount.mode == UiMountMode::Replace {
+                    build_native_component_view(mtm, target, tokens, registry, &mount.component)
+                } else if let Some(existing) = base.view.as_ref() {
+                    compose_mounted(mount, existing)
+                } else {
+                    build_native_component_view(mtm, target, tokens, registry, &mount.component)
+                };
+                item.setView(Some(&mounted));
+                item.setBordered(false);
+            } else {
+                item.setView(base.view.as_deref());
+                item.setBordered(base.bordered);
+            }
+            let resolved = registry.resolve(tokens, "button", "toolbar", &format!("toolbar.{name}"));
+            item.setHidden(resolved.hidden);
+            continue;
+        }
+
+        if name == "title" {
+            let tab_style = resolve_tab_style(tokens, registry);
+            delegate.ivars().home.set_control_style(
+                tab_style
+                    .wants_flat_native_replacement()
+                    .then_some(tab_style.clone()),
+            );
+            if let Some(mount) = mount {
+                let composed = compose_mounted(mount, &delegate.ivars().tabs);
+                item.setBordered(false);
+                item.setView(Some(&composed));
+            } else if let Some(b) = &base {
+                item.setView(b.view.as_deref());
+                item.setBordered(b.bordered);
+            }
+            if tab_style.hidden {
+                item.setHidden(true);
+            }
+        }
+    }
+}
+
 impl ToolbarDelegate {
     fn new(mtm: MainThreadMarker, target: Retained<Target>, tokens: Tokens) -> Retained<Self> {
         unsafe {
@@ -3253,6 +6212,17 @@ impl ToolbarDelegate {
                         items: RefCell::default(),
                         baselines: RefCell::default(),
                         mods: RefCell::default(),
+                        tool_groups: RefCell::default(),
+                        select_menu: RefCell::default(),
+                        shape_menu: RefCell::default(),
+                        variant_menus: RefCell::default(),
+                        flat_tools: RefCell::default(),
+                        flat_items: RefCell::default(),
+                        add_menu: RefCell::default(),
+                        tasks_menu: RefCell::default(),
+                        stock_menu_items: RefCell::default(),
+                        flat_menu_items: RefCell::default(),
+                        control_styles: RefCell::default(),
                     }
                 })),
                 init
@@ -3264,14 +6234,17 @@ impl ToolbarDelegate {
         if let Some(item) = self.ivars().items.borrow().get(&name) {
             return Some(item.clone());
         }
-        let item = self.make(id)?;
-        if TOOLBAR_ORDER.contains(&name.as_str()) {
+        let declared = self.ivars().target.ivars().toolbar_declaration.borrow().as_ref()
+            .and_then(|items| items.iter().find(|item| toolbar_source::custom(item) && toolbar_source::native_id(item) == name))
+            .cloned();
+        let item = if let Some(desc) = &declared { toolbar_source::make(self, id, desc) } else { self.make(id)? };
+        if declared.is_some() || TOOLBAR_ORDER.contains(&name.as_str()) {
             self.ivars()
                 .baselines
                 .borrow_mut()
                 .insert(name.clone(), ToolbarAppearance::read(&item));
         }
-        if TOOLBAR_ORDER.contains(&name.as_str())
+        if declared.is_some() || TOOLBAR_ORDER.contains(&name.as_str())
             || EXT_TOOLBAR_ZONES.iter().any(|(strip, _)| *strip == name)
             || name == "agentPresence"
         {
@@ -3286,24 +6259,13 @@ impl ToolbarDelegate {
         let item = NSToolbarItem::initWithItemIdentifier(NSToolbarItem::alloc(mtm), id);
         let name = id.to_string();
         if name == "tools" {
-            let control = SegmentedControl::new(mtm, NSControlSize::Regular, TOOLS.len());
+            let control = SegmentedControl::new(mtm, NSControlSize::Regular, STOCK_TOOLS);
             unsafe {
                 control.setTarget(Some(target));
                 control.setAction(Some(sel!(tool:)));
             }
-            for (i, (_, symbol, label)) in TOOLS.iter().enumerate() {
-                let i = i as isize;
-                control.set_segment_image(i, &toolbar_symbol(symbol, label, t), label);
-                control.setToolTip_forSegment(Some(&NSString::from_str(label)), i);
-                // Keep the symbol at the same size when a segment has a menu.
-                let width = TOOL_SEGMENT
-                    + if i == SHAPE_SEGMENT {
-                        SEGMENT_MENU_INDICATOR
-                    } else {
-                        0.
-                    };
-                control.setWidth_forSegment(width, i);
-                control.setImageScaling_forSegment(NSImageScaling::ScaleNone, i);
+            for i in 0..STOCK_TOOLS as isize {
+                show_tool_segment(&control, i, i, t);
             }
             control.setSelectedSegment(0);
             control.setAccessibilityLabel(Some(&NSString::from_str("Tools")));
@@ -3332,6 +6294,42 @@ impl ToolbarDelegate {
                 menu.addItem(&item);
             }
             control.set_variants(SHAPE_SEGMENT, &menu);
+            self.ivars().variant_menus.borrow_mut().push((SHAPE_SEGMENT, menu.clone()));
+            *self.ivars().shape_menu.borrow_mut() = Some(menu);
+            // Holding Select lists the timeline's edit tools, with their keys
+            // shown (the timeline answers them; the menu never matches them).
+            let menu = NSMenu::new(mtm);
+            for (command, label, key, glyph, tip) in menu::TIMELINE_TOOLS {
+                let item = unsafe {
+                    NSMenuItem::initWithTitle_action_keyEquivalent(
+                        NSMenuItem::alloc(mtm),
+                        &NSString::from_str(label),
+                        Some(sel!(timelineTool:)),
+                        &NSString::from_str(&key.to_lowercase()),
+                    )
+                };
+                item.setKeyEquivalentModifierMask(NSEventModifierFlags(0));
+                unsafe {
+                    item.setRepresentedObject(Some(&NSString::from_str(command)));
+                    item.setTarget(Some(target));
+                }
+                item.setImage(Some(&menu_symbol(glyph, label)));
+                if !tip.is_empty() {
+                    item.setToolTip(Some(&NSString::from_str(tip)));
+                }
+                item.setState(if glyph == "cursorarrow" {
+                    NSControlStateValueOn
+                } else {
+                    NSControlStateValueOff
+                });
+                menu.addItem(&item);
+            }
+            let delegate = MenuDelegate::new(mtm, MenuKind::DisplayOnly);
+            menu.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+            TOOLBAR_MENU_DELEGATES.with(|v| v.borrow_mut().push(delegate));
+            control.set_variants(SELECT_SEGMENT, &menu);
+            self.ivars().variant_menus.borrow_mut().push((SELECT_SEGMENT, menu.clone()));
+            *self.ivars().select_menu.borrow_mut() = Some(menu);
             control.sizeToFit();
             let vector = SegmentedControl::new(mtm, NSControlSize::Regular, VECTOR_TOOLS.len());
             unsafe {
@@ -3362,12 +6360,9 @@ impl ToolbarDelegate {
             let group = toolbar_stack(mtm, t.space.xs as f64);
             group.addArrangedSubview(&vector);
             group.addArrangedSubview(&done);
-            let tools = toolbar_stack(mtm, 0.);
-            tools.addArrangedSubview(&control);
-            tools.addArrangedSubview(&group);
-            group.setHidden(true);
-            tools.setFrameSize(tools.fittingSize());
-            item.setView(Some(&tools));
+            group.setFrameSize(group.fittingSize());
+            item.setView(Some(&*control));
+            *self.ivars().tool_groups.borrow_mut() = Some((control, group));
             item.setLabel(&NSString::from_str("Tools"));
             return Some(item);
         }
@@ -3383,6 +6378,10 @@ impl ToolbarDelegate {
             stack.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
             stack.setSpacing(4.0);
             stack.setAlignment(NSLayoutAttribute::CenterY);
+            // The last strip keeps clear of the Settings item after it.
+            if name == "extToolbarTrailing" {
+                stack.setEdgeInsets(NSEdgeInsets { top: 0., left: 0., bottom: 0., right: 8. });
+            }
             item.setView(Some(&stack));
             item.setLabel(&NSString::from_str("Extensions"));
             item.setAutovalidates(false);
@@ -3425,7 +6424,13 @@ impl ToolbarDelegate {
             item.setBordered(true);
             item.setLabel(&NSString::from_str("Add"));
             item.setToolTip(Some(&NSString::from_str("Add Layer or Media")));
-            return Some(Retained::into_super(item));
+            *self.ivars().add_menu.borrow_mut() = Some(menu);
+            let item: Retained<NSToolbarItem> = Retained::into_super(item);
+            self.ivars()
+                .stock_menu_items
+                .borrow_mut()
+                .insert(name, item.clone());
+            return Some(item);
         }
         if name == "tasks" {
             // v1's task pill: a ring and the share done while media
@@ -3443,7 +6448,13 @@ impl ToolbarDelegate {
             item.setBordered(true);
             item.setLabel(&NSString::from_str("Tasks"));
             item.setHidden(true);
-            return Some(Retained::into_super(item));
+            *self.ivars().tasks_menu.borrow_mut() = Some(menu);
+            let item: Retained<NSToolbarItem> = Retained::into_super(item);
+            self.ivars()
+                .stock_menu_items
+                .borrow_mut()
+                .insert(name, item.clone());
+            return Some(item);
         }
         if name == "title" {
             // Home and the open projects, as v1 had them in its title bar:
@@ -3503,6 +6514,197 @@ fn agent_launcher_button(toolbar: &NSToolbar) -> Option<Retained<AgentButton>> {
 }
 
 impl Host {
+    /// Applies developer-level control styling, Liquid Glass overrides, and
+    /// sanctioned AppKit toolbar component mounts across this window's native
+    /// surfaces while leaving Settings permanently untouched.
+    pub fn apply_control_styles(&mut self, registry: &pm_design::ControlStyleRegistry) {
+        self.unbound_controls = registry.clone();
+        let bound = bind_panel_state(registry, &self.open_panels);
+        self.apply_control_styles_inner(&bound, false);
+    }
+
+    /// The panels docked in the window now: toolbar controls bound to them
+    /// (`stateKey: "panels.<id>"`) light as Final Cut's Browser, Timeline and
+    /// Inspector switches do. Rebuilds only when the set changes.
+    pub fn set_open_panels(&mut self, open: std::collections::BTreeSet<String>) {
+        if self.open_panels == open {
+            return;
+        }
+        self.open_panels = open;
+        let bound = bind_panel_state(&self.unbound_controls, &self.open_panels);
+        self.apply_control_styles_inner(&bound, false);
+        if self.ext_toolbar_items.iter().any(|i| i.state_key.is_some()) {
+            self.sync_toolbar_items();
+        }
+    }
+
+    fn apply_control_styles_inner(
+        &mut self,
+        registry: &pm_design::ControlStyleRegistry,
+        force: bool,
+    ) {
+        if !force && self.control_styles == *registry {
+            return;
+        }
+        self.control_styles = registry.clone();
+
+        // 1. App-owned Liquid Glass surfaces: backdrop, sidebar, palette, field menu.
+        apply_ground_with_controls(
+            &self.window,
+            &self.backdrop,
+            &self.tokens,
+            self.is_fullscreen(),
+            registry,
+        );
+        if let Some(view) = self.sidebar.borrow_mut().take() {
+            view.removeFromSuperview();
+        }
+        self.sync_sidebar();
+        self.palette.borrow_mut().update_controls(registry);
+        self.fields.borrow_mut().update_controls(registry);
+
+        // 2. Native toolbar items (excluding Settings completely) and mounted components.
+        let mtm = self._target.mtm();
+        let selected_tool = self.selected_tool.borrow().clone();
+        let disabled_tools = self.disabled_tools.borrow().clone();
+        let timeline_tool = self.timeline_tool.borrow().clone();
+        let shape_variant = self.shape_variant.borrow().clone();
+        apply_toolbar_controls_on_delegate(
+            mtm,
+            &self._toolbar,
+            &self._delegate,
+            &self._target,
+            &self.tokens,
+            registry,
+            self.aside(),
+            &selected_tool,
+            &disabled_tools,
+            &timeline_tool,
+            &shape_variant,
+            self.export_activity,
+            self.shown_task_status.as_ref(),
+        );
+
+        // Re-sync dynamic item state (mods, tabs, panelLibrary, agent, extension zones).
+        for item in self._toolbar.items().to_vec() {
+            let name = item.itemIdentifier().to_string();
+            if name.eq_ignore_ascii_case("settings") {
+                continue;
+            }
+            if registry.components.contains_key(&format!("toolbar.{name}")) {
+                continue;
+            }
+            if name == "export" && self.export_activity.is_some() {
+                continue;
+            }
+            self.apply_toolbar_appearance(&item);
+        }
+        self.sync_panel_library();
+        self.sync_agent_button();
+        self.sync_toolbar_items();
+        self.sync_toolbar_glass_visibility();
+        self.tabs_shown.borrow_mut().1 = -1.0;
+        self.sync_tabs();
+    }
+
+    /// On macOS 26+, `NSToolbar` hosts Liquid Glass capsules via leaf
+    /// `_NSCoreHostingView<NSGlassEffectView|NSGlassEffectContainerView>` views.
+    /// When a mod/agent requests flat chrome or hides `glass.toolbar`, hide those
+    /// glass-rendering leaf views directly instead of overlaying shrunken flat
+    /// controls on top of a visible glass pill — while leaving every toolbar
+    /// button, icon, title, and Settings gear 100% visible and interactive.
+    fn toolbar_wants_glass_hidden(&self) -> bool {
+        if self.control_styles.is_empty() {
+            return false;
+        }
+        let t = &self.tokens;
+        let glass_tb = self
+            .control_styles
+            .resolve(t, "card", "toolbar", "glass.toolbar");
+        if glass_tb.hidden || glass_tb.wants_flat_native_replacement() {
+            return true;
+        }
+        let ext_tb = self
+            .control_styles
+            .resolve(t, "button", "toolbar", "toolbar.ext");
+        if ext_tb.wants_flat_native_replacement() {
+            return true;
+        }
+        let tools_tb = self
+            .control_styles
+            .resolve(t, "segmented", "toolbar", "toolbar.tools");
+        tools_tb.wants_flat_native_replacement()
+    }
+
+    fn sync_toolbar_glass_visibility(&self) {
+        let hide = self.toolbar_wants_glass_hidden();
+        let Some(content) = self.window.contentView() else {
+            return;
+        };
+        let Some(root) = (unsafe { content.superview() }) else {
+            return;
+        };
+        if !hide {
+            root.layoutSubtreeIfNeeded();
+        }
+        fn subviews_all(view: &NSView) -> Vec<Retained<NSView>> {
+            let mut out = Vec::new();
+            for sub in view.subviews().to_vec() {
+                out.extend(subviews_all(&sub));
+                out.push(sub);
+            }
+            out
+        }
+        fn walk(view: &NSView, in_toolbar: bool, hide: bool) {
+            let cls = objc2::runtime::AnyObject::class(view)
+                .name()
+                .to_string_lossy();
+            let tb = in_toolbar || cls.contains("NSToolbarView");
+            let subviews = view.subviews();
+            let is_glass =
+                cls.contains("NSGlassEffectView") || cls.contains("NSGlassEffectContainerView");
+            // A group's capsule, and the glass AppKit builds inside it, stay.
+            if view
+                .identifier()
+                .is_some_and(|id| id.to_string() == "pm.toolbar.group")
+            {
+                return;
+            }
+            // A bordered item's platter stays: AppKit draws the item (the
+            // protected Settings gear) through it, so hiding its glass hid
+            // the gear. Items restyled flat are unbordered and have none.
+            if cls.contains("NSToolbarPlatterView") {
+                if !hide {
+                    for sub in subviews_all(view) {
+                        if sub.isHidden() {
+                            sub.setHidden(false);
+                        }
+                    }
+                }
+                return;
+            }
+            // The bar's own glass renderer stays: on macOS 26 and later it
+            // draws the bordered items' platters with the items inside them,
+            // so hiding it took the Settings gear off the bar.
+            let renderer = cls.contains("NSCoreHostingView") && cls.contains("NSGlassEffectContainerView");
+            if tb && is_glass && !renderer {
+                if hide {
+                    if subviews.is_empty() {
+                        view.setHidden(true);
+                        return;
+                    }
+                } else if view.isHidden() {
+                    view.setHidden(false);
+                    view.setNeedsDisplay(true);
+                }
+            }
+            for sub in subviews.to_vec() {
+                walk(&sub, tb, hide);
+            }
+        }
+        walk(&root, false, hide);
+    }
+
     pub fn set_export_progress(&mut self, activity: Option<ExportActivity>) {
         let previous = self.export_activity;
         if previous == activity {
@@ -3523,6 +6725,22 @@ impl Host {
             item.setToolTip(Some(&NSString::from_str(&activity.tooltip())));
             if previous.map(|state| state.percent) != Some(activity.percent) {
                 item.setImage(Some(&export_progress_image(activity.percent)));
+            }
+            if let Some(btn) = self._delegate.ivars().flat_items.borrow().get("export").cloned() {
+                let base = self._delegate.ivars().baselines.borrow().get("export").cloned();
+                sync_flat_button_from_toolbar_item(
+                    &btn,
+                    "export",
+                    &item,
+                    base.as_ref(),
+                    &self.tokens,
+                    &self._target,
+                    Some(activity),
+                    None,
+                    None,
+                );
+                btn.update_metrics();
+                btn.paint_layer();
             }
         } else {
             self.apply_toolbar_appearance(&item);
@@ -3551,23 +6769,142 @@ impl Host {
         }
     }
 
+    /// Called on publication, retirement, or failure of the toolbar realm.
+    /// Changing a declaration never replaces the window or its native toolbar.
+    pub fn set_toolbar_declaration(&mut self, declaration: Option<Vec<serde_json::Value>>) {
+        let old = self._target.ivars().toolbar_declaration.replace(declaration.clone());
+        if old == declaration { return; }
+        let default_layout = |items: Option<&[serde_json::Value]>| {
+            toolbar_source::order(items).iter().map(String::as_str).eq(TOOLBAR_ORDER)
+                && items.is_none_or(|items| items.iter().all(|item| {
+                    item.as_object().is_some_and(|fields| fields.keys().all(|key| matches!(key.as_str(), "id" | "kind" | "placement" | "centered")))
+                }) && items.iter().filter(|item| item["centered"].as_bool().unwrap_or(item["placement"] == "center"))
+                    .map(toolbar_source::native_id).eq(["tools"]))
+        };
+        // The shipped declaration is identical to the fallback: don't touch
+        // any live AppKit item or selection when it first arrives.
+        if default_layout(old.as_deref()) && default_layout(declaration.as_deref()) { return; }
+
+        // Remove only custom items that changed; native items retain their
+        // original views, menu targets, state, and AppKit identity.
+        if let Some(old) = &old {
+            for desc in old.iter().filter(|item| !toolbar_source::custom(item) && (item.get("enabled").is_some() || item.get("enabledWhen").is_some())) {
+                if let Some(item) = self._delegate.ivars().items.borrow().get(toolbar_source::native_id(desc)) {
+                    item.setEnabled(true);
+                }
+            }
+            for desc in old.iter().filter(|item| toolbar_source::custom(item)) {
+                if declaration.as_ref().is_some_and(|new| new.contains(desc)) { continue; }
+                let id = toolbar_source::native_id(desc);
+                if let Some(index) = self._toolbar.items().iter().position(|i| i.itemIdentifier().to_string() == id) {
+                    self._toolbar.removeItemAtIndex(index as isize);
+                }
+                self._delegate.ivars().items.borrow_mut().remove(id);
+                self._delegate.ivars().baselines.borrow_mut().remove(id);
+            }
+        }
+
+        self.sync_toolbar_mods();
+        self.sync_toolbar_items();
+        self.sync_toolbar_centering();
+        for item in self._toolbar.items().to_vec() {
+            self.apply_toolbar_appearance(&item);
+        }
+        // A source fork may have omitted cached native items while the
+        // control registry was reset. Reapply even an empty registry now
+        // that those items are mounted again so their stock glass returns.
+        let registry = self.control_styles.clone();
+        self.apply_control_styles_inner(&registry, true);
+        toolbar_source::sync(self);
+        self.update_task_pill();
+        self.paint_agent_status(self.agent_status.clone(), true);
+        self.tabs_shown.borrow_mut().1 = -1.;
+        self.sync_tabs();
+    }
+
+    /// Actual native visibility from the toolbar after override/context/overflow.
+    pub fn interface_toolbar_visibility(&self) -> std::collections::BTreeMap<String, bool> {
+        self._toolbar.items().iter().map(|item| {
+            (item.itemIdentifier().to_string(), self._toolbar.isVisible() && item.isVisible())
+        }).collect()
+    }
+
+    /// Custom-view bounds in window points (top-left origin); native items
+    /// with no accessible view return no rectangle rather than guessed bounds.
+    pub fn interface_toolbar_bounds(&self) -> std::collections::BTreeMap<String, serde_json::Value> {
+        let height = self.window.frame().size.height;
+        self._toolbar.items().iter().filter_map(|item| {
+            if !self._toolbar.isVisible() || !item.isVisible() { return None; }
+            let view = item.view()?;
+            let r = view.convertRect_toView(view.bounds(), None);
+            Some((item.itemIdentifier().to_string(),
+                serde_json::json!({"x":r.origin.x,"y":height-r.origin.y-r.size.height,"w":r.size.width,"h":r.size.height})))
+        }).collect()
+    }
+
+    fn declared_toolbar_order(&self) -> Vec<String> {
+        toolbar_source::order(self._target.ivars().toolbar_declaration.borrow().as_deref())
+    }
+
     pub fn set_extension_toolbar(&mut self, items: &[ExtensionToolbarItem]) {
+        self.ext_toolbar_items = items.to_vec();
+        self.sync_toolbar_items();
+    }
+
+    fn ext_toolbar_item_hidden(&self, entry: &ExtensionToolbarItem, strip: &str) -> bool {
+        if self.hide_extension_items {
+            return true;
+        }
+        let zone_target = format!("toolbar.{}", entry.zone);
+        let item_target = format!("toolbar.{}", entry.id);
+        self.control_toolbar_hidden.iter().any(|h| {
+            let h = h.trim();
+            h.eq_ignore_ascii_case("toolbar.ext")
+                || h.eq_ignore_ascii_case("extensions")
+                || h.eq_ignore_ascii_case(strip)
+                || h.eq_ignore_ascii_case(&zone_target)
+                || h.eq_ignore_ascii_case(&entry.id)
+                || h.eq_ignore_ascii_case(&item_target)
+        })
+    }
+
+    fn sync_toolbar_items(&self) {
         for (strip, zone) in EXT_TOOLBAR_ZONES {
-            let mut entries: Vec<_> = items.iter().filter(|item| item.zone == zone).collect();
+            let combined: Vec<ExtensionToolbarItem> = self
+                .ext_toolbar_items
+                .iter()
+                .filter(|item| item.zone == zone && !self.ext_toolbar_item_hidden(item, strip))
+                .cloned()
+                .chain(
+                    self.control_toolbar_items
+                        .iter()
+                        .filter(|item| item.zone == zone)
+                        .cloned(),
+                )
+                .collect();
+            let mut entries: Vec<_> = combined.iter().collect();
             entries.sort_by_key(|item| item.order);
             self.set_extension_toolbar_zone(strip, &entries);
         }
         self.order_extension_toolbar();
+        self.sync_toolbar_glass_visibility();
     }
 
     fn set_extension_toolbar_zone(&self, strip: &str, items: &[&ExtensionToolbarItem]) {
         let mtm = self._target.mtm();
         let toolbar = &self._toolbar;
+        let zone_name = EXT_TOOLBAR_ZONES
+            .iter()
+            .find(|(s, _)| *s == strip)
+            .map(|(_, z)| *z)
+            .unwrap_or("");
+        let mounts = zone_component_mounts(&self.control_styles, zone_name);
+        let has_replace = mounts.iter().any(|m| m.mode == UiMountMode::Replace);
         let existing = toolbar
             .items()
             .iter()
             .position(|i| i.itemIdentifier().to_string() == strip);
-        if items.is_empty() {
+        if items.is_empty() && mounts.is_empty() {
             if let Some(index) = existing {
                 toolbar.removeItemAtIndex(index as isize);
                 self._delegate.ivars().items.borrow_mut().remove(strip);
@@ -3599,79 +6936,607 @@ impl Host {
         }
         let target = &self._target;
         let t = &self.tokens;
-        for entry in items {
-            let title = match &entry.badge {
-                Some(badge) if !badge.is_empty() => format!("{} ({badge})", entry.label),
-                _ => entry.label.clone(),
+
+        for mount in mounts.iter().filter(|m| m.mode == UiMountMode::Prepend) {
+            let v = build_native_component_view(mtm, target, t, &self.control_styles, &mount.component);
+            stack.addArrangedSubview(&v);
+        }
+
+        if has_replace {
+            for mount in mounts.iter().filter(|m| m.mode == UiMountMode::Replace) {
+                let v = build_native_component_view(
+                    mtm,
+                    target,
+                    t,
+                    &self.control_styles,
+                    &mount.component,
+                );
+                stack.addArrangedSubview(&v);
+            }
+        } else {
+            let ext_resolved = self.control_styles.resolve(t, "button", "toolbar", "toolbar.ext");
+            let ext_flat = ext_resolved.wants_flat_native_replacement() || self.toolbar_wants_glass_hidden();
+            tb_item.setBordered(false);
+            let lit = |entry: &ExtensionToolbarItem| {
+                entry.active
+                    || entry
+                        .state_key
+                        .as_deref()
+                        .and_then(|k| k.strip_prefix("panels."))
+                        .is_some_and(|panel| self.open_panels.contains(panel))
             };
-            let btn = if let Some(icon) = &entry.icon
-                && let Some(img) = extension_toolbar_image(icon, &entry.label, t)
-            {
-                let b = unsafe {
-                    NSButton::buttonWithTitle_image_target_action(
-                        &NSString::from_str(&title),
-                        &img,
-                        Some(target),
-                        Some(sel!(extToolbarAct:)),
+            let mut index = 0;
+            while index < items.len() {
+                let entry = items[index];
+                // A cluster: this item and the ones after it in its group.
+                if let Some(group) = entry.group.as_deref().filter(|g| !g.is_empty()) {
+                    let members: Vec<&ExtensionToolbarItem> = items[index..]
+                        .iter()
+                        .take_while(|e| e.group.as_deref() == Some(group))
+                        .copied()
+                        .collect();
+                    index += members.len();
+                    // As the Tools group: Powermove's capsule segmented control,
+                    // even segments, the glyphs at their size.
+                    let control = crate::native_control::SegmentedControl::new(
                         mtm,
-                    )
+                        NSControlSize::Regular,
+                        members.len(),
+                    );
+                    // Toggles that follow a pane (`stateKey`) keep their lit
+                    // segments; plain actions spring back.
+                    let toggles = members.iter().any(|m| m.state_key.is_some());
+                    control.setTrackingMode(if toggles {
+                        NSSegmentSwitchTracking::SelectAny
+                    } else {
+                        NSSegmentSwitchTracking::Momentary
+                    });
+                    for (i, member) in members.iter().enumerate() {
+                        let i = i as isize;
+                        if let Some(icon) = &member.icon
+                            && let Some(img) = extension_toolbar_image(icon, &member.tooltip, t)
+                        {
+                            control.setImage_forSegment(Some(&img), i);
+                            control.setImageScaling_forSegment(NSImageScaling::ScaleNone, i);
+                        }
+                        if member.label.is_empty() {
+                            control.setWidth_forSegment(TOOL_SEGMENT, i);
+                        } else {
+                            control.setLabel_forSegment(&NSString::from_str(&member.label), i);
+                        }
+                        control.setToolTip_forSegment(Some(&NSString::from_str(&member.tooltip)), i);
+                        control.setEnabled_forSegment(!member.disabled, i);
+                        control.setSelected_forSegment(lit(member), i);
+                    }
+                    let bits = members
+                        .iter()
+                        .take(62)
+                        .enumerate()
+                        .fold(0isize, |b, (i, m)| if lit(m) { b | 1 << i } else { b });
+                    control.setTag(bits);
+                    let ids: Vec<&str> = members.iter().map(|m| m.command.as_str()).collect();
+                    control.setIdentifier(Some(&NSString::from_str(
+                        &ids.join(&GROUP_SEPARATOR.to_string()),
+                    )));
+                    unsafe {
+                        control.setTarget(Some(target));
+                        control.setAction(Some(sel!(extGroupAct:)));
+                    }
+                    control.sizeToFit();
+                    // A flat bar draws the cluster in its own flat style, at
+                    // its buttons' height, so it sits level with them.
+                    if ext_flat {
+                        let seg = self.control_styles.resolve(t, "segmented", "toolbar", "toolbar.ext");
+                        control.set_flat_style(Some((&seg, t)));
+                        let height = f64::from(seg.height.unwrap_or(t.metrics.control)).round().max(26.);
+                        control.setTranslatesAutoresizingMaskIntoConstraints(false);
+                        control.heightAnchor().constraintEqualToConstant(height).setActive(true);
+                        stack.addArrangedSubview(&control);
+                        continue;
+                    }
+                    // One glass capsule behind the cluster, as the toolbar's
+                    // own groups have (macOS 26 and later; earlier, the
+                    // control's own bezel).
+                    let size = control.fittingSize();
+                    // A flat bar (its own glass hidden) takes the control bare.
+                    if !self.toolbar_wants_glass_hidden()
+                        && objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some()
+                    {
+                        let glass = NSGlassEffectView::initWithFrame(
+                            NSGlassEffectView::alloc(mtm),
+                            NSRect::new(NSPoint::ZERO, size),
+                        );
+                        glass.setCornerRadius(size.height / 2.);
+                        // Kept when a flat toolbar hides its own glass: this
+                        // capsule is the group's, holding its control.
+                        glass.setIdentifier(Some(objc2_foundation::ns_string!("pm.toolbar.group")));
+                        control.setFrame(NSRect::new(NSPoint::ZERO, size));
+                        glass.setContentView(Some(&control));
+                        glass.setTranslatesAutoresizingMaskIntoConstraints(false);
+                        glass.widthAnchor().constraintEqualToConstant(size.width).setActive(true);
+                        glass.heightAnchor().constraintEqualToConstant(size.height).setActive(true);
+                        stack.addArrangedSubview(&glass);
+                    } else {
+                        stack.addArrangedSubview(&control);
+                    }
+                    continue;
+                }
+                index += 1;
+                let title = match &entry.badge {
+                    Some(badge) if !badge.is_empty() => format!("{} ({badge})", entry.label),
+                    _ => entry.label.clone(),
                 };
-                if entry.label.is_empty() {
-                    b.setImagePosition(NSCellImagePosition::ImageOnly);
+                if ext_flat {
+                    let btn = PMFlatToolbarButton::new(mtm, t, &ext_resolved);
+                    btn.setTitle(&NSString::from_str(&title));
+                    if let Some(icon) = &entry.icon
+                        && let Some(img) = extension_toolbar_image(icon, &entry.label, t)
+                    {
+                        btn.setImage(Some(&img));
+                        btn.setImagePosition(if entry.label.is_empty() {
+                            NSCellImagePosition::ImageOnly
+                        } else {
+                            NSCellImagePosition::ImageLeading
+                        });
+                    } else if !title.is_empty() {
+                        btn.setImagePosition(NSCellImagePosition::NoImage);
+                    }
+                    btn.setIdentifier(Some(&NSString::from_str(&entry.command)));
+                    unsafe {
+                        btn.setTarget(Some(target));
+                        btn.setAction(Some(sel!(extToolbarAct:)));
+                    }
+                    btn.setToolTip(Some(&NSString::from_str(&entry.tooltip)));
+                    btn.setAccessibilityLabel(Some(&NSString::from_str(if entry.label.is_empty() {
+                        &entry.tooltip
+                    } else {
+                        &entry.label
+                    })));
+                    if lit(entry) || entry.variant == "accent" {
+                        btn.set_is_accent(true);
+                    }
+                    // A shown pane's toggle reads as on, whatever fill the
+                    // theme gives the bar's buttons.
+                    if lit(entry) {
+                        btn.set_selected(true);
+                    }
+                    btn.set_externally_disabled(entry.disabled);
+                    if !entry.menu.is_empty() {
+                        let menu = NSMenu::new(mtm);
+                        menu.setAutoenablesItems(false);
+                        for item in &entry.menu {
+                            menu.addItem(&build_extension_menu_item(
+                                mtm,
+                                target,
+                                item,
+                                sel!(extToolbarMenuAct:),
+                                false,
+                            ));
+                        }
+                        btn.set_click_menu(Some(&menu), false);
+                    }
+                    btn.update_metrics();
+                    btn.paint_layer();
+                    stack.addArrangedSubview(&btn);
+                    continue;
+                }
+                let btn = if let Some(icon) = &entry.icon
+                    && let Some(img) = extension_toolbar_image(icon, &entry.label, t)
+                {
+                    let b = unsafe {
+                        NSButton::buttonWithTitle_image_target_action(
+                            &NSString::from_str(&title),
+                            &img,
+                            Some(target),
+                            Some(sel!(extToolbarAct:)),
+                            mtm,
+                        )
+                    };
+                    if entry.label.is_empty() {
+                        b.setImagePosition(NSCellImagePosition::ImageOnly);
+                    } else {
+                        b.setImagePosition(NSCellImagePosition::ImageLeading);
+                    }
+                    b
                 } else {
-                    b.setImagePosition(NSCellImagePosition::ImageLeading);
+                    unsafe {
+                        NSButton::buttonWithTitle_target_action(
+                            &NSString::from_str(&title),
+                            Some(target),
+                            Some(sel!(extToolbarAct:)),
+                            mtm,
+                        )
+                    }
+                };
+                btn.setBezelStyle(NSBezelStyle::Toolbar);
+                btn.setControlSize(NSControlSize::Regular);
+                btn.setIdentifier(Some(&NSString::from_str(&entry.command)));
+                btn.setToolTip(Some(&NSString::from_str(&entry.tooltip)));
+                if lit(entry) || entry.variant == "accent" {
+                    btn.setContentTintColor(Some(&native_color(t.colors.accent)));
+                } else if entry.variant == "subtle" {
+                    btn.setBordered(false);
                 }
-                b
-            } else {
-                unsafe {
-                    NSButton::buttonWithTitle_target_action(
-                        &NSString::from_str(&title),
-                        Some(target),
-                        Some(sel!(extToolbarAct:)),
-                        mtm,
-                    )
+                btn.setEnabled(!entry.disabled);
+                if !entry.menu.is_empty() {
+                    let menu = NSMenu::new(mtm);
+                    menu.setAutoenablesItems(false);
+                    for item in &entry.menu {
+                        menu.addItem(&build_extension_menu_item(
+                            mtm,
+                            target,
+                            item,
+                            sel!(extToolbarMenuAct:),
+                            false,
+                        ));
+                    }
+                    unsafe {
+                        btn.setMenu(Some(&menu));
+                    }
                 }
-            };
-            btn.setBezelStyle(NSBezelStyle::Toolbar);
-            btn.setControlSize(NSControlSize::Regular);
-            btn.setIdentifier(Some(&NSString::from_str(&entry.command)));
-            btn.setToolTip(Some(&NSString::from_str(&entry.tooltip)));
-            if entry.active || entry.variant == "accent" {
-                btn.setContentTintColor(Some(&native_color(t.colors.accent)));
-            } else if entry.variant == "subtle" {
-                btn.setBordered(false);
+                btn.sizeToFit();
+                stack.addArrangedSubview(&btn);
             }
-            btn.setEnabled(!entry.disabled);
-            if !entry.menu.is_empty() {
-                let menu = NSMenu::new(mtm);
-                menu.setAutoenablesItems(false);
-                for item in &entry.menu {
-                    menu.addItem(&build_extension_menu_item(
-                        mtm,
-                        target,
-                        item,
-                        sel!(extToolbarMenuAct:),
-                        false,
-                    ));
-                }
-                unsafe {
-                    btn.setMenu(Some(&menu));
-                }
-            }
-            btn.sizeToFit();
-            stack.addArrangedSubview(&btn);
+        }
+
+        for mount in mounts.iter().filter(|m| m.mode == UiMountMode::Append) {
+            let v = build_native_component_view(mtm, target, t, &self.control_styles, &mount.component);
+            stack.addArrangedSubview(&v);
         }
         stack.setNeedsLayout(true);
     }
 
     pub fn set_extension_toolbar_mods(&mut self, mods: &[ExtensionToolbarMod]) {
-        *self._delegate.ivars().mods.borrow_mut() = toolbar_mods(mods);
+        self.ext_toolbar_mods = mods.to_vec();
+        self.sync_toolbar_mods();
+    }
+
+    fn sync_toolbar_mods(&self) {
+        let mut combined = Vec::new();
+        if let Some(items) = self._target.ivars().toolbar_declaration.borrow().as_ref() {
+            combined.extend(items.iter().filter(|item| !toolbar_source::custom(item)).filter_map(|item| {
+                let target = toolbar_source::native_id(item);
+                if matches!(target, SPACE | FLEXIBLE | "settings") { return None; }
+                let patch = ExtensionToolbarMod {
+                    target: target.into(),
+                    label: toolbar_source::text(item, "label").map(str::to_owned),
+                    icon: toolbar_source::text(item, "icon").map(str::to_owned),
+                    tooltip: toolbar_source::text(item, "tooltip").map(str::to_owned),
+                    ..Default::default()
+                };
+                (patch.label.is_some() || patch.icon.is_some() || patch.tooltip.is_some()).then_some(patch)
+            }));
+        }
+        if !self.hide_extension_items {
+            combined.extend(self.ext_toolbar_mods.iter().filter(|ext_mod| {
+                !self.control_toolbar_mods.iter().any(|c| c.target == ext_mod.target)
+            }).cloned());
+        }
+        combined.extend(self.control_toolbar_mods.iter().cloned());
+        let base = self.declared_toolbar_order();
+        *self._delegate.ivars().mods.borrow_mut() = toolbar_mods_for(&combined, &base);
+        let segments = tool_segments(&self._delegate.ivars().mods.borrow());
+        self.set_tool_segments(&segments);
         for item in self._toolbar.items().to_vec() {
             self.apply_toolbar_appearance(&item);
         }
         // Panels is out of the bar while hidden: only this brings it back.
         self.sync_panel_library();
         self.order_extension_toolbar();
+        // An extension's Tools strip changes width: the title follows it.
+        self.sync_tabs();
+    }
+
+    /// Applies a [`crate::control_plane::ToolbarOverride`] to the native AppKit
+    /// toolbar: order, hidden items (protecting `"settings"`), centered items,
+    /// window toolbar style, display mode, visibility, tool segments, and
+    /// custom items / spacers while preserving extension-contributed items.
+    /// The UI re-ink's fade for the native toolbar's item views (GPU dot
+    /// filters cannot picture AppKit views, so they fade with the wave).
+    pub fn set_toolbar_ink(&self, alpha: f64) {
+        for item in self._toolbar.items().to_vec() {
+            if let Some(view) = unsafe { item.view() } {
+                view.setAlphaValue(alpha);
+            }
+        }
+    }
+
+    pub fn apply_toolbar_override(
+        &mut self,
+        override_: &crate::control_plane::ToolbarOverride,
+    ) {
+        self.hide_extension_items = override_.hide_extension_items.unwrap_or(false);
+        self.control_toolbar_hidden = override_.hidden.clone();
+        self.control_toolbar_order = override_.order.clone();
+        let mut mods: Vec<ExtensionToolbarMod> = override_
+            .hidden
+            .iter()
+            .filter(|id| !id.eq_ignore_ascii_case("settings"))
+            .map(|id| ExtensionToolbarMod {
+                target: id.clone(),
+                hidden: Some(true),
+                ..Default::default()
+            })
+            .collect();
+        for (target, patch) in &override_.item_overrides {
+            if target.eq_ignore_ascii_case("settings") {
+                continue;
+            }
+            if let Some(existing) = mods.iter_mut().find(|m| m.target == *target) {
+                if patch.label.is_some() {
+                    existing.label = patch.label.clone();
+                }
+                if patch.icon.is_some() {
+                    existing.icon = patch.icon.clone();
+                }
+                if patch.tooltip.is_some() {
+                    existing.tooltip = patch.tooltip.clone();
+                }
+                if patch.badge.is_some() {
+                    existing.badge = patch.badge.clone();
+                }
+                if patch.hidden.is_some() {
+                    existing.hidden = patch.hidden;
+                }
+            } else {
+                mods.push(ExtensionToolbarMod {
+                    target: target.clone(),
+                    label: patch.label.clone(),
+                    icon: patch.icon.clone(),
+                    tooltip: patch.tooltip.clone(),
+                    badge: patch.badge.clone(),
+                    hidden: patch.hidden,
+                    ..Default::default()
+                });
+            }
+        }
+        // Keep an explicit script tool subset when a source fork republishes
+        // its declaration or another extension refreshes the toolbar.
+        if let Some(segments) = &override_.tool_segments {
+            let segments = segments.iter().filter_map(|name| tool_index_from_name(name))
+                .map(|i| TOOLS[i].0.to_owned()).collect::<Vec<_>>();
+            if let Some(entry) = mods.iter_mut().find(|m| m.target == "tools") {
+                entry.segments = Some(segments);
+            } else {
+                mods.push(ExtensionToolbarMod { target: "tools".into(), segments: Some(segments), ..Default::default() });
+            }
+        }
+        self.control_toolbar_mods = mods;
+
+        let (custom_items, custom_spacers) = parse_control_custom_items(&override_.custom_items);
+        self.control_toolbar_items = custom_items;
+        self.control_toolbar_spacers = custom_spacers;
+
+        self.sync_toolbar_mods();
+        self.sync_toolbar_items();
+
+        self.control_toolbar_centered = override_.centered.clone();
+        self.sync_toolbar_centering();
+
+        // Window toolbar style.
+        let toolbar_style = match override_.style.as_deref() {
+            Some("unifiedCompact") => NSWindowToolbarStyle::UnifiedCompact,
+            Some("expanded") => NSWindowToolbarStyle::Expanded,
+            Some("preference") => NSWindowToolbarStyle::Preference,
+            Some("automatic") => NSWindowToolbarStyle::Automatic,
+            Some("unified") | None => NSWindowToolbarStyle::Unified,
+            _ => NSWindowToolbarStyle::Unified,
+        };
+        self.window.setToolbarStyle(toolbar_style);
+
+        // Toolbar display mode.
+        let display_mode = match override_.display_mode.as_deref() {
+            Some("iconAndLabel") => NSToolbarDisplayMode::IconAndLabel,
+            Some("labelOnly") => NSToolbarDisplayMode::LabelOnly,
+            Some("default") => NSToolbarDisplayMode::Default,
+            Some("iconOnly") | None => NSToolbarDisplayMode::IconOnly,
+            _ => NSToolbarDisplayMode::IconOnly,
+        };
+        self._toolbar.setDisplayMode(display_mode);
+
+        // Toolbar visibility. Settings stays reachable: with the toolbar
+        // hidden, its gear moves into the title bar's top-right corner.
+        let toolbar_visible = override_.visible.unwrap_or(true);
+        self._toolbar.setVisible(toolbar_visible);
+        self.sync_settings_accessory(!toolbar_visible);
+        // The gear itself is never hidden; only its glass can go.
+        let glass = override_.settings.as_ref().and_then(|s| s.glass) != Some(false);
+        if let Some(item) = self._delegate.make_cached(objc2_foundation::ns_string!("settings")) {
+            if glass && item.view().is_some() {
+                // Back to a fresh stock gear: an item that hosted a view
+                // doesn't draw exactly as before once the view is removed.
+                let at = self
+                    ._toolbar
+                    .items()
+                    .iter()
+                    .position(|i| i.itemIdentifier().to_string() == "settings");
+                self._delegate.ivars().items.borrow_mut().remove("settings");
+                self._delegate.ivars().baselines.borrow_mut().remove("settings");
+                if let Some(at) = at {
+                    self._toolbar.removeItemAtIndex(at as isize);
+                    self._toolbar.insertItemWithItemIdentifier_atIndex(
+                        objc2_foundation::ns_string!("settings"),
+                        at as isize,
+                    );
+                }
+            } else if !glass && item.view().is_none() {
+                // Without its capsule AppKit draws an item's image larger
+                // than the bar's other icons; a plain button draws the gear
+                // at the size it has in glass (as the title-bar gear does).
+                item.setView(Some(&self.plain_settings_button()));
+                item.setBordered(false);
+            }
+            if item.isHidden() {
+                item.setHidden(false);
+            }
+        }
+        // Home, the project name and its menu (drawn by the tab strip).
+        let title_changed = {
+            let old = self.title_override.borrow();
+            old.home != override_.home
+                || old.project_title != override_.project_title
+                || old.project_menu != override_.project_menu
+        };
+        if title_changed {
+            *self.title_override.borrow_mut() = override_.clone();
+            if let Some(item) = self._delegate.make_cached(objc2_foundation::ns_string!("title")) {
+                self.apply_toolbar_appearance(&item);
+            }
+            *self.tabs_shown.borrow_mut() = Default::default();
+            self.sync_tabs();
+        }
+
+        // Apply tool segment subset when overridden (keeping tags & flat tools in sync).
+        if let Some(wanted) = &override_.effective_tool_segments()
+            && let Some((control, _)) = self.tool_groups()
+        {
+            let mapped: Vec<usize> = wanted
+                .iter()
+                .filter_map(|name| tool_index_from_name(name))
+                .collect();
+            let mapped = if mapped.is_empty() {
+                DEFAULT_TOOL_SEGMENTS.to_vec()
+            } else {
+                mapped
+            };
+            *self._target.ivars().tool_segments.borrow_mut() = mapped.clone();
+            let select_menu = self._delegate.ivars().select_menu.borrow().clone();
+            let shape_menu = self._delegate.ivars().shape_menu.borrow().clone();
+            control.setSegmentCount(mapped.len() as isize);
+            for (seg_idx, &tool_idx) in mapped.iter().enumerate() {
+                let seg = seg_idx as isize;
+                show_tool_segment(&control, seg, tool_idx as isize, &self.tokens);
+                let menu = if tool_idx == SELECT_SEGMENT as usize {
+                    select_menu.as_deref()
+                } else if tool_idx == SHAPE_SEGMENT as usize {
+                    shape_menu.as_deref()
+                } else {
+                    None
+                };
+                control.setMenu_forSegment(menu, seg);
+                control.setShowsMenuIndicator_forSegment(menu.is_some(), seg);
+            }
+            if let Some(select_seg) = mapped.iter().position(|&m| m == SELECT_SEGMENT as usize) {
+                let (glyph, name) = self.timeline_tool.borrow().clone();
+                let image = toolbar_symbol(glyph, &name, &self.tokens);
+                control.set_segment_image(select_seg as isize, &image, &name);
+                control.setToolTip_forSegment(
+                    Some(&NSString::from_str(&name)),
+                    select_seg as isize,
+                );
+            }
+            if let Some(shape_seg) = mapped.iter().position(|&m| m == SHAPE_SEGMENT as usize) {
+                let variant = self.shape_variant.borrow().clone();
+                show_shape_at(&control, shape_seg as isize, &variant);
+            }
+            if let Some(tools_item) = self
+                ._toolbar
+                .items()
+                .to_vec()
+                .into_iter()
+                .find(|i| i.itemIdentifier().to_string() == "tools")
+            {
+                self.apply_toolbar_appearance(&tools_item);
+            }
+            control.sizeToFit();
+            let disabled = self.disabled_tools.borrow().clone();
+            self.enable_tools(&disabled);
+            let selected = self.selected_tool.borrow().clone();
+            self.select_tool(&selected);
+        }
+        if !self.control_styles.is_empty() {
+            let registry = self.control_styles.clone();
+            self.apply_control_styles_inner(&registry, true);
+        }
+        self.sync_toolbar_glass_visibility();
+        self.tabs_shown.borrow_mut().1 = -1.0;
+        self.sync_tabs();
+    }
+
+    fn sync_toolbar_centering(&self) {
+        // Centered item identifiers (`Some(vec![])` uncenters all; `None` restores `["tools"]`
+        // when `tools` is visible). Never center hidden items or leave `title` stranded in the
+        // middle with a dead gap on the left when nothing visible precedes it.
+        let hidden_set: std::collections::HashSet<String> = self.control_toolbar_hidden
+            .iter()
+            .map(|id| id.to_ascii_lowercase())
+            .collect();
+        let centered_ids: Vec<Retained<NSString>> = match &self.control_toolbar_centered {
+            Some(ids) => ids
+                .iter()
+                .filter(|id| {
+                    let lower = id.to_ascii_lowercase();
+                    if lower == "settings" || lower == "toolbar.settings" || hidden_set.contains(&lower) {
+                        return false;
+                    }
+                    // A centred title is asked for by name (Resolve and Final Cut
+                    // centre the project's name in an otherwise quiet bar), so it
+                    // centres whatever else is shown.
+                    true
+                })
+                .map(|id| NSString::from_str(id))
+                .collect(),
+            None => toolbar_source::centered(
+                self._target.ivars().toolbar_declaration.borrow().as_deref(),
+                &hidden_set,
+            )
+            .iter()
+            .map(|id| NSString::from_str(id))
+            .collect(),
+        };
+        self._toolbar
+            .setCenteredItemIdentifiers(&objc2_foundation::NSSet::from_retained_slice(
+                &centered_ids,
+            ));
+
+    }
+
+    /// The gear as a plain (glassless) button that opens Settings.
+    fn plain_settings_button(&self) -> Retained<NSButton> {
+        let mtm = self.window.mtm();
+        let button = unsafe {
+            NSButton::buttonWithImage_target_action(
+                &toolbar_symbol("gearshape", "Settings", &self.tokens),
+                Some(&self._target),
+                Some(sel!(act:)),
+                mtm,
+            )
+        };
+        button.setBordered(false);
+        button.setTag(TOOLBAR.iter().position(|n| *n == "settings").unwrap() as isize);
+        button.setToolTip(Some(&NSString::from_str("Settings")));
+        button.setAccessibilityLabel(Some(&NSString::from_str("Settings")));
+        button
+    }
+
+    /// The Settings gear in the title bar's trailing corner while the
+    /// toolbar is hidden (`show`), removed when the toolbar returns.
+    fn sync_settings_accessory(&self, show: bool) {
+        let mut slot = self.settings_accessory.borrow_mut();
+        match (show, slot.as_ref()) {
+            (true, None) => {
+                let mtm = self.window.mtm();
+                let height = f64::from(self.tokens.metrics.control);
+                let button = self.plain_settings_button();
+                button.setAccessibilityIdentifier(Some(&NSString::from_str("shell.titlebar.settings")));
+                let container = NSView::initWithFrame(
+                    NSView::alloc(mtm),
+                    NSRect::new(NSPoint::ZERO, NSSize::new(height + 12., height)),
+                );
+                button.setFrame(NSRect::new(NSPoint::new(4., 0.), NSSize::new(height, height)));
+                container.addSubview(&button);
+                let controller = NSTitlebarAccessoryViewController::new(mtm);
+                controller.setView(&container);
+                controller.setLayoutAttribute(NSLayoutAttribute::Right);
+                self.window.addTitlebarAccessoryViewController(&controller);
+                *slot = Some(controller);
+            }
+            (false, Some(controller)) => {
+                controller.removeFromParentViewController();
+                *slot = None;
+            }
+            _ => {}
+        }
     }
 
     fn apply_toolbar_appearance(&self, item: &NSToolbarItem) {
@@ -3723,25 +7588,82 @@ impl Host {
                 .or(task_image.as_deref())
                 .or(base.image.as_deref()),
         );
-        if let Some((control, _)) = toolbar_groups(&item) {
-            let (_, glyph, name) = TOOLS[0];
-            let fallback = toolbar_symbol(glyph, name, &self.tokens);
-            control.set_segment_image(0, icon.as_deref().unwrap_or(&fallback), name);
+        if target == "tools"
+            && let Some((control, _)) = self.tool_groups()
+            && let Some(select) = tool_segment(&control, SELECT_SEGMENT)
+        {
+            let (glyph, name) = self.timeline_tool.borrow().clone();
+            let fallback = toolbar_symbol(glyph, &name, &self.tokens);
+            control.set_segment_image(select, icon.as_deref().unwrap_or(&fallback), &name);
             control.setAccessibilityLabel(Some(&item.label()));
             control.setToolTip(tip.as_deref());
             control.setLabel_forSegment(
                 title.as_deref().unwrap_or(objc2_foundation::ns_string!("")),
-                0,
+                select,
             );
-            control.setWidth_forSegment(if title.is_some() { 0. } else { TOOL_SEGMENT }, 0);
+            // Select keeps the room its chevron needs, as Shape does.
+            control.setWidth_forSegment(
+                if title.is_some() {
+                    0.
+                } else {
+                    TOOL_SEGMENT + SEGMENT_MENU_INDICATOR
+                },
+                select,
+            );
             control.sizeToFit();
+        }
+        if let Some(flat_btn) = state.flat_items.borrow().get(&target).cloned()
+            && item
+                .view()
+                .is_some_and(|v| std::ptr::eq(&*v, &**flat_btn as &NSView))
+        {
+            let canonical_menu = match target.as_str() {
+                "add" => state.add_menu.borrow().clone(),
+                "tasks" => state.tasks_menu.borrow().clone(),
+                _ => None,
+            };
+            sync_flat_button_from_toolbar_item(
+                &flat_btn,
+                &target,
+                item,
+                Some(base),
+                &self.tokens,
+                &self._target,
+                self.export_activity,
+                task,
+                canonical_menu.as_deref(),
+            );
+            flat_btn.update_metrics();
+            flat_btn.paint_layer();
         }
         if target == "title"
             && let Ok(button) = state.home.ivars().label.clone().downcast::<NSButton>()
         {
-            let fallback = toolbar_symbol("house", "Projects", &self.tokens);
+            // chrome.toolbar.home: the agent's icon, tooltip and command
+            // (an extension mod's icon/tooltip still wins over them).
+            let home_cfg = self.title_override.borrow().home.clone().unwrap_or_default();
+            let fallback = toolbar_symbol(
+                home_cfg.icon.as_deref().unwrap_or("house"),
+                home_cfg.tooltip.as_deref().unwrap_or("Projects"),
+                &self.tokens,
+            );
             button.setImage(Some(icon.as_deref().unwrap_or(&fallback)));
-            button.setToolTip(Some(tip.as_deref().unwrap_or(&base.label)));
+            let home_tip = home_cfg.tooltip.as_deref().map(NSString::from_str);
+            button.setToolTip(Some(
+                tip.as_deref().or(home_tip.as_deref()).unwrap_or(&base.label),
+            ));
+            match home_cfg.command.as_deref() {
+                Some(command) => {
+                    // extToolbarAct: runs the command named by the identifier.
+                    unsafe { button.setAction(Some(sel!(extToolbarAct:))) };
+                    button.setIdentifier(Some(&NSString::from_str(command)));
+                }
+                None => {
+                    unsafe { button.setAction(Some(sel!(act:))) };
+                    button.setIdentifier(None);
+                }
+            }
+            state.home.setHidden(home_cfg.visible == Some(false));
             button.setAccessibilityLabel(Some(&item.label()));
             button.setTitle(title.as_deref().unwrap_or(objc2_foundation::ns_string!("")));
             button.setImagePosition(if title.is_some_and(|title| !title.is_empty()) {
@@ -3783,78 +7705,47 @@ impl Host {
             }
             _ => base.hidden,
         };
-        item.setHidden(hidden || toolbar_hidden(&mods, &target));
+        let style_hidden = {
+            let class = match target.as_str() {
+                "tools" => "segmented",
+                "add" => "menuButton",
+                "title" => "label",
+                _ => "button",
+            };
+            self.control_styles
+                .resolve(&self.tokens, class, "toolbar", &format!("toolbar.{target}"))
+                .hidden
+        };
+        item.setHidden(hidden || style_hidden || toolbar_hidden(&mods, &target));
     }
 
     fn order_extension_toolbar(&self) {
         let toolbar = &self._toolbar;
         let items = toolbar.items();
-        let mut order = toolbar_order(&self._delegate.ivars().mods.borrow());
-        for (anchor, strip, offset) in [
-            ("title", "extToolbarLeading", 1),
-            ("tools", "extToolbarCenter", 0),
-            ("add", "extToolbar", 1),
-            ("settings", "extToolbarTrailing", 0),
-            ("agent", "agentPresence", 0),
-        ] {
-            if items
-                .iter()
-                .any(|item| item.itemIdentifier().to_string() == strip)
-            {
-                let index = order.iter().position(|id| *id == anchor).unwrap() + offset;
-                order.insert(index, strip);
-            }
-        }
-        // Panels is out of the bar on Home: the rest keep their order.
-        order.retain(|id| {
-            matches!(*id, FLEXIBLE | SPACE)
-                || items
-                    .iter()
-                    .any(|item| item.itemIdentifier().to_string() == *id)
-        });
-        let flex = unsafe { NSToolbarFlexibleSpaceItemIdentifier }.to_string();
-        let space = unsafe { NSToolbarSpaceItemIdentifier }.to_string();
-        for (index, name) in order.iter().enumerate() {
-            let name = match *name {
-                FLEXIBLE => &flex,
-                SPACE => &space,
-                other => other,
-            };
-            let current = toolbar.items();
-            if current
-                .iter()
-                .nth(index)
-                .is_some_and(|item| item.itemIdentifier().to_string() == name)
-            {
-                continue;
-            }
-            if let Some(from) = current
-                .iter()
-                .enumerate()
-                .skip(index + 1)
-                .find_map(|(i, item)| (item.itemIdentifier().to_string() == name).then_some(i))
-            {
-                toolbar.removeItemAtIndex(from as isize);
-                toolbar.insertItemWithItemIdentifier_atIndex(
-                    &NSString::from_str(name),
-                    index as isize,
-                );
-            }
-        }
+        let base = self.declared_toolbar_order();
+        let mut present_items: Vec<String> = base.iter()
+            .filter(|id| !matches!(id.as_str(), SPACE | FLEXIBLE))
+            .filter(|id| id.as_str() != "panelLibrary" || (!self.aside()
+                && !toolbar_hidden(&self._delegate.ivars().mods.borrow(), "panelLibrary")
+                && !self.control_styles.resolve(&self.tokens, "button", "toolbar", "toolbar.panelLibrary").hidden))
+            .cloned().collect();
+        present_items.extend(items.iter().map(|item| item.itemIdentifier().to_string())
+            .filter(|id| EXT_TOOLBAR_ZONES.iter().any(|(strip, _)| *strip == id)));
+        let order = resolve_toolbar_order_from_base(
+            &base,
+            self.control_toolbar_order.as_deref(),
+            &self._delegate.ivars().mods.borrow(),
+            &self.control_toolbar_spacers,
+            &present_items,
+        );
+        reconcile_toolbar_order(toolbar, order);
     }
 
     pub fn set_extension_add_items(&mut self, entries: &[ExtensionAddMenuItem]) {
-        let Some(add) = self
-            ._toolbar
-            .items()
-            .iter()
-            .find(|item| item.itemIdentifier().to_string() == "add")
-            .and_then(|item| item.downcast::<objc2_app_kit::NSMenuToolbarItem>().ok())
-        else {
+        let Some(menu) = toolbar_menu_for(&self._delegate, &self._toolbar, "add") else {
             return;
         };
         let mtm = self._target.mtm();
-        let menu = add.menu();
         for item in menu
             .itemArray()
             .iter()
@@ -3891,6 +7782,50 @@ impl Host {
     }
 }
 
+fn reconcile_toolbar_order(toolbar: &NSToolbar, order: Vec<String>) {
+    let flex = unsafe { NSToolbarFlexibleSpaceItemIdentifier }.to_string();
+    let space = unsafe { NSToolbarSpaceItemIdentifier }.to_string();
+    let target_ids: Vec<String> = order
+        .into_iter()
+        .map(|name| match name.as_str() {
+            FLEXIBLE => flex.clone(),
+            SPACE => space.clone(),
+            _ => name,
+        })
+        .collect();
+    for (index, name) in target_ids.iter().enumerate() {
+        let current = toolbar.items();
+        if current
+            .iter()
+            .nth(index)
+            .is_some_and(|item| item.itemIdentifier().to_string() == *name)
+        {
+            continue;
+        }
+        if let Some(from) = current
+            .iter()
+            .enumerate()
+            .skip(index + 1)
+            .find_map(|(i, item)| (item.itemIdentifier().to_string() == *name).then_some(i))
+        {
+            toolbar.removeItemAtIndex(from as isize);
+            toolbar.insertItemWithItemIdentifier_atIndex(
+                &NSString::from_str(name),
+                index as isize,
+            );
+        } else {
+            toolbar.insertItemWithItemIdentifier_atIndex(
+                &NSString::from_str(name),
+                index as isize,
+            );
+        }
+    }
+    while toolbar.items().len() > target_ids.len() {
+        let last = toolbar.items().len() - 1;
+        toolbar.removeItemAtIndex(last as isize);
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExtensionToolbarMod {
     pub target: String,
@@ -3900,6 +7835,8 @@ pub struct ExtensionToolbarMod {
     pub tooltip: Option<String>,
     pub badge: Option<String>,
     pub order: Option<i32>,
+    /// "tools": the tool commands its segments show, in order.
+    pub segments: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3912,12 +7849,17 @@ pub struct ExtensionAddMenuItem {
     pub command: String,
 }
 
+#[derive(Clone)]
 struct ToolbarAppearance {
     label: Retained<NSString>,
     title: Retained<NSString>,
     tooltip: Option<Retained<NSString>>,
     image: Option<Retained<NSImage>>,
     hidden: bool,
+    view: Option<Retained<NSView>>,
+    bordered: bool,
+    style: NSToolbarItemStyle,
+    background_tint_color: Option<Retained<NSColor>>,
 }
 
 impl ToolbarAppearance {
@@ -3928,15 +7870,24 @@ impl ToolbarAppearance {
             tooltip: item.toolTip(),
             image: item.image(),
             hidden: item.isHidden(),
+            view: item.view(),
+            bordered: item.isBordered(),
+            style: item.style(),
+            background_tint_color: item.backgroundTintColor(),
         }
     }
 }
 
+#[cfg(test)]
 fn toolbar_mods(mods: &[ExtensionToolbarMod]) -> Vec<ExtensionToolbarMod> {
+    toolbar_mods_for(mods, &TOOLBAR_ORDER.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>())
+}
+
+fn toolbar_mods_for(mods: &[ExtensionToolbarMod], base: &[String]) -> Vec<ExtensionToolbarMod> {
     let mut merged: Vec<ExtensionToolbarMod> = Vec::new();
     for patch in mods {
         if patch.target.eq_ignore_ascii_case("settings")
-            || !TOOLBAR_ORDER.contains(&patch.target.as_str())
+            || !base.contains(&patch.target)
         {
             continue;
         }
@@ -3947,6 +7898,7 @@ fn toolbar_mods(mods: &[ExtensionToolbarMod]) -> Vec<ExtensionToolbarMod> {
             old.tooltip = patch.tooltip.clone().or(old.tooltip.take());
             old.badge = patch.badge.clone().or(old.badge.take());
             old.order = patch.order.or(old.order);
+            old.segments = patch.segments.clone().or(old.segments.take());
         } else {
             merged.push(patch.clone());
         }
@@ -3969,9 +7921,326 @@ fn toolbar_caption(
     )
 }
 
+/// The `TOOLS` indices the Tools item shows: an extension's `segments`
+/// (unknown and repeated tools dropped), else stock.
+fn tool_segments(mods: &[ExtensionToolbarMod]) -> Vec<isize> {
+    let mut out: Vec<isize> = vec![];
+    let wanted = mods
+        .iter()
+        .find(|patch| patch.target == "tools")
+        .and_then(|patch| patch.segments.as_ref());
+    for command in wanted.into_iter().flatten() {
+        if let Some(i) = TOOLS.iter().position(|(c, ..)| c == command)
+            && !out.contains(&(i as isize))
+        {
+            out.push(i as isize);
+        }
+    }
+    if out.is_empty() {
+        out = (0..STOCK_TOOLS as isize).collect();
+    }
+    out
+}
+
 fn toolbar_hidden(mods: &[ExtensionToolbarMod], target: &str) -> bool {
     mods.iter()
         .any(|patch| patch.target == target && patch.hidden == Some(true))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolbarSpacerKind {
+    Space,
+    FlexibleSpace,
+}
+
+impl ToolbarSpacerKind {
+    fn from_str(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "space" => Some(Self::Space),
+            "flexibleSpace" | "flexible" => Some(Self::FlexibleSpace),
+            _ => None,
+        }
+    }
+
+    fn slot_id(self) -> &'static str {
+        match self {
+            Self::Space => SPACE,
+            Self::FlexibleSpace => FLEXIBLE,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ToolbarSpacer {
+    kind: ToolbarSpacerKind,
+    zone: String,
+    order: i32,
+}
+
+fn parse_control_custom_items(
+    raw: &[serde_json::Value],
+) -> (Vec<ExtensionToolbarItem>, Vec<ToolbarSpacer>) {
+    let mut items = Vec::new();
+    let mut spacers = Vec::new();
+    for (idx, v) in raw.iter().enumerate() {
+        if let Some(s) = v.as_str() {
+            if let Some(kind) = ToolbarSpacerKind::from_str(s) {
+                spacers.push(ToolbarSpacer {
+                    kind,
+                    zone: "after-add".into(),
+                    order: idx as i32,
+                });
+            }
+            continue;
+        }
+        if let Some(kind) = v
+            .get("type")
+            .and_then(|x| x.as_str())
+            .and_then(ToolbarSpacerKind::from_str)
+        {
+            spacers.push(ToolbarSpacer {
+                kind,
+                zone: v
+                    .get("zone")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("after-add")
+                    .to_owned(),
+                order: v
+                    .get("order")
+                    .and_then(|x| x.as_i64())
+                    .unwrap_or(idx as i64) as i32,
+            });
+            continue;
+        }
+        let Some(id) = v.get("id").and_then(|x| x.as_str()) else {
+            continue;
+        };
+        let icon = v.get("icon").and_then(|x| x.as_str()).map(str::to_owned);
+        let label = match v.get("label").and_then(|x| x.as_str()) {
+            Some(l) => l.to_owned(),
+            None if icon.is_some() => String::new(),
+            None => id.to_owned(),
+        };
+        let command = v
+            .get("command")
+            .and_then(|x| x.as_str())
+            .unwrap_or(id)
+            .to_owned();
+        items.push(ExtensionToolbarItem {
+            id: id.to_owned(),
+            label,
+            icon,
+            tooltip: v
+                .get("tooltip")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_owned(),
+            active: v.get("active").and_then(|x| x.as_bool()).unwrap_or(false),
+            badge: v.get("badge").and_then(|x| x.as_str()).map(str::to_owned),
+            command,
+            zone: v
+                .get("zone")
+                .and_then(|x| x.as_str())
+                .unwrap_or("after-add")
+                .to_owned(),
+            order: v.get("order").and_then(|x| x.as_i64()).unwrap_or(0) as i32,
+            variant: v
+                .get("variant")
+                .and_then(|x| x.as_str())
+                .unwrap_or("default")
+                .to_owned(),
+            disabled: v.get("disabled").and_then(|x| x.as_bool()).unwrap_or(false),
+            menu: Vec::new(),
+            group: v.get("group").and_then(|x| x.as_str()).map(str::to_owned),
+            state_key: v.get("stateKey").and_then(|x| x.as_str()).map(str::to_owned),
+        });
+    }
+    (items, spacers)
+}
+
+#[cfg(test)]
+fn resolve_toolbar_order(
+    custom_order: Option<&[String]>,
+    mods: &[ExtensionToolbarMod],
+    spacers: &[ToolbarSpacer],
+    present_items: &[String],
+) -> Vec<String> {
+    resolve_toolbar_order_from_base(&TOOLBAR_ORDER.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
+        custom_order, mods, spacers, present_items)
+}
+
+fn resolve_toolbar_order_from_base(
+    declaration: &[String],
+    custom_order: Option<&[String]>,
+    mods: &[ExtensionToolbarMod],
+    spacers: &[ToolbarSpacer],
+    present_items: &[String],
+) -> Vec<String> {
+    let has_item = |id: &str| present_items.iter().any(|p| p == id);
+    let mut order: Vec<String> = match custom_order {
+        None => {
+            let mut base: Vec<String> = if declaration.iter().map(String::as_str).eq(TOOLBAR_ORDER) {
+                toolbar_order(mods).into_iter().map(str::to_owned).collect()
+            } else {
+                let mut indexed: Vec<_> = declaration.iter().enumerate().filter(|(_, id)| id.as_str() != "settings").collect();
+                indexed.sort_by_key(|(index, id)| mods.iter().find(|patch| patch.target.as_str() == id.as_str())
+                    .and_then(|patch| patch.order).unwrap_or(*index as i32));
+                indexed.into_iter().map(|(_, id)| id.clone()).chain(["settings".to_owned()]).collect()
+            };
+            base.retain(|id| matches!(id.as_str(), FLEXIBLE | SPACE) || has_item(id));
+            base
+        }
+        Some(requested) => {
+            let mut out = Vec::new();
+            for raw in requested {
+                match raw.as_str() {
+                    "space" | SPACE => out.push(SPACE.to_owned()),
+                    "flexibleSpace" | "flexible" | FLEXIBLE => out.push(FLEXIBLE.to_owned()),
+                    id => {
+                        if id.eq_ignore_ascii_case("toolbar.settings") {
+                            continue;
+                        }
+                        let norm = if id.eq_ignore_ascii_case("settings") {
+                            "settings"
+                        } else {
+                            id
+                        };
+                        if has_item(norm) && !out.iter().any(|existing| existing == norm) {
+                            out.push(norm.to_owned());
+                        }
+                    }
+                }
+            }
+            let remaining: Vec<String> = declaration
+                .iter()
+                .filter(|id| !id.starts_with('\0') && id.as_str() != "settings")
+                .filter(|id| has_item(id) && !out.iter().any(|existing| existing == *id))
+                .cloned()
+                .collect();
+            let mut trailing_remaining = Vec::new();
+            for id in remaining {
+                if id == "title" {
+                    // Keep an omitted "title" anchored at the leading edge next to
+                    // the window controls instead of cramming it before "settings".
+                    out.insert(0, id);
+                } else {
+                    trailing_remaining.push(id);
+                }
+            }
+            if let Some(settings_pos) = out.iter().position(|id| id == "settings") {
+                for (offset, id) in trailing_remaining.into_iter().enumerate() {
+                    out.insert(settings_pos + offset, id);
+                }
+            } else {
+                out.extend(trailing_remaining);
+                if has_item("settings") {
+                    out.push("settings".to_owned());
+                }
+            }
+            out
+        }
+    };
+
+    let first_flex = order.iter().position(|id| id == FLEXIBLE);
+    for (anchor, strip, offset) in [
+        ("title", "extToolbarLeading", 1),
+        ("tools", "extToolbarCenter", 0),
+        ("add", "extToolbar", 1),
+        ("settings", "extToolbarTrailing", 0),
+    ] {
+        if has_item(strip) && !order.iter().any(|id| id == strip) {
+            if strip == "extToolbarLeading" {
+                let title_pos = order.iter().position(|id| id == "title");
+                let title_after_flex = title_pos
+                    .zip(first_flex)
+                    .is_some_and(|(tp, fp)| tp > fp);
+                if title_after_flex {
+                    // When title is pushed/centered after a flexible space, keep
+                    // leading extension controls anchored at the leading edge.
+                    order.insert(0, strip.to_owned());
+                } else if let Some(pos) = title_pos {
+                    order.insert(pos + 1, strip.to_owned());
+                } else {
+                    order.insert(0, strip.to_owned());
+                }
+            } else if let Some(pos) = order.iter().position(|id| id == anchor) {
+                order.insert(pos + offset, strip.to_owned());
+            } else if let Some(settings_pos) = order.iter().position(|id| id == "settings") {
+                order.insert(settings_pos, strip.to_owned());
+            } else {
+                order.push(strip.to_owned());
+            }
+        }
+    }
+
+    // Drop leading flexible/fixed spacers that have no visible non-spacer items
+    // before them (e.g. when a mod hides "tools" and "add" that sat before a
+    // flexibleSpace), preventing a giant empty void next to the traffic lights.
+    let mut seen_visible = false;
+    order.retain(|id| {
+        if matches!(id.as_str(), FLEXIBLE | SPACE) {
+            seen_visible
+        } else {
+            if !toolbar_hidden(mods, id) {
+                seen_visible = true;
+            }
+            true
+        }
+    });
+
+    if !spacers.is_empty() {
+        let mut sorted: Vec<&ToolbarSpacer> = spacers.iter().collect();
+        sorted.sort_by_key(|s| s.order);
+        let mut zone_offsets: HashMap<&str, usize> = HashMap::new();
+        for spacer in sorted {
+            let base = match spacer.zone.as_str() {
+                "leading" => order
+                    .iter()
+                    .position(|id| id == "extToolbarLeading")
+                    .or_else(|| order.iter().position(|id| id == "title"))
+                    .map(|p| p + 1)
+                    .unwrap_or(0),
+                "center" => order
+                    .iter()
+                    .position(|id| id == "extToolbarCenter")
+                    .map(|p| p + 1)
+                    .or_else(|| order.iter().position(|id| id == "tools"))
+                    .unwrap_or(0),
+                "after-add" => order
+                    .iter()
+                    .position(|id| id == "extToolbar")
+                    .or_else(|| order.iter().position(|id| id == "add"))
+                    .map(|p| p + 1)
+                    .unwrap_or(order.len()),
+                "trailing" => order
+                    .iter()
+                    .position(|id| id == "extToolbarTrailing")
+                    .map(|p| p + 1)
+                    .or_else(|| order.iter().position(|id| id == "settings"))
+                    .unwrap_or(order.len()),
+                "start" => 0,
+                "end" => order
+                    .iter()
+                    .position(|id| id == "settings")
+                    .unwrap_or(order.len()),
+                other => order
+                    .iter()
+                    .position(|id| id == other)
+                    .map(|p| p + 1)
+                    .unwrap_or(order.len()),
+            };
+            let count = zone_offsets.entry(spacer.zone.as_str()).or_insert(0);
+            let at = (base + *count).min(order.len());
+            order.insert(at, spacer.kind.slot_id().to_owned());
+            *count += 1;
+        }
+    }
+
+    if has_item("settings") && !order.iter().any(|id| id == "settings") {
+        order.push("settings".to_owned());
+    }
+
+    order
 }
 
 fn toolbar_order(mods: &[ExtensionToolbarMod]) -> Vec<&'static str> {
@@ -4018,6 +8287,11 @@ pub struct ExtensionToolbarItem {
     pub variant: String,
     pub disabled: bool,
     pub menu: Vec<ExtensionMenuItem>,
+    /// Items sharing a group draw as one capsule of segments (Final Cut's
+    /// toolbar clusters), in order.
+    pub group: Option<String>,
+    /// `"panels.<id>"`: lit while that panel is in the window.
+    pub state_key: Option<String>,
 }
 
 /// Layer 1: a macOS menu bar item contributed by a v4 extension.
@@ -4208,6 +8482,8 @@ pub struct AgentStatus {
     pub attention: bool,
     pub unread: bool,
     pub failed: bool,
+    /// The run in view's last turn was stopped by the person.
+    pub stopped: bool,
     /// `m:ss` of the run in view, for the tooltip.
     pub elapsed: Option<String>,
     pub background: usize,
@@ -4227,6 +8503,8 @@ impl AgentStatus {
             "Agent needs your answer".into()
         } else if self.failed {
             "Agent run failed".into()
+        } else if self.stopped && !self.working {
+            "Agent run stopped".into()
         } else if self.unread {
             "Agent finished · unread reply".into()
         } else if self.working {
@@ -4436,72 +8714,17 @@ impl Host {
     pub fn agent_effect_frames(&self) -> u64 {
         self.agent_effect_frames.get()
     }
-    fn set_agent_presence(&mut self, status: &AgentStatus) {
-        let was_working = self.agent_status.working;
-        let existing = self
+    fn set_agent_presence(&mut self, _status: &AgentStatus) {
+        if let Some(index) = self
             ._toolbar
             .items()
             .iter()
-            .position(|i| i.itemIdentifier().to_string() == "agentPresence");
-        let feedback = status.undo_feedback;
-        let feedback_changed = feedback != self.agent_status.undo_feedback;
-        if (status.working || feedback.is_some()) && existing.is_none() {
-            let index = self
-                ._toolbar
-                .items()
-                .iter()
-                .position(|i| i.itemIdentifier().to_string() == "agent")
-                .unwrap_or(0);
-            self._toolbar.insertItemWithItemIdentifier_atIndex(
-                &NSString::from_str("agentPresence"),
-                index as isize,
-            );
-        }
-        let document_changed = status.undo_document != self.agent_status.undo_document;
-        if status.working != was_working || feedback_changed || document_changed {
-            self.agent_presence_generation
-                .set(self.agent_presence_generation.get() + 1);
-        }
-        if (status.working || feedback.is_some() || existing.is_some())
-            && let Some(launcher) = agent_launcher_button(&self._toolbar)
+            .position(|i| i.itemIdentifier().to_string() == "agentPresence")
         {
-            launcher.set_presence_visible(true);
+            self._toolbar.removeItemAtIndex(index as isize);
         }
-        if !status.working
-            && feedback != Some(AgentStatus::UNDOING)
-            && (was_working || feedback_changed || document_changed && existing.is_some())
-        {
-            let delay = if feedback.is_some() && !status.undo_available {
-                2.5
-            } else {
-                6.
-            };
-            let toolbar = self._toolbar.clone();
-            let generation = self.agent_presence_generation.clone();
-            let version = generation.get();
-            let step =
-                block2::RcBlock::new(move |_: std::ptr::NonNull<objc2_foundation::NSTimer>| {
-                    if generation.get() != version {
-                        return;
-                    }
-                    if let Some(index) = toolbar
-                        .items()
-                        .iter()
-                        .position(|i| i.itemIdentifier().to_string() == "agentPresence")
-                    {
-                        toolbar.removeItemAtIndex(index as isize);
-                    }
-                    if let Some(launcher) = agent_launcher_button(&toolbar) {
-                        launcher.set_presence_visible(false);
-                    }
-                });
-            let timer = unsafe {
-                objc2_foundation::NSTimer::timerWithTimeInterval_repeats_block(delay, false, &step)
-            };
-            unsafe {
-                objc2_foundation::NSRunLoop::mainRunLoop()
-                    .addTimer_forMode(&timer, objc2_foundation::NSRunLoopCommonModes);
-            }
+        if let Some(launcher) = agent_launcher_button(&self._toolbar) {
+            launcher.set_presence_visible(false);
         }
     }
 
@@ -4693,7 +8916,7 @@ impl Host {
         else {
             return;
         };
-        let Ok(item) = item.clone().downcast::<objc2_app_kit::NSMenuToolbarItem>() else {
+        let Some(menu) = toolbar_menu_for(&self._delegate, &self._toolbar, "tasks") else {
             return;
         };
         let tokens = self.tokens.clone();
@@ -4708,8 +8931,7 @@ impl Host {
         self.shown_task_status = status.clone();
         self.apply_toolbar_appearance(&item);
         // The menu: what runs, the file, then Cancel.
-        let mtm = MainThreadMarker::from(&*item);
-        let menu = item.menu();
+        let mtm = self._target.mtm();
         menu.removeAllItems();
         let line = |text: &str| {
             let row = unsafe {
@@ -4759,7 +8981,16 @@ impl Host {
                         return;
                     }
                     let turn = started.elapsed().as_secs_f64() % 1.;
-                    item.setImage(Some(&task_toolbar_image(&shown, turn, &tokens)));
+                    let img = task_toolbar_image(&shown, turn, &tokens);
+                    if let Some(current) = delegate.ivars().items.borrow().get("tasks").cloned() {
+                        current.setImage(Some(&img));
+                    } else {
+                        item.setImage(Some(&img));
+                    }
+                    if let Some(btn) = delegate.ivars().flat_items.borrow().get("tasks").cloned() {
+                        btn.setImage(Some(&img));
+                        btn.paint_layer();
+                    }
                 });
             let timer = unsafe {
                 objc2_foundation::NSTimer::timerWithTimeInterval_repeats_block(
@@ -4916,6 +9147,9 @@ pub struct Host {
     pub extension_toolbar_context: Cell<bool>,
     pub canvas_focus: Cell<bool>,
     vector_points: Cell<bool>,
+    /// The Select segment's symbol and title for the timeline's edit tool
+    /// (`select_timeline_tool`), kept for when the toolbar is redrawn.
+    timeline_tool: RefCell<(&'static str, String)>,
     pub studio_flying: Rc<Cell<bool>>,
     flowchart: Option<flowchart::Popover>,
     /// The Agent composer's chooser while it is open (PM-727).
@@ -4947,10 +9181,31 @@ pub struct Host {
     receiving_drops: usize,
     task_timer: Option<Retained<objc2_foundation::NSTimer>>,
     _delegate: Retained<ToolbarDelegate>,
+    ext_toolbar_items: Vec<ExtensionToolbarItem>,
+    control_toolbar_items: Vec<ExtensionToolbarItem>,
+    control_toolbar_spacers: Vec<ToolbarSpacer>,
+    ext_toolbar_mods: Vec<ExtensionToolbarMod>,
+    control_toolbar_mods: Vec<ExtensionToolbarMod>,
+    control_toolbar_order: Option<Vec<String>>,
+    control_toolbar_hidden: Vec<String>,
+    hide_extension_items: bool,
+    control_toolbar_centered: Option<Vec<String>>,
+    control_styles: ControlStyleRegistry,
+    /// The registry as the window gave it, before panel state was bound in.
+    unbound_controls: ControlStyleRegistry,
+    /// The panels docked in this window: a mounted control with
+    /// `stateKey: "panels.<id>"` shows lit while its panel is docked.
+    open_panels: std::collections::BTreeSet<String>,
+    selected_tool: RefCell<String>,
+    disabled_tools: RefCell<std::collections::BTreeSet<String>>,
+    shape_variant: RefCell<String>,
     _target: Retained<Target>,
     observer: Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
     registration: Option<gpui_macos::composition::CompositionRegistration>,
     monitor: Option<Retained<AnyObject>>,
+    /// The keyboard and mouse monitor's handler: a key the app sends itself
+    /// (`synthetic_key`) goes through it as AppKit sends the person's.
+    key_monitor: Option<block2::RcBlock<dyn Fn(std::ptr::NonNull<NSEvent>) -> *mut NSEvent>>,
     resolver: Resolver,
     /// Extension rows, kept apart so a new keymap replaces only the base.
     contributed: Vec<crate::keyboard::Binding>,
@@ -4981,7 +9236,11 @@ pub struct Host {
     pub native_panel_fades: Rc<RefCell<Vec<(String, [f64; 2])>>>,
     staged_native_panels: RefCell<Option<NativePanelGeometry>>,
     /// Keeps web panels in sync with resolved appearance and accessibility.
-    pub native_style: Option<Rc<dyn Fn(&Tokens)>>,
+    /// Restyles the window's WebKit pages: the window's tokens and look
+    /// (both appearances come from the look).
+    pub native_style: Option<Rc<dyn Fn(&Tokens, &crate::theme::Look)>>,
+    /// The look the window shows (`Editor::apply_look`).
+    pub look: crate::theme::Look,
     /// Reports whether `native_present` has pending geometry/visibility work.
     pub native_pending: Option<Rc<dyn Fn() -> bool>>,
     /// Runs inside the composition transaction, with the window size.
@@ -5015,6 +9274,12 @@ pub struct Host {
     /// What the strip last drew: its tabs and pages, its room, and which tabs
     /// carried the attention mark (a mark alone redraws it).
     tabs_shown: RefCell<(Vec<Tab>, f64, Vec<isize>)>,
+    /// The Home button, project name and project menu settings
+    /// (`chrome.toolbar` home / projectTitle / projectMenu).
+    title_override: RefCell<crate::control_plane::ToolbarOverride>,
+    /// The Settings gear shown in the title bar while the toolbar is hidden:
+    /// Settings is always reachable at the top right.
+    settings_accessory: RefCell<Option<Retained<NSTitlebarAccessoryViewController>>>,
     /// The window's main-state observations (the strip's quieter look).
     window_observers: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
     /// Home shows over the docks (`set_home`).
@@ -5171,6 +9436,7 @@ impl Host {
             extension_toolbar_context: Cell::new(false),
             canvas_focus: Cell::new(false),
             vector_points: Cell::new(false),
+            timeline_tool: RefCell::new((TOOLS[0].1, TOOLS[0].2.to_owned())),
             studio_flying: Rc::new(Cell::new(false)),
             flowchart: None,
             chooser: None,
@@ -5192,10 +9458,26 @@ impl Host {
             agent_presence_generation: Rc::new(Cell::new(0)),
             agent_effect_frames: Rc::new(Cell::new(0)),
             _delegate: delegate,
+            ext_toolbar_items: Vec::new(),
+            control_toolbar_items: Vec::new(),
+            control_toolbar_spacers: Vec::new(),
+            ext_toolbar_mods: Vec::new(),
+            control_toolbar_mods: Vec::new(),
+            control_toolbar_order: None,
+            control_toolbar_hidden: Vec::new(),
+            hide_extension_items: false,
+            control_toolbar_centered: None,
+            control_styles: ControlStyleRegistry::default(),
+            unbound_controls: ControlStyleRegistry::default(),
+            open_panels: Default::default(),
+            selected_tool: RefCell::new("toolSelect".into()),
+            disabled_tools: RefCell::default(),
+            shape_variant: RefCell::new("rect".into()),
             _target: target,
             observer: None,
             registration: None,
             monitor: None,
+            key_monitor: None,
             resolver: Resolver::with(crate::keymap::current()),
             contributed: vec![],
             recording: false,
@@ -5216,6 +9498,7 @@ impl Host {
             native_panel_fades: Rc::default(),
             staged_native_panels: RefCell::default(),
             native_style: None,
+            look: Default::default(),
             native_pending: None,
             native_present: None,
             native_accessibility: vec![],
@@ -5230,6 +9513,8 @@ impl Host {
             tabs,
             tabs_width,
             tabs_shown: RefCell::default(),
+            title_override: RefCell::default(),
+            settings_accessory: RefCell::new(None),
             window_observers: Vec::new(),
             home: Cell::new(false),
             agent_button_context: Cell::default(),
@@ -5445,12 +9730,10 @@ impl Host {
                             .collect();
                         h.up_early.extend(pending);
                     }
-                    // Escape ends a Select part of the screen before anything
-                    // else hears it (the editor keeps the keyboard meanwhile).
-                    if e.r#type() == NSEventType::KeyDown
-                        && e.keyCode() == 53
-                        && crate::region_pick::cancel()
-                    {
+                    // A window capture in progress hears its own window's
+                    // plain Escape (cancel) and Return (attach) before
+                    // anything else (the editor keeps the keyboard meanwhile).
+                    if crate::region_pick::key(e) {
                         return std::ptr::null_mut();
                     }
                     if e.r#type() == NSEventType::KeyDown {
@@ -5707,9 +9990,10 @@ impl Host {
                     }
                     if chord == "space"
                         && host.borrow().keyboard_navigated.get()
-                        && responder
-                            .as_ref()
-                            .is_some_and(|r| r.isKindOfClass(SegmentedControl::class()))
+                        && responder.as_ref().is_some_and(|r| {
+                            r.isKindOfClass(SegmentedControl::class())
+                                || r.isKindOfClass(PMFlatToolbarButton::class())
+                        })
                     {
                         return event.as_ptr();
                     }
@@ -5768,6 +10052,7 @@ impl Host {
                 &handler,
             )
         };
+        host.borrow_mut().key_monitor = Some(handler.clone());
         let sender = host.borrow().sender.clone();
         let changed = block2::RcBlock::new(
             move |_: std::ptr::NonNull<objc2_foundation::NSNotification>| {
@@ -5892,7 +10177,13 @@ impl Host {
                     if let Some(host) = weak_host.upgrade()
                         && let Ok(h) = host.try_borrow()
                     {
-                        apply_ground(&h.window, &h.backdrop, &h.tokens, fullscreen);
+                        apply_ground_with_controls(
+                            &h.window,
+                            &h.backdrop,
+                            &h.tokens,
+                            fullscreen,
+                            &h.control_styles,
+                        );
                         style_fullscreen_toolbar(&h.window, &h.tabs, &h.tokens, fullscreen);
                     }
                     let _ = sender.try_send(Command {
@@ -6054,6 +10345,153 @@ impl Host {
             .get(index as usize)
             .is_some_and(|v| self.window.makeFirstResponder(Some(v)))
     }
+    /// Smoke-only proof for chrome.toolbar home / projectTitle / settings on
+    /// the real window host (`PM_TITLE_CHROME_CAPTURE=<dir>` also writes PNGs
+    /// of the title bar per stage). Ends back on the default settings.
+    pub fn smoke_title_chrome(&mut self) {
+        use crate::control_plane::ToolbarOverride;
+        let Some(dir) = std::env::var_os("PM_TITLE_CHROME_CAPTURE").map(std::path::PathBuf::from)
+        else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(&dir);
+        self.window.setSubtitle(objc2_foundation::ns_string!("Edited"));
+        *self.tabs_shown.borrow_mut() = Default::default();
+        self.sync_tabs();
+        let capture = |host: &Self, stage: &str| {
+            let Some(root) = host.window.contentView().and_then(|v| unsafe { v.superview() }) else {
+                return;
+            };
+            root.layoutSubtreeIfNeeded();
+            let b = root.bounds();
+            // The title bar strip only.
+            let strip = NSRect::new(
+                NSPoint::new(0., if root.isFlipped() { 0. } else { b.size.height - 60. }),
+                NSSize::new(b.size.width, 60.),
+            );
+            let Some(bitmap) = root.bitmapImageRepForCachingDisplayInRect(strip) else {
+                return;
+            };
+            root.cacheDisplayInRect_toBitmapImageRep(strip, &bitmap);
+            if let Some(png) = unsafe {
+                bitmap.representationUsingType_properties(
+                    NSBitmapImageFileType::PNG,
+                    &objc2_foundation::NSDictionary::new(),
+                )
+            } {
+                let _ = std::fs::write(dir.join(format!("title-{stage}.png")), unsafe {
+                    png.as_bytes_unchecked()
+                });
+            }
+        };
+        let home_button = |host: &Self| {
+            host._delegate
+                .ivars()
+                .home
+                .ivars()
+                .label
+                .clone()
+                .downcast::<NSButton>()
+                .expect("Home is a button")
+        };
+        let settings = |host: &Self| {
+            host._delegate
+                .make_cached(objc2_foundation::ns_string!("settings"))
+                .expect("Settings item")
+        };
+        let base = ToolbarOverride::default();
+        self.apply_toolbar_override(&base);
+        capture(self, "default");
+        assert!(settings(self).isBordered(), "the gear starts in its glass");
+
+        let mut custom = base.clone();
+        custom
+            .apply_patch(&serde_json::json!({
+                "home": {"icon": "star", "tooltip": "Library", "command": "timeline.toggleSnapping"},
+                "projectTitle": {"showSubtitle": false, "showChevron": false},
+                "settings": {"glass": false}
+            }))
+            .unwrap();
+        self.apply_toolbar_override(&custom);
+        let home = home_button(self);
+        assert_eq!(home.toolTip().map(|t| t.to_string()).as_deref(), Some("Library"));
+        assert_eq!(
+            home.identifier().map(|i| i.to_string()).as_deref(),
+            Some("timeline.toggleSnapping"),
+            "Home runs the agent's command"
+        );
+        assert_eq!(home.action(), Some(sel!(extToolbarAct:)));
+        let gear = settings(self);
+        assert!(!gear.isBordered(), "the gear's glass is off");
+        assert!(!gear.isHidden(), "the gear itself stays");
+        assert!(gear.view().is_some(), "the glassless gear is a plain button at the bar's icon size");
+        capture(self, "custom");
+
+        custom.apply_patch(&serde_json::json!({"home": {"visible": false}})).unwrap();
+        self.apply_toolbar_override(&custom);
+        assert!(
+            !self._delegate.ivars().home.isDescendantOf(&self.tabs),
+            "a hidden Home leaves the strip"
+        );
+        capture(self, "no-home");
+
+        custom.apply_patch(&serde_json::json!({"visible": false})).unwrap();
+        self.apply_toolbar_override(&custom);
+        {
+            let accessory = self.settings_accessory.borrow();
+            let controller = accessory.as_ref().expect("the gear moves into the title bar");
+            let view = controller.view();
+            assert!(
+                view.subviews().iter().any(|v| {
+                    let id: Retained<NSString> = unsafe { msg_send![&*v, accessibilityIdentifier] };
+                    id.to_string() == "shell.titlebar.settings"
+                }),
+                "the title-bar gear is a Settings button"
+            );
+        }
+        capture(self, "toolbar-hidden");
+
+        self.apply_toolbar_override(&base);
+        assert!(self.settings_accessory.borrow().is_none(), "the title-bar gear leaves with the toolbar back");
+        assert!(settings(self).isBordered(), "the gear's glass returns");
+        assert!(settings(self).view().is_none(), "the stock gear item again");
+        let home = home_button(self);
+        assert_eq!(home.action(), Some(sel!(act:)));
+        assert!(self._delegate.ivars().home.isDescendantOf(&self.tabs));
+        capture(self, "reset");
+        println!("PASS title chrome: home, project title, settings gear glass and title-bar fallback");
+
+        // Mod Off resets the control registry before the stock toolbar
+        // declaration returns. The omitted items are still cached, so both
+        // the menu item and the agent button must recover their glass.
+        let original = self._target.ivars().toolbar_declaration.borrow().clone();
+        let stock_styles = self.control_styles.clone();
+        let mut flat = stock_styles.clone();
+        flat.apply_preset("after-effects").unwrap();
+        self.apply_control_styles(&flat);
+        let add = |host: &Self| host._toolbar.items().iter()
+            .find(|i| i.itemIdentifier().to_string() == "add").expect("Add item");
+        assert!(!add(self).isBordered(), "preset flattens Add");
+        assert!(!agent_launcher_button(&self._toolbar).unwrap().isBordered(),
+            "preset flattens Agent");
+        self.set_toolbar_declaration(Some(vec![
+            serde_json::json!({"id":"title","kind":"builtin:title"}),
+            serde_json::json!({"id":"tools","kind":"builtin:tools"}),
+            serde_json::json!({"id":"export","kind":"builtin:export"}),
+        ]));
+        assert!(self._toolbar.items().iter().all(|i| i.itemIdentifier().to_string() != "add"));
+        assert!(agent_launcher_item(&self._toolbar).is_none());
+        self.apply_control_styles(&stock_styles);
+        self.set_toolbar_declaration(original);
+        let restored = add(self);
+        assert!(restored.isBordered() && restored.action().is_none()
+            && restored.downcast_ref::<objc2_app_kit::NSMenuToolbarItem>().is_some(),
+            "restored Add must be the stock glass menu, not the cached flat button");
+        assert!(agent_launcher_button(&self._toolbar).unwrap().isBordered(),
+            "restored Agent must wear stock glass");
+        capture(self, "source-reset");
+        println!("PASS toolbar source reset: omitted Add and Agent regain native glass");
+    }
     pub fn smoke_validate(&self) {
         assert!(!self.window.isVisible(), "Smoke window became visible");
         assert!(!self.palette.borrow().window.isVisible());
@@ -6092,21 +10530,53 @@ impl Host {
                 "Missing toolbar item: {id}"
             );
         }
-        let tool_item = self
-            ._toolbar
-            .items()
-            .to_vec()
-            .into_iter()
-            .find(|item| item.itemIdentifier().to_string() == "tools")
-            .expect("Tools");
-        let (normal, vector) = toolbar_groups(&tool_item).expect("both tool groups");
+        let tool_item = self._toolbar.items().to_vec().into_iter()
+            .find(|item| item.itemIdentifier().to_string() == "tools").expect("Tools");
+        let (normal, vector) = self.tool_groups().expect("both tool groups");
+        let shows = |view: &NSView| tool_item.view().is_some_and(|v| std::ptr::eq(&*v, view));
+        assert!(shows(&normal), "the tool segments are the Tools item's own view");
         for (command, index) in [("toolPen", 1), ("toolCut", 3), ("toolEditPoints", 0)] {
             self.select_tool(command);
-            assert!(normal.isHidden() && !vector.isHidden());
+            assert!(shows(&vector));
             assert_eq!(vector_segments(&vector).unwrap().selectedSegment(), index);
         }
         self.select_tool("toolSelect");
-        assert!(!normal.isHidden() && vector.isHidden());
+        assert!(shows(&normal));
+        // The Select segment holds the timeline's tools as Shape holds its
+        // variants: the same chevron and width, its symbol and check follow.
+        assert_eq!(
+            normal.widthForSegment(SELECT_SEGMENT),
+            normal.widthForSegment(SHAPE_SEGMENT)
+        );
+        assert!(normal.showsMenuIndicatorForSegment(SELECT_SEGMENT));
+        for (tool, title) in [
+            ("split", "Select: Blade (C)"),
+            ("roll", "Select: Roll"),
+            ("selection", "Select (V)"),
+        ] {
+            self.select_timeline_tool(tool);
+            let image = normal
+                .imageForSegment(SELECT_SEGMENT)
+                .expect("Select symbol");
+            assert_eq!(
+                image
+                    .accessibilityDescription()
+                    .map(|d| d.to_string())
+                    .as_deref(),
+                Some(title)
+            );
+            let checked: Vec<String> = normal
+                .menuForSegment(SELECT_SEGMENT)
+                .expect("timeline tools menu")
+                .itemArray()
+                .to_vec()
+                .into_iter()
+                .filter(|i| i.state() == NSControlStateValueOn)
+                .filter_map(|i| i.representedObject()?.downcast::<NSString>().ok())
+                .map(|c| c.to_string())
+                .collect();
+            assert_eq!(checked, [format!("timeline.tool:{tool}")], "{tool}");
+        }
         assert_eq!(
             self.layer.pixel_format(),
             metal::MTLPixelFormat::RGBA16Float
@@ -6280,7 +10750,13 @@ impl Host {
             .collect();
         let (mtm, t, target) = (self.window.mtm(), &self.tokens, &self._target);
         let height = t.metrics.control as f64;
-        let home_width = self._delegate.ivars().home.frame().size.width;
+        let title_cfg = self.title_override.borrow().clone();
+        let home_hidden = title_cfg.home.as_ref().and_then(|h| h.visible) == Some(false);
+        let home_width = if home_hidden {
+            -TAB_GAP
+        } else {
+            self._delegate.ivars().home.frame().size.width
+        };
         // The tools stay in the middle of the bar however many projects are
         // open: the tabs have what lies between the strip's leading edge and
         // the tools, less Home and New Project.
@@ -6289,17 +10765,33 @@ impl Host {
             .convertRect_toView(self.tabs.bounds(), None)
             .origin
             .x;
-        let tools = self
+        let tools_item = self
             ._toolbar
             .items()
             .to_vec()
-            .iter()
-            .find(|item| item.itemIdentifier().to_string() == "tools")
-            .and_then(|item| item.view())
-            .map_or(0., |view| view.frame().size.width);
-        let room = (TabLayout::room(self.window.frame().size.width, tools, leading, height)
-            - (home_width - height))
-            .max(0.);
+            .into_iter()
+            .find(|item| item.itemIdentifier().to_string() == "tools");
+        let tools_visible = tools_item.as_ref().is_some_and(|item| !item.isHidden());
+        let tools_centered = self
+            ._toolbar
+            .centeredItemIdentifiers()
+            .containsObject(&NSString::from_str("tools"));
+        let tools = if tools_visible && tools_centered {
+            tools_item
+                .and_then(|item| item.view())
+                .map_or(0., |view| view.frame().size.width)
+        } else {
+            0.
+        };
+        let win_w = self.window.frame().size.width;
+        let room = if tools_visible
+            && tools_centered
+            && leading < win_w / 2. - (tools.max(TAB_TOOLS) / 2. + TAB_CLEAR)
+        {
+            (TabLayout::room(win_w, tools, leading, height) - (home_width - height)).max(0.)
+        } else {
+            (win_w * 0.28).clamp(TAB_MIN, TAB_MAX).floor()
+        };
         // The strip redraws when a page opens, closes or shows as well.
         let mut marked = tabs.clone();
         marked.extend(page_cells.iter().map(|(number, i, title, selected)| Tab {
@@ -6358,7 +10850,9 @@ impl Host {
             view
         };
         // Home, the strip's first cell: a quiet glyph.
-        holder(0., home_width).addSubview(&self._delegate.ivars().home);
+        if !home_hidden {
+            holder(0., home_width).addSubview(&self._delegate.ivars().home);
+        }
         // A title in one size and weight whatever its state, so a tab is as
         // wide showing as not. A label keeps `LABEL_PAD` clear inside each
         // end of its frame.
@@ -6528,6 +11022,10 @@ impl Host {
                 tab.selected,
                 needs_attention(tab.window),
             );
+            let tab_style = resolve_tab_style(t, &self.control_styles);
+            if tab_style.wants_flat_native_replacement() {
+                view.set_control_style(Some(tab_style));
+            }
             view.addSubview(label);
             view.addSubview(&button);
             view.addSubview(&close);
@@ -6589,6 +11087,10 @@ impl Host {
                 selected,
                 false,
             );
+            let tab_style = resolve_tab_style(t, &self.control_styles);
+            if tab_style.wants_flat_native_replacement() {
+                view.set_control_style(Some(tab_style));
+            }
             view.addSubview(&label);
             view.addSubview(&button);
             view.addSubview(&close);
@@ -6719,7 +11221,13 @@ impl Host {
             .collect();
         let (mtm, t, target) = (self.window.mtm(), &self.tokens, &self._target);
         let height = t.metrics.control as f64;
-        let home_width = self._delegate.ivars().home.frame().size.width;
+        let title_cfg = self.title_override.borrow().clone();
+        let home_hidden = title_cfg.home.as_ref().and_then(|h| h.visible) == Some(false);
+        let home_width = if home_hidden {
+            -TAB_GAP
+        } else {
+            self._delegate.ivars().home.frame().size.width
+        };
         // The tools stay in the middle of the bar however many projects are
         // open: the tabs have what lies between the strip's leading edge and
         // the tools, less Home and New Project.
@@ -6728,22 +11236,40 @@ impl Host {
             .convertRect_toView(self.tabs.bounds(), None)
             .origin
             .x;
-        let tools = self
+        let tools_item = self
             ._toolbar
             .items()
             .to_vec()
-            .iter()
-            .find(|item| item.itemIdentifier().to_string() == "tools")
-            .and_then(|item| item.view())
-            .map_or(0., |view| view.frame().size.width);
-        let room = (self.window.frame().size.width / 2.
-            - (tools.max(TAB_TOOLS) / 2. + TAB_CLEAR)
-            - leading.max(TAB_LEADING)
-            - height
-            - home_width
-            - 2. * TAB_GAP)
-            .max(TAB_MIN)
-            .floor();
+            .into_iter()
+            .find(|item| item.itemIdentifier().to_string() == "tools");
+        let tools_visible = tools_item.as_ref().is_some_and(|item| !item.isHidden());
+        let tools_centered = self
+            ._toolbar
+            .centeredItemIdentifiers()
+            .containsObject(&NSString::from_str("tools"));
+        let tools = if tools_visible && tools_centered {
+            tools_item
+                .and_then(|item| item.view())
+                .map_or(0., |view| view.frame().size.width)
+        } else {
+            0.
+        };
+        let win_w = self.window.frame().size.width;
+        let room = if tools_visible
+            && tools_centered
+            && leading < win_w / 2. - (tools.max(TAB_TOOLS) / 2. + TAB_CLEAR)
+        {
+            (win_w / 2.
+                - (tools.max(TAB_TOOLS) / 2. + TAB_CLEAR)
+                - leading.max(TAB_LEADING)
+                - height
+                - home_width
+                - 2. * TAB_GAP)
+                .max(TAB_MIN)
+                .floor()
+        } else {
+            (win_w * 0.28).clamp(TAB_MIN, TAB_MAX).floor()
+        };
         let pages = self.pages.borrow().clone();
         // One project per window, no tabs (owner decision, 2026-11-14): the
         // bar names what the window shows. The project, with its state
@@ -6755,7 +11281,13 @@ impl Host {
             .iter()
             .find(|t| t.window == own)
             .map(|t| t.title.clone());
-        let state = self.window.subtitle().to_string();
+        let project_cfg = title_cfg.project_title.clone().unwrap_or_default();
+        let state = if project_cfg.show_subtitle == Some(false) {
+            String::new()
+        } else {
+            self.window.subtitle().to_string()
+        };
+        let project = project.filter(|_| project_cfg.visible != Some(false));
         let title: Option<(String, String, bool)> = match (page, project) {
             (Some(page), _) => Some((page, String::new(), false)),
             (None, Some(name)) if !self.home.get() => Some((name, state, true)),
@@ -6814,7 +11346,9 @@ impl Host {
             view
         };
         // Home, the strip's first cell: a quiet glyph.
-        holder(0., home_width).addSubview(&self._delegate.ivars().home);
+        if !home_hidden {
+            holder(0., home_width).addSubview(&self._delegate.ivars().home);
+        }
         let mut x = home_width + TAB_GAP;
         if let Some((name, sub, menu)) = title {
             let agent = name.starts_with("● ");
@@ -6846,7 +11380,8 @@ impl Host {
             let sub_size = sub_label
                 .as_ref()
                 .map_or(NSSize::new(0., 0.), |l| l.fittingSize());
-            let chevron_room = if menu { CHEVRON + TAB_DOT_GAP } else { 0. };
+            let show_chevron = menu && project_cfg.show_chevron != Some(false);
+            let chevron_room = if show_chevron { CHEVRON + TAB_DOT_GAP } else { 0. };
             let text = name_size.width.max(sub_size.width) - 2. * LABEL_PAD + dot_room;
             // The name truncates before it would reach the tools.
             let width = (TAB_PAD + text + chevron_room + TAB_PAD)
@@ -6873,6 +11408,32 @@ impl Host {
                 NSView::alloc(mtm),
                 NSRect::new(NSPoint::ZERO, NSSize::new(width, height)),
             );
+            let title_style = resolve_tab_style(t, &self.control_styles);
+            if title_style.wants_flat_native_replacement() {
+                cell.setWantsLayer(true);
+                if let Some(layer) = cell.layer() {
+                    layer.setCornerRadius(f64::from(title_style.radius));
+                    if title_style.material != ControlMaterial::Transparent
+                        && let Some(rgb) = title_style.fill
+                    {
+                        layer.setBackgroundColor(Some(&native_color(rgb).CGColor()));
+                    }
+                    if title_style.border_width > 0.0
+                        && let Some(b) = title_style.border_color
+                    {
+                        layer.setBorderWidth(f64::from(title_style.border_width));
+                        layer.setBorderColor(Some(&native_color(b).CGColor()));
+                    }
+                }
+                if let Some(rgb) = title_style.text_color {
+                    name_label.setTextColor(Some(&native_color(rgb)));
+                }
+                if let Some(label) = &sub_label
+                    && let Some(rgb) = title_style.muted_text_color
+                {
+                    label.setTextColor(Some(&native_color(rgb)));
+                }
+            }
             cell.addSubview(&name_label);
             if agent {
                 let dot = NSImageView::imageViewWithImage(&title_agent_dot(t), mtm);
@@ -6899,16 +11460,18 @@ impl Host {
                 format!("{name}, {sub}")
             };
             if menu {
-                let chevron = NSImageView::imageViewWithImage(
-                    &glyph("chevron.down", "Project Menu", CHEVRON),
-                    mtm,
-                );
-                chevron.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
-                chevron.setFrame(NSRect::new(
-                    NSPoint::new(width - TAB_PAD - CHEVRON, ((height - CHEVRON) / 2.).floor()),
-                    NSSize::new(CHEVRON, CHEVRON),
-                ));
-                cell.addSubview(&chevron);
+                if show_chevron {
+                    let chevron = NSImageView::imageViewWithImage(
+                        &glyph("chevron.down", "Project Menu", CHEVRON),
+                        mtm,
+                    );
+                    chevron.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+                    chevron.setFrame(NSRect::new(
+                        NSPoint::new(width - TAB_PAD - CHEVRON, ((height - CHEVRON) / 2.).floor()),
+                        NSSize::new(CHEVRON, CHEVRON),
+                    ));
+                    cell.addSubview(&chevron);
+                }
                 // The whole name is the button; it draws nothing itself.
                 let button = unsafe {
                     NSButton::buttonWithTitle_target_action(
@@ -6924,7 +11487,8 @@ impl Host {
                 button.setAccessibilityLabel(Some(&NSString::from_str(&spoken)));
                 button
                     .setAccessibilityIdentifier(Some(&NSString::from_str("shell.toolbar.project")));
-                let entries = project_menu_entries(&name, &recent);
+                let entries =
+                    project_menu_entries_with(&name, &recent, title_cfg.project_menu.as_deref());
                 let items = NSMenu::new(mtm);
                 items.setAutoenablesItems(false);
                 items.setAppearance(Some(&self.window.effectiveAppearance()));
@@ -7018,8 +11582,19 @@ impl Host {
             let name = item.itemIdentifier().to_string();
             // The tabs stay, as in v1's title bar on Home.
             if matches!(name.as_str(), "tools" | "add" | "export") {
+                let class = match name.as_str() {
+                    "tools" => "segmented",
+                    "add" => "menuButton",
+                    _ => "button",
+                };
+                let style_hidden = self
+                    .control_styles
+                    .resolve(&self.tokens, class, "toolbar", &format!("toolbar.{name}"))
+                    .hidden;
                 item.setHidden(
-                    aside || toolbar_hidden(&self._delegate.ivars().mods.borrow(), &name),
+                    aside
+                        || style_hidden
+                        || toolbar_hidden(&self._delegate.ivars().mods.borrow(), &name),
                 );
             }
         }
@@ -7034,8 +11609,14 @@ impl Host {
     /// as it left.
     fn sync_panel_library(&self) {
         let toolbar = &self._toolbar;
-        let shown =
-            !self.aside() && !toolbar_hidden(&self._delegate.ivars().mods.borrow(), "panelLibrary");
+        let style_hidden = self
+            .control_styles
+            .resolve(&self.tokens, "button", "toolbar", "toolbar.panelLibrary")
+            .hidden;
+        let shown = self.declared_toolbar_order().iter().any(|id| id == "panelLibrary")
+            && !self.aside()
+            && !style_hidden
+            && !toolbar_hidden(&self._delegate.ivars().mods.borrow(), "panelLibrary");
         let items = toolbar.items();
         let index_of = |name: &str| {
             items
@@ -7045,6 +11626,21 @@ impl Host {
         match (shown, index_of("panelLibrary")) {
             (false, Some(index)) => toolbar.removeItemAtIndex(index as isize),
             (true, None) => {
+                if self.control_styles.is_empty()
+                    && let Some(stock_item) = self
+                        ._delegate
+                        .ivars()
+                        .stock_menu_items
+                        .borrow()
+                        .get("panelLibrary")
+                        .cloned()
+                {
+                    self._delegate
+                        .ivars()
+                        .items
+                        .borrow_mut()
+                        .insert("panelLibrary".into(), stock_item);
+                }
                 let at = index_of("settings").unwrap_or(items.len());
                 toolbar.insertItemWithItemIdentifier_atIndex(
                     objc2_foundation::ns_string!("panelLibrary"),
@@ -7056,7 +11652,29 @@ impl Host {
                     .find(|item| item.itemIdentifier().to_string() == "panelLibrary")
                 {
                     item.setHidden(false);
+                    item.setEnabled(true);
                     self.apply_toolbar_appearance(&item);
+                    if !self.control_styles.is_empty() {
+                        let selected_tool = self.selected_tool.borrow().clone();
+                        let disabled_tools = self.disabled_tools.borrow().clone();
+                        let timeline_tool = self.timeline_tool.borrow().clone();
+                        let shape_variant = self.shape_variant.borrow().clone();
+                        apply_toolbar_controls_on_delegate(
+                            self._target.mtm(),
+                            &self._toolbar,
+                            &self._delegate,
+                            &self._target,
+                            &self.tokens,
+                            &self.control_styles,
+                            self.aside(),
+                            &selected_tool,
+                            &disabled_tools,
+                            &timeline_tool,
+                            &shape_variant,
+                            self.export_activity,
+                            self.shown_task_status.as_ref(),
+                        );
+                    }
                 }
                 self.order_extension_toolbar();
             }
@@ -7090,6 +11708,7 @@ impl Host {
             &self.tokens,
             self.sidebar_width(),
             self.content.bounds().size.height,
+            &self.control_styles,
         );
         self.content.addSubview_positioned_relativeTo(
             &view,
@@ -7370,10 +11989,10 @@ impl Host {
     }
     pub fn update_tokens(&mut self, t: Tokens) {
         if let Some(update) = &self.native_style {
-            update(&t);
+            update(&t, &self.look);
         }
         appearance(&self.window, &t);
-        ground(&self.window, &self.backdrop, &t);
+        ground_with_controls(&self.window, &self.backdrop, &t, &self.control_styles);
         if let Some(layer) = self.viewer.layer() {
             layer.setBackgroundColor(Some(&native_color(t.viewer_surround()).CGColor()));
         }
@@ -7384,9 +12003,11 @@ impl Host {
             popup.borrow_mut().update_tokens(&t, surface);
         }
         self.tokens = t;
-        if let Some(item) = self
-            ._delegate
-            .make_cached(objc2_foundation::ns_string!("export"))
+        if let Some(item) = self._delegate.make_cached(objc2_foundation::ns_string!("export"))
+            && !self
+                .control_styles
+                .resolve(&self.tokens, "button", "toolbar", "toolbar.export")
+                .wants_flat_native_replacement()
         {
             item.setBackgroundTintColor(Some(&native_color(self.tokens.colors.accent)));
         }
@@ -7403,6 +12024,13 @@ impl Host {
             view.removeFromSuperview();
         }
         self.sync_sidebar();
+        if !self.control_styles.is_empty() {
+            let registry = self.control_styles.clone();
+            self.apply_control_styles_inner(&registry, true);
+        }
+        self.sync_toolbar_glass_visibility();
+        self.tabs_shown.borrow_mut().1 = -1.0;
+        self.sync_tabs();
     }
     pub fn replayed(&mut self, token: u64) {
         let effects = self.resolver.replayed(token);
@@ -7718,6 +12346,16 @@ impl Host {
     pub fn viewer_zoom_limit(&self, dimensions: [f64; 2]) -> f64 {
         zoom_limit(dimensions, self.window.backingScaleFactor())
     }
+    /// What a key the app sends itself needs: this window and the shell's
+    /// key monitor (take them, then send with no borrow of the host held).
+    pub fn synthetic_key_target(
+        &self,
+    ) -> (
+        Retained<NSWindow>,
+        Option<block2::RcBlock<dyn Fn(std::ptr::NonNull<NSEvent>) -> *mut NSEvent>>,
+    ) {
+        (self.window.clone(), self.key_monitor.clone())
+    }
     pub fn add_bindings(&mut self, bindings: impl IntoIterator<Item = crate::keyboard::Binding>) {
         self.contributed.extend(bindings);
         self.rebuild_bindings(crate::keymap::current());
@@ -7812,7 +12450,7 @@ impl Host {
         toolbar_top_inset(
             (self.gpui.bounds().size.height - self.window.contentLayoutRect().size.height) as f32,
             self.is_fullscreen(),
-            self.window.toolbar().is_some(),
+            self.window.toolbar().is_some_and(|tb| tb.isVisible()),
             &self.tokens.metrics,
         )
     }
@@ -7949,6 +12587,24 @@ impl Host {
             }
             self.last_geometry = Some(geometry);
         }
+        let native_changed = self.sync_native_panels();
+        let mut order = vec![
+            gpui_macos::composition::AccessibilityItem::RemainingGpui,
+            gpui_macos::composition::AccessibilityItem::Native(self.viewer.clone()),
+        ];
+        order.extend(
+            self.native_accessibility
+                .iter()
+                .cloned()
+                .map(gpui_macos::composition::AccessibilityItem::Native),
+        );
+        gpui_macos::composition::publish_accessibility(&self.gpui, order);
+        (moved || native_changed).into()
+    }
+    /// Commit staged native panel geometry and run `native_present`, even when
+    /// the compositor is not presenting frames (e.g. an occluded window
+    /// answering an agent `capture_panel` or `get_panel_state` call).
+    pub fn sync_native_panels(&mut self) -> bool {
         let panels = self.staged_native_panels.get_mut().take();
         let panels_moved = panels.is_some();
         if let Some(panels) = panels {
@@ -7961,18 +12617,7 @@ impl Host {
             .native_present
             .as_ref()
             .is_some_and(|present| present(bounds.width, bounds.height));
-        let mut order = vec![
-            gpui_macos::composition::AccessibilityItem::RemainingGpui,
-            gpui_macos::composition::AccessibilityItem::Native(self.viewer.clone()),
-        ];
-        order.extend(
-            self.native_accessibility
-                .iter()
-                .cloned()
-                .map(gpui_macos::composition::AccessibilityItem::Native),
-        );
-        gpui_macos::composition::publish_accessibility(&self.gpui, order);
-        (moved || panels_moved || native).into()
+        panels_moved || native
     }
     /// Where the window stands. A tab the group is not showing keeps the
     /// frame it had when it was last shown: its group's frame is the shown
@@ -8095,65 +12740,151 @@ impl Host {
             m.borrow_mut()
                 .insert(self.window.windowNumber(), state.clone())
         });
-        self.enable_tools(&state.disabled);
         *self.menu_state.borrow_mut() = Some(state.clone());
+        self.enable_tools(&state.disabled);
     }
     /// Selects the toolbar tool for a `tool*` command (keyboard/menu/palette).
     /// A tool with no gesture yet dims in the toolbar like its menu row.
     fn enable_tools(&self, disabled: &std::collections::BTreeSet<String>) {
-        for item in self._toolbar.items().to_vec() {
-            if item.itemIdentifier().to_string() == "add"
-                && let Ok(add) = item.clone().downcast::<objc2_app_kit::NSMenuToolbarItem>()
-            {
-                let three_d = !disabled.contains("studio.view");
-                for row in add.menu().itemArray().to_vec() {
-                    if row.tag() == ADD_3D_TAG {
-                        row.setHidden(!three_d);
-                        if !row.isSeparatorItem() {
-                            row.setEnabled(three_d);
-                        }
-                        continue;
+        *self.disabled_tools.borrow_mut() = disabled.clone();
+        toolbar_source::sync(self);
+        if let Some(flat) = self._delegate.ivars().flat_tools.borrow().as_ref() {
+            flat.sync_enabled(disabled);
+        }
+        if let Some(add_menu) = toolbar_menu_for(&self._delegate, &self._toolbar, "add") {
+            let three_d = !disabled.contains("studio.view");
+            for row in add_menu.itemArray().to_vec() {
+                if row.tag() == ADD_3D_TAG {
+                    row.setHidden(!three_d);
+                    if !row.isSeparatorItem() {
+                        row.setEnabled(three_d);
                     }
-                    let command: Option<Retained<NSString>> =
-                        unsafe { row.representedObject().map(|o| Retained::cast_unchecked(o)) };
-                    if let Some(command) = command {
-                        row.setEnabled(!disabled.contains(&command.to_string()));
-                    }
+                    continue;
+                }
+                let command: Option<Retained<NSString>> =
+                    unsafe { row.representedObject().map(|o| Retained::cast_unchecked(o)) };
+                if let Some(command) = command {
+                    row.setEnabled(!disabled.contains(&command.to_string()));
                 }
             }
+        }
+        for item in self._toolbar.items().to_vec() {
             if item.itemIdentifier().to_string() == "tools"
-                && let Some((normal, vector)) = toolbar_groups(&item)
+                && let Some((normal, vector)) = self.tool_groups()
             {
-                let set_enabled = |control: &SegmentedControl, tools: &[(&str, &str, &str)]| {
-                    for (index, (command, _, _)) in tools.iter().enumerate() {
+                let mapped = self._target.ivars().tool_segments.borrow();
+                for (seg_idx, &tool_idx) in mapped.iter().enumerate() {
+                    if let Some((command, _, _)) = TOOLS.get(tool_idx) {
+                        normal.setEnabled_forSegment(!disabled.contains(*command), seg_idx as isize);
+                    }
+                }
+                if let Some(control) = vector_segments(&vector) {
+                    for (index, (command, _, _)) in VECTOR_TOOLS.iter().enumerate() {
                         control.setEnabled_forSegment(!disabled.contains(*command), index as isize);
                     }
-                };
-                set_enabled(&normal, &TOOLS);
-                if let Some(control) = vector_segments(&vector) {
-                    set_enabled(&control, &VECTOR_TOOLS);
                 }
             }
+        }
+        if let Some(flat) = self._delegate.ivars().flat_tools.borrow().as_ref() {
+            flat.sync_enabled(disabled);
         }
     }
     /// Checks the Shape variant in its segment menu and shows its symbol.
     pub fn select_shape(&self, variant: &str) {
-        let Some((_, label, glyph)) = SHAPES.iter().find(|(v, _, _)| *v == variant) else {
+        *self.shape_variant.borrow_mut() = variant.to_owned();
+        if let Some(menu) = self._delegate.ivars().shape_menu.borrow().as_ref() {
+            update_shape_menu(menu, variant);
+        }
+        if let Some((control, _)) = self.tool_groups() {
+            let mapped = self._target.ivars().tool_segments.borrow();
+            if let Some(seg) = mapped.iter().position(|&m| m == SHAPE_SEGMENT as usize) {
+                show_shape_at(&control, seg as isize, variant);
+            }
+        }
+        if let Some(flat) = self._delegate.ivars().flat_tools.borrow().as_ref() {
+            flat.sync_shape_variant(variant);
+        }
+    }
+    /// The Tools item's tool segments and vector group.
+    fn tool_groups(&self) -> Option<(Retained<SegmentedControl>, Retained<NSStackView>)> {
+        self._delegate.ivars().tool_groups.borrow().clone()
+    }
+    /// The Tools item shows `TOOLS[tools]` in that order, the active tool
+    /// still lit and Select and Shape keeping their variant menus.
+    fn set_tool_segments(&self, tools: &[isize]) {
+        let Some((control, _)) = self.tool_groups() else {
             return;
         };
+        *self._target.ivars().tool_segments.borrow_mut() =
+            tools.iter().map(|&t| t as usize).collect();
+        let count = control.segmentCount();
+        if (0..count).map(|i| control.tagForSegment(i)).eq(tools.iter().copied()) {
+            return;
+        }
+        let lit = control.selectedSegment();
+        let lit = (lit >= 0).then(|| control.tagForSegment(lit));
+        control.setSegmentCount(tools.len() as isize);
+        let menus = self._delegate.ivars().variant_menus.borrow();
+        for (segment, &tool) in tools.iter().enumerate() {
+            let segment = segment as isize;
+            show_tool_segment(&control, segment, tool, &self.tokens);
+            match menus.iter().find(|(t, _)| *t == tool) {
+                Some((_, menu)) => control.set_variants(segment, menu),
+                None => {
+                    control.setMenu_forSegment(None, segment);
+                    control.setShowsMenuIndicator_forSegment(false, segment);
+                }
+            }
+        }
+        control.setSelectedSegment(lit.and_then(|t| tool_segment(&control, t)).unwrap_or(-1));
+        control.sizeToFit();
+    }
+    /// Checks the timeline's edit tool (`split`) in the Select segment's
+    /// menu and shows its symbol there. The trim tools other keymaps reach
+    /// (Ripple, Slip, Slide) show the trim glyph with no row checked.
+    pub fn select_timeline_tool(&self, tool: &str) {
+        let command = format!("timeline.tool:{tool}");
+        let (label, glyph) = menu::TIMELINE_TOOLS
+            .iter()
+            .find(|(c, ..)| *c == command)
+            .map_or(("", "timeline.trim"), |(_, label, _, glyph, _)| {
+                (*label, *glyph)
+            });
+        let title = match tool {
+            "selection" => TOOLS[SELECT_SEGMENT as usize].2.to_owned(),
+            "split" => "Select: Blade (C)".to_owned(),
+            _ if label.is_empty() => format!("Select: {}{}", tool[..1].to_uppercase(), &tool[1..]),
+            _ => format!("Select: {label}"),
+        };
+        if let Some(menu) = self._delegate.ivars().select_menu.borrow().as_ref() {
+            for entry in menu.itemArray().to_vec() {
+                let on = entry
+                    .representedObject()
+                    .and_then(|o| o.downcast::<NSString>().ok())
+                    .is_some_and(|c| c.to_string() == command);
+                entry.setState(if on {
+                    NSControlStateValueOn
+                } else {
+                    NSControlStateValueOff
+                });
+            }
+        }
         for item in self._toolbar.items().to_vec() {
             if item.itemIdentifier().to_string() != "tools" {
                 continue;
             }
-            let Some((control, _)) = toolbar_groups(&item) else {
+            let Some((control, _)) = self.tool_groups() else {
                 continue;
             };
-            if let Some(menu) = control.menuForSegment(SHAPE_SEGMENT) {
+            let Some(seg) = tool_segment(&control, SELECT_SEGMENT) else {
+                continue;
+            };
+            if let Some(menu) = control.menuForSegment(seg) {
                 for entry in menu.itemArray().to_vec() {
                     let on = entry
                         .representedObject()
                         .and_then(|o| o.downcast::<NSString>().ok())
-                        .is_some_and(|id| id.to_string() == variant);
+                        .is_some_and(|c| c.to_string() == command);
                     entry.setState(if on {
                         NSControlStateValueOn
                     } else {
@@ -8161,38 +12892,99 @@ impl Host {
                     });
                 }
             }
-            let title = format!("Shape: {label} (Q)");
             let image = toolbar_symbol(glyph, &title, &self.tokens);
-            control.set_segment_image(SHAPE_SEGMENT, &image, &title);
-            control.setToolTip_forSegment(Some(&NSString::from_str(&title)), SHAPE_SEGMENT);
+            control.set_segment_image(seg, &image, &title);
+            control.setToolTip_forSegment(Some(&NSString::from_str(&title)), seg);
+        }
+        if let Some(flat) = self._delegate.ivars().flat_tools.borrow().as_ref() {
+            flat.sync_timeline_tool(glyph, &title);
+        }
+        *self.timeline_tool.borrow_mut() = (glyph, title);
+    }
+    /// Development reviews (`review/toolmenu/<segment>`): opens a tool
+    /// segment's variants menu as a press on its chevron does; it closes by
+    /// itself after `PM_REVIEW_MENU_SECONDS` (3 s).
+    #[cfg(debug_assertions)]
+    pub fn review_tool_menu(&self, segment: isize) {
+        for item in self._toolbar.items().to_vec() {
+            if item.itemIdentifier().to_string() == "tools"
+                && let Some((control, _)) = self.tool_groups()
+            {
+                let index = objc2_foundation::NSNumber::new_isize(segment);
+                let _: () = unsafe {
+                    msg_send![&control, performSelector: sel!(reviewVariants:), withObject: &*index, afterDelay: 0f64]
+                };
+            }
         }
     }
     pub fn select_tool(&self, command: &str) {
-        self.vector_points
-            .set(matches!(command, "toolEditPoints" | "toolBend" | "toolCut"));
+        *self.selected_tool.borrow_mut() = command.to_owned();
+        toolbar_source::sync(self);
+        self.vector_points.set(matches!(command, "toolEditPoints" | "toolBend" | "toolCut"));
         let active = |tools: &[(&str, &str, &str)]| {
             tools
                 .iter()
                 .position(|(c, _, _)| *c == command)
                 .map(|i| i as isize)
         };
+        let mapped = self._target.ivars().tool_segments.borrow().clone();
+        if let Some(flat) = self._delegate.ivars().flat_tools.borrow().as_ref() {
+            flat.sync_selection(command);
+        }
+        let tools_mounted = self.control_styles.components.contains_key("toolbar.tools");
+        let tools_flat = self
+            .control_styles
+            .resolve(&self.tokens, "segmented", "toolbar", "toolbar.tools")
+            .wants_flat_native_replacement();
         for item in self._toolbar.items().to_vec() {
             if item.itemIdentifier().to_string() != "tools" {
                 continue;
             }
-            let Some((normal, vector)) = toolbar_groups(&item) else {
-                continue;
-            };
+            let Some((normal, vector)) = self.tool_groups() else { continue };
             let index = active(&VECTOR_TOOLS);
-            normal.setHidden(index.is_some());
-            vector.setHidden(index.is_none());
-            normal.setSelectedSegment(active(&TOOLS).unwrap_or(-1));
+            normal.setSelectedSegment(
+                active(&TOOLS)
+                    .and_then(|tool| tool_segment(&normal, tool))
+                    .unwrap_or(-1),
+            );
             if let Some(control) = vector_segments(&vector) {
                 control.setSelectedSegment(index.unwrap_or(-1));
             }
-            if let Some(view) = item.view() {
-                view.setFrameSize(view.fittingSize());
+            if tools_mounted {
+                continue;
             }
+            if tools_flat
+                && let Some(flat) = self._delegate.ivars().flat_tools.borrow().as_ref()
+            {
+                let flat_view: &NSView = flat;
+                item.setBordered(false);
+                if !item.view().is_some_and(|view| std::ptr::eq(&*view, flat_view)) {
+                    item.setView(Some(flat_view));
+                }
+                continue;
+            }
+            let shown: &NSView = if index.is_some() { &vector } else { &normal };
+            if !item.view().is_some_and(|view| std::ptr::eq(&*view, shown)) {
+                item.setView(Some(shown));
+            }
+        }
+    }
+
+    /// Updates the Shape tool segment's active variant checkmarks (`rect`, `rounded`,
+    /// `ellipse`, `polygon`, `star`).
+    pub fn set_shape_variant(&self, variant: &str) {
+        *self.shape_variant.borrow_mut() = variant.to_owned();
+        if let Some(menu) = self._delegate.ivars().shape_menu.borrow().as_ref() {
+            update_shape_menu(menu, variant);
+        }
+        if let Some((control, _)) = self.tool_groups() {
+            let mapped = self._target.ivars().tool_segments.borrow();
+            if let Some(seg) = mapped.iter().position(|&m| m == SHAPE_SEGMENT as usize) {
+                show_shape_at(&control, seg as isize, variant);
+            }
+        }
+        if let Some(flat) = self._delegate.ivars().flat_tools.borrow().as_ref() {
+            flat.sync_shape_variant(variant);
         }
     }
     /// Opens the command palette with this window's dynamic rows.
@@ -8781,6 +13573,16 @@ fn chord(e: &NSEvent) -> String {
     s
 }
 
+thread_local! {
+    /// PopupWindow pointers that decline key focus (flyouts) and their weak
+    /// Popup owners. Stored outside objc2 ivars because AppKit invokes
+    /// `canBecomeKeyWindow` and `resignKeyWindow` during
+    /// `super::initWithContentRect:...` and `[super dealloc]` when ivars are
+    /// not yet (or no longer) initialized.
+    static POPUP_NON_KEY: RefCell<std::collections::HashSet<usize>> = RefCell::default();
+    static POPUP_OWNERS: RefCell<HashMap<usize, std::rc::Weak<RefCell<Popup>>>> = RefCell::default();
+}
+
 define_class!(
     #[unsafe(super(NSPanel))]
     #[thread_kind = MainThreadOnly]
@@ -8789,13 +13591,18 @@ define_class!(
     struct PopupWindow;
     impl PopupWindow {
         #[unsafe(method(canBecomeKeyWindow))]
-        fn can_key(&self) -> bool { self.ivars().accepts_keys.get() }
+        fn can_key(&self) -> bool {
+            let ptr = self as *const Self as usize;
+            !POPUP_NON_KEY.with(|set| set.borrow().contains(&ptr))
+        }
         #[unsafe(method(canBecomeMainWindow))]
         fn can_main(&self) -> bool { false }
         #[unsafe(method(resignKeyWindow))]
         fn resign_key(&self) {
             unsafe { let _: () = msg_send![super(self), resignKeyWindow]; }
-            if let Some(popup) = self.ivars().popup.borrow().upgrade()
+            let ptr = self as *const Self as usize;
+            let owner = POPUP_OWNERS.with(|map| map.borrow().get(&ptr).and_then(|w| w.upgrade()));
+            if let Some(popup) = owner
                 && let Ok(mut popup) = popup.try_borrow_mut()
                 && popup.model.grouped && popup.model.open
             {
@@ -8804,9 +13611,41 @@ define_class!(
         }
     }
 );
+impl PopupWindow {
+    fn set_accepts_keys(&self, accepts: bool) {
+        let ptr = self as *const Self as usize;
+        self.ivars().ptr.set(ptr);
+        POPUP_NON_KEY.with(|set| {
+            if accepts {
+                set.borrow_mut().remove(&ptr);
+            } else {
+                set.borrow_mut().insert(ptr);
+            }
+        });
+    }
+    fn set_owner(&self, owner: std::rc::Weak<RefCell<Popup>>) {
+        let ptr = self as *const Self as usize;
+        self.ivars().ptr.set(ptr);
+        POPUP_OWNERS.with(|map| {
+            map.borrow_mut().insert(ptr, owner);
+        });
+    }
+}
 struct PopupWindowState {
-    accepts_keys: Cell<bool>,
-    popup: RefCell<std::rc::Weak<RefCell<Popup>>>,
+    ptr: Cell<usize>,
+}
+impl Drop for PopupWindowState {
+    fn drop(&mut self) {
+        let ptr = self.ptr.get();
+        if ptr != 0 {
+            POPUP_NON_KEY.with(|set| {
+                set.borrow_mut().remove(&ptr);
+            });
+            POPUP_OWNERS.with(|map| {
+                map.borrow_mut().remove(&ptr);
+            });
+        }
+    }
 }
 define_class!(
     #[unsafe(super(NSObject))]
@@ -9457,6 +14296,28 @@ fn popup_content_view(
     opacity: f32,
     pad: f64,
 ) -> (Retained<NSView>, Retained<NSView>, Retained<NSView>) {
+    popup_content_view_with_controls(
+        mtm,
+        size,
+        t,
+        surface,
+        opacity,
+        pad,
+        &ControlStyleRegistry::default(),
+    )
+}
+
+fn popup_content_view_with_controls(
+    mtm: MainThreadMarker,
+    size: NSSize,
+    t: &Tokens,
+    surface: Surface,
+    opacity: f32,
+    pad: f64,
+    controls: &ControlStyleRegistry,
+) -> (Retained<NSView>, Retained<NSView>, Retained<NSView>) {
+    let (class, surface_name, glass_id) = surface_glass_meta(surface);
+    let resolved = controls.resolve(t, class, surface_name, glass_id);
     let root = NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::ZERO, size));
     root.setWantsLayer(true);
     let layer = root.layer().unwrap();
@@ -9476,7 +14337,7 @@ fn popup_content_view(
     let layer = host.layer().unwrap();
     layer.setMasksToBounds(false);
     layer.setShadowColor(Some(&NSColor::blackColor().CGColor()));
-    layer.setShadowOpacity(if pad == 0. {
+    layer.setShadowOpacity(if pad == 0. || (resolved.has_override && resolved.shadow == Some(false)) {
         0.
     } else if t.scheme == Scheme::Dark {
         0.42
@@ -9488,13 +14349,17 @@ fn popup_content_view(
 
     let frame = NSRect::new(NSPoint::ZERO, size);
     let container = NSView::initWithFrame(NSView::alloc(mtm), frame);
-    let radius = f64::from(popup_shape(t, surface).radius);
+    let radius = if resolved.has_override {
+        f64::from(resolved.radius)
+    } else {
+        f64::from(popup_shape(t, surface).radius)
+    };
     popup_shadow_path(&host, size, radius);
     rounded_popup_layer(&container, radius).setBackgroundColor(None);
     container.setAutoresizingMask(sizing);
     host.addSubview(&container);
 
-    let material = popup_material(mtm, frame, t, surface);
+    let material = popup_material_with_controls(mtm, frame, t, surface, controls, glass_id);
     material.setAutoresizingMask(sizing);
     container.addSubview(&material);
     (root, host, contents(&material))
@@ -9511,13 +14376,38 @@ fn popup_material(
     t: &Tokens,
     surface: Surface,
 ) -> Retained<NSView> {
-    let view = material(mtm, frame, t, surface);
-    let radius = popup_shape(t, surface).radius as f64;
+    popup_material_with_controls(
+        mtm,
+        frame,
+        t,
+        surface,
+        &ControlStyleRegistry::default(),
+        "",
+    )
+}
+
+fn popup_material_with_controls(
+    mtm: MainThreadMarker,
+    frame: NSRect,
+    t: &Tokens,
+    surface: Surface,
+    controls: &ControlStyleRegistry,
+    id: &str,
+) -> Retained<NSView> {
+    let (class, surface_name, fallback_id) = surface_glass_meta(surface);
+    let effective_id = if id.is_empty() { fallback_id } else { id };
+    let resolved = controls.resolve(t, class, surface_name, effective_id);
+    let view = material_with_controls(mtm, frame, t, surface, controls, effective_id);
+    let radius = if resolved.has_override {
+        f64::from(resolved.radius)
+    } else {
+        popup_shape(t, surface).radius as f64
+    };
     if let Some(effect) = view.downcast_ref::<NSVisualEffectView>() {
         effect.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
         rounded_popup_layer(effect, radius);
     } else if let Some(solid) = view.downcast_ref::<NSBox>() {
-        if surface == Surface::Palette {
+        if !resolved.has_override && surface == Surface::Palette {
             solid.setCornerRadius(0.);
             solid.setBorderWidth(0.);
         } else {
@@ -9529,10 +14419,15 @@ fn popup_material(
         under.setBoxType(NSBoxType::Custom);
         under.setBorderWidth(0.);
         under.setCornerRadius(0.);
-        under.setFillColor(
-            &native_color(t.colors.floating)
-                .colorWithAlphaComponent(t.translucency.glass_menu as f64),
-        );
+        let under_rgb = resolved
+            .glass_tint
+            .filter(|_| resolved.has_override)
+            .unwrap_or(t.colors.floating);
+        let under_alpha = resolved
+            .glass_opacity
+            .filter(|_| resolved.has_override)
+            .unwrap_or(t.translucency.glass_menu);
+        under.setFillColor(&native_color(under_rgb).colorWithAlphaComponent(f64::from(under_alpha)));
         under.setAutoresizingMask(
             NSAutoresizingMaskOptions::ViewWidthSizable
                 | NSAutoresizingMaskOptions::ViewHeightSizable,
@@ -9693,18 +14588,6 @@ fn review_slow() -> f64 {
             .unwrap_or(1.)
     })
 }
-/// Fades `view` to `alpha` over `seconds`.
-fn fade(view: &NSView, alpha: f64, seconds: f64) {
-    unsafe {
-        let context = objc2::class!(NSAnimationContext);
-        let _: () = msg_send![context, beginGrouping];
-        let current: *mut AnyObject = msg_send![context, currentContext];
-        let _: () = msg_send![current, setDuration: seconds];
-        let proxy: *mut AnyObject = msg_send![view, animator];
-        let _: () = msg_send![proxy, setAlphaValue: alpha];
-        let _: () = msg_send![context, endGrouping];
-    }
-}
 /// The command palette and the menus a button of ours opens: a search field
 /// over quiet rows in sections, on glass. Nothing is lit when it opens; one
 /// highlight follows the pointer and the keyboard directly, and leaves with
@@ -9846,6 +14729,7 @@ pub struct Popup {
     model: Picker,
     sender: async_channel::Sender<Command>,
     tokens: Tokens,
+    controls: ControlStyleRegistry,
     previous: Option<Retained<NSResponder>>,
     /// Tallest the panel may grow (`palette_height` / `field_menu_height`).
     max_height: f32,
@@ -9900,8 +14784,7 @@ impl Popup {
         );
         let window: Retained<PopupWindow> = unsafe {
             msg_send![super(PopupWindow::alloc(mtm).set_ivars(PopupWindowState {
-                accepts_keys: Cell::new(true),
-                popup: RefCell::new(std::rc::Weak::new()),
+                ptr: Cell::new(0),
             })),initWithContentRect:frame,styleMask:NSWindowStyleMask::Borderless,backing:NSBackingStoreType::Buffered,defer:false]
         };
         unsafe {
@@ -9972,6 +14855,7 @@ impl Popup {
             },
             sender,
             tokens: t.clone(),
+            controls: ControlStyleRegistry::default(),
             previous: None,
             max_height: height,
             composer: None,
@@ -10006,7 +14890,7 @@ impl Popup {
                 chrome.clear.setTarget(Some(&target));
             }
             *p.list.ivars().borrow_mut() = Rc::downgrade(&popup);
-            *p.window.ivars().popup.borrow_mut() = Rc::downgrade(&popup);
+            p.window.set_owner(Rc::downgrade(&popup));
         }
         popup.borrow_mut().me = Rc::downgrade(&popup);
         popup.borrow_mut().target = Some(target);
@@ -10024,6 +14908,15 @@ impl Popup {
         );
         self.tokens = t.clone();
         self.surface = surface;
+        match change {
+            TokenChange::Unchanged => {}
+            TokenChange::Later => self.stale = true,
+            TokenChange::Now => self.restyle(),
+        }
+    }
+    fn update_controls(&mut self, controls: &ControlStyleRegistry) {
+        let change = token_change(self.controls == *controls, self.stale, self.model.open);
+        self.controls = controls.clone();
         match change {
             TokenChange::Unchanged => {}
             TokenChange::Later => self.stale = true,
@@ -10122,13 +15015,14 @@ impl Popup {
         appearance(&self.window, t);
         let opacity = if self.model.open { 1. } else { 0. };
         let pad = self.shadow_pad();
-        let (root, shadow_host, body) = popup_content_view(
+        let (root, shadow_host, body) = popup_content_view_with_controls(
             self.window.mtm(),
             self.window.frame().size,
             t,
             surface,
             opacity,
             pad,
+            &self.controls,
         );
         self.search.removeFromSuperview();
         self.scroll.removeFromSuperview();
@@ -10150,9 +15044,19 @@ impl Popup {
             self.chrome = Some(chrome);
             self.color_search_caret();
         }
-        self.glider.setFillColor(&popup_highlight(t));
+        let (class, surface_name, glass_id) = surface_glass_meta(surface);
+        let resolved = self.controls.resolve(t, class, surface_name, glass_id);
+        let glider_fill = resolved
+            .selected_fill
+            .or(resolved.hover_fill)
+            .filter(|_| resolved.has_override)
+            .map(native_color)
+            .unwrap_or_else(|| popup_highlight(t));
+        self.glider.setFillColor(&glider_fill);
         let shape = popup_shape(t, surface);
-        self.glider.setCornerRadius(if surface == Surface::Palette {
+        self.glider.setCornerRadius(if resolved.has_override && resolved.wants_flat_native_replacement() {
+            f64::from(resolved.radius)
+        } else if surface == Surface::Palette {
             f64::from(spotlight::ROW_RADIUS)
         } else {
             t.radius.nested(shape.radius, shape.inset) as f64
@@ -12345,7 +17249,7 @@ impl Popup {
             {
                 let mut popup = flyout.borrow_mut();
                 popup.flyout_parent = Some(self.me.clone());
-                popup.window.ivars().accepts_keys.set(false);
+                popup.window.set_accepts_keys(false);
                 popup.set_searchable(false);
             }
             flyout
@@ -13026,7 +17930,7 @@ pub fn install_menus() {
         let item = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
-                &NSString::from_str(label),
+                &NSString::from_str(&crate::strings::apply(label)),
                 Some(sel!(act:)),
                 &NSString::from_str(&key),
             )
@@ -13038,7 +17942,10 @@ pub fn install_menus() {
     };
     let mut index = 0;
     for (title, items) in menus {
-        let submenu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(title));
+        let submenu = NSMenu::initWithTitle(
+            NSMenu::alloc(mtm),
+            &NSString::from_str(&crate::strings::apply(title)),
+        );
         // These menus dim a row whose command cannot run now (`validateMenuItem`).
         // Every menu validates its rows (`validateMenuItem`): those in
         // `STATEFUL_MENUS` dim a command that cannot run now, and all of
@@ -13064,7 +17971,7 @@ pub fn install_menus() {
             let item = unsafe {
                 NSMenuItem::initWithTitle_action_keyEquivalent(
                     NSMenuItem::alloc(mtm),
-                    &NSString::from_str(&spec.label),
+                    &NSString::from_str(&crate::strings::apply(&spec.label)),
                     Some(selector),
                     &NSString::from_str(&key),
                 )
@@ -13090,7 +17997,15 @@ pub fn install_menus() {
                 "timelineTools" => {
                     let tools = NSMenu::new(mtm);
                     for (i, t) in menu::timeline_tools().iter().enumerate() {
-                        tools.addItem(&row(&t.label, &t.chord, timeline_tools_start + i));
+                        let item = row(&t.label, &t.chord, timeline_tools_start + i);
+                        let tip = menu::TIMELINE_TOOLS
+                            .iter()
+                            .find(|tool| tool.0 == t.command)
+                            .map_or("", |tool| tool.4);
+                        if !tip.is_empty() {
+                            item.setToolTip(Some(&NSString::from_str(tip)));
+                        }
+                        tools.addItem(&item);
                     }
                     delegate(&tools, MenuKind::DisplayOnly);
                     item.setSubmenu(Some(&tools));
@@ -13196,7 +18111,7 @@ pub fn install_menus() {
         let top = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
-                &NSString::from_str(title),
+                &NSString::from_str(&crate::strings::apply(title)),
                 None,
                 &NSString::from_str(""),
             )
@@ -13211,18 +18126,34 @@ pub fn install_menus() {
         }
     }
     app.setMainMenu(Some(&root));
+    // What the app adds to the bar (the viewer's View section) goes back in.
+    MENUS_INSTALLED.with(|hooks| {
+        for hook in hooks.borrow().iter() {
+            hook();
+        }
+    });
+}
+
+thread_local! {
+    static MENUS_INSTALLED: RefCell<Vec<Box<dyn Fn()>>> = const { RefCell::new(Vec::new()) };
+}
+/// Runs `hook` each time the menu bar is built again (a mod's words, a new
+/// keymap), so items the app adds to it come back.
+pub fn on_menus_installed(hook: Box<dyn Fn()>) {
+    MENUS_INSTALLED.with(|hooks| hooks.borrow_mut().push(hook));
 }
 /// App name for unbundled dev runs. A bundle's Info.plist names the app; a bare
 /// binary would otherwise show its executable name — or the launching
 /// process's — in the menu bar. Must run before NSApplication finishes launching.
 pub fn install_identity() {
     use objc2_foundation::{NSBundle, NSProcessInfo};
-    NSProcessInfo::processInfo().setProcessName(&NSString::from_str("Powermove"));
+    let name = crate::menu::app_name();
+    NSProcessInfo::processInfo().setProcessName(&NSString::from_str(name));
     let bundle = NSBundle::mainBundle();
     if let Some(info) = bundle.infoDictionary() {
         let key = NSString::from_str("CFBundleName");
         let named = info.objectForKey(&key).is_some_and(|v| {
-            unsafe { Retained::cast_unchecked::<NSString>(v) }.to_string() == "Powermove"
+            unsafe { Retained::cast_unchecked::<NSString>(v) }.to_string() == name
         });
         // The bundle dictionary is mutable in practice (unbundled executables get
         // a synthesised one); only touch it when it really is.
@@ -13232,7 +18163,7 @@ pub fn install_identity() {
         if !named && mutable {
             unsafe {
                 let _: () =
-                    msg_send![&*info, setObject: &*NSString::from_str("Powermove"), forKey: &*key];
+                    msg_send![&*info, setObject: &*NSString::from_str(name), forKey: &*key];
             }
         }
     }
@@ -13431,7 +18362,13 @@ pub mod viewer_slot {
             objc2_quartz_core::CATransaction::begin();
             objc2_quartz_core::CATransaction::setDisableActions(true);
             let _: () = msg_send![view, setLayer: &*root];
-            let _: () = msg_send![&*root, addSublayer: foreign_types::ForeignTypeRef::as_ptr(content) as *mut AnyObject];
+            // The picture was the slot's layer until now and may carry its
+            // rounded corners (`round`): the root clips the slot from here
+            // on, so the picture keeps every pixel of its own corners.
+            let picture = foreign_types::ForeignTypeRef::as_ptr(content) as *mut AnyObject;
+            let _: () = msg_send![picture, setCornerRadius: 0f64];
+            let _: () = msg_send![picture, setMasksToBounds: false];
+            let _: () = msg_send![&*root, addSublayer: picture];
             objc2_quartz_core::CATransaction::commit();
         }
     }
@@ -14196,4 +19133,158 @@ fn toolbar_mods_restore_original_order_and_keep_settings_visible() {
     assert!(cleared.is_empty());
     assert_eq!(toolbar_order(&cleared), TOOLBAR_ORDER);
     assert!(!toolbar_hidden(&cleared, "panelLibrary"));
+}
+
+#[cfg(test)]
+#[test]
+fn resolve_toolbar_order_supports_spacers_custom_items_and_restores_default() {
+    let default_present: Vec<String> = TOOLBAR_ORDER
+        .iter()
+        .copied()
+        .filter(|id| !id.starts_with('\0'))
+        .map(str::to_owned)
+        .collect();
+
+    // Default unmodified order matches TOOLBAR_ORDER.
+    let unmodified = resolve_toolbar_order(None, &[], &[], &default_present);
+    assert_eq!(
+        unmodified.iter().map(String::as_str).collect::<Vec<_>>(),
+        TOOLBAR_ORDER
+    );
+
+    // Custom order with explicit "space" and "flexibleSpace" entries.
+    let custom = vec![
+        "tools".into(),
+        "space".into(),
+        "add".into(),
+        "flexibleSpace".into(),
+        "title".into(),
+        "settings".into(),
+    ];
+    let resolved = resolve_toolbar_order(Some(&custom), &[], &[], &default_present);
+    assert_eq!(
+        resolved,
+        vec![
+            "tools",
+            SPACE,
+            "add",
+            FLEXIBLE,
+            "title",
+            "tasks",
+            "agent",
+            "export",
+            "panelLibrary",
+            "settings",
+        ]
+    );
+
+    // Custom items parse both buttons and spacer objects/strings.
+    let (buttons, spacers) = parse_control_custom_items(&[
+        serde_json::json!("space"),
+        serde_json::json!({ "type": "flexibleSpace", "zone": "trailing", "order": 1 }),
+        serde_json::json!({ "id": "ext-btn", "label": "Run", "zone": "after-add", "order": 2 }),
+        serde_json::json!({ "id": "icon-only-btn", "icon": "scissors", "zone": "after-add", "order": 3 }),
+        serde_json::json!({ "id": "fallback-btn", "zone": "after-add", "order": 4 }),
+    ]);
+    assert_eq!(buttons.len(), 3);
+    assert_eq!(buttons[0].id, "ext-btn");
+    assert_eq!(buttons[0].label, "Run");
+    assert_eq!(buttons[1].id, "icon-only-btn");
+    assert_eq!(buttons[1].icon.as_deref(), Some("scissors"));
+    assert_eq!(buttons[1].label, "");
+    assert_eq!(buttons[2].id, "fallback-btn");
+    assert_eq!(buttons[2].icon, None);
+    assert_eq!(buttons[2].label, "fallback-btn");
+    assert_eq!(spacers.len(), 2);
+    assert_eq!(spacers[0].kind, ToolbarSpacerKind::Space);
+    assert_eq!(spacers[0].zone, "after-add");
+    assert_eq!(spacers[1].kind, ToolbarSpacerKind::FlexibleSpace);
+    assert_eq!(spacers[1].zone, "trailing");
+
+    let mut with_ext = default_present.clone();
+    with_ext.push("extToolbar".into());
+    let with_spacers = resolve_toolbar_order(None, &[], &spacers, &with_ext);
+    let ext_pos = with_spacers.iter().position(|id| id == "extToolbar").unwrap();
+    assert_eq!(with_spacers[ext_pos + 1], SPACE);
+    let settings_pos = with_spacers.iter().position(|id| id == "settings").unwrap();
+    assert_eq!(with_spacers[settings_pos - 1], FLEXIBLE);
+
+    // Omitting "settings" in a custom order ALWAYS preserves "settings" at the trailing end.
+    let without_settings = vec!["tools".into(), "add".into(), "export".into()];
+    let preserved = resolve_toolbar_order(Some(&without_settings), &[], &[], &default_present);
+    assert_eq!(preserved.last().map(String::as_str), Some("settings"));
+}
+
+#[cfg(test)]
+mod project_menu_tests {
+    use super::*;
+    use crate::control_plane::ProjectMenuOverride;
+    use serde_json::json;
+
+    fn rows(entries: &[MenuEntry]) -> Vec<String> {
+        entries
+            .iter()
+            .map(|e| if e.label.is_empty() { "—".into() } else { format!("{}={}", e.label, e.command) })
+            .collect()
+    }
+
+    #[test]
+    fn the_default_project_menu_is_unchanged() {
+        let recent = vec![
+            ("a".to_owned(), "Alpha".to_owned()),
+            ("b".to_owned(), "Current".to_owned()),
+        ];
+        assert_eq!(
+            rows(&project_menu_entries("Current", &recent)),
+            [
+                "Home=projects", "Open…=open", "New Project=newProject", "New Window=newWindow", "—",
+                "Recent=", "Alpha=openRecentProject:a", "—",
+                "Rename Project…=renameProject", "Show in Finder=revealProject", "—",
+                "Close Project=closeProject",
+            ]
+        );
+        // With no other recent project there is no Recent block and no doubled separator.
+        assert_eq!(
+            rows(&project_menu_entries("Current", &[])),
+            [
+                "Home=projects", "Open…=open", "New Project=newProject", "New Window=newWindow", "—",
+                "Rename Project…=renameProject", "Show in Finder=revealProject", "—",
+                "Close Project=closeProject",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_agent_menu_reorders_adds_and_trims_recent() {
+        let recent: Vec<(String, String)> =
+            (0..8).map(|i| (format!("p{i}"), format!("Project {i}"))).collect();
+        let menu = ProjectMenuOverride {
+            items: Some(vec![
+                json!({"separator": true}),
+                json!({"builtin": "projectSettings"}),
+                json!({"label": "Toggle Snapping", "command": "timeline.toggleSnapping"}),
+                json!({"separator": true}),
+                json!({"separator": true}),
+                json!({"builtin": "recent", "label": "Lately"}),
+                json!({"label": "Sneaky", "command": "settings.open"}),
+                json!({"builtin": "close", "label": "Close"}),
+                json!({"separator": true}),
+            ]),
+            recent: None,
+            recent_count: Some(2),
+        };
+        assert_eq!(
+            rows(&project_menu_entries_with("Nope", &recent, Some(&menu))),
+            [
+                "Project Settings…=projectSettings", "Toggle Snapping=timeline.toggleSnapping", "—",
+                "Lately=", "Project 0=openRecentProject:p0", "Project 1=openRecentProject:p1",
+                "Close=closeProject",
+            ],
+            "no leading/doubled/trailing separators, recent trimmed, protected commands dropped"
+        );
+        let no_recent = ProjectMenuOverride { recent: Some(false), ..Default::default() };
+        assert!(
+            !rows(&project_menu_entries_with("Nope", &recent, Some(&no_recent))).iter().any(|r| r.starts_with("Recent")),
+        );
+    }
 }

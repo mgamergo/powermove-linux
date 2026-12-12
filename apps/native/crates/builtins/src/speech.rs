@@ -14,6 +14,69 @@ static REVISION: AtomicU64 = AtomicU64::new(0);
 // macOS ships the runtime in the app bundle; Linux publishes its discovered
 // capability explicitly at startup so rows never imply transcription exists.
 static RUNTIME_AVAILABLE: AtomicBool = AtomicBool::new(true);
+/// The saved ElevenLabs key, masked (`sk_…a1b2`), as the app last read it.
+static CLOUD_KEY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Powermove's plan as transcription needs it: signed in, and on a paid,
+/// active plan (Aerolite) whose credits Powermove Cloud spends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Plan {
+    pub signed_in: bool,
+    pub aerolite: bool,
+}
+static PLAN: std::sync::Mutex<Plan> = std::sync::Mutex::new(Plan {
+    signed_in: false,
+    aerolite: false,
+});
+/// The quiet note the last cloud transcription left when it fell back to
+/// this Mac (offline, out of credits), until one succeeds in the cloud.
+static NOTE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The app reports the account's plan whenever it changes.
+pub fn set_plan(plan: Plan) {
+    let mut current = PLAN.lock().unwrap_or_else(|e| e.into_inner());
+    if *current != plan {
+        *current = plan;
+        drop(current);
+        changed();
+    }
+}
+pub fn plan() -> Plan {
+    *PLAN.lock().unwrap_or_else(|e| e.into_inner())
+}
+/// The transcription worker reports a fallback (or clears it).
+pub fn set_note(note: Option<String>) {
+    let mut current = NOTE.lock().unwrap_or_else(|e| e.into_inner());
+    if *current != note {
+        *current = note;
+        drop(current);
+        changed();
+    }
+}
+pub fn note_now() -> Option<String> {
+    NOTE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+/// Where transcription runs now: the person's choice, or, unset, Powermove
+/// Cloud on Aerolite and this Mac on Free.
+pub fn effective(source: pm_transcribe::store::Source, plan: Plan) -> pm_transcribe::store::Source {
+    use pm_transcribe::store::Source;
+    match source {
+        Source::Unset if plan.aerolite => Source::Powermove,
+        Source::Unset => Source::Local,
+        other => other,
+    }
+}
+/// Powermove Cloud's one line, as onboarding and Settings word it.
+pub const CLOUD_LINE: &str = "Most accurate. Uses your Aerolite credits.";
+
+/// The app reports whether a cloud key is saved (masked) after reading it.
+pub fn set_cloud_key(masked: Option<String>) {
+    *CLOUD_KEY.lock().unwrap_or_else(|e| e.into_inner()) = masked;
+    changed();
+}
+pub fn cloud_key() -> Option<String> {
+    CLOUD_KEY.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
 
 /// The app's store (profile `models/transcription`), set once at launch.
 pub fn install(store: Store) {
@@ -44,6 +107,19 @@ pub fn runtime_available() -> bool {
     RUNTIME_AVAILABLE.load(Ordering::Acquire)
 }
 
+/// Moves an existing profile to the model that replaces its own, once
+/// where it transcribes is known: the person's Cloud | Local choice, or,
+/// unset, the plan once the account has been read (`plan_known`).
+pub fn migrate(plan_known: bool) {
+    use pm_transcribe::store::Source;
+    let Some(store) = store() else {
+        return;
+    };
+    let source = store.source();
+    if source != Source::Unset || plan_known {
+        store.migrate(runtime_available() && effective(source, plan()) == Source::Local);
+    }
+}
 /// The store's change callback: every Settings host publishes again.
 pub fn changed() {
     REVISION.fetch_add(1, Ordering::AcqRel);
@@ -208,11 +284,26 @@ pub(crate) fn models(status: &Value) -> Vec<Value> {
                     format_bytes(m["size"].as_u64().unwrap_or(0))
                 );
             }
+            let aligner = m["role"] == "aligner";
+            if aligner && state != "downloading" {
+                detail = format!(
+                    "{} · Times every model’s words to the sound",
+                    format_bytes(m["size"].as_u64().unwrap_or(0))
+                );
+            }
+            // The aligner works for every model once it is here: nothing to choose.
             let mut row = json!({"id":m["id"],"name":m["name"],"size":detail,"state":state,
-                "inUse": active.is_some() && m["id"].as_str() == active,
-                "recommended": m["recommended"] == true});
+                "inUse": (active.is_some() && m["id"].as_str() == active) || (aligner && state == "installed"),
+                "recommended": m["recommended"] == true || aligner});
             if let Some(p) = m["progress"].as_f64() {
                 row["progress"] = json!(p);
+            }
+            // Another app has it: Download clones that copy instead.
+            if state == "available"
+                && let Some(app) = m["foundIn"].as_str()
+            {
+                row["foundIn"] = json!(app);
+                row["size"] = json!(format!("{detail} · Already in {app}"));
             }
             if state == "error" {
                 row["error"] = json!(
@@ -227,12 +318,37 @@ pub(crate) fn models(status: &Value) -> Vec<Value> {
     rows.sort_by_key(|(installed, _)| !installed);
     rows.into_iter().map(|(_, r)| r).collect()
 }
+/// The Models group's quiet line while a profile moves to the model that
+/// replaces its own ([`Store::migrate`]) and it is downloading: the model in
+/// use stays until then. Never a prompt.
+pub(crate) fn note(status: &Value) -> Option<String> {
+    let to = status["migratingTo"].as_str()?;
+    let models = status["models"].as_array()?;
+    let name = |id: &str| models.iter().find(|m| m["id"] == id)?["name"].as_str();
+    let target = models.iter().find(|m| m["id"] == to)?;
+    if target["state"] != "downloading" {
+        return None;
+    }
+    let to = target["name"].as_str()?;
+    Some(match status["activeModelId"].as_str().and_then(name) {
+        Some(now) => format!("Switching to {to} once it’s downloaded. {now} transcribes until then."),
+        None => format!("Switching to {to} once it’s downloaded."),
+    })
+}
 /// Spoken Language and Downloaded Models rows (generic Settings rows).
 pub(crate) fn rows(status: &Value) -> Vec<Value> {
+    rows_with_runtime(status, runtime_available())
+}
+
+fn rows_with_runtime(status: &Value, runtime: bool) -> Vec<Value> {
     let models = status["models"].as_array().cloned().unwrap_or_default();
     let active = models
         .iter()
         .find(|m| m["id"].as_str().is_some() && m["id"] == status["activeModelId"]);
+    let cloud = status["cloud"] == true;
+    let plan = plan();
+    let source = effective(source_of(status), plan);
+    let in_cloud = source != pm_transcribe::store::Source::Local;
     let language = status["language"].as_str().unwrap_or("auto");
     let mut codes: Vec<String> = active
         .and_then(|m| m["languageCodes"].as_array())
@@ -262,15 +378,108 @@ pub(crate) fn rows(status: &Value) -> Vec<Value> {
             .into(),
     };
     let storage = status["storageBytes"].as_u64().unwrap_or(0);
-    vec![
+    // With no model (and the cloud off) nothing runs: the row says so and
+    // points at the models.
+    let installed = in_cloud || (runtime && active.is_some());
+    let runtime_missing = "The local transcription runtime is not installed. You can still manage downloaded models.";
+    let on_import = json!({"id":"speech.onImport","section":"transcription","group":"Import",
+    "label":"Transcribe Speech on Import","control":"switch",
+    "value": installed && status["transcribeOnImport"] != false,
+    "disabled": !installed,
+    "detail": if installed {
+        "Clips with speech are transcribed in the background as you import them, so captions and your agent start at once. It waits while you play or export."
+    } else if !runtime {
+        runtime_missing
+    } else {
+        "Download a model below to transcribe clips with speech as you import them."
+    }});
+    // Cloud | Local leads: it decides what the rest of the page is for.
+    source_rows(status, plan)
+        .into_iter()
+        .chain([
+        on_import,
         json!({"id":"speech.language","section":"transcription","group":"Language",
             "label":"Spoken Language","control":"choice","value":language,"options":options,
-            "detail":detail,"disabled":active.is_none() || active.is_some_and(|m| m["languages"] == "en") || !runtime_available()}),
+            "detail":detail,"disabled":!installed || (!in_cloud && active.is_some_and(|m| m["languages"] == "en"))}),
         json!({"id":"speech.storage","section":"transcription","group":"Storage",
             "label":"Downloaded Models","control":"status",
-            "value": if storage > 0 { format!("{} in Powermove’s data folder.", format_bytes(storage)) } else { if cfg!(target_os = "macos") { "No models on this Mac yet." } else { "No models on this computer yet." }.into() },
-            "detail":if runtime_available() { format!("Transcription runs on this {} and your audio is never uploaded.", computer()) } else { "The transcription runtime is not installed, so transcription is unavailable. Downloaded models are kept for when it is installed.".into() }}),
-    ]
+            "value": if storage > 0 { format!("{} in Powermove’s data folder.", format_bytes(storage)) } else { format!("No models on this {} yet.", computer()) },
+            "detail": if cloud {
+                "Your own ElevenLabs key is on: audio goes to ElevenLabs instead of these models.".to_owned()
+            } else if in_cloud {
+                "Cloud is on: audio goes to Powermove Cloud instead of these models.".to_owned()
+            } else if !runtime {
+                runtime_missing.to_owned()
+            } else {
+                format!("Transcription runs on this {} and your audio is never uploaded.", computer())
+            }}),
+        ])
+        .chain(cloud_rows(cloud))
+        .collect()
+}
+/// The source the store has (`status.source`).
+fn source_of(status: &Value) -> pm_transcribe::store::Source {
+    use pm_transcribe::store::Source;
+    match status["source"].as_str() {
+        Some("powermove") => Source::Powermove,
+        Some("local") => Source::Local,
+        Some("elevenlabs-scribe-v3") => Source::Byo,
+        _ if status["cloud"] == true => Source::Byo,
+        _ => Source::Unset,
+    }
+}
+/// Whether the Models list is the one in use (Local): greyed out otherwise.
+pub(crate) fn local_in_use(status: &Value) -> bool {
+    effective(source_of(status), plan()) == pm_transcribe::store::Source::Local
+}
+/// Cloud | Local, then Powermove Cloud's row: Recommended, its line, and
+/// Buy Aerolite on Free (Checkout, as Settings › Account's).
+fn source_rows(status: &Value, plan: Plan) -> Vec<Value> {
+    let segment = source_of(status).segment(plan.aerolite);
+    // A fallback's quiet note stays in view; otherwise the line is for
+    // VoiceOver.
+    let note = note_now();
+    let detail = match (&note, segment) {
+        (Some(note), _) => note.clone(),
+        (None, "cloud") => CLOUD_LINE.to_owned(),
+        (None, _) => format!("Runs on this {}. Your audio is never uploaded.", computer()),
+    };
+    let mut choice = json!({"id":"speech.source","section":"transcription","group":"Source",
+        "label":"Transcribe With","control":"choice","value":segment,
+        "options":[{"v":"cloud","label":"Cloud"},{"v":"local","label":"Local"}],"detail":detail});
+    if note.is_some() {
+        choice["reading"] = json!(true);
+    }
+    let name = format!("{} · Recommended", pm_transcribe::cloud::POWERMOVE_NAME);
+    let offer = if plan.aerolite {
+        json!({"id":"speech.powermove","section":"transcription","group":"Source",
+            "label":name,"control":"status","value":"Included with Aerolite","detail":CLOUD_LINE,"reading":true})
+    } else {
+        json!({"id":"speech.powermove","section":"transcription","group":"Source",
+            "label":name,"control":"action","action":"speech.buy","actionLabel":"Buy Aerolite",
+            "detail":CLOUD_LINE,"reading":true})
+    };
+    vec![choice, offer]
+}
+/// Advanced: the person's own ElevenLabs key, and the switch that uses it
+/// (off until turned on, and only with a key).
+fn cloud_rows(on: bool) -> Vec<Value> {
+    let key = cloud_key();
+    let switch = json!({"id":"speech.cloud","section":"transcription","group":"Advanced",
+        "label":"Use Your Own ElevenLabs Key","control":"switch","value": on && key.is_some(),
+        "disabled": key.is_none() && !on,
+        "detail": format!("Sends the audio of every transcription, including clips transcribed on import, to {} with your key instead of Powermove Cloud. It keeps every um and restart.", pm_transcribe::cloud::SCRIBE_NAME)});
+    let key_row = match key {
+        Some(masked) => json!({"id":"speech.cloudKey","section":"transcription","group":"Advanced",
+            "label":"ElevenLabs API Key","control":"action","action":"speech.cloud.key.remove",
+            "actionLabel":"Remove","target":masked,
+            "detail":format!("{masked} · Saved securely. Billed to your ElevenLabs account.")}),
+        None => json!({"id":"speech.cloudKey","section":"transcription","group":"Advanced",
+            "label":"ElevenLabs API Key","control":"action","action":"speech.cloud.key",
+            "actionLabel":"Add Key…",
+            "detail":"Not added. Cloud transcription uses your own ElevenLabs account."}),
+    };
+    vec![switch, key_row]
 }
 /// The store's status, or `None` before the app installs it.
 pub(crate) fn status() -> Option<Value> {
@@ -295,6 +504,15 @@ mod tests {
         assert_eq!(rows[1]["size"], "109 MB of 218 MB");
         assert_eq!(rows[1]["progress"], 0.5);
         assert_eq!(rows[2]["error"], "Network down");
+        // A model another app has says so, and only while it is available.
+        let found = json!({"models":[
+            {"id":"d","name":"D","size":731_000_000u64,"languages":"en","state":"absent","foundIn":"Handy","wordTimestamps":true},
+            {"id":"e","name":"E","size":731_000_000u64,"languages":"en","state":"error","error":"x","foundIn":"Hex","wordTimestamps":true}
+        ]});
+        let found = models(&found);
+        assert_eq!(found[0]["foundIn"], "Handy");
+        assert_eq!(found[0]["size"], "731 MB · English only · Already in Handy");
+        assert!(found[1]["foundIn"].is_null());
         assert_eq!(
             facts(&status["models"][2]),
             "1.8 GB · Many languages · Text only, no timings"
@@ -303,11 +521,120 @@ mod tests {
             "wordTimestamps":false,"timing":"segment"});
         assert_eq!(facts(&phrases), "831 MB · 2 languages · Phrase timings");
         let settings = rows_of(&status);
-        assert_eq!(settings[0]["disabled"], true);
-        assert_eq!(settings[1]["value"], "731 MB in Powermove’s data folder.");
+        // Transcribe Speech on Import: on by default once a model is in use.
+        assert_eq!(settings[0]["id"], "speech.onImport");
+        assert_eq!(settings[0]["control"], "switch");
+        assert_eq!(settings[0]["value"], true);
+        assert_eq!(settings[0]["disabled"], false);
+        assert_eq!(settings[1]["disabled"], true);
+        assert_eq!(settings[2]["value"], "731 MB in Powermove’s data folder.");
+        let mut off = status.clone();
+        off["transcribeOnImport"] = json!(false);
+        assert_eq!(rows_of(&off)[0]["value"], false);
+        // With no model nothing runs, and the row says so.
+        let none = json!({"activeModelId":null,"language":"auto","models":[]});
+        let row = &rows_of(&none)[0];
+        assert_eq!(
+            (row["value"].clone(), row["disabled"].clone()),
+            (json!(false), json!(true))
+        );
+        assert!(
+            row["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("Download a model")
+        );
     }
+    /// The page's rows after Cloud | Local and Powermove Cloud's.
     fn rows_of(status: &Value) -> Vec<Value> {
-        rows(status)
+        let rows = rows(status);
+        assert_eq!((rows[0]["id"].as_str(), rows[1]["id"].as_str()), (Some("speech.source"), Some("speech.powermove")));
+        rows[2..].to_vec()
+    }
+    #[test]
+    fn the_aligner_row_has_nothing_to_choose_and_the_cloud_is_off_and_labelled() {
+        let status = json!({"activeModelId":"a","language":"auto","storageBytes":1u64,"cloud":false,"models":[
+            {"id":"a","name":"A","size":731_000_000u64,"languages":"en","languageCodes":["en"],"wordTimestamps":true,"state":"ready"},
+            {"id":"w","name":"Word Timing Aligner","size":377_607_901u64,"languages":"en","wordTimestamps":true,"state":"ready","role":"aligner"}
+        ]});
+        let rows = models(&status);
+        let aligner = rows.iter().find(|r| r["id"] == "w").unwrap();
+        assert_eq!(aligner["inUse"], true, "no Use button: it serves every model");
+        assert_eq!(aligner["size"], "378 MB · Times every model’s words to the sound");
+        set_cloud_key(None);
+        let settings = rows_of(&status);
+        let cloud = settings.iter().find(|r| r["id"] == "speech.cloud").unwrap();
+        assert_eq!((cloud["value"].clone(), cloud["disabled"].clone()), (json!(false), json!(true)));
+        assert!(cloud["detail"].as_str().unwrap().contains("Sends the audio"));
+        let key = settings.iter().find(|r| r["id"] == "speech.cloudKey").unwrap();
+        assert_eq!(key["action"], "speech.cloud.key");
+        set_cloud_key(Some("sk_…a1b2".into()));
+        let mut on = status.clone();
+        on["cloud"] = json!(true);
+        let settings = rows_of(&on);
+        let cloud = settings.iter().find(|r| r["id"] == "speech.cloud").unwrap();
+        assert_eq!(cloud["value"], true);
+        let storage = settings.iter().find(|r| r["id"] == "speech.storage").unwrap();
+        assert!(storage["detail"].as_str().unwrap().contains("audio goes to ElevenLabs"));
+        let key = settings.iter().find(|r| r["id"] == "speech.cloudKey").unwrap();
+        assert_eq!(key["action"], "speech.cloud.key.remove");
+        set_cloud_key(None);
+    }
+    /// The quiet line names the model a migration is downloading and the
+    /// one in use until it lands; nothing otherwise.
+    #[test]
+    fn a_migration_is_named_only_while_it_downloads() {
+        let models = |state: &str| json!([
+            {"id":"cohere-transcribe-2.0-nano","name":"Cohere Transcribe 2 Nano","state":state},
+            {"id":"parakeet-ultra","name":"Parakeet Ultra","state":"ready"}
+        ]);
+        let status = |state: &str, active: Value, to: Value| {
+            json!({"activeModelId":active,"migratingTo":to,"models":models(state)})
+        };
+        let nano = json!("cohere-transcribe-2.0-nano");
+        assert_eq!(
+            note(&status("downloading", json!("parakeet-ultra"), nano.clone())).as_deref(),
+            Some("Switching to Cohere Transcribe 2 Nano once it’s downloaded. Parakeet Ultra transcribes until then.")
+        );
+        assert_eq!(
+            note(&status("downloading", Value::Null, nano.clone())).as_deref(),
+            Some("Switching to Cohere Transcribe 2 Nano once it’s downloaded.")
+        );
+        for state in ["absent", "error", "ready"] {
+            assert_eq!(note(&status(state, json!("parakeet-ultra"), nano.clone())), None);
+        }
+        assert_eq!(note(&status("downloading", json!("parakeet-ultra"), Value::Null)), None);
+    }
+    /// Cloud | Local follows the plan until the person picks; Powermove
+    /// Cloud's row offers Buy Aerolite on Free and says it is included on
+    /// Aerolite.
+    #[test]
+    fn cloud_or_local_follows_the_plan_until_picked() {
+        use pm_transcribe::store::Source;
+        let free = Plan { signed_in: true, aerolite: false };
+        let aerolite = Plan { signed_in: true, aerolite: true };
+        assert_eq!(effective(Source::Unset, free), Source::Local);
+        assert_eq!(effective(Source::Unset, aerolite), Source::Powermove);
+        assert_eq!(effective(Source::Local, aerolite), Source::Local);
+        assert_eq!(effective(Source::Powermove, free), Source::Powermove);
+        assert_eq!(effective(Source::Byo, free), Source::Byo);
+        let unset = json!({"source":null});
+        let rows = source_rows(&unset, free);
+        assert_eq!(rows[0]["id"], "speech.source");
+        assert_eq!(rows[0]["value"], "local");
+        assert_eq!(rows[0]["options"], json!([{"v":"cloud","label":"Cloud"},{"v":"local","label":"Local"}]));
+        assert_eq!(rows[1]["label"], "Powermove Cloud · Recommended");
+        assert_eq!(rows[1]["detail"], CLOUD_LINE);
+        assert_eq!((rows[1]["action"].clone(), rows[1]["actionLabel"].clone()), (json!("speech.buy"), json!("Buy Aerolite")));
+        let rows = source_rows(&unset, aerolite);
+        assert_eq!(rows[0]["value"], "cloud");
+        assert_eq!(rows[0]["detail"], CLOUD_LINE);
+        assert_eq!((rows[1]["control"].clone(), rows[1]["value"].clone()), (json!("status"), json!("Included with Aerolite")));
+        let local = json!({"source":"local"});
+        assert_eq!(source_rows(&local, aerolite)[0]["value"], "local");
+        // The person's own key counts as Cloud.
+        assert_eq!(source_rows(&json!({"source":"elevenlabs-scribe-v3","cloud":true}), free)[0]["value"], "cloud");
+        assert_eq!(source_of(&json!({"source":"powermove"})), Source::Powermove);
     }
     #[test]
     fn languages_read_by_name() {
@@ -320,19 +647,17 @@ mod tests {
         let status = json!({"activeModelId":"a","language":"auto","storageBytes":1u64,"models":[
             {"id":"a","name":"A","size":1u64,"languages":"en","languageCodes":["en"],"wordTimestamps":true,"state":"ready","detectsLanguage":true}
         ]});
-        set_runtime_available(false);
-        let settings = rows_of(&status);
-        assert_eq!(settings[0]["disabled"], true);
-        assert!(
-            settings[1]["detail"]
-                .as_str()
-                .unwrap()
-                .contains("transcription runtime is not installed"),
-            "{}",
-            settings[1]["detail"]
-        );
-        let models = models(&status);
-        assert_eq!(models[0]["state"], "installed");
-        set_runtime_available(true);
+        let settings = rows_with_runtime(&status, false);
+        let row = |id| settings.iter().find(|r| r["id"] == id).unwrap();
+        assert_eq!(row("speech.onImport")["disabled"], true);
+        assert_eq!(row("speech.language")["disabled"], true);
+        assert!(row("speech.storage")["detail"]
+            .as_str()
+            .unwrap()
+            .contains("transcription runtime is not installed"));
+        assert_eq!(models(&status)[0]["state"], "installed");
+        let cloud = rows_with_runtime(&json!({"source":"powermove"}), false);
+        let import = cloud.iter().find(|r| r["id"] == "speech.onImport").unwrap();
+        assert_eq!(import["disabled"], false);
     }
 }

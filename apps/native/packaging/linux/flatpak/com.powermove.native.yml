@@ -114,6 +114,17 @@ modules:
         url: https://github.com/AcademySoftwareFoundation/openexr/releases/download/v3.5.5/openexr-3.5.5.tar.gz
         sha256: 66699e84a31fb787461f0fdbeff7507479ae4096119d3a12670f9baedb8288eb
 
+  - name: transcribe-cpp
+    buildsystem: simple
+    build-commands:
+      - install -Dm644 -t /app/lib/powermove/transcribe *.so contract.json
+      - install -Dm644 -t /app/lib/powermove/transcribe/licenses licenses/*
+    sources:
+      - type: archive
+        url: https://registry.npmjs.org/@transcribe-cpp/linux-x64-cpu-vulkan/-/linux-x64-cpu-vulkan-0.6.0.tgz
+        sha256: 2dccc0b66ebd438f0972bdd3f1af0208b51261cb2cda96fa268a8334e0d42da2
+        strip-components: 1
+
   - name: powermove
     buildsystem: simple
     build-options:

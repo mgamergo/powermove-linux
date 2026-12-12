@@ -3,7 +3,8 @@ use pm_engine_service::{
     OverlayGeometry, OverlayLine,
     runtime::{ViewerFrame, ViewerFrameSink, ViewerSurfaceHandle, ViewerTexture},
 };
-use std::{cell::Cell, rc::Rc, sync::{Arc, Mutex}};
+use std::sync::{Arc, Mutex};
+
 /// The Linux viewer's app-owned presentation surface. The runtime receives
 /// only the thread-safe sink handle; output policy, static overlays and the
 /// latest presented frame's metadata stay behind the surface contract.
@@ -19,7 +20,6 @@ struct LinuxSurfaceState {
     engine_overlay: Option<(Vec<OverlayLine>, OverlayGeometry)>,
     presented: Option<Presented>,
     open: bool,
-    visible: bool,
     requested_size: Option<[u32; 2]>,
     invalidated: bool,
     invalidation_epoch: u64,
@@ -34,7 +34,6 @@ impl Default for LinuxSurfaceState {
             engine_overlay: None,
             presented: None,
             open: true,
-            visible: true,
             requested_size: None,
             invalidated: true,
             invalidation_epoch: 1,
@@ -60,7 +59,7 @@ pub(crate) struct PresentedFrame {
 impl ViewerFrameSink for LinuxViewerSurface {
     fn enqueue_present(&self, frame: ViewerFrame) {
         let mut state = self.state.lock().unwrap();
-        if !state.open || !state.visible {
+        if !state.open {
             return;
         }
         state.presented = Some(Presented {
@@ -120,30 +119,12 @@ impl LinuxViewerSurface {
         Ok(true)
     }
 
-    pub(crate) fn set_static_overlay(&self, safe: bool, guides: bool) {
-        self.state.lock().unwrap().static_lines = crate::viewer_model::overlay_lines(safe, guides);
+    pub(crate) fn set_static_overlay(&self, safe: bool, guides: bool, look: &pm_design::look::materials::Guides) {
+        self.state.lock().unwrap().static_lines = crate::viewer_model::overlay_lines(safe, guides, look);
     }
 
     pub(crate) fn static_lines(&self) -> Vec<OverlayLine> {
         self.state.lock().unwrap().static_lines.clone()
-    }
-
-    /// The texture and metadata the surface most recently accepted for this
-    /// exact frame. Presentation reads the surface rather than trusting the
-    /// compatibility draw return, so the engine-facing sink is a real path.
-    pub(crate) fn presented_texture<T: std::any::Any + Send + Sync>(
-        &self,
-        time: pm_protocol::common::Ticks,
-        size: (u32, u32),
-    ) -> Option<(Arc<T>, PresentedFrame)> {
-        let presented = self.state.lock().unwrap().presented.clone()?;
-        if presented.frame.time != time || presented.frame.size != size {
-            return None;
-        }
-        presented
-            .texture
-            .get::<T>()
-            .map(|texture| (texture, presented.frame))
     }
 
     /// Latest accepted texture, regardless of the compatibility draw return's
@@ -157,10 +138,6 @@ impl LinuxViewerSurface {
             .texture
             .get::<T>()
             .map(|texture| (texture, presented.frame))
-    }
-
-    pub(crate) fn set_visible(&self, visible: bool) {
-        self.state.lock().unwrap().visible = visible;
     }
 
     pub(crate) fn close_surface(&self) {
@@ -269,50 +246,6 @@ impl pm_engine_service::runtime::ViewerSurface for ViewerSurfaceFanout {
     }
 }
 
-/// Paint-tick visibility reducer. GPUI exposes reliable frame callbacks but
-/// not a cross-backend minimized/occluded bit, so visibility is inferred from
-/// whether a surface keeps painting while playback advances. Hidden windows
-/// therefore stop requesting frames; the first paint after becoming visible
-/// resumes them without any platform event.
-pub(super) const VIEWER_HIDE_AFTER_TICKS: u64 = 24;
-
-#[derive(Default)]
-pub(super) struct ViewerVisibility {
-    tick: u64,
-    main_paint: Cell<u64>,
-    popout_paint: Cell<u64>,
-}
-
-impl ViewerVisibility {
-    pub(super) fn playback_tick(&mut self) {
-        self.tick = self.tick.saturating_add(1);
-    }
-
-    pub(super) fn note_main_paint(&self) {
-        self.main_paint.set(self.tick);
-    }
-
-    pub(super) fn note_popout_paint(&self) {
-        self.popout_paint.set(self.tick);
-    }
-
-    fn visible_since(&self, paint: u64) -> bool {
-        self.tick.saturating_sub(paint) < VIEWER_HIDE_AFTER_TICKS
-    }
-
-    pub(super) fn main_visible(&self) -> bool {
-        self.visible_since(self.main_paint.get())
-    }
-
-    pub(super) fn popout_visible(&self, open: bool) -> bool {
-        open && self.visible_since(self.popout_paint.get())
-    }
-
-    pub(super) fn requests_frames(&self, popout_open: bool) -> bool {
-        self.main_visible() || self.popout_visible(popout_open)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     /// The app-owned surface is the only object the runtime sees: it accepts
@@ -320,9 +253,7 @@ mod tests {
     /// sink contract while keeping output policy in the shell.
     #[test]
     fn linux_viewer_surface_accepts_frames_and_overlay_through_the_sink_contract() {
-        use pm_engine_service::runtime::{
-            ViewerFrame, ViewerFrameSink, ViewerSurface, ViewerTexture,
-        };
+        use pm_engine_service::runtime::{ViewerFrame, ViewerSurface, ViewerTexture};
         let surface = super::LinuxViewerSurface::default();
         let handle = surface.engine_handle();
         let line = pm_engine_service::OverlayLine {
@@ -355,16 +286,10 @@ mod tests {
             })
         );
         let (texture, presented) = surface
-            .presented_texture::<u32>(pm_protocol::common::Ticks::new(30).unwrap(), (16, 9))
+            .latest_texture::<u32>()
             .expect("the surface kept the frame's opaque texture");
         assert_eq!(*texture, 7);
         assert_eq!(presented.size, (16, 9));
-        assert!(
-            surface
-                .presented_texture::<u32>(pm_protocol::common::Ticks::ZERO, (16, 9))
-                .is_none(),
-            "a newer or older frame never masquerades as the presented one"
-        );
     }
 
     use std::sync::Arc;
@@ -387,7 +312,7 @@ mod tests {
     /// stronger than pixel tolerance: fanout never renders or decodes twice.
     #[test]
     fn viewer_surface_fanout_shows_the_identical_frame_in_main_and_popout() {
-        use pm_engine_service::runtime::{ViewerFrameSink, ViewerSurface};
+        use pm_engine_service::runtime::ViewerSurface;
         let main = super::LinuxViewerSurface::default();
         let popout = super::LinuxViewerSurface::default();
         let fanout = super::ViewerSurfaceFanout::new(main.clone());
@@ -395,32 +320,10 @@ mod tests {
         let handle = fanout.engine_handle();
 
         handle.enqueue_present(fixture_frame(11));
-        let time = pm_protocol::common::Ticks::new(30).unwrap();
-        let (main_texture, main_frame) = main.presented_texture::<u32>(time, (16, 9)).unwrap();
-        let (popout_texture, popout_frame) =
-            popout.presented_texture::<u32>(time, (16, 9)).unwrap();
+        let (main_texture, main_frame) = main.latest_texture::<u32>().unwrap();
+        let (popout_texture, popout_frame) = popout.latest_texture::<u32>().unwrap();
         assert!(Arc::ptr_eq(&main_texture, &popout_texture));
         assert_eq!(main_frame, popout_frame);
-    }
-
-    /// Hidden and closed surfaces refuse delivery at the ViewerSurface seam.
-    /// Re-showing the same surface accepts new frames again; close is final.
-    #[test]
-    fn viewer_surface_visibility_stops_and_resumes_frame_delivery() {
-        use pm_engine_service::runtime::ViewerFrameSink;
-        let surface = super::LinuxViewerSurface::default();
-        surface.set_visible(false);
-        surface.enqueue_present(fixture_frame(1));
-        assert!(surface.presented().is_none());
-
-        surface.set_visible(true);
-        surface.enqueue_present(fixture_frame(2));
-        assert!(surface.presented().is_some());
-
-        surface.close_surface();
-        assert!(surface.presented().is_none());
-        surface.enqueue_present(fixture_frame(3));
-        assert!(surface.presented().is_none());
     }
 
     /// Close ordering removes the popout from fanout before its window drops.
@@ -428,7 +331,7 @@ mod tests {
     /// never be enqueued into the closed popout surface.
     #[test]
     fn viewer_surface_fanout_close_ordering_never_enqueues_into_a_closed_popout() {
-        use pm_engine_service::runtime::{ViewerFrameSink, ViewerSurface};
+        use pm_engine_service::runtime::ViewerSurface;
         let main = super::LinuxViewerSurface::default();
         let popout = super::LinuxViewerSurface::default();
         let fanout = super::ViewerSurfaceFanout::new(main.clone());
@@ -440,39 +343,6 @@ mod tests {
         handle.enqueue_present(fixture_frame(9));
         assert!(main.presented().is_some());
         assert!(popout.presented().is_none());
-    }
-
-    /// The reducer models Linux's only truthful visibility signal: paint
-    /// activity while playback advances. Hidden viewers stop frame requests;
-    /// a visible popout keeps presentation alive and the first paint resumes.
-    #[test]
-    fn viewer_visibility_reducer_stops_and_resumes_frame_requests() {
-        let mut visibility = super::ViewerVisibility::default();
-        assert!(visibility.requests_frames(false));
-        for _ in 0..super::VIEWER_HIDE_AFTER_TICKS {
-            visibility.playback_tick();
-        }
-        assert!(!visibility.requests_frames(false));
-        visibility.note_main_paint();
-        assert!(visibility.requests_frames(false));
-
-        for _ in 0..super::VIEWER_HIDE_AFTER_TICKS {
-            visibility.playback_tick();
-        }
-        visibility.note_popout_paint();
-        assert!(visibility.requests_frames(true));
-        assert!(!visibility.main_visible());
-        assert!(visibility.popout_visible(true));
-        assert!(
-            !visibility.requests_frames(false),
-            "a closed popout does not count"
-        );
-        for _ in 0..super::VIEWER_HIDE_AFTER_TICKS {
-            visibility.playback_tick();
-        }
-        assert!(!visibility.requests_frames(true));
-        visibility.note_popout_paint();
-        assert!(visibility.requests_frames(true));
     }
 
     #[test]
@@ -496,8 +366,8 @@ mod tests {
 
     #[test]
     fn linux_static_overlays_match_the_macos_normalized_geometry() {
-        assert!(crate::viewer_model::overlay_lines(false, false).is_empty());
-        let safe = crate::viewer_model::overlay_lines(true, false);
+        assert!(crate::viewer_model::overlay_lines(false, false, &Default::default()).is_empty());
+        let safe = crate::viewer_model::overlay_lines(true, false, &Default::default());
         assert_eq!(safe.len(), 8);
         for (actual, expected) in [
             (safe[0].ends, [0.035, 0.035, 0.965, 0.035]),
@@ -507,7 +377,7 @@ mod tests {
                 assert!((actual - expected).abs() < 1e-6);
             }
         }
-        let guides = crate::viewer_model::overlay_lines(false, true);
+        let guides = crate::viewer_model::overlay_lines(false, true, &Default::default());
         assert_eq!(guides.len(), 6);
         assert_eq!(guides[0].ends, [1. / 3., 0., 1. / 3., 1.]);
         assert_eq!(guides[4].ends, [0.48, 0.5, 0.52, 0.5]);

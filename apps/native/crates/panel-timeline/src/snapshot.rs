@@ -81,6 +81,7 @@ pub struct Layer {
     pub(crate) row_id: String,
     pub name: JsString,
     pub kind: String,
+    pub label_color: Option<String>,
     pub group: Option<String>,
     pub parent: Option<String>,
     pub from: f64,
@@ -88,11 +89,23 @@ pub struct Layer {
     pub locked: bool,
     pub effectively_locked: bool,
     pub visible: bool,
+    pub(crate) visibility_animated: bool,
     pub solo: bool,
     /// Shy: left out of the timeline's rows while Hide Shy Layers is on.
     pub shy: bool,
     pub three_d: bool,
+    pub motion_blur: bool,
+    pub blend_mode: String,
     pub audio_muted: bool,
+    /// A video clip that carries its own sound (`d.embeddedAudio`).
+    pub embedded_audio: bool,
+    /// The audio layer its sound was unlinked into (`d.detachedAudio`):
+    /// that layer plays it now, on its own.
+    pub detached_audio: Option<String>,
+    /// Its media's playback rate (`d.speed`, 1 when absent).
+    pub speed: f64,
+    pub(crate) complex_timing: bool,
+    pub(crate) pitch_follows_speed: bool,
     pub collapsed: bool,
     pub group_collapsed: bool,
     pub preferred_track: usize,
@@ -109,11 +122,12 @@ pub struct Layer {
     pub asset: Option<String>,
     /// Seconds of the media skipped before the layer starts (`d.trim`).
     pub trim: f64,
-    /// An audio layer's level (`d.gain`, 1 = 0 dB; its base value when
-    /// animated), and its fades in seconds (`d.fadeIn`, `d.fadeOut`).
+    /// Base level (`d.gain` on audio or `d.audioGain` on video, 1 = 0 dB).
     pub gain: f64,
-    /// `d.gain` has keys or an expression: the level line shows the base.
+    /// The level has keys or an expression.
     pub gain_animated: bool,
+    pub(crate) has_audio_processing: bool,
+    pub(crate) has_extension_data: bool,
     pub fade_in: f64,
     pub fade_out: f64,
     /// Effects whose extension is missing (`fx[].missing`): the layer draws
@@ -988,24 +1002,47 @@ impl TimelineIndex {
             .iter()
             .filter_map(|m| string(m.get("id")))
             .collect();
-        let field = |key: &str| layer.get("d").and_then(|d| d.get(key));
-        let channel_value =
-            |n: Option<&Node>| number(n).or_else(|| number(n.and_then(|n| n.get("v"))));
-        let gain_node = field("gain");
-        let gain_animated = gain_node.is_some_and(|g| {
-            matches!(g.get("kf").map(Node::kind), Some(NodeKind::Array(k)) if !k.is_empty())
+        let field = |key: &str| content.and_then(|d| d.get(key));
+        let base = |key| field(key).map(|n| n.get("v").unwrap_or(n));
+        let gain_key = if audio { "gain" } else { "audioGain" };
+        let animated = |g: &Node| {
+            !array(g.get("kf")).is_empty()
                 || string(g.get("expr")).is_some_and(|e| !e.is_empty())
-        });
-        let fade = |key: &str| channel_value(field(key)).filter(|f| *f > 0.).unwrap_or(0.);
+        };
+        let seconds = |key| number(base(key)).unwrap_or(0.).max(0.);
+        let remap = base("timeRemap");
         let mut read = Layer {
-            gain: channel_value(gain_node).filter(|g| *g >= 0.).unwrap_or(1.),
-            gain_animated,
-            fade_in: fade("fadeIn"),
-            fade_out: fade("fadeOut"),
-            trim: number(layer.get("d").and_then(|d| d.get("trim")))
-                .filter(|t| t.is_finite())
-                .unwrap_or(0.)
-                .max(0.),
+            gain: number(base(gain_key))
+                .filter(|g| *g >= 0.)
+                .unwrap_or(1.),
+            gain_animated: field(gain_key).is_some_and(animated),
+            has_audio_processing: !array(layer.get("audioFx")).is_empty()
+                || seconds(if audio { "overlapIn" } else { "audioOverlapIn" }) > 0.
+                || seconds(if audio { "overlapOut" } else { "audioOverlapOut" }) > 0.,
+            has_extension_data: matches!(
+                layer.get("ext").map(Node::kind),
+                Some(NodeKind::Object(fields)) if !fields.is_empty()
+            ),
+            fade_in: seconds(if audio { "fadeIn" } else { "audioFadeIn" }),
+            fade_out: seconds(if audio { "fadeOut" } else { "audioFadeOut" }),
+            pitch_follows_speed: base("pitch").and_then(as_str) == Some("follow"),
+            trim: number(base("trim")).unwrap_or(0.).max(0.),
+            speed: number(base("speed")).unwrap_or(1.),
+            complex_timing: [
+                "trim",
+                "speed",
+                "timeRemap",
+                "audioMuted",
+                "sourceTime",
+                "pitch",
+                if audio { "fadeIn" } else { "audioFadeIn" },
+                if audio { "fadeOut" } else { "audioFadeOut" },
+            ]
+            .into_iter()
+            .filter_map(field)
+            .any(animated)
+                || number(remap).unwrap_or(0.) != 0.
+                || boolean(remap),
             asset,
             missing_effects,
             transitions,
@@ -1017,6 +1054,7 @@ impl TimelineIndex {
             id,
             name: js_string(layer.get("name")).unwrap_or_default(),
             kind: string(layer.get("type")).unwrap_or_default(),
+            label_color: string(layer.get("labelColor")).filter(|s| pm_kernel::commands::layers::valid_label_color(s)),
             group: string(layer.get("group")),
             parent: string(layer.get("parent")),
             from,
@@ -1030,13 +1068,20 @@ impl TimelineIndex {
                     Some(NodeKind::Bool(false))
                 ),
             },
+            visibility_animated: layer.get("on").is_some_and(animated),
             solo: boolean(layer.get("solo")),
             shy: boolean(layer.get("shy")),
             three_d: boolean(layer.get("threeD"))
                 || string(layer.get("type")).as_deref() == Some("camera")
                 || string(content.and_then(|d| d.get("definition")))
                     .is_some_and(|def| def.starts_with("scene3d.")),
-            audio_muted: boolean(layer.get("d").and_then(|n| n.get("audioMuted"))),
+            motion_blur: boolean(layer.get("mblur")),
+            blend_mode: string(layer.get("blend"))
+                .or_else(|| string(layer.get("blend").and_then(|n| n.get("v"))))
+                .unwrap_or_else(|| "normal".to_owned()),
+            audio_muted: boolean(base("audioMuted")),
+            embedded_audio: boolean(content.and_then(|d| d.get("embeddedAudio"))),
+            detached_audio: string(content.and_then(|d| d.get("detachedAudio"))),
             collapsed: string(layer.get("type")).as_deref() == Some("group")
                 || !matches!(
                     layer.get("collapsed").map(Node::kind),

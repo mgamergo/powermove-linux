@@ -31,9 +31,25 @@ backend for your session. GPUI also handles clipboard and file drops through
 the desktop session. The commands use Rust 1.96.1, the version pinned in
 `apps/native/rust-toolchain.toml`.
 
+### Optional Aero core
+
+On x86_64 Linux with glibc, run the following command from the repository
+root before building the editor or a Linux package with Aero.
+
+```sh
+apps/native/vendor/fx/install-zig.sh
+```
+
+The installer checks the SHA-256 of the pinned Zig 0.17.1 archive and puts
+it under `~/.cache/powermove/zig`. To use another directory, export
+`PM_ZIG_HOME` before both installation and compilation. Cargo builds the
+vendored core and links it into the editor. The installed app does not need
+Zig. If the toolchain is missing or the target is unsupported, Cargo warns
+and builds the editor without Aero. The current Flatpak manifest omits Zig.
+
 ## Editor
 
-Run these commands from the repository root:
+Run these commands from the repository root.
 
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -55,10 +71,12 @@ the editor. Choosing Finish setup saves your preferences and closes Welcome.
 Closing the window early leaves setup pending. File opens, restored windows,
 explicit profiles and headless exports skip Welcome.
 
-Choose Layers or Tracks as the starting layout for new projects. You can also
-choose a default assistant. Sign in separately in Settings › Providers. In
-Settings › Transcription, check the runtime status and download a local speech
-model. Welcome itself does not sign in or download models.
+Choose Layers or Tracks as the starting layout for new projects. Welcome
+also lets you choose a default assistant and describe how you want to work.
+You can connect an assistant later in Settings › Providers.
+If the local speech runtime is available, Welcome can queue a speech model
+download when you finish setup. You can skip it and choose one later in
+Settings › Transcription.
 
 One app instance owns a profile. A second `powermove-native` invocation with
 the same profile sends its project path or `file://` URI to the running app
@@ -110,11 +128,31 @@ runtime, as on macOS; Powermove polls Codex's `account/login/*` state and does
 not implement a second loopback listener. Claude sign-in is likewise owned by
 the Claude runtime's `auth login` command. Runtime credential stores stay in
 their isolated profile homes; Powermove does not copy them into its own Secret
-Service items. The macOS Powermove-account and extension secret stores are not
-wired yet because those desktop modules are still macOS-only.
+Service items.
+
+In a release build, choose **Sign in after setup** in Welcome or open
+**Settings › Account** to sign in to Powermove with an emailed code. A
+browser check may be required. Linux keeps the verification clearance in
+memory and stores the session in Secret Service for this profile and
+registry. To manage your plan or buy extra usage, open the billing page
+from Settings. After checkout, choose **Refresh** beside **Plan and credits**.
+Linux does not register the macOS Google sign-in callback.
+
+The Powermove account service stays offline in debug builds and when
+`PM_NATIVE_NO_ORIGINAL` is set. Debug builds can use a local development
+server by setting `PM_CLOUD_ORIGIN=http://127.0.0.1:<port>`. A signed-out
+launch skips authenticated account and billing requests.
+
+**Aero** appears in the assistant picker when the [core](#optional-aero-core)
+and the Powermove account service are available. Open a project, sign in
+to Powermove and choose a model from the account's catalog. Aero uses
+your plan's credits for hosted inference. It requires a subscription and
+does not use your other providers' API keys. Signing out or switching
+accounts stops an active turn. Editing and local exports work without
+a Powermove account.
 
 When a provider sign-in needs a missing runtime, Linux downloads the same
-reviewed versions as macOS: Codex 0.169.0 or Claude 2.1.280 for the machine's
+reviewed versions as macOS. It installs Codex 0.169.0 or Claude 2.1.334 for the machine's
 x86_64 or aarch64 architecture. The installer checks the versioned npm
 release's OS/CPU metadata and exact SHA-512 SRI, extracts only the native
 runtime tree, probes the executable with `--version`, and atomically activates
@@ -133,6 +171,8 @@ profile's filesystem is mounted `noexec`, installation fails before execution
 with an error asking for a profile or `XDG_DATA_HOME` on an executable
 filesystem.
 
+### Editing and export
+
 The dock hosts the shared native timeline and canvas tools, plus the
 authored Viewer, Project, Properties, Effect Controls, Effects, Settings,
 Agent and Export panels. Ctrl is the primary menu shortcut modifier.
@@ -150,6 +190,16 @@ arrangements are read from and written to the kernel workspace store, so a proje
 workspace settings follow the same model as macOS. Drag the ruler to scrub,
 select a layer to edit it on canvas, and press Space to play or pause. Save
 writes a portable `.pmv` project.
+
+Use **Insert Clip**, **Overwrite Clip** or **Append to Storyline** to place
+selected media on the timeline. **Link Clips** detaches or relinks a video's
+audio. The Project panel watches linked folders for filesystem changes.
+
+Open the **Transcript** panel to search a composition's dialogue. Click a
+word to seek, then Shift-click another to select a passage. **Cut** removes
+the selected passage from one clip in a single undo step. Cut words remain
+visible with a strikethrough. **Change…** adds the selection and its
+time range to the Agent composer.
 
 See [the Linux test matrix](linux-test-matrix.md) for automated coverage and
 the earlier desktop input and layout results.
@@ -191,14 +241,18 @@ transitions, extension layers or effect versions. Rendered exports refuse
 active unsupported definitions. Explicit missing placeholders remain bypassed,
 as they are on other platforms. Built-in effects and transitions with stale
 missing markers are restored when their saved versions are supported.
+Leave **Include Extensions** enabled when exporting a portable project to
+retain bundled extension files. Turning it off excludes the packages.
 
 ### Privacy
 
 Linux tarball and AppImage builds include the optional `telemetry` feature.
 Sharing starts off. Enable **Share Usage and Error Reports** in Settings → Privacy to opt in. The app
 discards events generated before consent and purges pending events when you
-turn sharing off. Debug builds, custom profiles and headless exports leave
-telemetry disabled. To build without the reporting client, omit
+turn sharing off. With sharing enabled, an account refresh may associate
+the installation with the account's opaque ID. It does not send the email
+address to telemetry. Debug builds, custom profiles and headless exports
+leave telemetry disabled. To build without the reporting client, omit
 `--features telemetry` from the Cargo build.
 
 ## Command line
@@ -214,6 +268,41 @@ For a local MCP client, configure the executable with the arguments
 MCP over standard input and output. It connects to the running editor for
 that profile or starts a headless host. Open projects through MCP. The command
 accepts no positional project argument.
+
+Use `render_effect_lab` with Editor access to compare a built-in effect
+across parameter sets. It returns a labeled PNG contact sheet. Supply a
+reference image for whole-image and shape-edge similarity scores. A solid
+color, gradient, checkerboard or workspace image needs no open project.
+For a composition backdrop, open its project and specify a time inside
+the composition. A `backdropWarning` identifies skipped effects. Linux
+rejects staged and installed third-party effects.
+
+## Speech and caption verification
+
+The Linux packages include the CPU and Vulkan backends of transcribe.cpp
+0.6.0. For a development build, set `PM_TRANSCRIBE_RUNTIME` to the extracted
+`package` directory from `@transcribe-cpp/linux-x64-cpu-vulkan@0.6.0`. Keep
+`contract.json`, `libtranscribe.so` and the ggml libraries together. The
+editor checks the ABI before loading a model.
+
+Choose **Local** in Settings › Transcription to keep speech recognition on
+your computer. Cohere Transcribe 2 Nano is the recommended local model.
+Powermove can also verify and reuse compatible downloads from Handy and
+the Hugging Face cache. Model files live under `models/transcription` in
+the profile. Turn off **Transcribe Speech on Import** to avoid automatic
+recognition of new clips.
+
+Cloud transcription sends audio to the selected service. To use your own
+ElevenLabs API key, add it under Advanced and enable the switch. The desktop
+Secret Service stores the key. Powermove Cloud requires a signed-in account
+and available credits.
+
+MCP video exports check the written file against the edit. Speech checks
+need a local word-timing model. Checking burned-in text additionally uses
+the local `tesseract` executable with English language data. On Ubuntu,
+install `tesseract-ocr` and `tesseract-ocr-eng`. The OCR process receives
+sampled frames through standard input. If OCR is unavailable the result
+reports zero checked frames and explains why. The video remains saved.
 
 ## Project save safety
 
@@ -238,8 +327,11 @@ compiler, then writes a tarball and, when appimagetool is available, an
 AppImage. The package script copies the host's `ffmpeg` and `ffprobe` tools
 because media workers resolve them next to the editor executable. GUI panel
 JavaScript and built-in WGSL shaders are compiled into the editor; the GLSL
-compiler is an external helper copied next to it. Other shared libraries are
-not vendored: the artifacts still require the distribution packages listed in
+compiler is an external helper copied next to it. The script verifies the
+SHA-256 of the speech runtime before staging its libraries and licenses
+under `lib/powermove/transcribe`. For an offline build, pass
+`--transcribe-archive /path/to/linux-x64-cpu-vulkan-0.6.0.tgz`. The same
+checksum applies. The artifacts still require the distribution packages in
 [Dependencies](#dependencies), including the FFmpeg library sonames used at
 build time.
 
@@ -291,6 +383,7 @@ rm -f \
   "$prefix/lib/powermove/pm-glsl-compiler" \
   "$prefix/lib/powermove/ffmpeg" \
   "$prefix/lib/powermove/ffprobe"
+rm -rf "$prefix/lib/powermove/transcribe"
 rm -f \
   "$prefix/share/applications/com.powermove.native.desktop" \
   "$prefix/share/metainfo/com.powermove.native.metainfo.xml" \
@@ -538,6 +631,6 @@ control details alongside it.
 
 Linux supports scopes, background render caching and queued exports through
 the shared controller. The [HDR guide](linux-hdr.md) describes SDR presentation
-and the current limits on live HDR output. Native tab groups, extension
-execution, Store installation and publishing, Powermove account sign-in,
-automatic updates and Aero core remain unavailable in this build.
+and the current limits on live HDR output. Linux does not support native tab
+groups, third-party extension execution, Store installation or publishing,
+or automatic app updates.

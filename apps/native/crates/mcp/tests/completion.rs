@@ -248,6 +248,9 @@ impl pm_mcp::SurfaceHook for Health {
         if tool == "open_panel" {
             return Ok(json!({"opened":"contributed-panel"}));
         }
+        if tool == "capture_panel" {
+            return Ok(json!([{"type":"image","mimeType":"image/png","data":"cG5n"}]));
+        }
         assert_eq!(tool, "get_workspace_state");
         Ok(
             json!({"errors":[],"extensionPanels":[{"extensionId":"fixture-panel","panelId":"contributed-panel"}],"extensions":[{"id":"fixture-panel","enabled":true,"health":{"state":if self.0 {"ok"} else {"activation-error"}}}]}),
@@ -261,6 +264,7 @@ fn publish_fixture(
 ) -> serde_json::Value {
     host.lock().unwrap().extensions = Some(Arc::new(Extensions(root.into())));
     host.lock().unwrap().engine = Some(Arc::new(Frames(Default::default())));
+    host.lock().unwrap().surfaces = Some(Arc::new(Health(true)));
     let mut session = owned_session(host, id);
     let stages = std::fs::read_dir(root.join("mcp-runs"))
         .unwrap()
@@ -271,6 +275,9 @@ fn publish_fixture(
     std::fs::write(stage.join("manifest.json"),json!({"id":"fixture-panel","name":"Fixture panel","version":"1.0.0","apiVersion":4,"entry":"index.tsx"}).to_string()).unwrap();
     std::fs::write(stage.join("index.tsx"), "export const fixture = true;").unwrap();
     let receipt=session.dispatch("publish_extensions",&json!({"extensions":[{"id":"fixture-panel","action":"created","summary":"Synthetic panel"}]})).unwrap();
+    if id != "builtin-application" {
+        session.dispatch("capture_panel", &json!({"panelId":"window"})).unwrap();
+    }
     session.finish(true).unwrap();
     receipt
 }
@@ -440,8 +447,12 @@ fn app_level_extensions_verify_and_undo_without_a_composition() {
         .completion_action("verify", "builtin-application", "run", &json!({}))
         .unwrap();
     assert_eq!(result["changed"], true);
-    assert!(result["images"].as_array().unwrap().is_empty());
-    assert!(result["errors"].as_array().unwrap().is_empty(), "{result}");
+    assert_eq!(result["images"][0]["surface"], "window");
+    // App-only runs cannot capture a project window themselves. Completion
+    // attaches the evidence and explicitly asks for interface review.
+    assert_eq!(result["interface"]["verifiedByRun"], false);
+    assert_eq!(result["errors"].as_array().unwrap().len(), 1, "{result}");
+    assert!(result["errors"][0].as_str().unwrap().contains("without capturing"));
     assert_eq!(result["extensions"][0]["extensionId"], "fixture-panel");
     assert_eq!(result["extensions"][0]["panelId"], "contributed-panel");
     h.completion_action("undo", "builtin-application", "run", &result)

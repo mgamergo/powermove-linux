@@ -1,7 +1,7 @@
 //! Linux compile-controller host operations for the shared Agent panel.
 //! Consent, deletion and attachment admission stay in pm-builtins; this file
 //! owns only the Linux pickers, alerts and desktop-open validation.
-use crate::platform::{OpenOutcome, PickKind, PlatformIo};
+use crate::platform::{OpenOutcome, PickKind, PlatformIo, media_document, reply_document};
 use crate::seams::alert::{Alert, AlertHost, Button};
 use crate::seams::window::WindowRef;
 use crate::session::Controller;
@@ -41,86 +41,6 @@ fn preview_document(
     Err("This attachment format cannot be previewed.".into())
 }
 
-fn iso_media_header(head: &[u8]) -> bool {
-    let Some(atom) = head.get(4..8) else {
-        return false;
-    };
-    if atom != b"ftyp" {
-        return matches!(atom, b"moov" | b"mdat" | b"wide" | b"free");
-    }
-    !matches!(
-        head.get(8..12),
-        Some(
-            b"avif" | b"avis" | b"mif1" | b"mif2" | b"msf1" | b"heic" | b"heix" | b"heim"
-                | b"heis" | b"hevc" | b"hevx" | b"hevm" | b"hevs"
-        )
-    )
-}
-
-fn media_content_matches(path: &Path, extension: &str) -> bool {
-    use std::io::Read as _;
-    let Ok(file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let mut head = Vec::new();
-    if file.take(64 * 1024).read_to_end(&mut head).is_err() {
-        return false;
-    }
-    let head = &head[..];
-    use pm_media::image::ImageFormat;
-    match extension {
-        "png" => pm_media::image::sniff(head) == ImageFormat::Png,
-        "jpg" | "jpeg" => pm_media::image::sniff(head) == ImageFormat::Jpeg,
-        "gif" => pm_media::image::sniff(head) == ImageFormat::Gif,
-        "webp" => pm_media::image::sniff(head) == ImageFormat::WebP,
-        "bmp" => pm_media::image::sniff(head) == ImageFormat::Bmp,
-        "tif" | "tiff" => pm_media::image::sniff(head) == ImageFormat::Tiff,
-        "svg" => pm_media::image::svg::sniff(head),
-        "mp4" | "mov" | "m4v" | "m4a" => iso_media_header(head),
-        "webm" | "mkv" => head.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]),
-        "wav" => head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WAVE"),
-        "mp3" => {
-            head.starts_with(b"ID3")
-                || head
-                    .get(..2)
-                    .is_some_and(|b| b[0] == 0xff && (b[1] & 0xe0) == 0xe0)
-        }
-        "aac" => head
-            .get(..2)
-            .is_some_and(|b| b[0] == 0xff && (b[1] & 0xf6) == 0xf0),
-        "flac" => head.starts_with(b"fLaC"),
-        "ogg" => head.starts_with(b"OggS"),
-        _ => false,
-    }
-}
-
-/// A canonical regular file with no execute bit and media bytes matching its
-/// extension. The shared model proves a reply named the path; this rechecks it
-/// immediately before handing anything to the desktop opener.
-fn media_document(path: &Path) -> Result<PathBuf, &'static str> {
-    use std::os::unix::fs::PermissionsExt;
-    const MOVED: &str = "That file couldn’t be found. It may have moved.";
-    const REFUSED: &str = "That file isn’t an image, video or sound, so it wasn’t opened.";
-    let resolved = std::fs::canonicalize(path).map_err(|_| MOVED)?;
-    let metadata = std::fs::symlink_metadata(&resolved).map_err(|_| MOVED)?;
-    if !metadata.is_file() || metadata.permissions().mode() & 0o111 != 0 {
-        return Err(REFUSED);
-    }
-    let extension = resolved
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    let media = matches!(
-        extension.as_str(),
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "svg" | "mp4"
-            | "mov" | "m4v" | "webm" | "mkv" | "wav" | "mp3" | "m4a" | "aac" | "flac" | "ogg"
-    );
-    (media && media_content_matches(&resolved, &extension))
-        .then_some(resolved)
-        .ok_or(REFUSED)
-}
-
 impl Controller {
     pub(crate) fn agent_platform(
         &mut self,
@@ -145,16 +65,11 @@ impl Controller {
                 Ok(Value::Null)
             }
             "agent.settings" => {
-                let plans = runtime
-                    .agent_accounts()
-                    .is_some_and(|accounts| match accounts.aero() {
-                        pm_agents::inference::Standing::Free(_) => true,
-                        pm_agents::inference::Standing::Ready { billing, .. } => {
-                            billing.out_of_credits()
-                        }
-                        _ => false,
-                    });
-                let section = if plans { "account" } else { "providers" };
+                let section = match input["section"].as_str() {
+                    Some("account") => "account",
+                    Some("transcription") => "transcription",
+                    _ => "providers",
+                };
                 self.builtins.settings_page = Some(section.into());
                 self.host.borrow().send_command("settings", vec![]);
                 Ok(Value::Null)
@@ -309,7 +224,11 @@ impl Controller {
                     }
                     return Ok(Value::Null);
                 }
-                let resolved = cx.background_spawn(async move { media_document(Path::new(&path)) });
+                let folder = reveal && input["folder"] == true;
+                let parent = input["parent"].as_str().map(PathBuf::from);
+                let resolved = cx.background_spawn(async move {
+                    reply_document(Path::new(&path), folder, parent.as_deref())
+                });
                 cx.spawn(async move |this, cx| {
                     let outcome = match resolved.await {
                         Ok(file) => this
@@ -377,7 +296,10 @@ impl Controller {
                 }).detach();
                 Ok(Value::Null)
             }
-            "agent.subscribe" => Err("Subscriptions are unavailable in the Linux workspace".into()),
+            "agent.subscribe" => {
+                self.cloud_command("cloudSubscribeOffered", cx);
+                Ok(Value::Null)
+            }
             _ => Err(format!("Native service unavailable: {operation}")),
         }
     }

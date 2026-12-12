@@ -72,6 +72,9 @@ harness = false
 name = "window_tabs"
 harness = false
 [[test]]
+name = "toolbar_tools"
+harness = false
+[[test]]
 name = "modal_sheets"
 harness = false
 
@@ -92,4 +95,7 @@ name = "palette_typing"
 harness = false
 [[test]]
 name = "region_pick"
+harness = false
+[[test]]
+name = "native_knobs"
 harness = false

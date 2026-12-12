@@ -645,6 +645,15 @@ pub trait ViewerRuntime: Send + Sync {
     /// Whether interactive edits may lower preview resolution. Runtimes with
     /// no separate drag policy already apply their quality policy, so accepting
     /// the hint is truthful.
+    fn published_revision(&self) -> Option<(u64, u64)> {
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    fn present_sync(&self, _sync: Option<crate::PresentSync>) -> Result<()> {
+        Ok(())
+    }
+
     fn adapt_drags(&self, _on: bool) -> Result<()> {
         Ok(())
     }
@@ -909,6 +918,14 @@ pub mod macos_adapter {
 
         fn scrub_at(&self, time: Ticks, input: f64) -> Result<()> {
             self.viewer.scrub_at(time, input)
+        }
+
+        fn published_revision(&self) -> Option<(u64, u64)> {
+            self.viewer.stamp().map(|stamp| (stamp.doc_id, stamp.revision))
+        }
+
+        fn present_sync(&self, sync: Option<crate::PresentSync>) -> Result<()> {
+            self.viewer.present_sync(sync)
         }
 
         fn adapt_drags(&self, on: bool) -> Result<()> {
@@ -2157,6 +2174,11 @@ pub mod linux_adapter {
     }
 
     impl ViewerRuntime for LinuxViewerRuntime {
+        fn published_revision(&self) -> Option<(u64, u64)> {
+            let state = self.inner.state.lock().unwrap();
+            (!state.retired).then_some((state.snapshot.doc_id, state.snapshot.revision))
+        }
+
         fn id(&self) -> ViewerId {
             self.inner.id
         }

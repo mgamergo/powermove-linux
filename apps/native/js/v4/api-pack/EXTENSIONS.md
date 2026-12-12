@@ -7,17 +7,17 @@ For composition work, see [Leave the project ready for hand editing](HANDOFF.md)
 
 ## Start a new panel in its workspace slot
 
-Before writing a new panel, read `get_panel_layout`, choose a sensible location,
-and call `panel_begin` with `title`, `placement` and optional `planned` controls
+Before writing a new panel, read `pm.layout.get()` (or `pm.panels.layout()`) inside `run_script`, choose a sensible location,
+and call `pm.panels.begin` with `title`, `placement` and optional `planned` controls
 (`{kind, label}`). Placement is `{dock: "left" | "right" | "bottom"}`,
 `{beside: "panel-id"}` or `{tab_in: "panel-id"}`. Unsupported locations, including
 `{dock: "floating"}`, fall back to the right dock. Use the returned placement in
 your chat explanation and keep the returned `build_id`.
 
-Send `panel_build {build_id, event: "plan", row, kind, label}` when planning a
+Send `pm.panels.build({ build_id, event: "plan", row, kind, label })` when planning a
 control and `event: "commit"` only after committing its code or definition.
 These events drive the slot's Light sketch animation. Publish normally, then
-send `panel_build {build_id, event: "ready", panelId: "registered-panel-id"}`.
+send `pm.panels.build({ build_id, event: "ready", panelId: "registered-panel-id" })`.
 The slot hands off after the panel's first committed render. Do not separately
 open or dock the finished panel: the reserved slot becomes that panel. On failure
 or cancellation send `event: "error"` or `event: "cancel"` to close the slot.
@@ -31,8 +31,8 @@ This applies to both native generated panels and extension/webview panels.
    folder runs until you publish.
 2. Write or edit one folder per extension in `stagingDirectory`. The folder name
    is the manifest `id`.
-3. `publish_extensions` with every folder you changed:
-   `{"extensions":[{"id":"hello-panel","action":"created","summary":"..."}]}`.
+3. Call `pm.extensions.publish` in `run_script` with every folder you changed:
+   `{ extensions: [{ id: "hello-panel", action: "created", summary: "..." }] }`.
    `action` is `created`, `updated` or `removed`. Powermove checks your report
    against the files, scans for credentials, compiles each extension and runs
    it once in a throwaway runtime. It also compiles the registered effect shaders.
@@ -42,8 +42,42 @@ This applies to both native generated panels and extension/webview panels.
    **Undo Extension Change** in the command palette. The result also has a fresh
    `stagingDirectory` for the next change.
 
-Verify on screen with `get_panel_layout`, `capture_panel` or `render_frames`
+Verify on screen with `pm.layout.get()`, `pm.panels.state()`, `capture_panel` or `render_frames`
 when available, and say honestly what you could not check.
+
+## Customize the editor
+
+`pm.ui.surfaces()` lists every surface (panels, viewer, timeline, toolbar,
+status bar, menus, keymap, workspace, themes) with what you can do to it and
+the extension API that reaches it (`extend`). Use the lightest change:
+
+1. Data & programmatic control via `run_script` (no code, immediately reversible):
+   - **Tools & creation defaults**: `pm.tools.get()`, `pm.tools.set(tool, opts?)`,
+     `pm.tools.getDefaults(kind)`, `pm.tools.setDefaults("text" | "shape" | "pen", defaults)`
+     for pre-placement settings. Never tell the user tool creation settings are internal or require a native change.
+   - **Workspaces & presets**: `pm.workspace` (`list`, `get`, `activate`, `create`,
+     `update`, `rename`, `duplicate`, `delete`, `reset`, `exportJson`, `importJson`,
+     `applyPreset("after-effects" | "premiere-pro" | "davinci-resolve" | "powermove")`).
+   - **Dock & floating layout**: `pm.layout` (`get`, `set` including `fullWidthBottom`,
+     `movePanel`, `tabWith`, `setSizes`, `collapse`, `maximize`, `open`, `close`,
+     `popout`, `dockFloating`), or `pm.ui.place("workspace", layout)` / `pm.ui.place(panelId, placement)`.
+   - **Theme, chrome & keymap**: `pm.theme` (`get`, `setMode`, `patch`, `applyCss`, `reset`),
+     `pm.chrome` (`toolbar`, `panelHeaders`, `statusBar`, `timeline`),
+     `pm.keymap` (`get`, `presets`, `setPreset`, `bind`, `unbind`, `conflicts`, `set`) or `pm.ui.bind("shift+b", commandId)`.
+   - **Viewport, timeline UI & fonts**: `pm.viewport.get/set`, `pm.timelineUi.get/set`, `pm.fonts.list()`.
+   - **Panels & slots**: `pm.panels` (`listRegistered`, `replace`, `restore`, `slots`, `state`, `interact`, `pointer`).
+2. A new extension beside the surface: `toolbar.contribute({ id, label, icon,
+   onClick: () => ctx.workspace.runCommand("split") })`, `menuBar.contribute`,
+   `commands.register({ id, title, key }, run)`, `themes.register` +
+   `themes.activate`, `timeline.chrome({ rowHeight })`, `timeline.paint`,
+   `slots.contribute`, `slots.inspectorSection` (`inspector.section:*`), a new panel.
+3. A fork of a built-in (below), when 1 and 2 can't.
+
+Test what you published (`pm.ui.surfaces()`, `capture_panel`,
+`render_frames`) and keep the way back: **Undo Extension Change**, or delete the
+folder and publish it as `removed`. The person's playhead, playback, viewer
+zoom and selection stay theirs: act on them only on an explicit ask, with
+`pm.ui.present(command, { ask })`.
 
 ## Built-in effects
 
@@ -99,6 +133,86 @@ Built-in forks (`replaces: [...]`) are also automatically 3-way rebased on app u
 against `.forked-from/` when upstream changes do not overlap your edits; if a true
 conflict exists, your working fork is preserved untouched.
 
+### Build a whole panel of your own: draw, edit, skim
+
+Nothing stops an extension from replacing a built-in panel with one that
+looks and behaves like another editor's (`pm.panels.replace("timeline", id)`
+puts yours in its place). The pieces:
+
+- **Draw anything.** `<canvas ops={[…]} />` paints a flat list of operations
+  in the canvas's own points, in order: `rect` (x, y, w, h, fill, stroke,
+  lineWidth, radius), `line` (x1, y1, x2, y2, color, width), `path` (points
+  [[x, y]…], fill, stroke, width, closed), `text` (x, y, text, color, size,
+  weight, w, align, mono), `image` (x, y, w, h, `asset` (a media id: its
+  poster; with `time`, the frame that many seconds into it, a quarter-second
+  apart, for skimming a clip) or `resource`), `strip` (x, y, w, h, `asset`, from, to: the media's
+  filmstrip tiled across, as a timeline draws a clip) and `group` (x, y, w, h,
+  clip, ops: its operations placed from its corner). Colours are `#rrggbb`,
+  `#rrggbbaa` or a token name (`colors.accent`); `opacity` on any. Types:
+  `DrawOp` in `v4/schemas.ts`.
+- **Size.** A canvas with `onResize` is told its size (`value: { width,
+  height }`) when first laid out and whenever it changes: lay out to it.
+- **Hit-test it yourself.** The canvas's `onPointerDown`, `onPointerMove`
+  (while pressed, and while hovered with `onPointerEnter`), `onPointerUp`,
+  `onDoubleClick`, `onWheel` and `onContextMenu` events carry
+  `value: { x, y, width, height }`: where in the canvas, in its points.
+  A press captures the pointer until its release.
+- **Edit with everything agents can.** `host.apply(label, commands)` runs
+  pm.edit's typed commands (`set_layer`, `edit_timing`, `add_layer`,
+  `delete_layers`, `reorder_layer`, `set_content`, `set_property`, …: the
+  `Command` union in the agent's script types) as one undoable transaction.
+  `edit_timing` makes a timeline's clip edits: `move` (delta), `moveTo` and
+  `moveEndTo` (time), `trimIn` and `trimOut` (time; the source follows),
+  `slip` (sourceIn), `rippleTrim` (edge, time), `split` (time, newId),
+  `removeRange` (start, end, close), `track` (`lanes: { id: n }` or `track`
+  for `targets`; 0 is the first video track), `roll`, `slide`, `speed`;
+  `targets` acts on several clips at once.
+- **Live edits.** A drag is a gesture: `const g = await host.beginGesture(label)`,
+  then `host.stepGesture(g, commands)` as the pointer moves (each step
+  replaces the last, so give the whole edit from where the drag began, in
+  absolute times), then `host.commitGesture(g)` (one Undo step) or
+  `host.cancelGesture(g)`. The viewer shows each step. Pointer moves can
+  arrive after a fast release: step to the release's own position before
+  committing.
+- **Your own data on clips.** `set_content` with `patch: { ext: { "<your id>":
+  {…} } }` keeps data on a layer (storylines, connections, roles, ratings)
+  through undo, save, split and copy; `null` removes it. Powermove ignores it,
+  so the project plays the same without your extension. On media, the same
+  with `{ type: "set_media_ext", asset, ext: { "<your id>": {…} } }`
+  (ratings, keywords, favourites: undoable, saved with the project).
+  `host.query("project")`
+  returns each layer's `ext`, `start`, `end`, `track`, `sourceIn`, `speed`,
+  `content.asset` and `effects` (each with `params`: its settings as stored,
+  each a value `v` and keyframes `kf`).
+- **Waveforms.** `host.waveform(asset, from, to, count)` gives an asset's
+  sound as `count` peaks (0–1) across media seconds `from`–`to` (a clip's
+  `sourceIn` to `sourceIn + duration × speed`): draw them as a `path`. It
+  answers `{ pending: true }` while the audio is read: ask again shortly.
+- **Drag between panels.** An item lifts after the drag threshold from a
+  node with `onDragStart` and `metadata={{ item: "<what>", dragLabel: "<name>" }}`
+  (a browser's clip card). A node with `data-pm-drop="items"` and `onDragOver`
+  / `onDrop` (your timeline's canvas) takes items from any panel: each
+  event's `value` is `{ x, y, item, label, panel }`, `x` and `y` in its own
+  points. Draw the insertion point on `dragover`; edit on `drop`.
+- **Select.** `host.select(ids, add?)` selects clips by id, as clicking
+  them does; `host.query("selection")` reads it.
+- **Talk to your other extensions.** `messages.send(channel, data)` reaches
+  every extension listening with `messages.on(channel, (data, from) => …)`,
+  at once: a browser telling a timeline to append, a key extension telling a
+  panel to act. Never poll files or timers for this.
+- **The playhead.** `events.on("time", ({ time, playing }) => …)` is told
+  where the playhead is about thirty times a second while it moves, and
+  wherever it lands when stopped; `events.on("playback", …)` when playback
+  starts and stops. Never poll for them.
+- **Skim.** `viewer.skim(time)` shows the frame at a time without moving the
+  playhead, as a skimmer does; `viewer.skim(null)` lets go. Skimming is the
+  person's choice, shared with View ▸ Skimming: `viewer.skimming()` reads
+  `{ skimming, audioSkimming }`, `viewer.setSkimming({ skimming })` changes it
+  (bind your skimming key to it), and `events.on("skimming", …)` hears every
+  change, the menu's included. Draw your skimmer only while it is on.
+- **Keys.** `commands.register({ id, title, key }, run)` binds your own
+  commands; `pm.keymap` and `pm.ui.bind` rebind the built-in ones.
+
 ### Chrome & UI integration (Layers 1–3)
 
 Settings is reserved for Powermove. Extensions cannot replace the Settings
@@ -113,8 +227,11 @@ the extension's contributions when its realm closes.
 
 - **Commands**. `commands.register({ id, title, key }, run)` adds a command
   to the palette and optionally binds a key.
-- **Window toolbar**. `toolbar.contribute({ id, label, icon?, tooltip?, active?, badge?, zone?, order?, variant?, disabled?, menu?, onClick? })`
-  adds a button. Supply `onClick`, `menu`, or both. The default zone is
+- **Window toolbar**. `toolbar.contribute({ id, label?, icon?, tooltip?, active?, badge?, zone?, order?, variant?, disabled?, menu?, group?, stateKey?, onClick? })`
+  adds a button. Leave `label` out for an icon-only button (the `tooltip`
+  names it). Items with the same `group` draw together as one capsule of
+  segments, as Final Cut and Resolve cluster theirs. `stateKey:
+  "panels.<id>"` lights the button while that panel is in the window. Supply `onClick`, `menu`, or both. The default zone is
   `"after-add"` and the default order is `0`. Other zones are `"leading"`,
   `"center"`, and `"trailing"`. Variants are `"default"`, `"accent"`, and
   `"subtle"`. Use SF Symbol names for icons.
@@ -122,8 +239,20 @@ the extension's contributions when its realm closes.
     Nested menus use the same descriptor. `run` handles selection.
   - `toolbar.modify(target, { hidden?, label?, icon?, tooltip?, badge?, order? })`
     patches `"title"`, `"tools"`, `"add"`, `"tasks"`, `"agent"`, `"export"`, or `"panelLibrary"`.
+    `"tools"` also takes `segments`: one to eight of `"toolSelect"`, `"toolAnchor"`,
+    `"toolShape"`, `"toolPen"`, `"toolText"`, `"toolHand"`, `"toolZoom"`, `"toolRotate"`,
+    in order (stock shows the first five).
   - `toolbar.contributeAddItem({ id, label, icon?, section?, tooltip?, onClick })`
     adds an item to the `+` menu.
+  - To change the toolbar itself, fork built-in `toolbar`, edit its ordered
+    `ToolbarDeclarationItem[]` in `mount.tsx`, and publish. Only that realm
+    can call `toolbar.declare(items)` (or `env.native("toolbar.declare", items)`).
+    Native items use `kind: "builtin:<id>"`; other kinds are `button`,
+    `toggle`, `segmented`, `menu`, `label`, `space`, `flexibleSpace`,
+    and `group`. Button actions use `command` and optional JSON `args`.
+    Supply `items` for group/menu actions, `enabled`/`selected` booleans
+    or `enabledWhen`/`selectedWhen` command IDs for native state bindings.
+    AppKit draws the toolbar and Settings is always preserved.
 - **Status bar**. `statusBar.contribute({ id, side, text, order?, icon?, tooltip?, tone?, clickable?, onClick? })`
   adds an item on the `"left"`, `"center"`, or `"right"`. Tones are
   `"default"`, `"accent"`, `"warning"`, and `"danger"`. An `onClick` callback
@@ -148,7 +277,7 @@ the extension's contributions when its realm closes.
 | Status bar | `statusBar.left`, `statusBar.center`, `statusBar.right` |
 | Viewer | `viewer.hud`, `viewer.top`, `viewer.bottom`, `viewer.controls.left`, `viewer.controls.right` |
 | Timeline | `timeline.toolbar`, `timeline.footer`, `timeline.header`, `timeline.top`, `timeline.bottom` |
-| Properties | `inspector.header`, `inspector.top`, `inspector.bottom` |
+| Properties | `inspector.header`, `inspector.top`, `inspector.bottom`, `inspector.section:<id>` (non-destructive inline section via `slots.inspectorSection`) |
 | Project and effects | `assets.toolbar`, `assets.top`, `assets.bottom`, `effects.top`, `effects.bottom`, `layerEffects.top`, `layerEffects.bottom` |
 | Agent, easing, color, export | `agent.toolbar`, `agent.top`, `agent.bottom`, `easing.top`, `easing.bottom`, `color.top`, `color.bottom`, `export.top`, `export.bottom` |
 | Windows | `home.header`, `home.top`, `home.bottom`, `panelLibrary.top`, `panelLibrary.bottom`, `welcome.top`, `welcome.bottom`, `store.top`, `store.bottom` |
@@ -168,9 +297,40 @@ the extension's contributions when its realm closes.
   draws over the composition. `frame` contains `x`, `y`, `width`, `height`,
   and `scale`. Set `interactive` to receive pointer events.
 - **Themes and timeline**. Use `themes.register({ id, title, tokens })` to
-  register a theme and `themes.activate(id | null)` to select it.
+  register a theme and `themes.activate(id | null)` to select it. Token keys
+  are pm-design field names (`"colors.accent"`, `"metrics.gap"`), values
+  `"#rrggbb"` or numbers. `controls` restyles control families, the same
+  in the GPUI kit and V4's drawn kit: `checkbox: { ink, on: { ink } }` (the
+  checked box and the unchecked outline), `progress: { track, fill }`,
+  `disclosure: { ink }` (the chevron) and `row: { selected: { fill } }`;
+  each paint is `"#rrggbb"` or a colour token. A native control takes only
+  its public knobs, under `native`: `slider: { native: { fill } }` (the
+  system slider's track fill). `scopes` restyles a
+  surface (`timeline`, `viewer`, `inspector`, `agentPanel`, `panel`: every
+  other docked panel) or one panel (`"panel:<id>"`, the id it docks under: a
+  fork keeps the built-in's id). A panel draws with the window's recipe, then
+  its surface's, then its own, state by state. An invalid recipe throws and
+  the publish is refused. A paint under its floor draws the stock paint: 3:1
+  against the panel for a control, 4.5:1 for the text on a selected row, none
+  for a progress track; an unset or refused native knob is the system's own.
+  AppKit checkboxes keep the system's mark. `materials` sets drawn
+  surfaces, window-wide or in a scope: `playhead: { color, width, head }`
+  (the timeline's line and pin, paused and playing; the pin is also what a
+  press in the ruler grabs; a colour under 3:1 draws the stock one),
+  `strip: { radius }` (clip and layer strip corners) and
+  `guides: { color, safe }` (thirds and safe areas in both viewers).
+  `themes.activate(id)` is a request: it shows the theme unless the person
+  has chosen a look (the palette's Theme: …, View ▸ Reset Look to
+  Powermove), and it acts once per published source, so asking again on
+  every load changes nothing. The choice is saved and survives a restart.
+  `themes.activate(null)` withdraws only your own request. A v1–3 theme
+  shows only while nothing is selected. `pm.ui.read("themes")` returns the
+  selection, what the window shows, the effective values per scope and
+  diagnostics.
   Use `timeline.chrome({ rowHeight, gutterWidth, rulerHeight, keyframeSize, clipRadius, surfaceOrder })`
-  to adjust timeline appearance and `timeline.paint((clips) => shapes)` to
+  to adjust timeline appearance (it lasts while your extension runs and is
+  never saved into the workspace; the workspace's own values show again
+  when it stops) and `timeline.paint((clips) => shapes)` to
   draw clip decorations.
 
 The v4 broker accepts and discovers these contributions. A contribution
@@ -191,7 +351,10 @@ appears when the native renderer for its surface supports it.
   and the selected tool. `workspace.setLayout(layout)` sends the JSON layout
   to the shell's `workspaceSetLayout` command, which needs native support.
   Also available are `workspace.setTool(id)`, `workspace.notify(message)`, and
-  `workspace.runCommand(name, args?)`.
+  `workspace.runCommand(name, args?)`. `workspace.runCommand("agent.ask", [prompt])`
+  hands the Agent a request in one press: the Agent panel shows and a new thread
+  sends it (or holds it in the composer while the model can't run). Use it for
+  buttons that ask the Agent to do something ("Auto captions", "Find the best take").
 - **Native macOS dialogs**: `dialogs.openFolder(opts?)`, `dialogs.openFiles(opts?)`, `dialogs.saveFile(opts?)`, `dialogs.confirm(opts)`, `dialogs.alert(opts)`.
 - **Filesystem**: `fs.homeDir()`, `fs.listDir(path, { includeHidden? })`, `fs.stat(path)`, `fs.exists(path)`, `fs.readText(path)`, `fs.readBytes(path)`, `fs.writeText(path, text)`, `fs.writeBytes(path, base64)`, `fs.mkdir(path)`, `fs.rename(from, to)`, `fs.trash(path)`.
 - **Persistent per-extension KV storage**: `storage.get(key)`, `storage.set(key, value)`, `storage.delete(key)`, `storage.keys()`, `storage.clear()` (persists across reloads & app restarts).
@@ -227,6 +390,16 @@ window toolbar), `powermove/runtime`, `powermove/protocol`,
 `powermove/renderer` and `powermove/builtin`. There is no DOM, `window`,
 `document` or Node; JSX produces native elements.
 
+Media pictures: a media asset's poster key (`thumb/…`, from the Project panel's
+data) also names its filmstrip, for browsers that show clips as filmstrips:
+`<img resource={`${poster}/strip`} />` is eight frames across in one picture,
+and `${poster}/f0` to `${poster}/f7` are those frames one by one (pick one by
+where the pointer is to skim). Videos only; until they are made the node
+shows its own fill. To skim, give the node both `onPointerEnter` and
+`onPointerMove`: while hovered it gets moves with no button down, and the
+event's `value` is `{ u, v }`, where across the node the pointer is (0 to 1),
+so `Math.min(7, Math.floor(e.value.u * 8))` names the frame.
+
 Elements: `div`, `text`, `img`, `input`, `textarea`, `button`, `scroll`,
 `virtual-list`, `anchored`, `path`, `canvas`, `frame`, `markdown`, `code`,
 `Glass`, `material`. Text goes in `<text>` as one string. Styles are flex/grid
@@ -236,18 +409,18 @@ that throws keeps the last tree.
 
 ## Changing a built-in panel
 
-`fork_builtin_extension {"id":"timeline"}` copies the shipped source of a
+Prefer `slots.contribute`, `slots.inspectorSection` (`inspector.section:*`), or `pm.panels.replace(builtinId, panelId)` / `pm.panels.restore(builtinId)` over a full fork. When you do need a fork, call `pm.extensions.fork({ id: "timeline" })` in `run_script` to copy the shipped source of a
 built-in into the stage as `timeline-fork`, with `replaces: ["timeline"]` and a
 pristine copy in `.forked-from/` (the merge base; do not edit it). Edit the
 fork, then publish it with action `created`. The fork draws the built-in's
 panel in its place, with the same data and actions. Built-in ids: `timeline`,
 `inspector` (Properties), `layer-effects` (Effect Controls), `viewer`,
-`assets` (Project), `fxbrowser` (Effects), `agent`, `settings`, `export`.
+`assets` (Project), `fxbrowser` (Effects), `color`, `easing`, `agent` and
+`export`. Settings ships its source but is reserved: it can't be replaced.
 
 To remove a fork, delete its folder and publish it as `removed`: the built-in
-comes back. When the app ships a newer built-in, `stage_fork_rebase {"id":
-"timeline-fork"}` merges the upstream changes into your fork in the stage and
-lists `conflicts` to resolve by hand (`baseDir` is the old base, `oursDir` the
+comes back. Each fork includes a README naming its editable view files and host bindings to preserve. The shared runtime modules provide the same exports the original built-in imports. When the app ships a newer built-in, call `pm.extensions.rebase({ id: "timeline-fork" })` in `run_script` to merge the upstream changes into your fork in the stage and
+list `conflicts` to resolve by hand (`baseDir` is the old base, `oursDir` the
 new built-in). Then publish it as `updated`.
 
 Prefer, in order: a new extension; a change to an existing user extension; a

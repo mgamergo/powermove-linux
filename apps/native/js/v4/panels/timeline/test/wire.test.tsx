@@ -98,13 +98,14 @@ test("one track-area focus stop, non-focusable rows, conditional graph menu and 
   const { root, commits } = recorder();
   await root.render(<TimelinePanel frame={frame()} send={() => {}} />);
   // The tab row has tabs and their menus, then Layers / Tracks; the head over
-  // the layer column (play, time, graph switch), then the tracks.
+  // the layer column (play, time, graph switch, magnet), then the tracks.
   expect(focusIds(root, replay(commits).at(-1).focusOrder)).toEqual([
     "timeline:tab:launch",
     "P0-0:Layers",
     "timeline:play",
     "timeline:time",
     "timeline:graph",
+    "timeline:snap",
     "timeline:tracks",
   ]);
   await root.render(
@@ -151,6 +152,65 @@ test("header actions preserve model enums and composition identity", async () =>
   await root.dispose();
 });
 
+test("Layers / Tracks shows a choice in the tree its click draws and never goes back through an earlier one", async () => {
+  // The native switch takes the tree's value on every publication: a tree
+  // still holding the old mode put the glass back mid-glide (w201).
+  const { root, commits } = recorder();
+  const base = states["rename-and-tabs"]();
+  const sent: { mode: string; applied: () => void }[] = [];
+  const send = (intent: Intent) =>
+    intent.type === "mode"
+      ? new Promise<void>((applied) =>
+          sent.push({ mode: intent.mode, applied }),
+        )
+      : undefined;
+  const at = (mode: "Layers" | "Tracks") =>
+    root.render(<TimelinePanel frame={{ ...base, mode }} send={send} />);
+  const segment = (label: string) =>
+    [...root.host.nodes.values()].find(
+      (n) => n.props.role === "radio" && n.props.label === label,
+    )!;
+  await at("Layers");
+  const seen = commits.length;
+  const checked = () =>
+    segment("Layers").props["aria-checked"] ? "Layers" : "Tracks";
+  // One click: the tree it draws already shows Tracks.
+  await root.drive(segment("Tracks").id, "click");
+  expect(commits.length).toBeGreaterThan(seen);
+  expect(checked()).toBe("Tracks");
+  sent[0].applied();
+  await at("Tracks");
+  await root.flush();
+  expect(checked()).toBe("Tracks");
+  // A quick Tracks then Layers: the host's frame for the first (Tracks)
+  // comes after the second click, and the switch stays on Layers.
+  await root.drive(segment("Layers").id, "click");
+  await root.drive(segment("Tracks").id, "click");
+  await root.drive(segment("Layers").id, "click");
+  expect(checked()).toBe("Layers");
+  sent[1].applied();
+  await at("Layers");
+  sent[2].applied();
+  await at("Tracks");
+  await root.flush();
+  expect(checked()).toBe("Layers");
+  sent[3].applied();
+  await at("Layers");
+  await root.flush();
+  expect(checked()).toBe("Layers");
+  // Set elsewhere (the View menu), the frame leads.
+  await at("Tracks");
+  await root.flush();
+  expect(checked()).toBe("Tracks");
+  expect(sent.map((s) => s.mode)).toEqual([
+    "Tracks",
+    "Layers",
+    "Tracks",
+    "Layers",
+  ]);
+  await root.dispose();
+});
+
 test("header keeps the graph switch and only shows options when the graph is open", async () => {
   const { root } = recorder();
   const actions: Intent[] = [];
@@ -183,20 +243,29 @@ test("header keeps the graph switch and only shows options when the graph is ope
   await root.dispose();
 });
 
-test("Tracks header has no Snapping button or reserved slot", async () => {
+test("the magnet sits beside the graph switch in both modes, lit while snapping", async () => {
   const { root } = recorder();
-  await root.render(
-    <TimelinePanel
-      frame={{ ...frame(), mode: "Tracks", shyLayers: true }}
-      send={() => {}}
-    />,
-  );
-  expect(byId(root, "timeline:snap")?.props.id).toBeUndefined();
-  const controls = byId(root, "timeline:graph").parent!;
-  expect(controls.children.map((node) => node.props.id)).toEqual([
-    "timeline:graph",
-    "timeline:hide-shy",
-  ]);
+  const actions: Intent[] = [];
+  for (const mode of ["Layers", "Tracks"] as const)
+    for (const snapping of [true, false]) {
+      await root.render(
+        <TimelinePanel
+          frame={{ ...frame(), mode, snapping, shyLayers: true }}
+          send={(a) => actions.push(a)}
+        />,
+      );
+      const controls = byId(root, "timeline:graph").parent!;
+      expect(controls.children.map((node) => node.props.id)).toEqual([
+        "timeline:graph",
+        "timeline:snap",
+        "timeline:hide-shy",
+      ]);
+      const magnet = byId(root, "timeline:snap")!;
+      expect(magnet.props["aria-pressed"]).toBe(snapping);
+      expect(magnet.props.metadata).toMatchObject({ requiredSymbol: "magnet" });
+      await drive(root, "timeline:snap");
+    }
+  expect(actions).toEqual(Array(4).fill({ type: "snap" }));
   await root.dispose();
 });
 
@@ -814,5 +883,70 @@ test("a row's lock keeps its native button through a lock toggle", async () => {
   // A click on the button as first painted still reaches its layer.
   await root.drive(id, "click", {});
   expect(actions).toEqual([{ type: "switch", id: "layer:headline", name: "lock" }]);
+  await root.dispose();
+});
+
+test("track headers expose solo, mute/visibility, lock, and V/A section divider", async () => {
+  const { root } = recorder();
+  const actions: Intent[] = [];
+  const v1 = {
+    id: '["track","Video",0]',
+    kind: "track" as const,
+    track: "V1",
+    label: "V1",
+    accessibilityLabel: "V1",
+    depth: 0,
+    selected: false,
+    focused: false,
+    hovered: false,
+    locked: false,
+    audio: false,
+    enabled: true,
+    solo: false,
+    empty: false,
+    sectionStart: false,
+    canOpen: false,
+    expanded: false,
+  };
+  const a1 = {
+    ...v1,
+    id: '["track","Audio",0]',
+    track: "A1",
+    label: "A1",
+    accessibilityLabel: "A1",
+    audio: true,
+    enabled: false,
+    solo: true,
+    sectionStart: true,
+  };
+  await root.render(
+    <TimelinePanel
+      frame={frame({
+        mode: "Tracks",
+        window: { total: 2, first: 0, rows: [v1, a1] },
+      })}
+      send={(a) => actions.push(a)}
+    />,
+  );
+  // A1 carries the V/A section divider top border.
+  expect(byId(root, `timeline:row:${a1.id}`).props.style).toMatchObject({
+    borderTopWidth: { token: "metrics.border" },
+    borderColor: { token: "colors.separator" },
+  });
+  // Audio track header exposes Mute/Unmute, Solo/Unsolo, and Lock with exact intents.
+  const mute = byId(root, `timeline:track-enable:${a1.id}`);
+  const solo = byId(root, `timeline:track-solo:${a1.id}`);
+  const lock = byId(root, `timeline:track-lock:${a1.id}`);
+  expect(mute.props.label).toBe("Unmute Track");
+  expect(solo.props.label).toBe("Unsolo Track");
+  expect(lock.props.label).toBe("Lock Track");
+  await drive(root, `timeline:track-enable:${a1.id}`);
+  await drive(root, `timeline:track-solo:${a1.id}`);
+  await drive(root, `timeline:track-lock:${a1.id}`);
+  expect(actions).toEqual([
+    { type: "switch", id: a1.id, name: "mute" },
+    { type: "switch", id: a1.id, name: "solo" },
+    { type: "switch", id: a1.id, name: "lock" },
+  ]);
   await root.dispose();
 });

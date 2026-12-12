@@ -172,6 +172,12 @@ pub struct VoicePlan {
     /// path: the engine follows them (decision AUDIO-4); every other voice
     /// plays today's model (`crate::today`).
     pub retimed: bool,
+    /// A nested clip's own `audioFx`, run on the voice (a top-level clip's
+    /// run on its strip, [`MixGraph::strip_fx`]).
+    pub fx: Option<Arc<crate::fx::ChainPlan>>,
+    /// The channel of the clip's media its Channels effect picks (0-based):
+    /// every output channel plays it.
+    pub pick: Option<usize>,
 }
 
 /// One evaluation of a voice at a master time.
@@ -195,19 +201,57 @@ pub struct Point {
     /// Local time at which the clip stops sounding (its duration, or where
     /// its source ends), for the fade out.
     pub audible: f64,
+    /// Seconds the clip sounds before its start and past its end (half of
+    /// an overlap at a join, see [`overlap`]), faded across twice that
+    /// with equal power instead of `fade_in`/`fade_out`.
+    pub lead: f64,
+    pub tail: f64,
+}
+
+/// The overlap at a clip's in and out edges (layer content `audioOverlapIn`
+/// / `audioOverlapOut` on a video's sound, `overlapIn` / `overlapOut` on an
+/// audio layer): seconds, centred on the edge, that the sound either side
+/// of a cut plays together, one fading in as the other fades out with equal
+/// power, so a room's noise or tone carries across the join instead of
+/// dipping. Returns its halves (lead, tail): how far the clip sounds past
+/// each edge. Static values only, each at most `MAX_OVERLAP`.
+pub fn overlap(kind: VoiceKind, d: Option<&Node>) -> (f64, f64) {
+    let (a, b) = match kind {
+        VoiceKind::Audio => ("overlapIn", "overlapOut"),
+        VoiceKind::Embedded => ("audioOverlapIn", "audioOverlapOut"),
+    };
+    let half = |k: &str| {
+        static_number(node::member(d, k))
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map_or(0.0, |v| v.min(MAX_OVERLAP) / 2.0)
+    };
+    // Never before the source's start.
+    let trim = static_number(node::member(d, "trim")).filter(|t| t.is_finite()).unwrap_or(0.0).max(0.0);
+    (half(a).min(trim), half(b))
+}
+/// The longest overlap at an edge (seconds).
+pub const MAX_OVERLAP: f64 = 0.2;
+/// Equal-power gain at `x` (0..1) through a fade.
+#[inline]
+pub fn equal_power(x: f64) -> f64 {
+    (x.clamp(0.0, 1.0) * std::f64::consts::FRAC_PI_2).sin()
 }
 
 impl Point {
     /// `min(entering, leaving)` at a local time (`gainAt`).
     #[inline]
     pub fn fade(&self, local: f64) -> f64 {
-        let local = local.clamp(0.0, self.audible.max(0.0));
-        let entering = if self.fade_in > 0.0 {
+        let local = local.clamp(-self.lead, self.audible.max(0.0) + self.tail);
+        let entering = if self.lead > 0.0 {
+            equal_power((local + self.lead) / (2.0 * self.lead))
+        } else if self.fade_in > 0.0 {
             (local / self.fade_in).clamp(0.0, 1.0)
         } else {
             1.0
         };
-        let leaving = if self.fade_out > 0.0 {
+        let leaving = if self.tail > 0.0 {
+            equal_power((self.audible + self.tail - local) / (2.0 * self.tail))
+        } else if self.fade_out > 0.0 {
             ((self.audible - local) / self.fade_out).clamp(0.0, 1.0)
         } else {
             1.0
@@ -228,8 +272,17 @@ pub struct MixGraph {
     pub strips: Vec<String>,
     /// The master fader (`audioGain` of the open composition).
     pub master: f64,
+    /// The master limiter's true-peak ceiling in dBFS (`audioLimit` of the
+    /// open composition); none leaves it off ([`crate::limiter`]).
+    pub limit: Option<f64>,
     /// Media that could not be opened: (layer name, asset, reason).
     pub problems: Vec<(String, String, String)>,
+    /// Each strip's layer's `audioFx` chain, by strip ([`crate::fx`]).
+    pub strip_fx: Vec<Option<Arc<crate::fx::ChainPlan>>>,
+    /// Each strip's layer, as an index into the open composition's layers.
+    pub strip_layers: Vec<Option<usize>>,
+    /// The master bus chain: the open composition's `audioFx`.
+    pub master_fx: Option<Arc<crate::fx::ChainPlan>>,
 }
 
 /// `finite(value, fallback)`: `Number(value)` when finite.
@@ -305,6 +358,8 @@ struct Walk<'a, 'd> {
     comp_slots: HashMap<String, usize>,
     voices: Vec<VoicePlan>,
     problems: Vec<(String, String, String)>,
+    /// The project rate (effect latencies are counted in its samples).
+    rate: u32,
 }
 
 #[derive(Clone)]
@@ -368,9 +423,16 @@ impl<'d> Walk<'_, 'd> {
             let dur = number(node::member(Some(layer), "dur"), 0.0).max(0.0);
             let mut window = path.window;
             if let Some(offset) = path.offset {
+                // A clip's sound runs past its edges by half of any overlap
+                // there (a linear clip only: `overlap`).
+                let (lead, tail) = match node::to_js_string(node::member(Some(layer), "type")).to_string_lossy().as_str() {
+                    "audio" => overlap(VoiceKind::Audio, node::member(Some(layer), "d")),
+                    "video" => overlap(VoiceKind::Embedded, node::member(Some(layer), "d")),
+                    _ => (0.0, 0.0),
+                };
                 window = (
-                    window.0.max(offset + from),
-                    window.1.min(offset + from + dur),
+                    window.0.max(offset + from - lead),
+                    window.1.min(offset + from + dur + tail),
                 );
                 // Today keeps a negative start (`audioLayers`): a layer
                 // starting before its composition sounds there from the
@@ -445,8 +507,9 @@ impl<'d> Walk<'_, 'd> {
                     }
                     let remap = node::member(d, "timeRemap");
                     let dynamic = on_animated
-                        || animated(node::member(d, "audioGain"))
-                        || animated(node::member(d, "audioMuted"));
+                        || ["audioGain", "audioMuted", "audioFadeIn", "audioFadeOut"]
+                            .iter()
+                            .any(|k| animated(node::member(d, k)));
                     let linear = !(node::truthy(remap) || node::is_property(remap))
                         && static_number(node::member(d, "trim")).is_some()
                         && unit_speed(node::member(d, "speed"));
@@ -554,7 +617,16 @@ impl<'d> Walk<'_, 'd> {
         // layer's voice id, the others add their stream index.
         let record = node::member(node::member(Some(self.root), "assets"), asset.as_str());
         let timing = clip_timing(record);
-        for (nth, stream) in selected_streams(record).into_iter().enumerate() {
+        // A stream this build can't decode (an iPhone clip's spatial APAC
+        // track) stays silent while the asset's other streams play.
+        let mut streams = selected_streams(record);
+        let opened = (streams.len() > 1)
+            .then(|| cache.open_heard(&file, &streams, timing).ok())
+            .flatten();
+        if let Some(opened) = &opened {
+            streams = opened.iter().map(|(stream, _)| *stream).collect();
+        }
+        for (nth, stream) in streams.into_iter().enumerate() {
             let id = match (nth, stream) {
                 (1.., Some(index)) => format!("{id}:stream-{index}"),
                 _ => id.clone(),
@@ -688,7 +760,18 @@ impl<'d> Walk<'_, 'd> {
             map_key,
             conversions,
             retimed,
+            fx: None,
+            pick: None,
         };
+        // The clip's own effects: a nested clip's run on its voice.
+        if let Some(chain) =
+            crate::fx::ChainPlan::from_node(node::member(Some(layer), "audioFx"), self.rate)
+        {
+            plan.pick = chain.source_channel();
+            if plan.levels.len() > 1 {
+                plan.fx = Some(Arc::new(chain));
+            }
+        }
         if !plan.animated {
             // Every input is static: evaluate once, inside the window.
             let _ = comp;
@@ -785,6 +868,7 @@ pub fn audible(doc: &Document, comp_id: &str, ev: &mut Evaluator) -> Result<bool
         comp_slots: HashMap::new(),
         voices: vec![],
         problems: vec![],
+        rate: 48_000,
     };
     walk.slot(comp_id);
     let start = PathState {
@@ -815,6 +899,10 @@ impl MixGraph {
             .ok_or_else(|| AudioError::invalid("the document is empty"))?;
         let open = Comp::resolve(doc, comp_id)?;
         let master = level_of_node(open.member("audioGain"));
+        let limit = crate::limiter::ceiling_of(match open.member("audioLimit").map(Node::kind) {
+            Some(NodeKind::Number(v)) => Some(*v),
+            _ => None,
+        });
         let mut walk = Walk {
             doc,
             root,
@@ -825,6 +913,7 @@ impl MixGraph {
             comp_slots: HashMap::new(),
             voices: vec![],
             problems: vec![],
+            rate: crate::mixer::project_sample_rate(doc),
         };
         walk.slot(comp_id);
         let start = PathState {
@@ -843,13 +932,37 @@ impl MixGraph {
                 strips.push(v.strip.clone());
             }
         }
+        let rate = walk.rate;
+        let layers = open.layers();
+        let strip_layers: Vec<Option<usize>> = strips
+            .iter()
+            .map(|id| {
+                layers.iter().position(|l| {
+                    node::string(node::member(Some(l), "id")).is_some_and(|s| s.to_string_lossy() == *id)
+                })
+            })
+            .collect();
+        let strip_fx = strip_layers
+            .iter()
+            .map(|l| {
+                l.and_then(|i| {
+                    crate::fx::ChainPlan::from_node(node::member(Some(&layers[i]), "audioFx"), rate)
+                })
+                .map(Arc::new)
+            })
+            .collect();
+        let master_fx = crate::fx::ChainPlan::from_node(open.member("audioFx"), rate).map(Arc::new);
         Ok(MixGraph {
             comp_id: comp_id.to_owned(),
             comps: walk.comps,
             voices: walk.voices,
             strips,
             master,
+            limit,
             problems: walk.problems,
+            strip_fx,
+            strip_layers,
+            master_fx,
         })
     }
 
@@ -982,7 +1095,14 @@ impl VoicePlan {
             };
             let from = number(node::member(Some(layer), "from"), 0.0);
             let dur = number(node::member(Some(layer), "dur"), 0.0).max(0.0);
-            if !(tau >= from && tau < from + dur) {
+            // The clip's own level sounds past its edges by its overlap's
+            // halves (a linear voice: `overlap`).
+            let (lead, tail) = if k == last && self.offset.is_some() {
+                overlap(self.kind, node::member(Some(layer), "d"))
+            } else {
+                (0.0, 0.0)
+            };
+            if !(tau >= from - lead && tau < from + dur + tail) {
                 out.in_span = false;
             }
             let on = node::member(Some(layer), "on");
@@ -1040,6 +1160,7 @@ impl VoicePlan {
             }
             out.local = tau - from;
             out.audible = dur;
+            (out.lead, out.tail) = (lead, tail);
             match self.kind {
                 VoiceKind::Audio => {
                     out.gain *= finite(&field(ev, "gain")?, 1.0).clamp(0.0, 4.0);
@@ -1051,6 +1172,8 @@ impl VoicePlan {
                     if field(ev, "audioMuted")? == JsValue::Bool(true) {
                         out.active = false;
                     }
+                    out.fade_in = finite(&field(ev, "audioFadeIn")?, 0.0).max(0.0);
+                    out.fade_out = finite(&field(ev, "audioFadeOut")?, 0.0).max(0.0);
                 }
             }
             out.source_time = match self.offset {

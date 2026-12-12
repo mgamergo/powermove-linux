@@ -93,6 +93,9 @@ pub fn preset(id: &str) -> Option<Value> {
                         panel("fxbrowser", Some(DEFAULT_EFFECTS)),
                         // Easing tabs with Effects, under Properties.
                         tab("easing"),
+                        // The Agent starts pinned to the workspace; closing
+                        // it returns it to the toolbar popover.
+                        panel("agent", Some(DEFAULT_AGENT)),
                     ],
                 ),
             ],
@@ -189,6 +192,7 @@ pub fn preset(id: &str) -> Option<Value> {
             ],
         ),
         "focus" => record("focus", "Focus", "normal", "#FF6B1A", vec![viewer()]),
+        "after-effects" | "premiere-pro" | "davinci-resolve" => return named_preset_record(id),
         _ => return None,
     };
     match id {
@@ -226,6 +230,17 @@ pub fn seeded(stored: &[Value]) -> Vec<Value> {
         }
     }
     out
+}
+/// The extensions a studio workspace turns on while it is active (none for
+/// an ordinary workspace or a built-in).
+pub fn extensions(record: &Value) -> Vec<String> {
+    record
+        .get("extensions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|id| id.as_str().map(str::to_owned))
+        .collect()
 }
 pub fn record_id(record: &Value) -> Option<&str> {
     record
@@ -338,6 +353,66 @@ pub(crate) fn write_dismissed_panels(record: &mut Value, dismissed: &BTreeSet<St
         } else {
             record.insert("dismissedPanels".into(), serde_json::json!(dismissed));
         }
+    }
+}
+
+/// Floating panel rectangles saved in a workspace record (`floatingPanels`).
+pub(crate) fn floating_panels(
+    record: &Value,
+) -> std::collections::BTreeMap<String, crate::control_plane::FloatingPanelRect> {
+    record
+        .get("floatingPanels")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn write_floating_panels(
+    record: &mut Value,
+    floating: &std::collections::BTreeMap<String, crate::control_plane::FloatingPanelRect>,
+) {
+    if let Some(record) = record.as_object_mut() {
+        if floating.is_empty() {
+            record.remove("floatingPanels");
+        } else {
+            record.insert("floatingPanels".into(), serde_json::json!(floating));
+        }
+    }
+}
+
+/// Returns a full workspace record for a named editor preset (`"powermove"`,
+/// `"after-effects"`, `"premiere-pro"`, `"davinci-resolve"`), or `None`.
+pub fn named_preset_record(id: &str) -> Option<Value> {
+    match id {
+        "powermove" | "default" => preset(FALLBACK),
+        "after-effects" => {
+            let l = Layout::after_effects_preset();
+            let base = record("after-effects", "After Effects", "compact", "#2D8CEB", vec![]);
+            let mut r = write(&l, &base);
+            r["builtin"] = json!(true);
+            Some(r)
+        }
+        "premiere-pro" => {
+            let l = Layout::premiere_pro_preset();
+            let base = record("premiere-pro", "Premiere Pro", "compact", "#3D82E0", vec![]);
+            let mut r = write(&l, &base);
+            r["builtin"] = json!(true);
+            Some(r)
+        }
+        "davinci-resolve" => {
+            let l = Layout::davinci_resolve_preset();
+            let base = record("davinci-resolve", "DaVinci Resolve", "compact", "#E05252", vec![]);
+            let mut r = write(&l, &base);
+            r["builtin"] = json!(true);
+            Some(r)
+        }
+        "final-cut-pro" | "fcp" | "fcpx" => {
+            let l = Layout::final_cut_pro_preset();
+            let base = record("final-cut-pro", "Final Cut Pro", "compact", "#0A84FF", vec![]);
+            let mut r = write(&l, &base);
+            r["builtin"] = json!(true);
+            Some(r)
+        }
+        _ => preset(id),
     }
 }
 
@@ -472,11 +547,49 @@ pub fn layout(record: &Value) -> Layout {
             d.collapsed = false;
         }
     }
+    let full_width_bottom = record
+        .pointer("/layout/fullWidthBottom")
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            record
+                .pointer("/layout/full_width_bottom")
+                .and_then(Value::as_bool)
+        })
+        .unwrap_or(false);
+    let horizontal_docks = record
+        .pointer("/layout/horizontalDocks")
+        .or_else(|| record.pointer("/layout/horizontal_docks"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let row_groups = record
+        .pointer("/layout/rowGroups")
+        .or_else(|| record.pointer("/layout/row_groups"))
+        .and_then(Value::as_object)
+        .map(|obj| {
+            obj.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default();
+    // Where hidden panes sat, so showing one again puts it back.
+    let closed = record
+        .pointer("/layout/closedPanels")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
     Layout {
         flex_bases,
         version: 1,
         workspace: record_id(record).unwrap_or(FALLBACK).to_owned(),
         docks,
+        full_width_bottom,
+        horizontal_docks,
+        row_groups,
+        closed,
     }
 }
 
@@ -607,6 +720,48 @@ pub fn write(layout: &Layout, record: &Value) -> Value {
         .cloned()
         .unwrap_or_default();
     l.insert("docks".into(), docks.into());
+    if layout.closed.is_empty() {
+        l.remove("closedPanels");
+    } else {
+        // Sizes as the kernel stores them (`rounded`): a float that reads
+        // back as an integer would make every later write look stale.
+        let size = |n: Option<f32>| n.map_or(Value::Null, rounded);
+        let closed: Map<String, Value> = layout
+            .closed
+            .iter()
+            .map(|(id, p)| {
+                (
+                    id.clone(),
+                    json!({
+                        "dock": p.dock,
+                        "dock_size": size(p.dock_size),
+                        "group": p.group,
+                        "tab": p.tab,
+                        "size": size(p.size),
+                    }),
+                )
+            })
+            .collect();
+        l.insert("closedPanels".into(), Value::Object(closed));
+    }
+    if layout.full_width_bottom {
+        l.insert("fullWidthBottom".into(), true.into());
+    } else {
+        l.remove("fullWidthBottom");
+        l.remove("full_width_bottom");
+    }
+    if !layout.horizontal_docks.is_empty() {
+        l.insert("horizontalDocks".into(), json!(layout.horizontal_docks));
+    } else {
+        l.remove("horizontalDocks");
+        l.remove("horizontal_docks");
+    }
+    if !layout.row_groups.is_empty() {
+        l.insert("rowGroups".into(), json!(layout.row_groups));
+    } else {
+        l.remove("rowGroups");
+        l.remove("row_groups");
+    }
     out.insert("layout".into(), Value::Object(l));
     Value::Object(out)
 }
@@ -787,7 +942,11 @@ impl Store {
                 self.records.retain(|r| record_id(r) != Some(id));
                 self.trashed.push(id.clone());
             }
-            Write::Default(id) => self.default = Some(id.clone()),
+            Write::Default(id) => self.default = id.clone(),
+            Write::Catalog { after, trash, .. } => {
+                self.records = after.clone();
+                self.trashed = trash.clone();
+            }
         }
     }
 }
@@ -803,8 +962,11 @@ pub enum Write {
     Upsert(Value),
     /// Moves a record to `workspaceTrash` (v1's `WS.remove`).
     Archive(String),
+    /// A control-plane catalog change. The kernel applies only the record
+    /// changes between these snapshots, preserving unrelated workspace edits.
+    Catalog { before: Vec<Value>, after: Vec<Value>, trash: Vec<String> },
     /// New projects start with this workspace (`defaultWorkspace`).
-    Default(String),
+    Default(Option<String>),
 }
 
 #[cfg(test)]
@@ -963,6 +1125,18 @@ mod tests {
         assert_eq!(back, w);
         assert_eq!(w["layout"]["docks"][0]["size"], json!(312));
         assert_eq!(w["layout"]["docks"][3]["size"], json!(287.3));
+        // A hidden pane's place too: its sizes as integers when whole, or
+        // every later write would look stale against the kernel's copy.
+        let mut custom = l.clone();
+        custom.workspace = "mine".into();
+        let tl = custom.open_panels().into_iter().find(|id| *id == "timeline").unwrap().to_owned();
+        custom.close_panel(&tl).unwrap();
+        assert!(custom.closed.contains_key("timeline"));
+        let w = write(&custom, &preset("edit").unwrap());
+        let text = w.to_string();
+        let back: Value = serde_json::from_str(&text.replace(".0,", ",").replace(".0}", "}")).unwrap();
+        assert_eq!(back, w, "{text}");
+        assert_eq!(layout(&w).closed, custom.closed);
     }
 
     #[test]
@@ -1192,5 +1366,32 @@ mod workspace_restore_tests {
         first.current = Some("design".into());
         assert_eq!(first.active(None), inherited);
         assert_eq!(record_id(&second.active(None)), Some("edit"));
+    }
+
+    #[test]
+    fn named_editor_presets_resolve_and_appear_when_stored() {
+        for (id, expected_name) in [
+            ("after-effects", "After Effects"),
+            ("premiere-pro", "Premiere Pro"),
+            ("davinci-resolve", "DaVinci Resolve"),
+        ] {
+            let rec = preset(id).expect("named preset record");
+            assert_eq!(record_id(&rec), Some(id));
+            assert_eq!(record_name(&rec), expected_name);
+            assert!(usable(&rec));
+            let store = Store {
+                records: seeded(std::slice::from_ref(&rec)),
+                current: Some(id.into()),
+                ..Default::default()
+            };
+            assert!(
+                store
+                    .offered()
+                    .iter()
+                    .any(|r| record_id(r) == Some(id) && record_name(r) == expected_name),
+                "{id} missing from offered()"
+            );
+            assert_eq!(record_name(&store.active(Some(id))), expected_name);
+        }
     }
 }

@@ -1,15 +1,17 @@
-//! The composer's Select part of the screen (v1's, PM-399): the person drags
-//! a box over the editor; the agent gets what was under it. On the viewer's
-//! picture it is the composition there, rendered at the playhead as the
-//! agent's own render_frames renders it (the window's drawing holds no
-//! picture: the engine draws it below the window's controls); elsewhere it is
-//! the window as drawn. A click without a drag takes the whole frame (on the
-//! picture) or the whole window.
+//! The composer's Capture Window (v1's Select part of the screen, PM-399):
+//! the person clicks for the whole window or drags a box, marks it up, and
+//! attaches it. The picture is the window exactly as shown, frozen when the
+//! area was chosen (`pm_shell::region_pick`); what the agent is told about
+//! it (the document, the playhead, the panels and layers under it) is
+//! frozen at that same moment.
 #[cfg(target_os = "macos")]
 use crate::session::Controller;
 use gpui::*;
 use serde_json::{Value, json};
 
+#[cfg(target_os = "macos")]
+const MAX_CAPTURE_EDGE: u32 = pm_shell::region_pick::MAX_EDGE;
+#[cfg(target_os = "linux")]
 const MAX_CAPTURE_EDGE: u32 = 2048;
 type CapturePixels = (String, u32, u32, Vec<u8>);
 
@@ -114,7 +116,6 @@ pub(crate) fn crop(
     }
     (w, h, out)
 }
-
 pub(crate) fn encode_png(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
     let mut bytes = vec![];
     let mut encoder = png::Encoder::new(&mut bytes, w, h);
@@ -126,6 +127,7 @@ pub(crate) fn encode_png(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, String>
     Ok(bytes)
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn decode_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
@@ -296,52 +298,33 @@ fn region_panels(
     panels
 }
 
-/// Capture from the editor after GPUI returns the Controller to the app.
-/// Both layout metadata and a window redraw call back into the Controller.
+/// The panels under the area, read after GPUI returns the Controller to
+/// the app (the layout's metadata calls back into the Controller).
 #[cfg(target_os = "macos")]
 fn with_region_panels(
     shell: Option<WeakEntity<pm_shell::view::Editor>>,
     rect: (f64, f64, f64, f64),
     window: &mut Window,
     cx: &mut App,
-    capture_window: bool,
     capture: impl FnOnce(Vec<serde_json::Value>, &mut Window, &mut App) + 'static,
 ) {
     window.defer(cx, move |window, cx| {
-        if capture_window {
-            // Draw into the buffer for readback without presenting a frame.
-            window.draw(cx).clear(cx);
-        }
         let shell = shell.as_ref().and_then(WeakEntity::upgrade);
-        let bounds = if capture_window && rect.2 == 0. && rect.3 == 0. {
-            let Size { width, height } = window.viewport_size();
-            (0., 0., f32::from(width) as f64, f32::from(height) as f64)
-        } else {
-            rect
-        };
-        let panels = region_panels(shell.as_ref().map(|shell| shell.read(cx)), bounds, cx);
+        let panels = region_panels(shell.as_ref().map(|shell| shell.read(cx)), rect, cx);
         capture(panels, window, cx);
     });
 }
 
-/// Read the viewer's settled picture on the capture worker. Fetching its status
-/// can wait for the engine mutex, even when a completed frame is available.
-#[cfg(target_os = "macos")]
-fn shown_picture(
-    viewer: &pm_engine_service::Viewer,
-    doc: u64,
-    revision: u64,
+/// What a capture's area held when the person chose it, frozen with its
+/// picture: the document and playhead then, and the panels and layers
+/// under it.
+pub(crate) struct RegionMoment {
+    target_context: std::rc::Rc<std::cell::RefCell<Value>>,
+    publication: Option<std::sync::Arc<pm_kernel::Published>>,
+    region: Option<(u32, u32, u32, u32)>,
     time: f64,
-) -> Option<pm_engine_service::Picture> {
-    let status = viewer.status();
-    let (frame, picture) = (status.frame?, status.settled_picture?);
-    let at = picture.time.get() as f64 / pm_protocol::common::TICKS_PER_SECOND as f64;
-    (picture.stamp.doc_id == doc
-        && picture.stamp.revision == revision
-        && picture.stamp.revision == frame.stamp.revision
-        && picture.time == frame.time
-        && (at - time).abs() < 1e-3)
-        .then_some(picture)
+    name: String,
+    caption: String,
 }
 
 #[cfg(target_os = "macos")]
@@ -365,21 +348,24 @@ impl Controller {
     fn region_target_context(
         &self,
         rect: (f64, f64, f64, f64),
+        whole: bool,
         region: Option<(u32, u32, u32, u32)>,
         captured_time: f64,
     ) -> serde_json::Value {
-        json!({"projectId":self.session.as_ref().map(|s| &s.project),"documentId":self.published.as_ref().map(|p| p.snapshot.doc_id),"revision":self.published.as_ref().map(|p|p.revision()),"windowId":self.window_key,"compositionId":self.published.as_ref().map(|p|p.snapshot.render_comp().as_str().to_owned()),"time":captured_time,"compositionTime":captured_time,"panelId":if region.is_some(){Some("viewer")}else{None},"coordinateSpace":if region.is_some(){"composition-pixels"}else{"window-points"},"area":region.map(|(x,y,w,h)|[x,y,w,h]),"windowArea":[rect.0,rect.1,rect.2,rect.3],"selection":null,"layersUnderBox":[],"layerHitMethod":"transformed-bounds intersection","unavailableLayerBounds":[]})
+        let on_viewer = region.is_some() && !whole;
+        json!({"projectId":self.session.as_ref().map(|s| &s.project),"documentId":self.published.as_ref().map(|p| p.snapshot.doc_id),"revision":self.published.as_ref().map(|p|p.revision()),"windowId":self.window_key,"compositionId":self.published.as_ref().map(|p|p.snapshot.render_comp().as_str().to_owned()),"time":captured_time,"compositionTime":captured_time,"panelId":if on_viewer{Some("viewer")}else{None},"coordinateSpace":if on_viewer{"composition-pixels"}else{"window-points"},"area":if on_viewer{region.map(|(x,y,w,h)|json!([x,y,w,h]))}else{Some(json!([rect.0,rect.1,rect.2,rect.3]))},"compositionArea":region.map(|(x,y,w,h)|[x,y,w,h]),"windowArea":[rect.0,rect.1,rect.2,rect.3],"wholeWindow":whole,"selection":self.published.as_ref().map(|p| json!(p.selection.layers())),"layersUnderBox":[],"layerHitMethod":"transformed-bounds intersection","unavailableLayerBounds":[]})
     }
-    /// The box the person selected, captured and attached to the visible
-    /// thread (errors are told in the Agent's own place).
-    pub(crate) fn attach_region(
-        &mut self,
+
+    /// The area was chosen (`rect` in the window's points, the whole
+    /// content when `whole`): freezes what the agent will be told about it,
+    /// at the moment its picture is read.
+    pub(crate) fn region_moment(
+        &self,
         rect: (f64, f64, f64, f64),
-        agent_project: String,
-        agent_thread: String,
+        whole: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> RegionMoment {
         let region = self.composition_frame().and_then(|f| {
             composition_region(
                 rect,
@@ -388,151 +374,91 @@ impl Controller {
                 f.size,
             )
         });
-        let captured_time = self.time();
-        let mut target_context = self.region_target_context(rect, region, captured_time);
-        let captured_publication = self.published.clone();
-        let capture_kernel = self.kernel.clone();
-        let caption = if region.is_some() {
-            format!("Viewer · {}", clock(captured_time))
+        let time = self.time();
+        let target_context = std::rc::Rc::new(std::cell::RefCell::new(
+            self.region_target_context(rect, whole, region, time),
+        ));
+        let panels = target_context.clone();
+        with_region_panels(self.shell.clone(), rect, window, cx, move |found, _, _| {
+            panels.borrow_mut()["panels"] = json!(found);
+        });
+        let (name, caption) = if whole {
+            ("Powermove window.png".to_owned(), format!("Powermove · {}", clock(time)))
+        } else if region.is_some() {
+            (
+                format!("Viewer {} selection.png", clock(time)),
+                format!("Viewer · {}", clock(time)),
+            )
         } else {
-            "Powermove".into()
+            ("Powermove selection.png".to_owned(), "Powermove".to_owned())
         };
+        RegionMoment {
+            target_context,
+            publication: self.published.clone(),
+            region,
+            time,
+            name,
+            caption,
+        }
+    }
+
+    /// Attaches the frozen picture to the visible thread, told what the
+    /// area held when it was chosen (errors are told in the Agent's own
+    /// place).
+    pub(crate) fn attach_region(
+        &mut self,
+        moment: RegionMoment,
+        selection: pm_shell::region_pick::Selection,
+        agent_project: String,
+        agent_thread: String,
+        cx: &mut Context<Self>,
+    ) {
+        let RegionMoment {
+            target_context,
+            publication,
+            region,
+            time,
+            name,
+            caption,
+        } = moment;
+        let mut target_context = target_context.borrow().clone();
+        target_context["markedUp"] = json!(selection.marked);
         let runtime = self.builtins.runtime.clone();
-        let dimensions = self.dimensions;
-        let project = self.session.as_ref().map(|s| s.project.clone());
-        let viewer =
-            if region.is_some() && self.settling.is_none() && !self.awaiting_extension_effects() {
-                self.viewer.clone().zip(
-                    self.published
-                        .as_ref()
-                        .map(|p| (p.snapshot.doc_id, p.revision())),
-                )
-            } else {
-                None
-            };
+        let image = selection.image;
         let this = cx.weak_entity();
-        with_region_panels(
-            self.shell.clone(),
-            rect,
-            window,
-            cx,
-            region.is_none(),
-            move |panels, window, cx| {
-                target_context["panels"] = serde_json::json!(panels);
-                let job: Box<dyn FnOnce() -> Result<CapturePixels, String> + Send> = match region {
-                    Some(region) => {
-                        let Some(project) = project else { return };
-                        let (time, size) = (captured_time, dimensions);
-                        Box::new(move || {
-                            // At most 1280 wide; the region scales with it. The
-                            // picture the viewer shows at the playhead when it has
-                            // settled (read back, no render: the chip is there at
-                            // once), else the agent's own still, rendered.
-                            let width = viewer_readback_width(size);
-                            let shown = viewer.and_then(|(viewer, (doc, revision))| {
-                                shown_picture(&viewer, doc, revision, time)
-                            });
-                            let (w, h, rgba) = match shown.and_then(|p| p.srgb8(width)) {
-                                Some(read) => read,
-                                None => decode_png(&crate::mcp::still(&project, time, width)?)?,
-                            };
-                            let at_x = |v: u32| (v as f64 * f64::from(w) / size[0]).round() as u32;
-                            let at_y = |v: u32| (v as f64 * f64::from(h) / size[1]).round() as u32;
-                            let whole =
-                                region == (0, 0, size[0].round() as u32, size[1].round() as u32);
-                            let (cw, ch, cut) = crop(
-                                &rgba,
-                                w,
-                                h,
-                                (
-                                    at_x(region.0).min(w.saturating_sub(1)),
-                                    at_y(region.1).min(h.saturating_sub(1)),
-                                    at_x(region.2).max(1),
-                                    at_y(region.3).max(1),
-                                ),
-                            );
-                            let name = if whole {
-                                format!("Frame {}.png", clock(time))
-                            } else {
-                                format!("Frame {} selection.png", clock(time))
-                            };
-                            Ok((name, cw, ch, cut))
-                        })
-                    }
-                    None => {
-                        let frame = window.render_to_image();
-                        window.refresh();
-                        let Ok(frame) = frame else { return };
-                        let scale = window.scale_factor() as f64;
-                        let (fw, fh) = (frame.width(), frame.height());
-                        let (x, y, w, h) = rect;
-                        let region = if w == 0. && h == 0. {
-                            (0, 0, fw, fh)
-                        } else {
-                            let s = |v: f64| (v * scale).round().max(0.) as u32;
-                            (s(x), s(y), s(w).max(1), s(h).max(1))
-                        };
-                        target_context["area"] = serde_json::json!([
-                            region.0.min(fw) as f64 / scale,
-                            region.1.min(fh) as f64 / scale,
-                            region.2.min(fw.saturating_sub(region.0)) as f64 / scale,
-                            region.3.min(fh.saturating_sub(region.1)) as f64 / scale,
-                        ]);
-                        let rgba = frame.into_raw();
-                        Box::new(move || {
-                            let (cw, ch, cut) = crop(&rgba, fw, fh, region);
-                            Ok(("Powermove selection.png".into(), cw, ch, cut))
-                        })
-                    }
-                };
-                cx.spawn(async move |cx| {
-                    let outcome = run_capture(cx.background_executor(), move || {
-                        let current_capture = || {
-                            captured_publication.as_ref().is_none_or(|p| {
-                                capture_kernel.published(&p.project).is_some_and(|now| {
-                                    now.snapshot.doc_id == p.snapshot.doc_id
-                                        && now.revision() == p.revision()
-                                        && now.snapshot.open_comp() == p.snapshot.open_comp()
-                                })
-                            })
-                        };
-                        if !current_capture() {
-                            return Err(
-                            "The document changed before region capture. Select the region again."
-                                .into(),
-                        );
-                        }
-                        if let Some(p) = &captured_publication {
-                            let (layers, unavailable) = region_layers(p, region, captured_time);
-                            target_context["selection"] = json!(p.selection.layers());
-                            target_context["layersUnderBox"] = serde_json::json!(layers);
-                            target_context["unavailableLayerBounds"] =
-                                serde_json::json!(unavailable);
-                        }
-                        let record = region_record(job()?, target_context, &caption)?;
-                        if !current_capture() {
-                            return Err(
-                            "The document changed during region capture. Select the region again."
-                                .into(),
-                        );
-                        }
-                        runtime.ok_or("The Agent panel closed.")?.agent_attach_for(
-                            &agent_project,
-                            &agent_thread,
-                            vec![record],
-                        )
-                    })
-                    .await;
-                    if let Err(message) = outcome {
-                        let _ = this.update(cx, |v, cx| {
-                            v.errors.borrow_mut().tell("Agent", &message);
-                            cx.notify();
-                        });
-                    }
-                })
-                .detach();
-            },
-        );
+        cx.spawn(async move |_, cx| {
+            let outcome = run_capture(cx.background_executor(), move || {
+                if let Some(p) = &publication {
+                    let (layers, unavailable) = region_layers(p, region, time);
+                    target_context["layersUnderBox"] = json!(layers);
+                    target_context["unavailableLayerBounds"] = json!(unavailable);
+                }
+                let record = region_record(
+                    (name, image.width, image.height, image.rgba),
+                    target_context,
+                    &caption,
+                )?;
+                runtime.ok_or("The Agent panel closed.")?.agent_attach_for(
+                    &agent_project,
+                    &agent_thread,
+                    vec![record],
+                )
+            })
+            .await;
+            if let Err(message) = outcome {
+                let _ = this.update(cx, |v, cx| {
+                    v.errors.borrow_mut().tell("Agent", &message);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// A capture's window couldn't be read: told in the Agent's own place.
+    pub(crate) fn region_failed(&mut self, message: &str, cx: &mut Context<Self>) {
+        self.errors.borrow_mut().tell("Agent", message);
+        cx.notify();
     }
 }
 
@@ -612,10 +538,6 @@ mod tests {
             size,
         );
         assert_eq!(region, Some((0, 0, 1080, 3840)));
-        let width = super::viewer_readback_width(size);
-        assert!(
-            (f64::from(width) * size[1] / size[0]).ceil() <= f64::from(super::MAX_CAPTURE_EDGE)
-        );
         let start = Instant::now();
         let task = super::run_capture(&cx.background_executor, move || {
             // This synthetic stall stands in for a GPU fence that may take
@@ -744,7 +666,8 @@ mod tests {
             )
         });
         let rect = if whole_window {
-            (b.x as f64 + 1., b.y as f64 + 1., 0., 0.)
+            let size = cx.update(|window, _| window.viewport_size());
+            (0., 0., f32::from(size.width) as f64, f32::from(size.height) as f64)
         } else {
             (b.x as f64 + 1., b.y as f64 + 1., 4., 4.)
         };
@@ -757,7 +680,6 @@ mod tests {
                     rect,
                     window,
                     cx,
-                    whole_window,
                     move |panels, _, _| *result.borrow_mut() = Some(panels),
                 );
             });

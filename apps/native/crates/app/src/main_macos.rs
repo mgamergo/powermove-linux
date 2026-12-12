@@ -113,17 +113,22 @@ fn profile_refusal(
         }
     };
     let home = home.filter(|h| !h.is_empty()).map(PathBuf::from)?;
-    let product = pm_first_launch::default_paths(&home.join("Library/Application Support"));
+    let support = home.join("Library/Application Support");
     let mine = resolved(&given);
-    [product.native_profile, product.electron_profile]
-        .iter()
-        .any(|p| resolved(p) == mine)
-        .then(|| {
-            format!(
-                "This development build never opens the product's own profile ({}); quitting.",
-                given.display()
-            )
-        })
+    // Both apps' native profiles (Powermove and Powermove Preview) and v1's.
+    [
+        pm_first_launch::beta_profile(&support),
+        support.join(pm_first_launch::preview::PREVIEW.profile_folder),
+        support.join(pm_first_launch::ELECTRON_FOLDER),
+    ]
+    .iter()
+    .any(|p| resolved(p) == mine)
+    .then(|| {
+        format!(
+            "This development build never opens the product's own profile ({}); quitting.",
+            given.display()
+        )
+    })
 }
 
 #[cfg(test)]
@@ -175,13 +180,15 @@ mod profile_guard_tests {
             )
             .is_none()
         );
-        // The product's native and v1 profiles, spelled any way, refuse.
+        // The product's native (Powermove and Preview) and v1 profiles,
+        // spelled any way, refuse.
         let support = home.path().join("Library/Application Support");
         std::fs::create_dir_all(support.join("com.zellzoi.powermove.native-beta")).unwrap();
         let native = support.join("com.zellzoi.powermove.native-beta");
         let roundabout = support.join("Powermove/../com.zellzoi.powermove.native-beta");
         let v1 = support.join("Powermove");
-        for p in [&native, &roundabout, &v1] {
+        let preview = support.join("com.powermove.native.preview");
+        for p in [&native, &roundabout, &v1, &preview] {
             let a = vec![OsString::from("--profile"), p.clone().into_os_string()];
             assert!(
                 super::profile_refusal(&a, Some(MARKED), None, None, h, false).is_some(),
@@ -207,6 +214,16 @@ fn main() -> Result<()> {
         .ok()
         .and_then(|exe| Some(exe.parent()?.parent()?.join("Info.plist")))
         .and_then(|plist| std::fs::read_to_string(plist).ok());
+    // Which app this is (Powermove or Powermove Preview), before any path.
+    preview::identify(info_plist.as_deref());
+    // Extension panels edit with pm.edit's typed commands, planned as the
+    // agent's scripts are.
+    let _ = pm_builtins::WAVEFORM_READER.set(Box::new(|root, asset, from, to, count| {
+        crate::waveforms::peaks(root, asset, from, to, count)
+    }));
+    let _ = pm_builtins::EDIT_PLANNER.set(Box::new(|snapshot, selection, raw, time, state| {
+        pm_mcp::commands::plan_for_extension(snapshot, selection, raw, time, state)
+    }));
     {
         if let Some(refusal) = profile_refusal(
             &args,
@@ -263,6 +280,8 @@ fn main() -> Result<()> {
         || args.first().is_some_and(|a| a == "--studio3d-estimate-probe");
     if !headless {
         platform::route_sigterm();
+    } else if args.iter().any(|a| a == "--powermove-mcp" || a == "--listen") {
+        headless_input::route_signals();
     }
     if args.first().is_some_and(|a| a == "--studio3d-estimate-probe") {
         return studio_estimate_probe::run(&args[1..]);
@@ -324,6 +343,14 @@ fn main() -> Result<()> {
     if mcp_mode && agent_run.is_none() {
         agent_run = pm_agents::mcp_grant_env();
     }
+    // Powermove Preview: the guard against writing to the main app, and the
+    // copy from it when one is due, before anything opens the profile.
+    preview::start(
+        profile.as_deref(),
+        cfg!(debug_assertions)
+            || profile.is_some()
+            || std::env::var_os("PM_NATIVE_NO_ORIGINAL").is_some(),
+    )?;
     if eval_host {
         anyhow::ensure!(!mcp_mode, "Choose one MCP host mode");
         let profile = profile.context("Supply --profile with an isolated eval profile")?;
@@ -332,6 +359,10 @@ fn main() -> Result<()> {
         let checked = first_run::Plan::resolve(Some(profile.clone()), None, std::env::var_os("HOME"))
             .context("Use an isolated native eval profile")?;
         anyhow::ensure!(checked.launch != pm_first_launch::Launch::Migrate, "Eval never migrates a profile");
+        // Headless hosts transcribe with the profile's speech models, as the app does.
+        transcription::install(&profile);
+        cloud::headless_account(profile.clone());
+        pm_agents::skills::install(&profile);
         return mcp_services::headless(profile, exports, launch, None, true);
     }
     // A person's app is never started with a profile or a lane flag.
@@ -354,6 +385,9 @@ fn main() -> Result<()> {
     )
     .context("HOME is required when no native profile override is provided")?;
     let profile = plan.profile.clone();
+    // The editing skills every agent reads: the shipped ones, then the
+    // person's own in this profile.
+    pm_agents::skills::install(&profile);
     // Development builds: a profile holding `cage-report.json` gets the cage
     // account written there each second, for memory reviews of many windows.
     if cfg!(debug_assertions) && profile.join("cage-report.json").exists() {
@@ -380,10 +414,14 @@ fn main() -> Result<()> {
             plan.launch != pm_first_launch::Launch::Migrate,
             "Open Powermove once to finish copying your library"
         );
+        transcription::install(&profile);
         return mcp_services::headless(profile, exports, launch, agent_run, false);
     }
     std::fs::create_dir_all(&profile)?;
     transcription::install(&profile);
+    // The app (never a headless host) moves an existing profile's speech
+    // model; an unset Cloud | Local choice waits for the plan (`cloud`).
+    pm_builtins::speech::migrate(false);
     // Set before any worker exists. This also disables shell NSUserDefaults restoration.
     unsafe {
         std::env::set_var("PM_NATIVE_SHELL_STATE", profile.join("shell-layouts.json"));
@@ -453,6 +491,15 @@ fn main() -> Result<()> {
     .join()
     .map_err(|_| anyhow::anyhow!("Engine initialization panicked"))??;
     diag::line(serde_json::json!({"startup":"engine"}));
+    // Transcribe Speech on Import waits while the viewer plays or draws and
+    // while anything exports.
+    let viewer = engine.export_activity().flag();
+    transcripts::install(
+        &profile,
+        Box::new(move || {
+            viewer.load(std::sync::atomic::Ordering::Acquire) || export_coordinator::exporting()
+        }),
+    );
     gpui_macos::launch::mark("engine");
     // Filled once the library is attached; the MCP server waits for that too.
     let server = Arc::new(std::sync::Mutex::new(None));
@@ -541,6 +588,7 @@ fn main() -> Result<()> {
                 entity.update(cx, |v, _| {
                     v.font_broker = Some(font_broker);
                     v.job_overrides = job_overrides.clone();
+                    v.bridge_windows = Some(bridge_windows.clone());
                 });
                 render_frames::serve_background(&engine, job_overrides.clone());
                 panel_bridge::register(&bridge_windows, &entity, window.window_handle());
@@ -583,6 +631,27 @@ fn main() -> Result<()> {
                     updates::after_launch(profile.clone(), ns, cx);
                 }
                 perf_gate::install(&entity, cx);
+                if let Some(section) = std::env::var_os("PM_NATIVE_OPEN_SETTINGS")
+                    .and_then(|v| v.into_string().ok())
+                    .filter(|v| !v.is_empty())
+                {
+                    let weak = entity.downgrade();
+                    let handle = window.window_handle();
+                    cx.spawn(async move |cx| {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(1200))
+                            .await;
+                        let _ = handle.update(cx, |_, window, cx| {
+                            if let Some(c) = weak.upgrade() {
+                                c.update(cx, |v, cx| {
+                                    v.builtins.settings_page = Some(section);
+                                    v.show_builtin("settings", window, cx);
+                                });
+                            }
+                        });
+                    })
+                    .detach();
+                }
                 Rc::new(session::Bridge(entity))
             }
         }),

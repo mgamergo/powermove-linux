@@ -4,8 +4,10 @@
 //! does, the window's key monitor holds every printable key ([`hold`]) and
 //! hands them to the field, in order, once it has the keyboard. Keys held
 //! when the field never comes are dropped: they were typed for it.
+#[cfg(target_os = "macos")]
+use std::cell::RefCell;
 use std::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     time::{Duration, Instant},
 };
 

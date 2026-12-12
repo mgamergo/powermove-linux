@@ -1481,6 +1481,7 @@ impl GizmoSurface {
             stroke: Some(color),
             width,
             under,
+            halo: None,
         };
         let tip = |shape: Shape, p: [f64; 2], color: [f32; 4]| Mark {
             shape,
@@ -1490,6 +1491,7 @@ impl GizmoSurface {
             stroke: Some(super::MARK_DARK),
             width: m.gizmo_keyline,
             under: false,
+            halo: None,
         };
         let axis_width = 2. * m.gizmo_keyline;
         let mut push = |a: [f64; 2], b: [f64; 2], color: [f32; 4]| {
@@ -2979,6 +2981,14 @@ impl GizmoSurface {
     /// - a trackpad's two-finger scroll orbits, ⇧ pans, ⌃ zooms (⌘ and ⌥
     ///   zoom too, as before), and a pinch zooms.
     /// In camera view the camera itself moves, stored once the input pauses.
+    /// Whether a scroll belongs to the 3D view rather than the 2D viewer.
+    pub(super) fn studio_wheel_owned(&self, _cx: &mut Context<Self>) -> bool {
+        self.studio.scene.is_some()
+            && (self.studio.fly.is_some()
+                || self.studio.nav.is_some()
+                || self.studio.free_look
+                || self.studio.cam_nav.is_some())
+    }
     pub(super) fn studio_wheel(
         &mut self,
         event: &ScrollWheelEvent,

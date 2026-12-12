@@ -33,6 +33,9 @@ type TimelineJob = Pin<
 pub(crate) struct Models {
     pub properties: Properties,
     pub timeline: Option<TimelineClient>,
+    /// The window's `timeline.chrome` contributions, shown over the stored
+    /// workspace in every publication this panel reads.
+    pub(crate) timeline_chrome: std::sync::Arc<crate::chrome::Contributions>,
     pub(crate) timeline_view:
         std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<pm_panel_timeline::TimelineModel>>>>,
     pub(crate) timeline_outline:
@@ -194,6 +197,7 @@ impl Models {
             properties: Properties::default(),
             timeline: None,
             timeline_view: Default::default(),
+            timeline_chrome: Default::default(),
             timeline_outline: Default::default(),
             timeline_source,
             viewer: Default::default(),
@@ -312,7 +316,6 @@ impl Backend {
             .properties
             .vector_selection(&self.native.facts["vectorEdit"]);
         self.native.properties.vector_ghosts = self.native.facts["vectorGhosts"].clone();
-        self.native.properties.svg_changed = self.native.facts["svgChanged"].clone();
         self.native
             .properties
             .focus_part(&self.native.facts["focusPart"]);
@@ -374,6 +377,15 @@ impl Backend {
                     client.model.editing_property = editing;
                     client.model.rebuild_rows();
                 }
+                // The canvas shows the mode the person sees: the outline
+                // beside it never lists tracks over a layers canvas (or the
+                // reverse) while this model catches up with its publication.
+                if let Some(canvas) = outline.as_deref()
+                    && canvas.mode != client.model.mode
+                {
+                    client.model.mode = canvas.mode;
+                    client.model.rebuild_rows();
+                }
                 &client.model
             };
         // Retain modest outlines across scrolls. Only the native host mounts rows;
@@ -388,6 +400,16 @@ impl Backend {
         let mut frame = pm_panel_timeline::v4::project_window(timeline, first, visible)
             .map_err(|e| e.to_string())?;
         frame["composition"] = json!(timeline.index.comp_id);
+        // Send the immutable layer descriptors once per document revision,
+        // rather than serializing the full timeline on every row-window change.
+        let known = &request["knownLayers"];
+        if known["document"] != frame["document"] || known["composition"] != frame["composition"]
+            || known["revision"] != frame["revision"] {
+            frame["layers"] = json!(timeline.index.layers.iter().map(|layer| json!({
+                "id": layer.id, "kind": layer.kind, "name": layer.name.to_string_lossy(),
+                "labelColor": layer.label_color,
+            })).collect::<Vec<_>>());
+        }
         let fps = timeline.index.fps;
         let numbers = layer_numbers(&p);
         let mut display = vec![];
@@ -870,23 +892,10 @@ impl Backend {
         let mut snapshot = window
             .snapshot(panel, range, crate::agent_host::now_ms())
             .map_err(|e| format!("{e:?}"))?;
-        // The images, videos and sounds each reply names, for its cards.
-        let home = reply_home();
-        for item in snapshot["rows"]["items"]
-            .as_array_mut()
-            .into_iter()
-            .flatten()
-        {
-            let value = &mut item["value"];
-            let media: Vec<Value> = reply_media(value, &home)
-                .iter()
-                .map(
-                    |m| json!({"kind":m.kind_name(),"path":m.path,"name":m.name,"remote":m.remote}),
-                )
-                .collect();
-            if !media.is_empty() {
-                value["media"] = json!(media);
-            }
+        // A preview completing during this read must get a newer publication.
+        let sequence = link.sequence();
+        if let Some(rows) = snapshot["rows"]["items"].as_array_mut() {
+            crate::agent_media::decorate(link, active, rows, &reply_home());
         }
         // A step's media or layer, by its name in this project (v1 settles
         // "Sampling interview.mov…"): the row says what it worked on.
@@ -917,6 +926,20 @@ impl Backend {
                 if let Some(found) = found {
                     item["value"]["subjectName"] = json!(found);
                 }
+            }
+        }
+        // The page's own starting suggestions (`agentStarters` on the
+        // active workspace), set by an agent that shaped the interface.
+        if let Some(starters) = self.native.facts["agentStarters"].as_array()
+            && !starters.is_empty()
+        {
+            snapshot["starters"] = json!(starters);
+        }
+        // The cuts still waiting for review, for the Review Cuts card.
+        if let Some(published) = self.published() {
+            let review = crate::cut_review::review(&published);
+            if !review.is_null() {
+                snapshot["cutReview"] = review;
             }
         }
         let session = panel.session(active).map_err(|e| format!("{e:?}"))?;
@@ -987,6 +1010,7 @@ impl Backend {
                     && !b.extra.is_some_and(|e| e.paused),
                 "upgrade": b.upgrade().map(|p| p.name.clone())}))});
         let needs_answer = session.needs_answer();
+        let steering = crate::agent_host::steering(&state, active);
         // A docked panel fills its dock under the dock's own title; the
         // popover has a fixed width, its own title and the floating ground.
         let presentation = if self.native.facts["agentPopover"] == true {
@@ -995,7 +1019,7 @@ impl Backend {
             "docked"
         };
         Ok(
-            json!({"generation":self.identity.generation,"sequence":self.native.agent_link.sequence(),"snapshot":snapshot,"native":{"connection":connection,"signedOut":signed_out,"findingModels":finding_models,"modelGroups":model_groups,"accounts":accounts,"connectedModelName":connected_model_name,"aero":aero,"reason":reason,"presentation":presentation,"atMinimumDockWidth":false,"visible":true,"extensionContext":false,"loadingHistory":false,"dropTarget":false,"needsAnswer":needs_answer,"keyboardFocus":null,"textSelected":false,"hoverRow":null,"increaseContrast":false,"reduceTransparency":false,"reduceMotion":false,"slashCopy":{},"bindings":{"access":"agent.access","model":"agent.model"}}}),
+            json!({"generation":self.identity.generation,"sequence":sequence,"snapshot":snapshot,"native":{"connection":connection,"signedOut":signed_out,"findingModels":finding_models,"modelGroups":model_groups,"accounts":accounts,"connectedModelName":connected_model_name,"aero":aero,"reason":reason,"presentation":presentation,"atMinimumDockWidth":false,"visible":true,"extensionContext":false,"loadingHistory":false,"dropTarget":false,"needsAnswer":needs_answer,"steering":steering,"keyboardFocus":null,"textSelected":false,"hoverRow":null,"increaseContrast":false,"reduceTransparency":false,"reduceMotion":false,"slashCopy":{},"bindings":{"access":"agent.access","model":"agent.model"}}}),
         )
     }
     pub(crate) fn settings_snapshot(&mut self) -> Result<Value, String> {
@@ -1057,10 +1081,35 @@ impl Backend {
                 } else {
                     text("about").unwrap_or_default()
                 };
-                json!({"id":e.id,"name":text("name").unwrap_or_else(|| e.id.clone()),"type":extension_kind(&includes),"source":source,
+                let replaces = host
+                    .and_then(|h| h.get("replaces"))
+                    .and_then(pm_model::Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(pm_model::Value::as_str)
+                            .map(str::to_owned)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let is_fork = !replaces.is_empty() || e.id.ends_with("-fork");
+                let kind = if is_fork {
+                    "Built-in Forks"
+                } else {
+                    extension_kind(&includes)
+                };
+                json!({"id":e.id,"name":text("name").unwrap_or_else(|| e.id.clone()),"type":kind,"source":source,
                     // A D11 Stop turns it off for this run, not in the saved choice.
                     "enabled":e.enabled && !e.stopped_this_run(),"about":about,"includes":includes,
-                    "attention":attention,"author":author.filter(|name| name != "agent"),
+                    "isFork":is_fork,"replaces":replaces,
+                    "attention":attention,
+                    "attentionError":(attention == Some("error")).then(|| host
+                        .and_then(|h| h.get("health"))
+                        .and_then(|h| h.get("error"))
+                        .and_then(pm_model::Value::as_str)
+                        // `Host("…")`: the host's own wrapper, not the reason.
+                        .map(|e| e.strip_prefix("Host(\"").and_then(|e| e.strip_suffix("\")")).unwrap_or(e)))
+                        .flatten(),"author":author.filter(|name| name != "agent"),
                     "shortcuts":[],"files":[],"variables":[],"canArchive":can_archive})
             })
             .collect::<Vec<_>>();
@@ -1082,22 +1131,25 @@ impl Backend {
         let accounts = self.account_rows();
         let speech = crate::speech::status();
         let mut speech_rows = speech.as_ref().map(crate::speech::rows).unwrap_or_default();
-        if let Some(language) = speech_rows
-            .iter_mut()
-            .find(|row| row["id"] == "speech.language")
-        {
-            let fields = self.fields(&json!(["speech.language"]))?;
-            language["binding"] = fields["speech.language"].clone();
+        for id in ["speech.language", "speech.onImport", "speech.cloud", "speech.source"] {
+            if let Some(row) = speech_rows.iter_mut().find(|row| row["id"] == id) {
+                let fields = self.fields(&json!([id]))?;
+                row["binding"] = fields[id].clone();
+            }
         }
         let extensions_state = if self.native.extensions_unavailable.is_some() {
             "unavailable"
         } else {
             "ready"
         };
-        let mut publication = json!({"revision":self.native.settings_sequence,"multiWindow":true,"rows":accounts,"extensions":extensions,"extensionsState":extensions_state,
+        let mut publication = json!({"revision":self.native.settings_sequence,"multiWindow":true,"updates":self.native.facts["updates"].as_bool().unwrap_or(false),"rows":accounts,"extensions":extensions,"extensionsState":extensions_state,
+            "interfaceMods":self.native.facts["interfaceMods"],
             "accountName":self.native.facts["cloud"]["identity"],
             "accountEmail":self.native.facts["cloud"]["email"],
             "speech":speech.as_ref().map(crate::speech::models).unwrap_or_default(),
+            "speechNote":speech.as_ref().and_then(crate::speech::note),
+            // The Models list is in use only while Local is: greyed out otherwise.
+            "speechLocal":speech.as_ref().is_none_or(crate::speech::local_in_use),
             // Settings › Shortcuts, built by the app from the keymap it uses.
             "shortcuts":self.native.facts["shortcuts"],
             // Settings › Project's header (poster, path, the projects open).
@@ -1252,6 +1304,22 @@ impl Backend {
         if channels == Some(&["export".to_owned()][..]) {
             return self.export_publication().map(Some);
         }
+        if channels == Some(&["composition".to_owned()][..]) {
+            let p = self.published().ok_or("No open project")?;
+            return Ok(Some(self.extension_composition_snapshot(&p)));
+        }
+        if channels == Some(&["layers".to_owned()][..]) {
+            let p = self.published().ok_or("No open project")?;
+            return Ok(Some(json!(self.extension_layers_snapshot(&p))));
+        }
+        if channels == Some(&["media".to_owned()][..]) {
+            let p = self.published().ok_or("No open project")?;
+            return Ok(Some(json!(self.extension_media_snapshot(&p))));
+        }
+        if channels == Some(&["viewer.info".to_owned()][..]) {
+            let p = self.published().ok_or("No open project")?;
+            return Ok(Some(self.extension_viewer_info_snapshot(&p)));
+        }
         if self.panel_id == "inspector" && matches!(query, Query::Evaluated) && channels.is_none() {
             return self.inspector_snapshot().map(Some);
         }
@@ -1268,6 +1336,301 @@ impl Backend {
         }
         Ok(None)
     }
+
+    fn active_comp_node<'a>(p: &'a Published) -> Option<(String, &'a pm_model::Node)> {
+        let root = p.snapshot.root()?;
+        if let Some(active_id) = p.snapshot.open_comp()
+            && active_id != "root"
+            && let Some(comp) = root.get("comps").and_then(|c| c.get(&active_id))
+        {
+            return Some((active_id, comp));
+        }
+        Some(("root".into(), root))
+    }
+
+    fn node_str(node: Option<&pm_model::Node>) -> Option<String> {
+        match node?.kind() {
+            pm_model::NodeKind::String(s) => Some(s.to_string_lossy()),
+            _ => None,
+        }
+    }
+
+    fn node_num(node: Option<&pm_model::Node>) -> Option<f64> {
+        match node?.kind() {
+            pm_model::NodeKind::Number(n) if n.is_finite() => Some(*n),
+            pm_model::NodeKind::Object(_) => match node?.get("v")?.kind() {
+                pm_model::NodeKind::Number(n) if n.is_finite() => Some(*n),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn node_bool(node: Option<&pm_model::Node>, default: bool) -> bool {
+        match node.map(pm_model::Node::kind) {
+            Some(pm_model::NodeKind::Bool(b)) => *b,
+            Some(pm_model::NodeKind::Object(_)) => match node.and_then(|n| n.get("v")).map(pm_model::Node::kind) {
+                Some(pm_model::NodeKind::Bool(b)) => *b,
+                _ => default,
+            },
+            _ => default,
+        }
+    }
+
+    fn layer_to_extension_json(index: usize, layer: &pm_model::Node) -> Value {
+        let id = Self::node_str(layer.get("id")).unwrap_or_default();
+        let name = Self::node_str(layer.get("name")).unwrap_or_default();
+        let kind = Self::node_str(layer.get("type")).unwrap_or_default();
+        let start = Self::node_num(layer.get("from"))
+            .or_else(|| Self::node_num(layer.get("start")))
+            .or_else(|| Self::node_num(layer.get("s")))
+            .unwrap_or(0.0);
+        let duration = Self::node_num(layer.get("dur"))
+            .or_else(|| Self::node_num(layer.get("d").and_then(|d| d.get("dur"))))
+            .unwrap_or(0.0);
+        let t = layer.get("t");
+        let pos = t.and_then(|t| t.get("p"));
+        let anchor = t.and_then(|t| t.get("a"));
+        let scale = t.and_then(|t| t.get("s"));
+        let pair = |n: Option<&pm_model::Node>, def: f64| -> (f64, f64) {
+            let v = n.and_then(|n| n.get("v")).or(n);
+            match v.map(pm_model::Node::kind) {
+                Some(pm_model::NodeKind::Array(items)) => (
+                    Self::node_num(items.first()).unwrap_or(def),
+                    Self::node_num(items.get(1)).unwrap_or(def),
+                ),
+                Some(pm_model::NodeKind::Object(_)) => (
+                    Self::node_num(v.and_then(|o| o.get("x"))).unwrap_or(def),
+                    Self::node_num(v.and_then(|o| o.get("y"))).unwrap_or(def),
+                ),
+                _ => (def, def),
+            }
+        };
+        let (x, y) = pair(pos, 0.0);
+        let (ax, ay) = pair(anchor, 0.0);
+        let (sx, sy) = pair(scale, 100.0);
+        let rotation = Self::node_num(t.and_then(|t| t.get("r"))).unwrap_or(0.0);
+        let opacity = Self::node_num(t.and_then(|t| t.get("o"))).unwrap_or(100.0);
+
+        let d = layer.get("d");
+        let content = json!({
+            "text": Self::node_str(d.and_then(|d| d.get("text"))),
+            "fontFamily": Self::node_str(d.and_then(|d| d.get("font"))),
+            "fontSize": Self::node_num(d.and_then(|d| d.get("size"))),
+            "fontWeight": Self::node_num(d.and_then(|d| d.get("weight"))),
+            "color": Self::node_str(d.and_then(|d| d.get("color")))
+                .or_else(|| Self::node_str(d.and_then(|d| d.get("fill")))),
+            "tracking": Self::node_num(d.and_then(|d| d.get("tracking"))),
+            "leading": Self::node_num(d.and_then(|d| d.get("leading"))),
+            "align": Self::node_str(d.and_then(|d| d.get("align"))),
+            "asset": Self::node_str(d.and_then(|d| d.get("asset"))),
+            "comp": Self::node_str(d.and_then(|d| d.get("comp"))),
+        });
+
+        let effects: Vec<Value> = match layer.get("fx").map(pm_model::Node::kind) {
+            Some(pm_model::NodeKind::Array(items)) => items
+                .iter()
+                .map(|fx| {
+                    json!({
+                        "id": Self::node_str(fx.get("id")).unwrap_or_default(),
+                        "type": Self::node_str(fx.get("type")).unwrap_or_default(),
+                        "name": Self::node_str(fx.get("name"))
+                            .or_else(|| Self::node_str(fx.get("type")))
+                            .unwrap_or_default(),
+                        "enabled": Self::node_bool(fx.get("on"), true),
+                        // Its settings as stored: each parameter's value
+                        // (`v`) and keyframes (`kf`).
+                        "params": fx.get("p").map(|p| crate::data::wire(&p.to_value())),
+                    })
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+
+        json!({
+            "id": id,
+            "index": index + 1,
+            "name": name,
+            "type": kind.clone(),
+            "kind": kind,
+            "start": start,
+            "end": start + duration,
+            "duration": duration,
+            "visible": Self::node_bool(layer.get("on"), true),
+            "locked": Self::node_bool(layer.get("lock"), false),
+            "solo": Self::node_bool(layer.get("solo"), false),
+            "shy": Self::node_bool(layer.get("shy"), false),
+            "threeD": Self::node_bool(layer.get("threeD"), false),
+            "muted": Self::node_bool(d.and_then(|d| d.get("audioMuted")), false),
+            "motionBlur": Self::node_bool(layer.get("mblur"), false),
+            "parent": Self::node_str(layer.get("parent")),
+            "group": Self::node_str(layer.get("group")),
+            "blendMode": Self::node_str(layer.get("blend")).unwrap_or_else(|| "normal".into()),
+            "labelColor": Self::node_str(layer.get("label")),
+            "opacity": opacity,
+            "transform": {
+                "x": x,
+                "y": y,
+                "anchorX": ax,
+                "anchorY": ay,
+                "scaleX": sx,
+                "scaleY": sy,
+                "rotation": rotation,
+                "opacity": opacity,
+            },
+            "content": content,
+            "effects": effects,
+            // Where its media plays from, its track (Tracks: 0 is the first
+            // video track) and the mods' own data (`ext.<mod id>`).
+            "sourceIn": d
+                .and_then(|d| d.get("trim"))
+                .and_then(|t| Self::node_num(Some(t)).or_else(|| Self::node_num(t.get("v")))),
+            "speed": Self::node_num(d.and_then(|d| d.get("speed"))),
+            "track": Self::node_num(layer.get("track")),
+            "ext": layer.get("ext").map(|n| crate::data::wire(&n.to_value())),
+        })
+    }
+
+    pub(crate) fn extension_composition_snapshot(&self, p: &Published) -> Value {
+        let Some((id, comp)) = Self::active_comp_node(p) else {
+            return Value::Null;
+        };
+        let work_area = comp.get("work").and_then(|w| match w.kind() {
+            pm_model::NodeKind::Array(items) => Some(json!([
+                Self::node_num(items.first()).unwrap_or(0.0),
+                Self::node_num(items.get(1)).unwrap_or(0.0),
+            ])),
+            _ => None,
+        });
+        let layer_count = match comp.get("layers").map(pm_model::Node::kind) {
+            Some(pm_model::NodeKind::Array(items)) => items.len(),
+            _ => 0,
+        };
+        let fps = Self::node_num(comp.get("fps")).unwrap_or(30.0);
+        let time = self.time();
+        json!({
+            "id": id,
+            "name": Self::node_str(comp.get("name")).unwrap_or_else(|| "Main".into()),
+            "width": Self::node_num(comp.get("w")).unwrap_or(1920.0),
+            "height": Self::node_num(comp.get("h")).unwrap_or(1080.0),
+            "fps": fps,
+            "duration": Self::node_num(comp.get("dur")).unwrap_or(0.0),
+            "background": Self::node_str(comp.get("bg")).unwrap_or_else(|| "#000000".into()),
+            "workArea": work_area,
+            "layerCount": layer_count,
+            "time": time,
+            "frame": (time * fps).round() as i64,
+            "playing": self.native.facts["playing"].as_bool().unwrap_or(false),
+        })
+    }
+
+    pub(crate) fn extension_compositions_list(&self, p: &Published) -> Vec<Value> {
+        let Some(root) = p.snapshot.root() else {
+            return Vec::new();
+        };
+        let active_comp = p.snapshot.open_comp();
+        let active_id = active_comp.as_deref().unwrap_or("root");
+        let summary = |id: &str, comp: &pm_model::Node| {
+            json!({
+                "id": id,
+                "name": Self::node_str(comp.get("name")).unwrap_or_else(|| "Main".into()),
+                "width": Self::node_num(comp.get("w")).unwrap_or(1920.0),
+                "height": Self::node_num(comp.get("h")).unwrap_or(1080.0),
+                "fps": Self::node_num(comp.get("fps")).unwrap_or(30.0),
+                "duration": Self::node_num(comp.get("dur")).unwrap_or(0.0),
+                "active": id == active_id,
+            })
+        };
+        let mut out = vec![summary("root", root)];
+        if let Some(pm_model::NodeKind::Object(entries)) = root.get("comps").map(pm_model::Node::kind) {
+            for (k, v) in entries.iter() {
+                let id_str = k.to_string_lossy();
+                out.push(summary(&id_str, v));
+            }
+        }
+        out
+    }
+
+    pub(crate) fn extension_layers_snapshot(&self, p: &Published) -> Vec<Value> {
+        let Some((_, comp)) = Self::active_comp_node(p) else {
+            return Vec::new();
+        };
+        match comp.get("layers").map(pm_model::Node::kind) {
+            Some(pm_model::NodeKind::Array(items)) => items
+                .iter()
+                .enumerate()
+                .map(|(i, layer)| Self::layer_to_extension_json(i, layer))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub(crate) fn extension_selected_layers_snapshot(&self, p: &Published) -> Vec<Value> {
+        let selected: std::collections::HashSet<&str> =
+            p.selection.layers().iter().map(String::as_str).collect();
+        if selected.is_empty() {
+            return Vec::new();
+        }
+        let Some((_, comp)) = Self::active_comp_node(p) else {
+            return Vec::new();
+        };
+        match comp.get("layers").map(pm_model::Node::kind) {
+            Some(pm_model::NodeKind::Array(items)) => items
+                .iter()
+                .enumerate()
+                .filter(|(_, layer)| {
+                    Self::node_str(layer.get("id"))
+                        .as_deref()
+                        .is_some_and(|id| selected.contains(id))
+                })
+                .map(|(i, layer)| Self::layer_to_extension_json(i, layer))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub(crate) fn extension_media_snapshot(&self, p: &Published) -> Vec<Value> {
+        let Some(root) = p.snapshot.root() else {
+            return Vec::new();
+        };
+        let Some(pm_model::NodeKind::Object(entries)) = root.get("assets").map(pm_model::Node::kind)
+        else {
+            return Vec::new();
+        };
+        entries
+            .iter()
+            .map(|(id, asset)| {
+                let id_str = id.to_string_lossy();
+                json!({
+                    "id": id_str,
+                    "name": Self::node_str(asset.get("name")).unwrap_or_else(|| id_str.clone()),
+                    "kind": Self::node_str(asset.get("kind"))
+                        .or_else(|| Self::node_str(asset.get("type")))
+                        .unwrap_or_else(|| "media".into()),
+                    "width": Self::node_num(asset.get("w")).or_else(|| Self::node_num(asset.get("width"))),
+                    "height": Self::node_num(asset.get("h")).or_else(|| Self::node_num(asset.get("height"))),
+                    "fps": Self::node_num(asset.get("fps")),
+                    "duration": Self::node_num(asset.get("dur")).or_else(|| Self::node_num(asset.get("duration"))),
+                    "folderId": Self::node_str(asset.get("folder")),
+                    "ext": asset.get("ext").map(|n| crate::data::wire(&n.to_value())),
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn extension_viewer_info_snapshot(&self, p: &Published) -> Value {
+        let comp = self.extension_composition_snapshot(p);
+        json!({
+            "composition": comp,
+            "time": self.time(),
+            "playing": self.native.facts["playing"].as_bool().unwrap_or(false),
+            "channels": self.native.facts["channels"],
+            "effectiveQuality": self.native.facts["effectiveQuality"],
+            "stage": self.native.facts["stage"],
+            "tool": self.native.facts["tool"]["tool"],
+        })
+    }
+
     pub(crate) fn start_timeline(&mut self, intent: Value) -> Result<(), String> {
         if self.native.timeline_job.is_some() || self.native.timeline_effect_pending != 0 {
             return Err("Timeline command pending".into());
@@ -2539,25 +2902,35 @@ impl Backend {
                         link.touch();
                         return Ok(NativeCommand::Value(self.agent_snapshot()?));
                     }
+                    if matches!(
+                        action["type"].as_str(),
+                        Some("cutOpen" | "cutPlay" | "cutKeep" | "cutRestore")
+                    ) {
+                        // Review Cuts: the window acts on the open project
+                        // (the playhead, playback, one kernel write).
+                        drop(state);
+                        self.native
+                            .platform
+                            .push(("agent.cut".into(), action.clone()));
+                        return Ok(NativeCommand::Value(self.agent_snapshot()?));
+                    }
                     if action["type"] == "openMedia" {
                         // Only a file or address one of this thread's replies
                         // (archived conversation or live active-run trace) names.
                         let path = action["path"].as_str().unwrap_or_default();
                         let home = reply_home();
                         let session = state.panel.session(&thread).map_err(|e| format!("{e:?}"))?;
-                        let media = session
+                        let rows = session
                             .conversation
                             .values()
                             .flat_map(prose_rows)
-                            .chain(session.trace.rows.values())
-                            .flat_map(|row| reply_media(row, &home))
-                            .find(|m| m.path == path)
-                            .ok_or("This file can't be opened from here.")?;
+                            .chain(session.trace.rows.values());
+                        let media = crate::agent_media::action(
+                            rows, &home, path, action["reveal"] == true, &link.files,
+                        )
+                        .ok_or("This file can't be opened from here.")?;
                         drop(state);
-                        self.native.platform.push((
-                            "agent.media".into(),
-                            json!({"path":media.path,"remote":media.remote,"reveal":action["reveal"] == true}),
-                        ));
+                        self.native.platform.push(("agent.media".into(), media));
                         return Ok(NativeCommand::Value(self.agent_snapshot()?));
                     }
                     if action["type"] == "openResultPanel" {
@@ -2659,7 +3032,9 @@ impl Backend {
                     }
                     crate::agent_host::admit(action, link.available(admission_provider), live)?;
                     let sending = crate::agent_host::sends(action);
-                    let queue = sending && crate::agent_host::queue_composer_send(&state, &thread)?;
+                    let queue = sending
+                        && (live && crate::agent_host::asks_to_queue(action)
+                            || crate::agent_host::queue_composer_send(&state, &thread)?);
                     if sending && !queue && !live && state.panel.active_runs() >= 8 {
                         return Err(
                             "Eight agents are already running. Wait for one to finish.".into()
@@ -2697,6 +3072,36 @@ impl Backend {
                         queue,
                     )
                     .map_err(|e| format!("{e:?}"))?;
+                    // A queued message sent now reaches the turn as a word
+                    // mid-turn where its harness takes one (or, while it
+                    // can't this instant, waits in the queue again); only a
+                    // running `codex exec` turn restarts with it.
+                    let effect = match effect {
+                        Some(mut effect)
+                            if action["type"] == "queueSend"
+                                && matches!(
+                                    effect.kind,
+                                    pm_panel_agentpanel::model::EffectKind::Send {
+                                        steer: true,
+                                        ..
+                                    }
+                                ) =>
+                        {
+                            if !effect
+                                .target
+                                .run
+                                .as_deref()
+                                .is_some_and(|run| state.runs.restarts_to_steer(run))
+                            {
+                                state
+                                    .panel
+                                    .track_live_direction(&mut effect)
+                                    .map_err(|e| format!("{e:?}"))?;
+                            }
+                            Some(effect)
+                        }
+                        effect => effect,
+                    };
                     if action["type"] == "draft"
                         && let Some(text) = action["text"].as_str()
                     {
@@ -2752,11 +3157,22 @@ impl Backend {
                     }
                 };
                 if let Some(effect) = effect {
-                    use pm_panel_agentpanel::model::{EffectKind, ShellAction};
+                    use pm_panel_agentpanel::model::{EffectKind, SettingsPage, ShellAction};
                     let now = crate::agent_host::now_ms();
                     let mut store = KernelStore::new(self.kernel.clone(), self.application);
                     let operation = match &effect.kind {
-                        EffectKind::OpenSettings => Some(("agent.settings", Value::Null)),
+                        EffectKind::OpenSettings(page) => Some((
+                            "agent.settings",
+                            json!({
+                                "section": match page {
+                                    SettingsPage::Account => "account",
+                                    SettingsPage::Providers => "providers",
+                                }
+                            }),
+                        )),
+                        EffectKind::OpenSpeechSettings => {
+                            Some(("agent.settings", json!({"section":"transcription"})))
+                        }
                         EffectKind::Subscribe => Some(("agent.subscribe", Value::Null)),
                         EffectKind::Shell(ShellAction::Open) => Some(("agent.open", Value::Null)),
                         EffectKind::Shell(ShellAction::Close) => Some(("agent.close", Value::Null)),
@@ -2960,6 +3376,27 @@ impl Backend {
                     }],
                 }));
             }
+            "theme.schema" => {
+                let scheme = match args["scheme"].as_str() {
+                    Some("light") => pm_design::Scheme::Light,
+                    _ => pm_design::Scheme::Dark,
+                };
+                let override_state: Option<pm_design::ThemeOverride> = if args["override"].is_object() {
+                    Some(
+                        serde_json::from_value(args["override"].clone())
+                            .map_err(|e| format!("Invalid theme override: {e}"))?,
+                    )
+                } else {
+                    self.kernel
+                        .state()
+                        .settings
+                        .get("themeOverride")
+                        .and_then(|v| serde_json::from_value(wire(v)).ok())
+                };
+                json!({
+                    "tokens": crate::settings::theme_tokens_schema(scheme, override_state.as_ref())?
+                })
+            }
             "export.preset.save" => {
                 let state = self.kernel.state();
                 let presets = crate::delivery::save_preset(
@@ -3106,11 +3543,14 @@ fn profile_key(key: &str) -> bool {
     matches!(
         key,
         "themeMode"
+            | "themeOverride"
+            | "chromeOverride"
             | "previewMemoryMiB"
             | "autoDownloadCloudMedia"
             | "restoreWindows"
             | "openProjectsIn"
             | "shareUsageData"
+            | "autoDownloadUpdates"
     )
 }
 
@@ -3141,18 +3581,6 @@ pub(crate) fn layer_numbers(p: &Published) -> bool {
 /// The home folder `~/` paths in replies resolve against.
 fn reply_home() -> std::path::PathBuf {
     std::env::var_os("HOME").map(Into::into).unwrap_or_default()
-}
-/// The media an agent's prose names: an assistant message, or a text step of
-/// a run's trace (one row each in the panel); none for anything else.
-fn reply_media(
-    row: &Value,
-    home: &std::path::Path,
-) -> Vec<pm_services::surfaces::agent_reply::ReplyMedia> {
-    let prose = (row["role"] == "assistant" && row["error"] != true) || row["kind"] == "text";
-    if !prose {
-        return Vec::new();
-    }
-    pm_services::surfaces::agent_reply::reply_media(row["text"].as_str().unwrap_or_default(), home)
 }
 /// Every row of a stored message that can carry agent prose.
 fn prose_rows(message: &Value) -> Vec<&Value> {
@@ -3190,7 +3618,8 @@ pub(crate) fn mod_records(
 }
 /// The kinds Settings › Extensions sorts by, in the order it lists them
 /// (v1.3.2 `EXTENSION_GROUPS`).
-pub(crate) const EXTENSION_KINDS: [&str; 7] = [
+pub(crate) const EXTENSION_KINDS: [&str; 8] = [
+    "Built-in Forks",
     "Effects",
     "Panels",
     "Appearance",

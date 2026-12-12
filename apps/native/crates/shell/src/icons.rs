@@ -86,6 +86,9 @@ pub fn glyph(name: &str) -> Option<Glyph> {
         // The Agent composer's "+": the same plus in Pierre's 1.5 px line,
         // drawn large and light beside the draft.
         "composer.add" => g(drawn!("plus-thin")),
+        // The composer's capture: a viewfinder's four corners round a dot,
+        // in the same line as its "+".
+        "composer.capture" => g(drawn!("capture")),
         // The composer's Send and Stop, inside their circle.
         "composer.send" => turned(pierre!("Arrow"), 1),
         "composer.stop" => g(drawn!("stop")),
@@ -131,11 +134,11 @@ pub fn glyph(name: &str) -> Option<Glyph> {
         "gearshape" => g(pierre!("GearFill")),
         "sparkles" => g(pierre!("Sparkles")),
         "square.grid.2x2" => g(drawn!("grid")),
-        "trash" => g(pierre!("BinFill")),
+        "trash" => g(drawn!("trash")),
         "clock.fill" => g(drawn!("recents")),
         "basket.fill" => g(drawn!("store")),
         "person.crop.circle.fill" => g(drawn!("account")),
-        "folder" => g(pierre!("Folder")),
+        "folder" | "folder.fill" | "finder" => g(pierre!("Folder")),
         "list.bullet" => g(pierre!("ListUnordered")),
         "link" => g(pierre!("Link")),
         "icloud.and.arrow.down" => g(pierre!("Download")),
@@ -164,6 +167,11 @@ pub fn glyph(name: &str) -> Option<Glyph> {
         "vector.bend" => g(drawn!("bend")),
         "scissors" => g(drawn!("cut")),
         "textformat" => g(pierre!("Type")),
+        // The timeline's edit tools (the toolbar's Select segment): Selection is the
+        // toolbar's arrow; Split is a razor blade; the trim tools (Roll,
+        // Ripple, Slip, Slide) share an edit line with a handle each side.
+        "timeline.blade" => g(drawn!("blade")),
+        "timeline.trim" => g(drawn!("trim")),
         "square" | "square.fill" => g(drawn!("rectangle")),
         "app" => g(pierre!("Squircle")),
         "circle" => g(pierre!("CircleFill")),
@@ -196,6 +204,8 @@ pub fn glyph(name: &str) -> Option<Glyph> {
         "wand.and.rays" | "wand.and.stars" => g(drawn!("wand")),
         "point.topleft.down.to.point.bottomright.curvepath" => g(drawn!("path")),
         "arrow.right.and.line.vertical.and.arrow.left" => g(drawn!("squeeze")),
+        // The timeline's snapping switch: Pierre has no magnet.
+        "magnet" => g(drawn!("magnet")),
         "captions.bubble" => g(pierre!("CommentFill")),
         // Layer kinds (rows, the Project panel).
         "film" => g(drawn!("film")),
@@ -214,7 +224,6 @@ pub fn glyph(name: &str) -> Option<Glyph> {
         "square.stack.3d.up" | "square.stack.3d.down.right" => g(pierre!("Layers")),
         // Agent provider marks in the composer model picker.
         "provider.openai" => g(drawn!("provider-openai")),
-        "provider.claude" => g(drawn!("provider-claude")),
         // Onboarding's community links, monochrome.
         "brand.discord" => g(pierre!("BrandDiscord")),
         "brand.github" => g(pierre!("BrandGithub")),
@@ -325,9 +334,47 @@ pub fn pen_cursor_png(mark: u8, accent: u32) -> Option<Vec<u8>> {
     pixmap.encode_png().ok()
 }
 
+/// The viewer's turn cursor (24 pt at 3×): a quarter arc with an arrow at
+/// each end, black on a white outline like AppKit's own cursors. Its arc
+/// wraps a box corner that points `degrees` on screen (x right, y down);
+/// the hot spot is the arc's middle, at the centre.
+pub fn rotate_cursor_png(degrees: f32) -> Option<Vec<u8>> {
+    // Drawn for the top-right corner (−45°): the arc's centre sits inside
+    // the box, below-left of the hot spot.
+    let turn = degrees + 45.;
+    let shape = r#"<path d="M6.2 9.5A8.5 8.5 0 0 1 14.5 17.8" fill="none"/>
+        <path d="M3.4 9.5 6.4 6.9v5.2zM14.5 20.6l2.6-3h-5.2z"/>"#;
+    let artwork = format!(
+        r##"<svg width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+        <g transform="rotate({turn} 12 12) translate(0.3 -0.3)" stroke-linejoin="round" stroke-linecap="round">
+        <g fill="white" stroke="white" stroke-width="3.2">{shape}</g>
+        <g fill="black" stroke="black" stroke-width="1.3">{shape}</g>
+        </g>
+        </svg>"##,
+    );
+    let tree = usvg::Tree::from_str(&artwork, &usvg::Options::default()).ok()?;
+    let mut pixmap = tiny_skia::Pixmap::new(72, 72)?;
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::from_scale(3., 3.),
+        &mut pixmap.as_mut(),
+    );
+    pixmap.encode_png().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_turn_cursor_follows_its_corner() {
+        let corner = rotate_cursor_png(-45.).expect("turn cursor artwork");
+        assert_ne!(
+            Some(&corner),
+            rotate_cursor_png(45.).as_ref(),
+            "another corner, another arc"
+        );
+    }
 
     #[test]
     fn vector_pen_cursors_have_distinct_accent_marks() {
@@ -352,6 +399,7 @@ mod tests {
         "distribute.vertical.center",
         "plus",
         "composer.add",
+        "composer.capture",
         "composer.send",
         "composer.stop",
         "composer.chevron",
@@ -417,6 +465,7 @@ mod tests {
         "wand.and.stars",
         "point.topleft.down.to.point.bottomright.curvepath",
         "arrow.right.and.line.vertical.and.arrow.left",
+        "magnet",
         "captions.bubble",
         "film",
         "film.stack",

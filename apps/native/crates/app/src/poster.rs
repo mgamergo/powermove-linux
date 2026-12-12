@@ -10,7 +10,7 @@
 #[path = "linux_compile/poster.rs"]
 mod linux;
 #[cfg(target_os = "linux")]
-pub(crate) use linux::thumbnail;
+pub(crate) use linux::{capture_frames, thumbnail};
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use linux::render as render_for_test;
 #[cfg(target_os = "linux")]
@@ -122,7 +122,7 @@ pub(crate) fn blank(stamp_file: &Path) -> Option<bool> {
 pub(crate) fn missing_file(dir: &Path, id: &str) -> PathBuf {
     files(dir, id).0.with_extension("missing")
 }
-/// A trashed project's poster is removed; Put Back draws it again when needed.
+/// Removes a project's cached Home card poster (e.g. after discarding edits).
 pub(crate) fn forget(dir: &Path, id: &str) {
     let (image, stamp) = files(dir, id);
     let _ = std::fs::remove_file(missing_file(dir, id));
@@ -298,9 +298,14 @@ pub(crate) fn write(
     let height = (WIDTH as f64 * h as f64 / w.max(1) as f64).round() as u32;
     let (file, stamp_file) = files(dir, id);
     let kept = self::stamp(&stamp_file).and_then(|(_, at)| at);
+    let sample_times = if shows == Some(false) {
+        vec![0.]
+    } else {
+        times(duration, kept)
+    };
     let mut first = None;
     let mut chosen = None;
-    for time in times(duration, kept) {
+    for time in sample_times {
         let png = match renderer(&FrameRequest {
             time,
             width: WIDTH,
@@ -771,8 +776,14 @@ mod tests {
         }
         // An empty project's flat frame is its poster, and it is blank.
         std::fs::remove_file(&last).unwrap();
-        let flat: FrameRenderer = Arc::new(|_| Ok(frame(|_, _| [35, 35, 35, 255])));
+        let blank_draws = Arc::new(std::sync::Mutex::new(0));
+        let count = blank_draws.clone();
+        let flat: FrameRenderer = Arc::new(move |_| {
+            *count.lock().unwrap() += 1;
+            Ok(frame(|_, _| [35, 35, 35, 255]))
+        });
         assert!(write(&flat, Some(Arc::new(published(serde_json::json!([])))), &dir, "P2", 1, (1920, 1080), None).is_some());
+        assert_eq!(*blank_draws.lock().unwrap(), 1);
         assert_eq!(blank(&files(&dir, "P2").1), Some(true));
     }
 

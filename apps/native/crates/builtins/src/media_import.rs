@@ -5,6 +5,7 @@ use crate::{
     Builtins, RetainedAsset,
     svg_import::{self, ImportedSvg, SvgMode},
 };
+use pm_kernel::commands::transform::FrameFit;
 use pm_kernel::{
     Caller, Command, KernelError, LayerCommand, Published, Reply, Request, SelectionCall,
     TransactionError, media_archive::Archive,
@@ -346,6 +347,9 @@ pub struct ImportRequest {
     /// How long a placed still lasts (Settings › Media › Still Duration;
     /// `None`: until the composition ends).
     pub still: Option<f64>,
+    /// How media whose size differs from the composition lands (Settings ›
+    /// Media › Media Not the Frame Size; `None`: at its own size).
+    pub fit: Option<FrameFit>,
     /// The Tracks timeline: placed files lie end to end from `place_at`
     /// instead of on top of each other ([`TrackRun`]).
     pub track_run: Option<TrackRun>,
@@ -380,6 +384,19 @@ impl ImportProgress {
 pub struct PlacedAs {
     pub name: String,
     pub fit: Option<(f64, f64)>,
+}
+/// How placed media lands: how long a still lasts (`None`: to the
+/// composition's end) and how a picture whose size differs from the
+/// composition is placed in its frame (`None`: at its own size, centred).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Placing {
+    pub still: Option<f64>,
+    pub fit: Option<FrameFit>,
+}
+impl From<Option<f64>> for Placing {
+    fn from(still: Option<f64>) -> Self {
+        Self { still, fit: None }
+    }
 }
 /// File ▸ Import Image Sequence…'s choice, with the line its progress reads from.
 #[derive(Debug, Default)]
@@ -429,17 +446,24 @@ pub struct ChosenSequence {
 pub struct TrackRun {
     /// Each clip's area (audio or not), lane, start and end.
     pub occupied: Vec<(bool, u32, f64, f64)>,
+    /// Optional target `(is_audio, lane)` when dropping onto a specific track.
+    pub preferred_lane: Option<(bool, u32)>,
 }
 impl TrackRun {
-    /// The lowest lane of the area with nothing in `from..end`.
+    /// The lowest lane of the area (at or above any matching `preferred_lane`)
+    /// with nothing in `from..end`.
     pub fn lane(&self, audio: bool, from: f64, end: f64) -> u32 {
-        (0..)
+        let start = self
+            .preferred_lane
+            .filter(|&(a, _)| a == audio)
+            .map_or(0, |(_, lane)| lane);
+        (start..)
             .find(|lane| {
                 !self.occupied.iter().any(|&(a, l, f, e)| {
                     a == audio && l == *lane && f < end - 1e-6 && e > from + 1e-6
                 })
             })
-            .unwrap_or(0)
+            .unwrap_or(start)
     }
 }
 /// A file about to be imported: what identifies it.
@@ -961,7 +985,8 @@ impl Builtins {
                 None => fresh.push(path),
             }
         }
-        let (place_at, place_index, still) = (request.place_at, request.place_index, request.still);
+        let (place_at, place_index) = (request.place_at, request.place_index);
+        let still = Placing { still: request.still, fit: request.fit };
         let run = request.track_run.clone();
         let svg = request.svg;
         let mut outcome = if fresh.is_empty() {
@@ -1065,7 +1090,7 @@ impl Builtins {
         assets: &[String],
         at: f64,
         index: Option<usize>,
-        still: Option<f64>,
+        still: Placing,
         run: Option<&TrackRun>,
         svg: SvgPlacement,
         svg_sources: &std::collections::HashMap<String, PathBuf>,
@@ -1422,7 +1447,7 @@ impl Builtins {
                         at,
                         request.place_index,
                         request.placed_as.as_ref(),
-                        request.still,
+                        Placing { still: request.still, fit: request.fit },
                         request.track_run.as_ref(),
                         request.svg,
                     )
@@ -1514,7 +1539,7 @@ pub fn place_items(
     compositions: &[String],
     at: f64,
     index: Option<usize>,
-    still: Option<f64>,
+    still: impl Into<Placing>,
 ) -> Result<(Vec<String>, Vec<Command>), String> {
     let (layers, commands, _) = place_items_with_svg(
         published,
@@ -1534,7 +1559,21 @@ pub fn place_items_with_svg(
     compositions: &[String],
     at: f64,
     index: Option<usize>,
-    still: Option<f64>,
+    still: impl Into<Placing>,
+    svg: SvgPlacement,
+) -> Result<(Vec<String>, Vec<Command>, Vec<ImportedSvg>), String> {
+    place_items_in_tracks(published, assets, compositions, at, index, still, None, svg)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn place_items_in_tracks(
+    published: &Published,
+    assets: &[String],
+    compositions: &[String],
+    at: f64,
+    index: Option<usize>,
+    still: impl Into<Placing>,
+    run: Option<&TrackRun>,
     svg: SvgPlacement,
 ) -> Result<(Vec<String>, Vec<Command>, Vec<ImportedSvg>), String> {
     let root = published.snapshot.root().ok_or("Open a project first")?;
@@ -1553,8 +1592,8 @@ pub fn place_items_with_svg(
         at,
         index,
         None,
-        still,
-        None,
+        still.into(),
+        run,
         svg,
     )
     .ok_or("Open a project first")?;
@@ -1563,6 +1602,7 @@ pub fn place_items_with_svg(
         .get("comps")
         .map(|c| c.to_value())
         .unwrap_or(Value::Null);
+    let mut comp_at = at;
     for (n, id) in compositions.iter().enumerate() {
         if open.as_deref() == Some(id.as_str()) {
             return Err("A composition can't be placed inside itself".into());
@@ -1572,10 +1612,16 @@ pub fn place_items_with_svg(
             .ok_or("That composition is no longer in the project")?;
         let number =
             |key: &str, default: f64| comp.get(key).and_then(Value::as_f64).unwrap_or(default);
+        let dur = number("dur", 1.);
         let mut content = Map::new();
         content.insert("comp", Value::from(id.as_str()));
         content.insert("w", Value::from(number("w", 1920.)));
         content.insert("h", Value::from(number("h", 1080.)));
+        let track = run.map(|r| r.lane(false, comp_at, comp_at + dur));
+        let from = run.map(|_| comp_at);
+        if run.is_some() {
+            comp_at += dur;
+        }
         let layer = pm_kernel::commands::new_id("L");
         layers.push(layer.clone());
         commands.push(
@@ -1584,8 +1630,8 @@ pub fn place_items_with_svg(
                 layer_type: "precomp".into(),
                 comp: None,
                 name: comp.get("name").and_then(Value::as_str).map(str::to_owned),
-                from: None,
-                duration: Some(number("dur", 1.)),
+                from,
+                duration: Some(dur),
                 content,
                 properties: Map::new(),
                 color: None,
@@ -1596,7 +1642,7 @@ pub fn place_items_with_svg(
                 visible: None,
                 shy: None,
                 collapsed: None,
-                track: None,
+                track,
                 time: at,
             }))
             .into(),
@@ -1656,7 +1702,7 @@ pub fn comp_from_asset(
         0.,
         None,
         None,
-        None,
+        Placing::default(),
         None,
         SvgPlacement {
             center: field("w").zip(field("h")).map(|(w, h)| (w / 2., h / 2.)),
@@ -1850,7 +1896,7 @@ fn placement(
     at: f64,
     index: Option<usize>,
     placed_as: Option<&PlacedAs>,
-    still: Option<f64>,
+    placing: Placing,
     run: Option<&TrackRun>,
     svg: SvgPlacement,
 ) -> Option<(Vec<String>, Vec<Command>, Vec<ImportedSvg>)> {
@@ -1877,7 +1923,7 @@ fn placement(
             .get("dur")
             .and_then(Value::as_f64)
             .filter(|n| *n > 0.)
-            .unwrap_or_else(|| still.unwrap_or_else(|| (dur - from).max(1. / fps)))
+            .unwrap_or_else(|| placing.still.unwrap_or_else(|| (dur - from).max(1. / fps)))
     };
     let audio = |asset: &Value| asset.get("kind").and_then(Value::as_str) == Some("audio");
     // In the Tracks timeline (`run`), one after another from `at`, each
@@ -2048,6 +2094,24 @@ fn placement(
         };
         let layer = pm_kernel::commands::new_id("L");
         layers.push(layer.clone());
+        // A picture that is not the composition's size lands as the
+        // setting says, through Layer ▸ Transform's own command.
+        let framed = placing
+            .fit
+            .filter(|_| layer_type == "image" || layer_type == "video")
+            .filter(|_| !is_svg && placed_as.is_none_or(|p| p.fit.is_none()))
+            .filter(|_| match (field("w"), field("h")) {
+                (Some(aw), Some(ah)) => (aw - w).abs() > 0.5 || (ah - h).abs() > 0.5,
+                _ => false,
+            })
+            .map(|fit| {
+                pm_kernel::TransformCommand::Frame {
+                    layer_ids: vec![layer.clone()],
+                    fit,
+                    time: if run.is_some() { start } else { at },
+                }
+                .into()
+            });
         let name = match placed_as {
             Some(placed) => Some(placed.name.clone()),
             None => asset.get("name").and_then(Value::as_str).map(str::to_owned),
@@ -2087,6 +2151,7 @@ fn placement(
             }))
             .into(),
         );
+        commands.extend(framed);
         added_rows += 1;
     }
     Some((layers, commands, notices))
@@ -2764,6 +2829,7 @@ mod tests {
         // Lane 0 holds a clip across the run; lane 1 is free.
         let run = TrackRun {
             occupied: vec![(false, 0, 0., 10.), (true, 0, 0., 10.)],
+            ..Default::default()
         };
         let outcome = f
             .runtime
@@ -2832,6 +2898,7 @@ mod tests {
                     .collect(),
                     track_run: Some(TrackRun {
                         occupied: vec![(false, 0, 0., 30.), (false, 1, 0., 30.)],
+                        ..Default::default()
                     }),
                     ..Default::default()
                 },
@@ -2867,6 +2934,21 @@ mod tests {
             later.contains(&(20., 2.)) && later.contains(&(22., 2.)),
             "{later:?}"
         );
+        // Dropping directly onto a specific track (e.g. V2 / A2) honors that lane when free,
+        // and bumps upward only if occupied on the same media kind.
+        let targeted = TrackRun {
+            occupied: vec![(false, 2, 0., 5.)],
+            preferred_lane: Some((false, 1)),
+            ..Default::default()
+        };
+        assert_eq!(targeted.lane(false, 0., 2.), 1);
+        assert_eq!(targeted.lane(true, 0., 2.), 0);
+        let occupied_target = TrackRun {
+            occupied: vec![(false, 1, 0., 5.)],
+            preferred_lane: Some((false, 1)),
+            ..Default::default()
+        };
+        assert_eq!(occupied_target.lane(false, 0., 2.), 2);
     }
     /// Imports `paths` as the Project panel does, with `originals` the
     /// files the project's items play from now.

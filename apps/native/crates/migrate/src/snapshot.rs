@@ -23,7 +23,7 @@ pub enum BlobCopy {
         max_bytes: u64,
         max_files: usize,
     },
-    /// Complete APFS snapshot, with no streaming fallback. Check the caller's
+    /// Complete copy-on-write snapshot, with no streaming fallback. Check the caller's
     /// free-space floor before and after every clone, regardless of logical size.
     CloneAll {
         min_free: u64,
@@ -418,7 +418,7 @@ impl Snapshot {
                 &source,
                 destination,
                 expected.size,
-                BlobCopy::CloneAll { min_free },
+                BlobCopy::Deferred { min_free },
             )?;
             ensure!(
                 &stamp(open_regular(&source)?.metadata()?)? == expected,
@@ -581,7 +581,9 @@ pub(crate) fn open_regular(path: &Path) -> Result<File> {
     }
     let f = crate::source_access::open(
         path,
-        OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW),
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK),
     )?;
     ensure!(f.metadata()?.is_file(), "not a regular file");
     Ok(f)
@@ -617,54 +619,83 @@ fn hash_file_with(path: &Path, mut read: impl FnMut(u64)) -> Result<(String, u64
     Ok((hash.finalize().to_hex().to_string(), size))
 }
 pub(crate) fn copy_verified_length(source: &Path, destination: &Path, size: u64) -> Result<()> {
-    let mut input = open_regular(source)?;
-    ensure!(input.metadata()?.len() == size, "source length changed");
-    if !try_clone(source, destination)? {
-        check_space(destination.parent().context("copy needs a parent")?, size)?;
-        let mut out = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(destination)?;
-        let copied = std::io::copy(&mut input, &mut out)?;
-        ensure!(copied == size, "source length changed during copy");
-        out.sync_all()?;
-    } else {
-        File::open(destination)?.sync_all()?;
-    }
-    ensure!(
-        fs::metadata(destination)?.len() == size,
-        "copy length mismatch"
-    );
-    Ok(())
+    copy_snapshot_file(source, destination, size, BlobCopy::All)
 }
+
 fn copy_snapshot_file(
     source: &Path,
     destination: &Path,
     size: u64,
     policy: BlobCopy,
 ) -> Result<()> {
-    if let BlobCopy::CloneAll { min_free } | BlobCopy::Deferred { min_free } = policy {
-        let parent = destination.parent().context("clone needs parent")?;
-        let floor = min_free.max(MIN_FREE);
-        check_capacity_above(fs2::available_space(parent)?, floor, 0)
-            .context("clone snapshot free-space floor required")?;
-        let input = open_regular(source)?;
-        ensure!(input.metadata()?.len() == size, "source length changed");
+    let parent = destination.parent().context("copy needs a parent")?;
+    let floor = match policy {
+        BlobCopy::CloneAll { min_free } | BlobCopy::Deferred { min_free } => min_free.max(MIN_FREE),
+        _ => MIN_FREE,
+    };
+    let check = |needed| check_capacity_above(fs2::available_space(parent)?, floor, needed);
+    check(0).context("snapshot free-space floor required")?;
+    copy_or_clone(source, destination, size, || {
+        // On Linux, Deferred may stream LevelDB and individual requested
+        // blobs. A full clone-only capture must never stream the media tree.
         ensure!(
-            try_clone(source, destination)?,
+            !matches!(policy, BlobCopy::CloneAll { .. })
+                && (cfg!(target_os = "linux") || !matches!(policy, BlobCopy::Deferred { .. })),
             "clone-only snapshot requires filesystem cloning"
         );
-        File::open(destination)?.sync_all()?;
-        ensure!(
-            fs::metadata(destination)?.len() == size,
-            "clone length mismatch"
-        );
-        check_capacity_above(fs2::available_space(parent)?, floor, 0)
-            .context("clone snapshot free-space floor required")?;
-        Ok(())
-    } else {
-        copy_verified_length(source, destination, size)
+        check(size)
+    })?
+    .sync_all()?;
+    check(0).context("snapshot free-space floor required")
+}
+
+/// Create an independent regular file. The caller authorizes a streamed
+/// fallback (including its space budget) and syncs the returned file.
+pub fn copy_or_clone(
+    source: &Path,
+    destination: &Path,
+    size: u64,
+    before_stream: impl FnOnce() -> Result<()>,
+) -> Result<File> {
+    let input = open_regular(source)?;
+    ensure!(input.metadata()?.len() == size, "source length changed");
+    #[cfg(target_os = "macos")]
+    if try_clone(source, destination)? {
+        let out = File::open(destination)?;
+        ensure!(out.metadata()?.len() == size, "clone length mismatch");
+        return Ok(out);
+    }
+    let mut out = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(destination)?;
+    #[cfg(target_os = "linux")]
+    let cloned = try_reflink(&input, &out)?;
+    #[cfg(not(target_os = "linux"))]
+    let cloned = false;
+    if !cloned {
+        before_stream()?;
+        let copied = std::io::copy(&mut input.take(size.saturating_add(1)), &mut out)?;
+        ensure!(copied == size, "source length changed during copy");
+    }
+    ensure!(out.metadata()?.len() == size, "copy length mismatch");
+    Ok(out)
+}
+
+#[cfg(target_os = "linux")]
+fn try_reflink(input: &File, output: &File) -> Result<bool> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: FICLONE borrows two live descriptors and takes no pointers.
+    if unsafe { libc::ioctl(output.as_raw_fd(), libc::FICLONE, input.as_raw_fd()) } == 0 {
+        return Ok(true);
+    }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::EXDEV | libc::EOPNOTSUPP | libc::EINVAL | libc::ENOTTY | libc::ENOSYS) => {
+            Ok(false)
+        }
+        _ => Err(err.into()),
     }
 }
 #[cfg(target_os = "macos")]
@@ -687,10 +718,6 @@ fn try_clone(source: &Path, target: &Path) -> Result<bool> {
         ) => Ok(false),
         _ => Err(err.into()),
     }
-}
-#[cfg(not(target_os = "macos"))]
-fn try_clone(_: &Path, _: &Path) -> Result<bool> {
-    Ok(false)
 }
 
 pub(crate) fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {

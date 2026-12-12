@@ -19,6 +19,7 @@ pub struct Extensions {
 pub struct Host;
 
 impl Host {
+    pub fn records(&self) -> Vec<serde_json::Value> { Vec::new() }
     pub fn read_records(&self, read: impl FnOnce(std::vec::IntoIter<serde_json::Value>)) {
         read(Vec::new().into_iter());
     }
@@ -154,3 +155,4 @@ impl crate::session::Controller {
         false
     }
 }
+pub(crate) const V4_TOOL: &str = "extension.v4tool:";

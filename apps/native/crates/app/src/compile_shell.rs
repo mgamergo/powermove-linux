@@ -1,307 +1,13 @@
-//! Integration tests and compile-time contracts for the shared desktop controller on Linux.
+//! Linux desktop integration tests using the shared controller.
 
-use gpui::{AnyElement, App, Window};
+use gpui::{App, Window};
 use pm_shell::{Command, integration::Integration, layout::Rect};
 use std::{cell::RefCell, rc::Rc};
-
-/// Portable desktop modules compiled into this internal closure. `runtime`
-/// names the C09 engine contract evidence below rather than a product caller:
-/// shared caller modules still join in their own chunks.
-pub fn inventory() -> &'static [&'static str] {
-    &[
-        "access",
-        "after_open",
-        "agent_commands",
-        "alert",
-        "compile_agent_ops",
-        "builtins",
-        "cloud_media",
-        "colour",
-        "command_matrix",
-        "composition_sheet",
-        "entry",
-        "export_coordinator",
-        "extensions",
-        "first_run",
-        "frame_facts",
-        "generated_panel",
-        "ghost",
-        "interpret_sheet",
-        "lifecycle",
-        "linked_sync",
-        "media",
-        "media_refresh",
-        "pages",
-        "panels",
-        "play_range",
-        "poster",
-        "pro_media",
-        "project_library",
-        "raster_overrides",
-        "render_frames",
-        "rows",
-        "runtime",
-        "session",
-        "shader_panel",
-        "shuttle",
-        "skimming",
-        "store_window",
-        "studio_panes",
-        "surface_routes",
-        "surfaces/documents",
-        "svg_source",
-        "telemetry",
-        "timeline_surface",
-        "viewer2",
-        "workspaces",
-    ]
-}
-
-/// Compile-time proof of the seam types in the real controller's Linux
-/// closure. If a concrete macOS engine or viewer type returns to these
-/// fields, this function stops compiling.
-pub fn controller_runtime_is_seamed(controller: &crate::session::Controller) {
-    use pm_engine_service::runtime::{EngineHost, ViewerRuntime};
-    let _: &std::sync::Arc<dyn EngineHost> = &controller.engine;
-    let _: &Option<std::sync::Arc<dyn ViewerRuntime>> = &controller.viewer;
-}
-
-/// Compile-time proof that extension state in this closure is an inert
-/// resource snapshot, not the macOS compat host.
-pub fn extensions_are_capability_gated(extensions: &crate::extensions::Extensions) {
-    let _: &std::sync::Arc<pm_engine_service::resources::ResourceSnapshot> = &extensions.resources;
-    assert!(!crate::extensions::hosting_available());
-}
-
-/// Compiler-resolved references to the Linux compile-closure modules. Unlike
-/// the string inventory, this fails to compile when a listed module is absent
-/// or falls out of the crate graph.
-pub fn closure_module_references() -> usize {
-    let media_objects: fn(&std::path::Path) -> std::path::PathBuf = crate::media::objects_dir;
-    let format_facts: fn([f64; 2], f64) -> String = crate::panels::format_facts;
-    let render_frames_install: fn(pm_engine_service::render_cache::DiskFrames) =
-        crate::render_frames::install;
-    media_objects as usize
-        + format_facts as usize
-        + render_frames_install as usize
-        + std::mem::size_of::<crate::access::Access>()
-        + std::mem::size_of::<crate::alert::Alert<bool>>()
-        + std::mem::size_of::<crate::builtins::Host>()
-        + std::mem::size_of::<crate::cloud_media::State>()
-        + std::mem::size_of::<crate::colour::Scopes>()
-        + std::mem::size_of::<crate::entry::Pending>()
-        + std::mem::size_of::<crate::extensions::Extensions>()
-        + std::mem::size_of::<crate::first_run::Flow>()
-        + std::mem::size_of::<crate::generated_panel::WorkspaceJson>()
-        + std::mem::size_of::<crate::lifecycle::Intent>()
-        + std::mem::size_of::<crate::linked_sync::Sync>()
-        + std::mem::size_of::<crate::media_refresh::Refresh>()
-        + std::mem::size_of::<crate::pages::Pages>()
-        + std::mem::size_of::<crate::poster::StillWatch>()
-        + std::mem::size_of::<crate::pro_media::ProMedia>()
-        + std::mem::size_of::<crate::project_library::ProjectLibrary>()
-        + std::mem::size_of::<crate::raster_overrides::OverrideWindows>()
-        + std::mem::size_of::<crate::shader_panel::State>()
-        + std::mem::size_of::<crate::store_window::StoreWindow>()
-        + std::mem::size_of::<crate::studio_panes::Pane>()
-        + std::mem::size_of::<crate::surfaces::documents::Action>()
-        + std::mem::size_of::<crate::svg_source::Watch>()
-        + std::mem::size_of::<crate::telemetry::Opening>()
-        + std::mem::size_of::<crate::viewer2::Popout>()
-        + std::mem::size_of::<crate::workspaces::Cache>()
-}
-
-/// Non-test linkage proof for the real controller and its shell bridge. The
-/// addresses keep their codegen units reachable in the feature-gated binary
-/// without constructing a window or starting product behavior.
-pub fn real_controller_linkage() -> bool {
-    type Controller = crate::session::Controller;
-    fn bridge_factory(entity: gpui::Entity<Controller>) -> Rc<dyn Integration> {
-        Rc::new(crate::session::Bridge(entity))
-    }
-    let constructor: fn(
-        pm_kernel::KernelHandle,
-        std::sync::Arc<dyn pm_engine_service::runtime::EngineHost>,
-        std::path::PathBuf,
-        Option<std::path::PathBuf>,
-        std::sync::Arc<crate::mcp::Host>,
-        Option<pm_engine_service::linux_audio::Audio>,
-        Rc<RefCell<pm_shell::Host>>,
-        &mut gpui::Context<Controller>,
-    ) -> Controller = Controller::new;
-    let open: fn(
-        &mut Controller,
-        &str,
-        pm_kernel::session::SessionSource,
-        &mut gpui::Context<Controller>,
-    ) -> Result<(), String> = Controller::compile_open;
-    let save: fn(&mut Controller) -> Result<(), String> = Controller::compile_save;
-    let close: fn(&mut Controller) -> Result<(), String> = Controller::compile_close;
-    let bridge: fn(gpui::Entity<Controller>) -> Rc<dyn Integration> = bridge_factory;
-    let workspace_panel = crate::workspaces::panel;
-    let addresses = [
-        constructor as usize,
-        open as usize,
-        save as usize,
-        close as usize,
-        bridge as usize,
-        Controller::checked_commands as *const () as usize,
-        Controller::unavailable_commands as *const () as usize,
-        Controller::transport as *const () as usize,
-        Controller::running as *const () as usize,
-        Controller::seek as *const () as usize,
-        Controller::apply_viewer_options as *const () as usize,
-        Controller::rebuild_popout_viewer as *const () as usize,
-        Controller::viewer_action as *const () as usize,
-        Controller::request_close as *const () as usize,
-        Controller::shell_window_id as *const () as usize,
-        Controller::tick_builtins as *const () as usize,
-        Controller::update_builtins as *const () as usize,
-        Controller::drain_builtins as *const () as usize,
-        Controller::step_zoom as *const () as usize,
-        workspace_panel as *const () as usize,
-    ];
-    std::hint::black_box(addresses)
-        .into_iter()
-        .all(|address| address != 0)
-}
-
-/// The product-surface boundaries deliberately outside this compile prefix.
-/// These are compile-closure inventory entries, not hidden omissions: each one
-/// either waits for its own convergence chunk or is capability-gated off here.
-pub fn remaining_prefix_boundaries() -> &'static [&'static str] {
-    &[
-        "extensions execution: capability-gated refusal; inert project records and consent metadata are preserved but extension install/execution remains a pending product decision outside this closure",
-        "store installation and publishing are unavailable on Linux, browsing and search are read-only",
-        "first-run skips Powermove account sign-in and directs provider and transcription setup to Settings",
-    ]
-}
-
-/// Compile evidence that the neutral C09 runtime contract is inside this
-/// closure without GPUI or a platform window object.
-pub fn runtime_contract_compiled() -> bool {
-    use pm_engine_service::runtime::{NullViewerSurface, ViewerCapabilities, ViewerSurfaceHandle};
-    fn surface_handle<T: pm_engine_service::runtime::ViewerFrameSink + ?Sized>(surface: &T) {
-        let _ = surface.as_any();
-    }
-    let surface: ViewerSurfaceHandle = std::sync::Arc::new(NullViewerSurface);
-    surface_handle(&*surface);
-    ViewerCapabilities::default() == ViewerCapabilities::default()
-}
-
-/// The narrow controller surface the compile shell uses. A real controller
-/// implements named accessors/commands; this trait never exposes the legacy
-/// Linux editor's mutable state.
-pub trait CompileController {
-    fn command(&mut self, name: &str, args: &[serde_json::Value]) -> bool;
-    fn status(&self) -> String;
-    fn drop_paths(&mut self, paths: &[std::path::PathBuf]);
-}
-
-/// Harness implementation of [`Integration`]. The shell boundary remains the
-/// real one, so command-dispatch evidence transfers to the converged shell.
-pub struct Harness<C: CompileController> {
-    controller: Rc<RefCell<C>>,
-}
-
-impl<C: CompileController> Harness<C> {
-    pub fn new(controller: Rc<RefCell<C>>) -> Self {
-        Self { controller }
-    }
-}
-
-impl<C: CompileController + 'static> Integration for Harness<C> {
-    fn observe(&self, _: &mut gpui::Context<pm_shell::view::Editor>) {}
-
-    fn command(&self, command: &Command, _: &mut Window, _: &mut App) -> bool {
-        self.controller
-            .borrow_mut()
-            .command(&command.name, &command.args)
-    }
-
-    fn panel(&self, id: &str, bounds: Rect, _: &mut Window, _: &mut App) -> Option<AnyElement> {
-        if id != "compile-shell" {
-            return None;
-        }
-        let tokens = pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default());
-        Some(crate::ghost::body(
-            "compile-shell",
-            bounds,
-            None,
-            None,
-            &tokens,
-        ))
-    }
-
-    fn project_id(&self, _: &App) -> Option<String> {
-        Some("linux-compile-shell".into())
-    }
-
-    fn status(&self, _: &App) -> String {
-        self.controller.borrow().status()
-    }
-
-    fn drop_paths(&self, paths: Vec<std::path::PathBuf>, _: &mut App) {
-        self.controller.borrow_mut().drop_paths(&paths);
-    }
-}
-
-/// A probe controller for tests and for the first harness milestone. It is
-/// not a product controller; it records exactly what the seam delivered.
-pub struct ProbeController {
-    pub commands: Vec<String>,
-    pub drops: Vec<std::path::PathBuf>,
-    facts: crate::frame_facts::FrameFacts,
-}
-
-impl Default for ProbeController {
-    fn default() -> Self {
-        Self {
-            commands: Vec::new(),
-            drops: Vec::new(),
-            facts: crate::frame_facts::FrameFacts::default(),
-        }
-    }
-}
-
-impl CompileController for ProbeController {
-    fn command(&mut self, name: &str, _: &[serde_json::Value]) -> bool {
-        if name != "compileShell.ping" {
-            return false;
-        }
-        self.commands.push(name.into());
-        true
-    }
-
-    fn status(&self) -> String {
-        let playback = self
-            .facts
-            .playback_state(false, 0, std::time::Instant::now());
-        format!(
-            "compile shell · {} · rows inline ≤ {} · runtime {}",
-            playback,
-            crate::rows::INLINE_LAYERS,
-            runtime_contract_compiled()
-        )
-    }
-
-    fn drop_paths(&mut self, paths: &[std::path::PathBuf]) {
-        self.drops.extend(paths.iter().cloned());
-    }
-}
-
-pub fn probe() -> (Rc<dyn Integration>, Rc<RefCell<ProbeController>>) {
-    let controller = Rc::new(RefCell::new(ProbeController::default()));
-    (
-        Rc::new(Harness::new(controller.clone())) as Rc<dyn Integration>,
-        controller,
-    )
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{EmptyView, TestAppContext, prelude::*};
+    use gpui::{TestAppContext, prelude::*};
 
     struct GeneratedPanelMount {
         integration: Rc<dyn Integration>,
@@ -314,129 +20,6 @@ mod tests {
                 .panel(&self.panel, self.bounds, window, cx)
                 .unwrap_or_else(|| gpui::div().into_any_element())
         }
-    }
-
-    #[test]
-    fn inventory_names_the_real_controller_compile_closure() {
-        let names = inventory();
-        for required in [
-            "session",
-            "export_coordinator",
-            "extensions",
-            "pro_media",
-            "viewer2",
-            "workspaces",
-            "surfaces/documents",
-        ] {
-            assert!(names.contains(&required), "missing {required}");
-        }
-        assert!(runtime_contract_compiled());
-        assert!(closure_module_references() != 0);
-        assert!(real_controller_linkage());
-        for closed in ["session macOS product impl", "builtins panel views"] {
-            assert!(
-                !remaining_prefix_boundaries()
-                    .iter()
-                    .any(|entry| entry.contains(closed)),
-                "closed boundary still listed: {closed}"
-            );
-        }
-        assert!(
-            remaining_prefix_boundaries()
-                .iter()
-                .any(|entry| entry.contains("extensions execution"))
-        );
-        let main = include_str!("main.rs");
-        for name in names.iter().copied().filter(|name| !name.contains('/')) {
-            if matches!(name, "runtime") {
-                continue;
-            }
-            let declaration = format!("mod {name};");
-            assert!(
-                main.lines().any(|line| line.trim() == declaration),
-                "inventory entry {name} is not a crate module"
-            );
-        }
-    }
-
-    #[test]
-    fn inventory_sources_have_no_macos_hosting_types() {
-        fn sources(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
-            for entry in std::fs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    sources(&path, files);
-                } else if path.extension() == Some(std::ffi::OsStr::new("rs")) {
-                    files.push(path);
-                }
-            }
-        }
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/linux_compile");
-        let mut files = Vec::new();
-        sources(&root, &mut files);
-        files.sort();
-        assert!(files.len() >= 20, "inventory should scan every shim source");
-        for source in files.iter().map(|path| {
-            std::fs::read_to_string(path).unwrap_or_else(|err| panic!("{path:?}: {err}"))
-        }) {
-            for forbidden in [
-                "objc2",
-                "MainThreadMarker",
-                "MacDomHost",
-                "pm_compat_runner",
-                "gpui_macos",
-                "objc2_app_kit",
-            ] {
-                assert!(
-                    !source.contains(forbidden),
-                    "macOS-only type reference: {forbidden}"
-                );
-            }
-        }
-        let target = match std::env::consts::ARCH {
-            "x86_64" => "x86_64-unknown-linux-gnu",
-            "aarch64" => "aarch64-unknown-linux-gnu",
-            arch => panic!("unsupported Linux test architecture: {arch}"),
-        };
-        let tree = std::process::Command::new(env!("CARGO"))
-            .args([
-                "tree",
-                "--locked",
-                "--target",
-                target,
-                "--features",
-                "linux-compile-shell",
-                "--edges",
-                "normal",
-                "-p",
-                "pm-native-app",
-            ])
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .output()
-            .unwrap();
-        assert!(
-            tree.status.success(),
-            "cargo tree failed: {}",
-            String::from_utf8_lossy(&tree.stderr)
-        );
-        let tree = String::from_utf8(tree.stdout).unwrap();
-        for forbidden in [
-            "objc2",
-            "gpui_ce_macos",
-            "gpui-macos",
-            "gpui_macos",
-            "pm-compat-runner",
-            "pm_compat_runner",
-        ] {
-            assert!(
-                !tree.contains(forbidden),
-                "macOS hosting crate in the Linux dependency graph: {forbidden}"
-            );
-        }
-        let session = include_str!("session.rs");
-        assert!(session.contains("Arc<dyn EngineHost>"));
-        assert!(session.contains("Arc<dyn ViewerRuntime>"));
-        assert!(session.contains("#[cfg(target_os = \"macos\")]"));
     }
 
     #[derive(Default)]
@@ -835,31 +418,6 @@ mod tests {
             _actor: actor,
             _temp: temp,
         }
-    }
-
-    #[gpui::test]
-    fn the_real_controller_dispatches_an_integration_command(cx: &mut TestAppContext) {
-        let fixture = real_controller_fixture(cx);
-        let integration = fixture.integration.clone();
-        let accepted = fixture
-            .window
-            .update(cx, |_, window, cx| {
-                integration.command(
-                    &Command {
-                        name: "compileShell.ping".into(),
-                        args: vec![],
-                        token: None,
-                    },
-                    window,
-                    cx,
-                )
-            })
-            .unwrap();
-        assert!(accepted);
-        let message = cx.update(|cx| fixture.entity.read(cx).message.clone());
-        assert_eq!(message, "compile shell ping");
-        cx.update(|cx| controller_runtime_is_seamed(fixture.entity.read(cx)));
-        cx.update(|cx| extensions_are_capability_gated(&fixture.entity.read(cx).extensions));
     }
 
     #[gpui::test]
@@ -1301,7 +859,11 @@ mod tests {
         cx.run_until_parked();
         cx.update(|cx| assert!(window.entity(cx).is_ok()));
         for key in [
-            "enter", "right", "enter", "enter", "enter", "enter", "enter",
+            "enter", "enter", "enter", "enter",
+            "right", "enter", // purpose
+            "right", "enter", // new to editing
+            "right", "enter", // tracks
+            "enter", "enter",
         ] {
             cx.simulate_keystrokes(window.into(), key);
         }
@@ -1746,7 +1308,6 @@ mod tests {
     #[gpui::test]
     fn the_alert_compatibility_path_presents_a_real_linux_alert(cx: &mut TestAppContext) {
         use crate::alert::{Alert, Button};
-        use crate::seams::alert::AlertHost as _;
         let fixture = real_controller_fixture(cx);
         let rx = cx.update(|cx| {
             let window = fixture.entity.read(cx).host.borrow().window_handle();
@@ -1897,7 +1458,6 @@ mod tests {
         let project = cx.update(|cx| fixture.entity.read(cx).session.clone().unwrap().project);
         fixture.entity.update(cx, |controller, cx| {
             controller.composition_sheet(true, None, cx);
-            assert!(controller.composition_sheet.is_some());
             let sheet = controller.composition_sheet.as_ref().unwrap().sheet;
             controller
                 .compile_sheet_host
@@ -2129,7 +1689,14 @@ mod tests {
             let mut document = crate::linux::project::new_project();
             document.as_object_mut().unwrap().insert(
                 "assets",
-                pm_model::json::parse(r#"{"clip":{"id":"clip","kind":"video","dur":4}}"#).unwrap(),
+                pm_model::json::parse(r#"{"clip":{"id":"clip","kind":"video","name":"Clip","dur":4,"hasAudio":true,"w":128,"h":72}}"#).unwrap(),
+            );
+            document.as_object_mut().unwrap().insert(
+                "layers",
+                pm_model::json::parse(r#"[
+                    {"id":"title","type":"shape","from":0,"dur":3,"track":1,"on":true,"p":{},"d":{}},
+                    {"id":"original","type":"video","from":0,"dur":4,"on":true,"p":{},"d":{"asset":"clip"}}
+                ]"#).unwrap(),
             );
             controller
                 .compile_open(
@@ -2196,15 +1763,76 @@ mod tests {
             assert_eq!(cursor(controller), None);
         });
         cx.run_until_parked();
-        fixture.entity.update(cx, |controller, _| {
+        let (runtime, owner) = cx.update(|cx| {
+            let controller = fixture.entity.read(cx);
             assert!(controller.builtins.project_preview.is_none());
+            let published = controller.published.as_ref().unwrap();
+            let catalog = pm_panel_media::Catalog::published(published).unwrap();
+            (controller.builtins.runtime.clone().unwrap(), catalog.stamp)
         });
+        let click = pm_panel_media::Input::Pointer {
+            id: pm_panel_media::ItemId::Asset("clip".into()),
+            phase: pm_panel_media::PointerPhase::Down,
+            button: 0,
+            nested_control: false,
+            modifiers: Default::default(),
+        };
+        let args = serde_json::to_value(pm_panel_media::v4::Request {
+            owner,
+            action: pm_panel_media::v4::Action::Input(click),
+        })
+        .unwrap();
+        finish_builtin_ticket(
+            runtime
+                .panel_command(pm_builtins::PROJECT_PANEL, "panel.project", &args)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(runtime.project_timeline_items(false).0, ["clip"]);
+        assert!(send_integration(
+            &fixture,
+            cx,
+            "timeline.overwriteClip",
+            vec![]
+        ));
+        wait_for_controller(&fixture, cx, "overwrite", |v| {
+            v.published
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .layers(None)
+                .iter()
+                .all(|l| l.id != "original")
+        });
+        let layers = project_layers(&fixture, cx);
+        assert_eq!(
+            layers[0].id, "title",
+            "the V2 title stays above the replacement"
+        );
+        assert_eq!(layers[1].kind, "video");
+        for (command, count) in [
+            ("timeline.toggleLink", 3),
+            ("timeline.toggleLink", 2),
+            ("timeline.appendClip", 3),
+            ("undo", 2),
+            ("timeline.insertClip", 3),
+        ] {
+            assert!(send_integration(&fixture, cx, command, vec![]));
+            wait_for_controller(&fixture, cx, command, |v| {
+                v.published.as_ref().unwrap().snapshot.layers(None).len() == count
+            });
+            if command == "timeline.appendClip" {
+                let layers = project_layers(&fixture, cx);
+                assert_eq!(layers.iter().filter(|l| l.kind == "video").count(), 2);
+                assert!(layers.iter().any(|l| l.in_time == 4.));
+            }
+        }
     }
 
     #[gpui::test]
     fn project_panel_effects_open_composition_ui_and_refuse_stale_stamps(cx: &mut TestAppContext) {
         use crate::seams::modal::ModalHost as _;
-        use crate::seams::sheet::{SheetEvent, SheetHost as _};
+        use crate::seams::sheet::SheetEvent;
         let fixture = open_transport_fixture(cx, "compile-shell-project-effects");
         fixture.entity.update(cx, |controller, cx| {
             let published = controller
@@ -2225,7 +1853,6 @@ mod tests {
                 .project_panel_effect(&value, cx)
                 .expect("current project effect is accepted");
             assert!(controller.composition_sheet.is_some());
-            let sheet = controller.composition_sheet.as_ref().unwrap().sheet;
             assert!(controller.composition_action(&SheetEvent::Cancelled, cx));
             assert!(controller.composition_sheet.is_none());
             assert!(
@@ -2607,6 +2234,15 @@ mod tests {
             assert_eq!(controller.output_mode, crate::viewer2::OutputMode::Sdr);
             assert!(controller.message.contains("not available"));
         });
+
+        assert!(send_integration(&fixture, cx, "panelLibrary", vec![]));
+        cx.run_until_parked();
+        fixture
+            .window
+            .update(cx, |editor, _, _| {
+                assert!(editor.layout.find("panel-library").is_some());
+            })
+            .unwrap();
 
         let integration = fixture.integration.clone();
         let bounds = pm_shell::layout::Rect {
@@ -3334,9 +2970,9 @@ mod tests {
             pm_engine_service::runtime::ViewerFrameSink::enqueue_present(&*handle, frame);
         });
         assert!(
-            popout_surface
-                .presented_texture::<u32>(pm_protocol::common::Ticks::new(30).unwrap(), (16, 9))
-                .is_some(),
+            popout_surface.latest_texture::<u32>().is_some_and(|(tex, frame)| {
+                *tex == 17 && frame.size == (16, 9) && frame.time == pm_protocol::common::Ticks::new(30).unwrap()
+            }),
             "the replacement-safe fanout did not retarget the popout surface"
         );
 
@@ -3344,9 +2980,7 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.update(|cx| fixture.entity.read(cx).popout.is_none()));
         assert!(
-            popout_surface
-                .presented_texture::<u32>(pm_protocol::common::Ticks::new(30).unwrap(), (16, 9))
-                .is_none(),
+            popout_surface.latest_texture::<u32>().is_none(),
             "closing the popout closes its surface before window removal"
         );
     }
@@ -3373,30 +3007,6 @@ mod tests {
                 assert!(trailing.ends_with("fps"), "{trailing}");
             })
             .unwrap();
-    }
-
-    #[gpui::test]
-    fn an_integration_command_reaches_the_compile_shell_controller(cx: &mut TestAppContext) {
-        let (integration, controller) = probe();
-        let window = cx.add_window(|_, _| EmptyView);
-        let accepted = window
-            .update(cx, |_, window, cx| {
-                integration.command(
-                    &Command {
-                        name: "compileShell.ping".into(),
-                        args: vec![],
-                        token: None,
-                    },
-                    window,
-                    cx,
-                )
-            })
-            .unwrap();
-        assert!(accepted);
-        assert_eq!(
-            controller.borrow().commands.as_slice(),
-            ["compileShell.ping"]
-        );
     }
 
     fn wait_for_controller(

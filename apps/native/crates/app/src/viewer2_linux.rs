@@ -53,11 +53,14 @@ fn request_frame(
     // window. A display pass above 4K only upscales the preview texture.
     let size = pm_export::render::still_size(size[0], size[1], 4096);
     let request = pm_engine_service::runtime::ViewerDrawRequest {
-        snapshot: None,
+        // A trim or slip preview belongs only to this draw. The main and
+        // popout canvases share it without changing the published viewer.
+        snapshot: view.builtins.timing_preview.clone(),
         presentation_size: [size.width, size.height],
         channels: view.channels,
-        scrubbing: view.builtins.scrubbing,
+        scrubbing: view.builtins.scrubbing || view.builtins.timing_preview.is_some(),
     };
+    let revision = view.published.as_ref().map(|p| p.revision());
     let id = viewer.id();
     let owner = controller.downgrade();
     in_flight.store(true, Ordering::Release);
@@ -67,11 +70,18 @@ fn request_frame(
         in_flight.store(false, Ordering::Release);
         let _ = owner.update(cx, |v, cx| {
             if v.viewer.as_ref().is_some_and(|current| current.id() == id) {
+                if let (Some(revision), Ok(draw)) = (revision, &drawn)
+                    && draw.frame.failure.is_none()
+                {
+                    v.gizmo_lock.retired(revision);
+                } else {
+                    v.gizmo_lock.flush();
+                }
                 v.preview_error = match drawn {
                     Ok(draw) => {
                         if draw.quality_changed {
                             v.invalidate_viewer_frames();
-                            v.tick_builtins(cx);
+                            v.update_view_builtins(cx);
                         }
                         draw.frame.failure
                     }
@@ -121,14 +131,8 @@ impl Controller {
                     gizmos.update(cx, |gizmos, cx| gizmos.set_rulers(rulers, grid, cx));
                 }
             }
-            Action::SafeAreas => {
-                self.safe_areas = !self.safe_areas;
-                self.apply_viewer_options();
-            }
-            Action::Guides => {
-                self.guides = !self.guides;
-                self.apply_viewer_options();
-            }
+            Action::SafeAreas => self.set_overlays(!self.safe_areas, self.guides, cx),
+            Action::Guides => self.set_overlays(self.safe_areas, !self.guides, cx),
             Action::Media(mode) => self.set_media_mode(mode, cx),
             Action::ToggleProxies => {
                 let mode = if crate::viewer_model::proxies_checked(self.media_mode) {
@@ -185,6 +189,21 @@ impl Controller {
         }
     }
 
+    pub fn set_overlays(&mut self, safe: bool, guides: bool, cx: &mut Context<Self>) {
+        self.safe_areas = safe;
+        self.guides = guides;
+        self.apply_viewer_options();
+        cx.notify();
+    }
+
+    /// A look changed the viewer's guides: both viewers draw them again.
+    pub fn follow_guide_look(&mut self, t: &pm_design::Tokens) {
+        let look = t.look.styles.materials.guides;
+        if self.guide_look != look {
+            self.guide_look = look;
+            self.apply_viewer_options();
+        }
+    }
     /// Applies controller-owned output, overlay, grid and quality policy to
     /// the real Linux surface/runtime. Channel choice is carried in controller
     /// state and consumed by the Linux draw request path; it is not a render
@@ -232,13 +251,13 @@ impl Controller {
         self.output_mode = self.viewer_surface.output_mode();
         self.viewer_surface.set_grid(self.grid);
         self.viewer_surface
-            .set_static_overlay(self.safe_areas, self.guides);
+            .set_static_overlay(self.safe_areas, self.guides, &self.guide_look);
         if let Some(popout) = &self.popout {
             let _ = popout.surface.set_output_mode(self.output_mode);
             popout.surface.set_grid(self.grid);
             popout
                 .surface
-                .set_static_overlay(self.safe_areas, self.guides);
+                .set_static_overlay(self.safe_areas, self.guides, &self.guide_look);
         }
         if let Some(viewer) = &self.viewer {
             if let Err(error) = viewer.quality(self.quality) {
@@ -333,6 +352,19 @@ fn paint_overlay_line(
 fn paint_overlay_mark(window: &mut Window, frame: Bounds<Pixels>, mark: crate::gizmo_layer::Mark) {
     use crate::gizmo_layer::Shape;
     let center = overlay_point(frame, mark.at);
+    let hairline = 1. / window.scale_factor();
+    if let Some(halo) = mark.halo {
+        let mut shadow = mark;
+        shadow.halo = None;
+        shadow.fill = None;
+        let mut shadow_frame = frame;
+        shadow_frame.origin.y += px(halo.offset);
+        for blur in [1., 0.5] {
+            shadow.stroke = Some([0., 0., 0., halo.opacity * 0.5]);
+            shadow.width = mark.width.max(hairline) + blur * halo.radius;
+            paint_overlay_mark(window, shadow_frame, shadow);
+        }
+    }
     match mark.shape {
         Shape::To(to) => paint_overlay_line(
             window,
@@ -340,8 +372,34 @@ fn paint_overlay_mark(window: &mut Window, frame: Bounds<Pixels>, mark: crate::g
             mark.at,
             to,
             mark.stroke.or(mark.fill).unwrap_or([1., 1., 1., 1.]),
-            mark.width,
+            mark.width.max(hairline),
         ),
+        Shape::Turned(turn, corner) => {
+            let (sin, cos) = turn.sin_cos();
+            let half = mark.size.max(1.) * 0.5;
+            let inner = half - corner.clamp(0., half);
+            let at = |x: f32, y: f32| center + point(px(x * cos - y * sin), px(x * sin + y * cos));
+            let mut draw = |mut path: PathBuilder, color| {
+                path.move_to(at(-inner, -half));
+                for (x,y) in [(1., -1.), (1., 1.), (-1., 1.), (-1., -1.)] {
+                    let side = at(x * half, y * inner);
+                    let edge = at(x * inner, y * half);
+                    let (from, to) = if x == y { (side, edge) } else { (edge, side) };
+                    path.line_to(from);
+                    path.curve_to(to, at(x * half, y * half));
+                }
+                path.close();
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, overlay_color(color));
+                }
+            };
+            if let Some(fill) = mark.fill {
+                draw(PathBuilder::fill(), fill);
+            }
+            if let Some(stroke) = mark.stroke {
+                draw(PathBuilder::stroke(px(mark.width.max(hairline))), stroke);
+            }
+        }
         Shape::Square | Shape::Circle => {
             let radius = px(mark.size.max(1.) / 2.);
             let bounds = Bounds::new(
@@ -455,7 +513,7 @@ fn open_popout_deferred(
             .set_output_mode(controller.viewer_surface.output_mode())
             .expect("the popout starts in Linux's implemented SDR mode");
         surface.set_grid(controller.grid);
-        surface.set_static_overlay(controller.safe_areas, controller.guides);
+        surface.set_static_overlay(controller.safe_areas, controller.guides, &controller.guide_look);
         controller
             .viewer_surface_fanout
             .set_popout(Some(surface.clone()));
@@ -627,11 +685,13 @@ pub(crate) fn panel(
                 let (frame, lines, marks) = {
                     let view = controller.read(cx);
                     let frame = view.composition_frame()?;
-                    (
-                        frame,
-                        view.gizmo_lines.clone(),
-                        view.gizmo_marks.clone(),
-                    )
+                    if view.gizmo_lock.waiting_since().is_some_and(|since|
+                        since.elapsed() >= std::time::Duration::from_secs(1)
+                    ) {
+                        view.gizmo_lock.flush();
+                    }
+                    let (lines, marks) = view.gizmo_lock.overlay();
+                    (frame, lines, marks)
                 };
                 let scale = frame.scale;
                 let shown = [frame.size[0] * scale, frame.size[1] * scale];

@@ -9,7 +9,11 @@ use crate::transcription::{self, Failure};
 use gpui::Context;
 use pm_captions::{
     CaptionWord,
-    generate::{ClipTiming, SegmentOptions, map_words_to_composition, segment_words},
+    generate::{
+        ClipTiming, SegmentOptions, capitalize_sentence_starts, map_words_to_composition,
+        replace_words, segment_words,
+        segment_words_at_joins, within,
+    },
 };
 use pm_kernel::Published;
 use serde_json::{Value, json};
@@ -31,6 +35,10 @@ pub struct Target {
     pub dur: f64,
     /// Constant-rate: `trim` and `speed` give its timing without sampling.
     pub linear: Option<(f64, f64)>,
+    /// The composition it plays in (None: the open one).
+    pub comp: Option<String>,
+    /// That composition's width over its height.
+    pub aspect: f64,
 }
 fn animated(v: &Value) -> bool {
     v.is_object()
@@ -45,6 +53,8 @@ fn number(v: &Value, fallback: f64) -> f64 {
 }
 /// The captionable clips among `ids` (audio or video with media).
 pub fn targets(comp: &Value, ids: &[String]) -> Vec<Target> {
+    let aspect =
+        comp["w"].as_f64().unwrap_or(16.) / comp["h"].as_f64().filter(|h| *h > 0.).unwrap_or(9.);
     comp["layers"]
         .as_array()
         .into_iter()
@@ -67,9 +77,27 @@ pub fn targets(comp: &Value, ids: &[String]) -> Vec<Target> {
                 from: l["from"].as_f64().unwrap_or(0.),
                 dur: l["dur"].as_f64().unwrap_or(0.).max(0.),
                 linear: (!varying).then(|| (number(&d["trim"], 0.), speed)),
+                comp: None,
+                aspect,
             }
         })
         .collect()
+}
+/// Readable cues for the frame they play in: a vertical video takes short
+/// lines (its captions wrapped to five lines across a face at the 16:9
+/// line length, w188), a square one medium ones.
+pub fn segment_options(aspect: f64) -> SegmentOptions {
+    let max_chars_per_line = if aspect <= 0.8 {
+        20
+    } else if aspect < 1.2 {
+        30
+    } else {
+        42
+    };
+    SegmentOptions {
+        max_chars_per_line,
+        ..SegmentOptions::default()
+    }
 }
 /// The open composition as wire JSON and its id.
 pub fn open_comp(published: &Published) -> Option<(String, Value)> {
@@ -80,12 +108,33 @@ pub fn open_comp(published: &Published) -> Option<(String, Value)> {
         serde_json::from_str(&pm_model::json::to_canonical_string(&node.to_value())).ok()?;
     Some((published.snapshot.render_comp(), comp))
 }
+/// The composition an agent names by `compositionId` (the root's id or a
+/// nested one's; without one, the open composition), as the id the
+/// kernel's queries take and its wire JSON.
+pub fn composition(published: &Published, wanted: Option<&str>) -> Option<(String, Value)> {
+    let Some(id) = wanted else {
+        let open = published
+            .snapshot
+            .open_comp()
+            .unwrap_or_else(|| published.snapshot.render_comp());
+        return open_comp(published).map(|(_, comp)| (open, comp));
+    };
+    let root = published.snapshot.root()?;
+    let node = match pm_kernel::model::comp_node(root, Some(id)) {
+        Some(node) => node,
+        None if root.get("compId").and_then(crate::node_string) == Some(id) => root,
+        None => return None,
+    };
+    let comp = serde_json::from_str(&pm_model::json::to_canonical_string(&node.to_value())).ok()?;
+    Some((id.to_owned(), comp))
+}
 /// The clip's composition → source map: two samples when constant, else the
 /// kernel's `sourceTime` at 120 per second (today's sampling rate).
 pub fn clip_timing(published: &Published, target: &Target) -> Result<ClipTiming, Failure> {
-    let comp = published
-        .snapshot
-        .open_comp()
+    let comp = target
+        .comp
+        .clone()
+        .or_else(|| published.snapshot.open_comp())
         .unwrap_or_else(|| published.snapshot.render_comp());
     if let Some((trim, speed)) = target.linear {
         return Ok(ClipTiming::linear(target.from, target.dur, trim, speed));
@@ -138,6 +187,13 @@ fn words(transcript: &transcription::Transcript) -> Vec<CaptionWord> {
         })
         .filter(|w| !w.text.is_empty())
         .collect()
+}
+/// How the words read: the most a cue shows (0: as many as fit) and the
+/// transcript's mishearings corrected (heard → said), as an agent asks.
+#[derive(Clone, Debug, Default)]
+pub struct Wording {
+    pub max_words: usize,
+    pub replace: Vec<(String, String)>,
 }
 #[derive(Clone)]
 pub enum Outcome {
@@ -357,8 +413,10 @@ pub fn generate(
     profile: &Path,
     cancel: &Arc<AtomicBool>,
     progress: Arc<dyn Fn(f64) + Send + Sync>,
+    wording: &Wording,
 ) -> Result<Outcome, Failure> {
     let originals = originals(published, profile);
+    let transcripts = crate::transcripts::shared(profile);
     let mut heard = vec![];
     let mut language = None;
     for (i, target) in targets.iter().enumerate() {
@@ -373,15 +431,40 @@ pub fn generate(
                 target.name
             ))
         })?;
+        // The file's dialogue read, when one is kept: its words are aligned
+        // and on the measured sound, the same edges the cuts were made on,
+        // so captions keep sync across every cut (reading each kept piece
+        // again timed words a little differently at each piece's edges).
+        // A word counts in a piece when most of it plays there.
+        if let Some(reading) = crate::dialogue::kept_reading(&path, profile) {
+            let shown: Vec<CaptionWord> = reading
+                .words
+                .iter()
+                .filter(|w| {
+                    let len = (w.end - w.start).max(1e-6);
+                    w.end.min(end) - w.start.max(start) >= len / 2. && !reading.heard_only(w)
+                })
+                .map(|w| CaptionWord {
+                    text: w.text.trim().into(),
+                    start: w.start,
+                    end: w.end,
+                })
+                .filter(|w| !w.text.is_empty())
+                .collect();
+            heard.extend(map_words_to_composition(&shown, &clip));
+            progress((i as f64 + 1.) / targets.len() as f64);
+            continue;
+        }
         let total = targets.len() as f64;
         let report = progress.clone();
-        let transcript = transcription::transcribe(
+        let transcript = transcripts.transcribe(
             transcription::Request {
                 path,
                 start: (start > 0.).then_some(start),
                 end: (end > start).then_some(end),
                 language: None,
                 word_timestamps: true,
+                background: None,
             },
             cancel.clone(),
             move |p| report((i as f64 + p.clamp(0., 1.)) / total),
@@ -396,9 +479,27 @@ pub fn generate(
         return Ok(Outcome::Empty);
     }
     heard.sort_by(|a, b| a.start.total_cmp(&b.start));
-    let cues = segment_words(&heard, SegmentOptions::default(), &mut || {
-        pm_kernel::new_id("cue")
-    });
+    let aspect = targets.first().map_or(16. / 9., |t| t.aspect);
+    let mut heard = replace_words(&heard, &wording.replace);
+    // A cut that took a sentence's first words leaves its next word opening
+    // it: on a capital (w238).
+    capitalize_sentence_starts(&mut heard);
+    let options = SegmentOptions {
+        max_words: wording.max_words,
+        ..segment_options(aspect)
+    };
+    // Each clip's edges are joins: a cue never reads across a cut.
+    let joins: Vec<f64> = targets
+        .iter()
+        .flat_map(|t| [t.from, t.from + t.dur])
+        .collect();
+    let cues = segment_words_at_joins(&heard, options, &joins, &mut || pm_kernel::new_id("cue"));
+    let end = targets
+        .first()
+        .and_then(|t| composition(published, t.comp.as_deref()))
+        .and_then(|(_, comp)| comp["dur"].as_f64())
+        .unwrap_or(f64::INFINITY);
+    let cues = within(cues, end);
     let name = match targets {
         [one] => format!("{} Captions", one.name),
         _ => "Captions".into(),
@@ -408,6 +509,92 @@ pub fn generate(
         cues: serde_json::to_value(&cues).unwrap_or_default(),
         language,
         name,
+    })
+}
+
+/// Captions from the edit as it plays: every audio and video piece of the
+/// composition, the words of its media's kept dialogue read whose middle
+/// plays in it (the same words pm.timeline.transcript and the cuts use),
+/// each once when picture and sound play it together. No transcription:
+/// a piece whose media has no dialogue read yet is an error that says so.
+pub fn from_edit(
+    published: &Published,
+    comp: &Value,
+    comp_id: &str,
+    profile: &Path,
+    wording: &Wording,
+) -> Result<Outcome, Failure> {
+    let ids: Vec<String> = comp["layers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|l| l["enabled"] != false && l["hidden"] != true)
+        .filter_map(|l| l["id"].as_str().map(str::to_owned))
+        .collect();
+    let mut targets = targets(comp, &ids);
+    for t in &mut targets {
+        t.comp = Some(comp_id.to_owned());
+    }
+    let originals = originals(published, profile);
+    let mut heard: Vec<CaptionWord> = vec![];
+    for target in &targets {
+        let clip = clip_timing(published, target)?;
+        let [start, end] = clip.visible_source_range();
+        let path = originals.get(&target.asset).cloned().ok_or_else(|| {
+            Failure::Failed(format!("The media of “{}” is offline. Relink it first.", target.name))
+        })?;
+        let reading = crate::dialogue::kept_reading(&path, profile).ok_or_else(|| {
+            Failure::Failed(format!(
+                "“{}” has no dialogue read yet: read it first (pm.media.understand(asset, {{ dialogue: true }})).",
+                target.name
+            ))
+        })?;
+        let shown: Vec<CaptionWord> = reading
+            .words
+            .iter()
+            .filter(|w| {
+                let mid = (w.start + w.end) / 2.;
+                // A sliver under 50 ms at a piece's edge is what a cut left
+                // of a word, not a word that plays (w227: "uh," 0.02 s).
+                let sliver = w.end - w.start < 0.05 && (w.start - start < 0.01 || end - w.end < 0.01);
+                mid > start && mid < end && !sliver && !reading.heard_only(w)
+            })
+            .map(|w| CaptionWord { text: w.text.trim().into(), start: w.start, end: w.end })
+            .filter(|w| !w.text.is_empty())
+            .collect();
+        for w in map_words_to_composition(&shown, &clip) {
+            if !heard.iter().any(|h| h.text == w.text && (h.start - w.start).abs() < 1e-3) {
+                heard.push(w);
+            }
+        }
+    }
+    if heard.is_empty() {
+        return Ok(Outcome::Empty);
+    }
+    heard.sort_by(|a, b| a.start.total_cmp(&b.start));
+    let aspect = targets.first().map_or(16. / 9., |t| t.aspect);
+    let mut heard = replace_words(&heard, &wording.replace);
+    capitalize_sentence_starts(&mut heard);
+    let options = SegmentOptions {
+        max_words: wording.max_words,
+        ..segment_options(aspect)
+    };
+    // Each piece's edges are joins: a cue never reads across a cut.
+    let joins: Vec<f64> = targets
+        .iter()
+        .flat_map(|t| [t.from, t.from + t.dur])
+        .collect();
+    let cues = segment_words_at_joins(&heard, options, &joins, &mut || pm_kernel::new_id("cue"));
+    // Never past the composition's end (w227: a reel's last cues ran on).
+    let cues = within(cues, comp["dur"].as_f64().unwrap_or(f64::INFINITY));
+    if cues.is_empty() {
+        return Ok(Outcome::Empty);
+    }
+    Ok(Outcome::Captions {
+        count: cues.len(),
+        cues: serde_json::to_value(&cues).unwrap_or_default(),
+        language: None,
+        name: "Captions".into(),
     })
 }
 
@@ -431,7 +618,14 @@ impl Controller {
         let Some(store) = transcription::store() else {
             return self.note("Transcription isn’t available here.".into(), cx);
         };
-        if store.model_for(true).is_none() {
+        if !transcription::can_transcribe(true) {
+            #[cfg(target_os = "linux")]
+            if !transcription::runtime_available() {
+                return self.note(
+                    "The local transcription runtime is missing. Install the Linux package or set up cloud transcription in Settings › Transcription.".into(),
+                    cx,
+                );
+            }
             let reason = if store.active().is_some() {
                 "Captions need a speech model that times each word."
             } else {
@@ -466,7 +660,14 @@ impl Controller {
         let job = cx.background_executor().spawn(async move {
             let progress: Arc<dyn Fn(f64) + Send + Sync> =
                 Arc::new(move |p| row.progress((p * total as f64) as u64, total));
-            generate(&published, &targets, &profile, &cancel, progress)
+            generate(
+                &published,
+                &targets,
+                &profile,
+                &cancel,
+                progress,
+                &Wording::default(),
+            )
         });
         cx.spawn(async move |this, cx| {
             let result = job.await;
@@ -747,5 +948,34 @@ mod tests {
         assert_eq!(found[0].index, 0);
         assert_eq!(found[1].linear, None);
         assert!(targets(&comp, &["b".into()]).is_empty());
+    }
+    /// A vertical composition's captions are cut for short lines: w188's
+    /// TikTok cut wrapped a 16:9-length cue to five lines across a face.
+    #[test]
+    fn a_vertical_composition_gets_short_caption_lines() {
+        let text = "Well, I do wonder, you know, when it's, I don't know if you actually \
+            put head to pillow when you're in space";
+        let words: Vec<CaptionWord> = text
+            .split_whitespace()
+            .enumerate()
+            .map(|(i, t)| CaptionWord {
+                text: t.into(),
+                start: i as f64 * 0.3,
+                end: i as f64 * 0.3 + 0.25,
+            })
+            .collect();
+        let comp = json!({"w":1080,"h":1920,"layers":[
+            {"id":"a","type":"video","name":"Talk","from":0,"dur":10,"d":{"asset":"m1"}}]});
+        let found = targets(&comp, &["a".into()]);
+        let cues = segment_words(&words, segment_options(found[0].aspect), &mut || "c".into());
+        assert!(cues.len() >= 3, "{cues:?}");
+        for cue in &cues {
+            assert!(
+                pm_captions::display_length(&cue.text) <= 2 * 20 + 20 / 8,
+                "{}",
+                cue.text
+            );
+        }
+        assert_eq!(segment_options(16. / 9.), SegmentOptions::default());
     }
 }

@@ -15,6 +15,8 @@ pub enum Command {
     Trash(String),
     PutBack(String),
     Archive(String),
+    /// Every project in the Trash, deleted forever (archived).
+    EmptyTrash,
 }
 #[derive(Clone, Debug)]
 pub struct Request {
@@ -95,6 +97,7 @@ pub enum HostEffect {
 enum PromptAction {
     Trash(String),
     Archive(String),
+    EmptyTrash,
     Error,
 }
 #[derive(Clone, Debug)]
@@ -358,6 +361,7 @@ impl<P: LibraryPort> LibraryController<P> {
         let result = match (prompt.action, confirmed) {
             (PromptAction::Trash(id), Some(true)) => self.send(Command::Trash(id)),
             (PromptAction::Archive(id), Some(true)) => self.send(Command::Archive(id)),
+            (PromptAction::EmptyTrash, Some(true)) => self.send(Command::EmptyTrash),
             _ => Ok(()),
         };
         if let Some(next) = self.prompts.front() {
@@ -383,6 +387,22 @@ impl<P: LibraryPort> LibraryController<P> {
                 .map(|r| r.name.as_str()),
             _ => None,
         }
+    }
+    /// How many projects are in the Trash now.
+    pub fn trash_count(&self) -> usize {
+        self.snapshot.rows.iter().filter(|r| r.trashed).count()
+    }
+    /// Empty Trash…: asks first, then deletes every Trash project forever.
+    pub fn empty_trash(&mut self) -> Result<(), Failure> {
+        if self.mutation.is_some() {
+            return Err(Failure::Busy);
+        }
+        let count = self.trash_count();
+        if count == 0 {
+            return Ok(());
+        }
+        self.prompt(empty_trash_alert(count), PromptAction::EmptyTrash);
+        Ok(())
     }
     pub fn restore_deleted(&mut self, id: String) -> Result<(), Failure> {
         self.send(Command::PutBack(id))
@@ -528,7 +548,7 @@ impl<P: LibraryPort> LibraryController<P> {
                         | Command::Archive(id) => {
                             self.row(id).map_or(String::new(), |r| r.name.clone())
                         }
-                        Command::Load(_) => String::new(),
+                        Command::Load(_) | Command::EmptyTrash => String::new(),
                     };
                     let refused = rename_refused_alert(&failure, &name);
                     let code = match failure {

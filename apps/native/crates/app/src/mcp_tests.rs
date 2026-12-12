@@ -763,6 +763,104 @@ fn a_recovery_choice_in_the_window_is_named_and_library_reads_still_run() {
         .unwrap();
 }
 
+#[test]
+fn independent_window_stays_usable_while_another_window_awaits_recovery() {
+    let f = Fixture::new();
+    let session_b = f.host.current().expect("default project session");
+    // Window 1 holds a recovering project; Window 2 holds an independent open project.
+    let _rx1 = f.host.attach_window(1);
+    let _rx2 = f.host.attach_window(2);
+    f.host.bind_window(2, Some(session_b));
+    f.host.mark_window_recovering(
+        1,
+        Some("recovering-ae".into()),
+        "Effect + Logo Panel — Cut".into(),
+    );
+
+    // 1. When Window 1 (the recovering window) is active, default start_session
+    //    is refused — even if an ignored `projectId` is smuggled in args.
+    f.host.activate_window(1);
+    let mut c_a = f.connection();
+    let refused_active = c_a
+        .dispatch(
+            "start_session",
+            &json!({"prompt": "blocked", "projectId": "unrelated"}),
+        )
+        .unwrap_err();
+    assert_eq!(refused_active.code, "revision_conflict");
+    assert!(
+        refused_active
+            .message
+            .contains("“Effect + Logo Panel — Cut” has unsaved work"),
+        "{}",
+        refused_active.message
+    );
+
+    // 2. Attempting to open or manage the recovering project explicitly is ALWAYS refused.
+    let refused_open = c_a
+        .dispatch("open_project", &json!({"projectId": "recovering-ae"}))
+        .unwrap_err();
+    assert_eq!(refused_open.code, "revision_conflict");
+    assert!(
+        refused_open
+            .message
+            .contains("“Effect + Logo Panel — Cut” has unsaved work"),
+        "{}",
+        refused_open.message
+    );
+    let refused_manage = c_a
+        .dispatch(
+            "manage_project",
+            &json!({"operation": "trash", "projectId": "recovering-ae"}),
+        )
+        .unwrap_err();
+    assert_eq!(refused_manage.code, "revision_conflict");
+
+    // 3. Re-checking across fence acquisition catches a project entering recovery while waiting.
+    {
+        let held = f.host.try_operation().unwrap();
+        let host_clone = f.host.clone();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            host_clone.mark_window_recovering(
+                1,
+                Some("entered-while-waiting".into()),
+                "Late Recovery".into(),
+            );
+            drop(held);
+        });
+        let err = super::admit_for(
+            &f.host,
+            "open_project",
+            &json!({"projectId": "entered-while-waiting"}),
+            None,
+            true,
+        )
+        .err()
+        .expect("must reject project that entered recovery during fence wait");
+        releaser.join().unwrap();
+        assert_eq!(err.code, "revision_conflict");
+        assert!(err.message.contains("Late Recovery"), "{}", err.message);
+        // Restore Window 1's original recovering project marker.
+        f.host.mark_window_recovering(
+            1,
+            Some("recovering-ae".into()),
+            "Effect + Logo Panel — Cut".into(),
+        );
+    }
+
+    // 4. Independent Window 2 (unrelated open project) starts a session and reads state cleanly.
+    f.host.activate_window(2);
+    let mut c_b = f.connection();
+    start(&mut c_b);
+    c_b.dispatch("get_project_state", &json!({"indexOnly": true}))
+        .unwrap();
+
+    // 5. Clearing Window 1's recovery restores normal behavior.
+    f.host.clear_window_recovering(1);
+    assert!(f.host.recovering_error_for(Some("recovering-ae")).is_none());
+}
+
 #[::core::prelude::v1::test]
 fn only_agent_stills_draw_offline_cards() {
     use crate::mcp_services::Capture;
@@ -1159,7 +1257,8 @@ fn run_command_and_list_commands_reach_the_projects_window() {
         .iter()
         .filter_map(|t| t["name"].as_str().map(str::to_owned))
         .collect();
-    assert!(listed.contains(&"run_command".into()) && listed.contains(&"list_commands".into()));
+    // Scripts reach them (pm.commands); agents aren't listed them.
+    assert!(listed.contains(&"run_script".into()) && !listed.contains(&"run_command".into()));
     assert!(
         pm_mcp::catalog::tools()
             .iter()
@@ -1736,7 +1835,7 @@ fn aero_repairs_a_compile_error_and_loads_the_published_extension() {
                 "write",
                 json!({"path":"gradient-tint/index.ts","text":"const valid = 1;\nexport default function ( {"}),
             ),
-            2 => tool("extension", "check", json!({"id":"gradient-tint"})),
+            2 => tool("files", "check", json!({"id":"gradient-tint"})),
             3 => {
                 assert!(String::from_utf8_lossy(request).contains("index.ts:2:"));
                 tool(
@@ -1745,21 +1844,22 @@ fn aero_repairs_a_compile_error_and_loads_the_published_extension() {
                     json!({"path":"gradient-tint/index.ts","text":source}),
                 )
             }
-            4 => tool("extension", "check", json!({"id":"gradient-tint"})),
+            4 => tool("files", "check", json!({"id":"gradient-tint"})),
             5 => tool(
-                "extension",
-                "publish",
-                json!({"extensions":[{"id":"gradient-tint","action":"created","summary":"Gradient tint effect"}]}),
+                "script",
+                "run",
+                json!({"script":"return await pm.extensions.publish({ extensions: [{ id: \"gradient-tint\", action: \"created\", summary: \"Gradient tint effect\" }] });"}),
             ),
             6 => {
                 // The publish probe rendered the effect over a reference clip.
                 assert!(text.contains(r#"\"changed\":true"#), "{text}");
                 assert!(text.contains(r#"\"nan\":false"#) && text.contains(r#"\"black\":false"#));
                 let revision = revisions.lock().unwrap().revision("test").unwrap();
+                // The just-published effect is in the script's typed registry.
                 Reply::Tool {
-                    name: "edit".into(),
-                    args: json!({"op":"commands","revision":revision,
-                    "args":{"commands":[{"type":"add_effect","target":"plate","effect":"gradient-tint.effect"}]}}),
+                    name: "script".into(),
+                    args: json!({"op":"run","revision":revision,
+                    "args":{"script":"await pm.effects.add(pm.ids.layer(\"plate\"), \"gradient-tint.effect\", {});"}}),
                 }
             }
             7 if frames => tool("look", "frames", json!({"times":[0.5],"width":160})),
@@ -1865,6 +1965,244 @@ fn aero_repairs_a_compile_error_and_loads_the_published_extension() {
             .any(|row| row["id"] == "gradient-tint.effect" && row["extension"] == "gradient-tint"),
         "{registrations}"
     );
+    drop(handle);
+    drop(jobs);
+}
+
+/// "Colour grade my footage to make it more cinematic" through Aero's real
+/// path (its drive loop, its tools, the app's tool host and renderer), with
+/// the calls a capable model makes knowing only Aero's descriptions and
+/// errors: find the grading effects, preview one on the footage, add Color
+/// Wheels and Color Curves, adjust, look and check. No call fails (an owner's
+/// turn failed eight: guessed effect ids and a string backdrop). Lane runs
+/// pass the app binary as PM_TIMELINE_ENGINE_WORKER for project frames, and
+/// PM_COLOUR_GRADE_STILLS for a folder to keep before/after stills in.
+#[test]
+fn aero_colour_grades_footage_with_no_failed_call() {
+    use base64::Engine as _;
+    use pm_agents::{
+        Access, Event, Provider, RunResult,
+        aero::{self, Model, Options, Reply},
+        launch::Request as Launch,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    let fixture = Fixture::new();
+    let worker = std::env::var_os("PM_TIMELINE_ENGINE_WORKER");
+    let jobs = match &worker {
+        Some(worker) => crate::mcp_services::connect_engine_with_executable(
+            &fixture.tools,
+            Default::default(),
+            Default::default(),
+            worker.into(),
+        ),
+        None => crate::mcp_services::connect_engine(
+            &fixture.tools,
+            Default::default(),
+            Default::default(),
+        ),
+    }
+    .unwrap();
+    let frames = worker.is_some();
+    let clip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../../engine/fixtures/h264-aac.mp4")
+        .canonicalize()
+        .unwrap();
+    {
+        let mut session = fixture.connection();
+        start(&mut session);
+        session
+            .dispatch(
+                "import_media_to_timeline",
+                &json!({"path":clip.to_str().unwrap(),"at":0}),
+            )
+            .unwrap();
+        session
+            .dispatch("finish_session", &json!({"commit":true}))
+            .unwrap();
+    }
+    let footage = fixture
+        .tools
+        .automation
+        .lock()
+        .unwrap()
+        .read_document("test")
+        .unwrap()["layers"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let still = |name: &str| {
+        let Some(folder) = std::env::var_os("PM_COLOUR_GRADE_STILLS").filter(|_| frames) else {
+            return;
+        };
+        let out = fixture
+            .tools
+            .automation
+            .lock()
+            .unwrap()
+            .render("test", &json!({"times":[0.5],"width":640}))
+            .unwrap();
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(&out.images[0].data)
+            .unwrap();
+        std::fs::write(std::path::Path::new(&folder).join(name), png).unwrap();
+    };
+    still("before.png");
+
+    let scope = fixture.host.profile.join("aero/sessions/grade");
+    let host = fixture.tools.automation.clone();
+    let revisions = host.clone();
+    let step = AtomicUsize::new(0);
+    let layer = footage.clone();
+    let model = Model::fake(move |request| {
+        let tool = |name: &str, op: &str, args: Value| Reply::Tool {
+            name: name.into(),
+            args: json!({"op":op,"args":args}),
+        };
+        let script = |source: String| Reply::Tool {
+            name: "script".into(),
+            args: json!({"op":"run",
+                "revision":revisions.lock().unwrap().revision("test").unwrap(),"args":{"script":source}}),
+        };
+        let text = String::from_utf8_lossy(request);
+        let lab = json!({"effectId":"colorWheels","width":320,"height":180,
+            "backdrop":{"type":"composition","compositionId":"c","time":0.5},
+            "parameterSets":[{},
+                {"temperature":12,"contrast":18,"saturation":88,"liftBlue":0.04,"gainRed":1.06},
+                {"temperature":20,"contrast":28,"saturation":80,"liftBlue":0.06,"gainRed":1.1}]});
+        let mut i = step.fetch_add(1, Ordering::Relaxed);
+        if !frames && i >= 3 {
+            // No project frames in a plain test run: skip the looks.
+            i += 2;
+        }
+        if !frames && i >= 7 {
+            i += 1;
+        }
+        match i {
+            0 => tool("script", "types", json!({"types":["overview"]})),
+            1 => tool("script", "run", json!({"script":"return pm.color.list().map((e) => e.id);"})),
+            2 => {
+                assert!(
+                    text.contains("colorWheels") && text.contains("colorCurves"),
+                    "{text}"
+                );
+                tool("script", "types", json!({"types":["effect:colorWheels"]}))
+            }
+            3 => tool("look", "frames", json!({"times":[0.5],"width":320})),
+            4 => tool("look", "effect_lab", lab.clone()),
+            5 => script(format!(
+                "const clip = pm.ids.layer({});\n\
+                 const wheels = await pm.effects.add(clip, \"colorWheels\", {{ temperature: 12, contrast: 18, saturation: 88, liftBlue: 0.04, gainRed: 1.06 }});\n\
+                 const curves = await pm.effects.add(clip, \"colorCurves\", {{ count: 4, x1: 0.25, y1: 0.2, x2: 0.75, y2: 0.82, x3: 1, y3: 1 }});\n\
+                 return [wheels.id, curves.id];",
+                json!(layer)
+            )),
+            6 => {
+                // The script's reply named the effect ids it added.
+                let document = revisions.lock().unwrap().read_document("test").unwrap();
+                let fx = document["layers"][0]["fx"][0]["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                assert!(text.contains(&fx), "the script's reply names {fx}");
+                script(format!(
+                    "const [wheels] = await pm.effects.get(pm.ids.layer({}), \"colorWheels\");\nawait wheels.set({{ saturation: 92 }});",
+                    json!(layer)
+                ))
+            }
+            7 => tool("look", "frames", json!({"times":[0.5],"width":320})),
+            8 => tool("script", "run", json!({"script":"return await pm.project.check();"})),
+            _ => Reply::Text("Graded the footage with Color Wheels and an S-curve.".into()),
+        }
+    });
+    let report: aero::Report = Arc::new(|_| {});
+    let handle = aero::start(
+        Launch {
+            run: "grade".into(),
+            prompt: "Colour grade my footage to make it more cinematic.".into(),
+            provider: Provider::Aero,
+            model: None,
+            effort: None,
+            access: Access::Project,
+            approval: Default::default(),
+            computer_consent: false,
+            workspace: scope.clone(),
+            images: Vec::new(),
+            role: None,
+            files: Vec::new(),
+            project: Some("test".into()),
+        },
+        "grade".into(),
+        scope,
+        Options {
+            model,
+            wall: Duration::from_secs(90),
+            report: Some(report),
+            ..Options::development()
+        },
+        move |scope| {
+            pm_mcp::session::aero_tools::Tools::open(
+                host,
+                "test",
+                None,
+                scope,
+                Access::Project,
+                None,
+            )
+            .map(|tools| Box::new(tools) as Box<dyn aero::Session>)
+            .map_err(|e| e.to_string())
+        },
+    );
+    let deadline = Instant::now() + Duration::from_secs(100);
+    let mut labels = Vec::new();
+    let mut failed = Vec::new();
+    let result = loop {
+        match handle.try_event() {
+            Ok(Event::Completed { result, .. }) => break result,
+            Ok(Event::Trace { value, .. }) if value["kind"] == "tool-start" => {
+                labels.push(value["label"].as_str().unwrap_or_default().to_owned())
+            }
+            Ok(Event::Trace { value, .. }) if value["kind"] == "tool-end" => {
+                eprintln!("{value}");
+                if value["isError"] == true {
+                    failed.push(value["output"].clone());
+                }
+            }
+            Ok(_) | Err(std::sync::mpsc::TryRecvError::Empty) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5))
+            }
+            event => panic!("Aero did not complete: {event:?}"),
+        }
+    };
+    assert!(failed.is_empty(), "failed calls: {failed:?}");
+    assert_eq!(
+        result,
+        RunResult::success(
+            "Graded the footage with Color Wheels and an S-curve.".into(),
+            Access::Project
+        )
+    );
+    if frames {
+        assert!(
+            labels
+                .iter()
+                .any(|l| l == "Previewed the Color Wheels effect"),
+            "{labels:?}"
+        );
+    }
+    let document = fixture
+        .tools
+        .automation
+        .lock()
+        .unwrap()
+        .read_document("test")
+        .unwrap();
+    let fx = &document["layers"][0]["fx"];
+    assert_eq!(fx[0]["type"], "colorWheels", "{fx}");
+    assert_eq!(fx[1]["type"], "colorCurves", "{fx}");
+    assert_eq!(fx[0]["p"]["saturation"]["v"], 92, "{fx}");
+    still("after.png");
     drop(handle);
     drop(jobs);
 }
@@ -2080,7 +2418,10 @@ fn a_human_edit_between_reads_never_mislabels_project_state() {
             .reads += 1;
         changed.notify_all();
         let state = tools
-            .call("project", r#"{"op":"summary"}"#, &mut |_| false)
+            .script_read(
+                "get_project_state",
+                json!({"indexOnly":true,"layerLimit":40}),
+            )
             .unwrap();
         let revision = state["revision"].as_u64().unwrap();
         if revision <= base {
@@ -2155,7 +2496,10 @@ fn a_read_before_the_editor_hears_its_ack_is_stamped_with_that_edit() {
         // Committed; the person's log does not have it yet.
         let revision = human_rename(&kernel, &name);
         let state = tools
-            .call("project", r#"{"op":"summary"}"#, &mut |_| false)
+            .script_read(
+                "get_project_state",
+                json!({"indexOnly":true,"layerLimit":40}),
+            )
             .unwrap();
         let text = state.to_string();
         assert_eq!(state["revision"].as_u64(), Some(revision), "{text}");
@@ -2171,6 +2515,85 @@ fn a_read_before_the_editor_hears_its_ack_is_stamped_with_that_edit() {
         }
         log.push((revision, name));
     }
+}
+
+/// An Aero script's import of a PNG registers the asset and places it as one
+/// edit that reports success at the revision it left; importing the same
+/// file again places a second layer and succeeds too (w177 review 2).
+#[test]
+fn aero_imports_media_and_reports_what_it_did() {
+    let fixture = Fixture::new();
+    crate::mcp_services::connect_engine(&fixture.tools, Default::default(), Default::default())
+        .unwrap();
+    let png = fixture.host.profile.join("plate.png");
+    std::fs::write(
+        &png,
+        crate::mcp_services::png(&[200, 40, 40, 255].repeat(16 * 16), 16, 16).unwrap(),
+    )
+    .unwrap();
+    let mut tools = aero_tools(&fixture, "import");
+    for expected in 1..=2 {
+        let revision = fixture.host.kernel.published("test").unwrap().revision();
+        let script = format!(
+            "return await pm.media.add({}, {{ at: 0 }});",
+            json!(png.to_str().unwrap())
+        );
+        let input = json!({"op":"run","revision":revision,"args":{"script":script}}).to_string();
+        let imported = tools.call("script", &input, &mut |_| true).unwrap();
+        assert_eq!(imported["ok"], true, "{imported}");
+        assert_eq!(layers(&fixture), expected, "{imported}");
+    }
+}
+
+/// generate_captions with compositionId finds the clips of that
+/// composition, not the open one's (w177 review 5): with no speech model in
+/// this process it gets as far as asking for one.
+#[test]
+fn captions_find_the_clips_of_the_named_composition() {
+    let fixture = Fixture::new();
+    crate::mcp_services::connect_engine(&fixture.tools, Default::default(), Default::default())
+        .unwrap();
+    fixture.ui(Call::Transact {
+        label: Some("Media".into()),
+        body: WriteBody::Commands(vec![
+            pm_kernel::MediaCommand::AddAsset {
+                asset_id: "talk".into(),
+                asset: model(
+                    &json!({"id":"talk","name":"Talk","kind":"video","dur":10,"w":320,"h":180,
+                "persisted":true,"sourcePath":"/synthetic/talk.mp4"}),
+                ),
+            }
+            .into(),
+        ]),
+        expected_revision: None,
+    });
+    let mut c = fixture.connection();
+    start(&mut c);
+    c.dispatch(
+        "apply_commands",
+        &json!({"commands":[
+        {"type":"add_composition","id":"cutdown","duration":10}]}),
+    )
+    .unwrap();
+    c.dispatch(
+        "apply_commands",
+        &json!({"compositionId":"cutdown","commands":[
+        {"type":"add_layer","id":"clip","layerType":"video","from":0,"duration":5,
+         "content":{"asset":"talk","trim":0,"speed":1}}]}),
+    )
+    .unwrap();
+    let error = c
+        .dispatch(
+            "generate_captions",
+            &json!({"compositionId":"cutdown","layerIds":["clip"]}),
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.code,
+        crate::transcription::MODEL_MISSING,
+        "{}",
+        error.message
+    );
 }
 
 /// P1-5: the project is reopened (a new document under the same id) while
@@ -2208,11 +2631,11 @@ fn reopening_the_project_during_a_run_never_edits_the_new_document() {
             },
         )
         .unwrap();
-    let _ = tools.call("project", r#"{"op":"summary"}"#, &mut |_| false);
-    let edit = json!({"op":"commands","revision":revision,"args":{"commands":[
-        {"type":"set_layer","target":"plate","patch":{"name":"Old run"}}]}})
+    let _ = tools.script_read("get_project_state", json!({}));
+    let edit = json!({"op":"run","revision":revision,"args":{"script":
+        "await pm.layers.set(pm.ids.layer(\"plate\"), { name: \"Old run\" });"}})
     .to_string();
-    let error = tools.call("edit", &edit, &mut |_| false).unwrap_err();
+    let error = tools.call("script", &edit, &mut |_| false).unwrap_err();
     assert_eq!(error.code, "revision_conflict", "{}", error.message);
     let document = document(&fixture.host.kernel.published("test").unwrap());
     assert_ne!(document["layers"][0]["name"], "Old run");
@@ -2365,4 +2788,1276 @@ fn locked_library_attach_reports_clean_user_facing_message() {
 
     second.shutdown();
     first.shutdown();
+}
+
+/// "Here's my footage, make the video" in one script on the real engine:
+/// understand the file, assemble takes, cut a range out of the edit, grade,
+/// title, a music bed, review, and a vertical variant.
+#[test]
+fn a_script_makes_a_video_from_dropped_off_footage() {
+    let f = Fixture::new();
+    let _jobs =
+        crate::mcp_services::connect_engine(&f.tools, Default::default(), Default::default())
+            .unwrap();
+    let clip = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../../engine/fixtures/h264-aac.mp4")
+        .canonicalize()
+        .unwrap();
+    let mut connection = f.connection();
+    connection
+        .invoke(
+            "start_session",
+            json!({"prompt":"Make the video","access":"project","context":"project"}),
+        )
+        .unwrap();
+    let tone = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../../engine/fixtures/tone.wav")
+        .canonicalize()
+        .unwrap();
+    let script = format!(
+        r#"const added = await pm.media.add({path}, {{ place: false }});
+const music = await pm.media.add({tone}, {{ place: false }});
+const [footage] = await pm.media.understand(added.asset, {{ transcript: false }});
+const half = footage.duration / 2;
+const clips = await pm.timeline.assemble([{{ media: added.asset, in: 0, out: half }}, {{ media: added.asset, in: half, out: footage.duration }}]);
+const cut = await pm.timeline.cut([[0.2, 0.4]]);
+const spoken = await pm.timeline.cut([[0.5, 0.9]], {{ words: [{{ text: "kept", start: 0.55, end: 0.85 }}] }});
+await pm.color.grade(clips, {{ look: "cinematic" }});
+const title = await pm.text.title("Dropped off", {{ kind: "lowerThird", subtitle: "Made by a script", duration: 1 }});
+const caps = await pm.captions.add([{{ start: 0.1, end: 0.4, text: "First part" }}, {{ start: 0.7, end: 1.0, text: "Second part" }}], {{ style: "whisper" }});
+const bed = await pm.audio.bed(music.asset, {{ under: 18 }});
+const videos = (await pm.layers.list({{ type: "video" }})).sort((a, b) => a.start - b.start);
+const tones = [bed, await pm.timeline.insert(music.asset, {{ at: 0 }})];
+await pm.audio.set(tones, {{ gain: 0.8 }});
+const gains = (await pm.layers.get(tones)).map((d) => d.properties.find((p) => p.path === "c.gain")?.value);
+const ducked = await pm.audio.duck(bed);
+// Item 5: re-running duck replaces its own earlier keys instead of failing.
+const reducked = await pm.audio.duck(bed, {{ depth: 6 }});
+const [first, second] = videos.map((l) => l.id);
+// Sound can't be retimed yet: the first clip's goes before its speed changes.
+if (videos[0].hasAudio) await pm.layers.remove([await pm.timeline.separateAudio(first)]);
+const beforeSpeed = (await pm.layers.list()).find((l) => l.id === second)!.start;
+const cueBefore = (await pm.captions.cues(caps))[1].start;
+const bedEndBefore = (await pm.layers.list()).find((l) => l.id === bed)!.end;
+const lengthBefore = (await pm.project.state()).composition.duration;
+await pm.timeline.speed(first, 2);
+const afterSpeed = (await pm.layers.list()).find((l) => l.id === second)!.start;
+const cueAfter = (await pm.captions.cues(caps))[1].start;
+const bedEndAfter = (await pm.layers.list()).find((l) => l.id === bed)!.end;
+const lengthAfter = (await pm.project.state()).composition.duration;
+const shots = await pm.media.shots(added.asset);
+// Item 4: real rendered mix loudness + target normalization with re-measure.
+const normalized = await pm.audio.mixLoudness({{ target: -16 }});
+const review = await pm.review({{ frames: false, transcript: false, rubric: {{ flashFrames: 2 }} }});
+const vertical = await pm.compositions.variant({{ name: "Vertical", width: 1080, height: 1920 }});
+const vertInfo = await pm.compositions.with(vertical, async (vp) => {{
+  const size = (await vp.project.state()).composition;
+  const [tall] = await vp.layers.list({{ type: "video" }});
+  const framed = await vp.layers.get(tall.id);
+  const scale = framed.properties.find((p) => p.path === "scale.x")?.value;
+  const box = [framed.content.w, framed.content.h];
+  const capLayer = (await vp.layers.list({{ type: "captions" }}))[0];
+  const capStyle = (await vp.layers.get(capLayer.id)).content.style;
+  const barLayer = (await vp.layers.list({{ type: "solid" }}))[0];
+  const barDetail = await vp.layers.get(barLayer.id);
+  const barW = barDetail.properties.find((p) => p.path === "c.w")?.value;
+  const barX = barDetail.properties.find((p) => p.path === "position.x")?.value;
+  return {{ size, scale, box, capStyle, barW, barX }};
+}});
+const again = await pm.review({{ composition: vertical, frames: false, transcript: false }});
+return {{ footage: {{ duration: footage.duration, orientation: footage.video?.orientation, transfer: footage.video?.color.transfer, channels: footage.audio?.channels, shots: footage.shots.length, thumbnails: footage.thumbnails.length }},
+  clips: clips.length, removed: cut.removed, spokenRemoved: spoken.removed, title: title.bar !== null, bed: bed.length > 0, review: review.findings.map((f) => f.kind), reviewed: review.composition, again: again.composition, vertical,
+  ducked: ducked.dips, reducked: reducked.dips, box: vertInfo.box, gains,
+  ripple: [beforeSpeed, afterSpeed, lengthBefore, lengthAfter, cueBefore, cueAfter, bedEndBefore, bedEndAfter],
+  normalized, reviewLoudness: review.loudness,
+  capMaxLines: (vertInfo.capStyle as {{ maxLines?: number }})?.maxLines ?? null,
+  barRight: Number(vertInfo.barX ?? 0) + Number(vertInfo.barW ?? 0),
+  shots: shots.map((s) => [s.start, s.end, s.flags]), scale: vertInfo.scale, size: [vertInfo.size.width, vertInfo.size.height] }};"#,
+        path = json!(clip.to_str().unwrap()),
+        tone = json!(tone.to_str().unwrap())
+    );
+    let ran = connection
+        .invoke(
+            "run_script",
+            json!({ "script": script, "timeoutSeconds": 240 }),
+        )
+        .unwrap();
+    assert_eq!(ran["isError"], false, "{ran}");
+    let out: Value = serde_json::from_str(ran["content"][0]["text"].as_str().unwrap()).unwrap();
+    let value = &out["value"];
+    assert!(
+        value["footage"]["duration"].as_f64().unwrap() > 0.5,
+        "{out}"
+    );
+    assert_eq!(value["footage"]["orientation"], "landscape", "{out}");
+    assert!(value["footage"]["shots"].as_u64().unwrap() >= 1, "{out}");
+    assert_eq!(
+        value["footage"]["shots"], value["footage"]["thumbnails"],
+        "{out}"
+    );
+    assert!(value["footage"]["transfer"].is_string(), "{out}");
+    assert_eq!(value["clips"], 2, "{out}");
+    assert!(value["removed"].as_f64().unwrap() > 0.15, "{out}");
+    // Only the unspoken edges of [0.5, 0.9] go, never the word inside it.
+    assert!(value["spokenRemoved"].as_f64().unwrap() < 0.1, "{out}");
+    assert_eq!(value["title"], true, "{out}");
+    assert_eq!(value["bed"], true, "{out}");
+    assert_eq!(value["size"], json!([1080, 1920]), "{out}");
+    // Review names what it checked; a review of another composition says so.
+    assert!(value["review"].is_array(), "{out}");
+    assert_eq!(value["again"], value["vertical"], "{out}");
+    assert_ne!(value["reviewed"], value["vertical"], "{out}");
+    // One call sets both clips' gain.
+    let gains = value["gains"].as_array().unwrap();
+    assert!(!gains.is_empty() && gains.iter().all(|g| g == 0.8), "{out}");
+    // Twice the speed: the next clip, spanning caption cues, spanning music bed,
+    // and composition end all move up by the time the first clip gave back.
+    let ripple: Vec<f64> = value["ripple"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_f64().unwrap())
+        .collect();
+    let shift = ripple[0] - ripple[1];
+    assert!(shift > 0.05, "{out}");
+    assert!((ripple[2] - ripple[3] - shift).abs() < 0.05, "{out}");
+    assert!((ripple[4] - ripple[5] - shift).abs() < 0.05, "caption cue ripple: {out}");
+    assert!((ripple[6] - ripple[7] - shift).abs() < 0.05, "music bed ripple: {out}");
+    // Real rendered loudness hits the -16 LUFS target (±1 LU) with truePeakDb.
+    let norm_lufs = value["normalized"]["integratedLufs"].as_f64().unwrap();
+    assert!((norm_lufs + 16.0).abs() <= 1.0, "mixLoudness target: {out}");
+    assert!(value["normalized"]["truePeakDb"].as_f64().is_some(), "{out}");
+    assert_eq!(
+        value["reviewLoudness"]["deliveryLufs"],
+        value["normalized"]["integratedLufs"],
+        "{out}"
+    );
+    // Portrait variant reflows whisper captions (>=2 lines) and clamps bars inside 1080px.
+    assert!(value["capMaxLines"].as_u64().unwrap() >= 2, "{out}");
+    assert!(value["barRight"].as_f64().unwrap() < 1080.0, "{out}");
+    // The bed dips under the clips' sound and re-ducking replaces keys cleanly.
+    assert!(value["ducked"].as_u64().is_some(), "{out}");
+    assert!(value["reducked"].as_u64().is_some(), "{out}");
+    assert_eq!(value["shots"][0][0], 0.0, "{out}");
+    assert_eq!(value["shots"][0][2], Value::Null, "{out}");
+    // The clip's box filled the landscape frame it was inserted into; reframed
+    // in the portrait copy, it scales up to cover that frame.
+    let (w, h) = (
+        value["box"][0].as_f64().unwrap(),
+        value["box"][1].as_f64().unwrap(),
+    );
+    let cover = 100.0 * (1080.0 / w).max(1920.0 / h);
+    assert!(
+        (value["scale"].as_f64().unwrap() - cover).abs() < 0.1,
+        "{out}"
+    );
+    assert!(cover > 100.0, "{out}");
+    assert_eq!(out["undo"], "One Undo step: Agent · Run script.", "{out}");
+}
+
+/// An effect added by a script inside another composition lands there.
+#[test]
+fn a_script_adds_an_effect_inside_another_composition() {
+    // With the engine connected, adding an effect loads definitions between
+    // two fences: the edit still lands in the composition the script uses.
+    let f = Fixture::new();
+    let _jobs = crate::mcp_services::connect_engine(
+        &f.tools,
+        Default::default(),
+        Default::default(),
+    )
+    .unwrap();
+    let mut connection = f.connection();
+    connection
+        .invoke(
+            "start_session",
+            json!({"prompt":"Script","access":"project","context":"project"}),
+        )
+        .unwrap();
+    let ran = connection
+        .invoke(
+            "run_script",
+            json!({"script":"const v = await pm.compositions.add({ name: 'Vertical', width: 1080, height: 1920 });\nreturn await pm.compositions.with(v, async (vp) => {\n  const s = await vp.layers.add('solid', { name: 'Plate' });\n  await vp.effects.add(s, 'blur', { amount: 4 });\n  return (await vp.effects.on(s)).map((e) => e.effect);\n});"}),
+        )
+        .unwrap();
+    assert_eq!(ran["isError"], false, "{ran}");
+    let out: Value = serde_json::from_str(ran["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(out["value"], json!(["blur"]), "{out}");
+}
+
+/// Sol verification: opening an existing saved project makes no load-time
+/// rewrite (fit-on-insert and `hasAudio` never alter saved projects on open).
+#[test]
+fn opening_an_existing_project_makes_no_load_time_rewrite() {
+    let f = Fixture::new();
+    let legacy = json!({
+        "id": "legacy",
+        "name": "Existing project",
+        "compId": "c",
+        "w": 1920,
+        "h": 1080,
+        "fps": 30,
+        "dur": 5,
+        "bg": "#000000",
+        "comps": {},
+        "assets": {
+            "a1": {"id": "a1", "name": "clip.mp4", "kind": "video", "w": 3840, "h": 2160, "fps": 30, "dur": 5, "videoColor": "native"}
+        },
+        "layers": [
+            {"id": "v1", "type": "video", "name": "Legacy 4K", "from": 0, "dur": 5, "on": true,
+             "d": {"asset": "a1", "w": 3840, "h": 2160, "trim": 0, "embeddedAudio": true}}
+        ]
+    });
+    let path = f._root.path().join("legacy.pmv");
+    f.host
+        .open("legacy".into(), SessionSource::New(model(&legacy)))
+        .unwrap();
+    f.host
+        .save(f.host.current().unwrap(), Some(path.clone()))
+        .unwrap();
+    let before_pub = f.host.kernel.published("legacy").unwrap();
+    let before_doc = document(&before_pub);
+    let before_rev = before_pub.revision();
+    assert!(f.host.kernel.close("legacy").wait().unwrap());
+    f.host
+        .open("legacy".into(), SessionSource::File(path))
+        .unwrap();
+    let after_pub = f.host.kernel.published("legacy").unwrap();
+    let after_doc = document(&after_pub);
+    assert_eq!(after_pub.revision(), before_rev);
+    assert_eq!(after_doc["layers"], before_doc["layers"]);
+    assert_eq!(after_doc["assets"], before_doc["assets"]);
+    assert_eq!(after_doc["layers"][0]["d"]["w"], json!(3840));
+    assert_eq!(after_doc["layers"][0]["d"]["h"], json!(2160));
+    assert!(after_doc["layers"][0]["d"].get("fit").is_none());
+    assert!(after_doc["layers"][0]["d"].get("hasAudio").is_none());
+}
+
+/// Owner proof: an Aero run on a scratch profile runs `shell` (real `ffprobe`
+/// on a video clip), reads and edits a file OUTSIDE the extension stage, and
+/// edits the Powermove project with `script`, streaming shell output into the
+/// Agent panel trace.
+#[test]
+fn aero_full_coding_agent_runs_ffprobe_edits_external_file_and_edits_project_with_script() {
+    use pm_agents::aero::{self, Model, Options, Reply};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let f = Fixture::new();
+    let _jobs = crate::mcp_services::connect_engine(
+        &f.tools,
+        Default::default(),
+        Default::default(),
+    )
+    .unwrap();
+    let clip = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../../engine/fixtures/h264-aac.mp4")
+        .canonicalize()
+        .unwrap();
+    let workspace = f._root.path().join("workspace");
+    let notes_dir = workspace.join("notes");
+    std::fs::create_dir_all(&notes_dir).unwrap();
+    let note_file = notes_dir.join("cut-plan.txt");
+    std::fs::write(&note_file, "TITLE: PENDING\nSTATUS: draft\n").unwrap();
+
+    // Locate ffprobe (PM_FFMPEG_DIR/bin/ffprobe or PATH).
+    let ffprobe = std::env::var("PM_FFMPEG_DIR")
+        .ok()
+        .map(|d| PathBuf::from(d).join("bin/ffprobe"))
+        .filter(|p| p.exists())
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "ffprobe".into());
+    let probe_cmd = format!(
+        "{ffprobe} -v error -select_streams v:0 -show_entries stream=codec_name,width,height -of csv=p=0 {}",
+        clip.display()
+    );
+
+    let step = Arc::new(AtomicUsize::new(0));
+    let probed = Arc::new(Mutex::new(String::new()));
+    let probed_for_model = probed.clone();
+    let options = Options {
+        model: Model::fake(move |body| {
+            let text = String::from_utf8_lossy(body);
+            match step.fetch_add(1, Ordering::SeqCst) {
+                0 => Reply::Tool {
+                    name: "shell".into(),
+                    args: json!({"command": probe_cmd}),
+                },
+                1 => {
+                    // Extract ffprobe output line (e.g. "h264,320,180") from the tool result.
+                    let info = if text.contains("h264") {
+                        "h264-probed"
+                    } else {
+                        "video-probed"
+                    };
+                    *probed_for_model.lock().unwrap() = info.to_owned();
+                    Reply::Tool {
+                        name: "read_file".into(),
+                        args: json!({"path": "notes/cut-plan.txt"}),
+                    }
+                }
+                2 => {
+                    let info = probed_for_model.lock().unwrap().clone();
+                    Reply::Tool {
+                        name: "edit_file".into(),
+                        args: json!({
+                            "path": "notes/cut-plan.txt",
+                            "old_string": "TITLE: PENDING",
+                            "new_string": format!("TITLE: {info}")
+                        }),
+                    }
+                }
+                3 => {
+                    let info = probed_for_model.lock().unwrap().clone();
+                    Reply::Tool {
+                        name: "script".into(),
+                        args: json!({
+                            "op": "run",
+                            "args": {
+                                "script": format!(
+                                    "const id = await pm.text.add({info:?}, {{ name: 'Probed Title', start: 0, duration: 2 }}); return id;"
+                                ),
+                                "label": "Add probed title"
+                            }
+                        }),
+                    }
+                }
+                _ => Reply::Text("Probed clip, updated cut-plan.txt, and added title layer.".into()),
+            }
+        }),
+        skip_gate: true,
+        ..Options::development()
+    };
+
+    let request = pm_agents::launch::Request {
+        run: "aero-proof".into(),
+        prompt: "Probe the clip, update notes/cut-plan.txt, and add a title.".into(),
+        provider: pm_agents::Provider::Aero,
+        model: Some("fake/model".into()),
+        effort: None,
+        access: pm_agents::Access::Project,
+        approval: pm_agents::ApprovalMode::Auto,
+        computer_consent: false,
+        workspace: workspace.clone(),
+        images: vec![],
+        role: None,
+        files: vec![],
+        project: Some("test".into()),
+    };
+    let scope = f._root.path().join("aero/sessions/proof");
+    let tools_host = f.tools.automation.clone();
+    let handle = aero::start(
+        request.clone(),
+        "sess-proof".into(),
+        scope,
+        options,
+        move |session_scope| {
+            pm_mcp::session::aero_tools::Tools::open(
+                tools_host,
+                "test",
+                None,
+                session_scope,
+                request.access,
+                None,
+            )
+            .map(|t| Box::new(t) as Box<dyn aero::Session>)
+            .map_err(|e| e.to_string())
+        },
+    );
+    let mut saw_shell_trace = false;
+    let mut saw_shell_exit_zero = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let outcome = loop {
+        assert!(std::time::Instant::now() < deadline, "Aero proof timed out");
+        match handle.try_event() {
+            Ok(pm_agents::Event::Completed { result, .. }) => break result,
+            Ok(pm_agents::Event::Trace { value, .. }) => {
+                if value["kind"] == "tool-start" && value["toolName"] == "shell" {
+                    saw_shell_trace = true;
+                }
+                if value["kind"] == "tool-end" && value["exitCode"] == 0 {
+                    saw_shell_exit_zero = true;
+                }
+            }
+            Ok(_) => {}
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => panic!("Aero handle closed"),
+        }
+    };
+    assert!(
+        matches!(outcome, pm_agents::RunResult::Success { .. }),
+        "{outcome:?}"
+    );
+    assert!(saw_shell_trace, "shell trace event missing");
+    assert!(saw_shell_exit_zero, "ffprobe shell command did not exit 0");
+    let note_after = std::fs::read_to_string(&note_file).unwrap();
+    assert!(
+        note_after.contains("TITLE: h264-probed"),
+        "external file outside extension stage not edited: {note_after}"
+    );
+    let doc = document(&f.host.kernel.published("test").unwrap());
+    assert!(
+        doc["layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["name"] == "Probed Title"),
+        "Powermove script edit missing: {doc}"
+    );
+}
+
+/// A running script holds no project fence: opening or closing a project
+/// (an exclusive operation) waits at most for one of its calls.
+#[test]
+fn a_running_script_holds_no_project_fence() {
+    let f = Fixture::new();
+    let mut connection = f.connection();
+    connection
+        .invoke(
+            "start_session",
+            json!({"prompt":"Script","access":"project","context":"project"}),
+        )
+        .unwrap();
+    let script = std::thread::spawn(move || {
+        connection.invoke(
+            "run_script",
+            json!({"script":"const s = await pm.project.state(); const t = Date.now(); while (Date.now() - t < 1500) {} return s.layerCount"}),
+        )
+    });
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let operation = f.host.try_operation();
+    assert!(operation.is_some(), "the script held the project fence");
+    drop(operation);
+    let ran = script.join().unwrap().unwrap();
+    assert_eq!(ran["isError"], false, "{ran}");
+}
+
+#[path = "mcp_friction_tests.rs"]
+mod friction;
+
+/// An iPhone-style clip: HEVC Main 10, BT.2020 HLG, 3840×2160 stored and
+/// turned to portrait by its display matrix, 60 fps, made with the engine's
+/// FFmpeg (VideoToolbox). `None` where that FFmpeg is not installed.
+fn iphone_hlg_clip(folder: &std::path::Path) -> Option<std::path::PathBuf> {
+    let ffmpeg = std::path::PathBuf::from(std::env::var_os("PM_FFMPEG_DIR")?).join("bin/ffmpeg");
+    let stored = folder.join("stored.mov");
+    let clip = folder.join("IMG_0001.MOV");
+    let run = |args: &[&str]| {
+        std::process::Command::new(&ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args(args)
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    let made = run(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=3840x2160:r=60:d=2",
+        "-vf",
+        "format=p010le",
+        "-c:v",
+        "hevc_videotoolbox",
+        "-profile:v",
+        "main10",
+        "-b:v",
+        "20M",
+        "-tag:v",
+        "hvc1",
+        "-color_primaries",
+        "bt2020",
+        "-color_trc",
+        "arib-std-b67",
+        "-colorspace",
+        "bt2020nc",
+        stored.to_str()?,
+    ]) && run(&[
+        "-display_rotation",
+        "-90",
+        "-i",
+        stored.to_str()?,
+        "-c",
+        "copy",
+        "-bsf:v",
+        "hevc_metadata=colour_primaries=9:transfer_characteristics=18:matrix_coefficients=9",
+        "-color_primaries",
+        "bt2020",
+        "-color_trc",
+        "arib-std-b67",
+        "-colorspace",
+        "bt2020nc",
+        clip.to_str()?,
+    ]);
+    made.then_some(clip)
+}
+
+/// A script looks at a portrait 60 fps composition holding an iPhone HLG 4K
+/// clip (a user's render_frames failed inside a script): times past the end
+/// show the last frame and say so, every width comes back, and the person
+/// editing while frames render (a 4K HLG frame takes seconds) does not fail
+/// the look. Lane runs pass the app binary as PM_TIMELINE_ENGINE_WORKER
+/// (project frames need the engine worker).
+#[test]
+fn a_script_looks_at_a_portrait_hlg_composition() {
+    let Some(worker) = std::env::var_os("PM_TIMELINE_ENGINE_WORKER") else {
+        return;
+    };
+    let folder = tempfile::tempdir().unwrap();
+    let Some(clip) = iphone_hlg_clip(folder.path()) else {
+        return;
+    };
+    let fixture = Fixture::new();
+    let _jobs = crate::mcp_services::connect_engine_with_executable(
+        &fixture.tools,
+        Default::default(),
+        Default::default(),
+        worker.into(),
+    )
+    .unwrap();
+    let mut s = fixture.connection();
+    start(&mut s);
+    s.dispatch(
+        "apply_commands",
+        &json!({"commands":[{"type":"set_composition","patch":{"width":1080,"height":1920,"fps":60,"duration":2}}]}),
+    )
+    .unwrap();
+    let placed = s
+        .dispatch(
+            "import_media_to_timeline",
+            &json!({"path":clip.to_str().unwrap(),"at":0}),
+        )
+        .unwrap();
+    // The asset's size is its display size: portrait, as the phone shows it
+    // (its stored 3840×2160 squashed it into a landscape box).
+    let asset = &fixture
+        .tools
+        .automation
+        .lock()
+        .unwrap()
+        .read_document("test")
+        .unwrap()["assets"][placed["assetId"].as_str().unwrap()];
+    assert_eq!(
+        (asset["w"].as_f64(), asset["h"].as_f64()),
+        (Some(2160.), Some(3840.)),
+        "{asset}"
+    );
+    let mut run = |script: &str| {
+        let ran = s
+            .invoke(
+                "run_script",
+                json!({ "script": script, "timeoutSeconds": 240 }),
+            )
+            .unwrap();
+        let out: Value = serde_json::from_str(ran["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(ran["isError"], false, "{out}");
+        out["value"].clone()
+    };
+    // The person keeps editing while the frames render (each 4K HLG frame
+    // takes a while): the look still comes back.
+    let host = fixture.host.clone();
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let editing = done.clone();
+    let editor = std::thread::spawn(move || {
+        let mut edits = 0;
+        while !editing.load(std::sync::atomic::Ordering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            host.kernel
+                .call_blocking(
+                    "test",
+                    Request::new(
+                        Caller::native(),
+                        Call::Transact {
+                            label: Some("Person's edit".into()),
+                            body: WriteBody::Commands(vec![
+                                CompCommand::Set {
+                                    patch: Box::new(pm_kernel::commands::comps::CompPatch {
+                                        background: Some(format!("#2020{:02x}", edits % 256)),
+                                        ..Default::default()
+                                    }),
+                                }
+                                .into(),
+                            ]),
+                            expected_revision: None,
+                        },
+                    ),
+                )
+                .unwrap();
+            edits += 1;
+        }
+        edits
+    });
+    let looked = run(
+        "const f = await pm.look.frames([0.25, 0.75, 1.25, 1.75], { width: 1080 }); return f.length;",
+    );
+    done.store(true, std::sync::atomic::Ordering::Release);
+    assert!(editor.join().unwrap() > 0);
+    assert_eq!(looked, 4);
+    // Past the end: the last frame (1.983 s at 60 fps), never a blank one at
+    // the end itself, and the label says what was asked.
+    let past = run(
+        "const f = await pm.look.frames([10, 90, 180, 300]); return f.map((x) => [x.time, x.label]);",
+    );
+    assert_eq!(past.as_array().unwrap().len(), 1, "{past}");
+    assert!(
+        (past[0][0].as_f64().unwrap() - 119. / 60.).abs() < 1e-3,
+        "{past}"
+    );
+    assert!(
+        past[0][1].as_str().unwrap().contains("the last frame"),
+        "{past}"
+    );
+    for width in [640, 1080, 3840] {
+        let n = run(&format!(
+            "return (await pm.look.frames([1], {{ width: {width} }})).length;"
+        ));
+        assert_eq!(n, 1, "width {width}");
+    }
+}
+
+#[gpui::test]
+async fn wave3c_live_editor_control_plane_and_snapshot_rollback(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::px;
+    use pm_shell::control_plane::{PanelHeaderOverride, StatusBarOverride, ToolbarOverride};
+    use pm_shell::view::Editor;
+
+    cx.executor().allow_parking();
+    let (editor, vcx) = cx.add_window_view(|_, cx| Editor::new(crate::v4_view_tests::tokens(), None, cx));
+    let mut vcx = vcx.clone();
+    vcx.simulate_resize(gpui::size(px(1440.), px(900.)));
+    vcx.simulate_events_in_frame(std::iter::empty::<gpui::MouseMoveEvent>());
+
+    let initial_snapshot = editor.read_with(&vcx, |e, _| e.capture_ui_snapshot());
+    let mut plane = editor.read_with(&vcx, |e, _| e.control_plane());
+
+    plane.active_tool = "pen".into();
+    plane.theme.mode = Some("light".into());
+    plane.theme.custom_css = Some("/* wave3c */".into());
+    plane.chrome.toolbar = ToolbarOverride {
+        hidden: vec!["share".into()],
+        centered: Some(Vec::new()),
+        style: Some("unifiedCompact".into()),
+        display_mode: Some("iconAndLabel".into()),
+        visible: Some(false),
+        ..Default::default()
+    };
+    plane.chrome.panel_headers.insert(
+        "timeline".into(),
+        PanelHeaderOverride {
+            title: Some("Custom Timeline".into()),
+            ..Default::default()
+        },
+    );
+    plane.chrome.status_bar = StatusBarOverride {
+        visible: Some(false),
+        ..Default::default()
+    };
+
+    editor.update(&mut vcx, |e, cx| {
+        e.apply_control_plane(&plane, cx).expect("apply live EditorControlPlane");
+    });
+
+    let mutated = editor.read_with(&vcx, |e, _| e.control_plane());
+    assert_eq!(mutated.active_tool, "pen");
+    assert_eq!(mutated.theme.mode.as_deref(), Some("light"));
+    assert_eq!(mutated.theme.custom_css.as_deref(), Some("/* wave3c */"));
+    assert_eq!(mutated.chrome.toolbar.hidden, vec!["share".to_string()]);
+    assert_eq!(mutated.chrome.toolbar.centered, Some(Vec::new()));
+    assert_eq!(
+        mutated.chrome.toolbar.style.as_deref(),
+        Some("unifiedCompact")
+    );
+    assert_eq!(
+        mutated.chrome.toolbar.display_mode.as_deref(),
+        Some("iconAndLabel")
+    );
+    assert_eq!(mutated.chrome.toolbar.visible, Some(false));
+    assert_eq!(
+        mutated
+            .chrome
+            .panel_headers
+            .get("timeline")
+            .and_then(|h| h.title.as_deref()),
+        Some("Custom Timeline")
+    );
+    assert_eq!(mutated.chrome.status_bar.visible, Some(false));
+
+    // Roll back atomically via Editor::restore_ui_snapshot
+    editor.update(&mut vcx, |e, cx| {
+        e.restore_ui_snapshot(&initial_snapshot, cx)
+            .expect("restore live Editor snapshot");
+    });
+    let restored_snapshot = editor.read_with(&vcx, |e, _| e.capture_ui_snapshot());
+    assert_eq!(restored_snapshot, initial_snapshot);
+}
+
+#[gpui::test]
+async fn wave3c_header_overrides_aliases_multitab_guard_and_status_items(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::px;
+    use pm_shell::control_plane::{FloatingPanelRect, PanelHeaderOverride, StatusBarOverride};
+    use pm_shell::view::Editor;
+
+    cx.executor().allow_parking();
+    let (editor, vcx) = cx.add_window_view(|_, cx| Editor::new(crate::v4_view_tests::tokens(), None, cx));
+    let mut vcx = vcx.clone();
+    vcx.simulate_resize(gpui::size(px(1440.), px(900.)));
+    vcx.simulate_events_in_frame(std::iter::empty::<gpui::MouseMoveEvent>());
+
+    let mut plane = editor.read_with(&vcx, |e, _| e.control_plane());
+    // 1. Make "assets" single-tab, then hide via "media" alias -> single-tab header collapses.
+    plane.layout.close_others("assets").unwrap();
+    plane.chrome.panel_headers.insert(
+        "media".into(),
+        PanelHeaderOverride {
+            title: Some("Bins".into()),
+            hidden: Some(true),
+            ..Default::default()
+        },
+    );
+    // 2. Multi-tab group ("timeline" tabbed with another panel) must NOT collapse header strip!
+    plane.layout.tab_with("easing", "timeline", None).unwrap();
+    plane.chrome.panel_headers.insert(
+        "timeline".into(),
+        PanelHeaderOverride {
+            hidden: Some(true),
+            ..Default::default()
+        },
+    );
+    // 3. Multiple label-only status bar items with empty command must not collide on element IDs.
+    plane.chrome.status_bar = StatusBarOverride {
+        visible: Some(true),
+        items: Some(vec![
+            serde_json::json!({ "id": "label-1", "side": "right", "text": "One" }),
+            serde_json::json!({ "id": "label-2", "side": "right", "text": "Two" }),
+        ]),
+        ..Default::default()
+    };
+    // 4. Floating panel with header override (title/icon/badge) renders cleanly.
+    plane.chrome.floating_panels.insert(
+        "notes".into(),
+        FloatingPanelRect {
+            x: 100.,
+            y: 100.,
+            width: 320.,
+            height: 240.,
+            visible: true,
+        },
+    );
+    plane.chrome.panel_headers.insert(
+        "notes".into(),
+        PanelHeaderOverride {
+            title: Some("Custom Notes".into()),
+            icon: Some("note.text".into()),
+            badge: Some("2".into()),
+            hidden: Some(false),
+        },
+    );
+
+    editor.update(&mut vcx, |e, cx| {
+        e.apply_control_plane(&plane, cx).expect("apply overrides");
+    });
+    vcx.simulate_events_in_frame(std::iter::empty::<gpui::MouseMoveEvent>());
+
+    editor.read_with(&vcx, |e, _| {
+        assert!(e.is_panel_header_hidden("assets"));
+        assert!(e.is_panel_header_hidden("media"));
+        assert!(
+            e.panel_header_rect("assets").is_none(),
+            "single-tab assets header should collapse via media alias"
+        );
+        assert!(
+            e.panel_header_rect("timeline").is_some(),
+            "multi-tab timeline header must NOT collapse when tabs.len() > 1"
+        );
+    });
+}
+
+#[gpui::test]
+async fn wave3c_live_bridge_services_fallback_and_isolated_channel(
+    cx: &mut gpui::TestAppContext,
+) {
+    use pm_mcp::services::McpServices;
+
+    cx.executor().allow_parking();
+    // 1. LiveBridgeServices returns None when no bridge is serving, letting McpSession
+    // fall back cleanly to headless SessionControlPlane.
+    let f = Fixture::new();
+    let _jobs = crate::mcp_services::connect_engine(&f.tools, Default::default(), Default::default())
+        .expect("connect engine installs EngineJobs MpcServices");
+    assert!(
+        crate::mcp_services::LiveBridgeServices
+            .control_call(Some("test"), "tools.get", &json!({}))
+            .is_none()
+    );
+    assert!(
+        crate::mcp_services::LiveBridgeServices
+            .capture_ui_snapshot(Some("test"))
+            .is_none()
+    );
+    let mut c = f.connection();
+    start(&mut c);
+    let ran = c
+        .invoke(
+            "run_script",
+            json!({
+                "script": r#"
+                    const fonts = await pm.fonts.list();
+                    const m = await pm.fonts.measure({ text: "Wave3C", size: 16 });
+                    await pm.tools.set("pen");
+                    const tool = await pm.tools.get();
+                    return { fontCount: fonts.length, width: m.width, tool };
+                "#
+            }),
+        )
+        .expect("headless fallback works through McpServices");
+    assert_eq!(ran["isError"], false, "{ran}");
+    let fallback_tools: Value = serde_json::from_str(ran["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(fallback_tools["value"]["fontCount"].as_u64().unwrap() > 0);
+    assert!(fallback_tools["value"]["width"].as_f64().unwrap() > 0.0);
+    assert_eq!(fallback_tools["value"]["tool"]["tool"], "pen");
+
+    // 2. Isolated bridge channel serves requests and cleanly returns None when no window matches.
+    let (bridge, bridge_calls) = crate::panel_bridge::channel_isolated();
+    let windows = crate::panel_bridge::Shared::default();
+    cx.update(|cx| {
+        crate::panel_bridge::serve_isolated(bridge_calls, windows, cx);
+    });
+    cx.run_until_parked();
+    let worker = std::thread::spawn(move || {
+        assert!(
+            bridge
+                .control_call(Some("unmatched-project"), "tools.get", &json!({}))
+                .is_none()
+        );
+        assert!(bridge.capture_ui_snapshot(Some("unmatched-project")).is_none());
+        assert!(
+            bridge
+                .restore_ui_snapshot(Some("unmatched-project"), &json!({}))
+                .is_none()
+        );
+        assert!(
+            bridge
+                .extension_ready_health(Some("unmatched-project"), &[])
+                .is_none()
+        );
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !worker.is_finished() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "isolated bridge calls stalled on UI loop"
+        );
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    worker.join().unwrap();
+}
+
+#[test]
+fn wave3c_mcp_services_control_plane_routing_and_atomic_rollback() {
+    use pm_mcp::services::McpServices;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Debug, Default, PartialEq)]
+    struct MockLiveUi {
+        tool: String,
+        shape_variant: String,
+        tool_defaults: Value,
+        layout_preset: String,
+        theme_mode: String,
+        theme_tokens: Value,
+        toolbar_hidden: bool,
+        panel_header_timeline: bool,
+        status_bar_visible: bool,
+        timeline_chrome: Value,
+        keymap_preset: String,
+        bindings: Value,
+        zoom: f64,
+        pan: [f64; 2],
+        channels: String,
+        pps: f64,
+        mode: String,
+        snapping: bool,
+        shy: bool,
+        graph: bool,
+        replaced_panels: std::collections::BTreeMap<String, String>,
+    }
+
+    struct MockServices {
+        state: Arc<Mutex<MockLiveUi>>,
+        calls: Arc<Mutex<Vec<String>>>,
+        snapshots_captured: Arc<Mutex<usize>>,
+        restores: Arc<Mutex<usize>>,
+    }
+
+    impl McpServices for MockServices {
+        fn control_call(
+            &self,
+            _project: Option<&str>,
+            op: &str,
+            args: &Value,
+        ) -> Option<pm_mcp::Result<Value>> {
+            self.calls.lock().unwrap().push(op.to_string());
+            let mut s = self.state.lock().unwrap();
+            let res = match op {
+                "tools.get" => json!({
+                    "tool": s.tool,
+                    "shapeVariant": s.shape_variant,
+                    "defaults": s.tool_defaults,
+                }),
+                "tools.set" => {
+                    s.tool = args["tool"].as_str().unwrap_or("select").to_string();
+                    json!({ "tool": s.tool, "shapeVariant": s.shape_variant })
+                }
+                "tools.setDefaults" => {
+                    s.tool_defaults = args.clone();
+                    s.tool_defaults.clone()
+                }
+                "layout.get" => json!({ "preset": s.layout_preset }),
+                "layout.set" => {
+                    if let Some(id) = args.get("preset").or_else(|| args.get("id")).and_then(Value::as_str) {
+                        s.layout_preset = id.to_string();
+                    }
+                    json!({ "preset": s.layout_preset })
+                }
+                "layout.closePanel" => {
+                    let id = args["panelId"].as_str().unwrap_or_default();
+                    if id.eq_ignore_ascii_case("settings") {
+                        return Some(Err(pm_mcp::Error::invalid("settings cannot be closed")));
+                    }
+                    json!({ "closed": id })
+                }
+                "workspace.list" => json!([{ "id": "editing", "name": "Editing" }]),
+                "workspace.get" => json!({ "id": s.layout_preset }),
+                "workspace.applyPreset" => {
+                    s.layout_preset = args["id"].as_str().unwrap_or("editing").to_string();
+                    json!({ "id": s.layout_preset })
+                }
+                "theme.get" => json!({ "mode": s.theme_mode, "tokens": s.theme_tokens }),
+                "theme.setMode" => {
+                    s.theme_mode = args["mode"].as_str().unwrap_or("dark").to_string();
+                    json!({ "mode": s.theme_mode, "tokens": s.theme_tokens })
+                }
+                "theme.patch" => {
+                    s.theme_tokens = args.get("tokens").cloned().unwrap_or_else(|| args.clone());
+                    json!({ "mode": s.theme_mode, "tokens": s.theme_tokens })
+                }
+                "chrome.toolbar.get" | "chrome.toolbar.set" => {
+                    let p = args.get("patch").unwrap_or(args);
+                    if let Some(arr) = p.get("hidden").and_then(Value::as_array) {
+                        s.toolbar_hidden = !arr.is_empty();
+                    } else if let Some(h) = p.get("hidden").and_then(Value::as_bool) {
+                        s.toolbar_hidden = h;
+                    }
+                    json!({ "hidden": s.toolbar_hidden })
+                }
+                "chrome.panelHeaders.get" | "chrome.panelHeaders.set" => {
+                    if args.get("panelId").and_then(Value::as_str) == Some("settings") {
+                        return Some(Err(pm_mcp::Error::invalid("settings panel header cannot be changed")));
+                    }
+                    let vis = args
+                        .get("patch")
+                        .and_then(|p| p.get("hidden"))
+                        .and_then(Value::as_bool)
+                        .map(|h| !h)
+                        .or_else(|| args.get("visible").and_then(Value::as_bool));
+                    if let Some(v) = vis {
+                        s.panel_header_timeline = v;
+                    }
+                    json!({ "timeline": s.panel_header_timeline })
+                }
+                "chrome.statusBar.get" | "chrome.statusBar.set" => {
+                    let p = args.get("patch").unwrap_or(args);
+                    if let Some(v) = p.get("visible").and_then(Value::as_bool) {
+                        s.status_bar_visible = v;
+                    }
+                    json!({ "visible": s.status_bar_visible })
+                }
+                "chrome.timeline.get" | "chrome.timeline.set" => {
+                    let p = args.get("patch").unwrap_or(args);
+                    if !p.as_object().is_some_and(|o| o.is_empty()) {
+                        s.timeline_chrome = p.clone();
+                    }
+                    s.timeline_chrome.clone()
+                }
+                "keymap.get" | "keymap.setPreset" => {
+                    if let Some(p) = args.get("preset").or_else(|| args.get("id")).and_then(Value::as_str) {
+                        s.keymap_preset = p.to_string();
+                    }
+                    json!({ "preset": s.keymap_preset, "bindings": s.bindings })
+                }
+                "keymap.bind" => {
+                    s.bindings = args.clone();
+                    json!({ "preset": s.keymap_preset, "bindings": s.bindings })
+                }
+                "keymap.unbind" => {
+                    s.bindings = json!({});
+                    json!({ "preset": s.keymap_preset, "bindings": s.bindings })
+                }
+                "keymap.conflicts" => json!([]),
+                "viewport.get" | "viewport.set" => {
+                    let p = args.get("patch").unwrap_or(args);
+                    if let Some(z) = p.get("zoom").and_then(Value::as_f64) {
+                        s.zoom = z;
+                    }
+                    if let Some(ch) = p.get("channels").and_then(Value::as_str) {
+                        s.channels = ch.to_string();
+                    }
+                    json!({ "zoom": s.zoom, "pan": s.pan, "channels": s.channels })
+                }
+                "timelineUi.get" | "timelineUi.set" => {
+                    let p = args.get("patch").unwrap_or(args);
+                    if let Some(p_val) = p.get("pps").and_then(Value::as_f64) {
+                        s.pps = p_val;
+                    }
+                    if let Some(m) = p.get("mode").and_then(Value::as_str) {
+                        s.mode = m.to_string();
+                    }
+                    if let Some(v) = p.get("snapping").and_then(Value::as_bool) {
+                        s.snapping = v;
+                    }
+                    if let Some(v) = p.get("shy").and_then(Value::as_bool) {
+                        s.shy = v;
+                    }
+                    if let Some(v) = p.get("graph").and_then(Value::as_bool) {
+                        s.graph = v;
+                    }
+                    json!({
+                        "pps": s.pps, "mode": s.mode, "snapping": s.snapping, "shy": s.shy, "graph": s.graph
+                    })
+                }
+                "fonts.list" => json!(["Inter", "SF Pro"]),
+                "fonts.measure" => json!({ "width": 42.0, "height": 18.0 }),
+                "panels.slots" => json!([{ "id": "viewer", "kind": "builtin" }]),
+                "panels.listRegistered" => json!([{ "id": "custom.panel", "name": "Custom Panel" }]),
+                "panels.replace" => {
+                    let b = args["builtinId"].as_str().unwrap_or_default().to_string();
+                    if b.eq_ignore_ascii_case("settings") {
+                        return Some(Err(pm_mcp::Error::invalid("settings cannot be replaced")));
+                    }
+                    let r = args["replacementId"].as_str().unwrap_or_default().to_string();
+                    s.replaced_panels.insert(b, r);
+                    json!({ "replaced": s.replaced_panels })
+                }
+                "panels.restore" => {
+                    let b = args["builtinId"].as_str().unwrap_or_default();
+                    s.replaced_panels.remove(b);
+                    json!({ "restored": b })
+                }
+                _ => return None,
+            };
+            Some(Ok(res))
+        }
+
+        fn capture_ui_snapshot(&self, _project: Option<&str>) -> Option<pm_mcp::Result<Value>> {
+            *self.snapshots_captured.lock().unwrap() += 1;
+            let s = self.state.lock().unwrap();
+            Some(Ok(json!({
+                "tool": s.tool,
+                "layoutPreset": s.layout_preset,
+                "themeMode": s.theme_mode,
+                "toolbarHidden": s.toolbar_hidden,
+                "zoom": s.zoom,
+                "channels": s.channels,
+                "pps": s.pps,
+                "mode": s.mode,
+                "keymapPreset": s.keymap_preset,
+            })))
+        }
+
+        fn restore_ui_snapshot(
+            &self,
+            _project: Option<&str>,
+            snapshot: &Value,
+        ) -> Option<pm_mcp::Result<()>> {
+            *self.restores.lock().unwrap() += 1;
+            let mut s = self.state.lock().unwrap();
+            s.tool = snapshot["tool"].as_str().unwrap_or("select").to_string();
+            s.layout_preset = snapshot["layoutPreset"].as_str().unwrap_or("editing").to_string();
+            s.theme_mode = snapshot["themeMode"].as_str().unwrap_or("dark").to_string();
+            s.toolbar_hidden = snapshot["toolbarHidden"].as_bool().unwrap_or(false);
+            s.zoom = snapshot["zoom"].as_f64().unwrap_or(1.0);
+            s.channels = snapshot["channels"].as_str().unwrap_or("rgba").to_string();
+            s.pps = snapshot["pps"].as_f64().unwrap_or(100.0);
+            s.mode = snapshot["mode"].as_str().unwrap_or("layers").to_string();
+            s.keymap_preset = snapshot["keymapPreset"].as_str().unwrap_or("default").to_string();
+            Some(Ok(()))
+        }
+    }
+
+    let state = Arc::new(Mutex::new(MockLiveUi {
+        tool: "select".into(),
+        layout_preset: "editing".into(),
+        theme_mode: "dark".into(),
+        zoom: 1.0,
+        channels: "rgba".into(),
+        pps: 100.0,
+        mode: "layers".into(),
+        keymap_preset: "default".into(),
+        ..Default::default()
+    }));
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let snapshots_captured = Arc::new(Mutex::new(0usize));
+    let restores = Arc::new(Mutex::new(0usize));
+
+    let f = Fixture::new();
+    {
+        let mut auto = f.tools.automation.lock().unwrap();
+        auto.services = Some(Arc::new(MockServices {
+            state: state.clone(),
+            calls: calls.clone(),
+            snapshots_captured: snapshots_captured.clone(),
+            restores: restores.clone(),
+        }));
+    }
+    let mut c = f.connection();
+    start(&mut c);
+
+    // 1. Mutate every pm.* control domain inside run_script
+    let ran = c
+        .invoke(
+            "run_script",
+            json!({
+                "script": r##"
+                await pm.tools.set("pen");
+                await pm.tools.setDefaults("shape", { cornerRadius: 12 });
+                await pm.layout.set({ preset: "color" });
+                await pm.workspace.applyPreset("animation");
+                await pm.theme.setMode("light");
+                await pm.theme.patch({ accent: "#33aaee" });
+                await pm.chrome.toolbar.set({ hidden: ["share"] });
+                await pm.chrome.panelHeaders.set("timeline", { hidden: true });
+                await pm.chrome.statusBar.set({ visible: false });
+                await pm.chrome.timeline.set({ rowHeight: 32, clipRadius: 6 });
+                await pm.keymap.setPreset("ae");
+                await pm.keymap.bind({ command: "play", keys: "k" });
+                await pm.viewport.set({ zoom: 2.5, channels: "alpha" });
+                await pm.timelineUi.set({ pps: 180, mode: "tracks", snapping: true, shy: true, graph: true });
+                await pm.fonts.list();
+                await pm.fonts.measure({ text: "Hi", size: 14 });
+                await pm.panels.slots();
+                await pm.panels.listRegistered();
+                await pm.panels.replace("inspector", "custom.panel");
+            "##
+            }),
+        )
+        .expect("all 10 control domains execute through live McpServices");
+    assert_eq!(ran["isError"], false, "{ran}");
+
+    {
+        let s = state.lock().unwrap();
+        assert_eq!(s.tool, "pen");
+        assert_eq!(s.layout_preset, "animation");
+        assert_eq!(s.theme_mode, "light");
+        assert!(s.toolbar_hidden);
+        assert_eq!(s.zoom, 2.5);
+        assert_eq!(s.channels, "alpha");
+        assert_eq!(s.pps, 180.0);
+        assert_eq!(s.mode, "tracks");
+        assert_eq!(s.replaced_panels.get("inspector").map(String::as_str), Some("custom.panel"));
+    }
+
+    // 2. Throw inside run_script after mutating live UI -> automatic atomic snapshot rollback
+    let err = c
+        .invoke(
+            "run_script",
+            json!({
+                "script": r#"
+                    await pm.tools.set("text");
+                    await pm.theme.setMode("dark");
+                    await pm.viewport.set({ zoom: 4.0, channels: "red" });
+                    throw new Error("boom");
+                "#
+            }),
+        )
+        .unwrap();
+    assert_eq!(err["isError"], true, "{err}");
+    assert!(err["content"][0]["text"].as_str().unwrap_or_default().contains("boom"), "{err}");
+    assert!(*snapshots_captured.lock().unwrap() >= 1);
+    assert!(*restores.lock().unwrap() >= 1);
+    {
+        let s = state.lock().unwrap();
+        assert_eq!(s.tool, "pen", "failed script must roll back live tool");
+        assert_eq!(s.theme_mode, "light", "failed script must roll back live theme");
+        assert_eq!(s.zoom, 2.5, "failed script must roll back live viewport zoom");
+        assert_eq!(s.channels, "alpha", "failed script must roll back live viewport channels");
+    }
+
+    // 3. Settings protection propagates directly from live McpServices
+    let settings_err = c
+        .invoke(
+            "run_script",
+            json!({
+                "script": r#"await pm.panels.replace("settings", "custom.panel");"#
+            }),
+        )
+        .unwrap();
+    assert_eq!(settings_err["isError"], true, "{settings_err}");
+    assert!(settings_err["content"][0]["text"].as_str().unwrap_or_default().contains("settings"), "{settings_err}");
+
+    // 4. Nested pm.change(...) that throws triggers change.rollback -> restores UI snapshot atomically
+    let restores_before_subtx = *restores.lock().unwrap();
+    let nested_ran = c
+        .invoke(
+            "run_script",
+            json!({
+                "script": r#"
+                    await pm.tools.set("hand");
+                    let caught = false;
+                    try {
+                        await pm.change("UI SubTx", async () => {
+                            await pm.tools.set("zoom");
+                            await pm.theme.setMode("dark");
+                            await pm.viewport.set({ zoom: 8.0, channels: "blue" });
+                            throw new Error("inner abort");
+                        });
+                    } catch (e) {
+                        caught = String(e).includes("inner abort");
+                    }
+                    return { caught, toolAfter: (await pm.tools.get()).tool };
+                "#
+            }),
+        )
+        .unwrap();
+    assert_eq!(nested_ran["isError"], false, "{nested_ran}");
+    let nested_val: Value = serde_json::from_str(nested_ran["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(nested_val["value"]["caught"], true);
+    assert_eq!(nested_val["value"]["toolAfter"], "hand");
+    assert!(*restores.lock().unwrap() > restores_before_subtx);
+    {
+        let s = state.lock().unwrap();
+        assert_eq!(s.tool, "hand", "outer tool change stays intact after inner pm.change rollback");
+        assert_eq!(s.theme_mode, "light", "inner pm.change rollback restores theme");
+        assert_eq!(s.zoom, 2.5, "inner pm.change rollback restores viewport zoom");
+        assert_eq!(s.channels, "alpha", "inner pm.change rollback restores viewport channels");
+    }
+
+    // Ensure every major op routed to MpcServices::control_call
+    let seen = calls.lock().unwrap();
+    for expected in [
+        "tools.set",
+        "tools.setDefaults",
+        "layout.set",
+        "workspace.applyPreset",
+        "theme.setMode",
+        "theme.patch",
+        "chrome.toolbar.set",
+        "chrome.panelHeaders.set",
+        "chrome.statusBar.set",
+        "chrome.timeline.set",
+        "keymap.setPreset",
+        "keymap.bind",
+        "viewport.set",
+        "timelineUi.set",
+        "fonts.list",
+        "fonts.measure",
+        "panels.slots",
+        "panels.listRegistered",
+        "panels.replace",
+    ] {
+        assert!(seen.iter().any(|op| op == expected), "missing routed op: {expected}");
+    }
 }

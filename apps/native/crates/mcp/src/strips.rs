@@ -18,6 +18,63 @@ fn from(l: &Value) -> f64 {
 fn dur(l: &Value) -> f64 {
     l["dur"].as_f64().unwrap_or(0.)
 }
+/// The start or end of a strip outside `moving` within half a frame of `t`:
+/// a clip's edges sit where cuts left them, often between frames, and a
+/// move or gap meant to butt against one lands on it exactly, not a few
+/// milliseconds off on the frame grid.
+fn edge_near(layers: &[Value], moving: &HashSet<String>, t: f64, fps: f64) -> Option<f64> {
+    layers
+        .iter()
+        .filter(|l| !moving.contains(id(l)))
+        .flat_map(|l| [from(l), from(l) + dur(l)])
+        .filter(|e| (e - t).abs() <= 0.5 / fps + 1e-9)
+        .min_by(|a, b| (a - t).abs().total_cmp(&(b - t).abs()))
+}
+/// After a delete or a closed gap, a composition whose content ran to its
+/// end follows the content in (and its work area with it), so it never
+/// ends on black. One that ran on past its content (a length the person
+/// set) keeps it.
+pub(crate) fn follow_content(before: &Value, scratch: &mut DocumentStore) -> Result<Option<f64>> {
+    let fps = before["fps"].as_f64().filter(|f| *f > 0.).unwrap_or(30.);
+    let frame = 1. / fps;
+    let comp = before["dur"].as_f64().unwrap_or(0.);
+    let end_of = |p: &Value| {
+        p["layers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|l| from(l) + dur(l))
+            .fold(0., f64::max)
+    };
+    if end_of(before) < comp - frame + 1e-6 {
+        return Ok(None);
+    }
+    let after = realize(scratch);
+    let end = end_of(&after);
+    if end >= comp - 1e-6 || end < frame - 1e-9 {
+        return Ok(None);
+    }
+    let work = before["work"]
+        .as_array()
+        .and_then(|w| Some((w.first()?.as_f64()?, w.get(1)?.as_f64()?)))
+        .map(|(a, b)| (a.min(end - frame).max(0.), b.min(end)))
+        .filter(|(a, b)| b > a)
+        .unwrap_or((0., end));
+    scratch
+        .execute(
+            pm_kernel::CompCommand::Set {
+                patch: Box::new(pm_kernel::commands::comps::CompPatch {
+                    duration: Some(end),
+                    work_area: Some(work),
+                    ..Default::default()
+                }),
+            }
+            .into(),
+            Origin::Mcp,
+        )
+        .map_err(Error::kernel)?;
+    Ok(Some(end))
+}
 fn expanded(layers: &[Value], ids: &[String]) -> HashSet<String> {
     let mut wanted = ids.iter().cloned().collect::<HashSet<_>>();
     loop {
@@ -32,7 +89,16 @@ fn expanded(layers: &[Value], ids: &[String]) -> HashSet<String> {
         }
     }
 }
-fn editable(layers: &[Value], ids: &HashSet<String>) -> Result<()> {
+/// Which hand edits an operation would overwrite (w199): moving clips in
+/// time changes only their timing, restacking or duplicating changes none of
+/// their values, and removing loses them all.
+#[derive(Clone, Copy, PartialEq)]
+enum Hand {
+    Timing,
+    Any,
+    Kept,
+}
+fn editable(layers: &[Value], ids: &HashSet<String>, hand: Hand) -> Result<()> {
     for l in layers.iter().filter(|l| ids.contains(id(l))) {
         let mut current = Some(l);
         let mut seen = HashSet::new();
@@ -48,10 +114,14 @@ fn editable(layers: &[Value], ids: &HashSet<String>) -> Result<()> {
             }
             current = layers.iter().find(|l| id(l) == group);
         }
-        if l["locked_intent"]
-            .as_object()
-            .is_some_and(|o| o.values().any(|v| !v.is_null() && v != &json!(false)))
-        {
+        let refused = match hand {
+            Hand::Timing => crate::video::timing_hand_edited(l),
+            Hand::Any => l["locked_intent"]
+                .as_object()
+                .is_some_and(|o| o.values().any(|v| !v.is_null() && v != &json!(false))),
+            Hand::Kept => false,
+        };
+        if refused {
             return Err(Error::invalid("Layer has protected hand edits"));
         }
     }
@@ -81,7 +151,15 @@ pub fn plan(project: &Value, a: &Value, time: f64) -> Result<Plan> {
         .collect::<Result<Vec<_>>>()?;
     let operation = a["operation"].as_str().unwrap();
     let expanded = expanded(layers, &ids);
-    editable(layers, &expanded)?;
+    editable(
+        layers,
+        &expanded,
+        match operation {
+            "duplicate" | "reorder" => Hand::Kept,
+            "remove" => Hand::Any,
+            _ => Hand::Timing,
+        },
+    )?;
     let affected = layers
         .iter()
         .filter(|l| expanded.contains(id(l)))
@@ -119,22 +197,29 @@ pub fn plan(project: &Value, a: &Value, time: f64) -> Result<Plan> {
         });
     }
     let fps = project["fps"].as_f64().unwrap_or(30.);
-    let duration = project["dur"].as_f64().unwrap_or(10.);
+    let length = std::cell::Cell::new(project["dur"].as_f64().unwrap_or(10.));
     let frame = |key: &str, default: Option<f64>, negative: bool| -> Result<f64> {
         let n = a[key]
             .as_f64()
             .or(default)
             .ok_or_else(|| Error::invalid(format!("{key} is required")))?;
+        let duration = length.get();
         if n < if negative { -duration } else { 0. } || n > duration {
             return Err(Error::invalid(format!("Invalid {key}")));
         }
         Ok((n * fps).round() / fps)
     };
     let fit = |l: &Value, start: f64| -> Result<()> {
+        let duration = length.get();
         if start < -1e-7 || start + dur(l) > duration + 1e-7 {
-            Err(Error::invalid(
-                "Every affected strip must fit the composition. Extend it with apply_commands first.",
-            ))
+            // Name the strip and where it would land, so the fix is clear.
+            Err(Error::invalid(format!(
+                "Every affected strip must fit the composition: “{}” ({}) would span {:.3}–{:.3} s, outside 0–{duration:.3} s. Extend the composition (set_composition duration) or trim it first.",
+                l["name"].as_str().unwrap_or(""),
+                l["id"].as_str().unwrap_or(""),
+                start,
+                start + dur(l),
+            )))
         } else {
             Ok(())
         }
@@ -146,14 +231,26 @@ pub fn plan(project: &Value, a: &Value, time: f64) -> Result<Plan> {
     let mut reordered = None;
     match operation {
         "move" | "duplicate" => {
-            let delta = if a.get("at").is_some() {
-                frame("at", None, false)?
-                    - affected
-                        .iter()
-                        .map(|l| from(l))
-                        .fold(f64::INFINITY, f64::min)
+            let first = affected
+                .iter()
+                .map(|l| from(l))
+                .fold(f64::INFINITY, f64::min);
+            let last = affected.iter().map(|l| from(l) + dur(l)).fold(0., f64::max);
+            // Asked to butt against another strip's edge: exactly there.
+            let asked = if a.get("at").is_some() {
+                a["at"].as_f64().map(|t| t - first)
             } else {
-                frame("delta", None, true)?
+                a["delta"].as_f64()
+            };
+            let butt = asked.and_then(|d| {
+                edge_near(layers, &expanded, first + d, fps)
+                    .map(|e| e - first)
+                    .or_else(|| edge_near(layers, &expanded, last + d, fps).map(|e| e - last))
+            });
+            let delta = match butt {
+                Some(d) if operation == "move" => d,
+                _ if a.get("at").is_some() => frame("at", None, false)? - first,
+                _ => frame("delta", None, true)?,
             };
             for l in &affected {
                 fit(l, from(l) + delta)?;
@@ -242,6 +339,30 @@ pub fn plan(project: &Value, a: &Value, time: f64) -> Result<Plan> {
             } else {
                 0.
             };
+            // A sequence longer than the composition grows it to fit.
+            if operation == "sequence" {
+                let mut end = at;
+                for (k, l) in selected.iter().enumerate() {
+                    end = if k == 0 {
+                        at
+                    } else {
+                        ((end + gap) * fps).round() / fps
+                    } + dur(l);
+                }
+                if end > length.get() + 1e-7 {
+                    length.set(end);
+                    cmds.push(
+                        pm_kernel::CompCommand::Set {
+                            patch: Box::new(pm_kernel::commands::comps::CompPatch {
+                                duration: Some(end),
+                                ..Default::default()
+                            }),
+                        }
+                        .into(),
+                    );
+                    result["compositionDuration"] = json!((end * 1000.).round() / 1000.);
+                }
+            }
             for l in selected {
                 let start = if operation == "align" && a["edge"] == "end" {
                     at - dur(l)
@@ -265,9 +386,20 @@ pub fn plan(project: &Value, a: &Value, time: f64) -> Result<Plan> {
             }
         }
         "close_gap" => {
-            let start = frame("start", None, false)?;
-            let end = frame("end", None, false)?;
-            if end <= start {
+            // A gap edge on a strip's edge is that edge, not the frame near it.
+            let none = HashSet::new();
+            let edge = |key: &str| -> Result<f64> {
+                match a[key]
+                    .as_f64()
+                    .and_then(|t| edge_near(layers, &none, t, fps))
+                {
+                    Some(e) => Ok(e),
+                    None => frame(key, None, false),
+                }
+            };
+            let start = edge("start")?;
+            let end = edge("end")?;
+            if end <= start + 1e-6 {
                 return Err(Error::invalid("Gap must be at least one frame"));
             }
             if affected
@@ -302,7 +434,7 @@ pub fn plan(project: &Value, a: &Value, time: f64) -> Result<Plan> {
                 })
                 .map(|l| id(l).to_owned())
                 .collect::<HashSet<_>>();
-            editable(layers, &parented)?;
+            editable(layers, &parented, Hand::Any)?;
             cmds.push(LayerCommand::Delete { layer_ids: ids }.into());
         }
         "reorder" => {
@@ -310,7 +442,7 @@ pub fn plan(project: &Value, a: &Value, time: f64) -> Result<Plan> {
                 .as_str()
                 .and_then(|id| layers.iter().find(|l| l["id"] == id))
                 .ok_or_else(|| Error::invalid("Anchor layer not found"))?;
-            editable(layers, &HashSet::from([id(anchor).to_owned()]))?;
+            editable(layers, &HashSet::from([id(anchor).to_owned()]), Hand::Kept)?;
             if expanded.contains(id(anchor)) {
                 return Err(Error::invalid(
                     "The anchor must be outside the moved strips",
@@ -355,6 +487,11 @@ pub fn plan(project: &Value, a: &Value, time: f64) -> Result<Plan> {
         scratch
             .restore_project(model(&value), "Reorder strips", Origin::Mcp)
             .map_err(Error::kernel)?;
+    }
+    if matches!(operation, "close_gap" | "remove")
+        && let Some(end) = follow_content(project, &mut scratch)?
+    {
+        result["compositionDuration"] = json!((end * 1000.).round() / 1000.);
     }
     let after = scratch.snapshot();
     let ops = pm_model::ops::diff_node_ops(before.root(), after.root());

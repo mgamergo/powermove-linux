@@ -41,6 +41,8 @@ pub type RowSource = Rc<dyn Fn() -> Vec<Value>>;
 /// vocabulary.
 pub struct NativeControl {
     inner: Entity<GpuiControl>,
+    pending_style: Option<Box<(pm_design::Tokens, pm_design::ResolvedControlStyle)>>,
+    pending_look: Option<pm_design::look::Styles>,
     width: f32,
     height: f32,
     pub fill: bool,
@@ -75,6 +77,8 @@ impl NativeControl {
         let subscription = cx.subscribe(&inner, |_, _, value, cx| cx.emit(value.clone()));
         Self {
             inner,
+            pending_style: None,
+            pending_look: None,
             width,
             height,
             fill: false,
@@ -92,6 +96,18 @@ impl NativeControl {
             tab_index: 0,
             _subscription: subscription,
         }
+    }
+
+    pub fn apply_look(&mut self, styles: &pm_design::look::Styles) {
+        self.pending_look = Some(*styles);
+    }
+
+    pub fn apply_resolved_style(
+        &mut self,
+        style: &pm_design::ResolvedControlStyle,
+        tokens: &pm_design::Tokens,
+    ) {
+        self.pending_style = Some(Box::new((tokens.clone(), style.clone())));
     }
 
     pub fn set_build_snapshot(&mut self, build: Option<BuildSnapshot>) -> bool {
@@ -218,6 +234,11 @@ impl NativeControl {
 
 impl Render for NativeControl {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_style.is_some() || self.pending_look.is_some() {
+            self.inner.update(cx, |control, cx| {
+                control.apply_theme(self.pending_style.take().map(|s| *s), self.pending_look.take(), cx);
+            });
+        }
         if let Some(placeholder) = self.placeholder.borrow_mut().take() {
             self.inner.update(cx, |control, cx| {
                 control.set_label(&placeholder, cx);

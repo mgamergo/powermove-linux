@@ -1,7 +1,10 @@
 //! Publication-time compilation of accepted surfaces into immutable render facts.
 //! Runs on a worker. Render reads these facts; it never parses JSON or token paths.
 use gpui::{Styled, *};
-use pm_design::Tokens;
+use pm_design::{
+    ControlMaterial, ControlStyleRegistry, ResolvedControlStyle, Tokens,
+    look::{Host, Slot},
+};
 use pm_surface::{
     Id, Node, Surface,
     kit::{Component, Decoration, Panel},
@@ -12,10 +15,14 @@ use std::{collections::HashMap, sync::Arc};
 /// One flattened lookup per token set. Rebuilt only when the theme changes.
 pub struct TokenTable {
     pub tokens: Tokens,
+    pub controls: ControlStyleRegistry,
     values: HashMap<String, Value>,
 }
 impl TokenTable {
     pub fn new(tokens: Tokens) -> Self {
+        Self::with_controls(tokens, ControlStyleRegistry::default())
+    }
+    pub fn with_controls(tokens: Tokens, controls: ControlStyleRegistry) -> Self {
         fn flatten(prefix: String, value: Value, out: &mut HashMap<String, Value>) {
             if let Value::Object(map) = value {
                 for (key, value) in map {
@@ -36,7 +43,11 @@ impl TokenTable {
             serde_json::to_value(&tokens).expect("finite pm-design tokens"),
             &mut values,
         );
-        Self { tokens, values }
+        Self {
+            tokens,
+            controls,
+            values,
+        }
     }
     fn resolve<'a>(&'a self, value: &'a Value) -> &'a Value {
         value
@@ -62,6 +73,10 @@ impl TokenTable {
 pub fn well(t: &pm_design::Tokens) -> gpui::Rgba {
     pm_shell::kit::ink(t.colors.text, t.translucency.hover)
 }
+thread_local! {
+    /// The panel being compiled shows its words as written (the Agent's).
+    static KEEP_WORDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 pub fn parse_hex(text: &str) -> Option<u32> {
     let hex = text.strip_prefix('#')?;
     let value = u32::from_str_radix(hex.get(..6)?, 16).ok()?;
@@ -80,6 +95,11 @@ pub struct Events {
     /// Takes files dropped from Finder (`data-pm-drop="files"`), and the
     /// panel's own items dragged onto it.
     pub file_drop: bool,
+    /// Takes items dragged from any panel (`data-pm-drop="items"`): an
+    /// extension's timeline taking its browser's clips.
+    pub item_drop: bool,
+    /// `onResize`: told its size when it is laid out at a new one.
+    pub resize: bool,
     /// Starts a drag of a panel item (`onDragStart`): onto the panel's own
     /// targets, the timeline or the viewer.
     pub drag_start: bool,
@@ -99,6 +119,9 @@ impl Events {
             wheel: has("wheel"),
             file_drop: (has("drop") || has("dragover"))
                 && node.props.get("data-pm-drop").and_then(Value::as_str) == Some("files"),
+            resize: has("resize"),
+            item_drop: (has("drop") || has("dragover"))
+                && node.props.get("data-pm-drop").and_then(Value::as_str) == Some("items"),
             key_down: has("keydown"),
             drag_start: has("dragstart"),
         }
@@ -220,6 +243,8 @@ pub struct NodeView {
     pub symbol: Option<SharedString>,
     pub symbol_size: f32,
     pub vector_thumbnail: Option<std::sync::Arc<crate::vector_thumbnail::Thumbnail>>,
+    /// An audio effect's response or gain-reduction meter (`audioGraph`).
+    pub audio_graph: Option<std::sync::Arc<crate::audio_graph::AudioGraph>>,
     /// An `img`'s resource: an opaque key the host resolves (a Project
     /// panel thumbnail, `media_thumbs`), never a path.
     pub resource: Option<SharedString>,
@@ -233,6 +258,8 @@ pub struct NodeView {
     pub title: Option<SharedString>,
     pub row_count: Option<usize>,
     pub native: Option<SharedString>,
+    /// `<canvas ops>`: what an extension draws in it (`v4_draw`).
+    pub draw: Option<std::sync::Arc<[crate::v4_draw::Op]>>,
     pub kit: Kit,
     pub virtual_window: Option<pm_builtins::virtualization::Window>,
     /// What a dragged item is, for its drop targets (`metadata.item` as
@@ -294,9 +321,16 @@ pub struct NodeView {
     /// `metadata.turn`: a chevron that springs half a turn to point up
     /// while `true` (its menu is open) and back when `false`.
     pub turn: Option<bool>,
+    /// `metadata.disclose`: a disclosure's chevron (`chevron.right`) that
+    /// springs a quarter turn to point down while `true` (open).
+    pub disclose: Option<bool>,
+    /// `metadata.reveal`: content a disclosure just opened springs in (it
+    /// fades up from a little above its place) the first time it is drawn.
+    pub reveal: bool,
     /// `metadata.runs`: one wrapped paragraph whose words differ in style
     /// (prose with bold, italic, code and links), drawn as one text.
     pub rich: Option<Rich>,
+    pub control_style: Option<ResolvedControlStyle>,
 }
 /// A paragraph of styled runs. Each range carries [`Rich`] style bits.
 #[derive(Clone, Debug, PartialEq)]
@@ -305,21 +339,80 @@ pub struct Rich {
     pub runs: Arc<Vec<(std::ops::Range<usize>, u8)>>,
     pub links: Arc<Vec<(std::ops::Range<usize>, String)>>,
 }
+/// Validated destination for a clickable prose link.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProseLink {
+    /// `http://`, `https://`, or `mailto:` URL (percent-encoded / normalized).
+    Web(String),
+    /// `file://` URL, absolute path (`/…`), or home-relative path (`~/…`).
+    /// Never passed to `NSWorkspace::openURL` directly; routed through
+    /// [`crate::platform::open_local_link`].
+    LocalFile(String),
+}
+
+pub fn classify_prose_link(href: &str) -> Option<ProseLink> {
+    let trimmed = href.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains(['\r', '\n']) {
+        return None;
+    }
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        return match parsed.scheme() {
+            "https" | "http" => parsed.host_str().map(|_| ProseLink::Web(parsed.to_string())),
+            "mailto" => (!parsed.path().is_empty()).then(|| ProseLink::Web(parsed.to_string())),
+            "file" => parsed
+                .to_file_path()
+                .ok()
+                .map(|_| ProseLink::LocalFile(trimmed.to_owned())),
+            _ => None,
+        };
+    }
+    if (trimmed.starts_with('/') && !trimmed.starts_with("//")) || trimmed.starts_with("~/") {
+        return Some(ProseLink::LocalFile(trimmed.to_owned()));
+    }
+    None
+}
+
 fn safe_prose_link(href: &str) -> bool {
-    url::Url::parse(href).is_ok_and(|u| matches!(u.scheme(), "https" | "http" | "mailto"))
+    classify_prose_link(href).is_some()
 }
 #[cfg(test)]
 #[::core::prelude::v1::test]
-fn prose_links_only_open_web_and_mail_addresses() {
-    assert!(safe_prose_link("https://example.com/help"));
-    assert!(safe_prose_link("mailto:help@example.com"));
+fn prose_links_classify_web_mail_and_local_paths_safely() {
+    assert_eq!(
+        classify_prose_link("https://example.com/help"),
+        Some(ProseLink::Web("https://example.com/help".into()))
+    );
+    assert_eq!(
+        classify_prose_link("https://example.com/my docs"),
+        Some(ProseLink::Web("https://example.com/my%20docs".into()))
+    );
+    assert_eq!(
+        classify_prose_link("mailto:help@example.com"),
+        Some(ProseLink::Web("mailto:help@example.com".into()))
+    );
+    assert_eq!(
+        classify_prose_link("file:///Users/test/export.mp4"),
+        Some(ProseLink::LocalFile("file:///Users/test/export.mp4".into()))
+    );
+    assert_eq!(
+        classify_prose_link("/Users/test/Application Support/clip.mp4"),
+        Some(ProseLink::LocalFile(
+            "/Users/test/Application Support/clip.mp4".into()
+        ))
+    );
+    assert_eq!(
+        classify_prose_link("~/Powermove/notes.md:42"),
+        Some(ProseLink::LocalFile("~/Powermove/notes.md:42".into()))
+    );
     for bad in [
-        "file:///private/file",
         "javascript:alert(1)",
+        "data:text/html,hi",
         "powermove://run",
+        "file://evil.example/share/file",
+        "//evil.example/share/file",
         "relative/path",
     ] {
-        assert!(!safe_prose_link(bad));
+        assert!(!safe_prose_link(bad), "expected {bad} to be rejected");
     }
 }
 impl Rich {
@@ -419,6 +512,11 @@ impl NumberFacts {
 }
 impl Prepared {
     pub fn new(surface: Arc<Surface>, table: &TokenTable) -> Self {
+        Self::new_for_panel(surface, "", table)
+    }
+    pub fn new_for_panel(surface: Arc<Surface>, panel_name: &str, table: &TokenTable) -> Self {
+        // A conversation keeps its own words; every other panel shows the mod's.
+        KEEP_WORDS.set(panel_name == "agent");
         let panel = Panel::prepare(
             surface.clone(),
             &table.tokens,
@@ -449,8 +547,33 @@ impl Prepared {
         let mut semantics = HashMap::new();
         let mut anchors = vec![];
         let mut has_keydown = false;
+        let meta = if panel_name == "timeline" { crate::builtins::timeline_style_metadata(&surface) } else { &Value::Null };
+        let clip_styles = pm_panel_timeline::render::read_clip_styles(&meta["clipStyles"]);
+        let timecode_style = pm_panel_timeline::render::TimecodeStyle::read(&meta["timecodeStyle"]);
         for node in surface.nodes().values() {
-            let view = compile(&surface, node, &panel, table, axes.remove(&node.id));
+            let mut view = compile(&surface, panel_name, node, &panel, table, axes.remove(&node.id));
+            if panel_name == "timeline" {
+                if let Some(meta) = node.props.get("metadata") {
+                    if let Some(id) = meta["timelineLayer"].as_str() {
+                        let style = clip_styles.get(id);
+                        let fill = style.and_then(|s| s.fill).or_else(||
+                            meta["storedLabelColor"].as_str().and_then(|color| pm_panel_timeline::render::label_color(color, &table.tokens)));
+                        if let Some(fill) = fill { view.style = view.style.bg(rgb(fill)); }
+                        if meta["recipe"] == "kind-badge" {
+                            if let Some(ink) = style.and_then(|s| s.text_color) { view.style = view.style.text_color(rgb(ink)); }
+                            if let Some(badge) = style.and_then(|s| s.badge.as_ref()) {
+                                view.symbol = Some(badge.clone().into());
+                            }
+                        }
+                    }
+                }
+                if view.semantic.as_deref() == Some("timeline:time") {
+                    if let Some(size) = timecode_style.size { view.style = view.style.text_size(px(size)); }
+                    if let Some(weight) = timecode_style.weight { view.style = view.style.font_weight(FontWeight(weight)); }
+                    if let Some(color) = timecode_style.color { view.style = view.style.text_color(rgb(color)); }
+                    if let Some(background) = timecode_style.background { view.style = view.style.bg(rgb(background)); }
+                }
+            }
             if let Some(semantic) = &view.semantic {
                 semantics.entry(semantic.to_string()).or_insert(node.id);
             }
@@ -570,8 +693,105 @@ fn popup_title(node: &Node) -> Option<SharedString> {
         .map(|s| s.to_owned().into())
 }
 
+fn v4_control_surface(panel_name: &str) -> &str {
+    match panel_name {
+        "inspector" | "layer-effects" => "inspector",
+        "timeline" => "timeline",
+        "viewer" => "viewer",
+        "settings" => "settings",
+        _ => "panel",
+    }
+}
+
+fn resolve_v4_control_style(
+    panel_name: &str,
+    node: &Node,
+    component: Option<Component>,
+    table: &TokenTable,
+) -> Option<ResolvedControlStyle> {
+    if table.controls.is_empty()
+        || panel_name.eq_ignore_ascii_case("settings")
+        || pm_design::is_protected_ui_target(panel_name).is_some()
+    {
+        return None;
+    }
+    let node_id = node.props.get("id").and_then(Value::as_str);
+    if let Some(id) = node_id
+        && pm_design::is_protected_ui_target(id).is_some()
+    {
+        return None;
+    }
+    let panel_surface = v4_control_surface(panel_name);
+    let resolve = |class: &str, surface: &str, fallback_id: &str| -> Option<ResolvedControlStyle> {
+        let id = node_id.unwrap_or(fallback_id);
+        let r = table.controls.resolve(&table.tokens, class, surface, id);
+        if r.has_override {
+            return Some(r);
+        }
+        if id != fallback_id {
+            let fallback = table
+                .controls
+                .resolve(&table.tokens, class, surface, fallback_id);
+            if fallback.has_override {
+                return Some(fallback);
+            }
+        }
+        None
+    };
+    let Some(comp) = component else {
+        // Allow targeting any named V4 container/text node (e.g. `timeline:tabs`,
+        // `timeline:head`, `viewer.bar`, `viewer.path`, `timeline:empty`) via
+        // explicit control ID or matching wildcard/prefix entry.
+        let id = node_id?;
+        let has_targeted_rule = table.controls.controls.keys().any(|pat| {
+            pat == id
+                || pat
+                    .strip_suffix(".*")
+                    .is_some_and(|prefix| id.starts_with(prefix))
+                || pat
+                    .strip_suffix(":*")
+                    .is_some_and(|prefix| id.starts_with(prefix))
+                || pat
+                    .strip_suffix('*')
+                    .is_some_and(|prefix| !prefix.is_empty() && id.starts_with(prefix))
+        });
+        if !has_targeted_rule {
+            return None;
+        }
+        let r = table.controls.resolve(&table.tokens, "container", panel_surface, id);
+        return r.has_override.then_some(r);
+    };
+    match comp {
+        Component::PushButton => resolve("button", panel_surface, "v4.button"),
+        Component::SegmentedControl => resolve("segmented", panel_surface, "v4.segmented"),
+        Component::Segment => resolve("segmented", panel_surface, "v4.segmented")
+            .or_else(|| resolve("tab", panel_surface, "v4.segmented")),
+        Component::Slider => resolve("slider", panel_surface, "v4.slider"),
+        Component::Switch => resolve("switch", panel_surface, "v4.switch"),
+        Component::Checkbox => resolve("checkbox", panel_surface, "v4.checkbox"),
+        Component::Toggle => resolve("toggle", panel_surface, "v4.checkbox")
+            .or_else(|| resolve("checkbox", panel_surface, "v4.checkbox")),
+        Component::TextField | Component::SecureField | Component::NumberField => {
+            resolve("input", panel_surface, "v4.input")
+        }
+        Component::PopUpButton => resolve("select", panel_surface, "v4.select")
+            .or_else(|| resolve("popup", panel_surface, "v4.select")),
+        Component::DisclosureButton => resolve("disclosure", panel_surface, "v4.disclosure"),
+        Component::ListItem | Component::TreeItem => resolve("listItem", panel_surface, "v4.listItem"),
+        Component::ToolbarItem => resolve("button", panel_surface, "v4.toolbarItem")
+            .or_else(|| resolve("button", "panelHeader", "v4.toolbarItem")),
+        Component::Banner => resolve("banner", panel_surface, "v4.banner"),
+        Component::PopoverAnchor | Component::SheetAnchor | Component::ColourPopover => {
+            resolve("popover", "popover", "v4.popover")
+                .or_else(|| resolve("popover", panel_surface, "v4.popover"))
+        }
+        _ => None,
+    }
+}
+
 fn compile(
     surface: &Surface,
+    panel_name: &str,
     node: &Node,
     panel: &Panel,
     table: &TokenTable,
@@ -587,7 +807,7 @@ fn compile(
             == Some(&Value::Bool(true));
     let mut style = surface.computed_style(node.id).unwrap_or_default();
     native_panel_root(&mut style, node.id == 0 || node.parent == Some(0));
-    let hidden = style.get("display").and_then(Value::as_str) == Some("none");
+    let mut hidden = style.get("display").and_then(Value::as_str) == Some("none");
     let mut sheet = StyleRefinement::default().flex().flex_col().min_w(px(0.));
     // `data-pm-variant="code"`: a command, a path, a tool's output, in the
     // monospaced face the app's code editors draw. "SF Mono" is no installed
@@ -948,17 +1168,81 @@ fn compile(
     }
     let selected = node.props.get("aria-selected") == Some(&Value::Bool(true))
         || node.props.get("state").and_then(|s| s.get("selected")) == Some(&Value::Bool(true));
-    if selected
-        && node
-            .props
-            .get("metadata")
-            .and_then(|m| m.get("selectionRingOnly"))
-            != Some(&Value::Bool(true))
-    {
-        compiled.sheet = compiled.sheet.bg(rgb(t.colors.selected_fill));
+    let segment_selected = component == Some(Component::Segment)
+        && (selected
+            || node.props.get("aria-checked") == Some(&Value::Bool(true))
+            || node.props.get("aria-pressed") == Some(&Value::Bool(true))
+            || node.props.get("selected") == Some(&Value::Bool(true)));
+    let is_selected = selected || segment_selected;
+    // The selection fill is the look's row family (`row.selected.fill`).
+    if selected && node.props.get("metadata").and_then(|m| m.get("selectionRingOnly")) != Some(&Value::Bool(true)) {
+        compiled.sheet = compiled.sheet.bg(rgb(t.look_ink(Slot::RowSelectedFill, Host::V4).rgb));
     }
     let header_id = node.props.get("id").and_then(Value::as_str);
-    let disabled = node.props.get("disabled") == Some(&Value::Bool(true));
+    let mut disabled = node.props.get("disabled") == Some(&Value::Bool(true));
+    let bare = inline_rename || (component == Some(Component::TextField) && in_colour);
+    let control_style = resolve_v4_control_style(panel_name, node, component, table);
+    if let Some(ref cs) = control_style {
+        hidden |= cs.hidden;
+        disabled |= cs.disabled;
+        compiled.sheet = compiled.sheet.rounded(px(cs.radius));
+        if is_selected {
+            if let Some(sf) = cs.selected_fill {
+                compiled.sheet = compiled.sheet.bg(rgb(sf));
+            }
+        } else if !bare {
+            if let Some(fill) = cs.fill {
+                compiled.sheet = compiled.sheet.bg(rgb(fill));
+            } else if matches!(cs.material, ControlMaterial::Transparent) {
+                compiled.sheet.background = None;
+            } else if cs.material.is_glass() {
+                let tint = cs.glass_tint.unwrap_or(t.colors.floating);
+                if cs.reduce_transparency {
+                    compiled.sheet = compiled.sheet.bg(rgb(tint));
+                } else {
+                    let alpha = cs.glass_opacity.unwrap_or(0.62);
+                    compiled.sheet = compiled.sheet.bg(pm_shell::kit::ink(tint, alpha));
+                }
+            }
+        }
+        if let Some(tc) = if is_selected {
+            cs.active_text_color.or(cs.text_color)
+        } else {
+            cs.text_color
+        } {
+            compiled.sheet = compiled.sheet.text_color(rgb(tc));
+        }
+        if let Some(bc) = cs.border_color {
+            compiled.sheet = compiled.sheet.border_color(rgb(bc));
+        }
+        if cs.border_width > 0.0 {
+            compiled.sheet = compiled.sheet.border(px(cs.border_width));
+        }
+        if let Some(h) = cs.height {
+            compiled.sheet = compiled.sheet.h(px(h)).min_h(px(h));
+        }
+        if let Some(px_val) = cs.padding_x {
+            compiled.sheet = compiled.sheet.px(px(px_val));
+        }
+        if let Some(py_val) = cs.padding_y {
+            compiled.sheet = compiled.sheet.py(px(py_val));
+        }
+        if let Some(g) = cs.gap {
+            compiled.sheet = compiled.sheet.gap(px(g));
+        }
+        if let Some(fs) = cs.font_size {
+            compiled.sheet = compiled.sheet.text_size(px(fs));
+        }
+        if let Some(fw) = cs.font_weight {
+            compiled.sheet = compiled.sheet.font_weight(FontWeight(fw));
+        }
+        if (cs.opacity - 1.0).abs() > f32::EPSILON {
+            compiled.sheet = compiled.sheet.opacity(cs.opacity);
+        }
+        if cs.shadow == Some(false) {
+            compiled.sheet.box_shadow = None;
+        }
+    }
     let symbol = node
         .props
         .get("metadata")
@@ -1014,6 +1298,10 @@ fn compile(
             .and_then(|m| m.get("vectorThumbnail"))
             .and_then(crate::vector_thumbnail::Thumbnail::read)
             .map(std::sync::Arc::new),
+        audio_graph: meta
+            .and_then(|m| m.get("audioGraph"))
+            .and_then(crate::audio_graph::AudioGraph::read)
+            .map(std::sync::Arc::new),
         drag_item,
         fixed_items,
         well: slot_control
@@ -1021,7 +1309,7 @@ fn compile(
                 component,
                 Some(Component::PopUpButton | Component::SegmentedControl)
             ),
-        bare: inline_rename || (component == Some(Component::TextField) && in_colour),
+        bare,
         code: meta.and_then(|m| m.get("code")) == Some(&Value::Bool(true)),
         sheet_body: slot == Some("body"),
         hover_group: meta.and_then(|m| m.get("hoverGroup")) == Some(&Value::Bool(true)),
@@ -1038,6 +1326,10 @@ fn compile(
             .and_then(Value::as_str)
             .and_then(pm_shell::pill::Role::named),
         turn: meta.and_then(|m| m.get("turn")).and_then(Value::as_bool),
+        disclose: meta
+            .and_then(|m| m.get("disclose"))
+            .and_then(Value::as_bool),
+        reveal: meta.and_then(|m| m.get("reveal")) == Some(&Value::Bool(true)),
         hover_shows: if meta.and_then(|m| m.get("hoverOnly")) == Some(&Value::Bool(true)) {
             Some(true)
         } else if meta.and_then(|m| m.get("hoverHide")) == Some(&Value::Bool(true)) {
@@ -1176,7 +1468,12 @@ fn compile(
         scroll_x: compiled.scroll_x,
         semantic: header_id.map(|s| SharedString::from(s.to_owned())),
         text: if !node.text.is_empty() {
-            Some(node.text.clone().into())
+            // The mod's words (`pm.chrome.strings`); a conversation keeps its own.
+            Some(if KEEP_WORDS.get() {
+                node.text.clone().into()
+            } else {
+                pm_shell::strings::apply(&node.text).into_owned().into()
+            })
         } else if component == Some(Component::PopUpButton) {
             popup_title(node)
         } else {
@@ -1219,6 +1516,9 @@ fn compile(
             .then(|| node.props.get("surface").and_then(Value::as_str))
             .flatten()
             .map(|s| s.to_owned().into()),
+        draw: (node.r#type == "canvas")
+            .then(|| crate::v4_draw::parse(node.props.get("ops"), &|v| table.color(v)))
+            .flatten(),
         kit: kit(node, component, panel, table),
         virtual_window,
         is_plain_text: node.r#type == "text" && node.props.is_empty() && node.children.is_empty(),
@@ -1263,6 +1563,7 @@ fn compile(
             })
             .map(|u| SharedString::from(u.to_owned())),
         number: (component == Some(Component::NumberField)).then(|| number_facts(node)),
+        control_style,
     }
 }
 /// Characters a split value well shows at `body` size (half the value

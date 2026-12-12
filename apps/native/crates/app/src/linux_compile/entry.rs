@@ -31,6 +31,7 @@ pub enum Pending {
 
 #[derive(Default)]
 struct Entries {
+    bridge_windows: crate::panel_bridge::Shared,
     editors: Vec<(WeakEntity<Controller>, AnyWindowHandle)>,
     engine: Option<Arc<LinuxEngineHost>>,
     windows: Vec<crate::linux::session_store::StoredWindow>,
@@ -44,6 +45,9 @@ pub fn register(controller: &Entity<Controller>, window: AnyWindowHandle, cx: &m
         .editors
         .retain(|(editor, _)| editor.upgrade().is_some());
     entries.editors.push((controller.downgrade(), window));
+    let windows = entries.bridge_windows.clone();
+    crate::panel_bridge::register(&windows, controller, window);
+    controller.update(cx, |v, _| v.bridge_windows = Some(windows));
 }
 
 /// The editor in the window with this id, if it is still open.
@@ -611,11 +615,6 @@ pub fn run() -> Result<()> {
     let custom_profile = profile.is_some();
     let profile = crate::linux::project::resolve(profile)?;
     std::fs::create_dir_all(&profile)?;
-    crate::transcription::install(&profile);
-    let path = path
-        .as_deref()
-        .map(crate::linux::entry::parse_project_argument)
-        .transpose()?;
     let activation_token = std::env::var("XDG_ACTIVATION_TOKEN")
         .ok()
         .filter(|token| !token.is_empty());
@@ -627,6 +626,8 @@ pub fn run() -> Result<()> {
         crate::linux::instance::Claim::Primary(primary) => primary,
         crate::linux::instance::Claim::Secondary => return Ok(()),
     };
+    crate::transcription::install(&profile);
+    pm_builtins::speech::migrate(false);
     crate::linux::entry::start_backup_maintenance(&profile);
     let window_records = crate::linux::session_store::load(&profile);
 
@@ -638,13 +639,23 @@ pub fn run() -> Result<()> {
     host.share_activity(Default::default());
     let gpu_engine = Arc::new(host);
     let engine: Arc<dyn EngineHost> = gpu_engine.clone();
+    let (bridge, bridge_calls) = crate::panel_bridge::channel();
     let bootstrap = crate::bootstrap::finish(
         kernel_startup,
         profile.join("exports"),
         engine,
-        |_, _| Ok(()),
+        |engine, tools| {
+            tools.connect_engine(engine.clone());
+            tools.automation.lock().unwrap().surfaces = Some(Arc::new(bridge.clone()));
+            Ok(())
+        },
         |_| {},
     )?;
+    let activity = bootstrap.engine.export_activity();
+    crate::transcripts::install(
+        &profile,
+        Box::new(move || activity.busy() || crate::export_coordinator::exporting()),
+    );
     bootstrap.tools.automation.lock().unwrap().speech =
         Some(crate::agent_speech::AgentSpeech::new(
             bootstrap.mcp_host.kernel.clone(),
@@ -695,6 +706,7 @@ pub fn run() -> Result<()> {
             ));
             crate::error_log::persist(&profile, cx);
             crate::notifications::install(cx);
+            crate::cloud::init(&profile, cx);
             crate::storage::install_cleanup(profile.clone(), cx);
             {
                 cx.default_global::<Entries>().windows = window_records.clone();
@@ -725,6 +737,8 @@ pub fn run() -> Result<()> {
                 .detach();
             }
             cx.default_global::<Entries>().engine = Some(gpu_engine.clone());
+            let windows = cx.default_global::<Entries>().bridge_windows.clone();
+            crate::panel_bridge::serve(bridge_calls.clone(), windows, cx);
             {
                 let instance_kernel = kernel.clone();
                 let instance_profile = profile.clone();

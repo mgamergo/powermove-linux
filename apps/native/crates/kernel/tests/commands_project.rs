@@ -331,6 +331,85 @@ fn transitions_keep_channels_of_the_same_type() {
     assert!(get(&layer(&s, "box"), &["transitionIn"]).is_null());
 }
 
+#[test]
+fn audio_effects_live_in_the_audio_chain() {
+    let mut s = store();
+    let eq = || AddEffect {
+        layer_id: "sound".into(),
+        effect_id: "eq1".into(),
+        definition: EffectDefinition {
+            effect_type: "audio.eq".into(),
+            version: 1,
+            label: "Parametric EQ".into(),
+            params: vec![ParamDefinition {
+                key: "b1Gain".into(),
+                kind: "number".into(),
+                default: Value::Number(0.0),
+                min: Some(-24.0),
+                max: Some(24.0),
+                reference: false,
+            }],
+            source_processing: false,
+            backdrop: false,
+        },
+        parameters: Map::new(),
+        inputs: None,
+        open: true,
+        enabled: true,
+        enabled_animation: None,
+        index: None,
+    };
+    run(&mut s, EffectCommand::Add(Box::new(eq())));
+    let l = layer(&s, "sound");
+    assert!(l.get("fx").is_none_or(|f| f.as_array().unwrap().is_empty()));
+    assert_eq!(get(&l, &["audioFx", "0", "type"]).as_str(), Some("audio.eq"));
+
+    // Ids are unique across both chains, and picture layers without sound refuse.
+    refused(&mut s, EffectCommand::Add(Box::new(eq())));
+    let mut on_text = eq();
+    on_text.layer_id = "title".into();
+    on_text.effect_id = "eq2".into();
+    let e = refused(&mut s, EffectCommand::Add(Box::new(on_text)));
+    assert!(e.to_string().contains("audio effects"), "{e}");
+
+    run(
+        &mut s,
+        PropertyCommand::Set(SetProperty::new("sound", "eq1.b1Gain", -6.0, 0.0)),
+    );
+    assert_eq!(
+        num(&layer(&s, "sound"), &["audioFx", "0", "p", "b1Gain", "v"]),
+        -6.0
+    );
+    run(
+        &mut s,
+        EffectCommand::Set {
+            layer_id: "sound".into(),
+            effect: "eq1".into(),
+            patch: EffectPatch {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        },
+    );
+    assert_eq!(
+        get(&layer(&s, "sound"), &["audioFx", "0", "on"]),
+        &Value::Bool(false)
+    );
+    run(
+        &mut s,
+        EffectCommand::Remove {
+            layer_id: "sound".into(),
+            effect: "eq1".into(),
+        },
+    );
+    assert!(
+        get(&layer(&s, "sound"), &["audioFx"])
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
 // ── compositions ────────────────────────────────────────────────────────────
 
 #[test]
@@ -1724,5 +1803,121 @@ fn paired_transition_peers_in_different_compositions_stay_plain_cuts() {
     assert_eq!(
         get(&layer(&store, "b"), &["transitionIn", "paired"]).as_str(),
         Some("a")
+    );
+}
+
+/// New Composition refuses an empty id and settings no composition can
+/// have, and changes nothing.
+#[test]
+fn create_composition_refuses_impossible_settings() {
+    let mut s = store();
+    let bad = [
+        ("", NewComp::default()),
+        (
+            "C9",
+            NewComp {
+                width: Some(0.0),
+                ..Default::default()
+            },
+        ),
+        (
+            "C9",
+            NewComp {
+                height: Some(f64::NAN),
+                ..Default::default()
+            },
+        ),
+        (
+            "C9",
+            NewComp {
+                fps: Some(0.0),
+                ..Default::default()
+            },
+        ),
+        (
+            "C9",
+            NewComp {
+                duration: Some(-1.0),
+                ..Default::default()
+            },
+        ),
+        (
+            "C9",
+            NewComp {
+                background: Some("red".into()),
+                ..Default::default()
+            },
+        ),
+    ];
+    for (comp_id, settings) in bad {
+        refused(
+            &mut s,
+            CompCommand::Create {
+                comp_id: comp_id.into(),
+                settings,
+            },
+        );
+    }
+}
+
+/// Duplicate Composition pairs the copy's crossfades and A/V links among
+/// the copies, never with the original's clips.
+#[test]
+fn duplicate_composition_remaps_crossfades_and_links() {
+    let mut s = store();
+    let pair = parse(r#"{"id":"C5","name":"Cuts","w":10,"h":10,"fps":30,"dur":4,"layers":[
+        {"id":"a","type":"video","name":"A","from":0,"dur":2,"d":{"asset":"a1","trim":0,"speed":1},"p":{},
+         "transitionOut":{"type":"crossfade","dur":0.5,"paired":"b"},"editLink":{"id":"link-a","phase":0}},
+        {"id":"b","type":"video","name":"B","from":2,"dur":2,"d":{"asset":"a1","trim":2,"speed":1},"p":{},
+         "transitionIn":{"type":"crossfade","dur":0.5,"paired":"a"}},
+        {"id":"a-sound","type":"audio","name":"A sound","from":0,"dur":2,"d":{"asset":"a1","trim":0},"p":{},
+         "editLink":{"id":"link-a","phase":0}}],"comps":{}}"#).unwrap();
+    run(
+        &mut s,
+        CompCommand::AddCopy {
+            comp_id: "C5".into(),
+            composition: pair,
+        },
+    );
+    run(
+        &mut s,
+        CompCommand::Duplicate {
+            comp_id: "C5".into(),
+            new_id: "C6".into(),
+        },
+    );
+    let copy = get(&root(&s), &["comps", "C6", "layers"])
+        .as_array()
+        .unwrap()
+        .clone();
+    let id = |name: &str| {
+        copy.iter()
+            .find(|l| l.get("name").and_then(Value::as_str) == Some(name))
+            .and_then(|l| l.get("id").and_then(Value::as_str))
+            .unwrap()
+            .to_owned()
+    };
+    let by = |name: &str| {
+        copy.iter()
+            .find(|l| l.get("name").and_then(Value::as_str) == Some(name))
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        get(&by("A"), &["transitionOut", "paired"]).as_str(),
+        Some(id("B").as_str())
+    );
+    assert_eq!(
+        get(&by("B"), &["transitionIn", "paired"]).as_str(),
+        Some(id("A").as_str())
+    );
+    let link = get(&by("A"), &["editLink", "id"])
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(link, "link-a", "the copy's pair has its own link");
+    assert_eq!(
+        get(&by("A sound"), &["editLink", "id"]).as_str(),
+        Some(link.as_str())
     );
 }
