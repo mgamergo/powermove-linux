@@ -7129,6 +7129,8 @@ dependencies = [
  "tar",
  "tempfile",
  "url",
+ "wayland-client",
+ "wayland-protocols",
  "zeroize",
 ]
 

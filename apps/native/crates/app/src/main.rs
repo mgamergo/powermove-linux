@@ -19,6 +19,8 @@ mod gizmo_layer;
 mod layer_commands;
 mod layer_placement;
 #[cfg(target_os = "linux")]
+mod linux_output;
+#[cfg(target_os = "linux")]
 mod media_import;
 #[cfg(target_os = "linux")]
 mod media_sequence;

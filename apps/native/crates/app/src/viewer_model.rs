@@ -85,6 +85,42 @@ impl OutputMode {
 /// The output modes Linux's SDR wgpu presentation implements today.
 pub const LINUX_OUTPUT_MODES: [OutputMode; 1] = [OutputMode::Sdr];
 
+/// Independent gates for Linux HDR presentation. The compositor/output gate is
+/// probed from Wayland color-management; the presenter gate is GPUI/wgpu's
+/// ability to label and encode the window for that signal. Both must be true.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LinuxOutputSupport {
+    pub compositor_pq: bool,
+    pub compositor_hlg: bool,
+    pub presenter_pq: bool,
+    pub presenter_hlg: bool,
+}
+
+impl LinuxOutputSupport {
+    pub(crate) fn supports(self, mode: OutputMode) -> bool {
+        match mode {
+            OutputMode::Sdr => true,
+            OutputMode::Edr => false,
+            OutputMode::Pq => self.compositor_pq && self.presenter_pq,
+            OutputMode::Hlg => self.compositor_hlg && self.presenter_hlg,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_output_support(
+    probe: &crate::linux_output::LinuxHdrProbe,
+    presenter_pq: bool,
+    presenter_hlg: bool,
+) -> LinuxOutputSupport {
+    LinuxOutputSupport {
+        compositor_pq: probe.compositor_supports(true),
+        compositor_hlg: probe.compositor_supports(false),
+        presenter_pq,
+        presenter_hlg,
+    }
+}
+
 /// An output mode the platform presenter truthfully refuses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OutputUnsupported(pub OutputMode);
@@ -478,6 +514,53 @@ mod tests {
         ] {
             assert_eq!(engine_quality(chosen), engine);
         }
+    }
+
+    #[test]
+    fn linux_output_support_requires_compositor_output_and_presenter() {
+        let none = LinuxOutputSupport::default();
+        assert!(none.supports(OutputMode::Sdr));
+        assert!(!none.supports(OutputMode::Pq));
+        assert!(!none.supports(OutputMode::Hlg));
+        assert!(!none.supports(OutputMode::Edr));
+
+        let pq = LinuxOutputSupport {
+            compositor_pq: true,
+            presenter_pq: true,
+            ..LinuxOutputSupport::default()
+        };
+        assert!(pq.supports(OutputMode::Pq));
+        assert!(!pq.supports(OutputMode::Hlg));
+        assert!(pq.supports(OutputMode::Sdr));
+
+        let compositor_only = LinuxOutputSupport {
+            compositor_pq: true,
+            compositor_hlg: true,
+            ..LinuxOutputSupport::default()
+        };
+        assert!(compositor_only.supports(OutputMode::Sdr));
+        assert!(!compositor_only.supports(OutputMode::Pq));
+        assert!(!compositor_only.supports(OutputMode::Hlg));
+
+        let presenter_only = LinuxOutputSupport {
+            presenter_pq: true,
+            presenter_hlg: true,
+            ..LinuxOutputSupport::default()
+        };
+        assert!(presenter_only.supports(OutputMode::Sdr));
+        assert!(!presenter_only.supports(OutputMode::Pq));
+        assert!(!presenter_only.supports(OutputMode::Hlg));
+
+        let both = LinuxOutputSupport {
+            compositor_pq: true,
+            compositor_hlg: true,
+            presenter_pq: true,
+            presenter_hlg: true,
+        };
+        assert!(both.supports(OutputMode::Sdr));
+        assert!(both.supports(OutputMode::Pq));
+        assert!(both.supports(OutputMode::Hlg));
+        assert!(!both.supports(OutputMode::Edr));
     }
 
     #[test]

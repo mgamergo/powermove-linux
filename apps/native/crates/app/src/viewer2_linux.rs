@@ -93,12 +93,65 @@ impl Controller {
     /// state and consumed by the Linux draw request path; it is not a render
     /// or export setting.
     pub fn apply_viewer_options(&mut self) {
+        let previous_output = self.viewer_surface.output_mode();
+        if matches!(self.output_mode, OutputMode::Pq | OutputMode::Hlg) {
+            let requested_output = self.output_mode;
+            let probe = crate::linux_output::probe_wayland();
+            // No vendored GPUI/wgpu surface color-space policy exists yet.
+            // Keeping presenter support explicit here makes the missing seam
+            // visible instead of treating compositor support as end-to-end HDR.
+            let support = crate::viewer_model::linux_output_support(&probe, false, false);
+            if !support.supports(self.output_mode) {
+                self.output_mode = OutputMode::Sdr;
+                let system = if let Some(error) = &probe.unavailable {
+                    format!(" Wayland probe unavailable: {error}.")
+                } else {
+                    let missing = probe.missing(requested_output == OutputMode::Pq);
+                    if missing.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" System gates missing: {}.", missing.join(", "))
+                    }
+                };
+                self.message = format!(
+                    "{}. Linux viewer output remains SDR because GPUI/wgpu HDR presentation wiring is missing.{system}",
+                    crate::viewer_model::OutputUnsupported(requested_output)
+                );
+            }
+        }
         match self.viewer_surface.set_output_mode(self.output_mode) {
-            Ok(_) => {}
+            Ok(_) => {
+                // LinearP3 is the runtime's existing output state; only HDR
+                // mastering, or returning from it, needs the runtime seam.
+                if (self.output_mode != OutputMode::Sdr || previous_output != OutputMode::Sdr)
+                    && let Some(viewer) = &self.viewer
+                    && let Err(error) = viewer.output_mastering(self.output_mode.mastering())
+                {
+                    let _ = self.viewer_surface.set_output_mode(previous_output);
+                    self.output_mode = previous_output;
+                    self.message = format!("Viewer output did not change: {error:#}");
+                }
+            }
             Err(unsupported) => {
                 self.output_mode = self.viewer_surface.output_mode();
+                let system = match unsupported.0 {
+                    OutputMode::Pq | OutputMode::Hlg => {
+                        let probe = crate::linux_output::probe_wayland();
+                        if let Some(error) = &probe.unavailable {
+                            format!(" Wayland probe unavailable: {error}.")
+                        } else {
+                            let missing = probe.missing(unsupported.0 == OutputMode::Pq);
+                            if missing.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" System gates missing: {}.", missing.join(", "))
+                            }
+                        }
+                    }
+                    _ => String::new(),
+                };
                 self.message = format!(
-                    "{unsupported}. Linux viewer output is SDR; HDR output is a known capability gap."
+                    "{unsupported}. Linux viewer output is SDR; GPUI/wgpu HDR presentation wiring is missing.{system}"
                 );
             }
         }
