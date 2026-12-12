@@ -263,6 +263,21 @@ test("adjacent Markdown links retain distinct destinations", () => {
   ]);
 });
 
+test("bare URLs keep paired delimiters and leave surrounding punctuation outside", () => {
+  for (const url of [
+    'https://example.com/file.json?value={"long":"a/b/c"}',
+    "https://example.com/search?items=[1,[2,3]]",
+    "https://[::1]",
+    "https://example.com/wiki/Title_(film)",
+  ]) {
+    expect(inline(`See [${url}].`)).toEqual([
+      { t: "See [" },
+      { t: url, a: true, href: url },
+      { t: "]." },
+    ]);
+  }
+});
+
 test("inline and markdown resolve bare URLs, mailto, local paths, formatted labels, and reference links", () => {
   expect(inline("Visit https://example.com/guide.")).toEqual([
     { t: "Visit " },
