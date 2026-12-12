@@ -564,9 +564,16 @@ pub struct Usage {
 
 /// One in-process index per profile. Windows sharing a profile see the same
 /// renditions and serialise the same records instead of overwriting each
-/// other with independently loaded snapshots.
-fn shared_index(profile: &Path, objects: &Path) -> Arc<Mutex<Index>> {
-    static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<Index>>>>> = OnceLock::new();
+/// other with independently loaded snapshots. The write mutex serialises
+/// snapshot + rename across windows too: a save that serialised earlier can
+/// never overwrite the file after a later, fuller snapshot.
+struct SharedIndex {
+    index: Mutex<Index>,
+    write: Mutex<()>,
+}
+
+fn shared_index(profile: &Path, objects: &Path) -> Arc<SharedIndex> {
+    static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Weak<SharedIndex>>>> = OnceLock::new();
     let key = std::fs::canonicalize(profile).unwrap_or_else(|_| profile.to_path_buf());
     let mut registry = REGISTRY
         .get_or_init(|| Mutex::new(HashMap::new()))
@@ -576,19 +583,22 @@ fn shared_index(profile: &Path, objects: &Path) -> Arc<Mutex<Index>> {
     if let Some(index) = registry.get(&key).and_then(Weak::upgrade) {
         return index;
     }
-    let index = Arc::new(Mutex::new(load(profile, objects)));
+    let index = Arc::new(SharedIndex {
+        index: Mutex::new(load(profile, objects)),
+        write: Mutex::new(()),
+    });
     registry.insert(key, Arc::downgrade(&index));
     index
 }
 
 impl State {
     fn index(&self) -> std::sync::MutexGuard<'_, Index> {
-        self.index.lock().unwrap()
+        self.shared.index.lock().unwrap()
     }
 }
 
 struct State {
-    index: Arc<Mutex<Index>>,
+    shared: Arc<SharedIndex>,
     /// Original path → content, as the last identification found it. The
     /// main thread reads this, never the disk.
     known: HashMap<PathBuf, String>,
@@ -618,7 +628,7 @@ struct Inner {
     /// The media cache's content-addressed objects (named by their bytes).
     objects: PathBuf,
     state: Mutex<State>,
-    index_write: Mutex<()>,
+
     tasks: Mutex<BackgroundTasks>,
     /// Kept only by the headless A/B diagnostic to reproduce the old scheduler.
     baseline: AtomicBool,
@@ -863,8 +873,7 @@ fn load(profile: &Path, objects: &Path) -> Index {
 /// generator discarded the Matroska alpha stream, and portrait renditions
 /// fitted into the former landscape HD box.
 fn earlier_recipe(inner: &Inner, content: &str, original: &Path) -> Vec<Rendition> {
-    let stale = |state: &State| -> Vec<Rendition> {
-        let index = state.index();
+    let stale = |index: &Index| -> Vec<Rendition> {
         let Some(record) = index.contents.get(content) else {
             return vec![];
         };
@@ -882,7 +891,7 @@ fn earlier_recipe(inner: &Inner, content: &str, original: &Path) -> Vec<Renditio
     };
     {
         let mut state = inner.state.lock().unwrap();
-        if stale(&state).is_empty() || !state.recipe_checked.insert(content.to_owned()) {
+        if stale(&state.index()).is_empty() || !state.recipe_checked.insert(content.to_owned()) {
             return vec![];
         }
     }
@@ -897,9 +906,11 @@ fn earlier_recipe(inner: &Inner, content: &str, original: &Path) -> Vec<Renditio
     if !affected {
         return vec![];
     }
+    // One guard across the check and the retire: an attachment landing in
+    // another window in between is the person's choice and is never taken.
     let state = inner.state.lock().unwrap();
-    let kinds = stale(&state);
     let mut index = state.index();
+    let kinds = stale(&index);
     for kind in &kinds {
         index.take(content, *kind);
     }
@@ -1223,11 +1234,12 @@ impl Inner {
 
     /// Writes the index (call on a worker).
     fn save(&self) {
-        // Serialise snapshot + rename across the file thread and both encoders,
-        // without holding the UI's state lock during filesystem writes.
-        let _writing = self.index_write.lock().unwrap();
-        let index = self.state.lock().unwrap().index.clone();
-        let bytes = serde_json::to_vec_pretty(&*index.lock().unwrap());
+        // Serialise snapshot + rename across the file thread, both encoders,
+        // and every window of this profile, without holding the UI's state
+        // lock during filesystem writes.
+        let shared = self.state.lock().unwrap().shared.clone();
+        let _writing = shared.write.lock().unwrap();
+        let bytes = serde_json::to_vec_pretty(&*shared.index.lock().unwrap());
         if let Ok(bytes) = bytes {
             let _ = write_atomic(&index_path(&self.profile), &bytes);
         }
@@ -1831,8 +1843,8 @@ impl Inner {
     /// it was published.
     fn publish(&self, content: &str, kind: Rendition, before: Option<&File>, made: File) -> bool {
         let mut state = self.state.lock().unwrap();
-        let shared = state.index.clone();
-        let mut index = shared.lock().unwrap();
+        let shared = state.shared.clone();
+        let mut index = shared.index.lock().unwrap();
         let now = index
             .contents
             .get(content)
@@ -2171,7 +2183,7 @@ impl ProMedia {
         let media = Self {
             inner: Arc::new(Inner {
                 state: Mutex::new(State {
-                    index: shared_index(&profile, &objects),
+                    shared: shared_index(&profile, &objects),
                     known: HashMap::new(),
                     present: HashSet::new(),
                     jobs: BTreeMap::new(),
@@ -2184,7 +2196,6 @@ impl ProMedia {
                 }),
                 profile,
                 objects,
-                index_write: Mutex::new(()),
                 tasks: Mutex::new(BackgroundTasks::default()),
                 baseline: AtomicBool::new(false),
                 first_frame_ready: AtomicBool::new(true),
@@ -4454,6 +4465,43 @@ mod tests {
         let index = state.index();
         assert_eq!(index.contents[&content_a].proxy, Some(file_a));
         assert_eq!(index.contents[&content_b].proxy, Some(file_b));
+    }
+
+    #[test]
+    fn concurrent_saves_from_two_windows_leave_a_complete_index() {
+        let (_dir, first) = service();
+        let second = ProMedia::new(
+            first.inner.profile.clone(),
+            first.inner.objects.clone(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        std::thread::scope(|scope| {
+            for (media, offset) in [(&first, 0), (&second, 40)] {
+                for worker in 0..4 {
+                    let inner = &media.inner;
+                    scope.spawn(move || {
+                        for update in 0..10 {
+                            let key = format!("asset-{}", offset + worker * 10 + update);
+                            inner
+                                .state
+                                .lock()
+                                .unwrap()
+                                .index()
+                                .assets
+                                .entry("p".into())
+                                .or_default()
+                                .insert(key, "synthetic-content".into());
+                            inner.save();
+                        }
+                    });
+                }
+            }
+        });
+        first.inner.save();
+        let saved: Index =
+            serde_json::from_slice(&std::fs::read(index_path(&first.inner.profile)).unwrap())
+                .expect("the persisted index is whole, never a torn write");
+        assert_eq!(saved.assets["p"].len(), 80);
     }
 
     #[test]
