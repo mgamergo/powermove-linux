@@ -4,6 +4,7 @@
 pub mod agent_completion;
 mod agent_context;
 mod agent_host;
+mod agent_media;
 mod presets;
 mod panel_header;
 pub use panel_header::HeaderPlans;
@@ -2184,6 +2185,9 @@ impl Builtins {
     /// Settings › Providers' accounts (the app's key sheet saves through them).
     pub fn agent_accounts(&self) -> Option<std::sync::Arc<pm_agents::account::Accounts>> {
         self.broker.agent.accounts()
+    }
+    pub fn set_agent_media_preview(&self, preview: std::sync::Arc<agent_media::Preview>) {
+        self.broker.agent.files.shared().preview = Some(preview);
     }
     pub fn set_agent_capture(&self, capture: std::sync::Arc<agent_context::FrameCapture>) {
         self.broker.agent.set_capture(capture);

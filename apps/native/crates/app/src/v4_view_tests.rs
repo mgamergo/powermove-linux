@@ -2,65 +2,13 @@
 //! kernel. AppKit slots are absent in the test window; every other path is live.
 include!("v4_test_host.rs");
 use gpui::{
-    Bounds, Context, InteractiveElement as _, IntoElement, Modifiers,
-    MouseButton, MouseDownEvent, MouseUpEvent, ParentElement, PinchEvent, Pixels, Render,
+    Context, InteractiveElement as _, IntoElement, Modifiers,
+    MouseButton, MouseDownEvent, MouseUpEvent, ParentElement, PinchEvent, Render,
     ScrollDelta, ScrollWheelEvent, StatefulInteractiveElement as _, StyleRefinement, Styled,
     Window, div, point,
 };
-use pm_surface::{Commit, Op, Surface, kit::Component};
-use serde_json::{Value, json};
+use pm_surface::kit::Component;
 
-pub(crate) fn bounds(vcx: &mut VisualTestContext, name: &str) -> Bounds<Pixels> {
-    vcx.debug_bounds(Box::leak(name.to_owned().into_boxed_str()))
-        .unwrap_or_else(|| panic!("{name} was not painted"))
-}
-pub(crate) fn node_ops(id: u64, parent: u64, kind: &str, props: Value, events: &[&str]) -> Vec<Op> {
-    vec![
-        Op::Create {
-            id,
-            r#type: kind.into(),
-        },
-        Op::InsertBefore {
-            parent,
-            id,
-            before: None,
-        },
-        Op::SetProps {
-            id,
-            patch: props.as_object().unwrap().clone(),
-        },
-        Op::SetListeners {
-            id,
-            flags: events
-                .iter()
-                .map(|e| {
-                    (
-                        (*e).to_owned(),
-                        pm_surface::Listener {
-                            bubble: true,
-                            ..Default::default()
-                        },
-                    )
-                })
-                .collect(),
-        },
-    ]
-}
-/// Host-only publication: exercises delivery without a panel's JS opinion.
-pub(crate) fn synthetic(_: &Rig, ops: Vec<Op>) -> Publication {
-    let mut surface = Surface::default();
-    surface
-        .apply(Commit {
-            base_revision: 0,
-            ops,
-        })
-        .unwrap();
-    Publication {
-        panel: "timeline".into(),
-        generation: 1,
-        surface: Arc::new(surface),
-    }
-}
 fn events(view: &Entity<SurfaceView>, vcx: &mut VisualTestContext) -> Vec<(u64, String)> {
     view.update(vcx, |v, _| {
         v.log.drain(..).map(|(id, e, _)| (id, e)).collect()

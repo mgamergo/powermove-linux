@@ -138,7 +138,7 @@ pub fn glyph(name: &str) -> Option<Glyph> {
         "clock.fill" => g(drawn!("recents")),
         "basket.fill" => g(drawn!("store")),
         "person.crop.circle.fill" => g(drawn!("account")),
-        "folder" => g(pierre!("Folder")),
+        "folder" | "folder.fill" | "finder" => g(pierre!("Folder")),
         "list.bullet" => g(pierre!("ListUnordered")),
         "link" => g(pierre!("Link")),
         "icloud.and.arrow.down" => g(pierre!("Download")),

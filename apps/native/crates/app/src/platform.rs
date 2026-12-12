@@ -141,6 +141,35 @@ pub(crate) use macos::*;
 
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::media_document;
+
+/// Folder results can only be revealed. Recheck the folder and its direct
+/// children on the file worker in case a link replaced either since listing.
+pub(crate) fn reply_document(
+    path: &Path,
+    folder: bool,
+    parent: Option<&Path>,
+) -> Result<PathBuf, &'static str> {
+    const MOVED: &str = "That file or folder couldn’t be found. It may have moved.";
+    let directory = |p: &Path| {
+        if !p.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            return Err(MOVED);
+        }
+        p.canonicalize().map_err(|_| MOVED)
+    };
+    if folder {
+        return directory(path);
+    }
+    let file = media_document(path)?;
+    if let Some(parent) = parent
+        && (file.parent() != Some(directory(parent)?.as_path())
+            || !path.symlink_metadata().is_ok_and(|m| m.is_file()))
+    {
+        return Err(MOVED);
+    }
+    Ok(file)
+}
 
 #[cfg(target_os = "linux")]
 pub(crate) fn open_url(url: &str) -> bool {

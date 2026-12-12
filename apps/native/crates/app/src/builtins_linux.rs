@@ -886,6 +886,7 @@ impl Controller {
         runtime.refuse_extension_hosting(crate::seams::extensions::LINUX_UNAVAILABLE);
         let (agent_environment, agent_open) = crate::compile_agents::environment(self.profile.clone(), cx);
         runtime.set_agent_environment(agent_environment, agent_open);
+        runtime.set_agent_media_preview(Arc::new(crate::media_thumbs::reply_preview));
         // Timeline, viewer and Inspector are the coherent transport surface
         // every project window needs at once. Other docked panels join through
         // `sync_parking` when the shell reports them open; window panels mount

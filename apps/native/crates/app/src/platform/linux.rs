@@ -10,6 +10,84 @@ use super::{
 use gpui::{ClipboardItem, ClipboardReadError};
 use std::path::{Path, PathBuf};
 
+fn iso_media_header(head: &[u8]) -> bool {
+    let Some(atom) = head.get(4..8) else {
+        return false;
+    };
+    if atom != b"ftyp" {
+        return matches!(atom, b"moov" | b"mdat" | b"wide" | b"free");
+    }
+    !matches!(
+        head.get(8..12),
+        Some(
+            b"avif" | b"avis" | b"mif1" | b"mif2" | b"msf1" | b"heic" | b"heix" | b"heim"
+                | b"heis" | b"hevc" | b"hevx" | b"hevm" | b"hevs"
+        )
+    )
+}
+
+fn media_content_matches(path: &Path, extension: &str) -> bool {
+    use std::io::Read as _;
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut head = Vec::new();
+    if file.take(64 * 1024).read_to_end(&mut head).is_err() {
+        return false;
+    }
+    let head = &head[..];
+    use pm_media::image::ImageFormat;
+    match extension {
+        "png" => pm_media::image::sniff(head) == ImageFormat::Png,
+        "jpg" | "jpeg" => pm_media::image::sniff(head) == ImageFormat::Jpeg,
+        "gif" => pm_media::image::sniff(head) == ImageFormat::Gif,
+        "webp" => pm_media::image::sniff(head) == ImageFormat::WebP,
+        "bmp" => pm_media::image::sniff(head) == ImageFormat::Bmp,
+        "avif" => pm_media::image::sniff(head) == ImageFormat::Avif,
+        "tif" | "tiff" => pm_media::image::sniff(head) == ImageFormat::Tiff,
+        "svg" => pm_media::image::svg::sniff(head),
+        "mp4" | "mov" | "m4v" | "m4a" => iso_media_header(head),
+        "webm" | "mkv" => head.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]),
+        "wav" => head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WAVE"),
+        "mp3" => {
+            head.starts_with(b"ID3")
+                || head
+                    .get(..2)
+                    .is_some_and(|b| b[0] == 0xff && (b[1] & 0xe0) == 0xe0)
+        }
+        "aac" => head
+            .get(..2)
+            .is_some_and(|b| b[0] == 0xff && (b[1] & 0xf6) == 0xf0),
+        "flac" => head.starts_with(b"fLaC"),
+        "ogg" => head.starts_with(b"OggS"),
+        _ => false,
+    }
+}
+
+/// A canonical regular file with no execute bit and media bytes matching its
+/// extension. The shared model proves a reply named the path; this rechecks it
+/// immediately before handing anything to the desktop opener.
+pub(crate) fn media_document(path: &Path) -> Result<PathBuf, &'static str> {
+    use std::os::unix::fs::PermissionsExt;
+    const MOVED: &str = "That file couldn’t be found. It may have moved.";
+    const REFUSED: &str = "That file isn’t an image, video or sound, so it wasn’t opened.";
+    let resolved = std::fs::canonicalize(path).map_err(|_| MOVED)?;
+    let metadata = std::fs::symlink_metadata(&resolved).map_err(|_| MOVED)?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o111 != 0 {
+        return Err(REFUSED);
+    }
+    let extension = resolved
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let media = pm_services::surfaces::agent_reply::media_type(&resolved).is_some()
+        || matches!(extension.as_str(), "tif" | "tiff" | "mkv");
+    (media && media_content_matches(&resolved, &extension))
+        .then_some(resolved)
+        .ok_or(REFUSED)
+}
+
 const FILE_PICKER_PORTAL_MISSING: &str =
     "Couldn't open file picker due to missing xdg-desktop-portal implementation.";
 

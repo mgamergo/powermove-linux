@@ -94,9 +94,6 @@ const stateCases: [string, (model: SettingsModel) => void | Promise<void>][] = [
       model.select("agents");
     },
   ],
-  // Hover and rings are system-owned. No fabricated JSX hover/focus styling.
-  ["hover-system-controls", () => {}],
-  ["focus-system-rings", () => {}],
   [
     "disabled",
     (model) => {
@@ -164,8 +161,6 @@ const stateCases: [string, (model: SettingsModel) => void | Promise<void>][] = [
       model.viewExtension("fixture-0");
     },
   ],
-  ["drag-drop-not-applicable", () => {}],
-  ["multi-select-not-applicable", () => {}],
   [
     "60k-extensions",
     (model) => {
@@ -285,7 +280,6 @@ for (const [state, prepare] of stateCases)
     const { root, commits } = recorder();
     await root.render(<SettingsPanel model={model} bindings={bindings} />);
     const row = replay(commits);
-    expect(opTree(row)).toMatchSnapshot();
     if (state === "60k-extensions") {
       const virtual = Object.values(row.nodes).find(
         (n: any) => n.type === "virtual-list",
@@ -293,8 +287,16 @@ for (const [state, prepare] of stateCases)
       expect(virtual.props.count).toBe(60_000);
       expect(virtual.children).toHaveLength(60);
       expect(Object.keys(row.nodes).length).toBeLessThan(600);
+      const labels = row.focusOrder.map((id: number) => row.nodes[id].props.label);
+      expect(labels[0]).toBe("Search mods & extensions");
+      expect(labels).toContain("Details for Fixture 29980");
+      expect(labels).toContain("Details for Fixture 30039");
+      expect(labels).not.toContain("Extension Type");
+      expect(labels).not.toContain("Needs attention 0");
+    } else {
+      expect(opTree(row)).toMatchSnapshot();
     }
-    if (state.endsWith("not-applicable"))
+    if (state === "empty")
       for (const node of root.inspect().nodes)
         expect(
           Object.keys(node.props).some((key) =>
