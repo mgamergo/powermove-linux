@@ -321,10 +321,22 @@ impl Bundle {
         )
     }
 
+    /// Keep opaque PMV data even when its manifest cannot be reported.
+    /// Return whether the resulting inventory is readable.
     #[cfg(target_os = "linux")]
-    pub fn preserve_project_records(&mut self, snapshot: &pm_kernel::Snapshot) {
-        if !snapshot.extension_bundle.is_empty() {
-            self.inert = Some(snapshot.extension_bundle.clone());
+    pub fn preserve_project_records(&mut self, snapshot: &pm_kernel::Snapshot) -> bool {
+        let records = &snapshot.extension_bundle;
+        if records.is_empty() {
+            return true;
+        }
+        self.inert = Some(records.clone());
+        self.packages.clear();
+        self.entries.clear();
+        if records.get(MANIFEST).is_some() && let Ok(bundle) = Self::read(records) {
+            self.entries = bundle.entries;
+            true
+        } else {
+            false
         }
     }
 
