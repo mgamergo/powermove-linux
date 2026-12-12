@@ -196,39 +196,41 @@ pub(crate) fn decorate(link: &Arc<AgentLink>, thread: &str, rows: &mut [Value], 
     });
 }
 
-/// Authorize a displayed child only through an explicit folder in this thread.
-/// A folder itself may only be revealed in Finder, never launched.
-pub(crate) fn action(
-    row: &Value,
+/// A listed child keeps its folder checks even if another reply links it directly.
+pub(crate) fn action<'a>(
+    rows: impl IntoIterator<Item = &'a Value>,
     home: &Path,
     path: &str,
     reveal: bool,
     cache: &Mutex<Files>,
 ) -> Option<Value> {
-    let (media, folders) = targets(row, home);
-    if let Some(m) = media.iter().find(|m| m.path == path) {
-        return Some(json!({"path":m.path,"remote":m.remote,"reveal":reveal}));
-    }
-    if folders.is_empty() {
-        return None;
-    }
-    let files = cache.shared();
-    for (job, group) in &files.entries {
-        if !job.folder || group.is_null() || !folders.contains(&job.path) {
+    let mut direct = None;
+    for row in rows {
+        let (media, folders) = targets(row, home);
+        if let Some(m) = media.iter().find(|m| m.path == path) {
+            direct = Some(m.remote);
+        }
+        if folders.is_empty() {
             continue;
         }
-        if reveal && group["path"] == path {
-            return Some(json!({"path":path,"folder":true,"reveal":true}));
-        }
-        if group["children"]
-            .as_array()?
-            .iter()
-            .any(|child| child["path"] == path)
-        {
-            return Some(json!({"path":path,"remote":false,"reveal":reveal,"parent":job.path}));
+        let files = cache.shared();
+        for (job, group) in &files.entries {
+            if !job.folder || group.is_null() || !folders.contains(&job.path) {
+                continue;
+            }
+            if reveal && group["path"] == path {
+                return Some(json!({"path":path,"folder":true,"reveal":true}));
+            }
+            if group["children"]
+                .as_array()?
+                .iter()
+                .any(|child| child["path"] == path)
+            {
+                return Some(json!({"path":path,"remote":false,"reveal":reveal,"parent":job.path}));
+            }
         }
     }
-    None
+    direct.map(|remote| json!({"path":path,"remote":remote,"reveal":reveal}))
 }
 
 #[cfg(test)]
@@ -282,14 +284,25 @@ mod tests {
         assert_eq!(group["children"].as_array().unwrap().len(), 2);
         assert_eq!(group["children"][0]["name"], "A.mp4");
         assert_eq!(group["children"][1]["height"], 1920);
-        let press = |p: &Path, reveal| action(row, home, p.to_str().unwrap(), reveal, &link.files);
+        let earlier = json!({"role":"assistant","text":"[B](~/Social%20clips/B.mp4)"});
+        let press = |p: &Path, reveal| {
+            action(
+                [&earlier, row],
+                home,
+                p.to_str().unwrap(),
+                reveal,
+                &link.files,
+            )
+        };
         assert_eq!(press(&folder, true).unwrap()["folder"], true);
         assert!(press(&folder, false).is_none());
         for reveal in [false, true] {
-            assert_eq!(
-                press(&folder.join("B.mp4"), reveal).unwrap()["parent"],
-                json!(folder)
-            );
+            for name in ["A.mp4", "B.mp4"] {
+                assert_eq!(
+                    press(&folder.join(name), reveal).unwrap()["parent"],
+                    json!(folder)
+                );
+            }
         }
         for name in ["alias.mp4", ".hidden.mp4", "nested/video.mp4", "notes.txt"] {
             assert!(press(&folder.join(name), false).is_none());

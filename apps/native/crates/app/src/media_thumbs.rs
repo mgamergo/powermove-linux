@@ -87,7 +87,12 @@ pub(crate) fn reply_preview(path: &Path, video: bool) -> serde_json::Value {
     let Ok(path) = crate::platform::media_document(path) else {
         return Value::Null;
     };
-    let ffmpeg = video.then(crate::pro_media::ffmpeg).flatten();
+    // Linux's raster preview decoder lacks AVIF. Use the same first-frame
+    // conversion as video so the thumbnail also handles planar AV1 media.
+    let use_ffmpeg = video
+        || (cfg!(target_os = "linux")
+            && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("avif")));
+    let ffmpeg = use_ffmpeg.then(crate::pro_media::ffmpeg).flatten();
     let mut facts = Value::Null;
     if let Some((_, probe)) = &ffmpeg
         && let Some((width, height)) = reply_dimensions(&path, probe)
@@ -95,7 +100,7 @@ pub(crate) fn reply_preview(path: &Path, video: bool) -> serde_json::Value {
         facts = json!({"width":width,"height":height});
     }
     if let Some((key, file)) =
-        make_attachment(&path, video, ffmpeg.as_ref().map(|(p, _)| p.as_path()))
+        make_attachment(&path, use_ffmpeg, ffmpeg.as_ref().map(|(p, _)| p.as_path()))
     {
         register(&key, file);
         facts["thumbnail"] = key.into();
@@ -123,7 +128,7 @@ fn reply_dimensions(path: &Path, probe: &Path) -> Option<(u64, u64)> {
 
 pub fn make_attachment(
     path: &Path,
-    video: bool,
+    use_ffmpeg: bool,
     ffmpeg: Option<&Path>,
 ) -> Option<(String, PathBuf)> {
     const EDGE: usize = ATTACHMENT_THUMB_EDGE;
@@ -147,7 +152,7 @@ pub fn make_attachment(
     if file.is_file() {
         return Some((key, file));
     }
-    let rgba = if video {
+    let rgba = if use_ffmpeg {
         let out = std::process::Command::new(ffmpeg?)
             .args(["-v", "error", "-nostdin", "-protocol_whitelist", "file", "-i"])
             .arg(path)
@@ -1090,6 +1095,14 @@ mod tests {
         assert_eq!(file["width"], 180);
         assert_eq!(file["height"], 320);
         assert!(resolve(file["thumbnail"].as_str().unwrap()).unwrap().is_file());
+
+        #[cfg(target_os = "linux")]
+        {
+            let avif = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../../engine/crates/pm-render/tests/fixtures/stills2/avif-cicp-1-13-10.avif");
+            let poster = reply_preview(&avif, false);
+            assert!(resolve(poster["thumbnail"].as_str().unwrap()).unwrap().is_file());
+        }
     }
 
     #[test]

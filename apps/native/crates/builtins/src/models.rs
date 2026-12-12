@@ -2920,15 +2920,15 @@ impl Backend {
                         let path = action["path"].as_str().unwrap_or_default();
                         let home = reply_home();
                         let session = state.panel.session(&thread).map_err(|e| format!("{e:?}"))?;
-                        let media = session
+                        let rows = session
                             .conversation
                             .values()
                             .flat_map(prose_rows)
-                            .chain(session.trace.rows.values())
-                            .find_map(|row| crate::agent_media::action(
-                                row, &home, path, action["reveal"] == true, &link.files,
-                            ))
-                            .ok_or("This file can't be opened from here.")?;
+                            .chain(session.trace.rows.values());
+                        let media = crate::agent_media::action(
+                            rows, &home, path, action["reveal"] == true, &link.files,
+                        )
+                        .ok_or("This file can't be opened from here.")?;
                         drop(state);
                         self.native.platform.push(("agent.media".into(), media));
                         return Ok(NativeCommand::Value(self.agent_snapshot()?));
