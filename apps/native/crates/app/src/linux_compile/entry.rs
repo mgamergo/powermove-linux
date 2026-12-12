@@ -1,3 +1,13 @@
+use crate::session::Controller;
+use anyhow::{Context as _, Result, bail, ensure};
+use gpui::{
+    AnyWindowHandle, App, AppContext, Bounds, Entity, Global, WeakEntity, Window, WindowBounds,
+    WindowOptions, px, size,
+};
+use pm_engine_service::runtime::{EngineHost, LinuxEngineHost};
+use pm_kernel::{KernelHandle, session::SessionDestination};
+use std::{cell::RefCell, ffi::OsString, path::PathBuf, rc::Rc, sync::Arc};
+
 pub enum Pending {
     File(std::path::PathBuf),
     ReceivedFile(
@@ -15,13 +25,10 @@ pub enum Pending {
     },
 }
 
-use crate::session::Controller;
-use gpui::{AnyWindowHandle, App, AppContext, Entity, Global, WeakEntity, Window};
-use std::{cell::RefCell, rc::Rc};
-
 #[derive(Default)]
 struct Entries {
     editors: Vec<(WeakEntity<Controller>, AnyWindowHandle)>,
+    engine: Option<Arc<LinuxEngineHost>>,
 }
 impl Global for Entries {}
 
@@ -82,6 +89,193 @@ pub fn install_close_guard(
     });
 }
 
+#[derive(Clone)]
+struct WindowParts {
+    kernel: KernelHandle,
+    engine: Arc<dyn EngineHost>,
+    gpu: Option<Arc<LinuxEngineHost>>,
+    profile: PathBuf,
+    electron: Option<PathBuf>,
+    mcp: Arc<crate::mcp::Host>,
+    audio: Option<pm_engine_service::linux_audio::Audio>,
+}
+
+fn current_parts(cx: &App) -> Option<WindowParts> {
+    let source = editors(cx).into_iter().next()?;
+    let (kernel, engine, profile, electron, mcp, audio) = {
+        let source = source.read(cx);
+        (
+            source.kernel.clone(),
+            source.engine.clone(),
+            source.profile.clone(),
+            source.electron.clone(),
+            source.mcp.clone(),
+            source.linux_audio.clone(),
+        )
+    };
+    let gpu = cx
+        .try_global::<Entries>()
+        .and_then(|entries| entries.engine.clone());
+    Some(WindowParts {
+        kernel,
+        engine,
+        gpu,
+        profile,
+        electron,
+        mcp,
+        audio,
+    })
+}
+
+fn attach_window_gpu(engine: &Option<Arc<LinuxEngineHost>>, window: &Window) {
+    let Some(engine) = engine else {
+        return;
+    };
+    if let Some(gpu) = gpui_wgpu::WgpuContextHandle::from_window(window)
+        && !gpu.device_lost()
+    {
+        engine.attach_gpu(gpu.device().clone(), gpu.queue().clone());
+    }
+}
+
+fn wire_mcp_window(
+    entity: &Entity<Controller>,
+    window: AnyWindowHandle,
+    cx: &mut App,
+) {
+    let key = window.window_id().as_u64();
+    let rx = entity.read(cx).mcp.attach_window(key);
+    entity.update(cx, |controller, cx| {
+        controller.window_key = key;
+        let host = controller.mcp.clone();
+        cx.on_release(move |_, _| {
+            host.detach_window(key);
+            crate::alert::unregister_host(key);
+        })
+        .detach();
+    });
+    let weak = entity.downgrade();
+    cx.spawn(async move |cx| {
+        while rx.recv().await.is_ok() {
+            if weak
+                .update(cx, |controller, cx| controller.follow_mcp(cx))
+                .is_err()
+            {
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
+fn restored_window_bounds(
+    geometry: Option<crate::linux::session_store::StoredWindowGeometry>,
+    fallback: Bounds<gpui::Pixels>,
+    displays: &[crate::linux::session_store::DisplayFrame],
+) -> WindowBounds {
+    let geometry = geometry.and_then(|geometry| {
+        crate::linux::session_store::clamp_geometry(geometry, displays)
+    });
+    let frame = geometry
+        .map(|geometry| {
+            let origin = match (geometry.x, geometry.y) {
+                (Some(x), Some(y)) => gpui::point(px(x as f32), px(y as f32)),
+                _ => fallback.origin,
+            };
+            Bounds {
+                origin,
+                size: size(px(geometry.width as f32), px(geometry.height as f32)),
+            }
+        })
+        .unwrap_or(fallback);
+    if geometry.is_some_and(|geometry| geometry.fullscreen) {
+        WindowBounds::Fullscreen(frame)
+    } else if geometry.is_some_and(|geometry| geometry.maximized) {
+        WindowBounds::Maximized(frame)
+    } else {
+        WindowBounds::Windowed(frame)
+    }
+}
+
+fn open_controller_window(
+    parts: WindowParts,
+    opening: Option<Pending>,
+    geometry: Option<crate::linux::session_store::StoredWindowGeometry>,
+    cx: &mut App,
+) -> Result<AnyWindowHandle> {
+    let fallback = Bounds::centered(None, size(px(1190.), px(770.)), cx);
+    let displays: Vec<_> = cx
+        .displays()
+        .iter()
+        .map(|display| {
+            let bounds = display.visible_bounds();
+            crate::linux::session_store::DisplayFrame {
+                x: bounds.origin.x.into(),
+                y: bounds.origin.y.into(),
+                width: bounds.size.width.into(),
+                height: bounds.size.height.into(),
+            }
+        })
+        .collect();
+    let bounds = restored_window_bounds(geometry, fallback, &displays);
+    let options = WindowOptions {
+        window_bounds: Some(bounds),
+        app_id: Some(pm_shell::linux::APP_ID.into()),
+        ..Default::default()
+    };
+    let entity_slot = Rc::new(RefCell::new(None));
+    let opened = {
+        let entity_slot = entity_slot.clone();
+        let parts = parts.clone();
+        pm_shell::linux::open_integrated(
+            options,
+            move |host, window, cx| {
+                install_close_guard(host.clone(), window, cx);
+                attach_window_gpu(&parts.gpu, window);
+                let entity = cx.new(|cx| {
+                    Controller::new(
+                        parts.kernel.clone(),
+                        parts.engine.clone(),
+                        parts.profile.clone(),
+                        parts.electron.clone(),
+                        parts.mcp.clone(),
+                        parts.audio.clone(),
+                        host,
+                        cx,
+                    )
+                });
+                *entity_slot.borrow_mut() = Some(entity.clone());
+                Rc::new(crate::session::Bridge(entity)) as Rc<dyn pm_shell::integration::Integration>
+            },
+            cx,
+        )
+    };
+    let window = opened?;
+    let window: AnyWindowHandle = window.into();
+    let entity = entity_slot
+        .borrow()
+        .clone()
+        .context("The editor window did not create its controller")?;
+    register(&entity, window, cx);
+    {
+        let host = entity.read(cx).compile_alert_host.clone();
+        crate::alert::register_host(
+            window.window_id().as_u64(),
+            entity.entity_id().as_u64(),
+            host,
+        );
+    }
+    wire_mcp_window(&entity, window, cx);
+    entity.update(cx, |controller, cx| controller.initialize(opening, cx));
+    Ok(window)
+}
+
+fn push_open_error(message: &str, cx: &mut App) {
+    crate::error_log::shared(cx)
+        .borrow_mut()
+        .push("Open", message);
+}
+
 /// Opens another compile-shell editor window owned by the same kernel,
 /// engine, profile and MCP host as the current one. This is the Linux form of
 /// the product controller's multi-window handoff: every window has its own
@@ -94,61 +288,15 @@ pub fn open_in_new_window(pending: Pending, cx: &mut App) {
 }
 
 fn open_in_new_window_now(pending: Pending, cx: &mut App) {
-    let Some(source) = editors(cx).into_iter().next() else {
-        crate::error_log::shared(cx)
-            .borrow_mut()
-            .push("Open", "No editor window is open to receive this project.");
+    let Some(parts) = current_parts(cx) else {
+        push_open_error("No editor window is open to receive this project.", cx);
         return;
     };
-    let (kernel, engine, profile, electron, mcp) = {
-        let source = source.read(cx);
-        (
-            source.kernel.clone(),
-            source.engine.clone(),
-            source.profile.clone(),
-            source.electron.clone(),
-            source.mcp.clone(),
-        )
-    };
-    let entity_slot = Rc::new(RefCell::new(None));
-    let opened = {
-        let entity_slot = entity_slot.clone();
-        pm_shell::linux::open_integrated(
-            gpui::WindowOptions::default(),
-            move |host, window, cx| {
-                install_close_guard(host.clone(), window, cx);
-                let entity = cx.new(|cx| {
-                    Controller::new(
-                        kernel.clone(),
-                        engine.clone(),
-                        profile.clone(),
-                        electron.clone(),
-                        mcp.clone(),
-                        host,
-                        cx,
-                    )
-                });
-                *entity_slot.borrow_mut() = Some(entity.clone());
-                Rc::new(crate::session::Bridge(entity)) as Rc<dyn pm_shell::integration::Integration>
-            },
+    if let Err(error) = open_controller_window(parts, Some(pending), None, cx) {
+        push_open_error(
+            &format!("Could not open another editor window: {error:#}"),
             cx,
-        )
-    };
-    match opened {
-        Ok(window) => {
-            let window: AnyWindowHandle = window.into();
-            let entity = entity_slot.borrow().clone();
-            if let Some(entity) = entity {
-                register(&entity, window, cx);
-                entity.update(cx, |controller, cx| controller.initialize(Some(pending), cx));
-            }
-        }
-        Err(error) => {
-            let message = format!("Could not open another editor window: {error}");
-            crate::error_log::shared(cx)
-                .borrow_mut()
-                .push("Open", &message);
-        }
+        );
     }
 }
 
@@ -156,4 +304,466 @@ fn open_in_new_window_now(pending: Pending, cx: &mut App) {
 /// compile-shell window instead.
 pub fn open_in_new_tab(pending: Pending, _leader: u64, cx: &mut App) {
     open_in_new_window(pending, cx);
+}
+
+fn activate_handle(handle: &AnyWindowHandle, token: Option<&str>, cx: &mut App) {
+    let _ = handle.update(cx, |_, window, _| {
+        if token.is_some_and(|token| window.activate_with_token(token)) {
+            return;
+        }
+        window.activate();
+    });
+}
+
+fn controller_matches_file(controller: &Controller, wanted: &str) -> bool {
+    controller
+        .path
+        .as_deref()
+        .is_some_and(|path| crate::linux::project::stable_file_id(path) == wanted)
+        || controller.published.as_ref().is_some_and(|published| {
+            published.session.as_ref().is_some_and(|session| {
+                matches!(
+                    &session.destination,
+                    SessionDestination::File(path)
+                        if crate::linux::project::stable_file_id(path) == wanted
+                )
+            })
+        })
+}
+
+fn route_open_path(path: PathBuf, activation_token: Option<&str>, cx: &mut App) -> Result<(), String> {
+    let path = crate::linux::project::absolute_file_path(&path);
+    let wanted = crate::linux::project::stable_file_id(&path);
+    for (controller, window) in editor_windows(cx) {
+        if controller_matches_file(controller.read(cx), &wanted) {
+            activate_handle(&window, activation_token, cx);
+            return Ok(());
+        }
+    }
+    for (controller, window) in editor_windows(cx) {
+        let idle = {
+            let controller = controller.read(cx);
+            controller.session.is_none()
+                && !controller.opening
+                && !controller.recovery_pending
+                && !controller.close_pending
+        };
+        if idle {
+            let pending = Pending::File(path.clone());
+            controller.update(cx, |controller, cx| controller.apply_pending(pending, cx));
+            activate_handle(&window, activation_token, cx);
+            return Ok(());
+        }
+    }
+    let Some(parts) = current_parts(cx) else {
+        return Err("No editor window is open to receive this project.".into());
+    };
+    let window = open_controller_window(parts, Some(Pending::File(path)), None, cx)
+        .map_err(|error| format!("Could not open the project window: {error:#}"))?;
+    activate_handle(&window, activation_token, cx);
+    Ok(())
+}
+
+pub(crate) fn route_forwarded_now(
+    request: crate::linux::instance::Request,
+    cx: &mut App,
+) -> std::result::Result<(), String> {
+    if crate::lifecycle::quitting(cx) {
+        return Err("Powermove is quitting".into());
+    }
+    match request.path {
+        Some(path) => route_open_path(path, request.activation_token.as_deref(), cx),
+        None => {
+            if let Some((_, window)) = editor_windows(cx).into_iter().next() {
+                activate_handle(&window, request.activation_token.as_deref(), cx);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn ensure_forwarded_live(
+    request: &crate::linux::instance::Request,
+    phase: &str,
+) -> std::result::Result<(), String> {
+    if request.expired() {
+        return Err(format!("The launch request expired {phase}"));
+    }
+    Ok(())
+}
+
+async fn route_forwarded_request(
+    request: crate::linux::instance::Request,
+    kernel: &KernelHandle,
+    profile: &std::path::Path,
+    cx: &mut gpui::AsyncApp,
+) -> std::result::Result<(), String> {
+    ensure_forwarded_live(&request, "before routing")?;
+    if request.path.is_some() && crate::linux::project::attachment_unready(profile) {
+        let retry = crate::linux::project::attachment(kernel, profile);
+        let waiting = cx.background_spawn(async move { retry.wait() });
+        if let Err(error) = waiting.await {
+            return Err(error.to_string());
+        }
+        ensure_forwarded_live(&request, "while waiting for the project library")?;
+    }
+    cx.update(|cx| route_forwarded_now(request, cx))
+}
+
+fn stored_window(controller: &Controller) -> Option<crate::linux::session_store::StoredWindow> {
+    let published = controller.published.as_ref()?;
+    let project = match &published.session.as_ref()?.destination {
+        pm_kernel::session::SessionDestination::File(path) => {
+            crate::linux::session_store::StoredProject::File {
+                path: crate::linux::project::absolute_file_path(path),
+            }
+        }
+        pm_kernel::session::SessionDestination::Library(id) => {
+            crate::linux::session_store::StoredProject::Library { id: id.clone() }
+        }
+    };
+    let geometry = {
+        let host = controller.host.borrow();
+        let frame = if host.is_fullscreen() || host.is_maximized() {
+            host.restore_frame()
+        } else {
+            host.frame()
+        };
+        let (x, y) = host
+            .position()
+            .map_or((None, None), |(x, y)| (Some(x), Some(y)));
+        Some(crate::linux::session_store::StoredWindowGeometry {
+            x,
+            y,
+            width: frame[2],
+            height: frame[3],
+            fullscreen: host.is_fullscreen(),
+            maximized: host.is_maximized(),
+        })
+    };
+    let popout_geometry = crate::linux::session_store::load(&controller.profile)
+        .into_iter()
+        .find(|record| record.project == project)
+        .and_then(|record| record.popout_geometry);
+    Some(crate::linux::session_store::StoredWindow {
+        project,
+        geometry,
+        popout_geometry,
+    })
+}
+
+fn open_window_records(cx: &App) -> Option<Vec<crate::linux::session_store::StoredWindow>> {
+    let controllers: Vec<_> = editor_windows(cx)
+        .into_iter()
+        .map(|(controller, _)| controller)
+        .collect();
+    // A restored project can take longer than the persistence timer. Saving
+    // then would erase its record merely because it has not finished opening.
+    if controllers.iter().any(|controller| {
+        let controller = controller.read(cx);
+        controller.opening
+            || controller.reopening
+            || controller.recovery_pending
+            || controller.opening_name.is_some()
+    }) {
+        return None;
+    }
+    Some(
+        controllers
+            .into_iter()
+            .filter_map(|controller| stored_window(controller.read(cx)))
+            .collect(),
+    )
+}
+
+fn launch_openings(
+    launch: Option<PathBuf>,
+    records: Vec<crate::linux::session_store::StoredWindow>,
+) -> Vec<(Pending, Option<crate::linux::session_store::StoredWindowGeometry>)> {
+    let launch_id = launch.as_deref().map(crate::linux::project::stable_file_id);
+    let mut openings = Vec::new();
+    if let Some(path) = launch {
+        let geometry = records.iter().find_map(|record| match &record.project {
+            crate::linux::session_store::StoredProject::File { path: stored }
+                if launch_id.as_deref()
+                    == Some(crate::linux::project::stable_file_id(stored).as_str()) =>
+            {
+                record.geometry
+            }
+            _ => None,
+        });
+        openings.push((Pending::File(path), geometry));
+    }
+    for record in records {
+        let geometry = record.geometry;
+        let pending = match record.project {
+            crate::linux::session_store::StoredProject::File { path } => {
+                if launch_id.as_deref()
+                    == Some(crate::linux::project::stable_file_id(&path).as_str())
+                {
+                    continue;
+                }
+                Pending::File(path)
+            }
+            crate::linux::session_store::StoredProject::Library { id } => Pending::Library(id),
+        };
+        openings.push((pending, geometry));
+    }
+    openings
+}
+
+fn parse_args(args: &[OsString]) -> Result<(Option<PathBuf>, Option<PathBuf>)> {
+    let mut args = args.iter();
+    let mut profile = None;
+    let mut path = None;
+    while let Some(arg) = args.next() {
+        if arg == "--profile" {
+            profile = Some(PathBuf::from(
+                args.next().context("--profile needs a directory")?,
+            ));
+        } else if arg.as_encoded_bytes().starts_with(b"--") || path.is_some() {
+            bail!("Use powermove-native --help for supported arguments");
+        } else {
+            path = Some(crate::linux::entry::launch_path(arg)?);
+        }
+    }
+    Ok((profile, path))
+}
+
+/// Starts the shipping Linux application on the real session controller.
+/// Argument handling, profile isolation, kernel/MCP startup and the instance
+/// socket remain the Linux platform seam; project windows themselves are the
+/// same controller/shell integration the compile closure proved.
+pub fn run() -> Result<()> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "--engine-job") {
+        return pm_engine_service::jobs::run_child();
+    }
+    if let Some(launch) = crate::linux::mcp_host::parse(&args)? {
+        return crate::linux::mcp_host::run(launch);
+    }
+    if args.first().is_some_and(|arg| arg == "--help") {
+        println!(
+            "Usage: powermove-native [--profile DIRECTORY] [PROJECT.pmv]\n       powermove-native --export PROJECT.pmv OUTPUT.mp4|OUTPUT.png"
+        );
+        return Ok(());
+    }
+    if args.first().is_some_and(|arg| arg == "--export") {
+        ensure!(
+            args.len() == 3,
+            "Usage: powermove-native --export PROJECT.pmv OUTPUT.mp4|OUTPUT.png"
+        );
+        let out = crate::linux::engine::export_file(args[1].as_ref(), PathBuf::from(&args[2]))?;
+        println!("{}", out.display());
+        return Ok(());
+    }
+
+    let (profile, path) = parse_args(&args)?;
+    let profile = crate::linux::project::resolve(profile)?;
+    std::fs::create_dir_all(&profile)?;
+    crate::transcription::install(&profile);
+    let path = path
+        .as_deref()
+        .map(crate::linux::entry::parse_project_argument)
+        .transpose()?;
+    let activation_token = std::env::var("XDG_ACTIVATION_TOKEN")
+        .ok()
+        .filter(|token| !token.is_empty());
+    let primary = match crate::linux::instance::claim_or_forward(
+        &profile,
+        path.as_deref(),
+        activation_token.as_deref(),
+    )? {
+        crate::linux::instance::Claim::Primary(primary) => primary,
+        crate::linux::instance::Claim::Secondary => return Ok(()),
+    };
+    crate::linux::entry::start_backup_maintenance(&profile);
+    let window_records = crate::linux::session_store::load(&profile);
+
+    let fonts = crate::linux::engine::Fonts::start()?;
+    let kernel_startup = crate::bootstrap::start_kernel(&profile, Some(fonts.kernel()), |_| {});
+    let audio = pm_engine_service::linux_audio::Audio::new()?;
+    let controller_audio = audio.clone();
+    let mut host = LinuxEngineHost::transport_with_audio(fonts.render(), audio)?;
+    host.share_activity(crate::linux::render_cache::activity());
+    host.share_render_cache(crate::linux::render_cache::disk());
+    let gpu_engine = Arc::new(host);
+    let engine: Arc<dyn EngineHost> = gpu_engine.clone();
+    let bootstrap = crate::bootstrap::finish(
+        kernel_startup,
+        profile.join("exports"),
+        engine,
+        |_, _| Ok(()),
+        |_| {},
+    )?;
+    bootstrap.tools.automation.lock().unwrap().speech =
+        Some(crate::agent_speech::AgentSpeech::new(
+            bootstrap.mcp_host.kernel.clone(),
+            bootstrap.mcp_host.profile.clone(),
+        ));
+    let actor = bootstrap.actor;
+    let kernel = actor.handle();
+    let keymap = crate::shortcuts::stored(&kernel.state());
+    pm_shell::keymap::set_user(&keymap.bindings);
+    pm_shell::keymap::set_current(pm_shell::keymap::effective(&keymap));
+    let mcp_host = bootstrap.mcp_host;
+    let mcp_tools = bootstrap.tools;
+    let engine = bootstrap.engine;
+    let electron = None;
+
+    let mcp_server = Arc::new(std::sync::Mutex::new(None));
+    {
+        let attachment = crate::linux::project::attachment(&kernel, &profile);
+        let server_out = mcp_server.clone();
+        let tools = mcp_tools.clone();
+        let server_profile = profile.clone();
+        std::thread::Builder::new()
+            .name("powermove-mcp-server".into())
+            .spawn(move || {
+                crate::linux::entry::mcp_server_worker(
+                    attachment,
+                    server_profile,
+                    tools,
+                    server_out,
+                )
+            })
+            .context("Could not start the MCP server worker")?;
+    }
+    pm_shell::input::on_input(pm_engine_service::jobs::note_input);
+    let instance_receive = crate::linux::instance::route_listener(primary.receiver())?;
+    let window_error = Rc::new(RefCell::new(None));
+    let launch = pm_shell::linux::run({
+        let kernel = kernel.clone();
+        let profile = profile.clone();
+        let mcp_host = mcp_host.clone();
+        let error_out = window_error.clone();
+        let window_records = window_records.clone();
+        move |cx: &mut App| {
+            cx.observe_keystrokes(|_, _, _| pm_engine_service::jobs::note_input())
+                .detach();
+            cx.set_gpu_requirements(Box::new(
+                crate::linux::engine::preview_device_requirements(),
+            ));
+            crate::error_log::persist(&profile, cx);
+            crate::notifications::install(cx);
+            {
+                let session_profile = profile.clone();
+                cx.spawn(async move |cx| {
+                    let mut last = Vec::new();
+                    loop {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(500))
+                            .await;
+                        if let Some(records) = cx.update(|cx| open_window_records(cx))
+                            && records != last
+                        {
+                            if let Err(error) =
+                                crate::linux::session_store::save(&session_profile, &records)
+                            {
+                                eprintln!("powermove: could not persist window session: {error:#}");
+                            }
+                            last = records;
+                        }
+                    }
+                })
+                .detach();
+            }
+            cx.default_global::<Entries>().engine = Some(gpu_engine.clone());
+            {
+                let instance_kernel = kernel.clone();
+                let instance_profile = profile.clone();
+                cx.spawn(async move |cx| {
+                    while let Ok((request, ack)) = instance_receive.recv().await {
+                        let kernel = instance_kernel.clone();
+                        let profile = instance_profile.clone();
+                        cx.spawn(async move |cx| {
+                            let result =
+                                route_forwarded_request(request, &kernel, &profile, cx).await;
+                            let _ = ack.send(result);
+                        })
+                        .detach();
+                    }
+                })
+                .detach();
+            }
+            let parts = WindowParts {
+                kernel: kernel.clone(),
+                engine: engine.clone(),
+                gpu: Some(gpu_engine.clone()),
+                profile: profile.clone(),
+                electron: electron.clone(),
+                mcp: mcp_host.clone(),
+                audio: Some(controller_audio.clone()),
+            };
+            let mut openings = launch_openings(path.clone(), window_records.clone()).into_iter();
+            let (opening, geometry) = match openings.next() {
+                Some((opening, geometry)) => (Some(opening), geometry),
+                None => (None, None),
+            };
+            if let Err(problem) = open_controller_window(parts.clone(), opening, geometry, cx) {
+                *error_out.borrow_mut() = Some(problem);
+                cx.quit();
+                return;
+            }
+            for (opening, geometry) in openings {
+                if let Err(error) =
+                    open_controller_window(parts.clone(), Some(opening), geometry, cx)
+                {
+                    push_open_error(
+                        &format!("Could not restore an editor window: {error:#}"),
+                        cx,
+                    );
+                }
+            }
+        }
+    });
+    drop(primary);
+    pollster::block_on(crate::error_log::session_ended(false));
+    actor.shutdown();
+    launch?;
+    if let Some(error) = window_error.borrow_mut().take() {
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_restore_deduplicates_the_launched_file_and_keeps_its_geometry() {
+        let launched = PathBuf::from("/tmp/pm-c27d-launched.pmv");
+        let other = PathBuf::from("/tmp/pm-c27d-other.pmv");
+        let geometry = crate::linux::session_store::StoredWindowGeometry {
+            x: None,
+            y: None,
+            width: 1200.,
+            height: 800.,
+            fullscreen: false,
+            maximized: true,
+        };
+        let openings = launch_openings(
+            Some(launched.clone()),
+            vec![
+                crate::linux::session_store::StoredWindow {
+                    project: crate::linux::session_store::StoredProject::File {
+                        path: launched,
+                    },
+                    geometry: Some(geometry),
+                    popout_geometry: None,
+                },
+                crate::linux::session_store::StoredWindow {
+                    project: crate::linux::session_store::StoredProject::File { path: other },
+                    geometry: None,
+                    popout_geometry: None,
+                },
+            ],
+        );
+        assert_eq!(openings.len(), 2);
+        assert!(matches!(openings[0].0, Pending::File(_)));
+        assert_eq!(openings[0].1, Some(geometry));
+        assert!(matches!(openings[1].0, Pending::File(_)));
+        assert_eq!(openings[1].1, None);
+    }
 }

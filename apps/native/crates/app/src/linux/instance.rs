@@ -179,6 +179,44 @@ fn send_open_within(
     anyhow::bail!("The running Powermove instance rejected the launch: {error}")
 }
 
+pub type Routed = (Request, std::sync::mpsc::Sender<std::result::Result<(), String>>);
+
+/// Accepts launch requests on `listener` and acknowledges each only after the
+/// app's routing worker answers on the returned channel. This is the process
+/// boundary shared by the legacy and controller shells; routing itself stays
+/// in the shell.
+pub fn route_listener(listener: UnixListener) -> Result<async_channel::Receiver<Routed>> {
+    let (send, routed) = async_channel::unbounded();
+    std::thread::Builder::new()
+        .name("powermove-instance".into())
+        .spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                match receive(&mut stream) {
+                    Ok(request) => {
+                        let (ack, wait) = std::sync::mpsc::channel();
+                        if send.send_blocking((request, ack)).is_err() {
+                            break;
+                        }
+                        let accepted = wait
+                            .recv_timeout(std::time::Duration::from_secs(4))
+                            .unwrap_or_else(|_| {
+                                Err("The running Powermove instance timed out".into())
+                            });
+                        let _ = write_ack(&mut stream, accepted);
+                    }
+                    Err(_) => {
+                        let _ = write_ack(
+                            &mut stream,
+                            Err("The launch request was not valid".into()),
+                        );
+                    }
+                }
+            }
+        })
+        .context("Could not start the instance listener")?;
+    Ok(routed)
+}
+
 pub fn write_ack(stream: &mut UnixStream, result: std::result::Result<(), String>) -> Result<()> {
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     match result {

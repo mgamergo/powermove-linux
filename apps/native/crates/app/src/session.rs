@@ -1,6 +1,6 @@
 use crate::seams::file_drop::FileDrops;
 use crate::shader_panel::ShaderPanelController as _;
-use crate::{panels, platform};
+use crate::{panels, platform, platform::PlatformIo};
 use gpui::{prelude::*, *};
 use pm_engine_service::MediaCatalog;
 use pm_engine_service::runtime::{EngineHost, ViewerRuntime};
@@ -74,6 +74,21 @@ impl StudioEligibility {
         }
         self.supported
     }
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+fn initial_skimming(profile: &std::path::Path) -> crate::skimming::Skimming {
+    crate::skimming::load(profile)
+        .map(|(on, audio)| crate::skimming::Skimming {
+            on,
+            audio,
+            at: None,
+        })
+        .unwrap_or_default()
+}
+#[cfg(not(all(target_os = "linux", feature = "linux-compile-shell")))]
+fn initial_skimming(_profile: &std::path::Path) -> crate::skimming::Skimming {
+    Default::default()
 }
 
 #[cfg(test)]
@@ -181,6 +196,24 @@ pub(crate) async fn recovery_answer<A>(
     .await
 }
 
+/// Awaits a kernel answer without letting the kernel thread register or wake
+/// a foreground GPUI task directly. On Linux the blocking wait belongs to a
+/// background task; macOS keeps its established async registration.
+async fn kernel_pending<T: Send + 'static>(
+    executor: gpui::BackgroundExecutor,
+    pending: pm_kernel::Pending<T>,
+) -> Option<T> {
+    #[cfg(target_os = "linux")]
+    {
+        executor.spawn(async move { pending.wait() }).await
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = executor;
+        pending.await
+    }
+}
+
 #[derive(Clone)]
 struct CompositionView {
     time: f64,
@@ -214,6 +247,23 @@ pub struct Controller {
     pub(crate) compile_sheet_host: Rc<RefCell<crate::linux::sheet::LinuxSheetHost>>,
     #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
     pub(crate) compile_alert_host: Rc<RefCell<crate::linux::alert::LinuxAlertHost>>,
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    pub(crate) sequence_sheet: Option<crate::media_sequence::SequenceSheet>,
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    pub(crate) composition_sheet: Option<crate::composition_sheet::CompositionSheet>,
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    pub(crate) precompose_sheet: Option<crate::editing_sheets::PrecomposeSheet>,
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    pub(crate) keyframe_sheet: Option<crate::editing_sheets::KeyframeSheet>,
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    pub(crate) speed_sheet: Option<crate::editing_sheets::SpeedSheet>,
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    pub(crate) expression_sheet: Option<crate::editing_sheets::ExpressionSheet>,
+    pub(crate) interpret_opening: bool,
+    /// Linux playback's process-wide audio mirror. The mixer uses it for
+    /// meters and scoped monitor solo without reaching through engine internals.
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    pub(crate) linux_audio: Option<pm_engine_service::linux_audio::Audio>,
     pub profile: PathBuf,
     /// The original app's profile, when this Mac has one. A file it might hold
     /// opens as a copy while it runs. The native library is never affected.
@@ -715,6 +765,10 @@ impl pm_shell::integration::Integration for Bridge {
             v.surface_command(&cmd.name, &cmd.args, window, cx)
         })
     }
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    fn shortcut_key(&self, event: &KeyDownEvent, cx: &mut App) -> bool {
+        self.0.update(cx, |v, cx| v.capture_compile_shortcut_key(event, cx))
+    }
     fn checked(&self, cx: &App) -> std::collections::BTreeSet<String> {
         self.0.read(cx).checked_commands(cx)
     }
@@ -730,7 +784,7 @@ impl pm_shell::integration::Integration for Bridge {
         self.0.read(cx).recent.clone()
     }
     fn disabled(&self, cx: &App) -> std::collections::BTreeSet<String> {
-        self.0.read(cx).unavailable_commands()
+        self.0.read(cx).unavailable_commands_at(cx)
     }
     fn transition_refusal(&self, cx: &App) -> Option<String> {
         self.0.read(cx).transition_refusal().map(str::to_owned)
@@ -746,6 +800,15 @@ impl pm_shell::integration::Integration for Bridge {
         let height = view.natural_body_height();
         (height > 0.).then(|| height + controller.host.borrow().tokens.metrics.header)
     }
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    fn open_panels(&self, open: &[&str], cx: &mut App) {
+        self.0.update(cx, |v, cx| {
+            v.builtins.timeline_place = None;
+            v.builtins.viewer_place = None;
+            v.sync_parking(open, cx);
+        });
+    }
+
     #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
     fn panel(
         &self,
@@ -778,7 +841,12 @@ impl pm_shell::integration::Integration for Bridge {
             if let Some(slot) = crate::generated_panel::agent_slot(v, id, bounds, window, cx) {
                 return Some(slot);
             }
-            let content = crate::workspaces::panel(v, id, bounds, cx)
+            let content = crate::perf_panel::panel(v, id, cx)
+                .or_else(|| crate::mixer_panel::panel(v, id, bounds, cx))
+                .or_else(|| crate::takes_panel::panel(v, id, bounds, cx))
+                .or_else(|| crate::notes_panel::panel(v, id, bounds, window, cx))
+                .or_else(|| crate::shader_panel::panel(v, id, bounds, window, cx))
+                .or_else(|| crate::workspaces::panel(v, id, bounds, cx))
                 .or_else(|| crate::generated_panel::panel(v, id, bounds, window, cx))
                 .or_else(|| v.builtin_panel(id, bounds, window, cx))?;
             Some(crate::generated_panel::extension_build(
@@ -1242,7 +1310,9 @@ impl pm_shell::integration::Integration for Bridge {
         self.0.update(cx, |v, cx| v.import_dropped(paths, cx));
     }
     #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
-    fn drop_paths(&self, _paths: Vec<PathBuf>, _cx: &mut App) {}
+    fn drop_paths(&self, paths: Vec<PathBuf>, cx: &mut App) {
+        self.0.update(cx, |v, cx| v.import_dropped(paths, cx));
+    }
 }
 /// The size the editor lays a composition out at: its stored size, held to
 /// at least one pixel a side. A file needs only finite numbers to open, so a
@@ -1274,6 +1344,12 @@ impl Controller {
         let mut on = std::collections::BTreeSet::new();
         if v.playback.looping {
             on.insert("toggleLoop".to_owned());
+        }
+        if v.skimming.on {
+            on.insert("toggleSkimming".to_owned());
+        }
+        if v.skimming.audio {
+            on.insert("toggleAudioSkimming".to_owned());
         }
         // The viewer's overlays and the channel it shows.
         for (shown, command) in [
@@ -1341,6 +1417,17 @@ impl Controller {
     }
 
     pub(crate) fn unavailable_commands(&self) -> std::collections::BTreeSet<String> {
+        self.unavailable_commands_with_clipboard(None)
+    }
+
+    pub(crate) fn unavailable_commands_at(&self, cx: &App) -> std::collections::BTreeSet<String> {
+        self.unavailable_commands_with_clipboard(Some(cx))
+    }
+
+    fn unavailable_commands_with_clipboard(
+        &self,
+        cx: Option<&App>,
+    ) -> std::collections::BTreeSet<String> {
         let v = self;
         let mut off = v.disabled.clone();
         if !v.history_allows(true) {
@@ -1353,7 +1440,20 @@ impl Controller {
         }
         // Read at menu time so copies and pasteboard changes in another
         // window are visible without a fresh project publication here.
-        if v.published.is_some() && crate::layer_commands::can_paste_per_frame() {
+        let paste_ready = {
+            #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+            {
+                crate::layer_commands::can_paste_per_frame()
+                    || cx.is_some_and(|cx| self.compile_paste_available(cx))
+                    || crate::compile_clipboard::cached_paste_available()
+            }
+            #[cfg(not(all(target_os = "linux", feature = "linux-compile-shell")))]
+            {
+                let _ = cx;
+                crate::layer_commands::can_paste_per_frame()
+            }
+        };
+        if v.published.is_some() && paste_ready {
             off.remove("pasteLayers");
         }
         if v.transition_refusal().is_some() {
@@ -1763,10 +1863,13 @@ impl Controller {
         profile: PathBuf,
         electron: Option<PathBuf>,
         mcp: Arc<crate::mcp::Host>,
+        #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+        linux_audio: Option<pm_engine_service::linux_audio::Audio>,
         host: Rc<RefCell<Host>>,
         cx: &mut Context<Self>,
     ) -> Self {
         crate::diag::EDITORS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let initial_skimming = initial_skimming(&profile);
         let pro_media = Arc::new(crate::pro_media::ProMedia::new(
             profile.clone(),
             crate::media::objects_dir(&profile),
@@ -1980,6 +2083,21 @@ impl Controller {
             compile_sheet_host,
             #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
             compile_alert_host,
+            #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+            sequence_sheet: None,
+            #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+            composition_sheet: None,
+            #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+            precompose_sheet: None,
+            #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+            keyframe_sheet: None,
+            #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+            speed_sheet: None,
+            #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+            expression_sheet: None,
+            interpret_opening: false,
+            #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+            linux_audio,
             host,
             session: None,
             published: None,
@@ -2052,7 +2170,7 @@ impl Controller {
             rulers: false,
             timeline_shown: None,
             grid: false,
-            skimming: Default::default(),
+            skimming: initial_skimming,
             shuttle: Default::default(),
             playback: Default::default(),
             popout: None,
@@ -2170,36 +2288,14 @@ impl Controller {
             Some(pending) => self.apply_pending(pending, cx),
             None => self.reopen_restored(cx),
         }
+        #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+        self.panels_ready_without_project();
     }
     /// Opens `pending` in this window, which shows no project.
     pub(crate) fn apply_pending(&mut self, pending: crate::entry::Pending, cx: &mut Context<Self>) {
         match pending {
-            #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
-            crate::entry::Pending::File(path) => {
-                let id = stable_id(&path);
-                self.compile_open_in_window(id, SessionSource::File(path), cx)
-            }
-            #[cfg(not(all(target_os = "linux", feature = "linux-compile-shell")))]
             crate::entry::Pending::File(path) => self.open_file(path, cx),
-            #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
-            crate::entry::Pending::ReceivedFile(path, _received) => {
-                let id = stable_id(&path);
-                self.compile_open_in_window(id, SessionSource::File(path), cx)
-            }
-            #[cfg(not(all(target_os = "linux", feature = "linux-compile-shell")))]
             crate::entry::Pending::ReceivedFile(path, _received) => self.open_file(path, cx),
-            #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
-            crate::entry::Pending::Library(project) => {
-                self.compile_open_in_window(
-                    project.clone(),
-                    SessionSource::Library {
-                        profile: self.profile.clone(),
-                        project,
-                    },
-                    cx,
-                );
-            }
-            #[cfg(not(all(target_os = "linux", feature = "linux-compile-shell")))]
             crate::entry::Pending::Library(project) => self.open_named(
                 SessionSource::Library {
                     profile: self.profile.clone(),
@@ -2211,6 +2307,9 @@ impl Controller {
             crate::entry::Pending::Session(session) => {
                 // Gone before this window took it: nothing to show.
                 if self.kernel.published(&session.project).is_some() {
+                    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+                    self.adopt_compile_session(session, cx);
+                    #[cfg(not(all(target_os = "linux", feature = "linux-compile-shell")))]
                     self.adopt(session, pm_kernel::locks::OpenDecision::Writable, false, cx);
                     self.mcp.activate_window(self.window_key);
                 }
@@ -2926,7 +3025,7 @@ impl Controller {
             .kernel
             .call(&session.project, Request::new(Caller::native(), call));
         cx.spawn(async move |this, cx| {
-            let result = pending.await;
+            let result = kernel_pending(cx.background_executor().clone(), pending).await;
             let _ = this.update(cx, |v, cx| {
                 match result {
                     Some(Ok(ack)) => {
@@ -3197,7 +3296,7 @@ impl Controller {
             .filter(|_| assets.len() == 1 && references > 0)
             .and_then(|id| self.asset_names().get(id).cloned());
         let rx = delete_media_alert(name.as_deref(), assets.len(), references)
-            .sheet(&self.host.borrow().window_handle());
+            .sheet(&self.host.borrow().window_handle(), cx);
         let undo_owner = owner.clone();
         cx.spawn(async move |this, cx| {
             let approved = rx.recv().await == Ok(Some(true));
@@ -3531,6 +3630,105 @@ impl Controller {
             ..Default::default()
         }))
     }
+    /// Shows a background question through this platform's alert presenter
+    /// and reduces its portable outcome to the action the product code asks
+    /// for. Linux presents inside the owning GPUI window, so an unfocused
+    /// window cannot steal the front; macOS keeps its sheet attachment rule.
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    fn background_alert_answer<A: Clone + 'static>(
+        &mut self,
+        alert: crate::alert::Alert<A>,
+        cx: &mut Context<Self>,
+    ) -> async_channel::Receiver<Option<A>> {
+        use crate::seams::alert::AlertHost as _;
+        let owner_key = cx.entity_id().as_u64();
+        let owner = crate::seams::window::WindowRef::new(owner_key);
+        let answer = self
+            .compile_alert_host
+            .borrow_mut()
+            .show(&owner, alert, cx)
+            .answer;
+        let (tx, rx) = async_channel::bounded(1);
+        cx.spawn(async move |_, _| {
+            let answer = answer
+                .recv()
+                .await
+                .ok()
+                .flatten()
+                .map(|outcome| outcome.action);
+            let _ = tx.try_send(answer);
+        })
+        .detach();
+        rx
+    }
+
+    #[cfg(target_os = "macos")]
+    fn background_alert_answer<A: Clone + 'static>(
+        &mut self,
+        alert: crate::alert::Alert<A>,
+        cx: &mut Context<Self>,
+    ) -> async_channel::Receiver<Option<A>> {
+        alert.background_sheet(&self.host.borrow().window_handle(), cx)
+    }
+
+    /// Asks for a project file destination. Linux uses the real portal-backed
+    /// `PlatformIo` picker; picker failures are answers the caller can show,
+    /// not cancellation. macOS keeps its established save panel.
+    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+    fn pick_save_path(
+        &mut self,
+        name: &str,
+        folder: &std::path::Path,
+        cx: &mut Context<Self>,
+    ) -> async_channel::Receiver<Result<Option<PathBuf>, String>> {
+        let owner = crate::seams::window::WindowRef::new(self.shell_window_id(cx));
+        let picked = {
+            let mut platform = crate::platform::linux::io(cx);
+            crate::platform::PlatformIo::pick(
+                &mut platform,
+                &owner,
+                crate::platform::PickKind::Project {
+                    save: true,
+                    suggested_name: name.to_owned(),
+                    start: Some(folder.to_path_buf()),
+                },
+            )
+        };
+        let (tx, rx) = async_channel::bounded(1);
+        cx.spawn(async move |_, _| {
+            let answer = match picked.recv().await {
+                Ok(Ok(Some(paths))) => Ok(paths.into_iter().next()),
+                Ok(Ok(None)) => Ok(None),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(_) => Err("The save dialog closed".into()),
+            };
+            let _ = tx.try_send(answer);
+        })
+        .detach();
+        rx
+    }
+
+    #[cfg(target_os = "macos")]
+    fn pick_save_path(
+        &mut self,
+        name: &str,
+        folder: &std::path::Path,
+        cx: &mut Context<Self>,
+    ) -> async_channel::Receiver<Result<Option<PathBuf>, String>> {
+        let picked = platform::paths_named_in(
+            &self.host.borrow().window_handle(),
+            true,
+            name,
+            Some(folder),
+        );
+        let (tx, rx) = async_channel::bounded(1);
+        cx.spawn(async move |_, _| {
+            let _ = tx.try_send(Ok(picked.recv().await.ok().flatten()));
+        })
+        .detach();
+        rx
+    }
+
     pub fn open_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.open(SessionSource::File(path), cx);
     }
@@ -3631,7 +3829,7 @@ impl Controller {
                     )));
                 }
             }
-            kernel.shell(call).await
+            kernel_pending(worker, kernel.shell(call)).await
         };
         let saved = path.as_ref().is_none_or(|p| p.exists());
         self.settle_open(operation, name, path, saved, created, pending, received, cx);
@@ -3730,7 +3928,11 @@ impl Controller {
                     && let Some((ShellReply::Opened { session, .. }, _, _, _)) =
                         reply.borrow_mut().take()
                 {
-                    drop(kernel.shell(ShellCall::Close(session)).await);
+                    drop(kernel_pending(
+                        cx.background_executor().clone(),
+                        kernel.shell(ShellCall::Close(session)),
+                    )
+                    .await);
                 }
             })
             .detach();
@@ -3857,10 +4059,7 @@ impl Controller {
                         if hidden {
                             v.host.borrow().set_attention(true);
                         }
-                        let answer = recovery
-                            .alert
-                            .clone()
-                            .background_sheet(&v.host.borrow().window_handle(), cx);
+                        let answer = v.background_alert_answer(recovery.alert.clone(), cx);
                         (answer, hidden)
                     });
                     // ... and the window in front says so, once.
@@ -3875,20 +4074,24 @@ impl Controller {
                                 cancelled = true;
                                 // Await acknowledgement before releasing the fence:
                                 // no prepared file lock can outlive this open.
-                                let _ = kernel
-                                    .shell(ShellCall::CancelRecovery {
+                                let _ = kernel_pending(
+                                    cx.background_executor().clone(),
+                                    kernel.shell(ShellCall::CancelRecovery {
                                         ticket: ticket.clone(),
-                                    })
-                                    .await;
+                                    }),
+                                )
+                                .await;
                                 None
                             }
                         },
                         Err(_) => {
-                            let _ = kernel
-                                .shell(ShellCall::CancelRecovery {
+                            let _ = kernel_pending(
+                                cx.background_executor().clone(),
+                                kernel.shell(ShellCall::CancelRecovery {
                                     ticket: ticket.clone(),
-                                })
-                                .await;
+                                }),
+                            )
+                            .await;
                             None
                         }
                     };
@@ -3906,9 +4109,13 @@ impl Controller {
                                 ..
                             }
                         );
-                        result = kernel.shell(call).await;
+                        result = kernel_pending(cx.background_executor().clone(), kernel.shell(call)).await;
                     } else if !cancelled {
-                        let _ = kernel.shell(ShellCall::CancelRecovery { ticket }).await;
+                        let _ = kernel_pending(
+                            cx.background_executor().clone(),
+                            kernel.shell(ShellCall::CancelRecovery { ticket }),
+                        )
+                        .await;
                     }
                     if discarded_recovery
                         && let Some(Ok(ShellReply::Opened { session, .. })) = &result
@@ -3984,6 +4191,8 @@ impl Controller {
                     v.after_open.fail();
                     v.end_ghost(cx);
                     v.reset_extensions();
+                    #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+                    v.panels_ready_without_project();
                     v.message = "Opening cancelled. Recovery data is kept.".into();
                     cx.notify();
                     return;
@@ -4005,6 +4214,8 @@ impl Controller {
                         v.end_ghost(cx);
                         // The extensions started for it with the open go too.
                         v.reset_extensions();
+                        #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+                        v.panels_ready_without_project();
                     }
                 }
                 match result {
@@ -4111,7 +4322,9 @@ impl Controller {
         };
         let asked = self.kernel.shell(ShellCall::CopiesOf(session.clone()));
         cx.spawn(async move |this, cx| {
-            let Some(Ok(ShellReply::Copies(rows))) = asked.await else {
+            let Some(Ok(ShellReply::Copies(rows))) =
+                kernel_pending(cx.background_executor().clone(), asked).await
+            else {
                 return;
             };
             let field = |row: &pm_model::Value, key: &str| {
@@ -4144,8 +4357,7 @@ impl Controller {
                         ),
                     );
                     return Some(
-                        earlier_copy_alert(&file, &names)
-                            .background_sheet(&v.host.borrow().window_handle(), cx),
+                        v.background_alert_answer(earlier_copy_alert(&file, &names), cx),
                     );
                 }
                 v.errors.borrow_mut().push(
@@ -4156,8 +4368,7 @@ impl Controller {
                     ),
                 );
                 Some(
-                    stranded_copies_alert(&file, &names)
-                        .background_sheet(&v.host.borrow().window_handle(), cx),
+                    v.background_alert_answer(stranded_copies_alert(&file, &names), cx),
                 )
             }) else {
                 return;
@@ -4203,7 +4414,9 @@ impl Controller {
         };
         let asked = self.kernel.shell(ShellCall::KeptBeside(session.clone()));
         cx.spawn(async move |this, cx| {
-            let Some(Ok(ShellReply::Kept(rows))) = asked.await else {
+            let Some(Ok(ShellReply::Kept(rows))) =
+                kernel_pending(cx.background_executor().clone(), asked).await
+            else {
                 return;
             };
             let rows: Vec<(String, Option<PathBuf>)> = rows
@@ -4238,7 +4451,7 @@ impl Controller {
                     .find_map(|(why, path)| path.clone().filter(|_| why != "trashed"))
                     .or(v.path.clone());
                 Some((
-                    alert.background_sheet(&v.host.borrow().window_handle(), cx),
+                    v.background_alert_answer(alert, cx),
                     reveal,
                     told,
                 ))
@@ -4357,7 +4570,7 @@ impl Controller {
             .to_owned();
         self.message = format!("“{name}” stopped after an internal error. Reopen it to recover.");
         let session = self.session.clone();
-        let rx = stopped(&name).background_sheet(&self.host.borrow().window_handle(), cx);
+        let rx = self.background_alert_answer(stopped(&name), cx);
         cx.spawn(async move |this, cx| {
             if rx.recv().await.ok().flatten() == Some(Action::Reopen) {
                 let _ = this.update(cx, |v, cx| {
@@ -4437,7 +4650,7 @@ impl Controller {
         let asked = self.kernel.shell(ShellCall::Leftovers(file.clone()));
         let (name, error) = (name.to_owned(), error.clone());
         cx.spawn(async move |this, cx| {
-            let rows = match asked.await {
+            let rows = match kernel_pending(cx.background_executor().clone(), asked).await {
                 Some(Ok(ShellReply::Leftovers(rows))) => rows,
                 _ => Vec::new(),
             };
@@ -4489,7 +4702,7 @@ impl Controller {
                         &format!("{} {} ({error})", alert.message, alert.informative),
                     );
                     v.message = String::new();
-                    let answer = alert.background_sheet(&v.host.borrow().window_handle(), cx);
+                    let answer = v.background_alert_answer(alert, cx);
                     cx.spawn(async move |_, _| {
                         if answer.recv().await.ok().flatten()
                             == Some(crate::surfaces::documents::Action::ShowInFinder)
@@ -4531,7 +4744,7 @@ impl Controller {
                     "Project",
                     &format!("{} {}", alert.message, alert.informative),
                 );
-                alert.background_sheet(&v.host.borrow().window_handle(), cx)
+                v.background_alert_answer(alert, cx)
             }) else {
                 return;
             };
@@ -4596,7 +4809,7 @@ impl Controller {
         };
         self.errors.borrow_mut().push("Project", &logged);
         self.message = String::new();
-        let rx = alert.background_sheet(&self.host.borrow().window_handle(), cx);
+        let rx = self.background_alert_answer(alert, cx);
         cx.spawn(async move |_, _| {
             if rx.recv().await.ok().flatten() == Some(Action::ShowInFinder)
                 && let Some(path) = path
@@ -4646,6 +4859,8 @@ impl Controller {
         history_rejected: bool,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+        self.retire_project_builtins(cx);
         if let Some(g) = self.builtins.gizmos.clone() {
             // It draws, which reads the controller: after this update.
             cx.defer(move |cx| g.update(cx, |g, cx| g.studio_fly_end(false, cx)));
@@ -4894,7 +5109,9 @@ impl Controller {
     pub fn load_recent(&mut self, cx: &mut Context<Self>) {
         let pending = self.kernel.shell(ShellCall::Recent);
         cx.spawn(async move |this, cx| {
-            if let Some(Ok(ShellReply::Recent(rows))) = pending.await {
+            if let Some(Ok(ShellReply::Recent(rows))) =
+                kernel_pending(cx.background_executor().clone(), pending).await
+            {
                 let _ = this.update(cx, |v, cx| {
                     v.recent = rows
                         .iter()
@@ -4982,19 +5199,27 @@ impl Controller {
                     Some(path) => kernel.prepare_save_replacing(session, path),
                     None => kernel.prepare_save(session, None),
                 };
-                match prepared.await {
+                match kernel_pending(cx.background_executor().clone(), prepared).await {
                     Some(Ok(save)) => {
                         let completion = cx
                             .background_executor()
                             .spawn(async move { save.run() })
                             .await;
-                        kernel.finish_save(completion).await
+                        kernel_pending(
+                            cx.background_executor().clone(),
+                            kernel.finish_save(completion),
+                        )
+                        .await
                     }
                     Some(Err(e)) => Some(Err(e)),
                     None => None,
                 }
             } else {
-                kernel.shell(ShellCall::Save(session)).await
+                kernel_pending(
+                    cx.background_executor().clone(),
+                    kernel.shell(ShellCall::Save(session)),
+                )
+                .await
             };
             if matches!(&result, Some(Ok(ShellReply::Saved { recovery_copy: None, .. })))
                 && let Some(path) = remembered_path {
@@ -5102,7 +5327,7 @@ impl Controller {
         self.message = format!("“{name}” was saved. Another version of its file was kept.");
         let asked = self.kernel.shell(ShellCall::KeptBeside(session.clone()));
         cx.spawn(async move |this, cx| {
-            let arrived = match asked.await {
+            let arrived = match kernel_pending(cx.background_executor().clone(), asked).await {
                 Some(Ok(ShellReply::Kept(rows))) => rows.iter().any(|row| {
                     let text = |key: &str| row.get(key).and_then(pm_model::Value::as_str);
                     text("why") == Some("arrived")
@@ -5133,8 +5358,8 @@ impl Controller {
                 kept.display()
             ),
         );
-        let answer = other_version_kept(&name, &file, &file_name(&kept))
-            .background_sheet(&self.host.borrow().window_handle(), cx);
+        let answer =
+            self.background_alert_answer(other_version_kept(&name, &file, &file_name(&kept)), cx);
         cx.spawn(async move |this, cx| {
             // Shown and answered: only then was the notice about this file
             // seen, by the session it was about.
@@ -5178,7 +5403,7 @@ impl Controller {
             None => (save_failed(&name, failure, path.is_some()), path),
         };
         let kept = pm_kernel::project_io::kept_beside(detail);
-        let answer = alert.background_sheet(&self.host.borrow().window_handle(), cx);
+        let answer = self.background_alert_answer(alert, cx);
         let session = self.session.clone();
         cx.spawn(async move |this, cx| {
             let answered = answer.recv().await.ok().flatten();
@@ -5244,8 +5469,8 @@ impl Controller {
                     return;
                 }
                 let session = self.session.clone();
-                let answer = not_protected(&name, WriteFailure::of(&message))
-                    .background_sheet(&self.host.borrow().window_handle(), cx);
+                let answer =
+                    self.background_alert_answer(not_protected(&name, WriteFailure::of(&message)), cx);
                 cx.spawn(async move |this, cx| {
                     if answer.recv().await.ok().flatten() == Some(Action::Save) {
                         let _ = this.update(cx, |v, cx| {
@@ -5321,14 +5546,7 @@ impl Controller {
                 })
                 .await;
             let rx = this
-                .update(cx, |v, _| {
-                    platform::paths_named_in(
-                        &v.host.borrow().window_handle(),
-                        true,
-                        &name,
-                        Some(&folder),
-                    )
-                })
+                .update(cx, |v, cx| v.pick_save_path(&name, &folder, cx))
                 .ok();
             let Some(rx) = rx else {
                 let _ = this.update(cx, |v, cx| {
@@ -5340,7 +5558,11 @@ impl Controller {
                 });
                 return;
             };
-            let path = rx.recv().await.ok().flatten();
+            let (path, error) = match rx.recv().await {
+                Ok(Ok(path)) => (path, None),
+                Ok(Err(error)) => (None, Some(error)),
+                Err(_) => (None, Some("The save dialog closed".into())),
+            };
             let _ = this.update(cx, |v, cx| {
                 v.save_pending = false;
                 v.choosing_save_path = false;
@@ -5351,7 +5573,13 @@ impl Controller {
                     }
                     return;
                 }
-                if let Some(path) = path {
+                if let Some(error) = error {
+                    v.message = error;
+                    cx.notify();
+                    if v.close_after_save.take().is_some() {
+                        v.cancel_close(cx);
+                    }
+                } else if let Some(path) = path {
                     v.save(Some(path), cx);
                 } else if v.close_after_save.take().is_some() {
                     v.cancel_close(cx);
@@ -6034,6 +6262,43 @@ impl Controller {
             // tab it came forward over; open behind another tab, it comes
             // forward. Its rows have saved as they changed (as its × closes).
             // ⌘, with Settings in front closes it.
+            name if name.strip_prefix("agentClientAdd.").is_some() => {
+                let id = name.strip_prefix("agentClientAdd.").unwrap_or_default().to_owned();
+                self.compile_agent_client_request(id, true, window, cx);
+                return true;
+            }
+            name if name.strip_prefix("agentClientRemove.").is_some() => {
+                let id = name.strip_prefix("agentClientRemove.").unwrap_or_default().to_owned();
+                self.compile_agent_client_request(id, false, window, cx);
+                return true;
+            }
+            "agentClientsCopy" => {
+                self.compile_copy_agent_client_setup(cx);
+                return true;
+            }
+            "copyText" => {
+                if let Some(text) = cmd.args.first().and_then(|value| value.as_str()) {
+                    crate::platform::linux::io(cx).write_clipboard_text(text);
+                }
+            }
+            "providerKey.openai" | "providerKey.anthropic" => {
+                let kind = if cmd.name == "providerKey.openai" {
+                    crate::compile_key_prompt::Kind::OpenAi
+                } else {
+                    crate::compile_key_prompt::Kind::Anthropic
+                };
+                let accounts = self
+                    .builtins
+                    .runtime
+                    .as_ref()
+                    .and_then(|runtime| runtime.agent_accounts());
+                if let Some(accounts) = accounts {
+                    crate::compile_key_prompt::open(kind, accounts, window, cx);
+                } else {
+                    self.message = "Agent accounts are unavailable.".into();
+                    cx.notify();
+                }
+            }
             "settings" if self.settings_in_front(cx) => self.close_settings(cx),
             "settings" => self.show_builtin(&cmd.name, window, cx),
             "agent.launcher.open" => self.open_agent_from_launcher(window, cx),
@@ -6805,84 +7070,25 @@ impl Controller {
     /// whose inputs come from its first publication.
     #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
     fn adopt_compile_session(&mut self, session: SessionHandle, cx: &mut Context<Self>) {
-        self.retire_project_builtins(cx);
-        self.session = Some(session);
-        self.home = false;
-        self.home_visible = false;
-        self.host.borrow().set_home(false);
-        self.media_refresh.reset();
-        self.media = MediaCatalog::default();
-        self.media_base = MediaCatalog::default();
-        self.media_resolved = false;
-        self.refresh_compile_publication();
-        self.bind_composition();
-        self.apply_viewer_options();
-        self.mcp.bind_window(self.window_key, self.session.clone());
-        self.refresh_media(cx);
+        self.adopt(session, pm_kernel::locks::OpenDecision::Writable, false, cx);
     }
 
-    /// Opens a project in the compile shell without registering a GPUI waker
-    /// in the kernel thread. The kernel wait blocks a background task; only
-    /// the reply handoff returns to the window scheduler.
+    /// Opens a project in this window through the product open path: recovery
+    /// questions, copy notices, save replacement semantics and operation
+    /// fencing are the same ones the desktop controller owns.
     #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
     pub(crate) fn compile_open_in_window(
         &mut self,
-        id: String,
+        _id: String,
         source: SessionSource,
         cx: &mut Context<Self>,
     ) {
-        if self.opening {
-            self.message = "Finish opening this project first".into();
-            cx.notify();
-            return;
-        }
-        self.opening = true;
-        self.message = "Opening project…".into();
-        let kernel = self.kernel.clone();
-        let electron_profile = self.electron.clone();
-        let opening = cx.background_executor().spawn(async move {
-            kernel
-                .shell(ShellCall::PrepareOpen {
-                    id,
-                    source,
-                    electron_profile,
-                })
-                .wait()
-        });
-        cx.spawn(async move |this, cx| {
-            let result = opening.await;
-            let _ = this.update(cx, |controller, cx| {
-                controller.opening = false;
-                match result {
-                    Some(Ok(ShellReply::Opened { session, .. })) => {
-                        controller.adopt_compile_session(session, cx);
-                        controller.message = "Opened".into();
-                    }
-                    Some(Ok(ShellReply::RecoveryRequired { ticket, .. })) => {
-                        let kernel = controller.kernel.clone();
-                        cx.background_executor()
-                            .spawn(async move {
-                                drop(kernel.shell(ShellCall::CancelRecovery { ticket }).wait());
-                            })
-                            .detach();
-                        controller.message = "recovery requires a product shell decision".into();
-                    }
-                    Some(Ok(other)) => {
-                        controller.message = format!("unexpected open reply: {other:?}");
-                    }
-                    Some(Err(error)) => controller.message = error.to_string(),
-                    None => controller.message = "kernel stopped".into(),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+        self.open_named(source, None, cx);
     }
 
     /// Adopts a project the project-library worker has already prepared. Home
-    /// never re-prepares it here; the reply is either bound to this empty
-    /// window or explicitly abandoned so no kernel session or file lock leaks.
+    /// never re-prepares it here; the product adoption path owns replacement,
+    /// recovery questions, operation fencing and lock cleanup.
     #[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
     pub(crate) fn adopt_compile_prepared(
         &mut self,
@@ -6892,55 +7098,23 @@ impl Controller {
         let crate::linux::home::PreparedOpen {
             reply,
             name,
-            file: _,
+            file,
             new_window,
             created,
         } = open;
-        let replace_elsewhere = new_window || self.session.is_some() || self.opening;
-        if replace_elsewhere {
-            let kernel = self.kernel.clone();
-            let profile = self.profile.clone();
-            cx.background_executor()
-                .spawn(async move {
-                    if let ShellReply::Opened { session, .. } = reply {
-                        let project = session.project.clone();
-                        drop(kernel.shell(ShellCall::Close(session)).wait());
-                        if created {
-                            crate::poster::forget_all(&profile, &project);
-                            drop(kernel.shell(ShellCall::Trash(project)).wait());
-                        }
-                    } else if let ShellReply::RecoveryRequired { ticket, .. } = reply {
-                        drop(kernel.shell(ShellCall::CancelRecovery { ticket }).wait());
-                    }
-                })
-                .detach();
-            self.message = if new_window {
-                "Opening another editor window is outside the Linux compile closure".into()
-            } else {
-                "Finish the project in this window before opening another".into()
-            };
-            cx.notify();
+        if new_window {
+            crate::entry::open_in_new_window(
+                crate::entry::Pending::Adopt {
+                    reply: Box::new(reply),
+                    name,
+                    file,
+                    created,
+                },
+                cx,
+            );
             return;
         }
-        match reply {
-            ShellReply::Opened { session, .. } => {
-                self.adopt_compile_session(session, cx);
-                self.message = format!("Opened “{name}”");
-            }
-            ShellReply::RecoveryRequired { ticket, .. } => {
-                let kernel = self.kernel.clone();
-                cx.background_executor()
-                    .spawn(async move {
-                        drop(kernel.shell(ShellCall::CancelRecovery { ticket }).wait());
-                    })
-                    .detach();
-                self.message = "recovery requires a product shell decision".into();
-            }
-            other => {
-                self.message = format!("unexpected open reply: {other:?}");
-            }
-        }
-        cx.notify();
+        self.adopt_reply(reply, name, file, created, cx);
     }
 
     /// Opens a kernel session through the controller path used by the compile
@@ -7570,6 +7744,9 @@ impl Controller {
         if matches!(name, "home" | "projects" | "leaveHome") && self.pages.shown.is_some() {
             self.leave_page(cx);
         }
+        if self.compile_panel_menu_command(name, cx) {
+            return true;
+        }
         if name == "v4.platform" {
             self.builtin_platform(window, cx);
             return true;
@@ -7650,7 +7827,8 @@ impl Controller {
                 });
                 return true;
             }
-            Some(Route::Copy { .. }) | Some(Route::Paste) => return false,
+            Some(Route::Copy { cut }) => return self.compile_copy_selection(cut, cx),
+            Some(Route::Paste) => return self.compile_paste_clipboard(cx),
             None => {}
         }
         if let Some(project) = name.strip_prefix("openRecentProject:") {
@@ -7746,18 +7924,53 @@ impl Controller {
                 }
                 return true;
             }
+            "newComposition" => {
+                self.composition_sheet(false, None, cx);
+                return true;
+            }
+            "compositionSettings" => {
+                self.composition_sheet(true, None, cx);
+                return true;
+            }
+            "text.editSelected" => {
+                let Some(gizmos) = self.builtins.gizmos.clone() else {
+                    return false;
+                };
+                return crate::gizmo::text::edit_selected_text_after(gizmos, window, cx);
+            }
+            "precompose" => {
+                self.precompose_sheet(cx);
+                return true;
+            }
+            "keyframeValue" => {
+                self.keyframe_sheet(crate::dialogs::keyframe_sheet_model::Kind::Value, cx);
+                return true;
+            }
+            "keyframeVelocity" => {
+                self.keyframe_sheet(crate::dialogs::keyframe_sheet_model::Kind::Velocity, cx);
+                return true;
+            }
+            "scaleKeyframes" => {
+                self.keyframe_sheet(crate::dialogs::keyframe_sheet_model::Kind::Scale, cx);
+                return true;
+            }
+            "speedDuration" => {
+                self.speed_sheet(cx);
+                return true;
+            }
+            "properties.expression" => {
+                let Some(input) = args.first() else {
+                    return false;
+                };
+                self.expression_sheet(input, cx);
+                return true;
+            }
             "open" => {
                 return self.compile_pick_project(cx);
             }
             "save" => {
-                return match self.compile_save() {
-                    Ok(()) => true,
-                    Err(error) => {
-                        self.message = error;
-                        cx.notify();
-                        false
-                    }
-                };
+                self.save(None, cx);
+                return true;
             }
             "import" => {
                 return self.compile_pick_media(cx);
@@ -7766,8 +7979,138 @@ impl Controller {
                 self.show_builtin("export", window, cx);
                 return true;
             }
+            "settings" if self.settings_sheet_open() => {
+                self.close_settings_sheet(cx);
+                return true;
+            }
+            "settings" => {
+                self.open_settings_sheet(window, cx);
+                return true;
+            }
+            "accountSettings" => {
+                self.builtins.settings_page = Some("account".into());
+                self.open_settings_sheet(window, cx);
+                return true;
+            }
+            "keyboardShortcuts" => {
+                self.builtins.settings_page = Some("shortcuts".into());
+                self.open_settings_sheet(window, cx);
+                return true;
+            }
+            "projectSettings" => {
+                if self.published.is_none() {
+                    return false;
+                }
+                self.builtins.settings_page = Some("project".into());
+                self.open_settings_sheet(window, cx);
+                return true;
+            }
+            "shortcuts" => {
+                let action = args.first().cloned().unwrap_or_default();
+                self.compile_shortcuts_action(&action, cx);
+                return true;
+            }
+            "agent" => {
+                if self.builtins.open.contains("agent") {
+                    self.host.borrow().send_command("panel:close:agent", vec![]);
+                } else {
+                    self.host.borrow().send_command("panel:show:agent", vec![]);
+                }
+                return true;
+            }
+            "agent.launcher.open" => {
+                self.open_agent_from_launcher(window, cx);
+                return true;
+            }
+            "agent.launcher.task" => {
+                if let Some(id) = args.first().and_then(|value| value.as_str()) {
+                    self.switch_agent_task(id.to_owned(), window, cx);
+                }
+                return true;
+            }
+            "agent.stop" => {
+                let Some(session) = &self.session else {
+                    return false;
+                };
+                self.mcp.resume_project(&session.project);
+                let Some(runtime) = self.builtins.runtime.clone() else {
+                    return false;
+                };
+                let Some(thread) = runtime.agent_current_thread() else {
+                    return false;
+                };
+                if !runtime.agent_status().0 {
+                    return false;
+                }
+                cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            runtime.agent_thread_control(
+                                "thread_cancel",
+                                &serde_json::json!({"threadId":thread,"callerAccess":"project"}),
+                            )
+                        })
+                        .await;
+                    let _ = this.update(cx, |controller, cx| {
+                        controller.message = match result {
+                            Ok(_) => "Agent stopped".into(),
+                            Err(error) => error,
+                        };
+                        cx.notify();
+                    });
+                })
+                .detach();
+                return true;
+            }
+            "agent.pause" => {
+                let Some(session) = &self.session else {
+                    return false;
+                };
+                let Some(runtime) = self.builtins.runtime.as_ref() else {
+                    return false;
+                };
+                if !runtime.agent_status().0 {
+                    return false;
+                }
+                let paused = self.mcp.toggle_pause(&session.project);
+                self.message = if paused {
+                    "Agent paused".into()
+                } else {
+                    "Agent resumed".into()
+                };
+                cx.notify();
+                return true;
+            }
+            "agent.undoTurn" | "agent.steer" => {
+                self.message = if name == "agent.undoTurn" {
+                    "Agent turn undo is unavailable in the Linux workspace.".into()
+                } else {
+                    "Agent steering is unavailable in the Linux workspace.".into()
+                };
+                cx.notify();
+                return true;
+            }
+            "copyText" => {
+                if let Some(text) = args.first().and_then(|value| value.as_str()) {
+                    crate::platform::linux::io(cx).write_clipboard_text(text);
+                }
+                return true;
+            }
+            "toggleSkimming" => {
+                self.toggle_skimming(cx);
+                return true;
+            }
+            "toggleAudioSkimming" => {
+                self.toggle_audio_skimming(cx);
+                return true;
+            }
             "renderPending" => {
                 self.render_pending(cx);
+                return true;
+            }
+            "errorLog" => {
+                crate::error_log::open(self.errors.clone(), cx);
                 return true;
             }
             "backgroundTasks" => {
@@ -7848,6 +8191,25 @@ impl Controller {
                 return self.compile_kernel_call(Call::History(HistoryCall::Redo), cx);
             }
             _ => {}
+        }
+        if matches!(name, "providerKey.openai" | "providerKey.anthropic") {
+            let kind = if name == "providerKey.openai" {
+                crate::compile_key_prompt::Kind::OpenAi
+            } else {
+                crate::compile_key_prompt::Kind::Anthropic
+            };
+            let accounts = self
+                .builtins
+                .runtime
+                .as_ref()
+                .and_then(|runtime| runtime.agent_accounts());
+            if let Some(accounts) = accounts {
+                crate::compile_key_prompt::open(kind, accounts, window, cx);
+            } else {
+                self.message = "Agent accounts are unavailable.".into();
+                cx.notify();
+            }
+            return true;
         }
         use crate::command_matrix::PlaybackRoute;
         match crate::command_matrix::playback(name, args, self.running()) {

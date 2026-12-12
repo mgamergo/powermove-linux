@@ -26,7 +26,7 @@ fn backup_maintenance(profile: &std::path::Path) {
     }
 }
 
-fn start_backup_maintenance(profile: &std::path::Path) {
+pub(crate) fn start_backup_maintenance(profile: &std::path::Path) {
     let profile = profile.to_owned();
     if let Err(error) = std::thread::Builder::new()
         .name("powermove-backup-maintenance".into())
@@ -36,7 +36,7 @@ fn start_backup_maintenance(profile: &std::path::Path) {
     }
 }
 
-fn launch_path(arg: &OsStr) -> Result<PathBuf> {
+pub(crate) fn launch_path(arg: &OsStr) -> Result<PathBuf> {
     let Some(text) = arg.to_str() else {
         return Ok(PathBuf::from(arg));
     };
@@ -63,7 +63,7 @@ fn permanent_mcp_directory_error(error: &pm_mcp::Error) -> bool {
             .any(|errno| error.message.ends_with(&format!("(os error {errno})")))
 }
 
-fn mcp_server_worker(
+pub(crate) fn mcp_server_worker(
     attachment: project::Attachment,
     profile: std::path::PathBuf,
     tools: crate::mcp::Tools,
@@ -200,39 +200,11 @@ pub fn run() -> Result<()> {
     let audio = audio::Audio::new()?;
     let mut instance_receive = None;
     if shared_workspace {
-        let (instance_send, receive) = async_channel::unbounded();
         let listener = primary
             .as_ref()
             .expect("shared workspace has a primary instance")
             .receiver();
-        std::thread::Builder::new()
-            .name("powermove-instance".into())
-            .spawn(move || {
-                while let Ok((mut stream, _)) = listener.accept() {
-                    match instance::receive(&mut stream) {
-                        Ok(request) => {
-                            let (ack, wait) = std::sync::mpsc::channel();
-                            if instance_send.send_blocking((request, ack)).is_err() {
-                                break;
-                            }
-                            let accepted = wait
-                                .recv_timeout(std::time::Duration::from_secs(4))
-                                .unwrap_or_else(|_| {
-                                    Err("The running Powermove instance timed out".into())
-                                });
-                            let _ = instance::write_ack(&mut stream, accepted);
-                        }
-                        Err(_) => {
-                            let _ = instance::write_ack(
-                                &mut stream,
-                                Err("The launch request was not valid".into()),
-                            );
-                        }
-                    }
-                }
-            })
-            .context("Could not start the instance listener")?;
-        instance_receive = Some(receive);
+        instance_receive = Some(instance::route_listener(listener)?);
     }
     let window_error = std::rc::Rc::new(std::cell::RefCell::new(None));
     let launch = pm_shell::linux::run({
@@ -369,7 +341,7 @@ fn route_forwarded(
     route(request)
 }
 
-fn parse_project_argument(path: &std::path::Path) -> Result<PathBuf> {
+pub(crate) fn parse_project_argument(path: &std::path::Path) -> Result<PathBuf> {
     let text = path.to_string_lossy();
     let path = if text.starts_with("file://") {
         let url = url::Url::parse(&text).context("The file URI is not valid")?;

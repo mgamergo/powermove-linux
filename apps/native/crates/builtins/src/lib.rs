@@ -1682,7 +1682,7 @@ impl Builtins {
     }
     /// Ticket is awaited off the UI handler. First publication is delivered only
     /// after Rust accepts the complete atomic surface commit.
-    pub fn mount(&mut self, panel: &str) -> Result<Ticket<Evaluation>> {
+    pub fn mount(&self, panel: &str) -> Result<Ticket<Evaluation>> {
         self.mount_builtin(panel)
     }
 

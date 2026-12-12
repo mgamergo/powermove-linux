@@ -1,16 +1,37 @@
 //! File ▸ Import Image Sequence… and numbered stills picked or dropped as
 //! media: today's `chooseSequence` sheet, then an import that reads the
 //! frames into one clip on the import worker (`pm_builtins::media_import`).
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "linux-compile-shell")
+))]
 use crate::seams::file_drop::FileDrops;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+use crate::platform::PlatformIo;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+use crate::seams::file_drop::lease_as_media;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+use crate::seams::modal::ModalHost;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+use crate::seams::sheet::{
+    EditPolicy, SheetBlueprint, SheetButtonSpec, SheetEvent, SheetHost, SheetId, SheetNumberRow,
+    SheetRowNote, SheetRowSpec,
+};
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+use crate::session::Controller;
 #[cfg(target_os = "macos")]
 use crate::{platform, session::Controller, sheets::OpenSheet};
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "linux", feature = "linux-compile-shell")
+))]
 use gpui::Context;
 use pm_builtins::media_import::{ImportRequest, SequenceImport, order_sequence};
 use std::path::PathBuf;
 #[cfg(target_os = "macos")]
 use std::rc::Rc;
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+use std::sync::Arc;
 
 /// The picker's filter: `IMAGE_SEQUENCE_ACCEPT`, and the film scan and
 /// design formats renders come in.
@@ -241,6 +262,83 @@ pub(crate) fn rate_text(fps: f64) -> String {
     text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn sequence_blueprint(choice: &Choice, fps: &str) -> SheetBlueprint {
+    let warning = choice
+        .warning()
+        .map(|(title, text)| format!("{title}\n{text}"));
+    let mut rows = vec![
+        SheetRowSpec::Heading(crate::seams::sheet::SheetHeadingRow {
+            title: format!("{}\n{}", choice.count(), choice.files()),
+        }),
+        SheetRowSpec::Number(SheetNumberRow {
+            id: "fps".into(),
+            label: "Frame rate".into(),
+            value: fps.into(),
+            unit: "fps".into(),
+            enabled: true,
+            edit: EditPolicy::CONTINUOUS,
+            note: Some(SheetRowNote {
+                text: choice.duration(fps),
+                reserve: Some("000.000 s".into()),
+                kind: crate::seams::sheet::SheetNoteKind::Muted,
+            }),
+        }),
+    ];
+    if warning.is_some() {
+        rows.push(SheetRowSpec::Button(SheetButtonSpec::action(
+            "reimport",
+            "Reimport…",
+            false,
+            false,
+        )));
+    }
+    if !choice.required {
+        rows.push(SheetRowSpec::Button(SheetButtonSpec::action(
+            "individual",
+            "Individual Images",
+            false,
+            false,
+        )));
+    }
+    rows.push(SheetRowSpec::Button(SheetButtonSpec::action(
+        "cancel", "Cancel", false, true,
+    )));
+    rows.push(SheetRowSpec::Button(SheetButtonSpec::action(
+        "import", "Import", true, false,
+    )));
+    let footer = if choice.required {
+        vec!["cancel".into(), "import".into()]
+    } else {
+        vec!["individual".into(), "cancel".into(), "import".into()]
+    };
+    SheetBlueprint {
+        title: TITLE.into(),
+        line: Some(INTRO.into()),
+        warning,
+        wide: false,
+        rows,
+        footer,
+        footer_leading: choice.warning().is_some().then(|| "reimport".into()),
+        sheet_keys: true,
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn composition_fps(published: Option<&Arc<pm_kernel::Published>>) -> f64 {
+    published
+        .and_then(|p| {
+            let root = p.snapshot.root()?;
+            let open = p.snapshot.open_comp();
+            let comp = pm_kernel::model::comp_node(root, open.as_deref()).unwrap_or(root);
+            comp.get("fps")
+                .or_else(|| root.get("fps"))
+                .and_then(|n| n.to_value().as_f64())
+        })
+        .and_then(|fps| Choice::fps(&fps.to_string()))
+        .unwrap_or(30.)
+}
+
 #[cfg(target_os = "macos")]
 impl Controller {
     /// File ▸ Import Image Sequence…: choose the frames, then the sheet.
@@ -362,6 +460,181 @@ impl Controller {
             })
             .and_then(|fps| Choice::fps(&fps.to_string()))
             .unwrap_or(30.)
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+pub(crate) struct SequenceSheet {
+    choice: Choice,
+    place: Option<(f64, Option<usize>)>,
+    folder: Option<String>,
+    required: bool,
+    lease: Option<Arc<dyn crate::seams::file_drop::DropLease>>,
+    sheet: SheetId,
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-compile-shell"))]
+impl Controller {
+    /// The shared sequence sheet, presented through the compile shell's sheet host.
+    pub(crate) fn choose_sequence(
+        &mut self,
+        paths: Vec<PathBuf>,
+        picked: Option<Vec<PathBuf>>,
+        required: bool,
+        place: Option<(f64, Option<usize>)>,
+        folder: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sequence_sheet.is_some() {
+            return;
+        }
+        let owner = crate::seams::window::WindowRef::new(self.shell_window_id(cx));
+        if self
+            .compile_sheet_host
+            .borrow()
+            .modal()
+            .active(&owner)
+            .is_some()
+        {
+            return;
+        }
+        let lease = crate::seams::file_drop::system_file_drops().lease_for_paths(&paths);
+        let mut choice = Choice::new(paths, required);
+        if let Some(picked) = picked {
+            choice = choice.picked(picked);
+        }
+        let fps = rate_text(composition_fps(self.published.as_ref()));
+        let blueprint = sequence_blueprint(&choice, &fps);
+        let open = match self.compile_sheet_host.borrow_mut().open_blueprint(
+            &owner,
+            blueprint,
+            Some("fps"),
+        ) {
+            Ok(open) => open,
+            Err(error) => {
+                self.message = format!("The sequence sheet could not open: {error}");
+                cx.notify();
+                return;
+            }
+        };
+        let sheet = open.id;
+        let events = open.events.clone();
+        let enabled = choice.can_import(&fps);
+        self.sequence_sheet = Some(SequenceSheet {
+            choice,
+            place,
+            folder,
+            required,
+            lease,
+            sheet,
+        });
+        self.compile_sheet_host
+            .borrow_mut()
+            .enable(sheet, "import", enabled);
+        self.compile_sheet_host.borrow().notify(cx);
+        cx.spawn(async move |this, cx| {
+            while let Ok(event) = events.recv().await {
+                let done = this.update(cx, |controller, cx| controller.sequence_action(&event, cx));
+                if !matches!(done, Ok(false)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn close_sequence_sheet(&mut self, cx: &mut Context<Self>) {
+        if let Some(open) = self.sequence_sheet.take() {
+            self.compile_sheet_host.borrow_mut().close(open.sheet);
+            self.compile_sheet_host.borrow().notify(cx);
+        }
+    }
+
+    fn sequence_action(&mut self, event: &SheetEvent, cx: &mut Context<Self>) -> bool {
+        let Some(open) = self.sequence_sheet.as_ref() else {
+            return true;
+        };
+        let sheet = open.sheet;
+        if matches!(event, SheetEvent::Cancelled)
+            || matches!(event, SheetEvent::Action(id) if id == "cancel")
+        {
+            self.close_sequence_sheet(cx);
+            return true;
+        }
+        if matches!(event, SheetEvent::Changed { id, .. } | SheetEvent::Committed { id, .. } if id == "fps")
+        {
+            let rate = self.compile_sheet_host.borrow().text(sheet, "fps");
+            let duration = open.choice.duration(&rate);
+            let enabled = open.choice.can_import(&rate);
+            let mut host = self.compile_sheet_host.borrow_mut();
+            host.describe(sheet, "fps", &duration, pm_shell::scale().colors.text);
+            host.enable(sheet, "import", enabled);
+            drop(host);
+            self.compile_sheet_host.borrow().notify(cx);
+            return false;
+        }
+        let SheetEvent::Action(action) = event else {
+            return false;
+        };
+        if !matches!(
+            action.as_str(),
+            "import" | "individual" | "reimport" | "fps"
+        ) {
+            return false;
+        }
+        let rate = self.compile_sheet_host.borrow().text(sheet, "fps");
+        if action == "fps" || (action == "import" && !open.choice.can_import(&rate)) {
+            return false;
+        }
+        let answer = open.choice.answer(action, &rate);
+        let required = open.required;
+        let place = open.place;
+        let folder = open.folder.clone();
+        let lease = open.lease.clone();
+        self.close_sequence_sheet(cx);
+        match answer {
+            Some(Answer::Reimport) => self.pick_sequence_again(required, place, folder, cx),
+            Some(answer) => {
+                if let Some(mut request) = request(answer, place, folder) {
+                    if let Some(media) = lease.map(lease_as_media) {
+                        request.received = Some(media);
+                    }
+                    self.import(request, cx);
+                }
+            }
+            None => {}
+        }
+        true
+    }
+
+    /// Reimport…: pick frames again, then return to the same sheet.
+    fn pick_sequence_again(
+        &mut self,
+        required: bool,
+        place: Option<(f64, Option<usize>)>,
+        folder: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let kind = crate::platform::PickKind::Files {
+            extensions: ACCEPT.into_iter().map(str::to_owned).collect(),
+            multiple: true,
+            folders: false,
+        };
+        let owner = crate::seams::window::WindowRef::new(self.shell_window_id(cx));
+        let chosen = {
+            let mut platform = crate::platform::linux::io(cx);
+            platform.pick(&owner, kind)
+        };
+        cx.spawn(async move |this, cx| {
+            let paths = chosen.recv().await.ok().and_then(Result::ok).flatten();
+            let _ = this.update(cx, |controller, cx| {
+                if let Some(paths) = paths.filter(|paths| !paths.is_empty()) {
+                    controller.choose_sequence(paths, None, required, place, folder, cx);
+                }
+            });
+        })
+        .detach();
     }
 }
 
