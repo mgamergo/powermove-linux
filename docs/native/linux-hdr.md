@@ -12,8 +12,12 @@ HDR activation needs all of these gates at once:
 
 1. The compositor advertises `wp_color_manager_v1` with parametric image
    descriptions, BT.2020 primaries, and the requested transfer function.
-2. At least one output reports useful HDR headroom: maximum luminance of at
-   least 203 cd/m² and more than 1.2 times its reference white.
+2. At least one output reports useful HDR headroom: a peak luminance of at
+   least 203 cd/m² and more than 1.2 times its reference white. The peak
+   evidence is the output description's target luminance range. For an ST
+   2084 PQ description the primary color volume maximum is fixed by the
+   protocol at min + 10,000 cd/m² whatever the panel reproduces, so it can
+   never prove headroom; without target evidence the gate stays closed.
 3. The presenter chooses a compatible swapchain format and color space and
    labels the surface truthfully for PQ or HLG.
 
@@ -68,11 +72,19 @@ The Linux implementation now has these pieces:
   gates when the probe can read them.
 - `ViewerRuntime::output_mastering` carries the shared
   `engine_service::color::Mastering` value. The Linux runtime validates it,
-  stores it, and rejects EDR.
+  stores it, and rejects EDR. A runtime attached to a presentation surface
+  also rejects PQ and HLG mastering today: GPUI's 8-bit sRGB swapchain cannot
+  carry BT.2100-encoded pixels, so accepting them there would be wrong output
+  rather than HDR. Offscreen runtimes keep the seam for capture and tests.
 - The Linux draw path applies the shared `HdrView` rules before presentation.
   An HDR project in the SDR view receives the project's SDR output tone. PQ
   and HLG hold the untoned frame for the viewer's own encode. The disk-cache
-  identity records the output tone, as the macOS runtime does.
+  identity records the output tone, as the macOS runtime does. Because cache
+  fill jobs still render untoned frames, the shared cache refuses fills while
+  the viewer tone-maps — the same deliberate refusal macOS has today, except
+  that SDR is Linux's only output mode, so HDR projects always miss disk-cache
+  acceleration until fills learn to render the matching tone. That is a known
+  cost of correct color, not a silent fallback.
 - `linux_viewer/display.wgsl` implements Rec.709 to P3 to BT.2020 conversion,
   BT.2390 EETF, PQ inverse EOTF encoding, and the HLG inverse-OOTF plus OETF chain
   using the same math as `viewer.metal`.
