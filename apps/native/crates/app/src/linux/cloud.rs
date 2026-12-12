@@ -326,11 +326,13 @@ fn run(action: Action, owner: Option<gpui::WeakEntity<Controller>>, cx: &mut App
         Action::Auth(CloudWork::VerifyEmail { email, .. }) => Some(email.clone()),
         _ => None,
     };
+    let refreshing = matches!(action, Action::Refresh);
     let sending = matches!(action, Action::Auth(CloudWork::SendEmail { .. }));
     let signing_out = matches!(action, Action::Auth(CloudWork::SignOut) | Action::Delete(_));
     let pending = cloud.worker.submit(move |host| perform(host, action));
     cx.global_mut::<Cloud>().busy = true;
     changed(cx);
+    let revision = cx.global::<Cloud>().revision;
     cx.spawn(async move |cx| {
         let result = match pending {
             Err(e) => Err(e),
@@ -345,6 +347,12 @@ fn run(action: Action, owner: Option<gpui::WeakEntity<Controller>>, cx: &mut App
         cx.update(|cx| {
             let cloud = cx.global_mut::<Cloud>();
             cloud.busy = false;
+            // A rejection can arrive after the worker returns but before this poll.
+            // Only the session-ended notification changes revision while busy.
+            if refreshing && cloud.revision != revision {
+                changed(cx);
+                return;
+            }
             let mut message = None;
             let mut prompt = None;
             match result {

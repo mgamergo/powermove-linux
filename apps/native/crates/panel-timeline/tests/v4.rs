@@ -1791,7 +1791,16 @@ fn detached_audio_only_relinks_in_sync() {
     // cannot be represented by a linked clip.
     for (detached, edits) in [
         (true, json!({"solo":true})),
-        (true, json!({"on":{"v":true,"kf":[{"i":"hide","t":1,"v":false}]}})),
+        (true, json!({"ext":{"fcp":{"anchor":1.5}}})),
+        (true, json!({"d":{"asset":"A1","overlapOut":0.04}})),
+        (
+            false,
+            json!({"d":{"asset":"A1","embeddedAudio":true,"audioOverlapOut":0.04}}),
+        ),
+        (
+            true,
+            json!({"on":{"v":true,"kf":[{"i":"hide","t":1,"v":false}]}}),
+        ),
         (true, json!({"on":{"v":true,"kf":[],"expr":"time > 1"}})),
         (true, json!({"audioFx":[{"id":"eq","type":"eq","p":{}}]})),
         (false, json!({"audioFx":[{"id":"eq","type":"eq","p":{}}]})),
@@ -1801,7 +1810,9 @@ fn detached_audio_only_relinks_in_sync() {
              "d":{"asset":"A1","embeddedAudio":true,"audioMuted":detached,"detachedAudio":detached.then_some("sound")}},
             {"id":"sound","type":"audio","from":0,"dur":4,"on":true,"p":{},"d":{"asset":"A1"}}
         ]});
-        project["layers"][usize::from(detached)].as_object_mut().unwrap()
+        project["layers"][usize::from(detached)]
+            .as_object_mut()
+            .unwrap()
             .extend(edits.as_object().unwrap().clone());
         let (_actor, mut loaded) = open_storyline(parse(&project.to_string()).unwrap(), false);
         assert!(toggle(&mut loaded, "a").is_err(), "{edits}");
@@ -1812,6 +1823,21 @@ fn detached_audio_only_relinks_in_sync() {
     let video = c.model.index.layer("a").unwrap();
     assert!(!video.audio_muted && video.detached_audio.is_none());
     assert_eq!(video.gain, 0.75);
+    apply_storyline(
+        &mut c,
+        vec![
+            pm_kernel::commands::timing::TimingCommand::SetSpeed {
+                layer_id: "a".into(),
+                speed: 1.,
+                ripple: false,
+                keep_pitch: Some(false),
+            }
+            .into(),
+        ],
+    );
+    toggle(&mut c, "a").unwrap();
+    toggle(&mut c, "a").unwrap();
+    assert!(c.model.index.layer("a").unwrap().detached_audio.is_none());
     change(&mut c, "a", "speed", 2.);
     assert!(toggle(&mut c, "a").is_err());
     change(&mut c, "a", "speed", 1.);

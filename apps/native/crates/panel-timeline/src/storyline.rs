@@ -293,9 +293,9 @@ impl TimelineModel {
             let Some(asset) = video.asset.as_ref() else {
                 continue;
             };
-            if video.has_audio_effects {
+            if video.has_audio_processing {
                 return Err(ModelError::KernelPlan(
-                    "Remove the video’s audio effects before changing the audio link.".into(),
+                    "Link Clips can’t preserve audio effects or crossfades.".into(),
                 ));
             }
             if video.visibility_animated {
@@ -347,7 +347,8 @@ impl TimelineModel {
                         || a.fade_in != video.fade_in
                         || a.fade_out != video.fade_out
                         || a.has_authored_transition
-                        || a.has_audio_effects
+                        || a.has_audio_processing
+                        || a.has_extension_data
                         || !a.effects.is_empty()
                         || a.gain > 4.
                     {
@@ -374,9 +375,6 @@ impl TimelineModel {
                 content.insert("asset", Value::from(asset.as_str()));
                 content.insert("trim", Value::from(video.trim));
                 content.insert("gain", Value::from(video.gain));
-                if video.pitch_follows_speed {
-                    content.insert("pitch", Value::from("follow"));
-                }
                 for (key, fade) in [("fadeIn", video.fade_in), ("fadeOut", video.fade_out)] {
                     if fade > 0. {
                         content.insert(key, Value::from(fade));
@@ -405,6 +403,17 @@ impl TimelineModel {
                     }))
                     .into(),
                 );
+                if video.pitch_follows_speed {
+                    commands.push(
+                        TimingCommand::SetSpeed {
+                            layer_id: id.clone(),
+                            speed: 1.,
+                            ripple: false,
+                            keep_pitch: Some(false),
+                        }
+                        .into(),
+                    );
+                }
                 if let Some(group) = &video.group {
                     commands.push(
                         GroupCommand::MoveToGroup {

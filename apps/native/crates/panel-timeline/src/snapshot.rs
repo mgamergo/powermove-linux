@@ -126,7 +126,8 @@ pub struct Layer {
     pub gain: f64,
     /// The level has keys or an expression.
     pub gain_animated: bool,
-    pub(crate) has_audio_effects: bool,
+    pub(crate) has_audio_processing: bool,
+    pub(crate) has_extension_data: bool,
     pub fade_in: f64,
     pub fade_out: f64,
     /// Effects whose extension is missing (`fx[].missing`): the layer draws
@@ -1008,16 +1009,22 @@ impl TimelineIndex {
             !array(g.get("kf")).is_empty()
                 || string(g.get("expr")).is_some_and(|e| !e.is_empty())
         };
-        let fade = |key| number(base(key)).unwrap_or(0.).max(0.);
+        let seconds = |key| number(base(key)).unwrap_or(0.).max(0.);
         let remap = base("timeRemap");
         let mut read = Layer {
             gain: number(base(gain_key))
                 .filter(|g| *g >= 0.)
                 .unwrap_or(1.),
             gain_animated: field(gain_key).is_some_and(animated),
-            has_audio_effects: !array(layer.get("audioFx")).is_empty(),
-            fade_in: fade(if audio { "fadeIn" } else { "audioFadeIn" }),
-            fade_out: fade(if audio { "fadeOut" } else { "audioFadeOut" }),
+            has_audio_processing: !array(layer.get("audioFx")).is_empty()
+                || seconds(if audio { "overlapIn" } else { "audioOverlapIn" }) > 0.
+                || seconds(if audio { "overlapOut" } else { "audioOverlapOut" }) > 0.,
+            has_extension_data: matches!(
+                layer.get("ext").map(Node::kind),
+                Some(NodeKind::Object(fields)) if !fields.is_empty()
+            ),
+            fade_in: seconds(if audio { "fadeIn" } else { "audioFadeIn" }),
+            fade_out: seconds(if audio { "fadeOut" } else { "audioFadeOut" }),
             pitch_follows_speed: base("pitch").and_then(as_str) == Some("follow"),
             trim: number(base("trim")).unwrap_or(0.).max(0.),
             speed: number(base("speed")).unwrap_or(1.),
