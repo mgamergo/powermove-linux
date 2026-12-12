@@ -59,7 +59,6 @@ test("all tagged public controls and new compositional controls export native se
     "font",
     "point",
     "ramp",
-    "segmented",
     "select",
     "angle",
     "text",
@@ -69,6 +68,17 @@ test("all tagged public controls and new compositional controls export native se
     "toolbar-item",
   ])
     expect(kinds).toContain(kind);
+  // Segmented uses the compositional kit's group and individual radio buttons.
+  const component = (name: string) =>
+    [...root.host.nodes.values()].find(
+      (n) => n.props["data-pm-component"] === name,
+    )?.props;
+  expect(component("segmented-control")?.role).toBe("radiogroup");
+  expect(component("segment")).toMatchObject({
+    role: "radio",
+    label: "A",
+    "aria-checked": true,
+  });
 });
 test("menu navigation skips disabled entries and activates typed callback", async () => {
   const { root } = recorder();
