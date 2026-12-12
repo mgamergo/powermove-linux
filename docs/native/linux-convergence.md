@@ -882,6 +882,8 @@ Common verification gates replace two entries that do not prove this contract on
 **Files.** `viewer2`/engine-service output readback, `pro_media.rs`, `render_frames.rs`, `storage.rs`, `pm-scene3d`/studio modules, scopes shell module.
 **Tests.** Offscreen frame taps, cache/projection tests, background-render job assertions, storage accounting tests, HDR capability truthfulness tests. No input injection. **GPU.** Yes. Only one GPU-heavy chunk runs with at most one other agent, per the plan. **macOS risk.** Medium-high; isolate engine behavior from presentation changes and keep existing macOS output path stable.
 
+M6 HDR output status: see [Linux HDR output capability](linux-hdr.md). The capability probe, output-mastering plumbing, SDR output-tone selection, PQ/HLG encode math, and offscreen colorimetry tests are implemented. Live HDR presentation remains disabled because GPUI/wgpu has no truthful HDR surface path and the probed machine reports SDR outputs.
+
 ### Items intentionally not committed by this sequence
 
 - **M7 extension host/WebKit** remains blocked on webview technology and containment. C23 only preserves data and prevents silently wrong preview/render/delivery; it is not extension execution.
