@@ -6462,10 +6462,12 @@ fn interface_restore_transaction(
             ops.push(setting(key, value)?);
         }
     }
-    #[cfg(target_os = "macos")]
-    for id in switch_ids {
-        if let Some(tx) = pm_kernel::state::switch_extension(state, id, enabled) {
-            ops.extend(tx.ops);
+    // Linux preserves the saved extension flags until it can host extensions.
+    if cfg!(target_os = "macos") {
+        for id in switch_ids {
+            if let Some(tx) = pm_kernel::state::switch_extension(state, id, enabled) {
+                ops.extend(tx.ops);
+            }
         }
     }
     Ok(StateTransaction { ops, ..Default::default() })
@@ -7143,8 +7145,15 @@ mod interface_mod_revert_tests {
         assert_eq!(state.settings.get("keymap").map(model_to_json), baseline_app.keymap_setting);
         assert_eq!(state.settings.get(crate::looks::ACTIVE).map(model_to_json), baseline_app.active_look);
         assert_eq!(state.settings.get(crate::looks::REQUESTS).map(model_to_json), baseline_app.look_requests);
-        for id in ["look","timeline-fork","toolbar-fork","status-bar-fork","panel-header-fork"] { assert!(!state.extensions[id].enabled); }
-        for id in ["old-viewer","effect"] { assert!(state.extensions[id].enabled); }
+        let check_suspended = |state: &pm_kernel::state::StateSnapshot, ids: &[String]| {
+            for id in ids {
+                assert_eq!(state.extensions[id].enabled, cfg!(target_os = "linux"), "{id}");
+            }
+            for id in ["old-viewer", "effect"] {
+                assert!(state.extensions[id].enabled);
+            }
+        };
+        check_suspended(&state, &ids);
         let tx = interface_restore_transaction(&state, &saved_app, &target_app, &ids, true).unwrap();
         kernel.state_transaction(tx).wait().unwrap().unwrap();
         let state = kernel.state();
@@ -7180,8 +7189,7 @@ mod interface_mod_revert_tests {
         kernel.state_transaction(tx).wait().unwrap().unwrap();
         assert!(kernel.state().settings.get("keymap").is_none());
         assert_eq!(kernel.state().settings.get("workspace").map(model_to_json), Some(json!("design")));
-        for id in ["look","timeline-fork","toolbar-fork","status-bar-fork","panel-header-fork"] { assert!(!kernel.state().extensions[id].enabled); }
-        for id in ["old-viewer","effect"] { assert!(kernel.state().extensions[id].enabled); }
+        check_suspended(&kernel.state(), &ids);
         actor.shutdown();
     }
 
