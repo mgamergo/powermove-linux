@@ -68,10 +68,12 @@ fn only_pinned_native_overlays_change_the_frozen_catalog() {
         "../fixtures/extension-session-native-catalog.json"
     ))
     .unwrap();
-    let viewer: Value = serde_json::from_str(include_str!(
-        "../fixtures/viewer-handles-native-catalog.json"
-    ))
-    .unwrap();
+    let bytes = include_bytes!("../fixtures/viewer-handles-native-catalog.json");
+    assert_eq!(
+        pm_model::hash::sha256_hex(bytes),
+        "8a91a83136fe5583fdc864670e713f0233d1cf9025cc7a50357c0f58b68d6293"
+    );
+    let viewer: Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(catalog::tools().len(), 68);
     for tool in catalog::tools() {
         let name = tool["name"].as_str().unwrap();

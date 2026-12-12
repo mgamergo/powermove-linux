@@ -222,16 +222,6 @@ impl LibraryPort for KernelLibraryPort {
     }
 }
 
-/// Poster cache invalidation is part of the poster-rendering capability. The
-/// macOS renderer owns those caches; Linux has no poster renderer in this
-/// slice, so there is no renderer-owned cache to invalidate.
-fn forget_posters(profile: &std::path::Path, id: &str) {
-    #[cfg(target_os = "macos")]
-    crate::poster::forget_all(profile, id);
-    #[cfg(not(target_os = "macos"))]
-    let _ = (profile, id);
-}
-
 /// Worker-only implementation, also usable by headless agents/tests. No
 /// DocumentStore, LibraryWriter, direct disk mutation or second writer lease.
 pub struct KernelLibrary {
@@ -421,10 +411,7 @@ impl KernelLibrary {
                         "Kernel Trash currently refuses open projects; add safe open-session Trash without closing or losing edits.",
                     ));
                 }
-                changed(self.shell(ShellCall::Trash(id.clone()))?)?;
-                // Its Home poster and last frame go with it; Put Back renders a
-                // new one at the project's next save or close.
-                forget_posters(&self.profile, &id);
+                changed(self.shell(ShellCall::Trash(id))?)?;
                 Ok(Outcome::Changed)
             }
             Command::PutBack(id) => {
@@ -454,10 +441,7 @@ impl KernelLibrary {
             rows.push(row);
         }
         for entry in trash {
-            let row = self.row(&store, entry.raw, true)?;
-            // Trashed by any route (Home, an agent): its poster and last frame go too.
-            forget_posters(&self.profile, &row.id);
-            rows.push(row);
+            rows.push(self.row(&store, entry.raw, true)?);
         }
         Ok(Snapshot { rows, recents })
     }

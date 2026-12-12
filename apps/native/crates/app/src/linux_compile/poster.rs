@@ -156,9 +156,6 @@ pub(crate) fn thumbnail(
     let _guard = POSTERS.lock().unwrap_or_else(|e| e.into_inner());
     let dir = profile.join("caches/thumbnails");
     let png = cached(&dir, &row.id, row.modified_ms.unwrap_or_default()).or_else(|| {
-        if row.trashed {
-            return None;
-        }
         let p = if let Some(live) = kernel.published(&row.id).filter(|p| !p.dirty) {
             live
         } else if let Some(path) = &row.file {

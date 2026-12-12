@@ -267,6 +267,34 @@
    "keys": [
     "cmd+alt+k"
    ]
+  },
+  {
+   "command": "timeline.toggleLink",
+   "args": [],
+   "keys": [
+    "ctrl+shift+s"
+   ]
+  },
+  {
+   "command": "timeline.insertClip",
+   "args": [],
+   "keys": [
+    "w"
+   ]
+  },
+  {
+   "command": "timeline.overwriteClip",
+   "args": [],
+   "keys": [
+    "d"
+   ]
+  },
+  {
+   "command": "timeline.appendClip",
+   "args": [],
+   "keys": [
+    "e"
+   ]
   }
  ]
 }

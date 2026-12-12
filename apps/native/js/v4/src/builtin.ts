@@ -560,7 +560,10 @@ export interface ListDirResult {
 
 export interface Fs {
   homeDir(): Promise<string>;
-  listDir(path?: string, opts?: { includeHidden?: boolean }): Promise<ListDirResult>;
+  listDir(
+    path?: string,
+    opts?: { includeHidden?: boolean },
+  ): Promise<ListDirResult>;
   stat(path: string): Promise<FileStat | null>;
   exists(path: string): Promise<boolean>;
   readText(path: string, opts?: { maxBytes?: number }): Promise<string>;
@@ -633,7 +636,11 @@ export interface Shell {
   revealInFinder(path: string): Promise<void>;
   openPath(path: string): Promise<boolean>;
   openUrl(url: string): Promise<boolean>;
-  exec(program: string, args?: string[], opts?: ExecOptions): Promise<ExecResult>;
+  exec(
+    program: string,
+    args?: string[],
+    opts?: ExecOptions,
+  ): Promise<ExecResult>;
 }
 
 // ---- Existing v4 Interfaces --------------------------------------------------
@@ -647,6 +654,7 @@ export interface Timeline {
     keyframeSize?: number;
     showLayerNumbers?: boolean;
     showTypeBadges?: boolean;
+    magneticStyle?: boolean;
     toolbarDensity?: "compact" | "normal" | "comfortable";
     surfaceOrder?: "normal" | "reversed";
   }): void;

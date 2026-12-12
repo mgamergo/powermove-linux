@@ -8,10 +8,13 @@
 //! kernel's workspace store; it keeps no state of its own.
 #[cfg(target_os = "macos")]
 use crate::session::Controller;
+#[cfg(target_os = "macos")]
 use gpui::{prelude::*, *};
 #[cfg(target_os = "macos")]
 use pm_design::Text;
+#[cfg(target_os = "macos")]
 use pm_shell::kit::{self, Kit, Recipes};
+#[cfg(target_os = "macos")]
 use pm_shell::symbol::Weight;
 use pm_shell::workspace;
 
@@ -1275,13 +1278,14 @@ impl Render for PanelLibrary {
 /// streaming capture, native panels keep their symbols meanwhile.
 #[cfg(target_os = "linux")]
 pub mod linux_library {
-    use super::{LibraryFacts, Origin, Page, PanelCard, grid, panel_action, panel_size, shown_panels, shown_workspaces};
+    use super::{
+        LibraryFacts, Origin, Page, PanelCard, grid, panel_action, shown_panels, shown_workspaces,
+    };
+    use crate::session::Controller;
     use gpui::{prelude::*, *};
-    use pm_kernel::KernelHandle;
     use pm_shell::text_input::{TextEvent, TextInputKind, TextInputView};
     use std::{
         collections::HashMap,
-        path::PathBuf,
         sync::Arc,
         time::{Duration, Instant},
     };
@@ -1290,9 +1294,9 @@ pub mod linux_library {
     /// the native workspace panels and the library itself. Everything else a
     /// workspace names is shown as unavailable, never silently missing.
     pub(crate) fn hostable(id: &str) -> bool {
-        const NATIVE: [&str; 9] = [
+        const NATIVE: [&str; 10] = [
             "captions", "notes", "perf", "takes", "mixer", "shader", "timeline", "scopes",
-            "panel-library",
+            "panel-library", "workspaces",
         ];
         const BUILTINS: [&str; 10] = [
             "assets", "inspector", "layer-effects", "fxbrowser", "color", "easing", "viewer",
@@ -1322,8 +1326,7 @@ pub mod linux_library {
         pub search: Option<Entity<TextInputView>>,
         pub scroll: ScrollHandle,
         pub previews: HashMap<String, Arc<Image>>,
-        pub preview_sums: HashMap<String, u64>,
-        pub preview_stamp: Vec<(String, u64)>,
+        pub preview_stamp: Option<(Option<String>, pm_design::Scheme, bool)>,
         pub preview_cancel: Arc<std::sync::atomic::AtomicBool>,
         pub added: HashMap<String, Instant>,
         pub errors: HashMap<String, String>,
@@ -1336,107 +1339,93 @@ pub mod linux_library {
         }
     }
 
-    pub(crate) trait PanelLibraryController: Sized + 'static {
-        fn library_facts(&self) -> LibraryFacts;
-        fn library_shell(&self) -> Option<gpui::WeakEntity<pm_shell::view::Editor>>;
-        fn library_state(&mut self) -> &mut State;
-        fn library_tokens(&self) -> pm_design::Tokens;
-        /// Kernel, project and cover-cache directory for the offscreen capture.
-        fn library_preview_seed(&self) -> Option<(KernelHandle, Option<String>, PathBuf)>;
-        /// Non-panel commands the library sends to the shell (workspace
-        /// activation, layout saves and deletes).
-        fn library_shell_command(&mut self, command: String, cx: &mut Context<Self>);
+    pub(crate) fn registration() -> (String, String) {
+        ("panel-library".into(), super::TITLE.into())
+    }
 
-        /// Add a hostable panel to the workspace dock, or show it when it is
-        /// already there; the answer is the dock it landed in.
-        fn library_show_panel(&mut self, id: &str, cx: &mut Context<Self>) -> Result<String, String> {
-            let Some(shell) = self.library_shell().and_then(|s| s.upgrade()) else {
-                return Err("The workspace isn’t ready.".into());
+    impl Controller {
+        fn library_send(&mut self, command: String, cx: &mut Context<Self>) {
+            let Some(id) = command.strip_prefix("panel:activate:") else {
+                self.host.borrow().send_command(&command, vec![]);
+                return;
             };
-            shell.update(cx, |v, cx| v.show_library_panel(id, cx))
-        }
-
-        fn library_activate(&mut self, id: &str, cx: &mut Context<Self>) {
-            // The shell answers mutations through the integration, which
-            // reads the app editor entity this click is already updating;
-            // the interaction must run after this update cycle completes.
+            let Some(shell) = self.shell.clone() else {
+                return;
+            };
             let id = id.to_owned();
+            // Showing a panel reads and writes the workspace through the
+            // controller. Release its GPUI borrow before updating the shell.
             cx.spawn(async move |this, cx| {
-                let _ = this.update(cx, |this, cx| this.library_activate_deferred(&id, cx));
+                let Ok((was_open, title, result)) = shell.update(cx, |editor, cx| {
+                    let open = editor.layout.find(&id).is_some();
+                    let title = editor.panels(cx).title(&id).to_owned();
+                    (open, title, editor.show_library_panel(&id, cx))
+                }) else {
+                    return;
+                };
+                let _ = this.update(cx, |v, cx| {
+                    let state = &mut v.panel_library;
+                    match result {
+                        Ok(dock) => {
+                            state.errors.remove(&id);
+                            if !was_open {
+                                state.added.insert(id, Instant::now());
+                                state.announcement = format!("{title} added to the {dock} dock");
+                                cx.spawn(async move |this, cx| {
+                                    cx.background_executor()
+                                        .timer(Duration::from_millis(1500))
+                                        .await;
+                                    let _ = this.update(cx, |_, cx| cx.notify());
+                                })
+                                .detach();
+                            }
+                        }
+                        Err(error) => {
+                            state.errors.insert(id, error);
+                        }
+                    }
+                    cx.notify();
+                });
             })
             .detach();
         }
 
-        fn library_activate_deferred(&mut self, id: &str, cx: &mut Context<Self>) {
-            let was_open = self
-                .library_shell()
-                .and_then(|s| s.upgrade())
-                .is_some_and(|shell| shell.read(cx).layout.find(id).is_some());
-            match self.library_show_panel(id, cx) {
-                Ok(dock) => {
-                    self.library_state().errors.remove(id);
-                    if !was_open {
-                        self.library_state().added.insert(id.into(), Instant::now());
-                        let title = self
-                            .library_shell()
-                            .and_then(|s| s.upgrade())
-                            .map(|shell| shell.read(cx).panels(cx).title(id).to_owned())
-                            .unwrap_or_else(|| id.to_owned());
-                        self.library_state().announcement =
-                            format!("{title} added to the {dock} dock");
-                        cx.spawn(async move |this, cx| {
-                            cx.background_executor()
-                                .timer(Duration::from_millis(1500))
-                                .await;
-                            let _ = this.update(cx, |_, cx| cx.notify());
-                        })
-                        .detach();
-                    }
-                }
-                Err(error) => {
-                    self.library_state().errors.insert(id.into(), error);
-                }
-            }
-            cx.notify();
-        }
-
-        fn library_send(&mut self, command: String, cx: &mut Context<Self>) {
-            if let Some(id) = command.strip_prefix("panel:activate:") {
-                let id = id.to_owned();
-                self.library_activate(&id, cx);
+        fn library_refresh_previews(
+            &mut self,
+            cards: &[PanelCard],
+            tokens: &pm_design::Tokens,
+            cx: &mut Context<Self>,
+        ) {
+            let project = self.session.as_ref().map(|s| s.project.clone());
+            let stamp = (
+                project.clone(),
+                tokens.scheme,
+                tokens.accessibility.increase_contrast,
+            );
+            let state = &mut self.panel_library;
+            if state.preview_stamp.as_ref() == Some(&stamp) {
                 return;
             }
-            self.library_shell_command(command, cx);
-        }
-
-        /// Covers redraw only when what they show changes: the panels listed,
-        /// which are open, the project and the theme. Never on a publication.
-        fn library_refresh_previews(&mut self, cx: &mut Context<Self>) {
-            let Some((kernel, project, dir)) = self.library_preview_seed() else {
-                return;
-            };
-            let facts = self.library_facts();
-            let (panels, _) = cards_list(&facts);
-            let mut stamp: Vec<_> = panels
+            state.preview_stamp = Some(stamp);
+            state
+                .preview_cancel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            state.preview_cancel = Default::default();
+            let cancel = state.preview_cancel.clone();
+            let kernel = self.kernel.clone();
+            let dir = self.profile.join("caches/panel-covers");
+            let tokens = tokens.clone();
+            let panels = cards
                 .iter()
-                .map(|card| (card.id.clone(), u64::from(card.open)))
+                .filter(|card| {
+                    card.unavailable.is_none()
+                        && card.origin == Origin::BuiltIn
+                        && card.id != "panel-library"
+                })
+                .cloned()
                 .collect();
-            stamp.push((
-                format!("theme-{:?}-{}", self.library_tokens().scheme, self.library_tokens().accessibility.increase_contrast),
-                0,
-            ));
-            stamp.push((format!("project-{}", project.clone().unwrap_or_default()), 0));
-            if stamp == self.library_state().preview_stamp {
-                return;
-            }
-            self.library_state().preview_stamp = stamp;
-            let tokens = self.library_tokens();
-            let state_cancel = &self.library_state().preview_cancel;
-            state_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-            self.library_state().preview_cancel = Default::default();
-            let cancel = self.library_state().preview_cancel.clone();
-            let generation = self.library_state().preview_stamp.clone();
             cx.spawn(async move |this, cx| {
+                let generation = cancel.clone();
                 let images = cx
                     .background_executor()
                     .spawn(async move {
@@ -1454,49 +1443,29 @@ pub mod linux_library {
                     })
                     .await;
                 let _ = this.update(cx, |v, cx| {
-                    // A newer capture starts with a new stamp; this one's
-                    // covers are of an older theme/project and must not
-                    // overwrite it, cancellation notice or not.
-                    if v.library_state().preview_stamp != generation {
+                    if !Arc::ptr_eq(&generation, &v.panel_library.preview_cancel) {
                         return;
                     }
-                    let mut changed = false;
-                    for (id, png) in images {
-                        let sum = {
-                            use std::hash::{Hash, Hasher};
-                            let mut h = std::collections::hash_map::DefaultHasher::new();
-                            png.hash(&mut h);
-                            h.finish()
-                        };
-                        if v.library_state().preview_sums.get(&id) == Some(&sum) {
-                            continue;
-                        }
-                        v.library_state().preview_sums.insert(id.clone(), sum);
-                        v.library_state().previews.insert(
-                            id,
-                            Arc::new(Image::from_bytes(ImageFormat::Png, png)),
-                        );
-                        changed = true;
+                    for (_, image) in v.panel_library.previews.drain() {
+                        ImageSource::from(image).remove_asset(cx);
                     }
-                    if changed {
-                        cx.notify();
-                    }
+                    v.panel_library.previews = images
+                        .into_iter()
+                        .map(|(id, png)| (id, Arc::new(Image::from_bytes(ImageFormat::Png, png))))
+                        .collect();
+                    cx.notify();
                 });
             })
             .detach();
         }
     }
 
-    fn cards_list(facts: &LibraryFacts) -> (Vec<PanelCard>, Vec<super::WorkspaceCard>) {
-        super::cards_for(facts, None)
-    }
-
-    pub(crate) fn panel<H: PanelLibraryController>(
-        v: &mut H,
+    pub(crate) fn panel(
+        v: &mut Controller,
         id: &str,
         bounds: pm_shell::layout::Rect,
         window: &mut Window,
-        cx: &mut Context<H>,
+        cx: &mut Context<Controller>,
     ) -> Option<AnyElement> {
         (id == "panel-library").then(|| render(v, bounds, window, cx))
     }
@@ -1527,26 +1496,33 @@ pub mod linux_library {
             .child(label)
     }
 
-    fn render<H: PanelLibraryController>(
-        v: &mut H,
+    fn render(
+        v: &mut Controller,
         bounds: pm_shell::layout::Rect,
         window: &mut Window,
-        cx: &mut Context<H>,
+        cx: &mut Context<Controller>,
     ) -> AnyElement {
-        let t = v.library_tokens();
+        let t = v.host.borrow().tokens().clone();
         let (c, m, ty) = (&t.colors, &t.metrics, &t.typography);
         let height = (bounds.h - m.header).max(0.);
-        v.library_refresh_previews(cx);
-
-        // Facts: workspace store + the window's live layout for what's open.
-        let facts = v.library_facts();
-        // Never read the shell entity here: it is mid-render when it mounts
-        // this panel. The workspace store is the shell's own persisted truth,
-        // written through the integration on every layout mutation.
-        let (panels, workspaces) = super::cards_for(&facts, None);
+        // The shell is mid-render. Use its persisted workspace snapshot.
+        let mut contributed = v.extensions.contributed.clone();
+        contributed.push(registration());
+        let facts = LibraryFacts {
+            store: v.workspace_store(),
+            contributed,
+            store_panels: Default::default(),
+            extra_builtins: ["panel-library".to_owned()].into_iter().collect(),
+            unavailable: Default::default(),
+        };
+        let (mut panels, workspaces) = super::cards_for(&facts, None);
+        for card in &mut panels {
+            card.unavailable = unavailable_reason(&card.id);
+        }
+        v.library_refresh_previews(&panels, &t, cx);
 
         // The search field, once per panel.
-        if v.library_state().search.is_none() {
+        if v.panel_library.search.is_none() {
             let tokens = t.clone();
             let field = cx.new(|cx| {
                 let mut f = TextInputView::with_kind(
@@ -1562,17 +1538,17 @@ pub mod linux_library {
             });
             cx.subscribe(&field, |v, _, event: &TextEvent, cx| {
                 if let TextEvent::Changed(text) = event {
-                    v.library_state().query = text.clone();
+                    v.panel_library.query = text.clone();
                     cx.notify();
                 }
             })
             .detach();
-            v.library_state().search = Some(field);
+            v.panel_library.search = Some(field);
         }
 
-        let page = v.library_state().page.unwrap_or(Page::Panels(None));
-        let query = v.library_state().query.clone();
-        let search = v.library_state().search.clone();
+        let page = v.panel_library.page.unwrap_or(Page::Panels(None));
+        let query = v.panel_library.query.clone();
+        let search = v.panel_library.search.clone();
 
         // Page chips: the shelves with anything on them, All first.
         let mut chips = div()
@@ -1618,9 +1594,9 @@ pub mod linux_library {
                     .text_color(rgb(if active { c.text } else { c.secondary }))
                     .child(label)
                     .on_click(cx.listener(move |v, _, _, cx| {
-                        v.library_state().page = Some(option);
-                        v.library_state().query.clear();
-                        if let Some(field) = &v.library_state().search {
+                        v.panel_library.page = Some(option);
+                        v.panel_library.query.clear();
+                        if let Some(field) = &v.panel_library.search {
                             field.update(cx, |f, cx| f.set_value("", cx));
                         }
                         cx.notify();
@@ -1646,7 +1622,7 @@ pub mod linux_library {
                 let shown = shown_workspaces(&workspaces, builtin, &query);
                 empty = shown.is_empty();
                 for card in &shown {
-                    cells.push(workspace_card(v, card, &t, card_w, cx));
+                    cells.push(workspace_card(card, &t, card_w, cx));
                 }
             }
         }
@@ -1689,7 +1665,7 @@ pub mod linux_library {
                 .min_h(px(0.))
                 .flex_1()
                 .overflow_y_scroll()
-                .track_scroll(&v.library_state().scroll)
+                .track_scroll(&v.panel_library.scroll)
                 .px(px(t.space.sm))
                 .py(px(t.space.sm))
                 .child(grid_el)
@@ -1720,18 +1696,18 @@ pub mod linux_library {
                     .overflow_hidden()
                     .role(Role::Status)
                     .aria_live(gpui::accesskit::Live::Polite)
-                    .aria_label(v.library_state().announcement.clone()),
+                    .aria_label(v.panel_library.announcement.clone()),
             )
             .into_any_element()
     }
 
-    fn panel_card<H: PanelLibraryController>(
-        v: &mut H,
+    fn panel_card(
+        v: &mut Controller,
         card: &PanelCard,
         t: &pm_design::Tokens,
         width: f32,
         window: &mut Window,
-        cx: &mut Context<H>,
+        cx: &mut Context<Controller>,
     ) -> AnyElement {
         let (c, m, ty) = (&t.colors, &t.metrics, &t.typography);
         let unavailable = card.unavailable.clone();
@@ -1740,7 +1716,7 @@ pub mod linux_library {
         } else {
             panel_action(
                 card.open,
-                v.library_state().added.get(&card.id).map(Instant::elapsed),
+                v.panel_library.added.get(&card.id).map(Instant::elapsed),
             )
             .to_owned()
         };
@@ -1753,7 +1729,7 @@ pub mod linux_library {
         let inset = t.space.sm;
         let cover_w = (width - 2. * inset).max(32.);
         let cover_h = (cover_w * super::COVER_ASPECT).round();
-        let preview = v.library_state().previews.get(&card.id).cloned();
+        let preview = v.panel_library.previews.get(&card.id).cloned();
         let cover = match preview {
             Some(image) => img(ImageSource::Image(image))
                 .size_full()
@@ -1779,7 +1755,7 @@ pub mod linux_library {
                     v.library_send(command.clone(), cx);
                 }
             }));
-        let error = v.library_state().errors.get(&card.id).cloned();
+        let error = v.panel_library.errors.get(&card.id).cloned();
         div()
             .flex_none()
             .flex()
@@ -1851,14 +1827,13 @@ pub mod linux_library {
             .into_any_element()
     }
 
-    fn workspace_card<H: PanelLibraryController>(
-        v: &mut H,
+    fn workspace_card(
         card: &super::WorkspaceCard,
         t: &pm_design::Tokens,
         width: f32,
-        cx: &mut Context<H>,
+        cx: &mut Context<Controller>,
     ) -> AnyElement {
-        let (c, m, ty) = (&t.colors, &t.metrics, &t.typography);
+        let (c, ty) = (&t.colors, &t.typography);
         let command = format!("workspace:{}", card.id);
         let action = button(
             t,
@@ -1918,11 +1893,10 @@ pub mod linux_library {
             )
             .into_any_element()
     }
-
-    pub(crate) use super::cards_for;
 }
 
 /// Preserve unrelated workspace metadata and generated sections when removing one panel.
+#[cfg(any(target_os = "macos", test))]
 fn without_generated_panel(record: &serde_json::Value, id: &str) -> Option<serde_json::Value> {
     if !workspace::generated(record).iter().any(|(p, _)| p == id) {
         return None;

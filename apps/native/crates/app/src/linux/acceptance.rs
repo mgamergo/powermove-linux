@@ -19,6 +19,10 @@ struct DispatchTrace {
 impl Global for DispatchTrace {}
 
 pub(crate) fn record(command: &Command, cx: &gpui::App) {
+    // A panel wake-up may interleave with a key press. It carries no key token.
+    if command.name == "v4.platform" && command.token.is_none() {
+        return;
+    }
     if let Some(trace) = cx.try_global::<DispatchTrace>() {
         trace.commands.borrow_mut().push(command.clone());
     }

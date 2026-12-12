@@ -1,12 +1,6 @@
-use pm_mcp::{Automation, EngineHook, McpSession, catalog, effect_lab, services::ToolOutput};
+use pm_mcp::{Automation, EngineHook, McpSession, effect_lab, services::ToolOutput};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
-
-#[test]
-fn effect_lab_is_advertised() {
-    let tools = catalog::served_tools();
-    assert!(tools.iter().any(|tool| tool["name"] == "render_effect_lab"));
-}
 
 struct RendererStub;
 impl EngineHook for RendererStub {

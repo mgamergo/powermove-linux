@@ -1183,7 +1183,6 @@ fn delete_groups_expanded_property_click_exits_empty_key_mode() {
     assert!(c.model.index.layer("a:[]").is_none());
 }
 
-#[test]
 /// Tracks mode with a clip's properties revealed: the outline (the header
 /// column) and the painted rows count the same rows in the same order, so a
 /// deep scroll still shows each row's name beside its keys.
@@ -1506,4 +1505,161 @@ fn open_layer_opens_precomp_and_focuses_nested_groups_like_compositions() {
         .map(|r| r["layer"].as_str().unwrap())
         .collect();
     assert_eq!(row_layers, vec!["pre", "g1", "outside"]);
+}
+
+fn storyline_client(magnetic: bool) -> (KernelActor, TimelineClient) {
+    let value = parse(r#"{"id":"P","compId":"C","w":100,"h":100,"fps":30,"dur":20,"work":[0,20],"comps":{},"assets":{},"layers":[
+    {"id":"caption","name":"Caption","type":"shape","from":9,"dur":1,"on":true,"p":{},"parent":"c"},
+    {"id":"title","name":"Title","type":"shape","from":5,"dur":2,"on":true,"p":{}},
+    {"id":"a","name":"Interview","type":"video","from":0,"dur":4,"on":true,"p":{},"d":{"asset":"A1","trim":2,"speed":1,"embeddedAudio":true}},
+    {"id":"b","name":"B","type":"video","from":4,"dur":4,"on":true,"p":{},"d":{"asset":"A2","trim":0}},
+    {"id":"c","name":"C","type":"video","from":8,"dur":4,"on":true,"p":{},"d":{"asset":"A3","trim":0}},
+    {"id":"music","name":"Music","type":"audio","from":0,"dur":12,"on":true,"p":{}}
+    ]}"#).unwrap();
+    let actor = KernelActor::spawn(KernelConfig::default());
+    block_on(actor.handle().open("P", OpenSource::Untitled(value)))
+        .unwrap()
+        .unwrap();
+    if magnetic {
+        let next = parse(r#"{"chrome":{"timeline":{"magneticStyle":true}}}"#).unwrap();
+        actor
+            .handle()
+            .call_blocking(
+                "P",
+                pm_kernel::Request::new(
+                    Caller::native(),
+                    pm_kernel::WorkspaceCall::Mutate { next, threw: None },
+                ),
+            )
+            .unwrap();
+    }
+    let mut c = TimelineClient::new(actor.handle(), "P", Caller::native()).unwrap();
+    dispatch(&mut c, json!({"type":"mode","mode":"Tracks"})).unwrap();
+    v4::window(&mut c, 0, 10).unwrap();
+    (actor, c)
+}
+fn from_of(c: &TimelineClient, id: &str) -> f64 {
+    c.model.index.layer(id).unwrap().from
+}
+
+fn edit_selection(c: &mut TimelineClient, ids: &[&str], command: &str) -> Result<(), v4::Error> {
+    let selection = SelectionCall::Layers {
+        ids: ids.iter().map(|id| id.to_string()).collect(),
+        add: false,
+    };
+    block_on(c.call(selection.into())).unwrap();
+    v4::window(c, 0, 10).unwrap();
+    dispatch(c, json!({"type":"command","command":command}))?;
+    v4::window(c, 0, 10).unwrap();
+    Ok(())
+}
+
+fn apply_storyline(c: &mut TimelineClient, commands: Vec<pm_kernel::Command>) {
+    block_on(c.call(pm_kernel::Call::Transact {
+        label: None,
+        body: pm_kernel::WriteBody::Commands(commands),
+        expected_revision: None,
+    }))
+    .unwrap();
+    v4::window(c, 0, 10).unwrap();
+}
+
+#[test]
+fn detached_audio_only_relinks_in_sync() {
+    use pm_kernel::commands::layers::{LayerCommand, LayerPatch};
+    let (_actor, mut c) = storyline_client(false);
+    let toggle = |c: &mut TimelineClient, id: &str| edit_selection(c, &[id], "timeline.toggleLink");
+    let sound = |c: &TimelineClient| {
+        c.model
+            .index
+            .layer("a")
+            .unwrap()
+            .detached_audio
+            .clone()
+            .unwrap()
+    };
+
+    toggle(&mut c, "a").unwrap();
+    assert!(c.model.index.layer("a").unwrap().audio_muted);
+    let id = sound(&c);
+    let audio = c.model.index.layer(&id).unwrap();
+    assert_eq!(
+        (audio.kind.as_str(), audio.asset.as_deref()),
+        ("audio", Some("A1"))
+    );
+    assert_eq!((audio.from, audio.duration, audio.trim), (0., 4., 2.));
+    assert_eq!(audio.name.to_string_lossy(), "Interview");
+
+    toggle(&mut c, &id).unwrap();
+    assert!(c.model.index.layer(&id).is_none());
+    let video = c.model.index.layer("a").unwrap();
+    assert!(!video.audio_muted && video.detached_audio.is_none());
+
+    toggle(&mut c, "a").unwrap();
+    let id = sound(&c);
+    let moved = LayerCommand::Set {
+        layer_id: id.clone(),
+        patch: LayerPatch {
+            from: Some(1.5),
+            ..Default::default()
+        },
+    };
+    apply_storyline(&mut c, vec![moved.into()]);
+    assert!(toggle(&mut c, "a").is_err());
+    assert_eq!(from_of(&c, &id), 1.5);
+}
+
+#[test]
+fn insert_moves_the_tail_and_later_clips_but_overwrite_only_replaces_its_span() {
+    let (_actor, mut c) = storyline_client(false);
+    let (commands, track) = c.model.storyline_room(6., 2., true).unwrap();
+    assert_eq!(track, 0);
+    apply_storyline(&mut c, commands);
+    let b = c.model.index.layer("b").unwrap();
+    assert_eq!((b.from, b.duration), (4., 2.));
+    let tail = c
+        .model
+        .index
+        .layers
+        .iter()
+        .find(|l| l.asset.as_deref() == Some("A2") && l.id != "b")
+        .unwrap();
+    assert_eq!((tail.from, tail.duration), (8., 2.));
+    assert_eq!(
+        (from_of(&c, "c"), from_of(&c, "title"), from_of(&c, "music")),
+        (10., 5., 0.)
+    );
+
+    let (_actor, mut c) = storyline_client(false);
+    let (commands, _) = c.model.storyline_room(3., 2., false).unwrap();
+    apply_storyline(&mut c, commands);
+    let a = c.model.index.layer("a").unwrap();
+    assert_eq!((a.from, a.duration), (0., 3.));
+    assert_eq!((from_of(&c, "c"), c.model.storyline_end()), (8., 12.));
+    let music = c.model.index.layer("music").unwrap();
+    assert_eq!((music.from, music.duration), (0., 12.));
+}
+
+#[test]
+fn magnetic_delete_moves_connected_clips_and_preserves_independent_tracks() {
+    for (magnetic, ids, b, c_start) in [
+        (false, &["b"][..], None, 8.),
+        (true, &["b"][..], None, 4.),
+        (true, &["a", "title"][..], Some(0.), 4.),
+    ] {
+        let (_actor, mut c) = storyline_client(magnetic);
+        edit_selection(&mut c, ids, "delete").unwrap();
+        assert!(ids.iter().all(|id| c.model.index.layer(id).is_none()));
+        assert_eq!(c.model.index.layer("b").map(|l| l.from), b);
+        assert_eq!(
+            (from_of(&c, "c"), from_of(&c, "caption")),
+            (c_start, c_start + 1.)
+        );
+        if !ids.contains(&"title") {
+            let title = c.model.index.layer("title").unwrap();
+            assert_eq!((title.from, title.duration), (5., 2.));
+        }
+        let music = c.model.index.layer("music").unwrap();
+        assert_eq!((music.from, music.duration), (0., 12.));
+    }
 }

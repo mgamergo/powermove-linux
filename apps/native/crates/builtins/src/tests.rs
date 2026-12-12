@@ -3662,7 +3662,7 @@ fn timeline_chrome_edits_stack_per_extension_and_none_is_lost() {
         "export function activate({ timeline }) {
             timeline.chrome({ rowHeight: 40 });
             timeline.chrome({ gutterWidth: 340 });
-            timeline.chrome({ showLayerNumbers: false, showTypeBadges: false, toolbarDensity: 'normal' });
+            timeline.chrome({ showLayerNumbers: false, showTypeBadges: false, magneticStyle: true, toolbarDensity: 'normal' });
         }
         export const view = () => jsx('text', { children: 'A' });",
     );
@@ -3673,12 +3673,12 @@ fn timeline_chrome_edits_stack_per_extension_and_none_is_lost() {
     finish(panels.mount_extension("chrome-a", &a, None).unwrap());
     chrome_when(&actor, |c| {
         c["timeline"]
-            == json!({"rowHeight":40,"gutterWidth":340,"showLayerNumbers":false,"showTypeBadges":false,"toolbarDensity":"normal"})
+            == json!({"rowHeight":40,"gutterWidth":340,"showLayerNumbers":false,"showTypeBadges":false,"magneticStyle":true,"toolbarDensity":"normal"})
     });
     finish(panels.mount_extension("chrome-b", &b, None).unwrap());
     chrome_when(&actor, |c| {
         c["timeline"]
-            == json!({"rowHeight":30,"gutterWidth":340,"surfaceOrder":"reversed","showLayerNumbers":false,"showTypeBadges":false,"toolbarDensity":"normal"})
+            == json!({"rowHeight":30,"gutterWidth":340,"surfaceOrder":"reversed","showLayerNumbers":false,"showTypeBadges":false,"magneticStyle":true,"toolbarDensity":"normal"})
             && c["timelineSurfaceOrder"] == "reversed"
     });
     // A leaving under B: B's row height stays; A's gutter goes back.

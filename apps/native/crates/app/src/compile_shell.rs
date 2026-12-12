@@ -1685,7 +1685,7 @@ mod tests {
             let mut document = crate::linux::project::new_project();
             document.as_object_mut().unwrap().insert(
                 "assets",
-                pm_model::json::parse(r#"{"clip":{"id":"clip","kind":"video","dur":4}}"#).unwrap(),
+                pm_model::json::parse(r#"{"clip":{"id":"clip","kind":"video","name":"Clip","dur":4,"hasAudio":true,"w":128,"h":72}}"#).unwrap(),
             );
             controller
                 .compile_open(
@@ -1752,9 +1752,49 @@ mod tests {
             assert_eq!(cursor(controller), None);
         });
         cx.run_until_parked();
-        fixture.entity.update(cx, |controller, _| {
+        let (runtime, owner) = cx.update(|cx| {
+            let controller = fixture.entity.read(cx);
             assert!(controller.builtins.project_preview.is_none());
+            let published = controller.published.as_ref().unwrap();
+            let catalog = pm_panel_media::Catalog::published(published).unwrap();
+            (controller.builtins.runtime.clone().unwrap(), catalog.stamp)
         });
+        let click = pm_panel_media::Input::Pointer {
+            id: pm_panel_media::ItemId::Asset("clip".into()),
+            phase: pm_panel_media::PointerPhase::Down,
+            button: 0,
+            nested_control: false,
+            modifiers: Default::default(),
+        };
+        let args = serde_json::to_value(pm_panel_media::v4::Request {
+            owner,
+            action: pm_panel_media::v4::Action::Input(click),
+        })
+        .unwrap();
+        finish_builtin_ticket(
+            runtime
+                .panel_command(pm_builtins::PROJECT_PANEL, "panel.project", &args)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(runtime.project_timeline_items(false).0, ["clip"]);
+        for (command, count) in [
+            ("timeline.insertClip", 1),
+            ("timeline.toggleLink", 2),
+            ("timeline.toggleLink", 1),
+            ("timeline.appendClip", 2),
+            ("undo", 1),
+        ] {
+            assert!(send_integration(&fixture, cx, command, vec![]));
+            wait_for_controller(&fixture, cx, command, |v| {
+                v.published.as_ref().unwrap().snapshot.layers(None).len() == count
+            });
+            if command == "timeline.appendClip" {
+                let layers = project_layers(&fixture, cx);
+                assert!(layers.iter().all(|l| l.kind == "video"));
+                assert!(layers.iter().any(|l| l.in_time == 4.));
+            }
+        }
     }
 
     #[gpui::test]
@@ -2162,6 +2202,15 @@ mod tests {
             assert_eq!(controller.output_mode, crate::viewer2::OutputMode::Sdr);
             assert!(controller.message.contains("not available"));
         });
+
+        assert!(send_integration(&fixture, cx, "panelLibrary", vec![]));
+        cx.run_until_parked();
+        fixture
+            .window
+            .update(cx, |editor, _, _| {
+                assert!(editor.layout.find("panel-library").is_some());
+            })
+            .unwrap();
 
         let integration = fixture.integration.clone();
         let bounds = pm_shell::layout::Rect {

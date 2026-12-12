@@ -596,11 +596,16 @@ fn real_kernel_trash_restore_keeps_document_bytes_and_archive_refuses_safely() {
         .profile
         .join("store")
         .join(format!("project.{}.json", session.project));
+    let dir = service.profile.join("caches/thumbnails");
+    std::fs::create_dir_all(&dir).unwrap();
+    let poster = crate::poster::files(&dir, &session.project).0;
+    std::fs::write(&poster, b"poster").unwrap();
     let bytes = std::fs::read(&slot).unwrap();
     service
         .execute(Command::Trash(session.project.clone()))
         .unwrap();
     assert!(service.snapshot().unwrap().rows[0].trashed);
+    assert!(poster.exists(), "Trash keeps the preview");
     assert!(matches!(
         service.execute(Command::Archive(session.project.clone())),
         Err(Failure::Unsupported(_))

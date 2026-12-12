@@ -225,80 +225,30 @@ fn captured_installed_stdio_pairs_replay_with_owner_3d_contract() {
                 && pair["response"]["result"]["tools"].is_array()
             {
                 let mut expected = pair["response"].clone();
-                let main: Value =
-                    serde_json::from_str(include_str!("../fixtures/catalog-main-c7f46a056.json"))
-                        .unwrap();
                 assert_eq!(
                     expected["result"]["tools"],
                     catalog::legacy_catalog()["tools"]
                 );
-                let studio: Value =
-                    serde_json::from_str(include_str!("../fixtures/studio3d-native-catalog.json"))
-                        .unwrap();
-                let mut tools = main["tools"].as_array().unwrap().clone();
-                let projects: Value =
-                    serde_json::from_str(include_str!("../fixtures/project-native-catalog.json"))
-                        .unwrap();
-                let media: Value =
-                    serde_json::from_str(include_str!("../fixtures/media-native-catalog.json"))
-                        .unwrap();
-                // Live viewer guidance is a pinned delta over the frozen catalog.
-                let viewer = include_bytes!("../fixtures/viewer-handles-native-catalog.json");
-                assert_eq!(
-                    pm_model::hash::sha256_hex(viewer),
-                    "8a91a83136fe5583fdc864670e713f0233d1cf9025cc7a50357c0f58b68d6293"
-                );
-                let viewer: Value = serde_json::from_slice(viewer).unwrap();
-                let speed: Value =
-                    serde_json::from_str(include_str!("../fixtures/mcp-speed-catalog.json"))
-                        .unwrap();
-                let extensions: Value = serde_json::from_str(include_str!(
-                    "../fixtures/extension-session-native-catalog.json"
-                ))
-                .unwrap();
-                for replacement in studio["tools"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .chain(projects["tools"].as_array().unwrap())
-                    .chain(media["tools"].as_array().unwrap())
-                    .chain(viewer["tools"].as_array().unwrap())
-                    .chain(extensions["tools"].as_array().unwrap())
-                {
-                    *tools
-                        .iter_mut()
-                        .find(|t| t["name"] == replacement["name"])
-                        .unwrap() = replacement.clone();
-                }
-                for tool in &mut tools {
-                    if tool["name"] == "apply_commands" {
-                        let description = tool["description"].as_str().unwrap();
-                        tool["description"] = json!(format!(
-                            "{description} Use add_marker only when requested or when a few sparse structural cues would help. edit_vector accepts target, action, pathId, animatorId, time (composition seconds) and patch. Vector actions are convertShape, addPath, append, prepend, editPoints, insert, delete, bend, cut, close, open, reverse, outlineStroke, key, setMorph, morphToLayer, morphToGeometry, setStyle, addAnimator, setAnimator, removeAnimator, reorderAnimator, setFollow, staggerChildren. Use zero-based contour and segment indices and stable point IDs. Use set_property or replace_keyframes for Path and animator channels."
-                        ));
-                    }
-                    if tool["name"] == "render_frames" {
-                        tool["inputSchema"]["properties"]["width"]["maximum"] = json!(8192);
-                    }
-                    let overlay = &speed["overlays"][tool["name"].as_str().unwrap()];
-                    if let Some(note) = overlay["note"].as_str() {
-                        tool["description"] = json!(format!(
-                            "{note}\n\n{}",
-                            tool["description"].as_str().unwrap()
-                        ));
-                    }
-                    if let Some(properties) = overlay["properties"].as_object() {
-                        tool["inputSchema"]["properties"]
-                            .as_object_mut()
-                            .unwrap()
-                            .extend(properties.clone());
-                    }
-                    if catalog::COMPOSITION_TOOLS.contains(&tool["name"].as_str().unwrap()) {
-                        tool["inputSchema"]["properties"]["compositionId"] = json!({"type":"string","minLength":1,"description":"Target composition ID from get_project_state.compositions. Omit for the open composition. Does not navigate the editor."});
-                    }
-                }
-                // The native window tools follow the pinned catalog.
+                // scene3d.rs pins the overlays. Here verify the exact wire order
+                // and Linux host capabilities, including native tools.
+                let mut tools = catalog::tools().clone();
                 tools.extend(catalog::native_tools().iter().cloned());
+                #[cfg(target_os = "linux")]
+                tools.retain(|tool| {
+                    !matches!(
+                        tool["name"].as_str(),
+                        Some(
+                            "render_frames"
+                                | "render_effect_lab"
+                                | "probe_media"
+                                | "sample_media_frames"
+                                | "media_contact_sheet"
+                                | "media_waveform"
+                                | "export_video"
+                                | "transcribe_media"
+                        )
+                    )
+                });
                 expected["result"]["tools"] = Value::Array(tools);
                 expected
             } else {
@@ -1426,7 +1376,6 @@ fn internal_editor_authority_cannot_be_forged_widened_or_used_after_revocation()
     );
 }
 
-#[test]
 #[test]
 fn paired_cut_transition_add_and_remove_uses_v1_edge_objects() {
     let f = Fixture::new();

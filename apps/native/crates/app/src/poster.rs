@@ -122,7 +122,7 @@ pub(crate) fn blank(stamp_file: &Path) -> Option<bool> {
 pub(crate) fn missing_file(dir: &Path, id: &str) -> PathBuf {
     files(dir, id).0.with_extension("missing")
 }
-/// A trashed project's poster is removed; Put Back draws it again when needed.
+/// Drop a stale poster, for example after discarding edits.
 pub(crate) fn forget(dir: &Path, id: &str) {
     let (image, stamp) = files(dir, id);
     let _ = std::fs::remove_file(missing_file(dir, id));
@@ -300,7 +300,12 @@ pub(crate) fn write(
     let kept = self::stamp(&stamp_file).and_then(|(_, at)| at);
     let mut first = None;
     let mut chosen = None;
-    for time in times(duration, kept) {
+    let samples = if shows == Some(false) {
+        vec![0.]
+    } else {
+        times(duration, kept)
+    };
+    for time in samples {
         let png = match renderer(&FrameRequest {
             time,
             width: WIDTH,

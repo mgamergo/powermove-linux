@@ -570,6 +570,7 @@ impl TimelineModel {
                     .into(),
                 )
             }
+            "timeline.toggleLink" => self.toggle_link(time)?,
             "delete" => {
                 let roots: Vec<_> = self
                     .index
@@ -605,7 +606,13 @@ impl TimelineModel {
                     .collect();
                 let locked = skipped.len();
                 let groups = skipped.iter().all(|l| l.kind == "group");
-                let mut plan = if layers.iter().any(|id| self.index.layer(id).is_some()) {
+                let mut plan = if self.mode == TimelineMode::Tracks
+                    && self.chrome.magnetic
+                    && skipped.is_empty()
+                    && let Some(plan) = self.magnetic_delete(&layers, time)
+                {
+                    plan
+                } else if layers.iter().any(|id| self.index.layer(id).is_some()) {
                     edit(
                         LayerCommand::DeleteAt {
                             layer_ids: layers,

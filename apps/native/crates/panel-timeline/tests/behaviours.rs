@@ -4099,7 +4099,6 @@ fn work_handles_quantize_absolute_time_and_cancel_peak_extension() {
     }
 }
 
-#[test]
 /// v1's keyframe menu (timeline.ts pushKeyframeMenu): a header naming what
 /// it acts on, the dialogs, the ten eases with the one every key has
 /// checked, hold, a separator, then Copy and Delete with the count.
@@ -5301,7 +5300,6 @@ fn keyframe_reveal_runs_once_per_property_in_a_live_gesture() {
     assert!(has_property(&c, "c", "opacity"));
 }
 
-#[test]
 #[test]
 fn g3_roll_tool_preserves_rotation_and_work_area_shortcuts() {
     for (key, expected) in [("r", "timeline.revealProperty:r"), ("n", "workOut")] {

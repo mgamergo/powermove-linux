@@ -45,6 +45,11 @@ test("all tagged public controls and new compositional controls export native se
       <UI.Glass surface="Toolbar" />
     </div>,
   );
+  expect(
+    [...root.host.nodes.values()].some(
+      (node) => node.props.role === "radiogroup",
+    ),
+  ).toBe(true);
   const kinds = [...root.host.nodes.values()]
     .map((n) => n.props.control)
     .filter(Boolean);
@@ -59,7 +64,6 @@ test("all tagged public controls and new compositional controls export native se
     "font",
     "point",
     "ramp",
-    "segmented",
     "select",
     "angle",
     "text",

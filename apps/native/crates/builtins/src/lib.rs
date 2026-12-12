@@ -4390,7 +4390,7 @@ fn timeline_patch(input: &Value) -> Value {
             out.insert(key.into(), json!(v));
         }
     }
-    for key in ["showLayerNumbers", "showTypeBadges"] {
+    for key in ["showLayerNumbers", "showTypeBadges", "magneticStyle"] {
         if let Some(v) = input[key].as_bool() {
             out.insert(key.into(), json!(v));
         }

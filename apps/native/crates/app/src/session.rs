@@ -315,9 +315,6 @@ pub struct Controller {
     pub(crate) recovery_cancel: Option<async_channel::Sender<()>>,
     /// Held while a project opens and its panels settle: no App Nap or
     /// background throttling.
-    #[cfg(target_os = "macos")]
-    pub(crate) busy: Option<crate::platform::Busy>,
-    #[cfg(target_os = "linux")]
     pub(crate) busy: Option<crate::platform::Busy>,
     /// The project an open is reading, shown until it lands or fails, and
     /// then until the panels have drawn it (`settling`).
@@ -397,19 +394,14 @@ pub struct Controller {
     pub(crate) workspace_json: crate::generated_panel::WorkspaceJson,
     /// Generated panels' Off/On toggles: the system's segmented control per
     /// `panel#index`, kept while the control is shown.
-    #[cfg(target_os = "macos")]
     pub(crate) generated_switches:
         std::collections::HashMap<String, Entity<pm_shell::native_control::NativeControl>>,
     #[cfg(target_os = "linux")]
-    pub(crate) generated_switches:
-        std::collections::HashMap<String, Entity<pm_shell::native_control::NativeControl>>,
+    pub(crate) panel_library: crate::panel_library::linux_library::State,
     /// This window's shell view (its live layout).
     pub(crate) shell: Option<gpui::WeakEntity<pm_shell::view::Editor>>,
     /// Cloud media offered and downloading in this window.
     pub cloud: crate::cloud_media::State,
-    #[cfg(target_os = "macos")]
-    pub captions: crate::captions_panel::State,
-    #[cfg(target_os = "linux")]
     pub captions: crate::captions_panel::State,
     pub shader: crate::shader_panel::State,
     pub takes: crate::takes_panel::State,
@@ -939,6 +931,9 @@ impl pm_shell::integration::Integration for Bridge {
             if let Some(slot) = crate::generated_panel::agent_slot(v, id, bounds, window, cx) {
                 return Some(slot);
             }
+            if id == "panel-library" {
+                return crate::panel_library::linux_library::panel(v, id, bounds, window, cx);
+            }
             let content = crate::scopes_panel::panel(v, id, cx)
                 .or_else(|| crate::captions_panel::panel(v, id, bounds, window, cx))
                 .or_else(|| crate::perf_panel::panel(v, id, cx))
@@ -1127,6 +1122,10 @@ impl pm_shell::integration::Integration for Bridge {
     }
     fn write_workspace(&self, write: pm_shell::workspace::Write, cx: &mut App) {
         self.0.read(cx).write_workspace(write);
+    }
+    #[cfg(target_os = "linux")]
+    fn contributed_panels(&self, _: &App) -> Vec<(String, String)> {
+        vec![crate::panel_library::linux_library::registration()]
     }
     #[cfg(target_os = "macos")]
     fn contributed_panels(&self, cx: &App) -> Vec<(String, String)> {
@@ -1408,11 +1407,6 @@ impl pm_shell::integration::Integration for Bridge {
     fn status_alert_pressed(&self, _window: &mut Window, cx: &mut App) {
         self.0.update(cx, |v, cx| v.show_offline_media(cx));
     }
-    #[cfg(target_os = "macos")]
-    fn drop_paths(&self, paths: Vec<PathBuf>, cx: &mut App) {
-        self.0.update(cx, |v, cx| v.import_dropped(paths, cx));
-    }
-    #[cfg(target_os = "linux")]
     fn drop_paths(&self, paths: Vec<PathBuf>, cx: &mut App) {
         self.0.update(cx, |v, cx| v.import_dropped(paths, cx));
     }
@@ -2378,6 +2372,8 @@ impl Controller {
             panel_build_views: Default::default(),
             workspace_json: Default::default(),
             generated_switches: Default::default(),
+            #[cfg(target_os = "linux")]
+            panel_library: Default::default(),
             shell: None,
             cloud: Default::default(),
             captions: Default::default(),
@@ -3516,6 +3512,96 @@ impl Controller {
             _ => {}
         }
     }
+    fn edit_into_storyline(&mut self, command: &str, cx: &mut Context<Self>) {
+        let (Some(runtime), Some(published)) =
+            (self.builtins.runtime.clone(), self.published.clone())
+        else {
+            self.note(
+                "Open a project and select media in the Project panel.".into(),
+                cx,
+            );
+            return;
+        };
+        let label = match command {
+            "timeline.insertClip" => "Insert",
+            "timeline.overwriteClip" => "Overwrite",
+            "timeline.appendClip" => "Append to Storyline",
+            _ => return,
+        };
+        let append = command == "timeline.appendClip";
+        let insert = command != "timeline.overwriteClip";
+        let time = self.time();
+        let still = self.pro_media.preferences().still();
+        let document = published.snapshot.doc_id;
+        let revision = published.revision();
+        let comp = published.snapshot.open_comp();
+        let live = self.builtins.timeline.as_ref().map(|t| t.read(cx).model());
+        let plan = cx.background_executor().spawn(async move {
+            let (assets, _) = runtime.project_timeline_items(false);
+            if assets.is_empty() {
+                return Err("Select media in the Project panel first.".to_owned());
+            }
+            let mut model = live.map(|m| m.as_ref().clone()).unwrap_or_default();
+            model.sync(&published);
+            let time = if append { model.storyline_end() } else { time };
+            let (layers, mut adds) = pm_builtins::media_import::place_items(
+                &published,
+                &assets,
+                &[],
+                time,
+                None,
+                still,
+            )?;
+            if layers.len() != assets.len() {
+                return Err("The selected media changed. Select it again.".into());
+            }
+            let mut at = time;
+            for command in &mut adds {
+                let pm_kernel::Command::Layer(pm_kernel::LayerCommand::Add(add)) = command else {
+                    return Err("Use Add to Timeline for this media type.".into());
+                };
+                if add.layer_type == "audio" {
+                    return Err("Use Add to Timeline for audio-only clips.".into());
+                }
+                add.from = Some(at);
+                at += add.duration.unwrap_or_default();
+            }
+            let (mut commands, track) = model
+                .storyline_room(time, at - time, insert)
+                .map_err(|why| why.to_string())?;
+            for command in &mut adds {
+                if let pm_kernel::Command::Layer(pm_kernel::LayerCommand::Add(add)) = command {
+                    add.track = Some(track);
+                }
+            }
+            commands.extend(adds);
+            Ok(crate::layer_commands::Plan {
+                label: label.into(),
+                commands,
+                select: Some(layers),
+                count_keys: None,
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            let result = plan.await;
+            let _ = this.update(cx, |v, cx| {
+                if !v.published.as_ref().is_some_and(|p| {
+                    p.snapshot.doc_id == document
+                        && p.revision() == revision
+                        && p.snapshot.open_comp() == comp
+                }) {
+                    v.note("The project changed. Try the edit again.".into(), cx);
+                    return;
+                }
+                match result {
+                    Ok(plan) => v.run_layer_plan_at(plan, Some(revision), cx),
+                    Err(why) => v.note(why, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
     /// The Project panel asks before removing unused media or deleting media
     /// with layer references. It applies approval in one Undo step.
     pub(crate) fn confirm_delete_media(
@@ -3717,11 +3803,13 @@ impl Controller {
             .map(|(ids, p)| (crate::layer_commands::key_count(&p, &ids), ids));
         let project = session.project.clone();
         let document = self.published.as_ref().map(|p| p.snapshot.doc_id);
-        let pending = self
-            .kernel
-            .call(&session.project, Request::new(Caller::native(), call));
+        let mut request = Request::new(Caller::native(), call);
+        if let Some(document) = document {
+            request = request.with_document(document);
+        }
+        let pending = self.kernel.call(&session.project, request);
         cx.spawn(async move |this, cx| {
-            let result = pending.await;
+            let result = kernel_pending(cx.background_executor().clone(), pending).await;
             let _ = this.update(cx, |v, cx| match result {
                 Some(Ok(ack)) => {
                     if let Reply::Throw(e) = ack.reply {
@@ -6771,6 +6859,9 @@ impl Controller {
             "native.saveTake" => {
                 crate::takes_panel::dispatch(&cmd.name, || self.save_take(cx));
             }
+            "timeline.insertClip" | "timeline.overwriteClip" | "timeline.appendClip" => {
+                self.edit_into_storyline(&cmd.name, cx);
+            }
             "native.addCompositionToTimeline" | "native.addLayerFromAsset" => {
                 if let Some(runtime) = self.builtins.runtime.clone() {
                     let compositions = cmd.name == "native.addCompositionToTimeline";
@@ -7909,6 +8000,19 @@ impl Controller {
         if matches!(name, "home" | "projects" | "leaveHome") && self.pages.shown.is_some() {
             self.leave_page(cx);
         }
+        if matches!(
+            name,
+            "timeline.insertClip" | "timeline.overwriteClip" | "timeline.appendClip"
+        ) {
+            self.edit_into_storyline(name, cx);
+            return true;
+        }
+        if name == "panelLibrary" {
+            self.host
+                .borrow()
+                .send_command("panel:toggle:panel-library", vec![]);
+            return true;
+        }
         if self.compile_panel_menu_command(name, cx) {
             return true;
         }
@@ -7961,7 +8065,12 @@ impl Controller {
             Some(Route::Timeline { .. })
                 if matches!(
                     name,
-                    "delete" | "split" | "trimIn" | "trimOut" | "moveLayerIn"
+                    "delete"
+                        | "split"
+                        | "trimIn"
+                        | "trimOut"
+                        | "moveLayerIn"
+                        | "timeline.toggleLink"
                 ) =>
             {
                 return self.compile_simple_timing_command(name, cx);

@@ -93,6 +93,9 @@ pub struct Layer {
     pub shy: bool,
     pub three_d: bool,
     pub audio_muted: bool,
+    pub embedded_audio: bool,
+    pub detached_audio: Option<String>,
+    pub speed: f64,
     pub collapsed: bool,
     pub group_collapsed: bool,
     pub preferred_track: usize,
@@ -1036,7 +1039,10 @@ impl TimelineIndex {
                 || string(layer.get("type")).as_deref() == Some("camera")
                 || string(content.and_then(|d| d.get("definition")))
                     .is_some_and(|def| def.starts_with("scene3d.")),
-            audio_muted: boolean(layer.get("d").and_then(|n| n.get("audioMuted"))),
+            audio_muted: boolean(content.and_then(|d| d.get("audioMuted"))),
+            embedded_audio: boolean(content.and_then(|d| d.get("embeddedAudio"))),
+            detached_audio: string(content.and_then(|d| d.get("detachedAudio"))),
+            speed: number(content.and_then(|d| d.get("speed"))).unwrap_or(1.),
             collapsed: string(layer.get("type")).as_deref() == Some("group")
                 || !matches!(
                     layer.get("collapsed").map(Node::kind),

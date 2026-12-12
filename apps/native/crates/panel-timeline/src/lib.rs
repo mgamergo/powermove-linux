@@ -16,6 +16,7 @@ mod session;
 pub mod snap;
 mod snapshot;
 pub mod stagger;
+mod storyline;
 pub mod tracks;
 pub mod v4;
 mod v4_actions;
@@ -122,6 +123,7 @@ pub fn focused_group_for_published(published: &Published) -> Option<String> {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TimelineChrome {
+    pub magnetic: bool,
     pub hide_type_badges: bool,
     pub toolbar_density: ToolbarDensity,
 }
@@ -146,6 +148,7 @@ impl TimelineChrome {
             _ => ToolbarDensity::Normal,
         };
         Self {
+            magnetic: matches!(field("magneticStyle"), Some(pm_model::Value::Bool(true))),
             hide_type_badges: matches!(field("showTypeBadges"), Some(pm_model::Value::Bool(false))),
             toolbar_density,
         }
