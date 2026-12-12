@@ -2,6 +2,7 @@
 use pm_studio::{gpu::Renderer, math::Vec3, scene};
 #[test]
 fn unmapped_opaque_casters_match_white_alpha_map_fallback() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let (w, h) = (96, 64);
     let mut r = Renderer::new(w, h).unwrap();
     for hardware in [false, true] {

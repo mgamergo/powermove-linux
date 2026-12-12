@@ -36,6 +36,7 @@ fn read(r: &Renderer, texture: &wgpu::Texture) -> Vec<u8> {
 
 #[test]
 fn each_layer_receives_only_its_own_pixels() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let Ok(mut r) = Renderer::new(256, 144) else {
         return;
     }; // no GPU: nothing to test

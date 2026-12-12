@@ -276,6 +276,7 @@ fn selected() -> Option<(PathBuf, Vec<Case>)> {
 
 #[test]
 fn sweep_resolves_finite_linear_color() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let Some((dir, cases)) = selected() else {
         eprintln!("NOT RUN: no private corpus scene3d capture");
         return;
@@ -334,6 +335,7 @@ fn sweep_resolves_finite_linear_color() {
 #[test]
 #[ignore = "external evidence: bun examples/scene3d_float_reference.ts --capture <capture> --out <dir>, then PM_SCENE3D_FLOAT_REF=<dir> cargo test -p pm-render --test scene3d -- --ignored displayed_pixels_prefer_supersampled_float_reference"]
 fn displayed_pixels_prefer_supersampled_float_reference() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let (capture, cases) = selected().expect("G-D1 needs a private corpus scene3d capture");
     let path = std::env::var_os("PM_SCENE3D_FLOAT_REF")
         .map(PathBuf::from)
@@ -861,6 +863,7 @@ fn programs_and_uniforms_equal_three_js() {
     ignore = "requires the disk cache for passthrough Metal shader programs"
 )]
 fn programs_come_from_the_disk_cache_and_keys_follow_content() {
+    let _gpu = pm_gpu::test_admission::acquire();
     // A scene with shadows of every kind and maps (no capture needed).
     let Some(c) = fixture()
         .iter()
@@ -985,6 +988,7 @@ fn studio_uses_the_whole_mesh_and_object_material_despite_persisted_slots() {
 /// rasterizer's) and nothing of the others, and shades it differently.
 #[test]
 fn studio_renders_object_layers_with_their_own_pixels() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let gpu = pm_gpu::Gpu::new("pm-render studio test").expect("a Metal device");
     let render = |r: &mut Scene3dRenderer, plan: &Object3dPlan| {
         let mut pool = pm_gpu::TargetPool::new();

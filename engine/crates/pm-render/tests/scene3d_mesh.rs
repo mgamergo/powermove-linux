@@ -57,6 +57,7 @@ fn rgb(m: &Map, k: &str) -> [f64; 3] {
 
 #[test]
 fn mesh_layers_equal_the_compositor() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let Some(dir) = std::env::var_os("PM_SCENE3D_REF")
         .map(std::path::PathBuf::from)
         .or_else(|| support::newest_capture("scene3d-"))

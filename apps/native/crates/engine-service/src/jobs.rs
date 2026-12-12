@@ -3012,6 +3012,7 @@ mod tests {
     /// frame fails or reports the layer, so the cache refuses it.
     #[test]
     fn a_fill_never_bypasses_a_missing_effect() {
+        let _gpu = pm_gpu::test_admission::acquire();
         let mut project: serde_json::Value =
             serde_json::from_str(include_str!("../tests/fixtures/shapes.json")).unwrap();
         project["layers"][0]["fx"] = serde_json::json!([{"id": "fx-gone", "type": "not-installed.effect", "on": true, "p": {}}]);

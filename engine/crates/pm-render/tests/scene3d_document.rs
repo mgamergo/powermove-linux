@@ -69,6 +69,7 @@ fn at(s: &[f32], x: u32, y: u32) -> (f32, f32, f32) {
 
 #[test]
 fn runs_sort_by_camera_depth_and_the_surface_is_upright() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut r = Renderer::headless().unwrap();
     // `b` (lower in the stack) is nearer the camera: within a 3D run it
     // sorts on top, so it hides `a` where they overlap.
@@ -99,6 +100,7 @@ fn runs_sort_by_camera_depth_and_the_surface_is_upright() {
 
 #[test]
 fn a_2d_layer_splits_depth_sets() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut r = Renderer::headless().unwrap();
     // A small 2D solid between them (off to the side): `a` and `b` are in
     // different sets and different runs, so the stack order holds and b's
@@ -122,6 +124,7 @@ fn a_2d_layer_splits_depth_sets() {
 
 #[test]
 fn three_d_inside_a_precomp_reports_its_depth() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut r = Renderer::headless().unwrap();
     let mut doc = project(W, H, 2.0, solid_fill("#000000"), vec![]);
     let inner = boxes(vec![], -2.0, 1.5);
@@ -188,6 +191,7 @@ fn render_view(r: &mut Renderer, doc: &Value, view: Option<ViewOverride>) -> Vec
 
 #[test]
 fn view_overrides_change_only_viewer_renders() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let doc = boxes(vec![], -2.0, 1.5);
     let mut r = Renderer::headless().unwrap();
     let plain = render(&mut r, &doc);
@@ -302,6 +306,7 @@ fn editor_camera_projection_follows_the_contract() {
 
 #[test]
 fn linear_scene_output_uses_one_tone_map_in_both_blend_modes() {
+    let _gpu = pm_gpu::test_admission::acquire();
     // The 3D pass stays linear until the composite seam. The authored scene
     // background bypasses ACES, while lit object pixels receive it once.
     // An isolated opaque layer therefore reads the same in either working
@@ -359,6 +364,7 @@ f 1 4 3 2\nf 5 6 7 8\nf 1 2 6 5\nf 2 3 7 6\nf 3 4 8 7\nf 4 1 5 8\n";
 
 #[test]
 fn obj_models_and_mesh_layers_render() {
+    let _gpu = pm_gpu::test_admission::acquire();
     struct RemoveDir(std::path::PathBuf);
     impl Drop for RemoveDir {
         fn drop(&mut self) {
@@ -498,6 +504,7 @@ fn obj_models_and_mesh_layers_render() {
 #[test]
 #[ignore]
 fn frame_time_3d_shadows_at_1080p() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut layers = vec![camera("cam", [0.0, 2.0, 7.0], true, 4.0)];
     let mut light = |id: &str, ty: &str, pos: [f64; 3]| {
         let mut l = sun(id, pos, true, 4.0);
@@ -659,6 +666,7 @@ fn frame(r: &mut Renderer, doc: &pm_model::Document) -> (Vec<f32>, Vec<String>) 
 /// meets the image layer checks.
 #[test]
 fn the_static_check_looks_inside_legacy_scenes() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut r = Renderer::headless().unwrap();
     // Built-in definitions, with one extension marked missing: the
     // reference checkerboard (`shader_layers.rs`).

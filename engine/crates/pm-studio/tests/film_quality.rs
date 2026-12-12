@@ -45,6 +45,7 @@ fn edge() -> Scene {
 }
 #[test]
 fn blackman_harris_reconstructs_hdr_coverage_before_tone_mapping() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let scene = edge();
     let (w, h) = (64, 32);
     let mut r = Renderer::new(w, h).unwrap();
@@ -88,6 +89,7 @@ fn blackman_harris_reconstructs_hdr_coverage_before_tone_mapping() {
 }
 #[test]
 fn adaptive_edges_receive_extra_samples_while_flat_pixels_converge() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let scene = edge();
     let (w, h) = (64, 32);
     let mut r = Renderer::new(w, h).unwrap();

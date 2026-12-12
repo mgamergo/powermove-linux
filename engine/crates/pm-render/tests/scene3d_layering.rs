@@ -45,6 +45,7 @@ fn expand(templates: &Value, spec: &Value) -> Value {
 
 #[test]
 fn depth_sets_and_ordering_equal_today() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let fixture: Value =
         serde_json::from_str(include_str!("fixtures/scene3d-layering.json")).unwrap();
     let templates = &fixture["templates"];

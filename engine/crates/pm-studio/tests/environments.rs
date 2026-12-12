@@ -51,6 +51,7 @@ fn center_mean(r: &mut Renderer) -> f32 {
 }
 #[test]
 fn white_furnace_and_absorbing_fog_match_energy() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut r = Renderer::new(32, 32).expect("GPU required for environment transport validation");
     r.hardware_rt = false;
     let mut s = world_scene();
@@ -103,6 +104,7 @@ fn white_furnace_and_absorbing_fog_match_energy() {
 }
 #[test]
 fn adaptive_stops_constant_pixels_and_resets() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut r = Renderer::new(32, 32).expect("GPU");
     let mut s = world_scene();
     s.world.adaptive.enabled = true;
@@ -118,6 +120,7 @@ fn adaptive_stops_constant_pixels_and_resets() {
 }
 #[test]
 fn shared_blas_and_displacement_render_in_both_traversal_paths() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut r = Renderer::new_with_hardware_rt(32, 32).expect("GPU");
     let mut s = world_scene();
     s.objects.push(Object {
@@ -174,6 +177,7 @@ fn shared_blas_and_displacement_render_in_both_traversal_paths() {
 
 #[test]
 fn spatial_light_tree_preserves_the_flat_estimator_energy() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut r = Renderer::new(32, 32).expect("GPU");
     r.hardware_rt = false;
     let mut s = world_scene();
@@ -211,6 +215,7 @@ fn spatial_light_tree_preserves_the_flat_estimator_energy() {
 
 #[test]
 fn live_fog_retains_scattering_when_the_environment_is_hidden() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut r = Renderer::new(32, 32).expect("GPU");
     let mut s = world_scene();
     s.world.hdri.as_mut().unwrap().visible = false;
@@ -229,6 +234,7 @@ fn live_fog_retains_scattering_when_the_environment_is_hidden() {
 
 #[test]
 fn live_height_fog_matches_closed_form_optical_depth() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut r = Renderer::new(32, 32).expect("GPU");
     let mut s = world_scene();
     s.camera.position = Vec3::ZERO;
@@ -252,6 +258,7 @@ fn live_height_fog_matches_closed_form_optical_depth() {
 
 #[test]
 fn metre_scenes_keep_millimetre_surface_hits() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut r = Renderer::new(32, 32).expect("GPU");
     let mut s = world_scene();
     s.camera.position = v3(0., 0., 0.001);
@@ -277,6 +284,7 @@ fn metre_scenes_keep_millimetre_surface_hits() {
 
 #[test]
 fn instance_layer_override_does_not_hide_the_geometry() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut r = Renderer::new(32, 32).expect("GPU");
     let mut s = world_scene();
     s.objects.push(Object {

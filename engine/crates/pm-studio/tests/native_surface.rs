@@ -58,6 +58,7 @@ fn read(r: &Renderer, t: &wgpu::Texture) -> Vec<u8> {
 }
 #[test]
 fn prepared_layers_share_one_filter_and_preserve_their_masks() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut r = Renderer::new(128, 72).unwrap();
     let scene = preset("chrome", "blue", 0.).unwrap();
     r.set_scene(&scene, &scene.prepare());

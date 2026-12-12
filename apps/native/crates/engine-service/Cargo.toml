@@ -61,6 +61,7 @@ core-graphics-types = "0.2"
 block = "0.1"
 
 [dev-dependencies]
+pm-gpu = { path = "../../../../engine/crates/pm-gpu", features = ["test-admission"] }
 pm-paths = { path = "../../../../engine/crates/pm-paths" }
 # The audio-status test holds and fails decoders (pm-audio's test hooks).
 pm-audio = { path = "../../../../engine/crates/pm-audio", features = ["test-hooks"] }

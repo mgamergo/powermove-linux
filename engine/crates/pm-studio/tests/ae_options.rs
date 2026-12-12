@@ -64,6 +64,7 @@ fn center(r: &mut Renderer) -> f32 {
 }
 #[test]
 fn ambient_layers_light_a_diffuse_surface_without_a_world_map_or_shadows() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut s = scene();
     s.materials.push(Material {
         specular: 0.,
@@ -91,6 +92,7 @@ fn ambient_layers_light_a_diffuse_surface_without_a_world_map_or_shadows() {
 }
 #[test]
 fn reflection_visibility_excludes_secondary_hits_and_preserves_primary_hits() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut s = scene();
     s.materials = vec![
         Material::metal(Vec3::splat(1.), 0.002),

@@ -222,6 +222,7 @@ fn draw(
 
 #[test]
 fn batched_vector_scenes_draw_the_unbatched_pixels_with_less_gpu_setup() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let doc = document(2);
     for precision in [Precision::Unorm8, Precision::Float16, Precision::Float32] {
         let gpu = pm_gpu::Gpu::new("vector batch on").unwrap();
@@ -368,6 +369,7 @@ fn large_document(level: u32) -> Arc<pm_model::Document> {
 
 #[test]
 fn sub_batched_and_split_batches_draw_the_unbatched_pixels() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let doc = large_document(2);
     let draw_large = |renderer: &mut Renderer, seconds: f64| {
         let before = pm_perf::snapshot();
@@ -432,6 +434,7 @@ fn sub_batched_and_split_batches_draw_the_unbatched_pixels() {
 /// variable is not set.
 #[test]
 fn benchmark_fixture_frames_draw_the_unbatched_pixels() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let Some(path) = std::env::var_os("PM_VECTOR_BATCH_FIXTURE") else {
         eprintln!("PM_VECTOR_BATCH_FIXTURE not set; skipped");
         return;
@@ -490,6 +493,7 @@ fn benchmark_fixture_frames_draw_the_unbatched_pixels() {
 /// the same misses and hits every frame.
 #[test]
 fn level1_source_rasters_are_reused_alike_batched_or_alone() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let doc = document(1);
     let gpu = pm_gpu::Gpu::new("vector batch level 1 on").unwrap();
     let mut batched = Renderer::new(gpu.device, gpu.queue);

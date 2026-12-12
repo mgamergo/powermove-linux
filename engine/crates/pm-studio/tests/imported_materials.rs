@@ -62,6 +62,7 @@ fn center(renderer: &Renderer) -> [f32; 3] {
 
 #[test]
 fn alpha_blended_cover_preserves_nearby_display() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut scene = scene();
     scene.materials = vec![
         Material {
@@ -123,6 +124,7 @@ fn alpha_blended_cover_preserves_nearby_display() {
 
 #[test]
 fn lit_materials_keep_layer_ids_coverage_and_denoising_guides() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut s = scene();
     s.materials.push(Material {
         emission: Vec3::splat(1.),
@@ -195,6 +197,7 @@ fn lit_materials_keep_layer_ids_coverage_and_denoising_guides() {
 
 #[test]
 fn shared_layout_and_transformed_secondary_uv_sampling_match_on_both_traversals() {
+    let _gpu = pm_gpu::test_admission::acquire();
     assert_eq!(std::mem::size_of::<GpuTri>(), 36 * 4);
     assert_eq!(std::mem::size_of::<GpuMaterial>(), 272 * 4);
     let mut s = scene();
@@ -244,6 +247,7 @@ fn shared_layout_and_transformed_secondary_uv_sampling_match_on_both_traversals(
 
 #[test]
 fn imported_volume_obeys_beer_lambert_in_geometry_units() {
+    let _gpu = pm_gpu::test_admission::acquire();
     let mut s = scene();
     s.materials.push(Material {
         transmission: 1.,
