@@ -2,6 +2,7 @@
 //! inert remote media and byte-range plans for agent replies. No HTML execution.
 //! Conversation grouping lives in pm-panel-agentpanel (work_groups).
 use super::{DocumentStamp, Flight, Ticket};
+use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 
@@ -47,15 +48,24 @@ pub fn local_media(raw: &str, home: &Path) -> Option<PathBuf> {
             return None;
         }
         url.to_file_path().ok()?
-    } else if let Some(relative) = value.strip_prefix("~/") {
-        if !home.is_absolute() {
+    } else {
+        // Agent links can escape local paths even without a file:// scheme.
+        // Decode once, before validation. to_file_path already did this for URLs.
+        if !value.starts_with('/') && !value.starts_with("~/") {
             return None;
         }
-        home.join(relative)
-    } else {
-        PathBuf::from(value)
+        let decoded = percent_decode_str(value).decode_utf8().ok()?;
+        if let Some(relative) = decoded.strip_prefix("~/") {
+            if !home.is_absolute() || Path::new(relative).is_absolute() {
+                return None;
+            }
+            home.join(relative)
+        } else {
+            PathBuf::from(decoded.as_ref())
+        }
     };
     if !path.is_absolute()
+        || path.as_os_str().as_encoded_bytes().contains(&0)
         || path.components().any(|c| matches!(c, Component::ParentDir))
         || media_type(&path).is_none()
     {
@@ -83,19 +93,15 @@ impl ReplyMedia {
         }
     }
 }
-fn file_name(value: &str) -> String {
-    let path = value.split(['?', '#']).next().unwrap_or(value);
-    path.rsplit('/')
-        .find(|s| !s.is_empty())
-        .unwrap_or(value)
-        .to_owned()
-}
 /// main's `mediaRun`: a local media path anywhere it's written; a web
 /// address only when written as an image (`![alt](https://…)`, `<img>`).
 fn media_at(target: &str, alt: &str, image: bool, home: &Path) -> Option<ReplyMedia> {
     let name = |path: &str| {
         if alt.is_empty() {
-            file_name(path)
+            path.rsplit('/')
+                .find(|s| !s.is_empty())
+                .unwrap_or(path)
+                .to_owned()
         } else {
             alt.to_owned()
         }
@@ -119,7 +125,7 @@ fn media_at(target: &str, alt: &str, image: bool, home: &Path) -> Option<ReplyMe
         let bare = target.split(['?', '#']).next().unwrap_or(target);
         return Some(ReplyMedia {
             kind: media_type(Path::new(bare)).map_or(MediaKind::Image, |(kind, _)| kind),
-            name: name(target),
+            name: name(bare),
             path: target.to_owned(),
             remote: true,
         });
@@ -361,6 +367,40 @@ mod tests {
                 ("image", "/tmp/i.gif".into(), "Logo".into(), false),
             ]
         );
+    }
+    #[test]
+    fn reply_media_decodes_local_exports_once_before_naming_and_deduplicating() {
+        let home = Path::new("/Users/p");
+        let text = "[First](~/My%20Exports/01%20-%20A%2BB.mp4) \
+            [Same](file:///Users/p/My%20Exports/01%20-%20A%2BB.mp4) \
+            /tmp/02%20-%20Caf%C3%A9%20%232.mp4 \
+            `/tmp/03%20-%20literal%2520.mp4` \
+            ![](https://example.com/clip%201.mp4?token=a%2Bb)";
+        let found = reply_media(text, home);
+        assert_eq!(found.len(), 4);
+        assert_eq!(found[0].path, "/Users/p/My Exports/01 - A+B.mp4");
+        assert_eq!(found[0].name, "01 - A+B.mp4");
+        assert_eq!(found[1].name, "02 - Café #2.mp4");
+        assert_eq!(found[2].path, "/tmp/03 - literal%20.mp4");
+        assert_eq!(
+            found[3].path,
+            "https://example.com/clip%201.mp4?token=a%2Bb"
+        );
+        assert!(found[3].remote);
+    }
+    #[test]
+    fn decoded_local_media_still_requires_a_valid_local_media_path() {
+        let home = Path::new("/Users/p");
+        for raw in [
+            "~/%2E%2E/clip.mp4",
+            "~/%2Ftmp/clip.mp4",
+            "/tmp/clip%00.mp4",
+            "file:///tmp/clip%00.mp4",
+            "%2Ftmp/clip.mp4",
+            "/tmp/clip.mp4%2Etxt",
+        ] {
+            assert_eq!(local_media(raw, home), None, "{raw}");
+        }
     }
     #[test]
     fn reply_media_never_panics_on_any_unicode_reply() {

@@ -1499,8 +1499,9 @@ function normalizeImageDest(raw: string): { path: string; remote: boolean } | nu
   if (/^https?:\/\//i.test(dest)) {
     return { path: dest, remote: true };
   }
-  if (/^file:\/\//i.test(dest)) {
-    let local = dest.slice("file://".length);
+  // Inline previews and their buttons must match the native reply media path.
+  if (/^file:\/\//i.test(dest) || dest.startsWith("/") || dest.startsWith("~/")) {
+    let local = dest.replace(/^file:\/\//i, "");
     try {
       local = decodeURIComponent(local);
     } catch {
@@ -1508,11 +1509,7 @@ function normalizeImageDest(raw: string): { path: string; remote: boolean } | nu
     }
     return local ? { path: local, remote: false } : null;
   }
-  if (
-    dest.startsWith("/") ||
-    dest.startsWith("~/") ||
-    IMAGE_PATH_EXT.test(dest)
-  ) {
+  if (IMAGE_PATH_EXT.test(dest)) {
     return { path: dest, remote: false };
   }
   return null;
