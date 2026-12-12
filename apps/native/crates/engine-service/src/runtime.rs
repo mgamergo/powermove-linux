@@ -622,6 +622,11 @@ pub trait ViewerRuntime: Send + Sync {
     fn input_event(&self, _input: f64) {}
 
     fn quality(&self, quality: policy::Quality) -> Result<()>;
+    /// Apply the viewer's explicit output mastering. Runtimes whose
+    /// presentation cannot encode it truthfully refuse; callers keep SDR.
+    fn output_mastering(&self, _mastering: crate::color::Mastering) -> Result<()> {
+        bail!("output mastering is unsupported by this viewer runtime")
+    }
     fn set_shown(&self, shown: bool) -> Result<()>;
     fn overlays(&self, stamp: policy::Stamp, time: Ticks, geometry: OverlayGeometry) -> Result<()>;
     fn status(&self) -> ViewerStatus;
@@ -1261,6 +1266,7 @@ pub mod linux_adapter {
         media_mode: MediaMode,
         output: policy::Output,
         quality: policy::Quality,
+        mastering: crate::color::Mastering,
         rate: pm_time::Rate,
         end: Option<i64>,
         surface: Option<ViewerSurfaceHandle>,
@@ -1703,9 +1709,10 @@ pub mod linux_adapter {
             self.scope.lock().unwrap().request.clone()
         }
 
-        /// The project's HDR view for Output scopes. Probing every presented
-        /// frame would make the analysis cost part of playback even though its
-        /// answer only changes with the document or a media file version.
+        /// The project's HDR view for output and Output scopes. Probing every
+        /// presented frame would make the analysis cost part of playback even
+        /// though its answer only changes with the document or a media file
+        /// version; file versions are re-probed after the recheck interval.
         fn scope_hdr_view(
             &self,
             snapshot: &Snapshot,
@@ -2031,6 +2038,7 @@ pub mod linux_adapter {
                 media_mode: MediaMode::Automatic,
                 output: request.output,
                 quality: policy::Quality::Auto,
+                mastering: crate::color::Mastering::LinearP3,
                 rate: request.rate,
                 end: request.end,
                 surface: request.surface,
@@ -2367,6 +2375,21 @@ pub mod linux_adapter {
             Ok(())
         }
 
+        fn output_mastering(&self, mastering: crate::color::Mastering) -> Result<()> {
+            mastering.params()?;
+            ensure!(
+                !matches!(mastering, crate::color::Mastering::Edr),
+                "EDR output is unsupported by the Linux viewer runtime"
+            );
+            let mut state = self.inner.state.lock().unwrap();
+            ensure!(!state.retired, "viewer runtime is retired");
+            state.mastering = mastering;
+            Inner::bump(&mut state);
+            drop(state);
+            self.inner.notify();
+            Ok(())
+        }
+
         fn set_shown(&self, shown: bool) -> Result<()> {
             let mut state = self.inner.state.lock().unwrap();
             ensure!(!state.retired, "viewer runtime is retired");
@@ -2547,7 +2570,17 @@ pub mod linux_adapter {
             // fill gives up its next band and starts its idle delay again.
             self.inner.activity.activity.touch();
             let mut media = None;
-            let (snapshot, media, composition, time, playing, playing_rate, quality_scale, run) = loop {
+            let (
+                snapshot,
+                media,
+                composition,
+                time,
+                playing,
+                playing_rate,
+                quality_scale,
+                run,
+                requested_mastering,
+            ) = loop {
                 if media.is_none() {
                     media = Some(self.inner.resolve_media()?);
                 }
@@ -2590,6 +2623,7 @@ pub mod linux_adapter {
                     state.playback.as_ref().map(|play| play.rate),
                     quality_scale,
                     state.playback.as_ref().map(|play| play.run),
+                    state.mastering,
                 );
             };
             let frame_ms = {
@@ -2619,6 +2653,13 @@ pub mod linux_adapter {
             let resources = self.inner.consumer.latest();
             let frame_time = Ticks::new(time).unwrap_or(Ticks::ZERO);
             let scene = Inner::rendered_scene(&snapshot, &composition, &media.rendered, &resources);
+            let hdr_view = self
+                .inner
+                .scope_hdr_view(&snapshot, &composition, &media.paths);
+            let output_mastering = hdr_view.map_or(requested_mastering, |view| {
+                view.mastering(requested_mastering)
+            });
+            let output_tone = hdr_view.and_then(|view| view.tone(requested_mastering));
             let disk = &self.inner.disk;
             if let Ok((width, height)) =
                 pm_export::render::composition_size(&snapshot.document, &composition)
@@ -2639,7 +2680,7 @@ pub mod linux_adapter {
                     &scene,
                     &resources.definitions,
                     None,
-                    None,
+                    output_tone.map(|tone| format!("{tone:?}")),
                     Some(self.inner.fonts.generation()),
                     snapshot.doc_id,
                     frame_time,
@@ -2652,7 +2693,12 @@ pub mod linux_adapter {
             } else {
                 crate::render_cache::PAUSED_PATIENCE
             };
-            let cached = if resources.pending {
+            let scope_request = self.inner.scope_request();
+            // A disk-cache frame already carries `output_tone`; scopes must
+            // read the pre-tone frame instead of applying or omitting tone
+            // around an already-toned source. Fresh renders write both.
+            let cached = if resources.pending || (scope_request.is_some() && output_tone.is_some())
+            {
                 None
             } else {
                 match disk.read_within(&scene, frame_time, patience) {
@@ -2667,6 +2713,7 @@ pub mod linux_adapter {
                         size.width,
                         size.height,
                         request.channels,
+                        output_mastering,
                         request.presentation_size,
                     )?;
                     self.inner.cache_hits.fetch_add(1, Ordering::Relaxed);
@@ -2680,10 +2727,13 @@ pub mod linux_adapter {
                     playing,
                     quality_scale,
                     request.channels,
+                    output_mastering,
+                    output_tone,
+                    scope_request.is_some(),
                     request.presentation_size,
                 )?,
             };
-            if let Some((config, frames)) = self.inner.scope_request() {
+            if let Some((config, frames)) = scope_request {
                 // The scope reads the same floating-point composition frame the
                 // presentation pass composited. Output analysis applies the
                 // project's delivery tone exactly as the macOS tap does.
@@ -2751,7 +2801,7 @@ pub mod linux_adapter {
                 texture: ViewerTexture::from_arc(
                     preview_frame.texture as Arc<dyn Any + Send + Sync>,
                 ),
-                mastering: crate::color::Mastering::LinearP3,
+                mastering: output_mastering,
                 cost_ms: cost.total_ms,
                 gpu_ms: cost.gpu_ms,
                 quality_scale,
@@ -3592,6 +3642,56 @@ pub mod linux_adapter {
         }
 
         #[test]
+        fn linux_output_mastering_is_validated_and_carried_to_frames() {
+            let host = host();
+            let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
+            let (_id, runtime) = host.open(request(hdr_solid_snapshot()), &feed).unwrap();
+
+            assert_eq!(
+                scope_draw(&runtime).mastering,
+                crate::color::Mastering::LinearP3
+            );
+            assert!(
+                runtime
+                    .output_mastering(crate::color::Mastering::Edr)
+                    .is_err(),
+                "Linux has no extended-linear P3 presenter"
+            );
+            assert!(
+                runtime
+                    .output_mastering(crate::color::Mastering::Pq {
+                        source_peak: 100.,
+                        target_peak: 1000.,
+                    })
+                    .is_err(),
+                "invalid mastering peaks are rejected before presentation"
+            );
+
+            runtime
+                .output_mastering(crate::color::Mastering::Pq {
+                    source_peak: 1000.,
+                    target_peak: 1000.,
+                })
+                .unwrap();
+            assert_eq!(
+                scope_draw(&runtime).mastering,
+                crate::color::Mastering::Pq {
+                    source_peak: 1000.,
+                    target_peak: 1000.,
+                }
+            );
+            runtime
+                .output_mastering(crate::color::Mastering::LinearP3)
+                .unwrap();
+            assert_eq!(
+                scope_draw(&runtime).mastering,
+                crate::color::Mastering::LinearP3
+            );
+            // See the teardown note in the caller-driven frame test.
+            std::thread::sleep(Duration::from_secs(2));
+        }
+
+        #[test]
         fn linux_output_scopes_apply_the_projects_output_tone() {
             let host = host();
             let feed = ResourceFeed::new(Arc::new(ResourceSnapshot::default()));
@@ -3627,9 +3727,13 @@ pub mod linux_adapter {
                 .collect::<Vec<_>>();
             assert_eq!(occupied.len(), 1, "a uniform solid: {occupied:?}");
             assert_eq!(occupied[0].1, &256);
-            assert!(
-                occupied[0].0 < 63,
-                "the output tone rolls HDR white below SDR white: {occupied:?}"
+            // The shared f64 tone curve takes the frame's linear white to
+            // 0.9011 and back to E code 0.9552: bin 60 of 0..=63. If scopes
+            // analyzed the already-toned presentation instead of the pre-tone
+            // frame, the same roll-off ran twice and landed in bin 59.
+            assert_eq!(
+                occupied[0].0, 60,
+                "the output tone rolls HDR white exactly once: {occupied:?}"
             );
             std::thread::sleep(Duration::from_secs(2));
         }

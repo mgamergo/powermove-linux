@@ -2,7 +2,11 @@ struct Params {
     channels: u32,
     target_width: u32,
     target_height: u32,
-    pad0: u32,
+    mastering_mode: u32,
+    mastering_source: f32,
+    mastering_target: f32,
+    mastering_reference: f32,
+    pad0: f32,
 };
 @group(0) @binding(0) var source: texture_2d<f32>;
 @group(0) @binding(1) var<uniform> params: Params;
@@ -18,11 +22,12 @@ fn dec(v: f32) -> f32 {
     return sign(v) * select(pow((m + 0.055) / 1.055, 2.4), m / 12.92, m <= 0.04045);
 }
 
-// The SDR delivery rule on one premultiplied, display-encoded sample: every
-// straight channel is clipped to 0..1, independently. The range overlay below
-// still classifies the unclipped floating-point source texel.
+// The SDR delivery rule on one premultiplied, display-encoded sample: each
+// straight colour is mapped into the SDR gamut. PQ/HLG mastering skips this
+// SDR mapping so encoded output can use the light above reference white. The
+// range overlay below still classifies the unmapped floating-point texel.
 fn deliver(c: vec4f) -> vec4f {
-    if c.a <= 0.0 {
+    if params.mastering_mode == 1u || params.mastering_mode == 2u || c.a <= 0.0 {
         return c;
     }
     let may_unpremultiply = c.a >= 0.000244140625;
@@ -36,6 +41,74 @@ fn deliver(c: vec4f) -> vec4f {
         straight = straight * c.a;
     }
     return vec4f(straight, c.a);
+}
+
+
+fn pq(n: f32) -> f32 {
+    let y = pow(max(n, 0.0) / 10000.0, 2610.0 / 16384.0);
+    return pow(
+        (3424.0 / 4096.0 + 2413.0 / 128.0 * y) / (1.0 + 2392.0 / 128.0 * y),
+        2523.0 / 32.0,
+    );
+}
+
+fn unpq(e: f32) -> f32 {
+    let p = pow(max(e, 0.0), 32.0 / 2523.0);
+    return 10000.0 * pow(
+        max(p - 3424.0 / 4096.0, 0.0) / (2413.0 / 128.0 - 2392.0 / 128.0 * p),
+        16384.0 / 2610.0,
+    );
+}
+
+// BT.2390 in display light, matching viewer.metal and pm_color::tonemap.
+fn eetf(n: f32, source_peak: f32, target_peak: f32) -> f32 {
+    let pw = pq(source_peak);
+    let m = pq(target_peak) / pw;
+    let e = clamp(pq(n) / pw, 0.0, 1.0);
+    let k = 1.5 * m - 0.5;
+    if m >= 1.0 || e < k {
+        return unpq(e * pw);
+    }
+    let t = (e - k) / (1.0 - k);
+    let t2 = t * t;
+    let t3 = t2 * t;
+    return unpq(((2.0 * t3 - 3.0 * t2 + 1.0) * k + (t3 - 2.0 * t2 + t) * (1.0 - k) + (-2.0 * t3 + 3.0 * t2) * m) * pw);
+}
+
+fn hlg(l: f32) -> f32 {
+    if l <= 1.0 / 12.0 {
+        return sqrt(3.0 * max(l, 0.0));
+    }
+    return 0.17883277 * log(12.0 * l - 0.28466892) + 0.55991073;
+}
+
+// Convert linear Rec.709 through the viewer's linear-P3 working colour into
+// the BT.2020 HDR signal selected by Mastering::params. Mode 1 is PQ and
+// mode 2 HLG; other modes are not HDR presentation on Linux.
+fn mastering(v: vec3f) -> vec3f {
+    let p3 = vec3f(
+        0.8224621 * v.r + 0.1775380 * v.g,
+        0.0331941 * v.r + 0.9668058 * v.g,
+        0.0170827 * v.r + 0.0723974 * v.g + 0.9105199 * v.b,
+    );
+    var c = vec3f(
+        0.753833 * p3.r + 0.198597 * p3.g + 0.047570 * p3.b,
+        0.045744 * p3.r + 0.941777 * p3.g + 0.012479 * p3.b,
+        -0.001210 * p3.r + 0.017602 * p3.g + 0.983609 * p3.b,
+    ) * params.mastering_reference;
+    c = vec3f(
+        eetf(c.r, params.mastering_source, params.mastering_target),
+        eetf(c.g, params.mastering_source, params.mastering_target),
+        eetf(c.b, params.mastering_source, params.mastering_target),
+    );
+    if params.mastering_mode == 1u {
+        return vec3f(pq(c.r), pq(c.g), pq(c.b));
+    }
+    c = max(c / params.mastering_target, vec3f(0.0));
+    let y = dot(c, vec3f(0.2627, 0.6780, 0.0593));
+    let gamma = 1.2 + 0.42 * (log2(params.mastering_target / 1000.0) / log2(10.0));
+    c = c * select(0.0, pow(y, 1.0 / gamma - 1.0), y > 0.0);
+    return vec3f(hlg(c.r), hlg(c.g), hlg(c.b));
 }
 
 fn texel(i: vec2i, size: vec2i) -> vec4f {
@@ -117,6 +190,10 @@ fn fragment(@builtin(position) position: vec4f) -> @location(0) vec4f {
         if outside {
             v = mix(v, vec3f(0.0, 1.0, 1.0), 0.6);
         }
+    }
+    if params.mastering_mode == 1u || params.mastering_mode == 2u {
+        v = vec3f(dec(v.r), dec(v.g), dec(v.b));
+        v = mastering(v);
     }
     return vec4f(v * c.a, c.a);
 }

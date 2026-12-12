@@ -29,6 +29,7 @@ pub struct Preview {
     installed_fonts: Option<u64>,
     prewarmed: Option<(u64, u64, Arc<ResourceSnapshot>)>,
     targets: Vec<PreviewTarget>,
+    pre_tone_targets: Vec<PreviewTarget>,
     display: Option<display::Renderer>,
 }
 
@@ -86,9 +87,10 @@ pub enum CaptureAttempt {
 }
 
 /// One interactive preview frame: the display texture handed to the window,
-/// plus the floating-point composition texture it was composited from. The
-/// source is the viewer frame scopes analyze; the display pass only scales it
-/// and applies presentation channel conversion.
+/// plus the floating-point composition frame scopes analyze. When output
+/// tone-mapping is part of presentation, the display pass composites the toned
+/// target while `source` stays the same frame before that output tone; the
+/// Output scopes apply delivery tone exactly once.
 pub struct PreviewFrame {
     pub texture: Arc<wgpu::Texture>,
     pub source: Arc<wgpu::Texture>,
@@ -212,6 +214,7 @@ impl Preview {
             installed_fonts: None,
             prewarmed: None,
             targets: Vec::new(),
+            pre_tone_targets: Vec::new(),
             display: None,
         }
     }
@@ -323,6 +326,8 @@ impl Preview {
         request.output_kind = OutputKind::Final;
         request.viewer = true;
         request.read_ahead = false;
+        request.output_tone = crate::color::HdrView::of(&snapshot.document, &composition, media)
+            .and_then(|view| view.tone(crate::color::Mastering::LinearP3));
 
         let target = Target::new(
             self.renderer.device(),
@@ -399,10 +404,11 @@ impl Preview {
             self.renderer.queue(),
             &target.texture,
             crate::Channels::Rgb,
+            crate::color::Mastering::LinearP3,
             size[0],
             size[1],
             None,
-        );
+        )?;
         let remaining = time_left("the composition did not finish rendering")?;
         let rgba8 = pm_gpu::readback::read_raw_timeout(
             self.renderer.device(),
@@ -427,6 +433,9 @@ impl Preview {
         playing: bool,
         quality_scale: f64,
         channels: Channels,
+        mastering: crate::color::Mastering,
+        output_tone: Option<pm_render::OutputTone>,
+        scopes: bool,
         presentation_size: [u32; 2],
     ) -> Result<PreviewFrame> {
         self.prewarm(snapshot, resources)?;
@@ -448,6 +457,7 @@ impl Preview {
         let mut request = RenderRequest::sized(size, Precision::Float16);
         request.read_ahead = playing;
         request.viewer = true;
+        request.output_tone = output_tone;
 
         self.targets.retain(|slot| {
             (slot.target.width(), slot.target.height()) == (size.width, size.height)
@@ -474,6 +484,37 @@ impl Preview {
                 self.targets.last().unwrap()
             }
         };
+        // Scopes analyze the frame before the viewer's output tone. Writing it
+        // is only the renderer's final color pass again, not a second composition
+        // render; no target exists for the common untoned or unscoped frame.
+        let pre_tone = scopes && output_tone.is_some();
+        self.pre_tone_targets.retain(|slot| {
+            (slot.target.width(), slot.target.height()) == (size.width, size.height)
+        });
+        if pre_tone
+            && !self
+                .pre_tone_targets
+                .iter()
+                .any(|slot| Arc::strong_count(&slot.texture) == 1)
+        {
+            let target = Target::new(
+                self.renderer.device(),
+                "Powermove pre-tone scope frame",
+                size.width,
+                size.height,
+                wgpu::TextureFormat::Rgba16Float,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            );
+            let texture = Arc::new(target.texture.clone());
+            self.pre_tone_targets
+                .push(PreviewTarget { target, texture });
+        }
+        let pre_tone_slot = pre_tone.then(|| {
+            self.pre_tone_targets
+                .iter()
+                .find(|slot| Arc::strong_count(&slot.texture) == 1)
+                .expect("a pre-tone target was just made available")
+        });
         // The preview draws on the window's device and queue, which GPUI also
         // submits to. A frame is timed from its encode to the queue drain that
         // carries both the render and display submissions; the timestamp
@@ -486,15 +527,28 @@ impl Preview {
             .clone()
             .map(|span| span as Arc<dyn CommandBracket>);
         self.renderer.set_bracket(bracket);
-        let result = self.renderer.render_into(
-            &snapshot.document,
-            &composition,
-            time,
-            &request,
-            media,
-            &slot.target,
-            None,
-        );
+        let result = if let Some(pre_tone) = pre_tone_slot {
+            self.renderer.render_into_with_pre_tone(
+                &snapshot.document,
+                &composition,
+                time,
+                &request,
+                media,
+                &slot.target,
+                None,
+                &pre_tone.target,
+            )
+        } else {
+            self.renderer.render_into(
+                &snapshot.document,
+                &composition,
+                time,
+                &request,
+                media,
+                &slot.target,
+                None,
+            )
+        };
         self.renderer.set_bracket(None);
         // Bound the number of preview submissions in flight and let the engine
         // check the shader watchdog before handing the surface to GPUI. On
@@ -526,10 +580,11 @@ impl Preview {
             self.renderer.queue(),
             &slot.texture,
             channels,
+            mastering,
             presentation_size[0],
             presentation_size[1],
             None,
-        );
+        )?;
         // Not a per-submission fence — wgpu has none: the callback hangs on
         // this registration's submission index and fires once every submission
         // up to it has finished, so a window frame still executing ahead of it
@@ -557,7 +612,7 @@ impl Preview {
         };
         Ok(PreviewFrame {
             texture,
-            source: slot.texture.clone(),
+            source: pre_tone_slot.map_or_else(|| slot.texture.clone(), |slot| slot.texture.clone()),
             failure,
             cost: FrameCost {
                 total_ms,
@@ -575,6 +630,7 @@ impl Preview {
         width: u32,
         height: u32,
         channels: Channels,
+        mastering: crate::color::Mastering,
         presentation_size: [u32; 2],
     ) -> Result<PreviewFrame> {
         ensure!(width > 0 && height > 0, "empty cached frame");
@@ -650,10 +706,11 @@ impl Preview {
             self.renderer.queue(),
             &texture,
             channels,
+            mastering,
             presentation_size[0],
             presentation_size[1],
             None,
-        );
+        )?;
         self.renderer.wait_idle();
         if let Some(error) = self.renderer.watchdog_stopped() {
             bail!("{error}");
