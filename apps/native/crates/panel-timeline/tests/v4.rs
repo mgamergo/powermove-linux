@@ -1517,6 +1517,10 @@ fn storyline_client(magnetic: bool) -> (KernelActor, TimelineClient) {
     {"id":"c","name":"C","type":"video","group":"group","from":8,"dur":4,"on":true,"p":{},"d":{"asset":"A3","trim":0}},
     {"id":"music","name":"Music","type":"audio","from":0,"dur":12,"on":true,"p":{}}
     ]}"#).unwrap();
+    open_storyline(value, magnetic)
+}
+
+fn open_storyline(value: pm_model::Value, magnetic: bool) -> (KernelActor, TimelineClient) {
     let actor = KernelActor::spawn(KernelConfig::default());
     block_on(actor.handle().open("P", OpenSource::Untitled(value)))
         .unwrap()
@@ -1606,6 +1610,22 @@ fn detached_audio_only_relinks_in_sync() {
     assert!(toggle(&mut c, "a").is_err());
     assert_eq!(c.model.index.layer(&id).unwrap().fade_in, 0.5);
     change(&mut c, &id, "fadeIn", 0.);
+    // Loaded projects can animate visibility even when the audio UI only
+    // offers a switch. Relinking must leave those channels intact.
+    for (solo, on) in [
+        (true, json!(true)),
+        (false, json!({"v":true,"kf":[{"i":"hide","t":1,"v":false}]})),
+        (false, json!({"v":true,"kf":[],"expr":"time > 1"})),
+    ] {
+        let project = json!({"id":"P","compId":"C","fps":30,"dur":4,"w":100,"h":100,"layers":[
+            {"id":"a","type":"video","from":0,"dur":4,"on":true,"p":{},
+             "d":{"asset":"A1","embeddedAudio":true,"audioMuted":true,"detachedAudio":"sound"}},
+            {"id":"sound","type":"audio","from":0,"dur":4,"on":on,"solo":solo,"p":{},"d":{"asset":"A1"}}
+        ]});
+        let (_actor, mut loaded) = open_storyline(parse(&project.to_string()).unwrap(), false);
+        assert!(toggle(&mut loaded, "a").is_err(), "solo={solo}, on={on}");
+        assert!(loaded.model.index.layer("sound").is_some());
+    }
     toggle(&mut c, &id).unwrap();
     assert!(c.model.index.layer(&id).is_none());
     let video = c.model.index.layer("a").unwrap();
@@ -1614,7 +1634,19 @@ fn detached_audio_only_relinks_in_sync() {
     change(&mut c, "a", "speed", 2.);
     assert!(toggle(&mut c, "a").is_err());
     change(&mut c, "a", "speed", 1.);
-    change(&mut c, "a", "timeRemap", 1.);
+    // Removing the final sourceTime key still leaves a constant remap.
+    let patch = parse(r#"{"timeRemap":{"v":true,"kf":[]},"sourceTime":{"v":3,"kf":[]}}"#).unwrap();
+    apply_storyline(
+        &mut c,
+        vec![
+            pm_kernel::ContentCommand::Set {
+                layer_id: "a".into(),
+                patch: patch.as_object().unwrap().clone(),
+                time: 0.,
+            }
+            .into(),
+        ],
+    );
     assert!(toggle(&mut c, "a").is_err());
     change(&mut c, "a", "timeRemap", 0.);
 

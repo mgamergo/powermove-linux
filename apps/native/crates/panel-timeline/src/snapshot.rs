@@ -88,6 +88,7 @@ pub struct Layer {
     pub locked: bool,
     pub effectively_locked: bool,
     pub visible: bool,
+    pub(crate) visibility_animated: bool,
     pub solo: bool,
     /// Shy: left out of the timeline's rows while Hide Shy Layers is on.
     pub shy: bool,
@@ -992,23 +993,23 @@ impl TimelineIndex {
             .filter_map(|m| string(m.get("id")))
             .collect();
         let field = |key: &str| content.and_then(|d| d.get(key));
-        let channel_value =
-            |n: Option<&Node>| number(n).or_else(|| number(n.and_then(|n| n.get("v"))));
+        let base = |key| field(key).map(|n| n.get("v").unwrap_or(n));
         let gain_key = if audio { "gain" } else { "audioGain" };
-        let animated = |key| field(key).is_some_and(|g| {
-            matches!(g.get("kf").map(Node::kind), Some(NodeKind::Array(k)) if !k.is_empty())
+        let animated = |g: &Node| {
+            !array(g.get("kf")).is_empty()
                 || string(g.get("expr")).is_some_and(|e| !e.is_empty())
-        });
-        let fade = |key: &str| channel_value(field(key)).filter(|f| *f > 0.).unwrap_or(0.);
+        };
+        let fade = |key| number(base(key)).unwrap_or(0.).max(0.);
+        let remap = base("timeRemap");
         let mut read = Layer {
-            gain: channel_value(field(gain_key))
+            gain: number(base(gain_key))
                 .filter(|g| *g >= 0.)
                 .unwrap_or(1.),
-            gain_animated: animated(gain_key),
+            gain_animated: field(gain_key).is_some_and(animated),
             fade_in: fade("fadeIn"),
             fade_out: fade("fadeOut"),
-            trim: channel_value(field("trim")).unwrap_or(0.).max(0.),
-            speed: channel_value(field("speed")).unwrap_or(1.),
+            trim: number(base("trim")).unwrap_or(0.).max(0.),
+            speed: number(base("speed")).unwrap_or(1.),
             complex_timing: [
                 "trim",
                 "speed",
@@ -1018,9 +1019,10 @@ impl TimelineIndex {
                 "fadeOut",
             ]
             .into_iter()
+            .filter_map(field)
             .any(animated)
-                || channel_value(field("timeRemap")).unwrap_or(0.) != 0.
-                || boolean(field("timeRemap")),
+                || number(remap).unwrap_or(0.) != 0.
+                || boolean(remap),
             asset,
             missing_effects,
             transitions,
@@ -1045,6 +1047,7 @@ impl TimelineIndex {
                     Some(NodeKind::Bool(false))
                 ),
             },
+            visibility_animated: layer.get("on").is_some_and(animated),
             solo: boolean(layer.get("solo")),
             shy: boolean(layer.get("shy")),
             three_d: boolean(layer.get("threeD"))

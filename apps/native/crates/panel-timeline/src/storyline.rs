@@ -231,7 +231,9 @@ impl TimelineModel {
                             video.name.to_string_lossy()
                         )));
                     }
-                    if a.gain_animated
+                    if a.solo
+                        || a.visibility_animated
+                        || a.gain_animated
                         || a.has_keyframed_channels()
                         || a.fade_in > 0.
                         || a.fade_out > 0.
