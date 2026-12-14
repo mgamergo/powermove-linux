@@ -40,6 +40,7 @@ pub mod media_jobs;
 pub mod save;
 mod transaction;
 
+use indexmap::IndexMap;
 use std::collections::HashSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -210,16 +211,19 @@ impl MediaEntry {
     }
 }
 
-/// Embedded media by asset id, in file order.
+/// Provenance is independent of whether the bytes are in a file or memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Provenance {
+    Owned,
+    Linked,
+    ProxyOnly,
+}
+
+/// Media by asset id, in file order. The entry and its provenance change
+/// together, including when an edit replaces the bytes of an existing id.
 #[derive(Clone, Debug, Default)]
 pub struct MediaTable {
-    entries: Arc<Vec<MediaEntry>>,
-    /// Explicit provenance, independent of File vs Memory. Generated/imported
-    /// owned files must never be mistaken for source links.
-    linked: Arc<HashSet<JsString>>,
-    /// Bytes known to be a playback proxy whatever the asset record says
-    /// (the first launch found the original gone). Never an export's original.
-    proxy_only: Arc<HashSet<JsString>>,
+    entries: Arc<IndexMap<JsString, (MediaEntry, Provenance)>>,
 }
 
 impl MediaTable {
@@ -229,7 +233,7 @@ impl MediaTable {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &MediaEntry> {
-        self.entries.iter()
+        self.entries.values().map(|(entry, _)| entry)
     }
 
     pub fn len(&self) -> usize {
@@ -241,18 +245,16 @@ impl MediaTable {
     }
 
     pub fn get(&self, id: &str) -> Option<&MediaEntry> {
-        self.entries.iter().find(|e| e.id == *id)
+        self.entries.get(id.as_bytes()).map(|(entry, _)| entry)
     }
 
     /// Adds or replaces an entry by id; an existing id keeps its position.
     pub fn insert(&mut self, entry: MediaEntry) {
-        Arc::make_mut(&mut self.linked).remove(&entry.id);
-        Arc::make_mut(&mut self.proxy_only).remove(&entry.id);
-        let entries = Arc::make_mut(&mut self.entries);
-        match entries.iter_mut().find(|e| e.id == entry.id) {
-            Some(slot) => *slot = entry,
-            None => entries.push(entry),
-        }
+        self.store(entry, Provenance::Owned);
+    }
+
+    fn store(&mut self, entry: MediaEntry, provenance: Provenance) {
+        Arc::make_mut(&mut self.entries).insert(entry.id.clone(), (entry, provenance));
     }
 
     /// Register a source link after admission has verified its complete digest.
@@ -266,33 +268,31 @@ impl MediaTable {
                 "A source link needs a verified SHA-256.".into(),
             ));
         }
-        let id = entry.id.clone();
-        self.insert(entry);
-        Arc::make_mut(&mut self.linked).insert(id);
+        self.store(entry, Provenance::Linked);
         Ok(())
     }
 
     pub fn is_linked(&self, id: &JsString) -> bool {
-        self.linked.contains(id)
+        matches!(self.entries.get(id), Some((_, Provenance::Linked)))
     }
 
     /// Adds bytes that are a playback proxy of an original that is gone.
     pub fn insert_proxy_only(&mut self, entry: MediaEntry) {
-        let id = entry.id.clone();
-        self.insert(entry);
-        Arc::make_mut(&mut self.proxy_only).insert(id);
+        self.store(entry, Provenance::ProxyOnly);
     }
 
     /// Whether `id`'s bytes are a proxy whose original is gone.
     pub fn is_proxy_only(&self, id: &str) -> bool {
-        self.proxy_only.iter().any(|p| *p == *id)
+        matches!(
+            self.entries.get(id.as_bytes()),
+            Some((_, Provenance::ProxyOnly))
+        )
     }
 
     pub fn remove(&mut self, id: &str) -> Option<MediaEntry> {
-        let pos = self.entries.iter().position(|e| e.id == *id)?;
-        let entry = Arc::make_mut(&mut self.entries).remove(pos);
-        Arc::make_mut(&mut self.linked).remove(&entry.id);
-        Arc::make_mut(&mut self.proxy_only).remove(&entry.id);
+        // A miss must not copy a published snapshot or change its identity.
+        let index = self.entries.get_index_of(id.as_bytes())?;
+        let (_, (entry, _)) = Arc::make_mut(&mut self.entries).shift_remove_index(index)?;
         Some(entry)
     }
 }

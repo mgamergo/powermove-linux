@@ -32,6 +32,42 @@ fn fixture() -> Value {
 /// app pruned after each save, never the newest; generations earlier builds
 /// archived go too; recovery copies and unknown files stay.
 #[test]
+fn media_replacements_keep_file_order_and_isolate_published_provenance() {
+    let entry = |id: &str| MediaEntry {
+        id: id.into(),
+        media_type: "audio/wav".into(),
+        revision: "1".into(),
+        source: MediaSource::Memory(Arc::from([1u8])),
+    };
+    let mut table = MediaTable::default();
+    table.insert(entry("A"));
+    table.insert_proxy_only(entry("B"));
+    table.insert(entry("C"));
+    let published = table.clone();
+    assert!(table.remove("absent").is_none());
+    assert!(table.shares_entries_with(&published));
+
+    let mut linked = entry("B");
+    linked.source = MediaSource::File {
+        path: "linked.wav".into(),
+        length: 1,
+        sha256: Some(durable::hex(&Sha256::digest([1]))),
+    };
+    table.insert_link(linked).unwrap();
+    assert!(!table.shares_entries_with(&published));
+    assert!(published.is_proxy_only("B"));
+    assert!(!table.is_proxy_only("B"));
+    assert!(table.is_linked(&"B".into()));
+    table.insert(entry("B"));
+    assert!(!table.is_linked(&"B".into()));
+    let ids = |t: &MediaTable| t.iter().map(|e| e.id.to_string()).collect::<Vec<_>>();
+    assert_eq!(ids(&table), ["A", "B", "C"]);
+    assert_eq!(table.remove("A").unwrap().id, "A");
+    assert_eq!(ids(&table), ["B", "C"]);
+    assert_eq!(table.get("C").unwrap().id, "C");
+}
+
+#[test]
 fn backup_budgets_keep_the_newest_generations_and_delete_older_ones() {
     let dir = Scratch::new();
     let policy = BackupPolicy {
