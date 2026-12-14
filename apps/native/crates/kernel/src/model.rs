@@ -11,8 +11,9 @@
 
 pub(crate) mod animation;
 
-use pm_model::patch::PathPart;
-use pm_model::{JsString, Node, NodeKind};
+use pm_model::json::write::{JsonTree, View};
+use pm_model::{Document, JsString, Node, NodeKind, Patch, PathPart};
+use std::sync::Arc;
 
 /// Where a layer lives: which composition, and its index there *right now*.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -810,6 +811,28 @@ fn free_key_id(
     }
 }
 
+fn push_key_field(path: &mut String, name: &JsString) {
+    if !path.is_empty() {
+        path.push('.');
+    }
+    match name.as_str() {
+        Some(text) => path.push_str(text),
+        None => path.push_str(&name.to_string_lossy()),
+    }
+}
+
+// Path components follow a record's id even if its siblings move.
+fn push_key_record(path: &mut String, index: usize, id: Option<&str>) {
+    use std::fmt::Write;
+    if !path.is_empty() {
+        path.push('.');
+    }
+    match id {
+        Some(id) => path.push_str(id),
+        None => write!(path, "{index}").expect("writing to a String"),
+    }
+}
+
 /// Operations naming the keys an Undo or Redo (`ops`) left without an id,
 /// or with a derived id another key of their track already has (history
 /// written before a save names them by older places): each gets a free
@@ -821,7 +844,8 @@ pub(crate) fn naming_ops(root: &Node, ops: Option<&[pm_model::Op]>) -> Vec<pm_mo
     // without operations.
     let mut every = ops.is_none();
     let ops = ops.unwrap_or_default();
-    let mut touched: std::collections::HashSet<(String, usize)> = Default::default();
+    let mut touched: std::collections::HashMap<String, std::collections::BTreeSet<usize>> =
+        Default::default();
     let key_of = |p: &PathPart| p.property_key().to_string_lossy();
     for op in ops {
         let path = op.path();
@@ -838,7 +862,7 @@ pub(crate) fn naming_ops(root: &Node, ops: Option<&[pm_model::Op]>) -> Vec<pm_mo
         };
         match rest.first() {
             Some(PathPart::Index(i)) => {
-                touched.insert((comp, *i as usize));
+                touched.entry(comp).or_default().insert(*i as usize);
             }
             _ => every = true,
         }
@@ -858,18 +882,15 @@ pub(crate) fn naming_ops(root: &Node, ops: Option<&[pm_model::Op]>) -> Vec<pm_mo
             NodeKind::Object(map) => {
                 if let Some(NodeKind::Array(keys)) = map.get("kf".as_bytes()).map(Node::kind) {
                     let mut taken = std::collections::HashSet::new();
-                    let ids: Vec<Option<&str>> = keys
-                        .iter()
-                        .map(|k| k.get("i").and_then(Node::as_str))
-                        .collect();
-                    // A stored id is kept; a derived one only the first time.
-                    for id in ids.iter().flatten().filter(|i| !is_derived_key_id(i)) {
-                        taken.insert((*id).to_owned());
-                    }
-                    for (index, id) in ids.iter().enumerate() {
-                        let keep =
-                            id.is_some_and(|i| !is_derived_key_id(i) || taken.insert(i.to_owned()));
-                        if keep || !matches!(keys[index].kind(), NodeKind::Object(_)) {
+                    // Only derived names can collide with a generated id.
+                    // Keep the first occurrence in track order.
+                    for (index, key) in keys.iter().enumerate() {
+                        if !matches!(key.kind(), NodeKind::Object(_)) {
+                            continue;
+                        }
+                        if let Some(id) = key.get("i").and_then(Node::as_str)
+                            && (!is_derived_key_id(id) || taken.insert(id.to_owned()))
+                        {
                             continue;
                         }
                         let fresh = free_key_id(&mut taken, comp, layer, name, index, keys.len());
@@ -892,10 +913,7 @@ pub(crate) fn naming_ops(root: &Node, ops: Option<&[pm_model::Op]>) -> Vec<pm_mo
                         continue;
                     }
                     let len = name.len();
-                    if !name.is_empty() {
-                        name.push('.');
-                    }
-                    name.push_str(&k.to_string_lossy());
+                    push_key_field(name, k);
                     at.push(PathPart::Key(k.clone()));
                     walk(child, at, name, comp, layer, out);
                     at.pop();
@@ -908,13 +926,7 @@ pub(crate) fn naming_ops(root: &Node, ops: Option<&[pm_model::Op]>) -> Vec<pm_mo
                         continue;
                     }
                     let len = name.len();
-                    if !name.is_empty() {
-                        name.push('.');
-                    }
-                    match child.get("id").and_then(Node::as_str) {
-                        Some(id) => name.push_str(id),
-                        None => name.push_str(&i.to_string()),
-                    }
+                    push_key_record(name, i, child.get("id").and_then(Node::as_str));
                     at.push(PathPart::Index(i as f64));
                     walk(child, at, name, comp, layer, out);
                     at.pop();
@@ -949,18 +961,24 @@ pub(crate) fn naming_ops(root: &Node, ops: Option<&[pm_model::Op]>) -> Vec<pm_mo
         let NodeKind::Array(items) = layers.kind() else {
             continue;
         };
-        for (i, layer) in items.iter().enumerate() {
-            if !every && !touched.contains(&(comp.clone(), i)) {
-                continue;
+        let mut path = at;
+        let mut name = String::new();
+        let mut visit = |i: usize, layer: &Node| {
+            let id = layer.get("id").and_then(Node::as_str).unwrap_or_default();
+            path.push(i.into());
+            walk(layer, &mut path, &mut name, &comp, id, &mut out);
+            path.pop();
+        };
+        if every {
+            for (i, layer) in items.iter().enumerate() {
+                visit(i, layer);
             }
-            let id = layer
-                .get("id")
-                .and_then(Node::as_str)
-                .unwrap_or_default()
-                .to_owned();
-            let mut path = at.clone();
-            path.push(PathPart::Index(i as f64));
-            walk(layer, &mut path, &mut String::new(), &comp, &id, &mut out);
+        } else if let Some(indices) = touched.get(&comp) {
+            for &i in indices {
+                if let Some(layer) = items.get(i) {
+                    visit(i, layer);
+                }
+            }
         }
     }
     out
@@ -1001,10 +1019,16 @@ pub fn name_keys_without_ids(project: &mut pm_model::Value) {
     fn walk(v: &mut Value, comp: &str, layer: &str, path: &mut String) {
         match v {
             Value::Object(m) => {
-                if let Some(Value::Array(keys)) = m.get_mut("kf") {
-                    let mut taken: std::collections::HashSet<String> = keys
+                if let Some(Value::Array(keys)) = m.get_mut("kf")
+                    && keys
                         .iter()
-                        .filter_map(|k| k.get("i").and_then(Value::as_str).map(str::to_owned))
+                        .any(|key| matches!(key, Value::Object(k) if !k.contains_key("i")))
+                {
+                    let mut taken = keys
+                        .iter()
+                        .filter_map(|key| key.get("i").and_then(Value::as_str))
+                        .filter(|id| is_derived_key_id(id))
+                        .map(str::to_owned)
                         .collect();
                     let len = keys.len();
                     for (index, key) in keys.iter_mut().enumerate() {
@@ -1017,31 +1041,24 @@ pub fn name_keys_without_ids(project: &mut pm_model::Value) {
                     }
                 }
                 for (name, child) in m.iter_mut() {
-                    if name.as_bytes() == b"kf" {
+                    if name.as_bytes() == b"kf"
+                        || !matches!(child, Value::Object(_) | Value::Array(_))
+                    {
                         continue;
                     }
                     let len = path.len();
-                    if !path.is_empty() {
-                        path.push('.');
-                    }
-                    path.push_str(&name.to_string_lossy());
+                    push_key_field(path, name);
                     walk(child, comp, layer, path);
                     path.truncate(len);
                 }
             }
             Value::Array(items) => {
                 for (i, child) in items.iter_mut().enumerate() {
-                    let len = path.len();
-                    // A record is named by its id: the path stays the same
-                    // when a sibling is added or removed before it.
-                    let name = child
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .map_or_else(|| i.to_string(), str::to_owned);
-                    if !path.is_empty() {
-                        path.push('.');
+                    if !matches!(child, Value::Object(_) | Value::Array(_)) {
+                        continue;
                     }
-                    path.push_str(&name);
+                    let len = path.len();
+                    push_key_record(path, i, child.get("id").and_then(Value::as_str));
                     walk(child, comp, layer, path);
                     path.truncate(len);
                 }
@@ -1050,13 +1067,14 @@ pub fn name_keys_without_ids(project: &mut pm_model::Value) {
         }
     }
     fn layers(list: Option<&mut Value>, comp: &str) {
+        let mut path = String::new();
         for layer in list.and_then(Value::as_array_mut).into_iter().flatten() {
             let id = layer
                 .get("id")
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
-            walk(layer, comp, &id, &mut String::new());
+            walk(layer, comp, &id, &mut path);
         }
     }
     let Some(root) = project.as_object_mut() else {
@@ -1111,43 +1129,24 @@ pub fn strip_derived_key_ids(project: &mut pm_model::Value) {
 // (`commands::channels::materialize`, `commands::vector::edit_path`), so its
 // channel is real data and stays; so is an authored animator record.
 
-/// Whether `node` is a marker the legacy-vertex upgrade wrote.
-fn legacy_marker(node: &Node) -> bool {
-    match node.kind() {
-        NodeKind::Bool(marked) => *marked,
-        NodeKind::Number(n) => *n != 0.0 && !n.is_nan(),
-        NodeKind::String(s) => !s.as_bytes().is_empty(),
+/// A marker means the same thing on the parsed value and the revisioned tree.
+fn legacy_marker(value: &impl JsonTree) -> bool {
+    match value.view() {
+        View::Bool(marked) => marked,
+        View::Number(n) => n != 0.0 && !n.is_nan(),
+        View::String(s) => !s.as_bytes().is_empty(),
         _ => false,
     }
 }
 
-fn is_legacy_vertex_channel_node(node: &Node) -> bool {
-    node.get("legacyVertices").is_some_and(legacy_marker)
+fn is_legacy_vertex_channel(value: &impl JsonTree) -> bool {
+    matches!(value.view(), View::Object(map)
+        if map.get(b"legacyVertices".as_slice()).is_some_and(legacy_marker))
 }
 
-fn is_legacy_native_animator_node(node: &Node) -> bool {
-    node.get("legacyNative").is_some_and(legacy_marker)
-}
-
-/// The value twin of [`legacy_marker`], so the two walks agree on a file.
-fn marker_value(value: &pm_model::Value) -> bool {
-    match value {
-        pm_model::Value::Bool(marked) => *marked,
-        pm_model::Value::Number(n) => *n != 0.0 && !n.is_nan(),
-        pm_model::Value::String(s) => !s.as_bytes().is_empty(),
-        _ => false,
-    }
-}
-
-/// Whether `value` is a channel the legacy-vertex upgrade wrote.
-fn is_legacy_vertex_channel(value: &pm_model::Value) -> bool {
-    matches!(value, pm_model::Value::Object(map)
-        if map.get("legacyVertices").is_some_and(marker_value))
-}
-
-fn is_legacy_native_animator(value: &pm_model::Value) -> bool {
-    matches!(value, pm_model::Value::Object(map)
-        if map.get("legacyNative").is_some_and(marker_value))
+fn is_legacy_native_animator(value: &impl JsonTree) -> bool {
+    matches!(value.view(), View::Object(map)
+        if map.get(b"legacyNative".as_slice()).is_some_and(legacy_marker))
 }
 
 /// Takes every member the legacy-vertex upgrade wrote off a project value
@@ -1206,204 +1205,179 @@ pub fn strip_derived_markers(value: &mut pm_model::Value) {
     }
 }
 
-/// The document without its [`is_legacy_vertex_channel`]s, for a save: the
-/// same document when it has none.
-pub fn without_legacy_vertex_channels(
-    document: &std::sync::Arc<pm_model::Document>,
-) -> std::sync::Arc<pm_model::Document> {
-    std::sync::Arc::new(legacy_vertex_channels_stripped(document))
+/// Saving needs both the journal base (legacy channels removed) and
+/// the on-disk form (derived key ids removed too). Collect the two sets
+/// of leaf deletes together. A discarded channel needs no further edits.
+#[derive(Default)]
+struct FileEdits {
+    legacy: Vec<Patch>,
+    ids: Vec<Patch>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Remove {
+    Legacy,
+    KeyIds,
+    Both,
+}
+
+impl FileEdits {
+    fn collect(document: &Document, remove: Remove) -> Self {
+        let mut edits = Self::default();
+        if let Some(root) = document.root() {
+            edits.visit(root, &mut Vec::new(), remove);
+        }
+        edits
+    }
+
+    fn visit(&mut self, node: &Node, path: &mut Vec<PathPart>, remove: Remove) {
+        match node.kind() {
+            NodeKind::Object(map) => {
+                for (name, child) in map.iter() {
+                    if !matches!(child.kind(), NodeKind::Object(_) | NodeKind::Array(_)) {
+                        continue;
+                    }
+                    path.push(name.clone().into());
+                    let discard = match (name.as_bytes(), child.kind()) {
+                        (b"path", _) if remove != Remove::KeyIds => is_legacy_vertex_channel(child),
+                        (b"shapeAnimators", NodeKind::Array(records))
+                            if remove != Remove::KeyIds =>
+                        {
+                            // Only an untouched stack can be re-derived on open.
+                            // An edited or mixed stack keeps all cards and loses
+                            // just their derived markers.
+                            let untouched = !map.contains_key(b"shapeStackEdited".as_slice())
+                                && records.iter().all(is_legacy_native_animator);
+                            if !untouched {
+                                for (i, _) in records
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, r)| is_legacy_native_animator(*r))
+                                {
+                                    self.legacy.push(delete_field(path, i, "legacyNative"));
+                                }
+                            }
+                            untouched
+                        }
+                        (b"kf", NodeKind::Array(keys)) if remove != Remove::Legacy => {
+                            for (i, key) in keys.iter().enumerate() {
+                                if key
+                                    .get("i")
+                                    .and_then(Node::as_str)
+                                    .is_some_and(is_derived_key_id)
+                                {
+                                    self.ids.push(delete_field(path, i, "i"));
+                                }
+                            }
+                            false
+                        }
+                        _ => false,
+                    };
+                    if discard {
+                        self.legacy.push(Patch::delete(path.clone()));
+                    } else {
+                        self.visit(child, path, remove);
+                    }
+                    path.pop();
+                }
+            }
+            NodeKind::Array(items) => {
+                for (i, child) in items.iter().enumerate() {
+                    if matches!(child.kind(), NodeKind::Object(_) | NodeKind::Array(_)) {
+                        path.push(i.into());
+                        self.visit(child, path, remove);
+                        path.pop();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn delete_field(path: &[PathPart], index: usize, field: &str) -> Patch {
+    let mut at = Vec::with_capacity(path.len() + 2);
+    at.extend_from_slice(path);
+    at.extend([index.into(), field.into()]);
+    Patch::delete(at)
+}
+
+/// Return no replacement when the original (including its digest) can be shared.
+fn stripped(
+    document: &Document,
+    patches: &[Patch],
+    fallback: fn(&mut pm_model::Value),
+) -> Option<Document> {
+    if patches.is_empty() {
+        return None;
+    }
+    let root = document.root()?;
+    let mut copy = Document::from_root(Some(root.clone()), document.revision());
+    if copy.apply(patches).is_err() {
+        let mut value = root.to_value();
+        fallback(&mut value);
+        copy = Document::new(Some(value), document.revision());
+    }
+    Some(copy)
+}
+
+fn legacy_stripped(document: &Document) -> Option<Document> {
+    let edits = FileEdits::collect(document, Remove::Legacy);
+    stripped(document, &edits.legacy, strip_legacy_vertex_channels)
+}
+
+/// Leave authored channels and animator records intact.
+pub fn without_legacy_vertex_channels(document: &Arc<Document>) -> Arc<Document> {
+    legacy_stripped(document).map_or_else(|| document.clone(), Arc::new)
 }
 
 /// [`without_legacy_vertex_channels`] for a document the caller borrows.
-pub fn legacy_vertex_channels_stripped(document: &pm_model::Document) -> pm_model::Document {
-    fn walk(node: &Node, path: &mut Vec<PathPart>, out: &mut Vec<Vec<PathPart>>) {
-        match node.kind() {
-            NodeKind::Object(map) => {
-                for (name, child) in map.iter() {
-                    if name.as_bytes() == b"path" && is_legacy_vertex_channel_node(child) {
-                        let mut at = path.clone();
-                        at.push(PathPart::Key(name.clone()));
-                        out.push(at);
-                        continue;
-                    }
-                    if name.as_bytes() == b"shapeAnimators"
-                        && let NodeKind::Array(records) = child.kind()
-                    {
-                        let derived: Vec<usize> = records
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, record)| is_legacy_native_animator_node(record))
-                            .map(|(i, _)| i)
-                            .collect();
-                        // An untouched stack is all the open's: the member
-                        // goes and the next open derives it again. An edited or
-                        // mixed one is the person's: every record stays and
-                        // loses its marker only, because the open derives
-                        // records only when the member is absent.
-                        let untouched = map.get("shapeStackEdited".as_bytes()).is_none()
-                            && derived.len() == records.len();
-                        if untouched {
-                            let mut at = path.clone();
-                            at.push(PathPart::Key(name.clone()));
-                            out.push(at);
-                            continue;
-                        }
-                        for i in derived {
-                            let mut at = path.clone();
-                            at.push(PathPart::Key(name.clone()));
-                            at.push(PathPart::Index(i as f64));
-                            at.push(PathPart::Key(JsString::from("legacyNative")));
-                            out.push(at);
-                        }
-                    }
-                    if matches!(child.kind(), NodeKind::Object(_) | NodeKind::Array(_)) {
-                        path.push(PathPart::Key(name.clone()));
-                        walk(child, path, out);
-                        path.pop();
-                    }
-                }
-            }
-            NodeKind::Array(items) => {
-                for (i, child) in items.iter().enumerate() {
-                    if matches!(child.kind(), NodeKind::Object(_) | NodeKind::Array(_)) {
-                        path.push(PathPart::Index(i as f64));
-                        walk(child, path, out);
-                        path.pop();
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    let Some(root) = document.root() else {
-        return document.clone();
-    };
-    let mut deletes = Vec::new();
-    walk(root, &mut Vec::new(), &mut deletes);
-    if deletes.is_empty() {
-        return document.clone();
-    }
-    let ops: Vec<pm_model::Op> = deletes
-        .into_iter()
-        .map(|path| pm_model::Op::Leaf(pm_model::patch::Patch::delete(path)))
-        .collect();
-    apply_strip(document, root, &ops, strip_legacy_vertex_channels)
+pub fn legacy_vertex_channels_stripped(document: &Document) -> Document {
+    legacy_stripped(document).unwrap_or_else(|| document.clone())
 }
 
-/// The document as a save writes it: no [`derived_key_id`]s, and no channels
-/// the open-time legacy-vertex upgrade added.
-pub fn written_form(
-    document: &std::sync::Arc<pm_model::Document>,
-) -> std::sync::Arc<pm_model::Document> {
-    without_legacy_vertex_channels(&without_derived_key_ids(document))
+/// The document without its [`derived_key_id`]s, for a save.
+pub fn without_derived_key_ids(document: &Arc<Document>) -> Arc<Document> {
+    let edits = FileEdits::collect(document, Remove::KeyIds);
+    stripped(document, &edits.ids, strip_derived_key_ids).map_or_else(|| document.clone(), Arc::new)
 }
 
-/// The two identities a journal base is compared by, over one stripped form:
-/// the hash a reopen of the written document reads (keys named by place), and
-/// the document's own hash as written.
-pub(crate) fn identity(document: &std::sync::Arc<pm_model::Document>) -> (Option<String>, String) {
-    let written = without_legacy_vertex_channels(document);
-    let reopened = hash_reopened_stripped(&without_derived_key_ids(&written));
-    let actual = written.canonical_hash().unwrap_or_default();
+/// The journal base and the form saved on disk, from a single walk.
+fn save_forms(document: &Arc<Document>) -> (Arc<Document>, Arc<Document>) {
+    let edits = FileEdits::collect(document, Remove::Both);
+    let base = stripped(document, &edits.legacy, strip_legacy_vertex_channels)
+        .map_or_else(|| document.clone(), Arc::new);
+    let written =
+        stripped(&base, &edits.ids, strip_derived_key_ids).map_or_else(|| base.clone(), Arc::new);
+    (base, written)
+}
+
+/// The document as a save writes it, without derived channels or key ids.
+pub fn written_form(document: &Arc<Document>) -> Arc<Document> {
+    save_forms(document).1
+}
+
+/// The saved document and the two identities checked for recovery. The
+/// reopened hash differs when a derived key has moved since it was named.
+pub(crate) fn save_identity(document: &Arc<Document>) -> (Arc<Document>, Option<String>, String) {
+    let (base, written) = save_forms(document);
+    let reopened = hash_reopened_stripped(&written);
+    let actual = base.canonical_hash().unwrap_or_default();
+    (written, reopened, actual)
+}
+
+pub(crate) fn identity(document: &Arc<Document>) -> (Option<String>, String) {
+    let (_, reopened, actual) = save_identity(document);
     (reopened, actual)
 }
 
-/// The canonical hash of `document` as the file holds it. A base identity
-/// (a journal's base, a save point, the file a reopen reads) is taken from
-/// this: the legacy-vertex channels are not in the file, and one a session
-/// edited a path under is a snapshot from the open, so it must not decide
-/// whether a document is the one a journal was written against.
-pub fn file_hash(document: &pm_model::Document) -> String {
-    legacy_vertex_channels_stripped(document)
+/// Journal bases exclude channels reconstructed from legacy vertices.
+pub fn file_hash(document: &Document) -> String {
+    legacy_stripped(document)
+        .as_ref()
+        .unwrap_or(document)
         .canonical_hash()
         .unwrap_or_default()
-}
-
-/// `document` with the leaf deletes `ops` taken off, or a copy stripped by
-/// `fallback` when a delete does not apply.
-fn apply_strip(
-    document: &pm_model::Document,
-    root: &Node,
-    ops: &[pm_model::Op],
-    fallback: fn(&mut pm_model::Value),
-) -> pm_model::Document {
-    let revision = document.revision();
-    let mut stripped = pm_model::Document::from_root(Some(root.clone()), revision);
-    if stripped.apply_ops_at(ops, revision + 1).is_err() {
-        // Not expected (the paths come from this tree): strip a copy.
-        let mut value = root.to_value();
-        fallback(&mut value);
-        stripped = pm_model::Document::new(Some(value), revision);
-    }
-    stripped
-}
-
-/// The document without its [`derived_key_id`]s, for a save: the same
-/// document when it has none.
-pub fn without_derived_key_ids(
-    document: &std::sync::Arc<pm_model::Document>,
-) -> std::sync::Arc<pm_model::Document> {
-    fn walk(node: &Node, path: &mut Vec<PathPart>, out: &mut Vec<Vec<PathPart>>) {
-        match node.kind() {
-            NodeKind::Object(map) => {
-                if let Some(NodeKind::Array(keys)) = map.get("kf".as_bytes()).map(Node::kind) {
-                    for (index, key) in keys.iter().enumerate() {
-                        if key
-                            .get("i")
-                            .and_then(Node::as_str)
-                            .is_some_and(is_derived_key_id)
-                        {
-                            let mut at = path.clone();
-                            at.extend([
-                                PathPart::Key(JsString::from("kf")),
-                                PathPart::Index(index as f64),
-                                PathPart::Key(JsString::from("i")),
-                            ]);
-                            out.push(at);
-                        }
-                    }
-                }
-                for (name, child) in map.iter() {
-                    if matches!(child.kind(), NodeKind::Object(_) | NodeKind::Array(_)) {
-                        path.push(PathPart::Key(name.clone()));
-                        walk(child, path, out);
-                        path.pop();
-                    }
-                }
-            }
-            NodeKind::Array(items) => {
-                for (i, child) in items.iter().enumerate() {
-                    if matches!(child.kind(), NodeKind::Object(_) | NodeKind::Array(_)) {
-                        path.push(PathPart::Index(i as f64));
-                        walk(child, path, out);
-                        path.pop();
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    let Some(root) = document.root() else {
-        return document.clone();
-    };
-    let mut deletes = Vec::new();
-    walk(root, &mut Vec::new(), &mut deletes);
-    if deletes.is_empty() {
-        return document.clone();
-    }
-    let ops: Vec<pm_model::Op> = deletes
-        .into_iter()
-        .map(|path| pm_model::Op::Leaf(pm_model::patch::Patch::delete(path)))
-        .collect();
-    let revision = document.revision();
-    let mut stripped = pm_model::Document::from_root(Some(root.clone()), revision);
-    if stripped.apply_ops_at(&ops, revision + 1).is_err() {
-        // Not expected (the paths come from this tree): strip a copy.
-        let mut value = root.to_value();
-        strip_derived_key_ids(&mut value);
-        stripped = pm_model::Document::new(Some(value), revision);
-    }
-    std::sync::Arc::new(stripped)
 }
 
 #[test]
@@ -1563,9 +1537,21 @@ mod written_form_tests {
     use super::*;
     use pm_model::json::parse;
 
+    #[test]
+    fn unmodified_file_forms_share_the_document_and_its_cached_digest() {
+        let doc = Arc::new(Document::new(
+            Some(parse(r#"{"p":{"kf":[{"i":"authored"}]}}"#).unwrap()),
+            1,
+        ));
+        let (written, reopened, hash) = save_identity(&doc);
+        assert!(Arc::ptr_eq(&doc, &written));
+        assert_eq!(reopened, None);
+        assert_eq!(doc.canonical_hash().as_deref(), Some(hash.as_str()));
+    }
+
     fn written(project: &pm_model::Value) -> pm_model::Value {
-        let document = pm_model::Document::new(Some(project.clone()), 1);
-        without_legacy_vertex_channels(&std::sync::Arc::new(document))
+        let document = Document::new(Some(project.clone()), 1);
+        without_legacy_vertex_channels(&Arc::new(document))
             .to_value()
             .unwrap_or(pm_model::Value::Null)
     }
@@ -1579,7 +1565,7 @@ mod written_form_tests {
             .and_then(|d| d.get("shapeAnimators"))
             .and_then(|a| a.as_array())
             .cloned()
-            .map(|records| pm_model::Value::Array(records))
+            .map(pm_model::Value::Array)
     }
 
     /// The save's own walk over a project carrying both the open's members
@@ -1658,9 +1644,8 @@ mod derived_key_tests {
             "layers":[{"id":"L","d":{"paths":[{"id":"o","vertices":[{"id":"v0","p":{"x":{"v":0,"kf":[{"t":0,"v":0},{"t":1,"v":1},{"t":2,"v":2}]}}},{"p":{"y":{"v":0,"kf":[{"t":0,"v":0,"i":"~C~L~d.paths.o.vertices.1.p.y~0"},{"t":1,"v":1}]}}}]}]}}]}"##,
         )
         .unwrap();
-        let reopen = |v: &pm_model::Value| {
-            std::sync::Arc::new(pm_model::Document::new(Some(to_canonical(v.clone())), 1))
-        };
+        let reopen =
+            |v: &pm_model::Value| Arc::new(Document::new(Some(to_canonical(v.clone())), 1));
         let session = reopen(&stored);
         assert_eq!(
             identity(&session).0,
@@ -1672,7 +1657,7 @@ mod derived_key_tests {
         fn at<'a>(v: &'a mut pm_model::Value, path: &[&str]) -> &'a mut pm_model::Value {
             path.iter().fold(v, |v, step| match step.parse::<usize>() {
                 Ok(i) => &mut v.as_array_mut().unwrap()[i],
-                Err(_) => v.as_object_mut().unwrap().get_mut(*step).unwrap(),
+                Err(_) => v.as_object_mut().unwrap().get_mut(step).unwrap(),
             })
         }
         let kf = at(
@@ -1685,7 +1670,7 @@ mod derived_key_tests {
         .unwrap();
         let first = kf.remove(0);
         kf.push(first);
-        let moved = std::sync::Arc::new(pm_model::Document::new(Some(moved), 2));
+        let moved = Arc::new(Document::new(Some(moved), 2));
         let written = without_derived_key_ids(&moved);
         let read_back = reopen(&written.root().unwrap().to_value());
         assert_eq!(identity(&moved).0, read_back.canonical_hash());
@@ -1706,7 +1691,7 @@ mod new_project_output_tests {
             let mut value = serde_json::json!({"id":"P","w":16,"h":16,"fps":30,"dur":1});
             set_new_project_output(&mut value, output, 2000.).unwrap();
             let root = pm_model::json::parse(&value.to_string()).unwrap();
-            let node = pm_model::Document::new(Some(to_canonical(root)), 1);
+            let node = Document::new(Some(to_canonical(root)), 1);
             assert_eq!(project_output(node.root().unwrap()), output);
             if output.hdr() {
                 assert_eq!(value["color"]["masteringPeak"], 2000.);
