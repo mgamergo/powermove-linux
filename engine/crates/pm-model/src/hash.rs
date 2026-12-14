@@ -8,7 +8,7 @@ pub use pm_hash::{hex as to_hex, sha256, sha256_hex};
 use sha2::{Digest, Sha256};
 
 use crate::json::write::{
-    JsonTree, Sink, View, to_canonical_string, write_canonical, write_canonical_split,
+    JsonTree, Sink, to_canonical_string, write_canonical, write_canonical_split,
 };
 
 struct HashSink(Sha256);
@@ -26,60 +26,49 @@ pub fn canonical_digest<T: JsonTree>(value: &T) -> [u8; 32] {
     sink.0.finalize().into()
 }
 
-/// Members of at least this many nodes, and at most `UNIT_MAX_NODES`, are
-/// serialized by workers in [`canonical_digest_parallel`].
-const UNIT_MIN_NODES: usize = 1 << 10;
-const UNIT_MAX_NODES: usize = 1 << 16;
-
-/// [`canonical_digest`] with the serialization spread over
-/// [`crate::parallel::workers`] threads: members of a few thousand nodes are
-/// serialized by workers, a wave at a time, while this thread hashes the
-/// previous wave. The digest is the same (the same bytes, in order).
+/// Serialize independent subtrees in parallel while the caller hashes
+/// them in canonical order. Each worker queues at most two completed
+/// pieces without restarting the threads between batches.
 pub fn canonical_digest_parallel<T: JsonTree + Sync>(value: &T) -> [u8; 32] {
-    let workers = crate::parallel::workers();
-    if workers < 2 {
+    let workers = crate::parallel::workers() - 1;
+    if workers == 0 {
         return canonical_digest(value);
     }
-    let (texts, members) = write_canonical_split(value, |member| {
-        (UNIT_MIN_NODES..=UNIT_MAX_NODES).contains(&nodes_up_to(member, UNIT_MAX_NODES + 1))
-    });
+    // A typical layer fits in one piece. Split larger layers at their
+    // keyframes and keep small properties inline.
+    let (texts, members) = write_canonical_split(value, 256..=8192);
     let mut sha = Sha256::new();
     let mut texts = texts.into_iter();
     sha.update(texts.next().expect("one piece more than members"));
-    let mut hash = |written: Vec<String>, sha: &mut Sha256| {
-        for text in written {
+    // Amortize thread startup across at least two members per worker.
+    if members.len() < workers * 2 {
+        for (member, text) in members.into_iter().zip(texts) {
+            sha.update(to_canonical_string(member));
             sha.update(text);
-            sha.update(texts.next().expect("one piece more than members"));
         }
-    };
-    let mut previous = Vec::new();
-    for wave in members.chunks(workers * 4) {
-        let (written, ()) = crate::parallel::join(
-            || crate::parallel::map(wave.len(), |i| to_canonical_string(wave[i])),
-            || hash(core::mem::take(&mut previous), &mut sha),
-        );
-        previous = written;
+    } else {
+        std::thread::scope(|scope| {
+            let receivers: Vec<_> = (0..workers)
+                .map(|i| {
+                    let (send, receive) = std::sync::mpsc::sync_channel(2);
+                    let lane = members.iter().skip(i).step_by(workers);
+                    scope.spawn(move || {
+                        for &member in lane {
+                            if send.send(to_canonical_string(member)).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    receive
+                })
+                .collect();
+            for (receiver, text) in receivers.iter().cycle().zip(texts) {
+                sha.update(receiver.recv().expect("canonical serializer exited early"));
+                sha.update(text);
+            }
+        });
     }
-    hash(previous, &mut sha);
     sha.finalize().into()
-}
-
-/// The nodes in `value`, counted up to `limit`.
-fn nodes_up_to<T: JsonTree>(value: &T, limit: usize) -> usize {
-    fn count<T: JsonTree>(value: &T, left: &mut usize) {
-        if *left == 0 {
-            return;
-        }
-        *left -= 1;
-        match value.view() {
-            View::Array(items) => items.iter().for_each(|item| count(item, left)),
-            View::Object(map) => map.iter().for_each(|(_, child)| count(child, left)),
-            _ => {}
-        }
-    }
-    let mut left = limit;
-    count(value, &mut left);
-    limit - left
 }
 
 /// [`canonical_digest`] as lowercase hex.

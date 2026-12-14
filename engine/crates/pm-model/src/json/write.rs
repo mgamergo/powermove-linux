@@ -83,28 +83,21 @@ pub fn write_canonical<T: JsonTree, S: Sink>(value: &T, sink: &mut S) {
     buffer.flush();
 }
 
-/// The canonical serialization of `value` with the members `split` picks
-/// (array elements and object values, asked before each is written; never
-/// inside a picked one) left out: the text around them, one piece more than
-/// members picked, and those members, in order. Writing each member's
-/// canonical serialization between the pieces gives [`write_canonical`]'s.
-pub(crate) fn write_canonical_split<'a, T: JsonTree>(
-    value: &'a T,
-    split: impl FnMut(&'a T) -> bool,
-) -> (Vec<String>, Vec<&'a T>) {
-    let mut pieces = Pieces::default();
-    let mut cut = Split {
+/// Return the text around each deferred member, plus the members in order.
+/// Interleaving their canonical strings gives exactly [`write_canonical`].
+pub(crate) fn write_canonical_split<T: JsonTree>(
+    value: &T,
+    sizes: std::ops::RangeInclusive<usize>,
+) -> (Vec<String>, Vec<&T>) {
+    let mut split = Split {
+        sizes,
+        texts: Vec::new(),
         members: Vec::new(),
-        split,
     };
-    let mut buffer = Buffered {
-        sink: &mut pieces,
-        buf: String::with_capacity(8192),
-    };
-    write_tree(value, &mut buffer, &mut cut);
-    buffer.flush();
-    pieces.texts.push(pieces.current);
-    (pieces.texts, cut.members)
+    let mut text = String::new();
+    write_tree(value, &mut text, &mut split);
+    split.texts.push(text);
+    (split.texts, split.members)
 }
 
 /// Decides, before a member is written, whether it is written elsewhere.
@@ -122,33 +115,40 @@ impl<T, S: Sink> Cut<'_, T, S> for Whole {
     }
 }
 
-#[derive(Default)]
-struct Pieces {
+struct Split<'a, T> {
+    sizes: std::ops::RangeInclusive<usize>,
     texts: Vec<String>,
-    current: String,
+    members: Vec<&'a T>,
 }
 
-impl Sink for Pieces {
-    fn push_str(&mut self, s: &str) {
-        self.current.push_str(s);
+impl<'a, T: JsonTree> Cut<'a, T, String> for Split<'a, T> {
+    fn cut(&mut self, member: &'a T, out: &mut String) -> bool {
+        let max = *self.sizes.end();
+        let mut remaining = max;
+        if !fits(member, &mut remaining) {
+            return false; // Recurse to find smaller pieces.
+        }
+        if max - remaining < *self.sizes.start() {
+            // No child can be large enough. Write the subtree in one pass.
+            write_tree(member, out, &mut Whole);
+        } else {
+            self.texts.push(core::mem::take(out));
+            self.members.push(member);
+        }
+        true
     }
 }
 
-struct Split<'a, T, F> {
-    members: Vec<&'a T>,
-    split: F,
-}
-
-impl<'a, T, F: FnMut(&'a T) -> bool> Cut<'a, T, Buffered<'_, Pieces>> for Split<'a, T, F> {
-    fn cut(&mut self, member: &'a T, out: &mut Buffered<'_, Pieces>) -> bool {
-        if !(self.split)(member) {
-            return false;
-        }
-        out.flush();
-        let text = core::mem::take(&mut out.sink.current);
-        out.sink.texts.push(text);
-        self.members.push(member);
-        true
+/// Count nodes against the budget, stopping at the first one over it.
+fn fits<T: JsonTree>(value: &T, remaining: &mut usize) -> bool {
+    if *remaining == 0 {
+        return false;
+    }
+    *remaining -= 1;
+    match value.view() {
+        View::Array(items) => items.iter().all(|item| fits(item, remaining)),
+        View::Object(map) => map.values().all(|child| fits(child, remaining)),
+        _ => true,
     }
 }
 
@@ -335,6 +335,15 @@ pub fn push_quoted(s: &JsString, out: &mut String) {
 mod tests {
     use super::super::parse;
     use super::*;
+
+    #[test]
+    fn split_includes_both_bounds_and_descends_only_into_oversized_members() {
+        let value = parse(r#"{"z":[0,[1],[2,3],[4,5,6]],"a":{"x":7}}"#).unwrap();
+        let (pieces, members) = write_canonical_split(&value, 2..=3);
+        let written: Vec<_> = members.into_iter().map(to_canonical_string).collect();
+        assert_eq!(written, [r#"{"x":7}"#, "[1]", "[2,3]"]);
+        assert_eq!(pieces, [r#"{"a":"#, r#","z":[0,"#, ",", ",[4,5,6]]}"]);
+    }
 
     #[derive(Default)]
     struct Chunked {
