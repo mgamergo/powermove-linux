@@ -42,6 +42,13 @@ regex = "1"
 name = "pm-compat-runner"
 path = "src/main.rs"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "tiff", "webp", "bmp"] }
+moxcms = { version = "0.8", default-features = false, features = ["in_place"] }
+pm-media = { path = "../../../../engine/crates/pm-media" }
+pm-protocol = { path = "../../../../engine/crates/pm-protocol" }
+pm-render = { path = "../../../../engine/crates/pm-render" }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6.2"
 objc2 = "0.6.4"
