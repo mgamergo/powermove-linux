@@ -1,7 +1,10 @@
 //! Forgiving SubRip/WebVTT import, canonical sidecar export. JSON cue serialization
 //! is lossless; sidecars carry display text/times, not the project cue identity,
 //! caption styles or original file metadata (the caller retains source bytes).
-use crate::{CaptionCue, CaptionWord, MIN_CUE_DURATION, model::normalize_words, normalize_cues};
+use crate::{
+    CaptionCue, CaptionWord, MIN_CUE_DURATION,
+    model::{fit, normalize_owned},
+};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
@@ -151,19 +154,21 @@ fn inline_words(raw: &str, start: f64, end: f64) -> Option<Vec<CaptionWord>> {
                 .collect::<Vec<_>>()
         })
         .collect();
-    for i in 0..words.len() {
-        words[i].end = words[i].start.max(
-            end.min(
-                words[i + 1..]
-                    .iter()
-                    .find(|w| w.start > words[i].start)
-                    .map_or(end, |w| w.start),
-            ),
-        );
+    // Close a run at the next strictly later timestamp, even for imported
+    // files with repeated or out-of-order stamps.
+    let mut later = Vec::new();
+    for word in words.iter_mut().rev() {
+        while later.last().is_some_and(|&time| time <= word.start) {
+            later.pop();
+        }
+        word.end = word
+            .start
+            .max(end.min(later.last().copied().unwrap_or(end)));
+        later.push(word.start);
     }
-    normalize_words(&serde_json::to_value(words).unwrap(), start, end)
+    fit(words, start, end)
 }
-fn read_cue(block: &[String], vtt: bool) -> Option<serde_json::Value> {
+fn read_cue(block: &[String], vtt: bool) -> Option<CaptionCue> {
     let i = block.iter().position(|s| patterns().timing.is_match(s))?;
     if i > 1 {
         return None;
@@ -180,11 +185,18 @@ fn read_cue(block: &[String], vtt: bool) -> Option<serde_json::Value> {
     if text.is_empty() {
         return None;
     }
-    let mut cue = serde_json::json!({"start":start,"end":end,"text":text});
-    if vtt && let Some(words) = inline_words(&raw, start, end) {
-        cue["words"] = serde_json::to_value(words).unwrap();
-    }
-    Some(cue)
+    let words = if vtt {
+        inline_words(&raw, start, end)
+    } else {
+        None
+    };
+    Some(CaptionCue {
+        id: String::new(),
+        start,
+        end,
+        text,
+        words,
+    })
 }
 pub fn detect_caption_format(text: &str, name: &str) -> CaptionFormat {
     let name = name.to_ascii_lowercase();
@@ -275,7 +287,7 @@ pub fn parse_with_ids(
     }
     ParsedCaptions {
         format,
-        cues: normalize_cues(&serde_json::Value::Array(cues), make_id),
+        cues: normalize_owned(cues, make_id),
         skipped,
     }
 }

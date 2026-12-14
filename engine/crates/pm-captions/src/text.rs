@@ -22,29 +22,33 @@ pub(crate) fn trim(s: &str) -> &str {
     s.trim_matches(js_space)
 }
 pub fn clean_cue_text(value: &Value) -> String {
-    string(value)
-        .replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .lines()
-        .filter_map(|line| {
-            let mut out = String::new();
-            let mut space = false;
-            for c in line.chars() {
-                if c == ' ' || c == '\t' {
-                    if !space {
-                        out.push(' ');
-                    }
-                    space = true;
-                } else {
-                    out.push(c);
-                    space = false;
+    clean(string(value))
+}
+
+pub(crate) fn clean(text: String) -> String {
+    if trim(&text).len() == text.len() && !text.contains(['\r', '\n', '\t']) && !text.contains("  ")
+    {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    for line in text.split(['\r', '\n']).map(trim).filter(|s| !s.is_empty()) {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        let mut space = false;
+        for c in line.chars() {
+            if matches!(c, ' ' | '\t') {
+                if !space {
+                    out.push(' ');
                 }
+                space = true;
+            } else {
+                out.push(c);
+                space = false;
             }
-            let out = trim(&out);
-            (!out.is_empty()).then(|| out.to_string())
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+        }
+    }
+    out
 }
 pub fn apply_text_case(text: &str, text_case: &str) -> String {
     match text_case {
@@ -58,20 +62,24 @@ pub fn is_cjk_char(c: char) -> bool {
 }
 const CLOSING: &str = "、。，．！？：；」』）】〕〉》〙〗〛…‥・ーぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ々〻!?.,;:)]}%'\"”’";
 const OPENING: &str = "「『（【〔〈《〘〖〚([{“‘";
+pub(crate) fn append_word(out: &mut String, text: &str) {
+    let text = trim(text);
+    if text.is_empty() {
+        return;
+    }
+    if !out.is_empty()
+        && !out.chars().next_back().is_some_and(is_cjk_char)
+        && !text.chars().next().is_some_and(is_cjk_char)
+    {
+        out.push(' ');
+    }
+    out.push_str(text);
+}
+
 pub fn join_words<'a>(texts: impl IntoIterator<Item = &'a str>) -> String {
     let mut out = String::new();
     for text in texts {
-        let text = trim(text);
-        if text.is_empty() {
-            continue;
-        }
-        if !out.is_empty()
-            && !out.chars().next_back().is_some_and(is_cjk_char)
-            && !text.chars().next().is_some_and(is_cjk_char)
-        {
-            out.push(' ');
-        }
-        out.push_str(text);
+        append_word(&mut out, text);
     }
     out
 }

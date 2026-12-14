@@ -179,3 +179,26 @@ fn json_number_and_text_coercion_match_the_extension_contract() {
     assert_eq!(cues[1].text, "caption");
     assert_eq!(clean_cue_text(&json!(["a", null, "b"])), "a,,b");
 }
+
+#[test]
+fn inline_timestamps_end_at_the_next_later_stamp_in_file_order() {
+    let parsed = parse_vtt(
+        "WEBVTT\n\n00:00:00.000 --> 00:00:06.000\nzero <00:00:03.000>A B <00:00:01.000>C <00:00:03.000>D <00:00:05.000>E",
+    );
+    let words = parsed.cues[0].words.as_ref().unwrap();
+    let times: Vec<_> = words
+        .iter()
+        .map(|w| (w.text.as_str(), w.start, w.end))
+        .collect();
+    assert_eq!(
+        times,
+        [
+            ("zero", 0., 3.),
+            ("C", 1., 3.),
+            ("A", 3., 5.),
+            ("B", 3., 5.),
+            ("D", 3., 5.),
+            ("E", 5., 6.)
+        ]
+    );
+}

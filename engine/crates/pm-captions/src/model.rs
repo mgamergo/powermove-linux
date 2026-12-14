@@ -72,116 +72,168 @@ pub struct CaptionsContent {
     pub extra: Map<String, Value>,
 }
 
+fn read_words(raw: &Value) -> Option<Vec<CaptionWord>> {
+    Some(
+        raw.as_array()?
+            .iter()
+            .filter_map(|w| {
+                let text = w.get("text")?.as_str()?;
+                let start = finite(w.get("start"), f64::NAN);
+                let end = finite(w.get("end"), f64::NAN);
+                (start.is_finite() && end.is_finite()).then(|| CaptionWord {
+                    text: text.into(),
+                    start,
+                    end,
+                })
+            })
+            .collect(),
+    )
+}
+
 pub fn normalize_words(raw: &Value, start: f64, end: f64) -> Option<Vec<CaptionWord>> {
-    let mut words = Vec::new();
-    for w in raw.as_array()? {
-        let Some(text) = w
-            .get("text")
-            .and_then(Value::as_str)
-            .filter(|s| !crate::text::trim(s).is_empty())
-        else {
-            continue;
-        };
-        let (mut a, mut b) = (
-            finite(w.get("start"), f64::NAN),
-            finite(w.get("end"), f64::NAN),
-        );
-        if !a.is_finite() || !b.is_finite() {
-            continue;
+    fit(read_words(raw)?, start, end)
+}
+
+// The wire path maps non-finite doubles to JSON null, which Number reads as 0.
+fn wire_time(v: f64) -> f64 {
+    if v.is_finite() { v } else { 0. }
+}
+
+pub(crate) fn fit(mut words: Vec<CaptionWord>, start: f64, end: f64) -> Option<Vec<CaptionWord>> {
+    words.retain_mut(|w| {
+        let text = crate::text::trim(&w.text);
+        if text.is_empty() {
+            return false;
         }
-        if b < a {
-            std::mem::swap(&mut a, &mut b);
+        if text.len() != w.text.len() {
+            w.text = text.to_owned();
         }
-        a = clamp(a, start, end);
-        b = clamp(b, a, end);
-        words.push(CaptionWord {
-            text: crate::text::trim(text).into(),
-            start: round(a),
-            end: round(b),
-        });
-    }
+        let (a, b) = (wire_time(w.start), wire_time(w.end));
+        let first = clamp(a.min(b), start, end);
+        w.start = round(first);
+        w.end = round(clamp(a.max(b), first, end));
+        true
+    });
     words.sort_by(|a, b| a.start.total_cmp(&b.start));
     (!words.is_empty()).then_some(words)
 }
+
 fn fit_words(cue: &mut CaptionCue) {
-    if let Some(words) = &cue.words {
-        cue.words = normalize_words(
-            &serde_json::to_value(words).expect("finite word times"),
-            cue.start,
-            cue.end,
-        );
+    cue.words = cue
+        .words
+        .take()
+        .and_then(|words| fit(words, cue.start, cue.end));
+}
+
+/// Normalizes raw v1–3 cue input. Reserve even invalid items' authored IDs,
+/// since the allocator may otherwise steal one during a partial import.
+pub fn normalize_cues(raw: &Value, make_id: &mut impl FnMut() -> String) -> Vec<CaptionCue> {
+    read_cues(raw, |_| false, make_id)
+}
+
+fn read_cues(
+    raw: &Value,
+    existing: impl Fn(&str) -> bool,
+    make_id: &mut impl FnMut() -> String,
+) -> Vec<CaptionCue> {
+    let Some(items) = raw.as_array() else {
+        return vec![];
+    };
+    let mut cues = Vec::with_capacity(items.len());
+    let mut reserved = HashSet::new();
+    for item in items {
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|&id| !existing(id))
+            .unwrap_or_default();
+        if !id.is_empty() {
+            reserved.insert(id.to_owned());
+        }
+        let start = finite(item.get("start"), f64::NAN);
+        let end = finite(item.get("end"), f64::NAN);
+        if start.is_finite() && end.is_finite() {
+            cues.push(CaptionCue {
+                id: id.into(),
+                start,
+                end,
+                text: item
+                    .get("text")
+                    .map(crate::text::string)
+                    .unwrap_or_default(),
+                words: item.get("words").and_then(read_words),
+            });
+        }
+    }
+    finish(cues, reserved, make_id)
+}
+
+pub(crate) fn normalize_owned(
+    cues: Vec<CaptionCue>,
+    make_id: &mut impl FnMut() -> String,
+) -> Vec<CaptionCue> {
+    let reserved = cues
+        .iter()
+        .filter(|c| !c.id.is_empty())
+        .map(|c| c.id.clone())
+        .collect();
+    finish(cues, reserved, make_id)
+}
+
+/// The same allocator can propose one name repeatedly. All reserved names
+/// survive this pass, so a suffix already taken need never be tried again.
+fn available_id(
+    mut id: String,
+    next_suffix: &mut HashMap<String, usize>,
+    taken: impl Fn(&str) -> bool,
+) -> String {
+    if id.is_empty() {
+        id = "c".into();
+    }
+    if !taken(&id) {
+        return id;
+    }
+    let suffix = next_suffix.entry(id.clone()).or_insert(1);
+    loop {
+        let candidate = format!("{id}-{suffix}");
+        *suffix += 1;
+        if !taken(&candidate) {
+            return candidate;
+        }
     }
 }
 
-/// Normalizes raw v1–3 cue input: stable start order, same-start speaker merge,
-/// preceding overlap trim, six decimal precision and minimum duration.
-/// IDs returned by `make_id` are also checked against authored IDs (N3/N7).
-pub fn normalize_cues(raw: &Value, make_id: &mut impl FnMut() -> String) -> Vec<CaptionCue> {
-    let Some(items) = raw.as_array() else {
-        return Vec::new();
-    };
-    let mut seen: HashSet<String> = items
-        .iter()
-        .filter_map(|v| v.get("id")?.as_str())
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect();
-    let mut used = HashSet::new();
-    let mut cues = Vec::new();
-    for item in items {
-        if !item.is_object() {
-            continue;
-        }
-        let (mut start, mut end) = (
-            finite(item.get("start"), f64::NAN),
-            finite(item.get("end"), f64::NAN),
-        );
-        if !start.is_finite() || !end.is_finite() {
-            continue;
-        }
-        if end < start {
-            std::mem::swap(&mut start, &mut end);
-        }
-        start = start.max(0.0);
-        end = end.max(0.0);
+/// Stable start order, same-start speaker merge, overlap trim and six decimal precision.
+fn finish(
+    mut cues: Vec<CaptionCue>,
+    reserved: HashSet<String>,
+    make_id: &mut impl FnMut() -> String,
+) -> Vec<CaptionCue> {
+    let mut used = HashSet::with_capacity(cues.len());
+    let mut next_suffix = HashMap::new();
+    cues.retain_mut(|cue| {
+        let (a, b) = (wire_time(cue.start), wire_time(cue.end));
+        let start = a.min(b).max(0.);
+        let end = a.max(b).max(0.);
         if end - start < MIN_CUE_DURATION - EPS {
-            continue;
+            return false;
         }
-        let text = clean_cue_text(item.get("text").unwrap_or(&Value::Null));
-        if text.is_empty() {
-            continue;
+        cue.text = crate::text::clean(std::mem::take(&mut cue.text));
+        if cue.text.is_empty() {
+            return false;
         }
-        let mut id = item
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        if id.is_empty() || used.contains(&id) {
-            id = make_id();
-            // A bad allocator must not hang the kernel. Suffix its proposal
-            // deterministically instead of retrying an unbounded callback.
-            if id.is_empty() {
-                id = "c".into();
-            }
-            let base = id.clone();
-            let mut suffix = 1;
-            while seen.contains(&id) || used.contains(&id) {
-                id = format!("{base}-{suffix}");
-                suffix += 1;
-            }
+        if cue.id.is_empty() || !used.insert(cue.id.clone()) {
+            let id = available_id(make_id(), &mut next_suffix, |id| {
+                reserved.contains(id) || used.contains(id)
+            });
+            used.insert(id.clone());
+            cue.id = id;
         }
-        seen.insert(id.clone());
-        used.insert(id.clone());
-        let (start, end) = (round(start), round(end));
-        let words = normalize_words(item.get("words").unwrap_or(&Value::Null), start, end);
-        cues.push(CaptionCue {
-            id,
-            start,
-            end,
-            text,
-            words,
-        });
-    }
+        cue.start = round(start);
+        cue.end = round(end);
+        fit_words(cue);
+        true
+    });
     cues.sort_by(|a, b| a.start.total_cmp(&b.start));
     let mut out: Vec<CaptionCue> = Vec::new();
     for cue in cues {
@@ -213,25 +265,35 @@ pub fn normalize_cues(raw: &Value, make_id: &mut impl FnMut() -> String) -> Vec<
     }
     out
 }
-fn normalized(cues: &[CaptionCue]) -> Vec<CaptionCue> {
-    normalize_cues(
-        &serde_json::to_value(cues).expect("finite cue times"),
-        &mut || "c".into(),
-    )
+fn normalized(cues: Vec<CaptionCue>) -> Vec<CaptionCue> {
+    normalize_owned(cues, &mut || "c".into())
 }
 
 pub fn normalize_captions_content(
     raw: &Value,
     make_id: &mut impl FnMut() -> String,
 ) -> CaptionsContent {
-    let mut extra = raw.as_object().cloned().unwrap_or_default();
-    let cues = normalize_cues(extra.get("cues").unwrap_or(&Value::Null), make_id);
-    let style = normalize_caption_style(extra.get("style").unwrap_or(&Value::Null));
-    let language = extra
+    let cues = normalize_cues(raw.get("cues").unwrap_or(&Value::Null), make_id);
+    let style = normalize_caption_style(raw.get("style").unwrap_or(&Value::Null));
+    let language = raw
         .get("language")
         .and_then(Value::as_str)
         .filter(|s| valid_language(s))
         .map(str::to_owned);
+    // Match the map's removal order even when serde_json preserves insertion
+    // order. Already decoded subtrees need no deep copy.
+    let mut extra: Map<_, _> = raw
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(key, value)| {
+            let value = match key.as_str() {
+                "cues" | "style" | "language" => Value::Null,
+                _ => value.clone(),
+            };
+            (key.clone(), value)
+        })
+        .collect();
     for key in ["cues", "style", "language"] {
         extra.remove(key);
     }
@@ -345,7 +407,7 @@ pub fn update_cues(cues: &[CaptionCue], patches: &Value) -> Vec<CaptionCue> {
     }) {
         out
     } else {
-        normalized(&out)
+        normalized(out)
     }
 }
 pub fn insert_cues(
@@ -353,34 +415,17 @@ pub fn insert_cues(
     added: &Value,
     make_id: &mut impl FnMut() -> String,
 ) -> Vec<CaptionCue> {
-    let mut raw = added.clone();
-    if let Some(items) = raw.as_array_mut() {
-        for item in items {
-            if let Some(id) = item.get("id").and_then(Value::as_str)
-                && cues.iter().any(|c| c.id == id)
-            {
-                item.as_object_mut().unwrap().remove("id");
-            }
-        }
-    }
+    let existing: HashSet<_> = cues.iter().map(|c| c.id.as_str()).collect();
     let mut out = cues.to_vec();
     // Reserve existing ids as well as freshly allocated ones.
     let mut reserved: HashSet<_> = cues.iter().map(|c| c.id.clone()).collect();
+    let mut next_suffix = HashMap::new();
     let mut allocator = || {
-        let mut id = make_id();
-        if id.is_empty() {
-            id = "c".into();
-        }
-        let base = id.clone();
-        let mut n = 1;
-        while reserved.contains(&id) {
-            id = format!("{base}-{n}");
-            n += 1;
-        }
+        let id = available_id(make_id(), &mut next_suffix, |id| reserved.contains(id));
         reserved.insert(id.clone());
         id
     };
-    for mut cue in normalize_cues(&raw, &mut allocator) {
+    for mut cue in read_cues(added, |id| existing.contains(id), &mut allocator) {
         let [first, last] = cue_range(&out, cue.start, cue.end);
         let mut start = cue
             .start
@@ -403,7 +448,7 @@ pub fn insert_cues(
         let at = first_cue_ending_after(&out, cue.start);
         out.insert(at, cue);
     }
-    normalized(&out)
+    normalized(out)
 }
 pub fn delete_cues(cues: &[CaptionCue], ids: &[String]) -> Vec<CaptionCue> {
     cues.iter()
@@ -583,7 +628,7 @@ pub fn shift_all_cues(cues: &[CaptionCue], by: f64) -> Vec<CaptionCue> {
     for c in &mut out {
         shift(c, by);
     }
-    normalized(&out)
+    normalized(out)
 }
 pub fn rebase_cues_for_start(cues: &[CaptionCue], delta: f64) -> Vec<CaptionCue> {
     if !delta.is_finite() || delta == 0.0 {
@@ -597,8 +642,7 @@ pub fn clip_cues_to_end(cues: &[CaptionCue], end: f64) -> Vec<CaptionCue> {
         return cues.to_vec();
     }
     normalized(
-        &cues
-            .iter()
+        cues.iter()
             .filter(|c| c.start < end - EPS)
             .map(|c| {
                 let mut c = c.clone();
