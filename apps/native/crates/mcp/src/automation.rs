@@ -416,7 +416,7 @@ impl Automation {
         }
     }
     /// The script API's live registry for `project` (the app's when none).
-    pub fn script_registry(&self, project: Option<&str>) -> crate::script::Registry {
+    pub fn script_registry(&self, project: Option<&str>) -> Arc<crate::script::Registry> {
         crate::script::registry(&self.state(), project)
     }
     /// The headless binary's own kernel; none when attached to the app's actor.

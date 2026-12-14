@@ -427,11 +427,14 @@ impl McpSession {
     /// registry) and the few tools a script can't replace. Every other tool
     /// stays callable by name for clients that already use it.
     pub fn tools(&self) -> Value {
-        let mut tools = vec![crate::script::spec_for(&self.script_registry())];
-        tools.extend(catalog::served_tools().into_iter().filter(|t| {
-            crate::script::AGENT_TOOLS.contains(&t["name"].as_str().unwrap_or(""))
-        }));
-        json!(tools)
+        let mut tools = Vec::with_capacity(crate::script::AGENT_TOOLS.len() + 1);
+        tools.push(crate::script::spec_for(&self.script_registry()));
+        tools.extend(
+            catalog::callable_tools()
+                .filter(|t| crate::script::AGENT_TOOLS.contains(&t["name"].as_str().unwrap_or("")))
+                .cloned(),
+        );
+        Value::Array(tools)
     }
     pub(crate) fn note_eval_playhead(&mut self, time: f64) {
         if let Some(active) = &mut self.active {
@@ -2775,14 +2778,11 @@ impl McpSession {
             static TOOL_DOCS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
             std::fs::write(
                 root.join("api/mcp-tools.json"),
-                TOOL_DOCS.get_or_init(|| json!(catalog::served_tools()).to_string()),
+                TOOL_DOCS.get_or_init(|| Value::Array(catalog::served_tools()).to_string()),
             )?;
             // The full typed API for this project, to read or search.
             let registry = host.script_registry(project.as_deref());
-            std::fs::write(
-                root.join("api/pm.d.ts"),
-                crate::script::declarations(&registry),
-            )?;
+            std::fs::write(root.join("api/pm.d.ts"), registry.full_declarations())?;
             let staging = root.join("extensions");
             attach_workspace_metadata(
                 &mut result,

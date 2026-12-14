@@ -118,10 +118,11 @@ const DESCRIPTIONS: &[(&str, &str)] = &[
 
 /// The registry half of the declarations plus the data `pm.effects.list`,
 /// `pm.transitions.list` and `pm.presets.list` read at run time.
-#[derive(Clone)]
 pub struct Registry {
-    pub declarations: String,
-    pub data: Value,
+    pub(super) declarations: String,
+    pub(super) data: Value,
+    pub(super) full: std::sync::OnceLock<String>,
+    pub(super) library: std::sync::OnceLock<String>,
 }
 
 fn describe(id: &str, definition: &Value) -> String {
@@ -153,7 +154,8 @@ pub fn entries(
     registry: &str,
     project: Option<&str>,
 ) -> Vec<(String, Value, bool)> {
-    let mut out: Vec<(String, Value, bool)> = vec![];
+    let mut out = Vec::new();
+    let mut slots = std::collections::HashMap::new();
     for entry in state
         .registries
         .get(registry)
@@ -161,14 +163,22 @@ pub fn entries(
         .flatten()
         .filter(|e| project.map_or(e.project.is_none(), |id| e.visible_to(id)))
     {
-        let definition = crate::json_value(&entry.definition);
-        let extension = !entry.token.starts_with("builtin.");
-        match out.iter_mut().find(|(id, _, _)| *id == entry.id) {
-            Some(slot) => *slot = (entry.id.clone(), definition, extension),
-            None => out.push((entry.id.clone(), definition, extension)),
-        }
+        // Disposal exposes an older provider without changing the entry's position.
+        let index = *slots.entry(&entry.id).or_insert_with(|| {
+            out.push(entry);
+            out.len() - 1
+        });
+        out[index] = entry;
     }
-    out
+    out.into_iter()
+        .map(|entry| {
+            (
+                entry.id.clone(),
+                crate::json_value(&entry.definition),
+                !entry.token.starts_with("builtin."),
+            )
+        })
+        .collect()
 }
 
 fn quote(s: &str) -> String {
@@ -428,6 +438,8 @@ pub fn generate(state: &StateSnapshot, project: Option<&str>) -> Registry {
     }));
     Registry {
         declarations: d,
+        full: Default::default(),
+        library: Default::default(),
         data: json!({"effects": effect_rows, "audioEffects": audio_rows, "transitions": transition_rows, "presets": presets,
             "properties": paths, "layerTypes": layer_types,
             "captionStyleKeys": caption_styles()["default"].as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()).unwrap_or_default(),

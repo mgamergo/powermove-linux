@@ -2484,7 +2484,8 @@ mod tests {
         // The optional project-name lookup in pm.project.settings.get also
         // runs with no library access. Aero must stay on its attached project.
         let unrouted: Vec<_> = crate::script::api_tools()
-            .into_iter()
+            .iter()
+            .map(String::as_str)
             .filter(|name| script_route(name).is_none())
             .collect();
         assert_eq!(unrouted, ["manage_project"]);

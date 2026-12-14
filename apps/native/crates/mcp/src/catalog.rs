@@ -299,14 +299,14 @@ pub fn tools() -> &'static Vec<Value> {
     catalog()["tools"].as_array().unwrap()
 }
 pub fn spec(name: &str) -> Option<&'static Value> {
-    tools()
-        .iter()
-        .chain(native_tools())
-        .find(|t| t["name"] == name)
+    callable_tools().find(|t| t["name"] == name)
 }
-/// What a session lists: the pinned main catalog, then the native tools.
+pub(crate) fn callable_tools() -> impl Iterator<Item = &'static Value> {
+    tools().iter().chain(native_tools())
+}
+/// Complete callable catalog, including legacy tools omitted from tools/list.
 pub fn served_tools() -> Vec<Value> {
-    tools().iter().chain(native_tools()).cloned().collect()
+    callable_tools().cloned().collect()
 }
 /// Tools the native app serves beside the pinned main catalog (which they
 /// are not part of): the window's commands, by id.
