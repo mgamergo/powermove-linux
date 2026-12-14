@@ -178,23 +178,35 @@ fn film_sample(pixel:u32,index:u32)->vec2f {
 
 struct Hit { t: f32, tri: i32, b: vec2f, inst: u32 }
 
-fn hit_tri(ro: vec3f, rd: vec3f, i: u32, minimum: f32, best: f32) -> vec3f {
-  let p0 = pos[3u * i].xyz;
-  let e1 = pos[3u * i + 1u].xyz - p0;
-  let e2 = pos[3u * i + 2u].xyz - p0;
-  let pv = cross(rd, e2);
-  let det = dot(e1, pv);
-  if (abs(det) < 1e-12) { return vec3f(BIG, 0.0, 0.0); }
-  let inv = 1.0 / det;
-  let tv = ro - p0;
-  let u = dot(tv, pv) * inv;
-  if (u < 0.0 || u > 1.0) { return vec3f(BIG, 0.0, 0.0); }
-  let qv = cross(tv, e1);
-  let v = dot(rd, qv) * inv;
-  if (v < 0.0 || u + v > 1.0) { return vec3f(BIG, 0.0, 0.0); }
-  let d = dot(e2, qv) * inv;
-  if (d <= minimum || d >= best) { return vec3f(BIG, 0.0, 0.0); }
-  return vec3f(d, u, v);
+// Project along the largest component of the ray (Woop, Benthin & Wald).
+// Adjacent triangles then evaluate a shared edge from the same two points.
+// Independent barycentric divisions can leave a pinhole along that edge.
+struct RayProjection { axes: vec3u, slope: vec2f, depth: f32 }
+
+fn ray_projection(rd: vec3f) -> RayProjection {
+  let d = abs(rd);
+  let axes = select(select(vec3u(0, 1, 2), vec3u(2, 0, 1), d.y > d.z),
+                    vec3u(1, 2, 0), d.x > max(d.y, d.z));
+  let depth = rd[axes.z];
+  return RayProjection(axes, vec2f(rd[axes.x], rd[axes.y]) / depth, depth);
+}
+
+fn hit_tri(ro: vec3f, ray: RayProjection, i: u32, minimum: f32, best: f32) -> vec3f {
+  let a = pos[3u * i].xyz - ro;
+  let b = pos[3u * i + 1u].xyz - ro;
+  let c = pos[3u * i + 2u].xyz - ro;
+  let k = ray.axes;
+  let z = vec3f(a[k.z], b[k.z], c[k.z]);
+  let x = vec3f(a[k.x], b[k.x], c[k.x]) - ray.slope.x * z;
+  let y = vec3f(a[k.y], b[k.y], c[k.y]) - ray.slope.y * z;
+  let edge = cross(x, y);
+  let det = edge.x + edge.y + edge.z;
+  if ((any(edge < vec3f(0.)) && any(edge > vec3f(0.))) || abs(det * ray.depth) < 1e-12) {
+    return vec3f(BIG, 0., 0.);
+  }
+  let t = dot(edge, z) / (det * ray.depth);
+  if (t <= minimum || t >= best) { return vec3f(BIG, 0., 0.); }
+  return vec3f(t, edge.yz / det);
 }
 
 fn box_t(ro: vec3f, inv: vec3f, mn: vec3f, mx: vec3f, best: f32) -> f32 {
@@ -206,9 +218,9 @@ fn box_t(ro: vec3f, inv: vec3f, mn: vec3f, mx: vec3f, best: f32) -> f32 {
   return BIG;
 }
 
-fn leaf(ro: vec3f, rd: vec3f, first: u32, count: u32, minimum: f32, h: ptr<function, Hit>, any: bool) -> bool {
+fn leaf(ro: vec3f, ray: RayProjection, first: u32, count: u32, minimum: f32, h: ptr<function, Hit>, any: bool) -> bool {
   for (var k = 0u; k < count; k++) {
-    let r = hit_tri(ro, rd, first + k, minimum, (*h).t);
+    let r = hit_tri(ro, ray, first + k, minimum, (*h).t);
     if (r.x < (*h).t) {
       *h = Hit(r.x, i32(first + k), r.yz, (*h).inst);
       if (any) { return true; }
@@ -220,6 +232,7 @@ fn leaf(ro: vec3f, rd: vec3f, first: u32, count: u32, minimum: f32, h: ptr<funct
 // One model's BVH (its own space), from `root`.
 fn intersect_blas(ro: vec3f, rd: vec3f, root: u32, minimum: f32, h: ptr<function, Hit>, any: bool) -> bool {
   let inv = 1.0 / rd;
+  let ray = ray_projection(rd);
   var stack: array<u32, 40>;
   var sp = 1;
   stack[0] = root;
@@ -232,11 +245,11 @@ fn intersect_blas(ro: vec3f, rd: vec3f, root: u32, minimum: f32, h: ptr<function
     if (n.rcount != 0xffffffffu) { tr = box_t(ro, inv, n.rmin, n.rmax, (*h).t); }
     // Leaves are intersected at once; interior children are pushed far-first.
     if (tl < BIG && n.lcount > 0u) {
-      if (leaf(ro, rd, n.left, n.lcount, minimum, h, any)) { return true; }
+      if (leaf(ro, ray, n.left, n.lcount, minimum, h, any)) { return true; }
       tl = BIG;
     }
     if (tr < BIG && n.rcount > 0u) {
-      if (leaf(ro, rd, n.right, n.rcount, minimum, h, any)) { return true; }
+      if (leaf(ro, ray, n.right, n.rcount, minimum, h, any)) { return true; }
       tr = BIG;
     }
     if (tl < BIG && tr < BIG) {

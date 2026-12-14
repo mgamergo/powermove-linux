@@ -627,6 +627,16 @@ fn surface_queries_share_rendered_layers_world_geometry_and_refine_accumulation(
         .unwrap()
         .unwrap();
     assert_eq!(left.layer, "left");
+    // The equator lies on a shared edge. Neither adjacent face may drop the ray
+    // when it is just to one side of the edge in floating-point coordinates.
+    for x in [0.709_999_9, 0.71, 0.710_000_1] {
+        let hit = service
+            .pick_surface(&source, req.clone(), tier, x, 0.5)
+            .unwrap()
+            .expect("no hole at the equator");
+        assert_eq!(hit.layer, "right");
+        assert!(hit.point[2] > 0.5);
+    }
     assert!((left.point[0] + 0.8).abs() < 0.2 && left.point[2] > 0.5);
     assert!((left.normal.iter().map(|n| n * n).sum::<f32>() - 1.).abs() < 0.001);
     assert!(left.normal[2] > 0.8);
