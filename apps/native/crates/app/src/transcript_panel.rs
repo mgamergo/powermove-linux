@@ -8,21 +8,59 @@
 use crate::session::Controller;
 use gpui::{prelude::*, *};
 use pm_shell::text::{TextEvent, TextField, TextKind};
+use pm_transcribe::pipeline::Word;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, atomic::AtomicBool},
 };
 
-/// A media file's words, source seconds.
-pub type Words = Arc<Vec<(String, f64, f64)>>;
+/// Clip trims select words by midpoint, even for zero-duration transcript marks.
+struct Words {
+    words: Vec<Word>,
+    ordered: bool,
+}
 
-#[derive(Clone)]
+fn midpoint(w: &Word) -> f64 {
+    (w.start + w.end) / 2.
+}
+
+impl Words {
+    fn new(words: Vec<Word>) -> Self {
+        let ordered = words.windows(2).all(|w| midpoint(&w[0]) <= midpoint(&w[1]));
+        Self { words, ordered }
+    }
+
+    fn within(&self, start: f64, end: f64) -> impl Iterator<Item = &Word> {
+        let mut slice = self.words.as_slice();
+        if self.ordered {
+            slice = &slice[slice.partition_point(|w| midpoint(w) < start)..];
+            slice = &slice[..slice.partition_point(|w| midpoint(w) < end)];
+        }
+        slice
+            .iter()
+            .filter(move |w| start <= midpoint(w) && midpoint(w) < end)
+    }
+}
+
 enum Heard {
     Loading,
-    Ready(Words),
+    Ready(Arc<Words>),
     Failed(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Sources {
+    document: u64,
+    revision: u64,
+    catalog: u64,
+}
+
+impl Sources {
+    fn same_media(self, other: Self) -> bool {
+        self.document == other.document && self.catalog == other.catalog
+    }
 }
 
 /// One word in playback order. `cut`: the cut that took it out (struck).
@@ -39,16 +77,52 @@ pub struct Item {
 pub struct State {
     heard: HashMap<PathBuf, Heard>,
     /// Asset → file, as last read from the open project.
-    files: HashMap<String, PathBuf>,
-    version: u64,
-    /// The rows for (document, revision, heard version).
-    cache: Option<((u64, u64, u64), Arc<Vec<Item>>)>,
+    files: BTreeMap<String, PathBuf>,
+    sources: Option<Sources>,
+    cache: Option<Arc<Vec<Item>>>,
     /// Selected words (indices into the rows), first and last.
     anchor: Option<usize>,
     selection: Option<(usize, usize)>,
     search: Option<(Entity<TextField>, Subscription)>,
     query: String,
     status: String,
+}
+
+impl State {
+    fn plan(&mut self, sources: Sources, files: BTreeMap<String, PathBuf>) -> Vec<PathBuf> {
+        if self.sources.is_none_or(|old| !old.same_media(sources)) {
+            // The file watcher can report new bytes at an unchanged path.
+            self.heard.clear();
+            self.selection = None;
+            self.anchor = None;
+        }
+        self.sources = Some(sources);
+        self.files = files;
+        self.cache = None;
+        let active: HashSet<_> = self.files.values().collect();
+        self.heard.retain(|path, _| active.contains(path));
+        let mut jobs = Vec::new();
+        for path in self.files.values() {
+            if !self.heard.contains_key(path) {
+                self.heard.insert(path.clone(), Heard::Loading);
+                jobs.push(path.clone());
+            }
+        }
+        jobs
+    }
+
+    fn finish(&mut self, sources: Sources, path: PathBuf, result: Heard) -> bool {
+        if !self
+            .sources
+            .is_some_and(|current| current.same_media(sources))
+            || !matches!(self.heard.get(&path), Some(Heard::Loading))
+        {
+            return false;
+        }
+        self.heard.insert(path, result);
+        self.cache = None;
+        true
+    }
 }
 
 fn num(v: &Value, fallback: f64) -> f64 {
@@ -59,36 +133,43 @@ fn num(v: &Value, fallback: f64) -> f64 {
 /// The composition's words in playback order: each video or audio clip's
 /// part of its media's words, at composition time, and the words each cut
 /// took out at its join, struck. A linked pair's words are listed once.
-pub fn rows(doc: &Value, heard: &HashMap<String, Words>) -> Vec<Item> {
+fn rows(doc: &Value, heard: &HashMap<String, Arc<Words>>) -> Vec<Item> {
     let mut out = vec![];
     let mut seen = HashSet::new();
     for l in doc["layers"].as_array().into_iter().flatten() {
         if !matches!(l["type"].as_str(), Some("video" | "audio")) {
             continue;
         }
-        let Some(words) = l["d"]["asset"].as_str().and_then(|a| heard.get(a)) else {
+        let Some(asset) = l["d"]["asset"].as_str() else {
             continue;
         };
-        let asset = l["d"]["asset"].as_str().unwrap_or_default();
-        let rate = if l["type"] == "video" { num(&l["d"]["speed"], 1.) } else { 1. };
-        if rate <= 0. || l["d"]["sourceTime"]["kf"].as_array().is_some_and(|k| !k.is_empty()) {
+        let Some(words) = heard.get(asset) else {
+            continue;
+        };
+        let rate = if l["type"] == "video" {
+            num(&l["d"]["speed"], 1.)
+        } else {
+            1.
+        };
+        if rate <= 0.
+            || l["d"]["sourceTime"]["kf"]
+                .as_array()
+                .is_some_and(|k| !k.is_empty())
+        {
             continue;
         }
         let trim = num(&l["d"]["trim"], 0.);
         let from = l["from"].as_f64().unwrap_or(0.);
         let dur = l["dur"].as_f64().unwrap_or(0.);
-        for (text, s, e) in words.iter() {
-            let mid = (s + e) / 2.;
-            if mid < trim || mid >= trim + dur * rate {
-                continue;
-            }
-            if !seen.insert((asset.to_owned(), (s * 1000.).round() as i64)) {
+        let until = trim + dur * rate;
+        for w in words.within(trim, until) {
+            if !seen.insert((asset, (w.start * 1000.).round() as i64)) {
                 continue;
             }
             out.push(Item {
-                text: text.trim().to_owned(),
-                time: from + (s.max(trim) - trim) / rate,
-                end: from + (e.min(trim + dur * rate) - trim) / rate,
+                text: w.text.trim().to_owned(),
+                time: from + (w.start.max(trim) - trim) / rate,
+                end: from + (w.end.min(until) - trim) / rate,
                 layer: l["id"].as_str().unwrap_or_default().to_owned(),
                 cut: None,
             });
@@ -100,10 +181,9 @@ pub fn rows(doc: &Value, heard: &HashMap<String, Words>) -> Vec<Item> {
         };
         let (a, b) = (num(&cut["source"][0], 0.), num(&cut["source"][1], 0.));
         let at = cut["time"].as_f64().unwrap_or(0.);
-        for (k, (text, s, e)) in words.iter().filter(|(_, s, e)| (s + e) / 2. > a && (s + e) / 2. < b).enumerate() {
-            let _ = (s, e);
+        for (k, word) in words.within(a, b).filter(|w| midpoint(w) > a).enumerate() {
             out.push(Item {
-                text: text.trim().to_owned(),
+                text: word.text.trim().to_owned(),
                 // Just before what follows the join.
                 time: at - 1e-3 + k as f64 * 1e-6,
                 end: at,
@@ -137,18 +217,21 @@ pub fn paragraphs(items: &[Item]) -> Vec<std::ops::Range<usize>> {
     out
 }
 
-/// The kept words a selection covers, as composition ranges of one clip:
-/// `None` when it spans clips or holds no kept word.
-pub fn selected_ranges(items: &[Item], (a, b): (usize, usize)) -> Option<(String, Vec<(f64, f64)>, String)> {
-    let chosen: Vec<&Item> = items[a..=b].iter().filter(|w| w.cut.is_none()).collect();
-    let layer = chosen.first()?.layer.clone();
-    if chosen.iter().any(|w| w.layer != layer) {
-        return None;
+/// A cut can span struck words, but all kept words must share one clip.
+fn selected_range(items: &[Item], (a, b): (usize, usize)) -> Option<(&str, [f64; 2], String)> {
+    let mut kept = items.get(a..=b)?.iter().filter(|w| w.cut.is_none());
+    let first = kept.next()?;
+    let mut words = first.text.clone();
+    let mut end = first.end;
+    for word in kept {
+        if word.layer != first.layer {
+            return None;
+        }
+        words.push(' ');
+        words.push_str(&word.text);
+        end = word.end;
     }
-    let first = chosen.first()?.time;
-    let last = chosen.last()?.end;
-    let words = chosen.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
-    Some((layer, vec![(first, last)], words))
+    Some((&first.layer, [first.time, end], words))
 }
 
 fn timecode(t: f64) -> String {
@@ -156,18 +239,76 @@ fn timecode(t: f64) -> String {
     format!("{}:{:05.2}", (t / 60.).floor() as u64, t % 60.)
 }
 
+fn open_comp(root: &pm_model::Node) -> &pm_model::Node {
+    let id = root
+        .get("compId")
+        .and_then(pm_model::Node::as_str)
+        .filter(|id| !id.is_empty());
+    pm_kernel::model::comp_node(root, id).unwrap_or(root)
+}
+
+/// Cut joins read only layers and frame rate. Older files may keep either
+/// field at the root, where realizing the open composition would leave it.
+fn transcript_doc(root: &pm_model::Node) -> Option<Value> {
+    let comp = open_comp(root);
+    let mut doc = Value::Object(Default::default());
+    for field in ["layers", "fps"] {
+        if let Some(node) = comp.get(field).or_else(|| root.get(field)) {
+            doc[field] = pm_model::json::to_serde(node).ok()?;
+        }
+    }
+    Some(doc)
+}
+
 impl Controller {
-    /// Reads the transcripts of the open composition's media that are not
-    /// read yet, off the main thread.
-    fn load_transcripts(&mut self, cx: &mut Context<Self>) {
-        let Some(p) = self.published.clone() else { return };
-        let files = crate::captions_generate::originals(&p, &self.profile);
-        self.transcript.files = files.clone().into_iter().collect();
-        for path in files.into_values() {
-            if self.transcript.heard.contains_key(&path) {
-                continue;
-            }
-            self.transcript.heard.insert(path.clone(), Heard::Loading);
+    fn transcript_sources(&self) -> Result<Sources, &'static str> {
+        let p = self.published.as_ref().ok_or("No project is open.")?;
+        let inputs = crate::media_refresh::Inputs::published(p);
+        if !self.media_refresh.catalog_ready(&inputs) {
+            return Err(if self.media_refresh.catalog_failed(&inputs) {
+                "Couldn’t read the project’s media."
+            } else {
+                "Locating the clips’ media…"
+            });
+        }
+        Ok(Sources {
+            document: p.snapshot.doc_id,
+            revision: p.revision(),
+            catalog: self.media_refresh.observation_epoch(),
+        })
+    }
+
+    /// The media worker has already resolved the original files. Never read
+    /// the filesystem, hash media or materialize embedded bytes during layout.
+    fn load_transcripts(&mut self, sources: Sources, cx: &mut Context<Self>) {
+        if self.transcript.sources == Some(sources) {
+            return;
+        }
+        let Some(p) = &self.published else { return };
+        let Some(root) = p.snapshot.root() else {
+            return;
+        };
+        let comp = open_comp(root);
+        let comp = if comp.get("layers").is_some() {
+            comp
+        } else {
+            root
+        };
+        let files = pm_kernel::model::layers_of(comp)
+            .filter(|l| {
+                matches!(
+                    l.get("type").and_then(pm_model::Node::as_str),
+                    Some("video" | "audio")
+                )
+            })
+            .filter_map(|l| l.get("d")?.get("asset")?.as_str())
+            .filter(|id| {
+                !p.media.is_proxy_only(id)
+                    && !pm_builtins::delivery::embedded_proxy(&p.snapshot, id)
+            })
+            .filter_map(|id| Some((id.to_owned(), self.media_base.originals.get(id)?.clone())))
+            .collect();
+        for path in self.transcript.plan(sources, files) {
             let request = crate::transcription::Request {
                 path: path.clone(),
                 start: None,
@@ -181,43 +322,39 @@ impl Controller {
                 let cancel = Arc::new(AtomicBool::new(false));
                 // The media's cached transcript (made on import), or made
                 // now ahead of the import queue.
-                match crate::transcripts::get() {
+                let result = match crate::transcripts::get() {
                     Some(cache) => cache.transcribe(request, cancel, |_| {}),
                     None => crate::transcription::transcribe(request, cancel, |_| {}),
+                };
+                match result {
+                    Ok(t) => Heard::Ready(Arc::new(Words::new(
+                        t.segments.into_iter().flat_map(|s| s.words).collect(),
+                    ))),
+                    Err(e) => Heard::Failed(e.to_string()),
                 }
             });
             cx.spawn(async move |this, cx| {
                 let result = work.await;
                 let _ = this.update(cx, |v, cx| {
-                    let heard = match result {
-                        Ok(t) => Heard::Ready(Arc::new(
-                            t.segments
-                                .iter()
-                                .flat_map(|s| &s.words)
-                                .map(|w| (w.text.clone(), w.start, w.end))
-                                .collect(),
-                        )),
-                        Err(e) => Heard::Failed(e.to_string()),
-                    };
-                    v.transcript.heard.insert(path, heard);
-                    v.transcript.version += 1;
-                    cx.notify();
+                    if v.transcript.finish(sources, path, result) {
+                        cx.notify();
+                    }
                 });
             })
             .detach();
         }
     }
-    fn transcript_rows(&mut self) -> Arc<Vec<Item>> {
+    fn transcript_rows(&mut self, sources: Option<Sources>) -> Arc<Vec<Item>> {
         let Some(p) = self.published.clone() else {
             return Arc::default();
         };
-        let stamp = (p.snapshot.doc_id, p.revision(), self.transcript.version);
-        if let Some((at, rows)) = &self.transcript.cache
-            && *at == stamp
-        {
+        if sources.is_none() || self.transcript.sources != sources {
+            return Arc::default();
+        }
+        if let Some(rows) = &self.transcript.cache {
             return rows.clone();
         }
-        let heard: HashMap<String, Words> = self
+        let heard: HashMap<_, _> = self
             .transcript
             .files
             .iter()
@@ -227,7 +364,9 @@ impl Controller {
             })
             .collect();
         let rows = Arc::new(
-            crate::cut_review::realized(&p)
+            p.snapshot
+                .root()
+                .and_then(transcript_doc)
                 .map(|doc| rows(&doc, &heard))
                 .unwrap_or_default(),
         );
@@ -239,11 +378,11 @@ impl Controller {
             self.transcript.selection = None;
             self.transcript.anchor = None;
         }
-        self.transcript.cache = Some((stamp, rows.clone()));
+        self.transcript.cache = Some(rows.clone());
         rows
     }
     fn transcript_click(&mut self, index: usize, extend: bool, cx: &mut Context<Self>) {
-        let rows = self.transcript_rows();
+        let rows = self.transcript_rows(self.transcript_sources().ok());
         let Some(word) = rows.get(index) else { return };
         match (extend, self.transcript.anchor) {
             (true, Some(anchor)) => {
@@ -266,7 +405,7 @@ impl Controller {
     /// Cut: the selected words of one clip go, as a person's own cut (kept,
     /// so it never waits for review). One Undo step, "Cut Words".
     fn transcript_cut(&mut self, cx: &mut Context<Self>) {
-        let rows = self.transcript_rows();
+        let rows = self.transcript_rows(self.transcript_sources().ok());
         let (Some(sel), Some(p), Some(session)) = (
             self.transcript.selection,
             self.published.clone(),
@@ -274,7 +413,7 @@ impl Controller {
         ) else {
             return;
         };
-        let Some((layer, ranges, words)) = selected_ranges(&rows, sel) else {
+        let Some((layer, range, words)) = selected_range(&rows, sel) else {
             self.transcript.status = "Select words of one clip to cut them.".into();
             cx.notify();
             return;
@@ -287,7 +426,7 @@ impl Controller {
             .map(|(_, w)| json!([w.text, w.time, w.end]))
             .collect();
         let args = json!({"operation":"cut","layerId":layer,
-            "ranges": ranges.iter().map(|(a, b)| [a, b]).collect::<Vec<_>>(),
+            "ranges": [range],
             "notes":[{"kind":"other","reason":"Cut in the Transcript panel","words":words,"kept":true}],
             "words": around});
         let project = session.project.clone();
@@ -326,9 +465,14 @@ impl Controller {
     }
     /// Change…: the passage goes to the Agent's composer as context.
     fn transcript_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let rows = self.transcript_rows();
-        let Some((a, b)) = self.transcript.selection else { return };
-        let text = agent_context(&rows[a..=b]);
+        let rows = self.transcript_rows(self.transcript_sources().ok());
+        let Some((a, b)) = self.transcript.selection else {
+            return;
+        };
+        let Some(passage) = rows.get(a..=b) else {
+            return;
+        };
+        let text = agent_context(passage);
         self.show_builtin("agent", window, cx);
         let Some(runtime) = self.builtins.runtime.clone() else { return };
         let work = cx.background_spawn(async move {
@@ -400,17 +544,11 @@ fn render(
             .size_full()
             .into_any_element();
     }
-    let files = v
-        .published
-        .as_deref()
-        .map(|p| crate::captions_generate::originals(p, &v.profile))
-        .unwrap_or_default();
-    if files.values().any(|f| !v.transcript.heard.contains_key(f))
-        || files.len() != v.transcript.files.len()
-    {
-        v.load_transcripts(cx);
+    let sources = v.transcript_sources();
+    if let Ok(sources) = sources {
+        v.load_transcripts(sources, cx);
     }
-    let rows = v.transcript_rows();
+    let rows = v.transcript_rows(sources.ok());
     let loading = v
         .transcript
         .heard
@@ -449,7 +587,7 @@ fn render(
         .0
         .clone();
     let query = v.transcript.query.trim().to_lowercase();
-    let selection = v.transcript.selection;
+    let selection = v.transcript.selection.filter(|&(_, end)| end < rows.len());
     let now = v.time();
     let wash = rgba(c.text << 8 | (t.translucency.selected * 255.).round() as u32);
     let mut list = div()
@@ -531,7 +669,9 @@ fn render(
         );
     }
     let empty = if rows.is_empty() {
-        Some(if loading {
+        Some(if let Err(message) = sources {
+            message.to_owned()
+        } else if loading {
             "Reading the clips’ speech…".to_owned()
         } else if let Some(e) = failed {
             e
@@ -641,10 +781,13 @@ fn render(
 
 #[cfg(test)]
 mod tests {
-    use super::{HashMap, Value, Words, agent_context, paragraphs, rows, selected_ranges};
+    use super::{
+        BTreeMap, HashMap, Heard, Sources, State, Value, Word, Words, agent_context, paragraphs,
+        rows, selected_range,
+    };
     use std::sync::Arc;
 
-    fn heard() -> HashMap<String, Words> {
+    fn heard() -> HashMap<String, Arc<Words>> {
         let words = vec![
             ("So".into(), 1.0, 1.2),
             ("um".into(), 1.3, 1.6),
@@ -652,7 +795,16 @@ mod tests {
             ("we".into(), 3.5, 3.7),
             ("go".into(), 3.8, 4.0),
         ];
-        HashMap::from([("a".to_owned(), Arc::new(words))])
+        let words = words
+            .into_iter()
+            .map(|(text, start, end)| Word {
+                text,
+                start,
+                end,
+                confidence: None,
+            })
+            .collect();
+        HashMap::from([("a".to_owned(), Arc::new(Words::new(words)))])
     }
     /// The clip after a filler cut: the filler struck at its join, the rest
     /// at composition time, in order.
@@ -666,6 +818,79 @@ mod tests {
             ]}"#,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn transcript_uses_open_layers_and_inherits_root_frame_rate() {
+        let root = pm_model::Node::parse_bytes(
+            br#"{
+            "compId":"nested","fps":24,"assets":{"x":{}},
+            "layers":[{"id":"old"}],"comps":{"nested":{"layers":[{"id":"clip"}]}}
+        }"#,
+            1,
+        )
+        .unwrap();
+        let selected = super::transcript_doc(&root).unwrap();
+        assert_eq!(
+            selected,
+            serde_json::json!({"fps":24,"layers":[{"id":"clip"}]})
+        );
+        assert!(selected_range(&[], (0, 0)).is_none());
+    }
+
+    #[test]
+    fn midpoint_trims_keep_zero_length_marks_and_handle_unordered_words() {
+        for times in [[0., 1., 1., 2., 3.], [3., 1., 2., 1., 0.]] {
+            let words = Words::new(
+                times
+                    .map(|time| Word {
+                        text: time.to_string(),
+                        start: time,
+                        end: time,
+                        confidence: None,
+                    })
+                    .into(),
+            );
+            let actual: Vec<_> = words.within(1., 2.).map(|w| w.start).collect();
+            assert_eq!(actual, [1., 1.]);
+            assert_eq!(words.within(2., 1.).count(), 0);
+        }
+    }
+
+    #[test]
+    fn linked_tracks_share_a_read_and_replaced_files_reject_late_results() {
+        let mut state = State::default();
+        let source = Sources {
+            document: 1,
+            revision: 1,
+            catalog: 1,
+        };
+        let mut files = BTreeMap::from([("v".into(), "clip".into()), ("a".into(), "clip".into())]);
+        assert_eq!(state.plan(source, files.clone()).len(), 1);
+        let edit = Sources {
+            revision: 2,
+            ..source
+        };
+        assert!(state.plan(edit, files.clone()).is_empty());
+        let replaced = Sources { catalog: 2, ..edit };
+        assert_eq!(state.plan(replaced, files.clone()).len(), 1);
+        let finished = || Heard::Ready(heard()["a"].clone());
+        assert!(!state.finish(source, "clip".into(), finished()));
+        assert!(state.finish(replaced, "clip".into(), finished()));
+        files.insert("a".into(), "second".into());
+        assert_eq!(
+            state
+                .plan(
+                    Sources {
+                        revision: 3,
+                        ..replaced
+                    },
+                    files
+                )
+                .len(),
+            1
+        );
+        assert_eq!(state.files["a"], std::path::Path::new("second"));
     }
 
     #[test]
@@ -683,12 +908,12 @@ mod tests {
     #[test]
     fn a_selection_cuts_the_kept_words_of_one_clip_and_tells_the_agent_the_passage() {
         let items = rows(&doc(), &heard());
-        let (layer, ranges, words) = selected_ranges(&items, (2, 4)).unwrap();
+        let (layer, range, words) = selected_range(&items, (2, 4)).unwrap();
         assert_eq!(layer, "v2");
         assert_eq!(words, "today we go");
-        assert!((ranges[0].0 - 0.35).abs() < 1e-9 && (ranges[0].1 - 2.65).abs() < 1e-9, "{ranges:?}");
+        assert!((range[0] - 0.35).abs() < 1e-9 && (range[1] - 2.65).abs() < 1e-9, "{range:?}");
         // So (v1) and today (v2) are two clips.
-        assert!(selected_ranges(&items, (0, 2)).is_none());
+        assert!(selected_range(&items, (0, 2)).is_none());
         let context = agent_context(&items[0..3]);
         assert_eq!(context, "Change this passage (0:00.00 to 0:00.75 in the composition): “So ~~um~~ today”\n");
     }

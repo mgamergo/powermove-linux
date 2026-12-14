@@ -212,9 +212,10 @@ pub enum Outcome {
 }
 /// Media originals by asset id, for the clips' sources.
 #[cfg(target_os = "macos")]
-pub fn originals(
+fn originals<'a>(
     published: &Published,
     profile: &Path,
+    _ids: impl IntoIterator<Item = &'a str>,
 ) -> std::collections::BTreeMap<String, PathBuf> {
     crate::media::for_session(
         &published.snapshot,
@@ -226,188 +227,39 @@ pub fn originals(
     .unwrap_or_default()
 }
 
-/// Linux media originals. Linked files decode in place; embedded and in-memory
-/// bytes are copied once into the profile's media cache under a stable private
-/// name, using the kernel media entry's own verified read capability.
 #[cfg(target_os = "linux")]
-pub fn originals(
+fn originals<'a>(
     published: &Published,
     profile: &Path,
+    ids: impl IntoIterator<Item = &'a str>,
 ) -> std::collections::BTreeMap<String, PathBuf> {
-    use pm_kernel::project_io::MediaSource;
-
-    fn extension(media_type: &str, asset: Option<&pm_model::Node>) -> String {
-        let field = |key| asset?.get(key).and_then(pm_model::Node::as_str);
-        let name_extension = field("name")
-            .and_then(|name| Path::new(name).extension()?.to_str())
-            .map(str::to_ascii_lowercase);
-        field("format")
-            .map(str::to_ascii_lowercase)
-            .into_iter()
-            .chain(name_extension)
-            .find(|e| {
-                matches!(
-                    e.as_str(),
-                    "mp4"
-                        | "mov"
-                        | "m4v"
-                        | "webm"
-                        | "mkv"
-                        | "wav"
-                        | "mp3"
-                        | "ogg"
-                        | "flac"
-                        | "aac"
-                        | "m4a"
-                )
-            })
-            .unwrap_or_else(|| match media_type {
-                "video/mp4" => "mp4".into(),
-                "video/quicktime" => "mov".into(),
-                "video/webm" => "webm".into(),
-                "video/x-matroska" => "mkv".into(),
-                "audio/wav" | "audio/x-wav" => "wav".into(),
-                "audio/mpeg" => "mp3".into(),
-                "audio/ogg" => "ogg".into(),
-                "audio/flac" => "flac".into(),
-                "audio/aac" => "aac".into(),
-                "audio/mp4" => "m4a".into(),
-                _ => "bin".into(),
-            })
-    }
-
-    let mut out = std::collections::BTreeMap::new();
-    let objects = profile.join("media-cache").join("objects");
-    if std::fs::create_dir_all(&objects).is_err() {
-        return out;
-    }
-    let assets = published
-        .snapshot
-        .root()
-        .and_then(|root| root.get("assets"));
-    for item in published.media.iter() {
-        let id = item.id.to_string();
-        // Proxy bytes never stand in for an original (plan §6), whether the
-        // asset says so or the first launch found the original gone.
-        if pm_builtins::delivery::embedded_proxy(&published.snapshot, &id)
-            || published.media.is_proxy_only(&id)
-        {
-            continue;
-        }
-        if let MediaSource::File { path, length, .. } = &item.source
-            && path
-                .extension()
-                .is_some_and(|extension| extension != "media")
-        {
-            if std::fs::metadata(path).is_ok_and(|metadata| metadata.len() == *length) {
-                out.insert(id, path.clone());
-            }
-            continue;
-        }
-        let asset = assets.and_then(|assets| assets.get(&id));
-        // The macOS media cache's object key: content-addressed when the
-        // digest is known, so both platforms share materialized originals.
-        let key = {
-            use sha2::Digest as _;
-            let hash = match &item.source {
-                MediaSource::Embedded {
-                    sha256: Some(hash), ..
-                }
-                | MediaSource::File {
-                    sha256: Some(hash), ..
-                } => hash.clone(),
-                MediaSource::Embedded { file, offset, .. } => {
-                    format!(
-                        "{:x}",
-                        sha2::Sha256::digest(format!("{}\0{offset}\0{}", file.hash, item.length()))
-                    )
-                }
-                MediaSource::File { path, .. } => format!(
-                    "{:x}",
-                    sha2::Sha256::digest(format!(
-                        "{}\0{}\0{}",
-                        path.display(),
-                        item.revision,
-                        item.length()
-                    ))
-                ),
-                MediaSource::Memory(bytes) => format!("{:x}", sha2::Sha256::digest(bytes)),
-            };
-            hash
-        };
-        let path = objects.join(format!(
-            "{}.{}",
-            key,
-            extension(&item.media_type.to_string(), asset)
-        ));
-        let present =
-            std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() == item.length());
-        let copied = if present {
-            true
-        } else {
-            static STAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            // Unique per copy: concurrent jobs must never unlink each
-            // other's staged bytes before the rename.
-            let staged = path.with_extension(format!(
-                "{}-{}.tmp",
-                std::process::id(),
-                STAGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            ));
-            let copied = item.copy_to(&staged).is_ok() && std::fs::rename(&staged, &path).is_ok();
-            if !copied {
-                let _ = std::fs::remove_file(&staged);
-            }
-            copied
-        };
-        if copied {
-            out.insert(id, path);
-        }
-    }
-    // Linked originals already have public document descriptors. Reopened
-    // projects can record them solely by `sourcePath`/`path` before the media
-    // store verifies them again; resolve those like the macOS catalog does.
-    let owners = published
-        .snapshot
-        .root()
-        .and_then(|root| root.get("nativeMediaVersions"))
-        .and_then(|versions| versions.get("owners"));
-    if let Some(pm_model::NodeKind::Object(assets)) = assets.map(pm_model::Node::kind) {
-        for (id, value) in assets.iter() {
-            let id = id.to_string();
-            // Ownership selects verified bytes; old path metadata is not
-            // authority to substitute a different original on failure.
-            if out.contains_key(&id)
-                || value.get("originalVersion").is_some()
-                || owners.and_then(|m| m.get(&id)).is_some()
-                || pm_builtins::delivery::embedded_proxy(&published.snapshot, &id)
-                || published.media.is_proxy_only(&id)
-            {
-                continue;
-            }
-            if let Some(p) = value
-                .get("sourcePath")
-                .or_else(|| value.get("path"))
-                .and_then(pm_model::Node::as_str)
-            {
-                let p = Path::new(p);
-                let p = if p.is_absolute() {
-                    p.to_path_buf()
-                } else {
-                    published
-                        .path
-                        .as_deref()
-                        .and_then(Path::parent)
-                        .unwrap_or(Path::new("."))
-                        .join(p)
-                };
-                if p.is_file() {
-                    out.insert(id, p);
-                }
-            }
-        }
-    }
-    out
+    crate::media::speech_originals(
+        &published.snapshot,
+        &published.media,
+        published.path.as_deref(),
+        profile,
+        ids,
+    )
 }
+
+pub fn original(published: &Published, profile: &Path, asset: &str) -> Option<PathBuf> {
+    originals(published, profile, [asset]).remove(asset)
+}
+
+pub fn clip_originals(
+    published: &Published,
+    profile: &Path,
+    comp: &Value,
+) -> std::collections::BTreeMap<String, PathBuf> {
+    let ids = comp["layers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|l| matches!(l["type"].as_str(), Some("video" | "audio")))
+        .filter_map(|l| l["d"]["asset"].as_str());
+    originals(published, profile, ids)
+}
+
 /// Transcribes each target's visible source span and segments the words.
 /// Blocking: run it off main. `progress` gets 0…1 for the whole job.
 pub fn generate(
@@ -418,7 +270,7 @@ pub fn generate(
     progress: Arc<dyn Fn(f64) + Send + Sync>,
     wording: &Wording,
 ) -> Result<Outcome, Failure> {
-    let originals = originals(published, profile);
+    let originals = originals(published, profile, targets.iter().map(|t| t.asset.as_str()));
     let transcripts = crate::transcripts::shared(profile);
     let mut heard = vec![];
     let mut language = None;
@@ -538,7 +390,7 @@ pub fn from_edit(
     for t in &mut targets {
         t.comp = Some(comp_id.to_owned());
     }
-    let originals = originals(published, profile);
+    let originals = originals(published, profile, targets.iter().map(|t| t.asset.as_str()));
     let mut heard: Vec<CaptionWord> = vec![];
     for target in &targets {
         let clip = clip_timing(published, target)?;

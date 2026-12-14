@@ -249,8 +249,14 @@ pub fn cues_of(comp: &Value, start: f64, end: f64) -> Vec<Cue> {
 
 /// The plan for exporting `start..end` of `comp` from `published`, with the
 /// kept readings of its media.
-pub fn plan(published: &pm_kernel::Published, profile: &Path, comp: &Value, start: f64, end: f64) -> Plan {
-    let originals = crate::captions_generate::originals(published, profile);
+pub fn plan(
+    published: &pm_kernel::Published,
+    profile: &Path,
+    comp: &Value,
+    start: f64,
+    end: f64,
+) -> Plan {
+    let originals = crate::captions_generate::clip_originals(published, profile, comp);
     let pieces = crate::intent::Pieces::audible(comp, &originals);
     let mut words = HashMap::new();
     for piece in pieces.iter() {

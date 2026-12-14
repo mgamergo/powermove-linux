@@ -130,13 +130,9 @@ impl SequenceWatch {
     pub fn track(&self, owner: &str, files: impl IntoIterator<Item = PathBuf>) {
         let files: BTreeSet<PathBuf> = files.into_iter().collect();
         let mut state = self.0.state.lock().unwrap();
-        let known = state
-            .snapshot
-            .generations
-            .keys()
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        let new = files.iter().any(|f| !known.contains(f));
+        let new = files
+            .iter()
+            .any(|f| !state.snapshot.generations.contains_key(f));
         if files.is_empty() {
             state.tracked.remove(owner);
         } else {

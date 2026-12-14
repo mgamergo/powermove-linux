@@ -576,10 +576,14 @@ impl AgentSpeech {
             return Err(model_required("read the dialogue"));
         }
         let published = self.published(frozen)?;
-        let asset = args["assetId"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| Error::invalid("Supply assetId."))?;
-        let i = args["word"].as_u64().ok_or_else(|| Error::invalid("Supply word: an index into the dialogue read's words."))? as usize;
-        let path = captions_generate::originals(&published, &self.profile)
-            .remove(asset)
+        let asset = args["assetId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Error::invalid("Supply assetId."))?;
+        let i = args["word"].as_u64().ok_or_else(|| {
+            Error::invalid("Supply word: an index into the dialogue read's words.")
+        })? as usize;
+        let path = captions_generate::original(&published, &self.profile, asset)
             .ok_or_else(|| Error::invalid("This media's original is offline. Relink it first."))?;
         let reading = match self.heard_whole(&path, args["language"].as_str().map(str::to_owned), args)? {
             Ok(r) => r,
@@ -685,8 +689,7 @@ impl AgentSpeech {
                 None,
             ),
         };
-        let path = captions_generate::originals(&published, &self.profile)
-            .remove(&asset)
+        let path = captions_generate::original(&published, &self.profile, &asset)
             .ok_or_else(|| Error::invalid("This media's original is offline. Relink it first."))?;
         let language = args["language"].as_str().map(str::to_owned);
         let reading = match self.heard_whole(&path, language, args)? {
@@ -722,7 +725,7 @@ impl AgentSpeech {
             captions_generate::composition(&published, args["compositionId"].as_str())
                 .ok_or_else(|| Error::invalid("No such composition."))?;
         let fps = comp["fps"].as_f64().filter(|f| *f > 0.).unwrap_or(30.);
-        let originals = captions_generate::originals(&published, &self.profile);
+        let originals = captions_generate::clip_originals(&published, &self.profile, &comp);
         let pieces = crate::intent::Pieces::audible(&comp, &originals);
         // Where one clip ends and another begins (within half a frame); a
         // linked picture and sound cut together count once.
@@ -898,7 +901,7 @@ impl AgentSpeech {
             trim,
             speed,
         };
-        let path = captions_generate::originals(&published, &self.profile).remove(&target.asset)?;
+        let path = captions_generate::original(&published, &self.profile, &target.asset)?;
         // [text, start, end] or [start, end], composition seconds.
         let given: Vec<Word> = args["words"]
             .as_array()
@@ -1641,8 +1644,7 @@ impl pm_mcp::services::Speech for AgentSpeech {
                 (asset.to_owned(), None, name)
             }
         };
-        let path = captions_generate::originals(&published, &self.profile)
-            .remove(&asset)
+        let path = captions_generate::original(&published, &self.profile, &asset)
             .ok_or_else(|| Error::invalid("This media's original is offline. Relink it first."))?;
         let (start, end) = match &clip {
             Some(clip) => {
@@ -1688,7 +1690,7 @@ impl pm_mcp::services::Speech for AgentSpeech {
         let mut target = captions_generate::targets(&comp, &[layer.into()]).pop()?;
         target.comp = Some(id);
         let clip = captions_generate::clip_timing(&published, &target).ok()?;
-        let path = captions_generate::originals(&published, &self.profile).remove(&target.asset)?;
+        let path = captions_generate::original(&published, &self.profile, &target.asset)?;
         let [a, b] = clip.visible_source_range();
         let heard: Vec<_> = self
             .transcripts

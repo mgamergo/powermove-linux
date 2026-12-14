@@ -61,6 +61,16 @@ fn extension(media_type: &str, asset: Option<&pm_model::Node>) -> String {
     if known != "bin" {
         return known.into();
     }
+    asset_extension(asset, |e| {
+        KNOWN_EXTENSIONS.contains(&e) || pm_scene3d::import::path::supports_extension(e)
+    })
+    .unwrap_or_else(|| "bin".into())
+}
+
+fn asset_extension(
+    asset: Option<&pm_model::Node>,
+    accepts: impl Fn(&str) -> bool,
+) -> Option<String> {
     let field = |key| asset?.get(key).and_then(pm_model::Node::as_str);
     let name_extension = field("name")
         .and_then(|name| Path::new(name).extension()?.to_str())
@@ -69,11 +79,7 @@ fn extension(media_type: &str, asset: Option<&pm_model::Node>) -> String {
         .map(str::to_ascii_lowercase)
         .into_iter()
         .chain(name_extension)
-        .find(|e| {
-            KNOWN_EXTENSIONS.contains(&e.as_str())
-                || pm_scene3d::import::path::supports_extension(e)
-        })
-        .unwrap_or_else(|| "bin".into())
+        .find(|e| accepts(e))
 }
 
 const KNOWN_EXTENSIONS: [&str; 21] = [
@@ -111,17 +117,6 @@ fn mime_extension(media_type: &str) -> &'static str {
     }
 }
 
-/// Bytes identity: stable across saves, which move media to new file ranges.
-pub(crate) fn content_identity(item: &MediaEntry) -> (Option<&str>, String, u64) {
-    let hash = match &item.source {
-        MediaSource::Embedded { sha256, .. } | MediaSource::File { sha256, .. } => {
-            sha256.as_deref()
-        }
-        MediaSource::Memory(_) => None,
-    };
-    (hash, item.revision.to_string(), item.length())
-}
-
 fn object_key(item: &MediaEntry) -> String {
     let hash = match &item.source {
         MediaSource::Embedded {
@@ -146,14 +141,53 @@ fn object_key(item: &MediaEntry) -> String {
     format!("{hash:x}")
 }
 
-fn resolve(item: &MediaEntry, asset: Option<&pm_model::Node>, objects: &Path) -> Result<PathBuf> {
+#[derive(Clone, Copy, PartialEq)]
+enum MediaUse {
+    Viewer,
+    #[cfg(target_os = "linux")]
+    Speech,
+}
+
+fn resolve(
+    item: &MediaEntry,
+    asset: Option<&pm_model::Node>,
+    objects: &Path,
+    usage: MediaUse,
+) -> Result<PathBuf> {
     if let MediaSource::File { path, length, .. } = &item.source
         && path.extension().is_some_and(|e| e != "media")
     {
         anyhow::ensure!(fs::metadata(path)?.len() == *length, "media source changed");
         return Ok(path.clone());
     }
-    let extension = extension(&item.media_type.to_string(), asset);
+    let extension = match usage {
+        MediaUse::Viewer => extension(&item.media_type.to_string(), asset),
+        #[cfg(target_os = "linux")]
+        MediaUse::Speech => {
+            // Existing speech caches key on the clip's format or name before
+            // the MIME type. Keep the same path for previously read audio.
+            let audio_video = |e: &str| {
+                matches!(
+                    e,
+                    "mp4"
+                        | "mov"
+                        | "m4v"
+                        | "webm"
+                        | "mkv"
+                        | "wav"
+                        | "mp3"
+                        | "ogg"
+                        | "flac"
+                        | "aac"
+                        | "m4a"
+                )
+            };
+            asset_extension(asset, audio_video).unwrap_or_else(|| {
+                let ext = mime_extension(&item.media_type.to_string());
+                if audio_video(ext) { ext } else { "bin" }.into()
+            })
+        }
+    };
     let name = format!("{}.{extension}", object_key(item));
     let object = objects.join(&name);
     if let Ok(found) = fs::metadata(&object)
@@ -163,7 +197,8 @@ fn resolve(item: &MediaEntry, asset: Option<&pm_model::Node>, objects: &Path) ->
         // Recency for eviction; a failure only makes it evicted sooner. A link
         // shares its inode with an immutable original, which stays untouched.
         use std::os::unix::fs::MetadataExt;
-        if found.nlink() == 1
+        if usage == MediaUse::Viewer
+            && found.nlink() == 1
             && let Ok(file) = fs::File::options().append(true).open(&object)
         {
             let _ = file.set_modified(std::time::SystemTime::now());
@@ -172,16 +207,85 @@ fn resolve(item: &MediaEntry, asset: Option<&pm_model::Node>, objects: &Path) ->
     }
     // Retained originals have no extension. A link names them for the decoder
     // and costs no bytes; another volume falls through to a verified copy.
-    if let MediaSource::File { path, length, .. } = &item.source
+    if usage == MediaUse::Viewer
+        && let MediaSource::File { path, length, .. } = &item.source
         && fs::metadata(path).is_ok_and(|m| m.len() == *length)
         && fs::hard_link(path, &object).is_ok()
     {
         return Ok(object);
     }
-    let partial = objects.join(format!(".{name}.part"));
+    // Workers in different processes may be materializing the same object.
+    // The kernel creates this name exclusively and verifies the source bytes.
+    static STAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let serial = STAGED.fetch_add(1, Ordering::Relaxed);
+    let partial = objects.join(format!(".{}-{serial}.part", std::process::id()));
     item.copy_to(&partial)?;
-    fs::rename(&partial, &object)?;
+    if let Err(error) = fs::rename(&partial, &object) {
+        let _ = fs::remove_file(&partial);
+        return Err(error.into());
+    }
     Ok(object)
+}
+
+/// Resolve a linked descriptor relative to the saved project.
+fn linked_path(asset: &pm_model::Node, project: Option<&Path>) -> Option<PathBuf> {
+    let path = Path::new(
+        asset
+            .get("sourcePath")
+            .or_else(|| asset.get("path"))?
+            .as_str()?,
+    );
+    let path = if path.is_absolute() {
+        path.to_owned()
+    } else {
+        project
+            .and_then(Path::parent)
+            .unwrap_or(Path::new("."))
+            .join(path)
+    };
+    path.is_file().then_some(path)
+}
+
+/// Resolve just the requested clips on a worker. Speech must never consume
+/// proxy bytes or trigger decoding and cache eviction for unrelated assets.
+#[cfg(target_os = "linux")]
+pub fn speech_originals<'a>(
+    snapshot: &Snapshot,
+    media: &MediaTable,
+    project: Option<&Path>,
+    profile: &Path,
+    ids: impl IntoIterator<Item = &'a str>,
+) -> std::collections::BTreeMap<String, PathBuf> {
+    let objects = objects_dir(profile);
+    let mut paths = std::collections::BTreeMap::new();
+    let root = snapshot.root();
+    let assets = root.and_then(|r| r.get("assets"));
+    let owners = root.and_then(|r| r.get("nativeMediaVersions")?.get("owners"));
+    let _writer = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if fs::create_dir_all(&objects).is_err() {
+        return paths;
+    }
+    for id in ids {
+        if paths.contains_key(id)
+            || media.is_proxy_only(id)
+            || pm_builtins::delivery::embedded_proxy(snapshot, id)
+        {
+            continue;
+        }
+        let asset = assets.and_then(|a| a.get(id));
+        if let Some(item) = media.get(id)
+            && let Ok(path) = resolve(item, asset, &objects, MediaUse::Speech)
+        {
+            paths.insert(id.to_owned(), path);
+        } else if let Some(asset) = asset
+            && asset.get("originalVersion").is_none()
+            && owners.and_then(|o| o.get(id)).is_none()
+            && let Some(path) = linked_path(asset, project)
+        {
+            paths.insert(id.to_owned(), path);
+        }
+    }
+    paths
 }
 
 fn prune(objects: &Path, pinned: &BTreeSet<&Path>, budget: u64) -> Result<()> {
@@ -277,7 +381,12 @@ fn for_session_within(
             });
             continue;
         }
-        let resolved = match resolve(item, assets.and_then(|a| a.get(&id)), &objects) {
+        let resolved = match resolve(
+            item,
+            assets.and_then(|a| a.get(&id)),
+            &objects,
+            MediaUse::Viewer,
+        ) {
             Ok(resolved) => resolved,
             Err(_) => {
                 failed.push(id);
@@ -313,22 +422,7 @@ fn for_session_within(
             {
                 continue;
             }
-            if let Some(p) = value
-                .get("sourcePath")
-                .or_else(|| value.get("path"))
-                .and_then(pm_model::Node::as_str)
-            {
-                let p = Path::new(p);
-                let p = if p.is_absolute() {
-                    p.to_path_buf()
-                } else {
-                    path.and_then(Path::parent)
-                        .unwrap_or(Path::new("."))
-                        .join(p)
-                };
-                if !p.is_file() {
-                    continue;
-                }
+            if let Some(p) = linked_path(value, path) {
                 // Reading a cloud placeholder would download it unasked.
                 match files.provider(&p) {
                     Some(provider) => cloud.push(crate::cloud_media::Cloud {
@@ -474,6 +568,55 @@ mod tests {
             .collect();
         found.sort();
         found
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn speech_resolves_only_selected_originals_and_respects_ownership() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project.pmv");
+        let linked = dir.path().join("clip.mp3");
+        fs::write(&linked, b"linked").unwrap();
+        let doc = pm_model::json::parse(
+            r#"{
+          "assets":{
+            "a":{"format":"M4A","name":"wrong.wav"},
+            "linked":{"sourcePath":"clip.mp3"},
+            "owner":{"path":"clip.mp3"},
+            "version":{"originalVersion":"v","path":"clip.mp3"},
+            "proxy":{"path":"clip.mp3"},
+            "embedded":{"playbackProxy":true,"path":"clip.mp3"}
+          },
+          "nativeMediaVersions":{"owners":{"owner":"v"}}, "layers":[]
+        }"#,
+        )
+        .unwrap();
+        let snapshot = pm_kernel::DocumentStore::new_untitled(doc).snapshot();
+        let mut media = table(&[
+            ("a", b"speech"),
+            ("b", b"unrelated"),
+            ("embedded", b"preview"),
+        ]);
+        media.insert_proxy_only(MediaEntry {
+            id: "proxy".into(),
+            media_type: "audio/wav".into(),
+            revision: "1".into(),
+            source: MediaSource::Memory(Arc::from(&b"proxy"[..])),
+        });
+        let paths = speech_originals(
+            &snapshot,
+            &media,
+            Some(&project),
+            dir.path(),
+            [
+                "a", "a", "linked", "version", "owner", "proxy", "embedded", "unknown",
+            ],
+        );
+        assert_eq!(paths.len(), 2);
+        assert_eq!(paths["linked"], linked);
+        assert_eq!(paths["a"].extension().unwrap(), "m4a");
+        assert_eq!(fs::read(&paths["a"]).unwrap(), b"speech");
+        assert_eq!(objects(&cache_root(dir.path())), [paths["a"].clone()]);
     }
 
     #[test]
@@ -894,14 +1037,13 @@ pub fn attachment_records(paths: &[std::path::PathBuf]) -> Result<Vec<serde_json
         if let Some(mime) = mime {
             record["type"] = mime.into();
         }
-        if kind == "audio" || kind == "video" {
-            if let Some(us) = pm_media::probe::probe(path)
+        if matches!(kind, "audio" | "video")
+            && let Some(us) = pm_media::probe::probe(path)
                 .ok()
                 .and_then(|p| p.probe.duration_us)
-            {
-                let seconds = us.max(0) / 1_000_000;
-                record["duration"] = format!("{}:{:02}", seconds / 60, seconds % 60).into();
-            }
+        {
+            let seconds = us.max(0) / 1_000_000;
+            record["duration"] = format!("{}:{:02}", seconds / 60, seconds % 60).into();
         }
         if kind == "image" || kind == "video" {
             let tools = (kind == "video").then(crate::pro_media::ffmpeg).flatten();
