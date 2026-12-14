@@ -1,10 +1,58 @@
 //! Native clients already own parsed JSON. Preserve the JavaScript wire
 //! semantics without serializing it and parsing a second time.
 use super::{
-    Map, ParseError, Value, parse, parse::MAX_DEPTH, string::utf16_order_matches_bytes,
-    write::Output,
+    Map, ParseError, Value, parse,
+    parse::MAX_DEPTH,
+    string::utf16_order_matches_bytes,
+    write::{JsonTree, Output, View},
 };
 use serde_json::Value as Json;
+
+/// The same value, key order and errors as parsing the canonical text. This
+/// strict conversion rejects unpaired surrogates instead of replacing them.
+pub fn to_serde<T: JsonTree>(tree: &T) -> serde_json::Result<Json> {
+    fn convert<T: JsonTree>(tree: &T, depth: usize) -> Option<Json> {
+        Some(match tree.view() {
+            View::Null => Json::Null,
+            View::Bool(v) => Json::Bool(v),
+            View::Number(n) if !n.is_finite() => Json::Null,
+            View::Number(n) if n.fract() == 0. && n.abs() <= 9_007_199_254_740_991. => {
+                Json::from(n as i64)
+            }
+            // serde_json's decimal rounding and choice of integer or float
+            // depend on the number's spelling and enabled Cargo features.
+            View::Number(n) => serde_json::from_str(ryu_js::Buffer::new().format_finite(n)).ok()?,
+            View::String(text) => Json::String(text.as_str()?.to_owned()),
+            View::Array(_) | View::Object(_) if depth >= 127 => return None,
+            View::Array(items) => {
+                let mut result = Vec::with_capacity(items.len());
+                for item in items {
+                    result.push(convert(item, depth + 1)?);
+                }
+                Json::Array(result)
+            }
+            View::Object(map) => {
+                let mut result = serde_json::Map::with_capacity(map.len());
+                for (key, field) in map {
+                    let key = key.as_str()?;
+                    // Let the canonical writer handle UTF-16 reordering and
+                    // the parser handle its private raw-value sentinels.
+                    if !utf16_order_matches_bytes(key.as_bytes())
+                        || key.starts_with("$serde_json::private::")
+                    {
+                        return None;
+                    }
+                    result.insert(key.to_owned(), convert(field, depth + 1)?);
+                }
+                Json::Object(result)
+            }
+        })
+    }
+    convert(tree, 0).map_or_else(
+        || serde_json::from_str(&super::to_canonical_string(tree)),
+        Ok,
+    )
+}
 
 /// Converts a parsed JSON value into the editable document model.
 pub fn from_serde(value: &Json) -> Result<Value, ParseError> {
@@ -88,6 +136,40 @@ pub fn canonical_from_serde(value: &Json) -> Result<String, ParseError> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn strict_output_matches_canonical_wire_including_errors_and_number_kinds() {
+        let check = |value: &Value| {
+            let expected = serde_json::from_str::<Json>(&super::super::to_canonical_string(value));
+            let outcome = |r: serde_json::Result<Json>| {
+                r.map(|v| v.to_string()).map_err(|error| error.to_string())
+            };
+            assert_eq!(outcome(to_serde(value)), outcome(expected));
+        };
+        for raw in [
+            r#"{"z":[true,null,false,"café\n",0,-0,1,-10,0.0032,1e-9,1e21,1e400],"a":1}"#,
+            r#"{"\uffff":0,"\ud800\udc00":1}"#,
+            r#"{"s":"\ud800"}"#,
+            r#"{"\udc01":"s"}"#,
+            r#"{"$serde_json::private::RawValue":"null"}"#,
+        ] {
+            check(&parse(raw).unwrap());
+        }
+        for n in [
+            f64::NAN,
+            f64::MIN_POSITIVE,
+            f64::MAX,
+            i64::MAX as f64,
+            u64::MAX as f64,
+        ] {
+            check(&Value::Number(n));
+        }
+        let mut nested = Value::Null;
+        for _ in 0..128 {
+            nested = Value::Array(vec![nested]);
+        }
+        check(&nested);
+    }
 
     #[test]
     fn wire_and_tree_match_javascript_numbers_strings_and_key_order() {

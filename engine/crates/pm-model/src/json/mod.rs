@@ -32,7 +32,7 @@ pub use parse::{
     parse_file_text, parse_parallel, parse_project_file, parse_unit_with, parse_with,
 };
 #[cfg(feature = "serde-json")]
-pub use serde::{canonical_from_serde, from_serde};
+pub use serde::{canonical_from_serde, from_serde, to_serde};
 pub use string::JsString;
 pub use write::{to_canonical_string, write_canonical};
 
