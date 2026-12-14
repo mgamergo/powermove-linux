@@ -10,14 +10,15 @@ pub const LOCAL_CLOUD: bool = cfg!(debug_assertions) || cfg!(feature = "dev-clou
 /// The local development cloud `PM_CLOUD_ORIGIN` names, when this build may
 /// use one and the address is an HTTP loopback origin with an explicit port.
 pub(crate) fn local_cloud() -> Option<&'static str> {
-    static LOCAL: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
-    *LOCAL.get_or_init(|| {
-        local_cloud_from(
-            LOCAL_CLOUD,
-            std::env::var("PM_CLOUD_ORIGIN").ok().as_deref(),
-        )
-        .map(|origin| &*Box::leak(origin.into_boxed_str()))
-    })
+    static LOCAL: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    LOCAL
+        .get_or_init(|| {
+            local_cloud_from(
+                LOCAL_CLOUD,
+                std::env::var("PM_CLOUD_ORIGIN").ok().as_deref(),
+            )
+        })
+        .as_deref()
 }
 pub(crate) fn local_cloud_from(allowed: bool, raw: Option<&str>) -> Option<String> {
     let url = url::Url::parse(raw.filter(|_| allowed)?).ok()?;

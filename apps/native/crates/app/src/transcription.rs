@@ -230,12 +230,12 @@ fn worker() -> &'static Mutex<mpsc::Sender<Ask>> {
         std::thread::Builder::new()
             .name("pm-transcription".into())
             .spawn(move || {
-                let mut runtime: Option<&'static Runtime> = None;
-                let mut loaded: Option<(PathBuf, Model<'static>)> = None;
+                let runtime = std::cell::OnceCell::new();
+                let mut loaded = None;
                 while let Ok(ask) = rx.recv() {
                     match ask {
                         Ask::Job(mut job) => {
-                            let result = run(&mut runtime, &mut loaded, &mut job);
+                            let result = run(&runtime, &mut loaded, &mut job);
                             let _ = job.reply.send(result);
                         }
                         Ask::Release(done) => {
@@ -271,26 +271,27 @@ fn threads() -> usize {
         .saturating_sub(2)
         .clamp(1, 6)
 }
-fn run(
-    runtime: &mut Option<&'static Runtime>,
-    loaded: &mut Option<(PathBuf, Model<'static>)>,
+fn run<'r>(
+    runtime: &'r std::cell::OnceCell<Runtime>,
+    loaded: &mut Option<(PathBuf, Model<'r>)>,
     job: &mut Job,
 ) -> Result<pipeline::Heard, Failure> {
     if job.cancel.load(Ordering::Relaxed) {
         return Err(Failure::Cancelled);
     }
-    if runtime.is_none() {
+    let runtime = if let Some(runtime) = runtime.get() {
+        runtime
+    } else {
         let dir = runtime_dir().ok_or_else(|| {
             Failure::Failed(
                 "Transcription can’t start: its runtime is missing. Reinstall Powermove.".into(),
             )
         })?;
         let loaded = Runtime::load(&dir).map_err(|e| Failure::Failed(e.to_string()))?;
-        *runtime = Some(Box::leak(Box::new(loaded)));
         // SAFETY: registers a plain function with no captured state.
         unsafe { libc::atexit(release_at_exit) };
-    }
-    let runtime = runtime.expect("loaded above");
+        runtime.get_or_init(|| loaded)
+    };
     if loaded.as_ref().is_none_or(|(file, _)| *file != job.file) {
         *loaded = None;
         let model = runtime.model(&job.file, threads()).map_err(|_| {

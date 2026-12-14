@@ -57,7 +57,7 @@ impl Net for SystemNet {
                 max_response_bytes: 64 << 20,
                 deadline: std::time::Instant::now() + std::time::Duration::from_secs(3600),
             },
-            Reach::Origin(crate::providers::origin_static(origin)),
+            Reach::Origin(origin),
             tx,
         )
         .map_err(|e| e.to_string())?;

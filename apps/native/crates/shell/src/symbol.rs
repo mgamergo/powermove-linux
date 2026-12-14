@@ -421,27 +421,19 @@ pub fn app_mark(mark: &str, points: f32, window: &Window) -> Result<AnyElement, 
 /// pictures whose licences are still being cleared): read once from the
 /// crate's `assets/` folder when it is there (a checkout that has them),
 /// `None` otherwise, so builds never depend on it.
-pub(crate) fn optional_asset(rel: &str) -> Option<&'static [u8]> {
-    use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<HashMap<String, Option<&'static [u8]>>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Mutex::default);
-    if let Some(hit) = cache.lock().ok()?.get(rel) {
-        return *hit;
-    }
+pub(crate) fn optional_asset(rel: &str) -> Option<Vec<u8>> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets").join(rel);
-    let bytes = std::fs::read(path).ok().map(|b| &*Box::leak(b.into_boxed_slice()));
-    cache.lock().ok()?.insert(rel.to_owned(), bytes);
-    bytes
+    std::fs::read(path).ok()
 }
 /// The copy of an editor's icon bundled in `assets/editors` (see its
 /// ATTRIBUTION.md), for when the editor isn't installed: its squircle filling
 /// the square, resampled once to `points` at the window's scale.
 fn bundled_icon_image(spec: &str, points: f32, scale: f32) -> Option<Arc<RenderImage>> {
     thread_local! {
-        static ICONS: RefCell<HashMap<(String, u32), Option<Arc<RenderImage>>>> = RefCell::new(HashMap::new());
+        static ICONS: RefCell<HashMap<(&'static str, u32), Option<Arc<RenderImage>>>> = RefCell::new(HashMap::new());
     }
     let bundle = spec.split_once('|').map_or(spec, |(_, id)| id);
-    let bytes: &'static [u8] = optional_asset(match bundle {
+    let asset = match bundle {
         "com.blackmagic-design.DaVinciResolve" => "editors/davinci-resolve.png",
         "com.adobe.AfterEffects" => "editors/after-effects.png",
         "com.adobe.PremierePro" => "editors/premiere-pro.png",
@@ -449,17 +441,19 @@ fn bundled_icon_image(spec: &str, points: f32, scale: f32) -> Option<Arc<RenderI
         "com.lemon.lvoverseas" => "editors/capcut.png",
         "org.blenderfoundation.blender" => "editors/blender.png",
         _ => return None,
-    })?;
+    };
     let side = (points * scale).ceil().max(1.) as u32;
-    let key = (bundle.to_owned(), side);
+    let key = (asset, side);
     if let Some(hit) = ICONS.with(|c| c.borrow().get(&key).cloned()) {
         return hit;
     }
     let decode = || -> Option<Arc<RenderImage>> {
-        let rgba = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
-            .ok()?
-            .into_rgba8();
-        let mut fitted = image::imageops::resize(&rgba, side, side, image::imageops::FilterType::Lanczos3);
+        let rgba =
+            image::load_from_memory_with_format(&optional_asset(asset)?, image::ImageFormat::Png)
+                .ok()?
+                .into_rgba8();
+        let mut fitted =
+            image::imageops::resize(&rgba, side, side, image::imageops::FilterType::Lanczos3);
         // GPUI's sprites are BGRA.
         for p in fitted.pixels_mut() {
             p.0.swap(0, 2);

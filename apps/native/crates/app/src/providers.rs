@@ -65,24 +65,13 @@ fn send(
             max_response_bytes: 80 * 1024 * 1024,
             deadline: std::time::Instant::now() + std::time::Duration::from_secs(seconds),
         },
-        pm_compat_runner::net::Reach::Origin(origin_static(origin)),
+        pm_compat_runner::net::Reach::Origin(origin),
     )
     .map_err(|_| ServiceError::message(ServiceErrorCode::Offline, "network"))?;
     Ok(Response {
         status: response.status,
         body: response.body,
     })
-}
-/// One leaked string per origin ever reached (a handful per person).
-pub(crate) fn origin_static(origin: String) -> &'static str {
-    static SEEN: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap();
-    if let Some(found) = seen.iter().find(|o| **o == origin) {
-        return found;
-    }
-    let leaked: &'static str = Box::leak(origin.into_boxed_str());
-    seen.push(leaked);
-    leaked
 }
 /// `http://host:11434` of `http://host:11434/v1`.
 fn server_root(endpoint: &str) -> String {
@@ -250,7 +239,7 @@ impl pm_agents::compatible::ChatHost for Chat {
                 max_response_bytes: 4 * 1024 * 1024,
                 deadline: std::time::Instant::now() + std::time::Duration::from_secs(3600),
             },
-            Reach::Origin(origin_static(origin)),
+            Reach::Origin(origin),
             tx,
         )
         .map_err(|e| e.to_string())?;

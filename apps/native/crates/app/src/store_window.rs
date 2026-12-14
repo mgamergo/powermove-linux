@@ -113,7 +113,7 @@ impl StoreTransport for Http {
                 max_response_bytes: max_bytes,
                 deadline: std::time::Instant::now() + std::time::Duration::from_secs(30),
             },
-            pm_compat_runner::net::Reach::Origin(self.origin),
+            pm_compat_runner::net::Reach::Origin(self.origin.into()),
         )
         .map_err(|error| ServiceError::message(ServiceErrorCode::Offline, error.to_string()))?;
         Ok(pm_services::store::Response {

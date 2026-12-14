@@ -4495,23 +4495,28 @@ fn picture(name: &str) -> Option<(std::sync::Arc<RenderImage>, (u32, u32))> {
     thread_local! {
         static IMAGES: RefCell<HashMap<String, Option<(std::sync::Arc<RenderImage>, (u32, u32))>>> = RefCell::default();
     }
-    let bytes: &'static [u8] = match name {
-        "grain" => include_bytes!("../assets/onboarding/grain.png"),
-        "welcome" => include_bytes!("../assets/onboarding/welcome.png"),
-        "timeline-layers" => include_bytes!("../assets/onboarding/timeline-layers.png"),
-        "timeline-tracks" => include_bytes!("../assets/onboarding/timeline-tracks.png"),
-        "agent" => include_bytes!("../assets/onboarding/agent.png"),
-        "speech" => include_bytes!("../assets/onboarding/speech.png"),
-        "workspace" => include_bytes!("../assets/onboarding/workspace.png"),
-        "home" => include_bytes!("../assets/onboarding/home.png"),
-        "effects" => include_bytes!("../assets/onboarding/effects.png"),
-        // Third-party pictures the repository may not ship: read when present.
-        other if other.starts_with("editor-") || other.starts_with("window-") => {
-            crate::symbol::optional_asset(&format!("onboarding/{other}.png"))?
-        }
-        _ => return None,
-    };
+    if let Some(hit) = IMAGES.with(|c| c.borrow().get(name).cloned()) {
+        return hit;
+    }
     let decode = || {
+        let optional;
+        let bytes: &[u8] = match name {
+            "grain" => include_bytes!("../assets/onboarding/grain.png"),
+            "welcome" => include_bytes!("../assets/onboarding/welcome.png"),
+            "timeline-layers" => include_bytes!("../assets/onboarding/timeline-layers.png"),
+            "timeline-tracks" => include_bytes!("../assets/onboarding/timeline-tracks.png"),
+            "agent" => include_bytes!("../assets/onboarding/agent.png"),
+            "speech" => include_bytes!("../assets/onboarding/speech.png"),
+            "workspace" => include_bytes!("../assets/onboarding/workspace.png"),
+            "home" => include_bytes!("../assets/onboarding/home.png"),
+            "effects" => include_bytes!("../assets/onboarding/effects.png"),
+            // Third-party pictures the repository may not ship: read when present.
+            other if other.starts_with("editor-") || other.starts_with("window-") => {
+                optional = crate::symbol::optional_asset(&format!("onboarding/{other}.png"))?;
+                &optional
+            }
+            _ => return None,
+        };
         let mut rgba = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
             .ok()?
             .into_rgba8();
@@ -4525,12 +4530,9 @@ fn picture(name: &str) -> Option<(std::sync::Arc<RenderImage>, (u32, u32))> {
             size,
         ))
     };
-    IMAGES.with(|c| {
-        c.borrow_mut()
-            .entry(name.to_owned())
-            .or_insert_with(decode)
-            .clone()
-    })
+    let image = decode();
+    IMAGES.with(|c| c.borrow_mut().insert(name.to_owned(), image.clone()));
+    image
 }
 /// Maps a preview id to its onboarding picture asset. For `"mash:<ids>"`,
 /// shows the most recently selected editor's real screenshot, or Powermove's
