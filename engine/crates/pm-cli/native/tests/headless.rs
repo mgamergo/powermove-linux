@@ -142,6 +142,17 @@ fn reads_reuse_mcp_digests_without_source_side_writes() {
     assert_eq!(fs::read_dir(f.dir.path()).unwrap().count(), 1);
 }
 #[test]
+fn opaque_project_numbers_keep_their_canonical_decimal_value() {
+    let f = Fixture::new();
+    let mut project = synthetic();
+    let number = 9_223_372_036_854_776_000_u64;
+    project["unknownProject"]["number"] = json!(number);
+    fs::write(&f.source, serde_json::to_vec(&project).unwrap()).unwrap();
+    let p = Project::open(&f.source, false).unwrap();
+    assert_eq!(p.document().unwrap()["unknownProject"]["number"], number);
+}
+
+#[test]
 fn read_only_projects_reject_apply_before_mutation() {
     let f = Fixture::new();
     let mut p = Project::open(&f.source, false).unwrap();

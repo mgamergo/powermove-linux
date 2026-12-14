@@ -151,13 +151,11 @@ pub fn json_value<T: pm_model::json::write::JsonTree>(value: &T) -> Value {
     match value.view() {
         View::Null => Value::Null,
         View::Bool(b) => Value::Bool(b),
-        View::Number(n) if n.is_finite() => {
-            if n.fract() == 0.0 && n >= (i64::MIN as f64) && n <= (i64::MAX as f64) {
-                Value::from(n as i64)
-            } else {
-                serde_json::Number::from_f64(n).map_or(Value::Null, Value::Number)
-            }
+        // A cast to i64 can saturate or disagree with the canonical decimal.
+        View::Number(n) if n.fract() == 0.0 => {
+            pm_model::json::to_serde(value).unwrap_or(Value::Null)
         }
+        View::Number(n) => Value::from(n),
         View::String(s) => Value::String(s.to_string_lossy()),
         View::Array(items) => Value::Array(items.iter().map(json_value).collect()),
         View::Object(map) => Value::Object(
@@ -165,12 +163,20 @@ pub fn json_value<T: pm_model::json::write::JsonTree>(value: &T) -> Value {
                 .map(|(key, value)| (key.to_string_lossy(), json_value(value)))
                 .collect(),
         ),
-        _ => Value::Null,
     }
 }
 
 #[cfg(test)]
-mod lone_surrogate_tests {
+mod json_value_tests {
+    #[test]
+    fn integer_values_follow_the_canonical_decimal_across_the_signed_boundary() {
+        let value = pm_model::json::parse("[9223372036854776000,-9223372036854776000]").unwrap();
+        assert_eq!(
+            super::json_value(&value),
+            pm_model::json::to_serde(&value).unwrap()
+        );
+    }
+
     #[test]
     fn a_lone_surrogate_reads_as_a_replacement_instead_of_stopping_the_worker() {
         let model = pm_model::json::parse(r#"{"name":"a\ud800b","n":2,"x":0.5}"#).unwrap();

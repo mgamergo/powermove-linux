@@ -121,7 +121,8 @@ impl Project {
             .document
             .to_value()
             .ok_or_else(|| error("kernel_error", "Missing document"))?;
-        let mut value = pm_mcp::json_value(&pm_model::canonical::realize_project(value));
+        let mut value = pm_model::json::to_serde(&pm_model::canonical::realize_project(value))
+            .map_err(Error::kernel)?;
         value["revision"] = json!(published.revision());
         Ok(value)
     }
@@ -137,7 +138,7 @@ impl Project {
                 .into_iter()
                 .filter_map(|key| {
                     let value = pm_model::canonical::realized_comp_field(root, key)?;
-                    Some((key.to_owned(), pm_mcp::json_value(&value.to_value())))
+                    Some((key.to_owned(), pm_mcp::json_value(value)))
                 })
                 .collect(),
         ))
@@ -279,11 +280,7 @@ impl Project {
                 issues.push(json!({"code":"missing_layers"}));
                 return;
             };
-            let layer_id = |layer: &Node| {
-                layer
-                    .get("id")
-                    .map_or(Value::Null, |id| pm_mcp::json_value(&id.to_value()))
-            };
+            let layer_id = |layer: &Node| layer.get("id").map_or(Value::Null, pm_mcp::json_value);
             let mut ids = std::collections::HashSet::with_capacity(layers.len());
             for layer in layers {
                 match layer.get("id").and_then(Node::as_js_string) {
