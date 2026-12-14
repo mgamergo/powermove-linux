@@ -35,7 +35,6 @@ pm-telemetry = { path = "../telemetry" }
 pm-services = { path = "../services" }
 pm-captions = { path = "../../../../engine/crates/pm-captions" }
 pm-transcribe = { path = "../transcribe" }
-futures-lite = "2"
 libc = "0.2"
 pm-promedia = { path = "../promedia" }
 pm-export = { path = "../../../../engine/crates/pm-export" }
@@ -47,9 +46,6 @@ sha2 = "0.10"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 pm-runtime-v8 = { path = "../runtime-v8", features = ["macos-sandbox"] }
-
-[dev-dependencies]
-pm-paths = { path = "../../../../engine/crates/pm-paths" }
 
 [[test]]
 name = "captions_export"

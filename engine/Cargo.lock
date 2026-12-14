@@ -2477,7 +2477,6 @@ dependencies = [
  "kurbo",
  "libm",
  "pm-model",
- "png",
  "resvg",
  "ryu-js",
  "serde_json",
