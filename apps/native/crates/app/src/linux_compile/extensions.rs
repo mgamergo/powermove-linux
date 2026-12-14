@@ -63,10 +63,6 @@ pub(crate) fn starts_once_loaded(what: &str, resources: &ResourceSnapshot) -> St
     }
 }
 
-pub fn hosting_available() -> bool {
-    false
-}
-
 pub fn unavailable_reason() -> &'static str {
     crate::seams::extensions::LINUX_UNAVAILABLE
 }

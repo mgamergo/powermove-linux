@@ -543,12 +543,6 @@ pub(crate) struct NoopProcessActivity;
 impl ProcessActivity for NoopProcessActivity {}
 
 impl<B: LinuxBackend> LinuxPlatformIo<B> {
-    /// The raw item when the platform can answer synchronously. Menu state uses
-    /// this only to discover typed metadata; payload paste reads stay async.
-    pub(crate) fn clipboard_item(&self) -> Option<ClipboardItem> {
-        self.backend.read_clipboard_item()
-    }
-
     fn open_url_with_policy(&self, url: &str, debug: bool, lane: bool) -> OpenOutcome {
         if blocked_url_open(url, debug, lane) {
             return OpenOutcome::Refused;

@@ -27,81 +27,26 @@ pub trait PlatformControl {
     fn events(&self) -> async_channel::Receiver<Value>;
 }
 
-/// The Linux control: the GPUI control handle (`pm_shell::control_gpui`),
-/// the one ownership chain of the control's state machine and event
-/// channel. The handle is driven headless until the surface draws it;
-/// `into_handle` then moves the same core and channel into the
-/// `GpuiControl` entity, so the events this object's receiver reports keep
-/// flowing when the pointer and keyboard drive the rendered control.
 #[cfg(target_os = "linux")]
-pub struct LinuxControl {
-    handle: pm_shell::control_gpui::ControlHandle,
-}
-
-#[cfg(target_os = "linux")]
-impl LinuxControl {
-    pub fn new(spec: pm_shell::control::ControlSpec<'_>, tokens: &pm_design::Tokens) -> Self {
-        Self {
-            handle: pm_shell::control_gpui::ControlHandle::new(spec, tokens),
-        }
-    }
-
-    /// The control's ownership chain, moved into `GpuiControl::new` when
-    /// the surface draws it. The entity is the control from then on; the
-    /// events channel and the state machine carry over unchanged.
-    pub fn into_handle(self) -> pm_shell::control_gpui::ControlHandle {
-        self.handle
-    }
-
-    pub fn press(&mut self) {
-        self.handle.press();
-    }
-    pub fn toggle(&mut self) {
-        self.handle.toggle();
-    }
-    pub fn choose(&mut self, index: usize) {
-        self.handle.choose(index);
-    }
-    pub fn choose_segment(&mut self, index: usize) {
-        self.handle.choose_segment(index);
-    }
-    pub fn end_slide(&mut self) {
-        self.handle.end_slide();
-    }
-    pub fn slide_to(&mut self, position: f64) {
-        self.handle.slide_to(position);
-    }
-    pub fn nudge(&mut self, up: bool) {
-        self.handle.nudge(up);
-    }
-    pub fn insert_text(&mut self, text: &str) {
-        self.handle.insert_text(text);
-    }
-    pub fn key_down(&mut self, key: &str, typed: Option<&str>) {
-        self.handle.key_down(key, typed);
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl PlatformControl for LinuxControl {
+impl PlatformControl for pm_shell::control_gpui::ControlHandle {
     fn spec(&self) -> &ControlSpecData {
-        self.handle.core.spec()
+        self.core.spec()
     }
 
     fn set_value(&mut self, value: Value, options: Vec<Value>) {
-        self.handle.core.set_value(value, options);
+        self.core.set_value(value, options);
     }
 
     fn set_enabled(&mut self, enabled: bool) {
-        self.handle.core.set_enabled(enabled);
+        self.core.set_enabled(enabled);
     }
 
     fn measure(&self) -> (f32, f32) {
-        self.handle.core.measure(&self.handle.tokens)
+        self.core.measure(&self.tokens)
     }
 
     fn events(&self) -> async_channel::Receiver<Value> {
-        self.handle.receiver.clone()
+        self.receiver.clone()
     }
 }
 
@@ -122,7 +67,7 @@ mod tests {
             json!({"label":"Alpha","v":"a"}),
             json!({"label":"Beta","v":"b"}),
         ];
-        let mut control = LinuxControl::new(data.as_spec(), &tokens());
+        let mut control = pm_shell::control_gpui::ControlHandle::new(data.as_spec(), &tokens());
         let events = control.events();
         control.press();
         control.choose(1);

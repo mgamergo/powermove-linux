@@ -1907,19 +1907,6 @@ mod tests {
         ));
     }
 
-    fn rename_blueprint_for_test() -> SheetBlueprint {
-        SheetBlueprint {
-            title: "Adapter".into(),
-            line: None,
-            warning: None,
-            wide: false,
-            rows: Vec::new(),
-            footer: Vec::new(),
-            footer_leading: None,
-            sheet_keys: true,
-        }
-    }
-
     fn production_home_starts_its_library_only_when_drawn_case(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let temporary = tempfile::tempdir().unwrap();

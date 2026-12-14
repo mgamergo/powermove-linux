@@ -1159,13 +1159,6 @@ impl GizmoSurface {
             || self.effect_colour_kernel_open
     }
 
-    pub fn settle_effect_colour(&mut self, cx: &mut Context<GizmoSurface>) -> bool {
-        if let Some(picker) = self.effect_colour.as_ref().map(|(p, _, _)| p.clone()) {
-            picker.update(cx, |picker, cx| picker.finish(true, cx));
-        }
-        self.effect_colour_lifecycle_open()
-    }
-
     pub fn effect_colour_entity(&self) -> Option<Entity<crate::colour_picker::Picker>> {
         self.effect_colour.as_ref().map(|(p, _, _)| p.clone())
     }

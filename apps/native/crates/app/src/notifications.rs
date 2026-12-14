@@ -332,32 +332,6 @@ impl NotificationHost for Host<'_> {
     }
 }
 
-/// Generate Captions notices share the native presenter and only appear in the background.
-#[cfg(target_os = "linux")]
-pub fn captions_finished(success: bool, body: &str, cx: &mut App) {
-    if platform_impl::frontmost(cx) {
-        return;
-    }
-    let mut notice = CompletionNotice::finished(
-        "captions".into(),
-        "captions".into(),
-        "captions".into(),
-        String::new(),
-    );
-    notice.title = if success {
-        "Captions complete"
-    } else {
-        "Caption generation failed"
-    }
-    .into();
-    notice.body = body.into();
-    if cx.has_global::<State>()
-        && let Some(jobs) = &cx.global::<State>().jobs
-    {
-        let _ = jobs.send(LinuxJob::Export(notice));
-    }
-}
-
 /// Export notices share the native presenter and only appear in the background.
 pub fn export_finished(success: bool, body: &str, cx: &mut App) {
     if platform_impl::frontmost(cx) {

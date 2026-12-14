@@ -139,8 +139,10 @@ fn open_lut_effect(
 ) -> Option<String> {
     let root = p.snapshot.root()?;
     let at = pm_kernel::model::find_layer(root, layer)?;
-    let effects = pm_kernel::model::layer_at(root, &at)?.get("fx")?.to_value();
-    effects.as_array()?.iter().find_map(|effect| {
+    let effects = pm_kernel::model::layer_at(root, &at)?
+        .get("fx")?
+        .as_array()?;
+    effects.iter().find_map(|effect| {
         let id = effect.get("id")?.as_str()?;
         let asset = effect
             .get("inputs")
@@ -148,7 +150,8 @@ fn open_lut_effect(
             .and_then(|lut| lut.get("assetId"));
         let open = effect.get("type")?.as_str()? == "applyColorLut"
             && asset.is_none_or(|asset| {
-                asset.is_null() || asset.as_str().is_some_and(|id| missing.contains(id))
+                matches!(asset.kind(), pm_model::NodeKind::Null)
+                    || asset.as_str().is_some_and(|id| missing.contains(id))
             });
         open.then(|| id.to_owned())
     })
@@ -261,17 +264,14 @@ pub fn lut_commands(
 fn color_wheels(p: &Published, layer: &str) -> Option<String> {
     let root = p.snapshot.root()?;
     let at = pm_kernel::model::find_layer(root, layer)?;
-    let effects = pm_kernel::model::layer_at(root, &at)?.get("fx")?.to_value();
-    effects.as_array()?.iter().find_map(|effect| {
+    let effects = pm_kernel::model::layer_at(root, &at)?
+        .get("fx")?
+        .as_array()?;
+    effects.iter().find_map(|effect| {
         (effect.get("type")?.as_str()? == "colorWheels")
             .then(|| effect.get("id")?.as_str().map(str::to_owned))
             .flatten()
     })
-}
-
-/// Whether `layer` already has a Color Wheels correction Export CDL can read.
-pub(crate) fn has_color_wheels(p: &Published, layer: &str) -> bool {
-    color_wheels(p, layer).is_some()
 }
 
 /// Import CDL: `cdl` onto `layer`'s first Color Wheels at the playhead (as a

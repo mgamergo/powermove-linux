@@ -439,27 +439,10 @@ fn source_key(item: &Item) -> Option<String> {
     Some(format!("thumb/{digest}"))
 }
 
-/// The identity of the bytes `item` is read from when a job is queued.
-pub(crate) fn item_source_key(item: &Item) -> Option<String> {
-    source_key(item)
-}
-
 fn key_file(dir: &Path, item: &Item) -> Option<(String, PathBuf)> {
     let key = source_key(item)?;
     let digest = key.strip_prefix("thumb/")?.to_owned();
     Some((key, dir.join(format!("{digest}.png"))))
-}
-
-/// The Linux Project panel's poster cache directory.
-pub(crate) fn cache_dir(profile: &Path) -> PathBuf {
-    profile.join("media-cache/media-thumbnails")
-}
-
-/// The cached thumbnail for `item`, without starting its potentially slow
-/// decode when the cache is cold.
-pub(crate) fn cached(dir: &Path, item: &Item) -> Option<(String, PathBuf)> {
-    let (key, file) = key_file(dir, item)?;
-    file.is_file().then_some((key, file))
 }
 
 fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {

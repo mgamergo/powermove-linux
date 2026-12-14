@@ -81,8 +81,6 @@ static SERVING: AtomicBool = AtomicBool::new(false);
 #[derive(Clone)]
 pub struct Bridge(async_channel::Sender<Call>);
 
-pub type AppPanelBridge = Bridge;
-
 impl Bridge {
     fn forward_controls(
         &self,

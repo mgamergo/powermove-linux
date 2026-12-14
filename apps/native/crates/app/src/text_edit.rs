@@ -724,10 +724,6 @@ impl GizmoSurface {
     pub fn text_session(&self) -> Option<&TextSession> {
         self.text.as_ref().filter(|s| s.active())
     }
-    #[cfg(target_os = "linux")]
-    pub fn text_edit_ticket(&self) -> Option<TextEditTicket> {
-        self.text.as_ref().map(TextSession::ticket)
-    }
     #[cfg(all(test, target_os = "linux"))]
     pub fn text_input_value_for_test(&self) -> Option<String> {
         self.text
@@ -1165,25 +1161,6 @@ impl GizmoSurface {
         true
     }
 
-    /// Detach the keyboard from an edit whose commit is no longer being
-    /// awaited. The session stays until its queued finish reaches the kernel:
-    /// dropping it here would strand the open gesture the finish cancels or
-    /// commits.
-    #[cfg(target_os = "linux")]
-    pub fn abandon_text(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(session) = self.text.as_mut() else {
-            return false;
-        };
-        if let Some(input) = session.input.take() {
-            input.release_focus(cx);
-        }
-        session.finishing = true;
-        session.ticket.request_finish();
-        self.text_pump(cx);
-        self.refresh(cx);
-        cx.notify();
-        true
-    }
     /// A press while editing. `true` when the text took it.
     pub(super) fn text_press(&mut self, event: &MouseDownEvent, at: [f64; 2], scale: f64) -> bool {
         let Some(s) = self.text.as_mut().filter(|s| s.active()) else {

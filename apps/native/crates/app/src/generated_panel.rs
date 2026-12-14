@@ -455,12 +455,7 @@ const BUILD_ROW: f32 = 32.;
 const BUILD_HEADER: f32 = 42.;
 const BUILD_INSET: f32 = 16.;
 
-fn slot_surface(t: &pm_design::Tokens, build: Option<&panel_build::State>) -> u32 {
-    let _ = build;
-    t.colors.panel
-}
-
-fn ground(t: &pm_design::Tokens, _build: Option<&panel_build::State>) -> Div {
+fn ground(t: &pm_design::Tokens) -> Div {
     div()
         .absolute()
         .inset_0()
@@ -1267,7 +1262,7 @@ fn render(
         .h(px((rect.h - m.header).max(0.)))
         .overflow_y_scroll()
         .text_size(px(ty.body))
-        .child(ground(&t, build.as_ref()))
+        .child(ground(&t))
         .children(aurora)
         .child(panel_title(def, &t).filter(dot_filter(build.as_ref(), None, &t)));
     if let Some(note) = def["note"].as_str().filter(|n| !n.is_empty()) {
@@ -1911,7 +1906,7 @@ mod panel_build_capture {
                 .flex_col()
                 .overflow_hidden()
                 .rounded(px(self.tokens.radius.lg))
-                .child(super::ground(&self.tokens, Some(&self.state)))
+                .child(super::ground(&self.tokens))
                 .font_family(pm_design::TEXT_FONT);
             let rect = pm_shell::layout::Rect {
                 x: 0.,
@@ -2281,7 +2276,7 @@ pub(crate) fn agent_slot(
         .size_full()
         .overflow_hidden()
         .opacity(root_alpha)
-        .child(ground(&tokens, Some(&state)))
+        .child(ground(&tokens))
         .child(overlay);
     if let Some((source, image)) = web_capture {
         body = body.child(

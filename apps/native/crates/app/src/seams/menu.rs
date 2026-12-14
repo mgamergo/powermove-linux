@@ -36,7 +36,7 @@ impl NativeMenu for LinuxMenu {
         self.host.borrow().context_menu(&entries, at.0, at.1);
     }
 
-    fn context(&mut self, _owner: &WindowRef, entries: Vec<pm_shell::MenuEntry>, at: (f32, f32)) {
-        self.host.borrow().context_menu(&entries, at.0, at.1);
+    fn context(&mut self, owner: &WindowRef, entries: Vec<pm_shell::MenuEntry>, at: (f32, f32)) {
+        self.popup(owner, entries, at);
     }
 }

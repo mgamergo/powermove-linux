@@ -53,27 +53,6 @@ pub(crate) fn fixed_body_view(id: &str, view: &Entity<SurfaceView>) -> AnyElemen
     }
 }
 
-/// The scroll container owns input and offset; panels paint no scrollbar chrome.
-fn panel_scroll_body(
-    id: &str,
-    body: f32,
-    handle: &ScrollHandle,
-    content: AnyElement,
-) -> AnyElement {
-    div()
-        .relative()
-        .w_full()
-        .h(px(body))
-        .child(
-            div()
-                .id(SharedString::from(format!("panel-body-{id}")))
-                .size_full()
-                .overflow_y_scroll()
-                .track_scroll(handle)
-                .child(content),
-        )
-        .into_any_element()
-}
 /// How long a panel's scroll thumb stays after the last scroll.
 const SCROLL_THUMB_HOLD: std::time::Duration = std::time::Duration::from_millis(900);
 /// The original app's scrollbar: 9 pt across, its thumb inset 2 pt within it.
@@ -385,13 +364,6 @@ pub struct Host {
     /// Select part of the screen is up: the popover stepped aside for it and
     /// is not dismissed by the editor taking key meanwhile.
     agent_picking: bool,
-    /// Open floating "Tell the agent…" steer popover for this editor (at most one).
-    pub(crate) steer_window: Option<AnyWindowHandle>,
-    /// True while a deferred open of the steer popover is already queued.
-    pub(crate) steer_opening: bool,
-    /// When the steer popover last closed on outside click, so the same click
-    /// on the toolbar pill does not immediately reopen it.
-    pub(crate) steer_dismissed: Option<std::time::Instant>,
     /// The Settings page the next show asks for (Keyboard Shortcuts…).
     pub settings_page: Option<String>,
     /// The Settings window's AppKit chrome while this editor hosts it, and
@@ -475,11 +447,6 @@ impl Controller {
             runtime.close();
         }
         let windows = std::mem::take(&mut self.builtins.windows);
-        if let Some(steer) = self.builtins.steer_window.take() {
-            let _ = steer.update(cx, |_, w, _| w.remove_window());
-        }
-        self.builtins.steer_opening = false;
-        self.builtins.steer_dismissed = None;
         // The Settings window stays open across the restart: its chrome,
         // where its back and forward go, and that this editor hosts it.
         if let Some(form) = &mut self.builtins.settings_form {
@@ -1983,7 +1950,6 @@ impl Controller {
             .and_then(|s| self.kernel.published(&s.project))
             .map(|view| view.snapshot.doc_id);
         if was_working && !working {
-            self.close_agent_steer(cx);
             if let Some((session, document)) = self.session.as_ref().zip(undo_document) {
                 self.mcp.finish_builtin_turn(&session.project, document);
             }
@@ -3000,7 +2966,6 @@ impl Controller {
         cx.notify();
     }
     pub(crate) fn open_agent_from_launcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_agent_steer(cx);
         if self.builtins.agent_docked || self.builtins.agent_parked {
             self.host
                 .borrow()
@@ -3012,7 +2977,6 @@ impl Controller {
 
     /// View ▸ Agent and its shortcut toggle the popover or parked panel.
     pub fn toggle_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_agent_steer(cx);
         if self.builtins.agent_docked {
             self.builtins.agent_parked = true;
             self.host.borrow().send_command("panel:park:agent", vec![]);

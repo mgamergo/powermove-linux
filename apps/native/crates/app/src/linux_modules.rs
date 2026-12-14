@@ -23,7 +23,5 @@ mod editing_sheets;
 mod linux;
 mod linux_output;
 mod scopes_panel;
-#[path = "settings_window/model.rs"]
-mod settings_model;
 
 use surfaces::library as library_surface;

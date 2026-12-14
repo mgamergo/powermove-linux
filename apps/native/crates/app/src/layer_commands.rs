@@ -632,10 +632,6 @@ fn encode_clipboard_envelope(kind: &str, payload: serde_json::Value) -> Result<S
     Ok(encoded)
 }
 
-pub(crate) fn valid_clipboard_envelope(text: &str, kind: &str) -> bool {
-    decode_clipboard_envelope(text, kind).is_ok()
-}
-
 fn decode_clipboard_envelope(text: &str, kind: &str) -> Result<serde_json::Value, String> {
     if text.len() > STRUCTURED_CLIPBOARD_LIMIT {
         return Err(format!(
