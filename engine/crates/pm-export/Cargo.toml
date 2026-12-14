@@ -53,6 +53,7 @@ objc2-av-foundation = { version = "0.3.2", features = ["objc2-core-media", "objc
 wgpu = { version = "30", default-features = false, features = ["vulkan"], optional = true }
 
 [dev-dependencies]
+pm-memory = { path = "../pm-memory" }
 # Parallel test fixtures wait for a compiler slot (pm-glsl `test-admission`).
 pm-glsl = { path = "../pm-glsl", features = ["test-admission"] }
 sha2.workspace = true

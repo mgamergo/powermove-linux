@@ -30,22 +30,6 @@ impl Drop for DecodeWorkers {
     }
 }
 
-struct Usage {
-    cpu_s: f64,
-    switches: i64,
-}
-
-fn usage() -> Usage {
-    let mut r: libc::rusage = unsafe { std::mem::zeroed() };
-    // SAFETY: `r` is a valid, writable rusage for this call.
-    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut r) };
-    let t = |v: libc::timeval| v.tv_sec as f64 + v.tv_usec as f64 / 1e6;
-    Usage {
-        cpu_s: t(r.ru_utime) + t(r.ru_stime),
-        switches: r.ru_nvcsw + r.ru_nivcsw,
-    }
-}
-
 fn ticks(s: f64) -> Ticks {
     Ticks::new((s * TICKS_PER_SECOND as f64).round() as i64).unwrap()
 }
@@ -139,15 +123,23 @@ fn main() {
     let callbacks = |p: &Playback| p.stream().map_or(0, |s| s.callbacks());
 
     let window = |label: &str, p: &Playback| {
-        let (u0, s0, c0) = (usage(), p.stats(), callbacks(p));
+        let (u0, s0, c0) = (
+            pm_memory::ProcessUsage::read().expect("read process counters"),
+            p.stats(),
+            callbacks(p),
+        );
         let t0 = Instant::now();
         std::thread::sleep(Duration::from_secs_f64(seconds));
         let elapsed = t0.elapsed().as_secs_f64();
-        let (u1, s1, c1) = (usage(), p.stats(), callbacks(p));
+        let (u1, s1, c1) = (
+            pm_memory::ProcessUsage::read().expect("read process counters"),
+            p.stats(),
+            callbacks(p),
+        );
         println!(
             "{label}: process CPU {:.2}%, context switches {:.0}/s, callbacks {:.1}/s, overloads {}, ring underruns {}, starved renders {}",
-            100.0 * (u1.cpu_s - u0.cpu_s) / elapsed,
-            (u1.switches - u0.switches) as f64 / elapsed,
+            100.0 * (u1.cpu - u0.cpu).as_secs_f64() / elapsed,
+            (u1.context_switches - u0.context_switches) as f64 / elapsed,
             (c1 - c0) as f64 / elapsed,
             s1.device_overloads - s0.device_overloads,
             s1.underruns - s0.underruns,

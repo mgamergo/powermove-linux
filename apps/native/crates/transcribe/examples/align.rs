@@ -35,11 +35,10 @@ fn main() {
     let t = Instant::now();
     pm_transcribe::align::refine(&emissions, &mut words);
     let fit_s = t.elapsed().as_secs_f64();
-    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+    let usage = pm_memory::ProcessUsage::read().expect("read process counters");
     doc["words"] = serde_json::to_value(&words).unwrap();
     doc["align"] = serde_json::json!({"load_s": load_s, "emissions_s": emissions_s, "fit_s": fit_s,
         "x_realtime": samples.len() as f64 / 16000. / (emissions_s + fit_s),
-        "peak_rss_mb": usage.ru_maxrss as f64 / 1048576.});
+        "peak_rss_mb": usage.peak_rss_mib()});
     println!("{doc}");
 }
