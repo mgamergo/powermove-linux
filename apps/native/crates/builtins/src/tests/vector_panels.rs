@@ -5,6 +5,20 @@ use pm_kernel::{
 };
 use pm_panel_inspector::Inspector;
 
+fn vector(request: &Request) -> &VectorCommand {
+    let Call::Transact {
+        body: WriteBody::Commands(commands),
+        ..
+    } = &request.call
+    else {
+        panic!("Expected a document transaction");
+    };
+    let [Command::Vector(command)] = commands.as_slice() else {
+        panic!("Expected one vector command");
+    };
+    command
+}
+
 fn setup() -> KernelActor {
     let actor = KernelActor::spawn(KernelConfig::default());
     let geometry = json!({"contours":[{"closed":false,"points":[
@@ -94,12 +108,9 @@ fn vector_panels_point_position_keys_whole_path_and_multi_edit_is_atomic() {
         )
         .unwrap()
         .unwrap();
-    assert!(
-        matches!(&key.call, Call::Transact { body: WriteBody::Commands(commands), .. }
-        if matches!(&commands[..], [Command::Vector(VectorCommand::EditPath {
+    assert!(matches!(vector(&key), VectorCommand::EditPath {
             layer_id, path_id, time, edit: PathEdit::Key
-        })] if *time == 0.5 && layer_id == "a" && path_id == "p"))
-    );
+        } if *time == 0.5 && layer_id == "a" && path_id == "p"));
     kernel.call("synthetic", key).wait().unwrap().unwrap();
 
     let mut inspector = Inspector::new(kernel.published("synthetic").unwrap(), Default::default());
@@ -116,13 +127,10 @@ fn vector_panels_point_position_keys_whole_path_and_multi_edit_is_atomic() {
     let edit = properties
         .write(&mut inspector, Caller::native(), handle, 100.0.into(), 0.5)
         .unwrap();
-    assert!(
-        matches!(&edit.call, Call::Transact { body: WriteBody::Commands(commands), .. }
-        if matches!(&commands[..], [Command::Vector(VectorCommand::EditPath {
+    assert!(matches!(vector(&edit), VectorCommand::EditPath {
             edit: PathEdit::EditPoints(edits), ..
-        })] if edits.len() == 2 && edits[0].patch.x == Some(2.) && edits[1].patch.x == Some(8.)
-            && edits.iter().all(|edit| edit.patch.y == Some(0.))))
-    );
+        } if edits.len() == 2 && edits[0].patch.x == Some(2.) && edits[1].patch.x == Some(8.)
+            && edits.iter().all(|edit| edit.patch.y == Some(0.))));
     kernel.call("synthetic", edit).wait().unwrap().unwrap();
     kernel
         .call(
@@ -169,12 +177,9 @@ fn vector_panels_point_position_keys_whole_path_and_multi_edit_is_atomic() {
             0.5,
         )
         .unwrap();
-    assert!(
-        matches!(&one_point.call, Call::Transact { body: WriteBody::Commands(commands), .. }
-        if matches!(&commands[..], [Command::Vector(VectorCommand::EditPath {
+    assert!(matches!(vector(&one_point), VectorCommand::EditPath {
             edit: PathEdit::EditPoints(edits), ..
-        })] if edits.len() == 1 && edits[0].point_id == "p2"))
-    );
+        } if edits.len() == 1 && edits[0].point_id == "p2"));
     let old_handle = position["control"]["axes"][0]["binding"]["handle"]
         .as_str()
         .unwrap();
@@ -384,19 +389,6 @@ fn vector_panels_controls_build_typed_commands_and_ghosts_stay_view_only() {
                 )
                 .unwrap()
         };
-    let vector = |request: Request| {
-        let Call::Transact {
-            body: WriteBody::Commands(commands),
-            ..
-        } = request.call
-        else {
-            panic!("Expected a document transaction");
-        };
-        let [Command::Vector(command)] = commands.as_slice() else {
-            panic!("Expected one Vector command");
-        };
-        command.clone()
-    };
     for (label, expected) in [
         (
             "close",
@@ -410,13 +402,13 @@ fn vector_panels_controls_build_typed_commands_and_ghosts_stay_view_only() {
     ] {
         let edit = action(&mut properties, &mut inspector, label, Value::Null).unwrap();
         assert!(
-            matches!(vector(edit), VectorCommand::EditPath { edit, path_id, .. }
-            if edit == expected && path_id == "p")
+            matches!(vector(&edit), VectorCommand::EditPath { edit, path_id, .. }
+            if edit == &expected && path_id == "p")
         );
     }
     let fill = action(&mut properties, &mut inspector, "add-fill", Value::Null).unwrap();
     assert!(matches!(
-        vector(fill),
+        vector(&fill),
         VectorCommand::SetStyle {
             patch: VectorStylePatch {
                 fill_enabled: Some(true),
@@ -436,7 +428,7 @@ fn vector_panels_controls_build_typed_commands_and_ghosts_stay_view_only() {
         )
         .unwrap();
     assert!(
-        matches!(vector(dash), VectorCommand::SetStyle { patch: VectorStylePatch {
+        matches!(vector(&dash), VectorCommand::SetStyle { patch: VectorStylePatch {
         stroke_style: Some(style), .. }, .. } if style.dash_array == Some(vec![8., 0.]))
     );
     assert!(
@@ -459,7 +451,7 @@ fn vector_panels_controls_build_typed_commands_and_ghosts_stay_view_only() {
 
     let add = action(&mut properties, &mut inspector, "menu", json!("add:wiggle")).unwrap();
     assert!(
-        matches!(vector(add), VectorCommand::AddAnimator { animator, .. }
+        matches!(vector(&add), VectorCommand::AddAnimator { animator, .. }
         if animator.kind == Some(pm_model::schema::ShapeAnimatorKind::Wiggle))
     );
     let remove = action(
@@ -470,7 +462,7 @@ fn vector_panels_controls_build_typed_commands_and_ghosts_stay_view_only() {
     )
     .unwrap();
     assert!(
-        matches!(vector(remove), VectorCommand::RemoveAnimator { animator_id, .. } if animator_id == "repeat")
+        matches!(vector(&remove), VectorCommand::RemoveAnimator { animator_id, .. } if animator_id == "repeat")
     );
 
     select_layer(&kernel, "svg");
@@ -496,7 +488,7 @@ fn vector_panels_controls_build_typed_commands_and_ghosts_stay_view_only() {
         Value::Null,
     )
     .unwrap();
-    assert!(matches!(vector(stagger), VectorCommand::StaggerChildren {
+    assert!(matches!(vector(&stagger), VectorCommand::StaggerChildren {
         layer_id, frames: 3, order: StaggerOrder::Random { seed: 4 }
     } if layer_id == "svg"));
 }

@@ -201,18 +201,30 @@ mod tests {
         assert!(model.morph_drop("a", &path).is_err());
         let plan = model.morph_drop("source", &path).unwrap();
         assert_eq!(plan.expected_document, Some(9));
+        fn vector(plan: &Plan) -> &VectorCommand {
+            let [
+                pm_kernel::Call::Transact {
+                    expected_revision: Some(17),
+                    body: WriteBody::Commands(commands),
+                    ..
+                },
+            ] = plan.calls.as_slice()
+            else {
+                panic!("expected a revision-fenced transaction")
+            };
+            let [Command::Vector(command)] = commands.as_slice() else {
+                panic!("expected one vector edit")
+            };
+            command
+        }
         assert!(
-            matches!(&plan.calls[..], [pm_kernel::Call::Transact { expected_revision: Some(17),
-            body: WriteBody::Commands(commands), .. }] if matches!(&commands[..],
-            [Command::Vector(VectorCommand::EditPath { layer_id, path_id, time,
-                edit: PathEdit::SetMorphTarget { source_layer_id, source_path_id: None } })]
-            if layer_id == "a" && path_id == "outline" && *time == 4. && source_layer_id == "source"))
+            matches!(vector(&plan), VectorCommand::EditPath { layer_id, path_id, time,
+            edit: PathEdit::SetMorphTarget { source_layer_id, source_path_id: None } }
+            if layer_id == "a" && path_id == "outline" && *time == 4. && source_layer_id == "source")
         );
         let plan = model.key_focused_path(2.5).unwrap();
-        assert!(
-            matches!(&plan.calls[..], [pm_kernel::Call::Transact { body: WriteBody::Commands(commands), .. }]
-            if matches!(&commands[..], [Command::Vector(VectorCommand::EditPath { edit: PathEdit::Key, time, .. })] if *time == 2.5))
-        );
+        assert!(matches!(vector(&plan),
+            VectorCommand::EditPath { edit: PathEdit::Key, time, .. } if *time == 2.5));
     }
 
     struct Presenter;
