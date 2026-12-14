@@ -257,21 +257,25 @@ those adapters. No Electron quirk was adopted as a runtime specification.
 
 ## Linux verification and integration
 
-Every shell sources the workspace tool setup. Use the owned isolated manifest,
-which compiles the **same production sources**, binary and integration tests:
+Install the native JS dependencies once before compiling either the
+workspace or the isolated runtime. Both builds embed the same checksummed
+TypeScript compiler and ES2022 declarations. See the
+[checker provenance](../../apps/native/crates/runtime-v8/checker/PROVENANCE.md)
+for details. The running app needs no installed JS packages.
+
+Run from the repository root with the Linux toolchain configured.
 
 ```sh
-source /workspace/.tools/activate.sh
-cd /workspace/powermove
+(cd apps/native/js/v4 && bun install --frozen-lockfile)
+cargo test --locked --manifest-path apps/native/Cargo.toml -p pm-runtime-v8
 cargo test --locked --manifest-path apps/native/crates/runtime-v8/isolated/Cargo.toml
 cargo test --locked --release --manifest-path apps/native/crates/runtime-v8/isolated/Cargo.toml -- --nocapture
 cargo clippy --locked --manifest-path apps/native/crates/runtime-v8/isolated/Cargo.toml --all-targets --no-deps -- -D warnings
 cargo fmt --manifest-path apps/native/crates/runtime-v8/isolated/Cargo.toml --check
 ```
 
-**63 tests pass: 55 unit + 8 integration**, including two gated subprocess probe
-entry points. All original 45 tests remain green. Debug and optimized release
-runs pass; strict Clippy and formatting pass. Coverage adds actual helper IPC,
+The Linux suite includes unit tests and integration tests against the
+standalone helper. It covers actual helper IPC,
 cluster reuse/separation, confinement denials, engine/fetch/abort, idle timer RPC,
 shutdown/spawn failure, crash lease cleanup, storage restart/session fencing,
 real fatal OOM with parent/sibling survival, compiler snapshot/TS/CSS/cache/error
@@ -280,13 +284,6 @@ paths, successful/failed activation cleanup, every requested reload effect kind,
 idle pin retirement and control-global-independent cleanup. All inputs are
 synthetic; no private profile, project or secret is used.
 
-The required workspace command `cd apps/native && cargo test --locked -p
-pm-runtime-v8` was attempted. Cargo refuses to update the **shared native
-Cargo.lock** under `--locked`; that file is outside this lane's ownership.
-The integration lane must regenerate it for the runtime/OXC dependencies. libc
-is pinned to **0.2.186**, matching the existing S1 workspace consumer. The
-`crates/*` workspace glob already discovers this crate. No shared lockfile,
-Electron source, vendor or spike file was changed.
 
 ### Measurements
 
