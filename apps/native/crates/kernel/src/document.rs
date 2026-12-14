@@ -722,7 +722,7 @@ impl DocumentStore {
     }
 
     pub(crate) fn has_open_layer(&self, id: &str) -> bool {
-        self.layer_index.contains_open(id)
+        self.layer_index.contains_open(self.root(), id)
     }
 
     /// `PM.selectLayers(ids, add)`. Ids not in the open composition are
@@ -737,7 +737,7 @@ impl DocumentStore {
         self.selection.select_layers(
             ids.into_iter()
                 .map(Into::into)
-                .filter(|id| index.contains_open(id)),
+                .filter(|id| index.contains_open(self.current.root(), id)),
             add,
         );
         if self.selection != before {
@@ -802,8 +802,10 @@ impl DocumentStore {
             keys
         });
         self.unchecked_key_selection = false;
-        self.selection
-            .prune(|id| self.layer_index.contains_open(id), keys.as_ref())
+        self.selection.prune(
+            |id| self.layer_index.contains_open(Some(root), id),
+            keys.as_ref(),
+        )
     }
 
     // ── transactions ───────────────────────────────────────────────────────
@@ -939,7 +941,7 @@ impl DocumentStore {
                         ) {
                             continue;
                         }
-                        let Some(ty) = fx.get("type").and_then(model::str_of) else {
+                        let Some(ty) = fx.get("type").and_then(Node::as_str) else {
                             continue;
                         };
                         let available = if effects.contains(ty) {
@@ -981,7 +983,7 @@ impl DocumentStore {
                     ) {
                         continue;
                     }
-                    let Some(ty) = tr.get("type").and_then(model::str_of) else {
+                    let Some(ty) = tr.get("type").and_then(Node::as_str) else {
                         continue;
                     };
                     if transitions.contains(ty) {
@@ -1727,7 +1729,7 @@ impl DocumentStore {
         let revision = document.revision();
         debug_assert!(revision > base_revision);
         // The mirror follows before anyone hears about the revision.
-        self.queries.apply(&ops, base_revision, revision, &document);
+        self.queries.apply(&ops, base_revision, &document);
         if model::changes_layer_index(&ops, true) {
             self.layer_index = model::LayerIndex::new(document.root());
         }
@@ -1932,7 +1934,7 @@ impl DocumentStore {
                     .and_then(|r| r.get("assets"))
                     .and_then(|a| m.id.as_str().and_then(|id| a.get(id)))
                     .and_then(|a| a.get("sourcePath"))
-                    .and_then(model::str_of);
+                    .and_then(Node::as_str);
                 let retained = match (&m.source, reference) {
                     (project_io::MediaSource::File { path, .. }, Some(reference)) => {
                         path == std::path::Path::new(reference)
@@ -1958,7 +1960,7 @@ impl DocumentStore {
                         .and_then(|r| r.get("assets"))
                         .and_then(|a| m.id.as_str().and_then(|id| a.get(id)))
                         .and_then(|a| a.get("sourcePath"))
-                        .and_then(model::str_of)
+                        .and_then(Node::as_str)
                 {
                     let candidate = std::path::Path::new(reference);
                     if std::fs::metadata(candidate)
@@ -2693,7 +2695,7 @@ impl DocumentStore {
 
     // Electron restores keys/channel verbatim and filters only missing layers.
     fn restore_history_selection(&mut self, mut selection: Selection) {
-        selection.restore_live_layers(|id| self.layer_index.contains_open(id));
+        selection.restore_live_layers(|id| self.has_open_layer(id));
         self.selection = selection;
         self.unchecked_key_selection = true;
         self.emit(StoreEvent::SelectionChanged);
@@ -2814,7 +2816,7 @@ fn capture_inverse(root: Option<&Node>, op: &Op) -> (Op, Vec<PathPart>) {
                 .map(|array| match array.kind() {
                     NodeKind::Array(items) => items
                         .iter()
-                        .filter_map(|i| i.get("id").and_then(model::string_of).cloned())
+                        .filter_map(|i| i.get("id").and_then(Node::as_js_string).cloned())
                         .collect(),
                     _ => Vec::new(),
                 })
@@ -2847,7 +2849,7 @@ fn capture_inverse(root: Option<&Node>, op: &Op) -> (Op, Vec<PathPart>) {
                 .and_then(|array| match array.kind() {
                     NodeKind::Array(items) => items
                         .iter()
-                        .position(|i| i.get("id").and_then(model::string_of) == Some(id))
+                        .position(|i| i.get("id").and_then(Node::as_js_string) == Some(id))
                         .map(|index| (index, items[index].to_value())),
                     _ => None,
                 });
@@ -3112,13 +3114,13 @@ pub(crate) fn validate(document: &Document, ops: &[Op]) -> Result<(), Transactio
                 crate::commands::scene3d::validate_layer(&layer.to_value())
                     .map_err(|e| TransactionError::Invalid(e.to_string()))?;
             }
-            let id = layer.get("id").and_then(model::str_of);
+            let id = layer.get("id").and_then(Node::as_str);
             match id {
                 Some(id) if !id.is_empty() => {
                     if !ids.insert(id) {
                         let name = layer
                             .get("name")
-                            .and_then(model::str_of)
+                            .and_then(Node::as_str)
                             .unwrap_or("A layer");
                         return invalid(format!("“{name}” would be in the composition twice"));
                     }

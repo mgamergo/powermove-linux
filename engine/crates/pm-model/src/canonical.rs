@@ -182,6 +182,20 @@ pub fn canonical_project(project: Value) -> Value {
     Value::Object(out)
 }
 
+/// Read one composition field as [`realize_project`] would, without copying
+/// the project. A stored or incomplete project may still have it at the root.
+pub fn realized_comp_field<'a>(root: &'a crate::Node, key: &str) -> Option<&'a crate::Node> {
+    if is_comp_field(key)
+        && let Some(id) = root.get("compId").and_then(crate::Node::as_js_string)
+        && !id.as_bytes().is_empty()
+        && let Some(crate::NodeKind::Object(comps)) = root.get("comps").map(crate::Node::kind)
+        && let Some(field) = comps.get(id).and_then(|comp| comp.get(key))
+    {
+        return Some(field);
+    }
+    root.get(key)
+}
+
 /// The inverse of [`canonical_project`] for well-formed projects. Returns the
 /// input unchanged when `comps[compId]` is not an object. Members of
 /// `comps[compId]` other than `name` and the composition fields are dropped

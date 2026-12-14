@@ -827,6 +827,33 @@ fn an_inserted_block_keeps_names_group_local_poses_and_locks_in_one_step() {
 }
 
 #[test]
+fn stack_steps_and_full_moves_keep_relative_order_and_locked_barriers() {
+    for (to, first) in [
+        (Restack::Forward, ["box", "top", "sound", "clip"]),
+        (Restack::Front, ["box", "sound", "top", "clip"]),
+        (Restack::Backward, ["top", "clip", "box", "sound"]),
+        (Restack::Back, ["top", "clip", "box", "sound"]),
+    ] {
+        let mut s = store();
+        let before = s.snapshot().document.canonical_hash();
+        run(
+            &mut s,
+            LayerCommand::Restack {
+                layer_ids: ["sound", "box", "locked", "bottom"]
+                    .map(String::from)
+                    .into(),
+                to,
+            },
+        );
+        let order = ids(&s);
+        assert_eq!(&order[..4], first);
+        assert_eq!(&order[4..], ["locked", "bottom"]);
+        s.undo().unwrap();
+        assert_eq!(s.snapshot().document.canonical_hash(), before);
+    }
+}
+
+#[test]
 fn reorder_and_restack() {
     let mut s = store();
     run(

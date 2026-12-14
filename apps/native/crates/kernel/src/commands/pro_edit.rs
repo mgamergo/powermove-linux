@@ -508,7 +508,7 @@ fn split(
                 .ok()
                 .and_then(|n| n.get("editLink"))
                 .and_then(|n| n.get("id"))
-                .and_then(crate::model::str_of)
+                .and_then(pm_model::Node::as_str)
                 == Some(link)
         }) {
             return Err(invalid("Tail link id is already in use."));

@@ -24,7 +24,7 @@ use pm_kernel::{
 use pm_kernel::commands::transform::FrameFit;
 use pm_model::{Node, NodeKind};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Commands accepted beyond the published list (`OPERATIONS` stays the
 /// frozen catalog's): documented in the script types.
@@ -341,10 +341,7 @@ impl Doc {
     }
 }
 fn text_of(node: Option<&pm_model::Node>) -> Option<&str> {
-    match node?.kind() {
-        pm_model::NodeKind::String(s) => s.as_str(),
-        _ => None,
-    }
+    node?.as_str()
 }
 fn resolve(v: &Value, p: &Doc, selection: &[String]) -> Result<String> {
     if p.comp().is_none() {
@@ -693,18 +690,6 @@ pub(crate) fn plan_edits(
     )
 }
 
-pub(crate) fn plan_edits_on_store(
-    scratch: &mut DocumentStore,
-    gesture: Option<pm_kernel::GestureId>,
-    selection: &[String],
-    cleaned: impl Iterator<Item = Result<Value>>,
-    time: f64,
-    state: Option<&pm_kernel::state::StateSnapshot>,
-    mode: Option<EditMode>,
-) -> Result<Edits> {
-    plan_on_store(scratch, gesture, selection, cleaned, time, state, mode)
-}
-
 pub(crate) fn prepare_edits(args: &Value, mode: EditMode) -> Result<Vec<Result<Value>>> {
     let raw = args["commands"].as_array().map(Vec::as_slice).unwrap_or_default();
     if mode.atomic || raw.is_empty() {
@@ -724,10 +709,10 @@ fn plan_on(
     if let Some(state) = state {
         scratch.set_runtime_state(state.clone(), None);
     }
-    plan_on_store(&mut scratch, None, selection, cleaned, time, state, mode)
+    plan_edits_on_store(&mut scratch, None, selection, cleaned, time, state, mode)
 }
 
-fn plan_on_store(
+pub(crate) fn plan_edits_on_store(
     scratch: &mut DocumentStore,
     gesture: Option<pm_kernel::GestureId>,
     selection: &[String],
@@ -1629,9 +1614,9 @@ fn plan_on_store(
                 .iter()
                 .filter_map(Value::as_str)
                 .collect();
-            let count = p.root().map_or(0, |root| {
-                pm_kernel::model::count_layer_keys(root, &|i| ids.contains(i))
-            });
+            let count = p
+                .root()
+                .map_or(0, |root| pm_kernel::model::count_selected_keys(root, &ids));
             let curve = if c["curve"].is_string() {
                 crate::catalog::catalog()["easePresets"][c["curve"].as_str().unwrap()].clone()
             } else {
@@ -1659,7 +1644,11 @@ fn plan_on_store(
                 _ => None,
             };
             let before = tracks(&p, scope.as_ref())?;
-            let after_tracks = tracks(&after, scope.as_ref())?;
+            let after_props = tracks(&after, scope.as_ref())?;
+            let mut after_tracks = HashMap::with_capacity(after_props.len());
+            for (id, path, prop) in &after_props {
+                after_tracks.entry((id, path)).or_insert(prop);
+            }
             let wanted = |id: &str, path: &str| -> bool {
                 match c["scope"].as_str() {
                     Some("properties") => c["properties"]
@@ -1673,11 +1662,7 @@ fn plan_on_store(
             let (mut keys_before, mut keys_after, mut changed, mut skipped) = (0, 0, 0, 0);
             for (id, path, prop) in before.iter().filter(|(id, path, _)| wanted(id, path)) {
                 let n = prop["kf"].as_array().map_or(0, Vec::len);
-                let next = after_tracks
-                    .iter()
-                    .find(|(a, b, _)| a == id && b == path)
-                    .map(|(_, _, p)| p)
-                    .unwrap_or(prop);
+                let next = after_tracks.get(&(id, path)).copied().unwrap_or(prop);
                 let m = next["kf"].as_array().map_or(0, Vec::len);
                 keys_before += n;
                 keys_after += m;
@@ -1823,29 +1808,37 @@ fn plan_on_store(
 }
 
 fn layer_delta(before: &Doc, after: &Doc) -> (Vec<String>, Vec<String>) {
-    let ordered = |doc: &Doc| doc.layers()
-        .filter_map(|layer| Some((text_of(layer.get("id"))?.to_owned(), layer.rev())))
-        .collect::<Vec<_>>();
-    let previous = ordered(before);
-    let next = ordered(after);
-    let old: std::collections::HashMap<_, _> = previous.iter().map(|(id, rev)| (id.as_str(), *rev)).collect();
-    let new: HashSet<_> = next.iter().map(|(id, _)| id.as_str()).collect();
+    fn layers(doc: &Doc) -> impl Iterator<Item = (&str, u64)> {
+        doc.layers()
+            .filter_map(|layer| Some((layer.get("id")?.as_str()?, layer.rev())))
+    }
+    let old: HashMap<_, _> = layers(before).collect();
+    let live = after.layer_ids();
+    let mut survivors = layers(before)
+        .map(|(id, _)| id)
+        .filter(|id| live.contains(id));
     let mut changed = Vec::new();
     let mut added = Vec::new();
-    let mut old_order = previous.iter().filter(|(id, _)| new.contains(id.as_str())).map(|(id, _)| id);
-    for (id, rev) in &next {
-        match old.get(id.as_str()) {
+    for (id, rev) in layers(after) {
+        match old.get(id) {
             None => {
-                added.push(id.clone());
-                changed.push(id.clone());
+                added.push(id.to_owned());
+                changed.push(id.to_owned());
             }
-            Some(old_rev) if old_order.next() != Some(id) || old_rev != rev => changed.push(id.clone()),
-            _ => (),
+            Some(previous) if survivors.next() != Some(id) || *previous != rev => {
+                changed.push(id.to_owned());
+            }
+            _ => {}
         }
     }
-    changed.extend(previous.into_iter().filter_map(|(id, _)| (!new.contains(id.as_str())).then_some(id)));
+    changed.extend(
+        layers(before)
+            .filter(|(id, _)| !live.contains(id))
+            .map(|(id, _)| id.to_owned()),
+    );
     (added, changed)
 }
+
 pub fn describe(c: &Value) -> String {
     let kind = c["type"].as_str().unwrap_or("");
     let label = match kind {
@@ -2331,64 +2324,50 @@ fn effect_parameter(
 /// Each animatable property of the layers (those in `only`, or all) as
 /// `(layer id, property key, property)`. Only those layers are converted.
 fn tracks(project: &Doc, only: Option<&HashSet<String>>) -> Result<Vec<(String, String, Value)>> {
-    let mut store = DocumentStore::scratch(&project.0);
+    let mut queries = pm_kernel::QueryContext::new(&project.0.document);
     let mut out = vec![];
-    let comps = match project.root().and_then(|r| r.get("comps")).map(Node::kind) {
-        Some(NodeKind::Object(comps)) => comps
-            .iter()
-            .filter_map(|(id, comp)| Some((id.as_str()?.to_owned(), comp)))
-            .collect::<Vec<_>>(),
-        _ => vec![],
+    let Some(NodeKind::Object(comps)) = project.root().and_then(|r| r.get("comps")).map(Node::kind)
+    else {
+        return Ok(out);
     };
-    for (comp, value) in comps {
-        let layers = match value.get("layers").map(Node::kind) {
-            Some(NodeKind::Array(layers)) => layers.as_slice(),
-            _ => &[],
-        };
-        for (index, node) in layers.iter().enumerate() {
-            let id = node.get("id").and_then(|id| match id.kind() {
-                NodeKind::String(s) => s.as_str(),
-                _ => None,
-            });
+    for (comp, value) in comps.iter() {
+        let Some(comp) = comp.as_str() else { continue };
+        for (index, node) in pm_kernel::model::layers_of(value).enumerate() {
+            let id = node.get("id").and_then(Node::as_str);
             if only.is_some_and(|only| !id.is_some_and(|id| only.contains(id))) {
                 continue;
             }
-            let layer = &json_value(&node.to_value());
             let entries = json_value(
-                &store
-                    .queries()
+                &queries
                     .query(&model(
                         &json!({"op":"allProps","comp":comp,"layer":index,"t":0}),
                     ))
                     .map_err(Error::kernel)?,
             );
-            for entry in entries.as_array().unwrap_or(&vec![]) {
-                let mut prop = layer;
-                let mut valid = true;
-                if let Some(value) = entry["path"].get("value") {
-                    prop = value;
+            for entry in entries.as_array().into_iter().flatten() {
+                let path = &entry["path"];
+                let prop = if let Some(value) = path.get("value") {
+                    value.clone()
                 } else {
-                    for part in entry["path"].as_array().unwrap_or(&vec![]) {
-                        let next = if let Some(k) = part.as_str() {
-                            prop.get(k)
-                        } else {
-                            prop.get(part.as_u64().unwrap_or(0) as usize)
-                        };
-                        if let Some(next) = next {
-                            prop = next
-                        } else {
-                            valid = false;
-                            break;
-                        }
-                    }
-                }
-                if valid {
-                    out.push((
-                        layer["id"].as_str().unwrap_or("").into(),
-                        entry["key"].as_str().unwrap_or("").into(),
-                        prop.clone(),
-                    ));
-                }
+                    let Some(prop) = path.as_array().into_iter().flatten().try_fold(
+                        node,
+                        |prop, part| match part.as_str() {
+                            Some(k) => prop.get(k),
+                            None => prop.at(part.as_u64().unwrap_or(0) as usize),
+                        },
+                    ) else {
+                        continue;
+                    };
+                    json_value(&prop.to_value())
+                };
+                out.push((
+                    node.get("id")
+                        .and_then(Node::as_js_string)
+                        .map(|s| s.to_string_lossy())
+                        .unwrap_or_default(),
+                    entry["key"].as_str().unwrap_or("").into(),
+                    prop,
+                ));
             }
         }
     }

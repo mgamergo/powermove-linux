@@ -143,7 +143,7 @@ pub(super) fn group(
     let dim = |k: &str, d: f64| {
         comp_node
             .get(k)
-            .and_then(crate::model::number_of)
+            .and_then(pm_model::Node::as_f64)
             .unwrap_or(d)
     };
     let dims = (dim("w", 1920.0), dim("h", 1080.0), dim("dur", 5.0));
@@ -166,7 +166,7 @@ pub(super) fn group(
     for r in &roots {
         if let Ok(loc) = cx.find(r)
             && let Ok(node) = cx.layer_node(&loc)
-            && node.get("type").and_then(crate::model::str_of) != Some("audio")
+            && node.get("type").and_then(pm_model::Node::as_str) != Some("audio")
         {
             has_transformable = true;
             let is_3d = matches!(
@@ -187,10 +187,10 @@ pub(super) fn group(
     for id in &member_ids {
         if let Ok(loc) = cx.find(id)
             && let Ok(node) = cx.layer_node(&loc)
-            && node.get("type").and_then(crate::model::str_of) != Some("group")
+            && node.get("type").and_then(pm_model::Node::as_str) != Some("group")
             && let (Some(from), Some(dur)) = (
-                node.get("from").and_then(crate::model::number_of),
-                node.get("dur").and_then(crate::model::number_of),
+                node.get("from").and_then(pm_model::Node::as_f64),
+                node.get("dur").and_then(pm_model::Node::as_f64),
             )
             && from.is_finite()
             && dur.is_finite()
@@ -220,11 +220,11 @@ pub(super) fn group(
         }
     }
     let at = index_of(&layers, &roots[0]).unwrap_or(0);
-    let mut next = layers.clone();
+    let mut next = layers;
     next.insert(at, g.clone());
     cx.insert_layer(comp.as_deref(), at, g)?;
     for (index, l) in next.iter_mut().enumerate() {
-        if values::text(l, "id").is_some_and(|i| roots.iter().any(|r| r == i)) {
+        if values::text(l, "id").is_some_and(|i| root_set.contains(i)) {
             values::obj(l).insert("group", values::s(group_id));
             let path = layers::layer_field(cx, comp.as_deref(), index, "group");
             cx.set(path, values::s(group_id))?;
@@ -233,16 +233,14 @@ pub(super) fn group(
     let next = layers::normalize_group_stack(next);
     layers::write_order(cx, comp.as_deref(), &next)?;
     // The pivot at the members' bounds center (an identity transform).
-    let members: HashSet<&str> = [group_id].into_iter().collect();
-    let now = cx.layer_stack(comp.as_deref());
-    let has_text = layers::expand_groups(&now, &members).iter().any(|id| {
-        now.iter()
-            .find(|l| values::text(l, "id") == Some(id.as_str()))
-            .is_some_and(|l| values::text(l, "type") == Some("text"))
+    let members: HashSet<_> = member_ids.iter().map(String::as_str).collect();
+    let has_text = next.iter().any(|layer| {
+        values::text(layer, "type") == Some("text")
+            && values::text(layer, "id").is_some_and(|id| members.contains(id))
     });
     // Without fonts a text group keeps its default placement; nothing moves.
     if (!has_text || cx.text.is_some())
-        && let Some(index) = index_of(&now, group_id)
+        && let Some(index) = index_of(&next, group_id)
     {
         let time = values::finite(time, "time")?;
         let mut measure = cx.measure(false)?;

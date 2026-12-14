@@ -158,6 +158,39 @@ impl Node {
         &self.kind
     }
 
+    pub fn as_f64(&self) -> Option<f64> {
+        match self.kind() {
+            NodeKind::Number(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self.kind() {
+            NodeKind::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub fn as_js_string(&self) -> Option<&JsString> {
+        match self.kind() {
+            NodeKind::String(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// The string when it is well-formed UTF-16 (no lone surrogates).
+    pub fn as_str(&self) -> Option<&str> {
+        self.as_js_string()?.as_str()
+    }
+
+    pub fn as_array(&self) -> Option<&[Node]> {
+        match self.kind() {
+            NodeKind::Array(items) => Some(items),
+            _ => None,
+        }
+    }
+
     /// Whether this subtree changed after revision `rev`.
     pub fn changed_since(&self, rev: u64) -> bool {
         self.rev > rev
@@ -189,10 +222,7 @@ impl Node {
 
     /// Array element.
     pub fn at(&self, index: usize) -> Option<&Node> {
-        match self.kind() {
-            NodeKind::Array(items) => items.get(index),
-            _ => None,
-        }
+        self.as_array()?.get(index)
     }
 
     /// Follows a path the way patches address nodes: object members by
@@ -219,13 +249,7 @@ impl Node {
 
     /// The string `id` member of an object node.
     fn record_id(&self) -> Option<&JsString> {
-        match self.kind() {
-            NodeKind::Object(map) => match map.get("id".as_bytes()).map(Node::kind) {
-                Some(NodeKind::String(s)) => Some(s),
-                _ => None,
-            },
-            _ => None,
-        }
+        self.get("id")?.as_js_string()
     }
 
     /// Reconciles this node with `value` (see the module documentation).

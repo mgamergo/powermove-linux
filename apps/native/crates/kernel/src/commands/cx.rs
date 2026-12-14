@@ -15,7 +15,7 @@ use pm_model::{Document, JsString, Node, NodeKind, Op, Value};
 
 use super::Origin;
 use crate::error::CommandError;
-use crate::model::{self, LayerLoc, str_of};
+use crate::model::{self, LayerLoc};
 
 /// A fresh id with the old app's prefix and shape (`PM.uid`: the prefix and
 /// seven base-36 characters): `L` layers, `k` keyframes, `K` masks, `C`
@@ -168,7 +168,7 @@ impl<'a> Cx<'a> {
     /// Finds a layer (open composition first, then the others).
     pub fn find(&self, layer_id: &str) -> Result<LayerLoc, CommandError> {
         let loc = match self.layer_index {
-            Some(index) => index.find(layer_id).map(|(loc, _)| loc),
+            Some(index) => index.find(self.root(), layer_id).map(|(loc, _)| loc),
             None => model::find_layer(self.root(), layer_id),
         };
         loc.ok_or_else(|| CommandError::LayerNotFound(layer_id.to_owned()))
@@ -197,7 +197,10 @@ impl<'a> Cx<'a> {
     /// The old lock rule (`lockedMessage`).
     pub fn check_lock(&self, loc: &LayerLoc, layer_id: &str) -> Result<(), CommandError> {
         let layer = self.layer_node(loc)?;
-        match self.layer_index.and_then(|index| index.find(layer_id)) {
+        match self
+            .layer_index
+            .and_then(|index| index.find(self.root(), layer_id))
+        {
             Some((indexed, locked)) if indexed == *loc => {
                 super::spine::check_layer_lock(layer, layer_id, locked)
             }
@@ -208,21 +211,8 @@ impl<'a> Cx<'a> {
     /// Every layer of every composition: the open one first.
     pub fn all_layers(&self) -> Vec<LayerLoc> {
         let root = self.root();
-        let open = model::open_comp_id(root);
-        let mut comps = vec![open.clone()];
-        if open.is_some()
-            && let Some(NodeKind::Object(map)) = root.get("comps").map(Node::kind)
-        {
-            for (k, _) in map.iter() {
-                if let Some(k) = k.as_str()
-                    && Some(k) != open.as_deref()
-                {
-                    comps.push(Some(k.to_owned()));
-                }
-            }
-        }
         let mut out = Vec::new();
-        for comp_id in comps {
+        for comp_id in model::comp_ids(root) {
             if let Some(comp) = model::comp_node(root, comp_id.as_deref()) {
                 for index in 0..model::layers_of(comp).count() {
                     out.push(LayerLoc {
@@ -316,7 +306,7 @@ impl<'a> Cx<'a> {
         self.comp_node(comp)
             .ok()
             .and_then(|c| c.get("fps"))
-            .and_then(model::number_of)
+            .and_then(Node::as_f64)
             .filter(|f| f.is_finite() && *f > 0.0)
             .unwrap_or(30.0)
     }
@@ -326,7 +316,7 @@ impl<'a> Cx<'a> {
         self.comp_node(comp)
             .ok()
             .and_then(|c| c.get("dur"))
-            .and_then(model::number_of)
+            .and_then(Node::as_f64)
             .unwrap_or(0.0)
     }
 
@@ -335,7 +325,7 @@ impl<'a> Cx<'a> {
         self.comp_node(comp)
             .map(|c| {
                 model::layers_of(c)
-                    .filter_map(|l| l.get("id").and_then(str_of).map(str::to_owned))
+                    .filter_map(|l| l.get("id").and_then(Node::as_str).map(str::to_owned))
                     .collect()
             })
             .unwrap_or_default()
@@ -353,20 +343,22 @@ impl<'a> Cx<'a> {
     /// source.
     pub fn layer_stack(&self, comp: Option<&str>) -> Vec<Value> {
         const FIELDS: [&str; 8] = [
-            "id",
-            "type",
-            "name",
             "group",
-            "parent",
+            "id",
             "lock",
-            "solo",
             "matteSource",
+            "name",
+            "parent",
+            "solo",
+            "type",
         ];
-        let head = |layer: &Node| {
+        let mut read = model::columns(FIELDS);
+        let head = |layer| {
             Value::Object(
                 FIELDS
-                    .iter()
-                    .filter_map(|&k| Some((k.into(), layer.get(k)?.to_value())))
+                    .into_iter()
+                    .zip(read(layer))
+                    .filter_map(|(key, value)| Some((key.into(), value?.to_value())))
                     .collect(),
             )
         };
@@ -408,13 +400,24 @@ impl<'a> Cx<'a> {
 
     /// Reorders a composition's layers into `ids` (a permutation).
     pub fn order_layers(&mut self, comp: Option<&str>, ids: &[String]) -> Result<(), CommandError> {
-        if self.layer_ids(comp) == ids {
+        self.order_layer_ids(comp, ids.iter().map(|id| id.as_str().into()).collect())
+    }
+
+    pub(super) fn order_layer_ids(
+        &mut self,
+        comp: Option<&str>,
+        ids: Vec<JsString>,
+    ) -> Result<(), CommandError> {
+        let current = self.comp_node(comp)?;
+        if model::layers_of(current)
+            .filter_map(|l| l.get("id")?.as_js_string())
+            .eq(&ids)
+        {
             return Ok(());
         }
-        let path = self.layers_path(comp);
         self.write(Op::Order {
-            path,
-            ids: ids.iter().map(|s| JsString::from(s.as_str())).collect(),
+            path: self.layers_path(comp),
+            ids,
         })
     }
 }

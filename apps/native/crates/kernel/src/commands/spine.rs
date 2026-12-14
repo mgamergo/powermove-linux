@@ -11,7 +11,7 @@ use pm_model::{JsString, Node, NodeKind, Op, Value};
 
 use super::{Command, cx::Cx};
 use crate::error::CommandError;
-use crate::model::{self, LayerLoc, str_of};
+use crate::model::{self, LayerLoc};
 
 pub(super) fn label(command: &Command) -> String {
     let this = command;
@@ -83,19 +83,14 @@ pub(super) fn plan(this: &Command, cx: &Cx<'_>) -> Result<Vec<Op>, CommandError>
                     reason: format!("{value} is outside 0–100"),
                 });
             }
-            if channel
-                .get("v")
-                .and_then(model::number_of)
-                .map(f64::to_bits)
-                == Some(value.to_bits())
-            {
+            if channel.get("v").and_then(Node::as_f64).map(f64::to_bits) == Some(value.to_bits()) {
                 return Ok(Vec::new());
             }
             Ok(vec![set(at(&["p", "opacity", "v"]), Value::Number(*value))])
         }
         Command::SetLayerName { name: new, .. } => {
             let trimmed = js_trim(new);
-            if trimmed.is_empty() || layer.get("name").and_then(str_of) == Some(trimmed) {
+            if trimmed.is_empty() || layer.get("name").and_then(Node::as_str) == Some(trimmed) {
                 return Ok(Vec::new());
             }
             Ok(vec![set(
@@ -104,13 +99,13 @@ pub(super) fn plan(this: &Command, cx: &Cx<'_>) -> Result<Vec<Op>, CommandError>
             )])
         }
         Command::SetLayerVisible { visible, .. } => {
-            if layer.get("on").and_then(model::bool_of) == Some(*visible) {
+            if layer.get("on").and_then(Node::as_bool) == Some(*visible) {
                 return Ok(Vec::new());
             }
             Ok(vec![set(at(&["on"]), Value::Bool(*visible))])
         }
         Command::SetLayerLocked { locked, .. } => {
-            if layer.get("lock").and_then(model::bool_of) == Some(*locked) {
+            if layer.get("lock").and_then(Node::as_bool) == Some(*locked) {
                 return Ok(Vec::new());
             }
             Ok(vec![set(at(&["lock"]), Value::Bool(*locked))])
@@ -133,7 +128,7 @@ fn js_trim(s: &str) -> &str {
 fn layer_name(layer: &Node, id: &str) -> String {
     layer
         .get("name")
-        .and_then(model::string_of)
+        .and_then(Node::as_js_string)
         .map(JsString::to_string_lossy)
         .unwrap_or_else(|| id.to_owned())
 }

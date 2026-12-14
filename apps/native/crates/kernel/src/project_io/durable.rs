@@ -3723,6 +3723,7 @@ mod held {
             copied
         }
 
+        #[cfg(target_os = "macos")]
         fn sync_new(&self, name: &OsStr) -> io::Result<()> {
             let synced = self
                 .open_file(name, libc::O_RDONLY, 0)

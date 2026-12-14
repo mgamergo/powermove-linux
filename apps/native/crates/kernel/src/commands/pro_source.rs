@@ -355,7 +355,7 @@ impl ProSourceCommand {
             let dim = |key: &str, default: f64| {
                 comp_node
                     .get(key)
-                    .and_then(crate::model::number_of)
+                    .and_then(pm_model::Node::as_f64)
                     .unwrap_or(default)
             };
             let mut layer = layers::make_layer(
@@ -403,7 +403,7 @@ fn fresh_link(cx: &Cx<'_>, id: &str) -> Result<(), CommandError> {
                 .ok()
                 .and_then(|n| n.get("editLink"))
                 .and_then(|n| n.get("id"))
-                .and_then(crate::model::str_of)
+                .and_then(pm_model::Node::as_str)
                 == Some(id)
         })
     {

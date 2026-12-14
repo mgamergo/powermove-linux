@@ -2074,9 +2074,8 @@ impl QueryMirror {
         }
     }
 
-    /// Fast-forwards to `published` (applying its changes in order, or
-    /// adopting its snapshot when they no longer reach back). Returns the
-    /// mirror's revision.
+    /// Follow a contiguous commit, or reset cached plans when notifications
+    /// were coalesced. A publication only includes its final tree.
     pub fn sync(&mut self, published: &Published) -> u64 {
         if published.snapshot.doc_id != self.doc_id
             || published.metadata_revision != self.metadata_revision
@@ -2087,27 +2086,19 @@ impl QueryMirror {
         if published.revision() == self.revision {
             return self.revision;
         }
-        let reaches = published
-            .changes
-            .iter()
-            .any(|c| c.base_revision == self.revision);
-        if reaches {
-            let from = self.revision;
-            for change in published.changes.iter().filter(|c| c.revision > from) {
-                self.queries.apply(
-                    &change.ops,
-                    change.base_revision,
-                    change.revision,
-                    &published.snapshot.document,
-                );
-                self.revision = change.revision;
-            }
-        }
-        if self.revision != published.revision() || self.queries.revision() != published.revision()
+        if let Some(change) = published.changes.last()
+            && change.base_revision == self.revision
+            && change.revision == published.revision()
         {
+            self.queries.apply(
+                &change.ops,
+                change.base_revision,
+                &published.snapshot.document,
+            );
+        } else {
             self.queries.resync(&published.snapshot.document);
-            self.revision = published.revision();
         }
+        self.revision = published.revision();
         self.revision
     }
 

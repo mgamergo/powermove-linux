@@ -2127,7 +2127,7 @@ impl Kernel {
                     Some(saved) => crate::History::import(
                         saved,
                         document.root().and_then(|root| root.get("compId"))
-                            .and_then(crate::model::str_of),
+                            .and_then(pm_model::Node::as_str),
                     )
                     .ok(),
                 };

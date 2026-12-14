@@ -426,7 +426,7 @@ fn comp_facts(root: &pm_model::Node, comp: Option<&str>) -> Result<(f64, f64), K
         crate::model::comp_node(root, comp).ok_or_else(|| error("Composition is unavailable"))?;
     let n = |k| {
         c.get(k)
-            .and_then(crate::model::number_of)
+            .and_then(pm_model::Node::as_f64)
             .filter(|n| n.is_finite() && *n > 0.)
             .ok_or_else(|| error("Invalid composition timing"))
     };
@@ -543,7 +543,7 @@ pub(crate) fn prepare(
                     crate::model::layers_of(c)
                         .filter_map(|l| {
                             l.get("id")
-                                .and_then(crate::model::str_of)
+                                .and_then(pm_model::Node::as_str)
                                 .map(str::to_owned)
                         })
                         .collect()
@@ -631,7 +631,7 @@ pub(crate) fn prepare(
                 .ok_or_else(|| error("Source asset is unavailable"))?;
             let source_duration = asset
                 .get("dur")
-                .and_then(crate::model::number_of)
+                .and_then(pm_model::Node::as_f64)
                 .filter(|d| d.is_finite() && *d > 0.)
                 .ok_or_else(|| error("Source duration is unavailable"))?;
             for (a, b, limit) in [

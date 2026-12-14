@@ -44,6 +44,10 @@ pm-glsl = { path = "../../../../engine/crates/pm-glsl", features = ["test-admiss
 synthetic = ["pm-kernel/synthetic"]
 
 [[bench]]
+name = "integrity"
+harness = false
+
+[[bench]]
 name = "apply_scale"
 harness = false
 required-features = ["synthetic"]

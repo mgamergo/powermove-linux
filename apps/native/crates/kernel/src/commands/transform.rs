@@ -219,7 +219,7 @@ fn frame(
             continue;
         }
         let node = cx.layer_node(&loc)?;
-        let kind = node.get("type").and_then(crate::model::str_of);
+        let kind = node.get("type").and_then(pm_model::Node::as_str);
         if matches!(kind, Some("audio" | "camera" | "light" | "adjustment")) {
             continue;
         }
@@ -317,16 +317,21 @@ fn frame(
 /// An image or video layer's source size when its picture is contained
 /// (`fit: contain`) in its box, from its media record.
 fn contained_source(cx: &Cx<'_>, layer: &pm_model::Node) -> Option<(f64, f64)> {
-    use crate::model::{number_of, str_of};
-    let kind = layer.get("type").and_then(str_of)?;
+    let kind = layer.get("type").and_then(pm_model::Node::as_str)?;
     let d = layer.get("d")?;
-    let fit = d.get("fit").map(|f| f.get("v").unwrap_or(f)).and_then(str_of);
+    let fit = d
+        .get("fit")
+        .map(|f| f.get("v").unwrap_or(f))
+        .and_then(pm_model::Node::as_str);
     if !matches!(kind, "image" | "video") || fit != Some("contain") {
         return None;
     }
-    let asset = d.get("asset").and_then(str_of)?;
+    let asset = d.get("asset").and_then(pm_model::Node::as_str)?;
     let record = cx.lookup(&["assets".into(), asset.into()])?;
-    Some((record.get("w").and_then(number_of)?, record.get("h").and_then(number_of)?))
+    Some((
+        record.get("w").and_then(pm_model::Node::as_f64)?,
+        record.get("h").and_then(pm_model::Node::as_f64)?,
+    ))
 }
 
 /// Six decimals: exact enough to land on the frame, short enough to read.
@@ -418,7 +423,7 @@ fn center_anchor_axes(
         let is_text = cx
             .layer_node(&loc)?
             .get("type")
-            .and_then(crate::model::str_of)
+            .and_then(pm_model::Node::as_str)
             == Some("text");
         let mut measure = cx.measure(is_text)?;
         let index = loc.index;

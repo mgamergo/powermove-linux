@@ -463,13 +463,17 @@ impl Automation {
             let non_open = view.snapshot.open_comp().as_ref() != Some(comp);
             view.snapshot = composition_snapshot(&view.snapshot, comp)?;
             if non_open {
-                let layers = view.snapshot.layers(Some(comp));
+                let layers = view
+                    .snapshot
+                    .root()
+                    .map(|root| pm_kernel::model::layer_ids(root, Some(comp)))
+                    .unwrap_or_default();
                 let selection = self
                     .composition_selections
                     .get(&(view.document, comp.clone()))
                     .into_iter()
                     .flatten()
-                    .filter(|id| layers.iter().any(|layer| layer.id == **id))
+                    .filter(|id| layers.contains(*id))
                     .cloned()
                     .collect();
                 view.selection = Selection::from_parts(selection, vec![], None);

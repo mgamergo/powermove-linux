@@ -42,6 +42,29 @@ fn hash_or_null(v: &Value) -> Value {
 }
 
 #[test]
+fn projected_fields_match_realization_for_stored_and_canonical_projects() {
+    for source in [
+        r#"{"compId":"x","fps":24,"layers":[],"comps":{"x":{"fps":30}}}"#,
+        r#"{"compId":"missing","layers":[1],"comps":{"x":{"fps":30}}}"#,
+        r#"{"compId":"\ud800","fps":24,"comps":{"\ud800":{"layers":[2],"fps":null}}}"#,
+        r#"{"compId":"","fps":25,"comps":{"":{"layers":[1]}}}"#,
+        r#"{"compId":"x","fps":60,"comps":{"x":true}}"#,
+    ] {
+        let project = parse(source).unwrap();
+        let realized = realize_project(project.clone());
+        let root = pm_model::Node::from_value(project, 1);
+        for field in COMP_FIELDS {
+            assert_eq!(
+                pm_model::canonical::realized_comp_field(&root, field)
+                    .map(pm_model::Node::to_value),
+                realized.get(field).cloned(),
+                "{field} in {source}"
+            );
+        }
+    }
+}
+
+#[test]
 fn comp_fields_match_the_v1_vectors() {
     let expected: Vec<String> = COMP_FIELDS.iter().map(|s| s.to_string()).collect();
     let from_vectors: Vec<String> = vectors()

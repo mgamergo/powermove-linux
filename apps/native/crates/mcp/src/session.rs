@@ -350,11 +350,15 @@ fn next_writer() -> u32 {
 }
 impl McpSession {
     pub fn new(host: Arc<Mutex<Automation>>) -> Self {
+        Self::with_writer(host, next_writer())
+    }
+
+    fn with_writer(host: Arc<Mutex<Automation>>, writer: u32) -> Self {
         Self {
             host,
             active: None,
             agent_token: None,
-            writer: next_writer(),
+            writer,
             closed: false,
             pending: None,
             bypass_hold: false,
@@ -1658,15 +1662,29 @@ impl McpSession {
             let project = session
                 .project
                 .as_deref()
-                .map(|id| host.read_document(id))
+                .map(|id| host.view(id))
                 .transpose()?;
-            let ids = args["layerIds"].as_array().filter(|ids| ids.iter().all(|id| {
-                id.is_string() && project.as_ref().and_then(|p| p["layers"].as_array()).is_some_and(|layers| layers.iter().any(|layer| layer["id"] == *id))
-            })).ok_or_else(|| Error::invalid("Select existing layer IDs from get_project_state. No selection was changed."))?;
+            let layers = project
+                .as_ref()
+                .map(|p| crate::integrity::layers(&p.snapshot))
+                .transpose()?
+                .unwrap_or_default();
+            let live: std::collections::HashSet<_> = crate::integrity::layer_ids(layers).collect();
+            let invalid = || {
+                Error::invalid(
+                    "Select existing layer IDs from get_project_state. No selection was changed.",
+                )
+            };
+            let ids = args["layerIds"].as_array().ok_or_else(invalid)?;
             Some(
                 ids.iter()
-                    .map(|id| id.as_str().unwrap().to_owned())
-                    .collect::<Vec<_>>(),
+                    .map(|id| {
+                        id.as_str()
+                            .filter(|id| live.contains(*id))
+                            .map(str::to_owned)
+                            .ok_or_else(invalid)
+                    })
+                    .collect::<Result<Vec<_>>>()?,
             )
         } else {
             None
@@ -2104,7 +2122,10 @@ impl McpSession {
                 });
                 let revision = host.revision(&id)?;
                 if expected != revision {
-                    let current = host.read_document(&id)?;
+                    let current = host.view(&id)?;
+                    let layers = crate::integrity::layers(&current.snapshot)?;
+                    let live: std::collections::HashSet<_> =
+                        crate::integrity::layer_ids(layers).collect();
                     for command in args["commands"].as_array().into_iter().flatten() {
                         let target = command["target"]
                             .as_str()
@@ -2112,11 +2133,7 @@ impl McpSession {
                             .or_else(|| session.focus.first().map(String::as_str));
                         if let Some(target) = target
                             && session.known_layers.contains(target)
-                            && !current["layers"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .any(|l| l["id"] == target)
+                            && !live.contains(target)
                         {
                             return Err(Error {
                                 code: "target_removed".into(),
@@ -2393,10 +2410,7 @@ impl McpSession {
                                             let root = v.snapshot.root()?;
                                             let location = pm_kernel::model::find_layer(root, target)?;
                                             let layer = pm_kernel::model::layer_at(root, &location)?;
-                                            match layer.get("from")?.kind() {
-                                                pm_model::NodeKind::Number(n) => Some(*n),
-                                                _ => None,
-                                            }
+                                            layer.get("from")?.as_f64()
                                         })
                                     })
                                     .unwrap_or(0.)
@@ -2434,11 +2448,9 @@ impl McpSession {
                 // unless it placed those clips on purpose. One that breaks
                 // it is put back and refused with what broke (w258).
                 if ack.revision != revision && name != "edit_3d" {
-                    let before = crate::automation::document_json(&view.snapshot)?;
-                    let after = host.read_document(&id)?;
-                    let fps = after["fps"].as_f64().or(before["fps"].as_f64()).unwrap_or(30.);
-                    let placed = crate::integrity::placed(name, args, &before, &after);
-                    let broken = crate::integrity::broken(&before, &after, &placed, fps);
+                    let after = host.view(&id)?;
+                    let broken =
+                        crate::integrity::check_edit(name, args, &view.snapshot, &after.snapshot)?;
                     if !broken.is_empty() {
                         let restored = host.restore(
                             &id,
@@ -2815,10 +2827,10 @@ impl McpSession {
         };
         let time = project.as_deref().map_or(0., |id| host.playhead(id));
         let known_layers = view
-            .iter()
-            .flat_map(|v| v.snapshot.layers(None))
-            .map(|layer| layer.id)
-            .collect();
+            .as_ref()
+            .and_then(|v| v.snapshot.root())
+            .map(|root| pm_kernel::model::layer_ids(root, None))
+            .unwrap_or_default();
         let focus = view.as_ref().map_or_else(Vec::new, |v| v.selection.layers().to_vec());
         let default_comp = view.as_ref().and_then(|v| v.snapshot.open_comp());
         self.writer = next_writer();
@@ -3144,11 +3156,8 @@ fn attach(
     }
     let baseline = host.revision(id)?;
     let default_comp = view.snapshot.open_comp();
-    active.known_layers = host.read_document(id)?["layers"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|l| l["id"].as_str().map(str::to_owned))
+    active.known_layers = crate::integrity::layer_ids(crate::integrity::layers(&view.snapshot)?)
+        .map(std::borrow::Cow::into_owned)
         .collect();
     active.document = Some(view.document);
     active.baseline = baseline;

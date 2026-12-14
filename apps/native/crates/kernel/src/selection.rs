@@ -80,8 +80,18 @@ impl Selection {
 
     /// Whether the key `key` on layer `layer` is selected.
     pub fn key_selected(&self, layer: &str, key: &str) -> bool {
-        self.key_owners(key)
-            .is_none_or(|owners| owners.contains(&layer))
+        if !self.keys.iter().any(|k| k == key) {
+            return false;
+        }
+        let mut owners = self.owners(key).peekable();
+        owners.peek().is_none() || owners.any(|owner| owner == layer)
+    }
+
+    fn owners<'a>(&'a self, key: &str) -> impl Iterator<Item = &'a str> {
+        self.key_layers
+            .iter()
+            .filter(move |(_, k)| k == key)
+            .map(|(l, _)| l.as_str())
     }
 
     /// The layers a selected key id is selected on: `None` for every layer
@@ -90,12 +100,7 @@ impl Selection {
         if !self.keys.iter().any(|k| k == key) {
             return Some(Vec::new());
         }
-        let owners: Vec<&str> = self
-            .key_layers
-            .iter()
-            .filter(|(_, k)| k == key)
-            .map(|(l, _)| l.as_str())
-            .collect();
+        let owners: Vec<_> = self.owners(key).collect();
         (!owners.is_empty()).then_some(owners)
     }
 
@@ -151,7 +156,7 @@ impl Selection {
         self.keys = self
             .key_layers
             .iter()
-            .filter(|(_, k)| ids.insert(k.clone()))
+            .filter(|(_, k)| ids.insert(k))
             .map(|(_, k)| k.clone())
             .collect();
     }
@@ -184,12 +189,20 @@ impl Selection {
             self.keys.retain(|id| keys.contains(id));
         }
         // A key picked on a layer that went is not selected on the others.
-        let picked: HashSet<String> = self.key_layers.iter().map(|(_, k)| k.clone()).collect();
-        self.key_layers
-            .retain(|(l, k)| layer_exists(l) && self.keys.contains(k));
-        let kept: HashSet<&String> = self.key_layers.iter().map(|(_, k)| k).collect();
-        self.keys
-            .retain(|k| !picked.contains(k) || kept.contains(k));
+        let mut dropped = HashSet::new();
+        self.key_layers.retain(|(l, k)| {
+            if !layer_exists(l) {
+                dropped.insert(k.clone());
+                return false;
+            }
+            keys.is_none_or(|live| live.contains(k))
+        });
+        if !dropped.is_empty() {
+            for (_, k) in &self.key_layers {
+                dropped.remove(k);
+            }
+            self.keys.retain(|k| !dropped.contains(k));
+        }
         before != (self.layers.len(), self.keys.len(), self.key_layers.len())
     }
 }

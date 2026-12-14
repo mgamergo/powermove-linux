@@ -128,11 +128,11 @@ impl MaskCommand {
         let comp = cx.comp_node(loc.comp_id.as_deref())?;
         let side = comp
             .get("w")
-            .and_then(crate::model::number_of)
+            .and_then(pm_model::Node::as_f64)
             .unwrap_or(1920.0)
             .min(
                 comp.get("h")
-                    .and_then(crate::model::number_of)
+                    .and_then(pm_model::Node::as_f64)
                     .unwrap_or(1080.0),
             );
         let not_found = || CommandError::Invalid("Mask not found".into());

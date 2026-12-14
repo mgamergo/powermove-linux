@@ -68,13 +68,11 @@ pub(crate) fn session_summary(view: &crate::automation::ProjectView) -> Result<V
         true
     }
     fn name(node: Option<&Node>) -> String {
-        node.and_then(str_of).unwrap_or("").chars().take(100).collect()
-    }
-    fn str_of(node: &Node) -> Option<&str> {
-        match node.kind() {
-            NodeKind::String(text) => text.as_str(),
-            _ => None,
-        }
+        node.and_then(Node::as_str)
+            .unwrap_or("")
+            .chars()
+            .take(100)
+            .collect()
     }
     fn ids(ids: &[String], budget: &mut usize) -> Vec<Value> {
         ids.iter().take(100).map(|id| json!(id))
@@ -117,8 +115,8 @@ pub(crate) fn session_summary(view: &crate::automation::ProjectView) -> Result<V
         let mut layer_budget = budget.min(10_000 / composition_count.min(64));
         let mut layers = Vec::new();
         for layer in layers_of(comp).take(24) {
-            let layer = json!({"id":layer.get("id").and_then(str_of),
-                "name":name(layer.get("name")),"type":layer.get("type").and_then(str_of)});
+            let layer = json!({"id":layer.get("id").and_then(Node::as_str),
+                "name":name(layer.get("name")),"type":layer.get("type").and_then(Node::as_str)});
             if !fits(&mut layer_budget, &layer) || !fits(&mut budget, &layer) {
                 break;
             }

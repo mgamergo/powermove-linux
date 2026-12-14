@@ -51,7 +51,7 @@ impl ProLinkCommand {
                             .ok()
                             .and_then(|v| v.get("editLink"))
                             .and_then(|v| v.get("id"))
-                            .and_then(crate::model::str_of)
+                            .and_then(Node::as_str)
                             == Some(link_id)
                     })
                 {

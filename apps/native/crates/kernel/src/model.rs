@@ -9,6 +9,8 @@
 //! in `comps/<compId>`; a project with no `compId` keeps its layers at the
 //! top level and is handled as a single anonymous composition.
 
+pub(crate) mod animation;
+
 use pm_model::patch::PathPart;
 use pm_model::{JsString, Node, NodeKind};
 
@@ -40,33 +42,31 @@ pub fn comp_path(comp_id: Option<&str>) -> Vec<PathPart> {
     }
 }
 
-pub(crate) fn string_of(node: &Node) -> Option<&JsString> {
-    match node.kind() {
-        NodeKind::String(s) => Some(s),
-        _ => None,
-    }
-}
-
-pub(crate) fn str_of(node: &Node) -> Option<&str> {
-    string_of(node).and_then(JsString::as_str)
-}
-
 /// Keyframes (members of a `kf` array) under `node` whose id (`i`) is
 /// `wanted`, read on the tree without converting it.
 pub fn count_keys(node: &Node, wanted: &dyn Fn(&str) -> bool) -> usize {
+    let mut count = 0;
+    visit_keys(node, &mut |id| count += usize::from(wanted(id)));
+    count
+}
+
+fn visit_keys(node: &Node, visit: &mut impl FnMut(&str)) {
     match node.kind() {
-        NodeKind::Object(members) => members
-            .iter()
-            .map(|(key, value)| match value.kind() {
-                NodeKind::Array(keys) if key.as_str() == Some("kf") => keys
-                    .iter()
-                    .filter(|k| k.get("i").and_then(str_of).is_some_and(wanted))
-                    .count(),
-                _ => count_keys(value, wanted),
-            })
-            .sum(),
-        NodeKind::Array(items) => items.iter().map(|item| count_keys(item, wanted)).sum(),
-        _ => 0,
+        NodeKind::Object(members) => {
+            for (key, value) in members.iter() {
+                if key.as_str() == Some("kf")
+                    && let Some(keys) = value.as_array()
+                {
+                    for id in keys.iter().filter_map(|k| k.get("i")?.as_str()) {
+                        visit(id);
+                    }
+                } else {
+                    visit_keys(value, visit);
+                }
+            }
+        }
+        NodeKind::Array(items) => items.iter().for_each(|item| visit_keys(item, visit)),
+        _ => {}
     }
 }
 
@@ -98,31 +98,25 @@ pub(crate) fn holds_expression(node: &Node) -> bool {
 /// [`count_keys`] over every composition's layers, the layers split across
 /// the worker threads.
 pub fn count_layer_keys(root: &Node, wanted: &(dyn Fn(&str) -> bool + Sync)) -> usize {
-    let layers: Vec<&Node> = match root.get("comps").map(Node::kind) {
+    let layers = project_layers(root);
+    pm_model::parallel::map(layers.len(), |i| count_keys(layers[i], wanted))
+        .into_iter()
+        .sum()
+}
+
+/// As [`count_layer_keys`], accelerated for repeated lookups of specific ids.
+pub fn count_selected_keys(root: &Node, ids: &std::collections::HashSet<&str>) -> usize {
+    animation::holding_keys(&project_layers(root), ids)
+        .into_iter()
+        .sum()
+}
+
+fn project_layers(root: &Node) -> Vec<&Node> {
+    match root.get("comps").map(Node::kind) {
         Some(NodeKind::Object(comps)) => {
             comps.iter().flat_map(|(_, comp)| layers_of(comp)).collect()
         }
         _ => Vec::new(),
-    };
-    holding_keys(&layers, wanted).into_iter().sum()
-}
-
-/// How many wanted keys each of `layers` holds, in parallel.
-pub(crate) fn holding_keys(layers: &[&Node], wanted: &(dyn Fn(&str) -> bool + Sync)) -> Vec<usize> {
-    pm_model::parallel::map(layers.len(), |i| count_keys(layers[i], wanted))
-}
-
-pub(crate) fn bool_of(node: &Node) -> Option<bool> {
-    match node.kind() {
-        NodeKind::Bool(b) => Some(*b),
-        _ => None,
-    }
-}
-
-pub(crate) fn number_of(node: &Node) -> Option<f64> {
-    match node.kind() {
-        NodeKind::Number(n) => Some(*n),
-        _ => None,
     }
 }
 
@@ -130,7 +124,7 @@ pub(crate) fn number_of(node: &Node) -> Option<f64> {
 /// `compId`), or `None` for a project whose layers are at the root.
 pub fn open_comp_id(root: &Node) -> Option<String> {
     root.get("compId")
-        .and_then(str_of)
+        .and_then(Node::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
 }
@@ -140,7 +134,7 @@ pub fn open_comp_id(root: &Node) -> Option<String> {
 pub fn render_comp_id(root: &Node) -> Option<String> {
     open_comp_id(root).or_else(|| {
         root.get("id")
-            .and_then(str_of)
+            .and_then(Node::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
     })
@@ -205,15 +199,14 @@ pub fn comp_node<'a>(root: &'a Node, comp_id: Option<&str>) -> Option<&'a Node> 
 
 /// The layer nodes of a composition, in stored (top-to-bottom) order.
 pub fn layers_of<'a>(comp: &'a Node) -> impl Iterator<Item = &'a Node> + 'a {
-    let items: &[Node] = match comp.get("layers").map(Node::kind) {
-        Some(NodeKind::Array(items)) => items.as_slice(),
-        _ => &[],
-    };
-    items.iter()
+    comp.get("layers")
+        .and_then(Node::as_array)
+        .unwrap_or_default()
+        .iter()
 }
 
 /// Ids of every composition of the project: the open one first.
-fn comp_ids(root: &Node) -> Vec<Option<String>> {
+pub(crate) fn comp_ids(root: &Node) -> Vec<Option<String>> {
     let open = open_comp_id(root);
     let mut out = vec![open.clone()];
     if open.is_some()
@@ -230,58 +223,88 @@ fn comp_ids(root: &Node) -> Vec<Option<String>> {
     out
 }
 
-/// A project-wide index, rebuilt only when an operation can change layer
-/// membership, ordering, or id. Duplicate ids keep the first stored position.
-pub(crate) struct LayerIndex {
-    comps: Vec<(
-        Option<String>,
-        std::collections::HashMap<String, (usize, bool)>,
-    )>,
+/// Read a run of records with a common shape. Column positions remain
+/// valid only for the same key schema, so keep the source map borrowed.
+pub(crate) fn columns<'a, const N: usize>(
+    fields: [&'static str; N],
+) -> impl FnMut(&'a Node) -> [Option<&'a Node>; N] {
+    let mut schema: Option<&'a pm_model::json::ObjectMap<Node>> = None;
+    let mut positions = [None; N];
+    move |row| {
+        let NodeKind::Object(map) = row.kind() else {
+            return [None; N];
+        };
+        if schema.is_none_or(|old| old.schema_id() != map.schema_id()) {
+            positions = fields.map(|field| map.position(field.as_bytes()));
+            schema = Some(map);
+        }
+        positions.map(|pos| map.value_at(pos?))
+    }
 }
+
+struct CompositionIndex {
+    id: Option<String>,
+    positions: std::sync::OnceLock<std::collections::HashMap<String, (usize, bool)>>,
+}
+
+impl CompositionIndex {
+    fn get(&self, root: &Node, id: &str) -> Option<(usize, bool)> {
+        let positions = self.positions.get_or_init(|| {
+            let Some(comp) = comp_node(root, self.id.as_deref()) else {
+                return Default::default();
+            };
+            let locks = GroupLocks::new(layers_of(comp));
+            let mut positions =
+                std::collections::HashMap::with_capacity(layers_of(comp).size_hint().0);
+            let mut read = columns(["id", "lock", "group"]);
+            for (index, layer) in layers_of(comp).enumerate() {
+                let [id, lock, group] = read(layer);
+                if let Some(id) = id.and_then(Node::as_str) {
+                    positions.entry(id.to_owned()).or_insert_with(|| {
+                        let locked = lock.and_then(Node::as_bool) == Some(true)
+                            || locks.inherits_lock(layer, id, group.and_then(Node::as_str));
+                        (index, locked)
+                    });
+                }
+            }
+            positions
+        });
+        positions.get(id).copied()
+    }
+}
+
+/// A command in the open composition rarely needs the layers of every
+/// nested composition. Index each one on demand, in lookup priority order.
+pub(crate) struct LayerIndex(Vec<CompositionIndex>);
 
 impl LayerIndex {
     pub(crate) fn new(root: Option<&Node>) -> Self {
-        let comps = root
-            .into_iter()
-            .flat_map(|root| comp_ids(root).into_iter().map(move |id| (root, id)))
-            .map(|(root, id)| {
-                let positions = comp_node(root, id.as_deref())
-                    .map(|comp| {
-                        let locks = GroupLocks::new(layers_of(comp));
-                        let mut positions = std::collections::HashMap::new();
-                        for (index, layer) in layers_of(comp).enumerate() {
-                            if let Some(id) = layer.get("id").and_then(str_of) {
-                                positions
-                                    .entry(id.to_owned())
-                                    .or_insert_with(|| (index, locks.locked(layer, id)));
-                            }
-                        }
-                        positions
-                    })
-                    .unwrap_or_default();
-                (id, positions)
-            })
-            .collect();
-        Self { comps }
+        Self(
+            root.into_iter()
+                .flat_map(comp_ids)
+                .map(|id| CompositionIndex {
+                    id,
+                    positions: Default::default(),
+                })
+                .collect(),
+        )
     }
 
-    pub(crate) fn contains_open(&self, id: &str) -> bool {
-        self.comps
-            .first()
-            .is_some_and(|(_, layers)| layers.contains_key(id))
+    pub(crate) fn contains_open(&self, root: Option<&Node>, id: &str) -> bool {
+        root.zip(self.0.first())
+            .is_some_and(|(root, comp)| comp.get(root, id).is_some())
     }
 
-    pub(crate) fn find(&self, id: &str) -> Option<(LayerLoc, bool)> {
-        self.comps.iter().find_map(|(comp_id, layers)| {
-            layers.get(id).map(|&(index, locked)| {
-                (
-                    LayerLoc {
-                        comp_id: comp_id.clone(),
-                        index,
-                    },
-                    locked,
-                )
-            })
+    pub(crate) fn find(&self, root: &Node, id: &str) -> Option<(LayerLoc, bool)> {
+        self.0.iter().find_map(|comp| {
+            let (index, locked) = comp.get(root, id)?;
+            Some((
+                LayerLoc {
+                    comp_id: comp.id.clone(),
+                    index,
+                },
+                locked,
+            ))
         })
     }
 }
@@ -289,7 +312,7 @@ impl LayerIndex {
 pub(crate) fn layer_positions(comp: &Node) -> std::collections::HashMap<String, usize> {
     let mut positions = std::collections::HashMap::new();
     for (index, layer) in layers_of(comp).enumerate() {
-        if let Some(id) = layer.get("id").and_then(str_of) {
+        if let Some(id) = layer.get("id").and_then(Node::as_str) {
             positions.entry(id.to_owned()).or_insert(index);
         }
     }
@@ -336,7 +359,7 @@ pub fn find_layer(root: &Node, layer_id: &str) -> Option<LayerLoc> {
             continue;
         };
         for (index, layer) in layers_of(comp).enumerate() {
-            if layer.get("id").and_then(str_of) == Some(layer_id) {
+            if layer.get("id").and_then(Node::as_str) == Some(layer_id) {
                 return Some(LayerLoc { comp_id, index });
             }
         }
@@ -358,7 +381,7 @@ pub(crate) fn find_layers<'a>(
             continue;
         };
         for (index, layer) in layers_of(comp).enumerate() {
-            let Some(id) = layer.get("id").and_then(str_of) else {
+            let Some(id) = layer.get("id").and_then(Node::as_str) else {
                 continue;
             };
             if let Some(id) = remaining.take(id) {
@@ -397,21 +420,21 @@ pub fn is_locked(root: &Node, loc: &LayerLoc) -> bool {
     let Some(layer) = layer_at(root, loc) else {
         return false;
     };
-    if layer.get("lock").and_then(bool_of) == Some(true) {
+    if layer.get("lock").and_then(Node::as_bool) == Some(true) {
         return true;
     }
     group_ancestors(comp, layer)
         .iter()
-        .any(|g| g.get("lock").and_then(bool_of) == Some(true))
+        .any(|g| g.get("lock").and_then(Node::as_bool) == Some(true))
 }
 
 /// `groupAncestors(layer, layers)`: the chain of containing group layers.
 pub fn group_ancestors<'a>(comp: &'a Node, layer: &'a Node) -> Vec<&'a Node> {
     let mut out = Vec::new();
-    let mut seen: Vec<&str> = layer.get("id").and_then(str_of).into_iter().collect();
+    let mut seen: Vec<&str> = layer.get("id").and_then(Node::as_str).into_iter().collect();
     let mut next = layer
         .get("group")
-        .and_then(str_of)
+        .and_then(Node::as_str)
         .filter(|s| !s.is_empty());
     while let Some(id) = next {
         if seen.contains(&id) {
@@ -419,15 +442,15 @@ pub fn group_ancestors<'a>(comp: &'a Node, layer: &'a Node) -> Vec<&'a Node> {
         }
         seen.push(id);
         let Some(group) = layers_of(comp).find(|l| {
-            l.get("id").and_then(str_of) == Some(id)
-                && l.get("type").and_then(str_of) == Some("group")
+            l.get("id").and_then(Node::as_str) == Some(id)
+                && l.get("type").and_then(Node::as_str) == Some("group")
         }) else {
             break;
         };
         out.push(group);
         next = group
             .get("group")
-            .and_then(str_of)
+            .and_then(Node::as_str)
             .filter(|s| !s.is_empty());
     }
     out
@@ -442,7 +465,7 @@ pub fn keyframe_ids(comp: &Node, out: &mut std::collections::HashSet<String>) {
             NodeKind::Object(map) => {
                 if let Some(NodeKind::Array(keys)) = map.get("kf".as_bytes()).map(Node::kind) {
                     for key in keys.iter() {
-                        if let Some(id) = key.get("i").and_then(str_of) {
+                        if let Some(id) = key.get("i").and_then(Node::as_str) {
                             out.insert(id.to_owned());
                         }
                     }
@@ -512,10 +535,10 @@ pub fn layer_names(root: &Node, comp_id: Option<&str>) -> Vec<(String, String)> 
     };
     layers_of(comp)
         .filter_map(|layer| {
-            let id = layer.get("id").and_then(str_of)?.to_owned();
+            let id = layer.get("id").and_then(Node::as_str)?.to_owned();
             let name = layer
                 .get("name")
-                .and_then(string_of)
+                .and_then(Node::as_js_string)
                 .map(JsString::to_string_lossy)
                 .unwrap_or_default();
             Some((id, name))
@@ -535,8 +558,8 @@ impl<'a> GroupLocks<'a> {
         use std::collections::{HashMap, HashSet};
         let mut groups = HashMap::new();
         for layer in layers {
-            if layer.get("type").and_then(str_of) == Some("group")
-                && let Some(id) = layer.get("id").and_then(str_of)
+            if layer.get("type").and_then(Node::as_str) == Some("group")
+                && let Some(id) = layer.get("id").and_then(Node::as_str)
             {
                 groups.entry(id).or_insert(layer);
             }
@@ -544,7 +567,7 @@ impl<'a> GroupLocks<'a> {
         let mut pending: Vec<_> = groups
             .iter()
             .filter_map(|(&id, group)| {
-                (group.get("lock").and_then(bool_of) == Some(true)).then_some(id)
+                (group.get("lock").and_then(Node::as_bool) == Some(true)).then_some(id)
             })
             .collect();
         if pending.is_empty() {
@@ -557,7 +580,7 @@ impl<'a> GroupLocks<'a> {
         for (&id, &layer) in &groups {
             if let Some(parent) = layer
                 .get("group")
-                .and_then(str_of)
+                .and_then(Node::as_str)
                 .filter(|s| !s.is_empty())
             {
                 children.entry(parent).or_default().push(id);
@@ -575,10 +598,10 @@ impl<'a> GroupLocks<'a> {
     }
 
     pub(crate) fn locked(&self, layer: &Node, id: &str) -> bool {
-        if layer.get("lock").and_then(bool_of) == Some(true) {
+        if layer.get("lock").and_then(Node::as_bool) == Some(true) {
             return true;
         }
-        self.inherits_lock(layer, id, layer.get("group").and_then(str_of))
+        self.inherits_lock(layer, id, layer.get("group").and_then(Node::as_str))
     }
 
     fn inherits_lock(&self, layer: &Node, id: &str, parent: Option<&str>) -> bool {
@@ -609,12 +632,12 @@ impl<'a> GroupLocks<'a> {
             let Some(group) = self.groups.get(parent) else {
                 break;
             };
-            if group.get("lock").and_then(bool_of) == Some(true) {
+            if group.get("lock").and_then(Node::as_bool) == Some(true) {
                 return true;
             }
             next = group
                 .get("group")
-                .and_then(str_of)
+                .and_then(Node::as_str)
                 .filter(|s| !s.is_empty());
         }
         false
@@ -630,23 +653,12 @@ pub fn list_layers(root: &Node, comp_id: Option<&str>) -> Vec<LayerInfo> {
         return Vec::new();
     };
     let groups = GroupLocks::new(layers_of(comp));
-    // Consecutive layers commonly share a key schema. Resolve the columns
-    // once per schema, then read their positions directly from each row.
-    let mut schema = None;
-    let mut positions = [None; 11];
-    let fields = [
+    let mut read = columns([
         "id", "name", "type", "from", "dur", "on", "lock", "group", "solo", "shy", "parent",
-    ];
+    ]);
     layers_of(comp)
         .enumerate()
         .filter_map(|(index, layer)| {
-            let NodeKind::Object(map) = layer.kind() else {
-                return None;
-            };
-            if schema != Some(map.schema_id()) {
-                schema = Some(map.schema_id());
-                positions = fields.map(|field| map.position(field.as_bytes()));
-            }
             let [
                 id,
                 name,
@@ -659,35 +671,35 @@ pub fn list_layers(root: &Node, comp_id: Option<&str>) -> Vec<LayerInfo> {
                 solo,
                 shy,
                 parent,
-            ] = positions.map(|position| position.and_then(|position| map.value_at(position)));
-            let id = id.and_then(str_of)?;
-            let from = from.and_then(number_of).unwrap_or(0.0);
-            let dur = dur.and_then(number_of).unwrap_or(0.0);
+            ] = read(layer);
+            let id = id.and_then(Node::as_str)?;
+            let from = from.and_then(Node::as_f64).unwrap_or(0.0);
+            let dur = dur.and_then(Node::as_f64).unwrap_or(0.0);
             let visible = match on.map(Node::kind) {
                 Some(NodeKind::Bool(b)) => *b,
                 Some(NodeKind::Object(_)) => on
                     .and_then(|n| n.get("v"))
-                    .and_then(bool_of)
+                    .and_then(Node::as_bool)
                     .unwrap_or(true),
                 _ => true,
             };
-            let locked = lock.and_then(bool_of) == Some(true);
-            let group = group.and_then(str_of);
+            let locked = lock.and_then(Node::as_bool) == Some(true);
+            let group = group.and_then(Node::as_str);
             Some(LayerInfo {
                 name: name
-                    .and_then(string_of)
+                    .and_then(Node::as_js_string)
                     .map(JsString::to_string_lossy)
                     .unwrap_or_default(),
-                kind: kind.and_then(str_of).unwrap_or_default().to_owned(),
-                parent: parent.and_then(str_of).map(str::to_owned),
+                kind: kind.and_then(Node::as_str).unwrap_or_default().to_owned(),
+                parent: parent.and_then(Node::as_str).map(str::to_owned),
                 group: group.map(str::to_owned),
                 in_time: from,
                 out_time: from + dur,
                 locked,
                 effectively_locked: locked || groups.inherits_lock(layer, id, group),
                 visible,
-                solo: solo.and_then(bool_of) == Some(true),
-                shy: shy.and_then(bool_of) == Some(true),
+                solo: solo.and_then(Node::as_bool) == Some(true),
+                shy: shy.and_then(Node::as_bool) == Some(true),
                 index,
                 id: id.to_owned(),
             })
@@ -702,7 +714,7 @@ pub fn layer_ids(root: &Node, comp_id: Option<&str>) -> std::collections::HashSe
     comp_node(root, comp_id.as_deref())
         .map(|comp| {
             layers_of(comp)
-                .filter_map(|l| l.get("id").and_then(str_of).map(str::to_owned))
+                .filter_map(|l| l.get("id").and_then(Node::as_str).map(str::to_owned))
                 .collect()
         })
         .unwrap_or_default()
@@ -833,8 +845,10 @@ pub(crate) fn naming_ops(root: &Node, ops: Option<&[pm_model::Op]>) -> Vec<pm_mo
             NodeKind::Object(map) => {
                 if let Some(NodeKind::Array(keys)) = map.get("kf".as_bytes()).map(Node::kind) {
                     let mut taken = std::collections::HashSet::new();
-                    let ids: Vec<Option<&str>> =
-                        keys.iter().map(|k| k.get("i").and_then(str_of)).collect();
+                    let ids: Vec<Option<&str>> = keys
+                        .iter()
+                        .map(|k| k.get("i").and_then(Node::as_str))
+                        .collect();
                     // A stored id is kept; a derived one only the first time.
                     for id in ids.iter().flatten().filter(|i| !is_derived_key_id(i)) {
                         taken.insert((*id).to_owned());
@@ -884,7 +898,7 @@ pub(crate) fn naming_ops(root: &Node, ops: Option<&[pm_model::Op]>) -> Vec<pm_mo
                     if !name.is_empty() {
                         name.push('.');
                     }
-                    match child.get("id").and_then(str_of) {
+                    match child.get("id").and_then(Node::as_str) {
                         Some(id) => name.push_str(id),
                         None => name.push_str(&i.to_string()),
                     }
@@ -928,7 +942,7 @@ pub(crate) fn naming_ops(root: &Node, ops: Option<&[pm_model::Op]>) -> Vec<pm_mo
             }
             let id = layer
                 .get("id")
-                .and_then(str_of)
+                .and_then(Node::as_str)
                 .unwrap_or_default()
                 .to_owned();
             let mut path = at.clone();
@@ -1321,7 +1335,11 @@ pub fn without_derived_key_ids(
             NodeKind::Object(map) => {
                 if let Some(NodeKind::Array(keys)) = map.get("kf".as_bytes()).map(Node::kind) {
                     for (index, key) in keys.iter().enumerate() {
-                        if key.get("i").and_then(str_of).is_some_and(is_derived_key_id) {
+                        if key
+                            .get("i")
+                            .and_then(Node::as_str)
+                            .is_some_and(is_derived_key_id)
+                        {
                             let mut at = path.clone();
                             at.extend([
                                 PathPart::Key(JsString::from("kf")),

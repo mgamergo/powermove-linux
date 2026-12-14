@@ -3185,13 +3185,10 @@ fn rebase_path(
             (from.map(Node::kind), path_index(part))
         {
             let node = items.get(index);
-            if let Some(id) = node
-                .and_then(|n| n.get("id"))
-                .and_then(crate::model::string_of)
-            {
+            if let Some(id) = node.and_then(|n| n.get("id")).and_then(Node::as_js_string) {
                 if items
                     .iter()
-                    .filter(|n| n.get("id").and_then(crate::model::string_of) == Some(id))
+                    .filter(|n| n.get("id").and_then(Node::as_js_string) == Some(id))
                     .count()
                     != 1
                 {
@@ -3203,7 +3200,7 @@ fn rebase_path(
                 let matches: Vec<_> = next
                     .iter()
                     .enumerate()
-                    .filter(|(_, n)| n.get("id").and_then(crate::model::string_of) == Some(id))
+                    .filter(|(_, n)| n.get("id").and_then(Node::as_js_string) == Some(id))
                     .collect();
                 if matches.len() != 1 {
                     return Err("indexed element no longer has a unique identity".into());
@@ -3294,7 +3291,7 @@ fn element<'a>(root: Option<&'a Node>, array: &[PathPart], id: &JsString) -> Opt
     match root?.lookup(array)?.kind() {
         NodeKind::Array(items) => items
             .iter()
-            .find(|i| i.get("id").and_then(crate::model::string_of) == Some(id)),
+            .find(|i| i.get("id").and_then(Node::as_js_string) == Some(id)),
         _ => None,
     }
 }
@@ -3303,7 +3300,7 @@ fn array_ids(root: Option<&Node>, array: &[PathPart]) -> Vec<JsString> {
     match root.and_then(|r| r.lookup(array)).map(Node::kind) {
         Some(NodeKind::Array(items)) => items
             .iter()
-            .filter_map(|i| i.get("id").and_then(crate::model::string_of).cloned())
+            .filter_map(|i| i.get("id").and_then(Node::as_js_string).cloned())
             .collect(),
         _ => Vec::new(),
     }

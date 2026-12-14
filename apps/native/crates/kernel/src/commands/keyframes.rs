@@ -15,7 +15,7 @@
 //! strings, switches) keep the legacy `{ t, v, i, eo, ei, hold }` handles, as
 //! the old app did. Key times are layer-local seconds.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use pm_eval::temporal::{Interp, Side};
 use pm_model::{Map, Value};
@@ -500,7 +500,7 @@ fn edit_tracks(
             .iter()
             .map(|loc| cx.layer_node(loc))
             .collect::<Result<Vec<_>, _>>()?;
-        crate::model::holding_keys(&nodes, &|i| ids.contains(i))
+        crate::model::animation::holding_keys(&nodes, ids)
     };
     for (loc, held) in locs.into_iter().zip(held) {
         if held == 0 {
@@ -1219,7 +1219,7 @@ fn edit_key(
                 .layer_node(&loc)
                 .ok()?
                 .get("id")
-                .and_then(crate::model::str_of)?
+                .and_then(pm_model::Node::as_str)?
                 .to_owned();
             let c = loc.comp_id.as_deref();
             Some((id, (track::safe_fps(cx.fps(c)), cx.duration(c))))
@@ -2043,14 +2043,25 @@ fn simplify_track(source: &[Value], o: &SimplifyOptions) -> Option<Vec<Value>> {
 /// rules (an expression anywhere, nested or time-mapped layers, rigs) read
 /// the tree; only the layers in scope are converted.
 fn simplify(cx: &mut Cx<'_>, scope: &SimplifyScope) -> Result<(), CommandError> {
-    use crate::model::{str_of, truthy};
+    use crate::model::truthy;
     let locs = cx.all_layers();
     let nodes = locs
         .iter()
         .map(|loc| cx.layer_node(loc))
         .collect::<Result<Vec<_>, _>>()?;
-    let ids: Vec<Option<&str>> = nodes.iter().map(|n| n.get("id").and_then(str_of)).collect();
-    let find = |id: &str| ids.iter().position(|i| *i == Some(id));
+    let ids: Vec<Option<&str>> = nodes
+        .iter()
+        .map(|n| n.get("id").and_then(pm_model::Node::as_str))
+        .collect();
+    let mut first = HashMap::new();
+    if !matches!(scope, SimplifyScope::All) {
+        for (i, id) in ids.iter().enumerate() {
+            if let Some(id) = *id {
+                first.entry(id).or_insert(i);
+            }
+        }
+    }
+    let find = |id: &str| first.get(id).copied();
     let in_scope: Vec<usize> = match scope {
         SimplifyScope::All => (0..nodes.len()).collect(),
         SimplifyScope::Layers(wanted) => {
@@ -2059,8 +2070,9 @@ fn simplify(cx: &mut Cx<'_>, scope: &SimplifyScope) -> Result<(), CommandError> 
                     "Simplification layer not found".into(),
                 ));
             }
+            let wanted: HashSet<_> = wanted.iter().map(String::as_str).collect();
             (0..nodes.len())
-                .filter(|&i| ids[i].is_some_and(|id| wanted.iter().any(|w| w == id)))
+                .filter(|&i| ids[i].is_some_and(|id| wanted.contains(id)))
                 .collect()
         }
         SimplifyScope::Properties(list) => {
@@ -2098,7 +2110,7 @@ fn simplify(cx: &mut Cx<'_>, scope: &SimplifyScope) -> Result<(), CommandError> 
     refs.dedup();
     // Any expression in the project stops it. Only layers whose tree holds
     // a truthy `expr` are converted to check their properties exactly.
-    let maybe = pm_model::parallel::map(nodes.len(), |i| crate::model::holds_expression(nodes[i]));
+    let maybe = crate::model::animation::expressions(&nodes);
     let expression_consumer = (0..nodes.len()).filter(|&i| maybe[i]).any(|i| {
         let l = nodes[i].to_value();
         channels::all(&l).iter().any(|(_, p)| {
@@ -2116,7 +2128,7 @@ fn simplify(cx: &mut Cx<'_>, scope: &SimplifyScope) -> Result<(), CommandError> 
     };
     let nested_or_mapped = comp_count > 1
         || nodes.iter().any(|l| {
-            l.get("type").and_then(str_of) == Some("precomp")
+            l.get("type").and_then(pm_model::Node::as_str) == Some("precomp")
                 || l.get("d")
                     .and_then(|d| d.get("timeRemap"))
                     .is_some_and(truthy)
@@ -2127,22 +2139,21 @@ fn simplify(cx: &mut Cx<'_>, scope: &SimplifyScope) -> Result<(), CommandError> 
                     .is_some_and(|v| !matches!(v.kind(), pm_model::NodeKind::Null))
         });
     // A layer others parent to, group under or matte from (its composition).
-    let rigged = |at: usize, id: &str| {
-        nodes.iter().zip(&locs).any(|(o, loc)| {
-            loc.comp_id == locs[at].comp_id
-                && ["parent", "group", "matteSource"]
-                    .iter()
-                    .any(|f| o.get(f).and_then(str_of) == Some(id))
-        })
-    };
-    let mut touched: Vec<usize> = Vec::new();
-    let mut edited: Vec<(usize, Value)> = Vec::new();
+    let mut rigs = HashSet::new();
+    if !nested_or_mapped {
+        for (node, loc) in nodes.iter().zip(&locs) {
+            for field in ["parent", "group", "matteSource"] {
+                if let Some(id) = node.get(field).and_then(pm_model::Node::as_str) {
+                    rigs.insert((loc.comp_id.as_deref(), id));
+                }
+            }
+        }
+    }
+    let mut touched = Vec::new();
+    let mut edited = vec![false; layers.len()];
     for (i, path) in refs {
         let loc = &locs[i];
-        let layer = edited
-            .iter()
-            .find(|(at, _)| *at == i)
-            .map_or_else(|| layer(i), |(_, l)| l);
+        let layer = layers[i].as_mut().expect("in scope");
         let id = values::text(layer, "id").unwrap_or_default().to_owned();
         if cx.check_lock(loc, &id).is_err() {
             continue;
@@ -2170,9 +2181,9 @@ fn simplify(cx: &mut Cx<'_>, scope: &SimplifyScope) -> Result<(), CommandError> 
         if !supported || prop.get("expr").is_some_and(Value::is_truthy) {
             continue;
         }
-        let parent_rig = t == "group" || rigged(i, &id);
+        let parent_rig = t == "group" || rigs.contains(&(loc.comp_id.as_deref(), id.as_str()));
         let comp = cx.comp_node(loc.comp_id.as_deref())?;
-        let comp_num = |k: &str| comp.get(k).and_then(crate::model::number_of);
+        let comp_num = |k: &str| comp.get(k).and_then(pm_model::Node::as_f64);
         let options = SimplifyOptions {
             fps: comp_num("fps").unwrap_or(30.0),
             from: values::num(layer, "from").unwrap_or(0.0),
@@ -2188,18 +2199,16 @@ fn simplify(cx: &mut Cx<'_>, scope: &SimplifyScope) -> Result<(), CommandError> 
                     .is_some_and(Value::is_truthy),
         };
         if let Some(next) = simplify_track(track::keys_of(&prop), &options) {
-            if !touched.contains(&i) {
+            if !std::mem::replace(&mut edited[i], true) {
                 touched.push(i);
-                edited.push((i, layer.clone()));
             }
-            let (_, layer) = edited.iter_mut().find(|(at, _)| *at == i).expect("edited");
             let slot = channels::get_mut(layer, &steps).expect("found");
             values::obj(slot).insert("kf", Value::Array(next));
         }
     }
     drop(nodes);
-    for (i, layer) in edited {
-        cx.put_layer(&locs[i], layer)?;
+    for i in touched {
+        cx.put_layer(&locs[i], layers[i].take().expect("edited"))?;
     }
     Ok(())
 }

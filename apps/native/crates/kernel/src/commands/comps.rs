@@ -461,7 +461,7 @@ fn set_composition(cx: &mut Cx<'_>, p: &CompPatch) -> Result<(), CommandError> {
     if let Some(fill) = &p.background_fill {
         let bg = cx
             .lookup(&at("bg"))
-            .and_then(crate::model::str_of)
+            .and_then(pm_model::Node::as_str)
             .unwrap_or("#000000")
             .to_owned();
         let normalized = normalize_fill(fill, &bg);
@@ -534,7 +534,7 @@ pub(super) fn comp_name(cx: &Cx<'_>, id: &str) -> String {
     cx.comp_node(Some(id))
         .ok()
         .and_then(|c| c.get("name"))
-        .and_then(crate::model::str_of)
+        .and_then(pm_model::Node::as_str)
         .unwrap_or_default()
         .to_owned()
 }

@@ -159,7 +159,7 @@ impl<'a, 'd> ViewportQueries<'a, 'd> {
         scope.memoize_transforms();
         let mut indices = HashMap::with_capacity(comp.layers().len());
         for (index, layer) in comp.layers().iter().enumerate() {
-            if let Some(id) = layer.get("id").and_then(model::str_of) {
+            if let Some(id) = layer.get("id").and_then(Node::as_str) {
                 indices.entry(id).or_insert(index);
             }
         }
@@ -233,7 +233,7 @@ impl<'a, 'd> ViewportQueries<'a, 'd> {
     /// Default bounds for the standalone viewport. Queries requiring the
     /// font registry or extension geometry retain the engine's host path.
     pub fn bounds(&mut self, index: usize, layer: &'d Node) -> Option<Bounds> {
-        let kind = layer.get("type").and_then(model::str_of);
+        let kind = layer.get("type").and_then(Node::as_str);
         if matches!(kind, Some("text" | "captions" | "extension" | "group"))
             || pm_scene3d::layer_role(layer).is_some()
         {
@@ -278,7 +278,7 @@ fn viewport_locks(layers: &[Node]) -> HashSet<&str> {
     layers
         .iter()
         .filter_map(|layer| {
-            let id = layer.get("id").and_then(model::str_of)?;
+            let id = layer.get("id").and_then(Node::as_str)?;
             groups.locked(layer, id).then_some(id)
         })
         .collect()
@@ -308,12 +308,8 @@ impl QueryContext {
     /// Follows a committed transaction. `base` must be the revision this
     /// context is at; on any mismatch the mirror is replaced from `current`
     /// (a resync, never a silent divergence).
-    pub(crate) fn apply(&mut self, ops: &[Op], base: u64, revision: u64, current: &Document) {
-        let ok = self.engine.revision() == base
-            && pm_model::binary::encode(ops)
-                .ok()
-                .is_some_and(|body| self.engine.apply(&body, base, revision).is_ok());
-        if ok {
+    pub(crate) fn apply(&mut self, ops: &[Op], base: u64, current: &Document) {
+        if self.engine.adopt_commit(base, current, ops).is_ok() {
             if model::changes_layer_index(ops, false) {
                 self.layer_indices.clear();
             }
@@ -324,6 +320,7 @@ impl QueryContext {
 
     pub(crate) fn resync(&mut self, document: &Document) {
         self.layer_indices.clear();
+        self.marked_3d = None;
         self.engine
             .adopt_document(document.clone(), ConsistencyHash::default());
     }
@@ -772,7 +769,7 @@ impl QueryContext {
             };
             model::layer_at(root, &loc)?
                 .get("id")
-                .and_then(model::str_of)
+                .and_then(Node::as_str)
                 .map(str::to_owned)
         });
         Ok(PickHit { layer_id, revision })
@@ -897,13 +894,24 @@ mod tests {
         };
         let ops = [order];
         current.apply_ops_at(&ops, 2).unwrap();
-        queries.apply(&ops, 1, 2, &current);
+        queries.apply(&ops, 1, &current);
+        let containers = |doc: &Document| {
+            let pm_model::NodeKind::Object(map) = doc.root().unwrap().kind() else {
+                unreachable!();
+            };
+            map.clone()
+        };
+        assert!(std::sync::Arc::ptr_eq(
+            &containers(queries.document()),
+            &containers(&current)
+        ));
         assert_eq!(position(&mut queries), Some(12.));
         let replacement = json::parse(
             r#"{"id":"project","layers":[{"id":"first","p":{"position.x":{"v":56,"kf":[]}}}]}"#,
         )
         .unwrap();
-        queries.resync(&Document::new(Some(replacement), 3));
+        // A missed revision must replace the mirror and invalidate the old index.
+        queries.apply(&[], 3, &Document::new(Some(replacement), 4));
         assert_eq!(position(&mut queries), Some(56.));
     }
 }

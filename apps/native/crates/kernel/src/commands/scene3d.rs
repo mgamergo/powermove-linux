@@ -244,7 +244,7 @@ fn planning_composition(
                     }
                     if d.get("extrusion").is_some()
                         || matches!(
-                            layer.get("type").and_then(crate::model::str_of),
+                            layer.get("type").and_then(pm_model::Node::as_str),
                             Some("shape" | "text")
                         )
                     {
@@ -408,7 +408,7 @@ fn apply(
                     cx.layer_node(loc)
                         .ok()
                         .and_then(|l| l.get("id"))
-                        .and_then(crate::model::str_of)
+                        .and_then(pm_model::Node::as_str)
                         == Some(&id)
                 }) {
                     return Err(invalid("Layer ID already exists"));
@@ -760,7 +760,7 @@ fn upgrade_project(document: &pm_model::Document) -> pm_model::Document {
         let keyed = layers.iter().all(|layer| {
             layer
                 .get("id")
-                .and_then(crate::model::str_of)
+                .and_then(pm_model::Node::as_str)
                 .is_some_and(|id| ids.insert(id))
         });
         let layers = layers
@@ -924,7 +924,9 @@ impl pm_scene3d::migration::LegacySampler for LegacySampler {
             .unwrap_or_else(|| {
                 format!(
                     "@root:{}",
-                    root.get("id").and_then(crate::model::str_of).unwrap_or("")
+                    root.get("id")
+                        .and_then(pm_model::Node::as_str)
+                        .unwrap_or("")
                 )
             });
         let request = serde_json::json!({"op":"evP","comp":comp,"open":comp,"layer":loc.index,"key":key,"prop":prop,"t":time});
@@ -969,7 +971,7 @@ fn old_3d_layer(layer: &pm_model::Node) -> bool {
     layer
         .get("d")
         .and_then(|d| d.get("definition"))
-        .and_then(crate::model::str_of)
+        .and_then(pm_model::Node::as_str)
         .is_some_and(is_old_3d)
 }
 
@@ -1099,7 +1101,9 @@ pub fn prepare_geometry(
         .unwrap_or_else(|| {
             format!(
                 "@root:{}",
-                root.get("id").and_then(crate::model::str_of).unwrap_or("")
+                root.get("id")
+                    .and_then(pm_model::Node::as_str)
+                    .unwrap_or("")
             )
         });
     let mut bounds = serde_json::json!({});
@@ -1589,7 +1593,7 @@ pub fn resolve_scene_with_camera(
                 return Ok(l["id"] == *camera);
             }
             if let Some(result) = self.read(l, |scope, node| {
-                if node.get("on").and_then(crate::model::bool_of) == Some(false)
+                if node.get("on").and_then(pm_model::Node::as_bool) == Some(false)
                     || pm_eval::evaluator::outside_layer_span(node, t)
                 {
                     return Ok(false);
@@ -1674,11 +1678,11 @@ pub fn resolve_scene_with_camera(
         let studio = content.and_then(pm_scene3d::role_from_content).is_some();
         let extrusion = content.and_then(|d| d.get("extrusion"));
         let null = pm_eval::node::is_str(layer.get("type"), "null")
-            && layer.get("threeD").and_then(crate::model::bool_of) == Some(true);
+            && layer.get("threeD").and_then(pm_model::Node::as_bool) == Some(true);
         if !studio && extrusion.is_none() && !null {
             continue;
         }
-        if let Some(id) = layer.get("id").and_then(crate::model::str_of) {
+        if let Some(id) = layer.get("id").and_then(pm_model::Node::as_str) {
             pending_ids.insert(id);
         }
         let mut fields = pm_scene3d::node_fields(layer, &["id", "type", "threeD", "name"]);
@@ -1719,7 +1723,9 @@ pub fn resolve_scene_with_camera(
     let comp = comp.unwrap_or_else(|| {
         format!(
             "@root:{}",
-            root.get("id").and_then(crate::model::str_of).unwrap_or("")
+            root.get("id")
+                .and_then(pm_model::Node::as_str)
+                .unwrap_or("")
         )
     });
     let layers = c["layers"].as_array().ok_or_else(|| invalid("No layers"))?;
@@ -1738,7 +1744,7 @@ pub fn resolve_scene_with_camera(
         }
         // Keep the first occurrence, even if an imported stack has duplicate
         // IDs and the first layer for this ID had no Studio controls.
-        if let Some(id) = layer.get("id").and_then(crate::model::str_of)
+        if let Some(id) = layer.get("id").and_then(pm_model::Node::as_str)
             && pending_ids.remove(id)
         {
             layer_indices.insert(id, index);
