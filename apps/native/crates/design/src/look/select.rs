@@ -151,7 +151,7 @@ impl Selection {
     pub fn dangling(&self, registered: impl Fn(&str) -> bool) -> Option<&str> {
         self.theme
             .as_deref()
-            .filter(|k| !(*k == STOCK && self.by == By::Person) && !registered(k))
+            .filter(|k| !((*k == STOCK && self.by == By::Person) || registered(k)))
     }
 }
 

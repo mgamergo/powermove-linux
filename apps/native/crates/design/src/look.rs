@@ -718,7 +718,7 @@ mod tests {
     /// `None` is the host's stock ink.
     #[test]
     fn precedence_table() {
-        let table: Vec<(&str, Value, Option<&str>, Option<u32>, Option<u32>)> = vec![
+        let table = [
             ("stock: no recipe", json!({}), None, None, None),
             ("root ink, both states", json!({"controls":{"checkbox":{"ink":"#ff3b30"}}}), None, Some(RED), Some(RED)),
             ("root on.ink, checked only", json!({"controls":{"checkbox":{"on":{"ink":"#ff3b30"}}}}), None, None, Some(RED)),
@@ -810,7 +810,7 @@ mod tests {
             (json!({"controls":[]}), "object of control recipes"),
         ] {
             let error = Recipes::parse(&theme).unwrap_err();
-            assert!(error.contains(&says), "{theme}: {error}");
+            assert!(error.contains(says), "{theme}: {error}");
         }
         let many: serde_json::Map<String, Value> =
             (0..17).map(|i| (format!("panel:p{i}"), json!({"controls":{}}))).collect();
@@ -873,7 +873,7 @@ mod tests {
             "scopes":{"timeline":{"controls":{"checkbox":{"ink":"#0a84ff"}}},
                       "panel":{"controls":{"checkbox":{"on":{"ink":"#30d158"}}}},
                       "panel:timeline":{"controls":{"checkbox":{"on":{"ink":"#30d158"}}}}}});
-        let table: Vec<(&str, Option<&str>, Option<u32>, Option<u32>)> = vec![
+        let table = [
             ("window", None, Some(RED), Some(RED)),
             ("the timeline's surface, then its panel scope", Some("timeline"), Some(BLUE), Some(GREEN)),
             ("a docked panel on the generic surface", Some("mixer"), Some(RED), Some(GREEN)),

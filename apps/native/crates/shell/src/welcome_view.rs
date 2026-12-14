@@ -2027,7 +2027,7 @@ impl WelcomeView {
                     crate::native_symbol::NativeSymbol::new(
                         "sparkles",
                         150.,
-                        0xffffff,
+                        crate::brand::WHITE,
                         if still {
                             crate::native_symbol::SymbolMotion::None
                         } else {
@@ -2048,7 +2048,13 @@ impl WelcomeView {
             } else {
                 150.
             };
-            crate::symbol::symbol("sparkles", size, Weight::Regular, 0xffffff, window)
+            crate::symbol::symbol(
+                "sparkles",
+                size,
+                Weight::Regular,
+                crate::brand::WHITE,
+                window,
+            )
         };
         div()
             .id("welcome-agent-closeup")

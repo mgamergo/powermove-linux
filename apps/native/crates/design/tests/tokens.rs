@@ -275,7 +275,7 @@ fn a_dark_strip_glows_at_its_foot_under_the_name() {
         assert_eq!(light.strip(hue, StripState::Rest).glow.1, 0., "{hue:06x}");
     }
     // The band ends where a name's foot is measured: no name stands on it.
-    assert!(pm_design::GLOW_REACH > 0.15 && pm_design::GLOW_REACH < 0.3);
+    const { assert!(pm_design::GLOW_REACH > 0.15 && pm_design::GLOW_REACH < 0.3) }
     // Green is the brightest of the slabs, never muted.
     let (green, blue) = (
         dark.strip(l.green, StripState::Rest),

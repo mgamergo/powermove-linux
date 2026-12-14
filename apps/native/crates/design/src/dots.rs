@@ -22,7 +22,7 @@ pub fn resolve(age: f32) -> f32 {
     p * p * (3. - 2. * p)
 }
 pub fn hash(p: [f32; 2]) -> f32 {
-    ((p[0] * 12.9898 + p[1] * 78.233).sin() * 43758.5453).rem_euclid(1.)
+    ((p[0] * 12.9898 + p[1] * 78.233).sin() * 43_758.547).rem_euclid(1.)
 }
 pub fn generation_visibility(detail: f32, generation: usize, center: [f32; 2]) -> f32 {
     ((detail - generation as f32 - hash(center) * 0.85) / 0.15).clamp(0., 1.)
