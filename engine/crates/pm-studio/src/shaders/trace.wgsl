@@ -263,7 +263,7 @@ fn intersect_blas(ro: vec3f, rd: vec3f, root: u32, minimum: f32, h: ptr<function
 // Two levels: the top-level BVH (node 0) over the instances' world bounds;
 // each instance's ray is moved into its model's space (t is unchanged
 // because the direction is not renormalised) and walks that model's BVH.
-fn intersect_from(ro: vec3f, rd: vec3f, minimum: f32, tmax: f32, any: bool) -> Hit {
+fn intersect_bvh_from(ro: vec3f, rd: vec3f, minimum: f32, tmax: f32, any: bool) -> Hit {
   var h = Hit(tmax, -1, vec2f(0.0), 0u);
   if (arrayLength(&pos) < 3u || P.opts.z == 0u) { return h; }
   let inv = 1.0 / rd;
@@ -1240,7 +1240,7 @@ fn cosine_dir(n: vec3f, u: vec2f) -> vec3f {
 }
 
 // One light sample with MIS against the BSDF.
-fn sample_lights(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes, floor_hit: bool) -> vec3f {
+fn sample_lights_uniform(p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes, floor_hit: bool) -> vec3f {
   let samples=light_sample_count();
   var result=vec3f(0.);
   for(var i=0u;i<samples;i++){
@@ -1961,6 +1961,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     }
   }
   seed = pcg(idx ^ pcg(P.dims.z * 9781u + 1u));
+  begin_sampling(idx);
   var rad = vec3f(0.0);
   var bg = vec3f(0.0);
   var nbg = 0.0;
@@ -1972,7 +1973,12 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   var nd = vec4f(0.0, 0.0, 0.0, -1.0);
   var object = 0u;
   for (var i = 0u; i < P.dims.w; i++) {
+    // Live uses a frame-wide offset for temporal denoising. Keep the random
+    // draw so material sampling and MetalFX guides stay on the same sequence.
     var jitter = rnd2();
+    if (P.opts.x == 1u) {
+      jitter = vec2f(f32(pcg(P.dims.z ^ 0x68bc21ebu)), f32(pcg(P.dims.z ^ 0x02e5be93u))) * (1.0 / 4294967296.0);
+    }
     // Four-sample batches cover all pixel quadrants. Thin artwork and live
     // texture edges must not disappear because every ray landed on one side.
     if (P.dims.w == 4u) { jitter = (vec2f(f32(i & 1u), f32((i >> 1u) & 1u)) + jitter) * 0.5; }
