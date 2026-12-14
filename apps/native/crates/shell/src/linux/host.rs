@@ -603,7 +603,7 @@ impl Host {
         let revision = crate::keymap::revision();
         if revision != self.keymap_revision {
             self.keymap_revision = revision;
-            self.resolver = Resolver::with(linux_keymap_bindings());
+            self.resolver.set_bindings(linux_keymap_bindings());
         }
         let stroke = &event.keystroke;
         if stroke.modifiers.platform || event.prefer_character_input {

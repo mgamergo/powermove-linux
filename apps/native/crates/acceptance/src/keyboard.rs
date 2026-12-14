@@ -24,8 +24,8 @@ pub(crate) fn native_command(binding: &Binding) -> &str {
 }
 
 pub fn check(binding: &Binding, context: &str) -> Result<(), String> {
-    let real = production::shipped()
-        .into_iter()
+    let real = production::shipped_bindings()
+        .iter()
         .find(|b| b.id == binding.id)
         .ok_or("binding missing from real shell")?;
     assert_eq!(real.chord, binding.chord, "{} chord", binding.id);
@@ -76,7 +76,7 @@ pub fn check(binding: &Binding, context: &str) -> Result<(), String> {
             prior.id = "synthetic.decline".into();
             prior.command = "synthetic.decline".into();
             prior.priority -= 1;
-            resolver.bindings.push(prior);
+            resolver.add_binding(prior);
             true
         }
         _ => return Err("unknown routing context".into()),

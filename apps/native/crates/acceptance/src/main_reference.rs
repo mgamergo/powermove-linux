@@ -281,7 +281,7 @@ fn binding(value: &Value) -> Binding {
 fn key_check(value: &Value, context: &str) -> Result<(), String> {
     let mut b = binding(value);
     b.command = crate::keyboard::native_command(&b).to_owned();
-    let candidates = crate::keyboard::production::shipped();
+    let candidates = crate::keyboard::production::shipped_bindings();
     let native = candidates
         .iter()
         .find(|c| c.chord == b.chord && c.command == b.command)
@@ -314,7 +314,7 @@ pub fn run_with_desktop(
         return Err("The desktop keyboard driver currently runs on Linux".into());
     }
     let native_cases = match desktop {
-        Some(executable) => crate::desktop::run(executable, &snapshot(), &declarations(), filter)?,
+        Some(executable) => crate::desktop::run(executable, snapshot(), declarations(), filter)?,
         None => Default::default(),
     };
     catalog.validate()?;
