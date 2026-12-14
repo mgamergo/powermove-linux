@@ -35,6 +35,7 @@ pub mod camera_log;
 pub mod cdl;
 pub mod chroma;
 pub mod cicp;
+pub mod css;
 pub mod cst;
 pub mod delivery;
 pub mod dither;

@@ -1,7 +1,6 @@
 //! three.js r180's `Matrix4`, `Quaternion`, and `Vector3` operations in f64,
-//! in their operation order, so poses, bounds, and bone matrices equal the
-//! values three.js computes (the same formulas as `pm_render::three::math`,
-//! which depends on this crate and not the other way round).
+//! in their operation order. Import, pose evaluation and rendering must
+//! agree on matrix elements before converting them to GPU floats.
 
 /// A column-major 4 × 4 matrix (`Matrix4.elements`).
 pub type Mat4 = [f64; 16];
