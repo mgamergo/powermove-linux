@@ -4,7 +4,6 @@
 
 pub mod colr_reference;
 pub mod doc;
-pub mod effect_reference;
 pub mod mask_reference;
 pub mod reference;
 pub mod reference_substitutions;
