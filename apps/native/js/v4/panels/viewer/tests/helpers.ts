@@ -1,6 +1,5 @@
 import { expect } from "bun:test";
-import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { nativeTools } from "../../../../native-tools";
 import {
   createRoot,
   type Commit,
@@ -49,39 +48,14 @@ export function recorder() {
   });
   return { root, commits };
 }
-let built = false;
 export function binaries() {
-  const workspace = fileURLToPath(
-    new URL("../../../../../Cargo.toml", import.meta.url),
+  const [ui, model] = nativeTools(
+    "pm-panel-viewerchrome",
+    "example",
+    "v4_panel_wire",
+    "v4_wire",
   );
-  const target = resolve(
-    process.env.CARGO_TARGET_DIR ??
-      fileURLToPath(new URL("../../../../../target", import.meta.url)),
-  );
-  if (!built) {
-    for (const args of [
-      [
-        "cargo",
-        "build",
-        "--locked",
-        "--manifest-path",
-        workspace,
-        "--target-dir",
-        target,
-        "-p",
-        "pm-panel-viewerchrome",
-        "--examples",
-      ],
-    ]) {
-      const result = Bun.spawnSync(args, { stdout: "pipe", stderr: "pipe" });
-      if (result.exitCode) throw new Error(result.stderr.toString());
-    }
-    built = true;
-  }
-  return {
-    ui: join(target, "debug/examples/v4_panel_wire"),
-    model: join(target, "debug/examples/v4_wire"),
-  };
+  return { ui, model };
 }
 export function replay(commits: Commit[]) {
   const result = Bun.spawnSync([binaries().ui], {

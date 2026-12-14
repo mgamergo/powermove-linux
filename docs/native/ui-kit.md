@@ -139,11 +139,9 @@ also mounts without process, Buffer, window, document or Chromium.
 source /workspace/.tools/activate.sh
 cd /workspace/powermove/apps/native
 cargo test --locked -p pm-surface
-# The merged workspace lock resolves on Linux; standalone uses the same sources.
-cargo test --locked --manifest-path crates/surface/standalone/Cargo.toml -p pm-surface
-cargo clippy --locked --manifest-path crates/surface/standalone/Cargo.toml -p pm-surface --all-targets -- -D warnings
-cargo fmt --manifest-path crates/surface/standalone/Cargo.toml --check
-cargo build --locked --manifest-path crates/surface/standalone/Cargo.toml --examples
+cargo clippy --locked -p pm-surface --all-targets -- -D warnings
+cargo fmt -p pm-surface --check
+cargo build --locked -p pm-surface --examples
 cd js/v4
 bun install --frozen-lockfile
 bun test # builds both kit/surface wire validators and host_wire automatically

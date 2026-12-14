@@ -1,6 +1,7 @@
 import { test, expect } from 'bun:test';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
+import { nativeTools } from '../../native-tools';
 import { harness } from './harness';
 const root = join(import.meta.dir, '..');
 test('browser-target bundle executes in a bare V8 context with no Node/DOM globals', async () => {
@@ -42,6 +43,9 @@ test('browser-target bundle executes in a bare V8 context with no Node/DOM globa
   expect(result.batches).toBe(3);
   expect(result.engine).toBeTruthy();
 });
+const wire =
+  process.env.PM_REMOTE_DOM_WIRE_BIN ??
+  nativeTools('pm-remote-dom', 'example', 'remote_dom_wire')[0];
 test('real JS mutation and page-feedback JSON roundtrip through the Rust admission router', async () => {
   const h = harness(),
     d = h.shim.document;
@@ -58,26 +62,10 @@ test('real JS mutation and page-feedback JSON roundtrip through the Rust admissi
   await h.settle();
   const batch = h.batches[0],
     feedback = h.messages.filter((message) => message.kind !== 'event');
-  const child = Bun.spawnSync(
-    process.env.PM_REMOTE_DOM_WIRE_BIN
-      ? [process.env.PM_REMOTE_DOM_WIRE_BIN]
-      : [
-          'flock',
-          '/tmp/pm-build.lock',
-          'cargo',
-          'run',
-          '--quiet',
-          '--locked',
-          '--manifest-path',
-          join(root, '../../crates/remote-dom/standalone/Cargo.toml'),
-          '--example',
-          'wire'
-        ],
-    {
-      stdin: Buffer.from(JSON.stringify({ batch, feedback })),
-      cwd: root
-    }
-  );
+  const child = Bun.spawnSync([wire], {
+    stdin: Buffer.from(JSON.stringify({ batch, feedback })),
+    cwd: root
+  });
   expect(child.exitCode).toBe(0);
   if (child.exitCode) throw new Error(child.stderr.toString());
   const result = JSON.parse(child.stdout.toString());

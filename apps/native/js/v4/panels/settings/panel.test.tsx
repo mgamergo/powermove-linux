@@ -7,7 +7,7 @@ import { SettingsPanel } from "./index";
 import { withGeneralFieldBindings } from "./mount";
 import { fixture, publication, extension, bindings } from "./fixtures";
 import type { SettingsModel } from "./model";
-import { accessibility } from "./validation";
+import { inspectPanel } from "../../eval/native-wire";
 
 function recorder() {
   const commits: Commit[] = [];
@@ -18,22 +18,14 @@ function recorder() {
   return { root, commits };
 }
 function replay(commits: Commit[]) {
-  const result = Bun.spawnSync([process.env.PM_UI_KIT_WIRE!], {
-    stdin: Buffer.from(commits.map((c) => JSON.stringify(c)).join("\n") + "\n"),
-  });
-  expect(result.exitCode).toBe(0);
-  const rows = result.stdout
-    .toString()
-    .trim()
-    .split("\n")
-    .map((s) => JSON.parse(s));
+  const rows = inspectPanel(commits);
   for (const row of rows) {
     expect(row.accepted).toBe(true);
     expect(row.wireDiagnostics).toEqual([]);
     expect(row.diagnostics).toEqual([]);
     expect(row.accessibilityNodes).toBe(Object.keys(row.nodes).length);
   }
-  return rows.at(-1);
+  return rows.at(-1)!;
 }
 function opTree(row: ReturnType<typeof replay>) {
   const lines: string[] = [];
@@ -656,7 +648,7 @@ test("actual AccessKit projection contains every node, group labels, selection a
   f.model.show();
   const { root, commits } = recorder();
   await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
-  const { ax, focusOrder } = accessibility(commits);
+  const { ax, focusOrder } = replay(commits);
   expect(ax).toHaveLength(root.inspect().nodes.length);
   expect(ax.find((n) => n.label === "Settings")?.role).toBe("Group");
   expect(
@@ -691,7 +683,7 @@ test("AX help/count requirements remain declared for the native projection", asy
   f.model.viewport("Effects", 0, 1);
   const { root, commits } = recorder();
   await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
-  const { ax } = accessibility(commits);
+  const { ax } = replay(commits);
   // Permit the owning surface lane to fix projection without pinning a gap as
   // desired behavior. Until then the semantic requirements remain on the wire.
   const field = find(root, "API Base URL", "text-field");
@@ -706,7 +698,7 @@ test("AX help/count requirements remain declared for the native projection", asy
   f.model.select("extensions");
   f.model.setExtensionGroupOpen("Effects", true);
   await root.render(<SettingsPanel model={f.model} bindings={bindings} />);
-  const extensionsAx = accessibility(commits).ax;
+  const extensionsAx = replay(commits).ax;
   const list = root.inspect().nodes.find((n) => n.type === "virtual-list")!;
   expect(list.props.metadata).toHaveProperty("rowCount", 1);
   const projectedList = extensionsAx.find((n) => n.id === list.id)!;

@@ -4,8 +4,6 @@ members = [
     "spikes/*",
     "crates/*",
     "crates/acceptance/runtime",
-    "js/v4/panels/effects/conformance",
-    "js/v4/panels/export/wire",
     "js/v4/panels/effect-controls/native",
     "js/v4/panels/project/native",
     "../../engine/crates/pm-cli/native",

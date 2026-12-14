@@ -1,6 +1,5 @@
-import { beforeAll, test, expect } from "bun:test";
-import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { test, expect } from "bun:test";
+import { nativeTools } from "../../../native-tools";
 import { HostClient, type HostAck } from "../../src/host-api";
 import { createRoot, type Commit, type Json } from "../../src";
 import { HostAgentModel } from "./host";
@@ -8,39 +7,9 @@ import type { Publication } from "./contract";
 import { AgentPanel } from "./view";
 import { fixture } from "./fixtures";
 
-let executable: string;
-function wire() {
-  if (process.env.PM_AGENT_MODEL_WIRE) return process.env.PM_AGENT_MODEL_WIRE;
-  if (!executable) {
-    const manifest = fileURLToPath(
-      new URL("../../../../Cargo.toml", import.meta.url),
-    );
-    const target = resolve(
-      process.env.CARGO_TARGET_DIR ??
-        fileURLToPath(new URL("../../../../target/", import.meta.url)),
-    );
-    const result = Bun.spawnSync([
-      "cargo",
-      "build",
-      "--locked",
-      "--manifest-path",
-      manifest,
-      "--target-dir",
-      target,
-      "-p",
-      "pm-panel-agentpanel",
-      "--example",
-      "agent-panel-wire",
-    ]);
-    if (result.exitCode !== 0) throw new Error(result.stderr.toString());
-    executable = join(target, "debug/examples/agent-panel-wire");
-  }
-  return executable;
-}
-// A cold model build is setup work, outside five-second UI interactions.
-beforeAll(() => {
-  wire();
-}, 120_000);
+const wire =
+  process.env.PM_AGENT_MODEL_WIRE ??
+  nativeTools("pm-panel-agentpanel", "example", "agent-panel-wire")[0];
 
 async function nativeModel() {
   let publish: (p: Publication) => void = () => {};
@@ -50,7 +19,7 @@ async function nativeModel() {
     { realm: "synthetic-agent", project: "synthetic-project", generation: 1 },
     async (request) => {
       history.push({ request: request as unknown as Json });
-      const response = Bun.spawnSync([wire()], {
+      const response = Bun.spawnSync([wire], {
         stdin: new TextEncoder().encode(
           history.map((v) => JSON.stringify(v)).join("\n") + "\n",
         ),
@@ -197,7 +166,7 @@ test("AccessKit tree has real group/button roles, exact labels and disabled Send
   await root.render(
     <AgentView publication={states["60k"]()} send={() => {}} />,
   );
-  const result = Bun.spawnSync([wire()], {
+  const result = Bun.spawnSync([wire], {
     stdin: new TextEncoder().encode(
       commits.map((commit) => JSON.stringify({ commit })).join("\n") + "\n",
     ),

@@ -41,7 +41,7 @@ the trait implementation using pm-kernel, pm-promedia jobs and engine-service.
 | §7 Appearance           | Only existing pm-design tokens in actual styles; 16 scheme/accessibility combinations validate; no scan animation                                                                                                | Exact sheet/card/footer/preview layout, appearance captures, contrast and design approval on Mac                                                               |
 | §§8–9 Copy/don't        | Spec copy; no Code/web choice; no fake preparation percentage; system-placement SheetAnchor; destination before engine work                                                                                      | Real system segmented/pop-up/checkbox/push controls and one default accent require renderer integration                                                      |
 
-The test-only wire inspector is a native workspace member. It replays real atomic
+Tests use the shared `pm-surface` example `ui_kit_wire --inspect`. It replays real atomic
 commits through Surface and Panel, and returns actual AccessKit roles/values.
 The 21 checked-in snapshots record the entire accepted op tree. An N/A empty
 state has no sheet; it does not synthesize product UI. Appearance tests certify
@@ -126,9 +126,9 @@ specified sheet. No colour, dimension, type, layout or product copy is invented.
 From `apps/native` (after the required activation):
 
 ```sh
-cargo test --locked -p pm-promedia -p pm-surface -p pm-export-panel-wire
-cargo clippy --locked -p pm-promedia -p pm-export-panel-wire --all-targets -- -D warnings
-cargo fmt -p pm-promedia -p pm-export-panel-wire --check
+cargo test --locked -p pm-promedia -p pm-surface
+cargo clippy --locked -p pm-promedia -p pm-surface --all-targets -- -D warnings
+cargo fmt -p pm-promedia -p pm-surface --check
 cd js/v4
 bun test
 bunx tsc --noEmit -p panels/export/tsconfig.json

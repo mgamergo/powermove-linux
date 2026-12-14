@@ -139,7 +139,7 @@ are not permission to edit `surface`, `js/v4/src`, the shell or designer tokens.
 | Keep unknown recent/collapse IDs, source settings and every old panel/compat provider                           | N4/N6 and prune-only-after-last-consumer                                           |
 | Worker search, bounded surface, epoch fencing and ID-based inspection                                           | N2/N7/N8: native main thread never waits on JS; no Node/Chromium in runtime        |
 | UI kit/token gaps remain neutral and explicit; no custom native-control imitation                               | design ownership; N1/N3 and quirk policy                                             |
-| Test-only conformance executable belongs to the native workspace; only its lock entry is added                  | Orchestrator merge-ready rules 2/6; reproducible locked builds                     |
+| Conformance tests share the native workspace UI kit example                  | Orchestrator merge-ready rules 2/6; reproducible locked builds                     |
 
 ## Validation and macOS gates
 
@@ -154,21 +154,21 @@ bun test
 bun run typecheck
 ```
 
-The scoped tests build `conformance` with `cargo build --locked` and replay every
+The scoped tests build `ui_kit_wire` with `cargo build --locked` and replay every
 snapshot through the real Rust wire/kit/AccessKit implementation. The browser
 bundle also mounts/filters without process, Buffer, window or document.
 
 From `apps/native`:
 
 ```sh
-cargo test --locked -p pm-surface -p pm-panel-effects-conformance
-cargo fmt -p pm-panel-effects-conformance -- --check
-cargo clippy --locked -p pm-panel-effects-conformance --all-targets --no-deps -- -D warnings
+cargo test --locked -p pm-surface
+cargo fmt -p pm-surface -- --check
+cargo clippy --locked -p pm-surface --all-targets --no-deps -- -D warnings
 ```
 
 macOS must verify the real AppKit/GPUI layout/control/drag/menu/IME/focus/VoiceOver
 integration, target/edit/Undo/settings durability, full virtual scroll/AX row
-navigation at 60k, worker/UI scheduling with no main-thread JS waits, and the design checklist (light/dark, contrast, transparency, motion, 1×/2× hit geometry).
+navigation at 60k, worker/UI scheduling with no main-thread JS waits, and the design checklist (light/dark, contrast, transparency, motion, 1×/2× hit geometry).
 Linux snapshots are semantic conformance evidence, not those rendering gates.
 
 Linux validation after merging both required bases: **65 panel tests**, including
@@ -177,8 +177,7 @@ included); **95 existing pm-surface Rust tests**. The conformance executable is
 exercised by the panel tests and adds no Rust unit-test count. No failures or
 skips. Scoped/full TypeScript and Prettier, browser builds, package rustfmt and
 strict all-target Clippy pass. Cold probe compilation was also exercised during
-module setup, outside per-test interaction timeouts. Cargo.lock adds only this
-test package; no resolved dependency version changes.
+module setup, outside per-test interaction timeouts.
 
 ## Frozen-contract rebase — 2026-11-01
 

@@ -221,9 +221,9 @@ bun run format
 bun run build
 bun run bench
 cd ../..
-cargo test --locked --manifest-path crates/remote-dom/standalone/Cargo.toml
-cargo clippy --locked --manifest-path crates/remote-dom/standalone/Cargo.toml --all-targets -- -D warnings
-cargo fmt --manifest-path crates/remote-dom/standalone/Cargo.toml -- --check
+cargo test --locked -p pm-remote-dom
+cargo clippy --locked -p pm-remote-dom --all-targets -- -D warnings
+cargo fmt -p pm-remote-dom -- --check
 ```
 
 Verified with Rust **1.96.1** and Bun **1.4.4**: **22 Rust tests**, **36 Bun tests**
@@ -231,19 +231,9 @@ Verified with Rust **1.96.1** and Bun **1.4.4**: **22 Rust tests**, **36 Bun tes
 boundary probes). TypeScript, browser builds, formatting and strict crate Clippy
 pass. Only synthetic DOM/documents and test inputs are used.
 
-The requested shared-workspace `cargo test --locked -p pm-remote-dom` was also
-attempted. It stops because the new workspace package needs its Cargo.lock entry.
-The parent lock is outside this lane's ownership, so it is unchanged. The owned
-standalone manifest/lock compiles the **same sources and tests** without resolving
-or changing other lanes. The integrator must add this entry to the shared lock
-using that workspace's existing serde/serde_json resolution:
-
-```toml
-[[package]]
-name = "pm-remote-dom"
-version = "0.1.0"
-dependencies = ["serde", "serde_json"]
-```
+The Rust router and the `remote_dom_wire` example use the native workspace
+lockfile. The Bun boundary tests run this example unless `PM_REMOTE_DOM_WIRE_BIN`
+points to a prebuilt executable.
 
 Still required outside this lane: wire the runtime's V8 bootstrap/microtask/timer
 hooks, the private WebKit transport and queue owners, shell page lifecycle,
