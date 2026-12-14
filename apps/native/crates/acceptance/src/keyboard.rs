@@ -15,33 +15,32 @@ pub const CONTEXTS: &[&str] = &[
     "prior-decline",
     "key-up",
 ];
+/// Shift+G now toggles vector ghosts. The pen is on G and P still reveals position.
+pub(crate) fn native_command(binding: &Binding) -> &str {
+    match (binding.chord.as_str(), binding.command.as_str()) {
+        ("shift+g", "toolPen") => "vector.ghosts",
+        (_, command) => command,
+    }
+}
+
 pub fn check(binding: &Binding, context: &str) -> Result<(), String> {
-    // Native vector editing takes Shift+G for ghosts and moves the pen to P;
-    // the frozen W1 table stays the main baseline.
-    let binding = {
-        let mut binding = binding.clone();
-        if let Some(command) = match (binding.chord.as_str(), binding.command.as_str()) {
-            ("shift+g", "toolPen") => Some("vector.ghosts"),
-            ("p", "timeline.revealProperty:p") => Some("toolPen"),
-            _ => None,
-        } {
-            binding.command = command.into();
-        }
-        binding
-    };
     let real = production::shipped()
         .into_iter()
         .find(|b| b.id == binding.id)
         .ok_or("binding missing from real shell")?;
     assert_eq!(real.chord, binding.chord, "{} chord", binding.id);
-    assert_eq!(real.command, binding.command, "{} command", binding.id);
+    assert_eq!(
+        real.command,
+        native_command(binding),
+        "{} command",
+        binding.id
+    );
     assert_eq!(real.args, *binding.args.as_array().ok_or("args not array")?);
     assert_eq!(i64::from(real.priority), binding.priority);
     assert_eq!(real.in_fields, binding.in_fields);
     assert_eq!(real.repeat, binding.repeat);
     assert_eq!(real.loose, binding.loose);
-    let mut resolver = Resolver::new();
-    resolver.bindings = vec![real.clone()];
+    let mut resolver = Resolver::with(vec![real.clone()]);
     let mut key = Key {
         token: 73,
         chord: binding.chord.clone(),
@@ -91,7 +90,7 @@ pub fn check(binding: &Binding, context: &str) -> Result<(), String> {
     }
     if expected {
         assert!(
-            matches!(&effects[..],[Effect::Dispatch{token:73,command,args,..}] if command==&binding.command && args==binding.args.as_array().unwrap()),
+            matches!(&effects[..],[Effect::Dispatch{token:73,command,args,..}] if command==native_command(binding) && args==binding.args.as_array().unwrap()),
             "{} {context}: {effects:?}",
             binding.id
         );

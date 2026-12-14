@@ -1,0 +1,161 @@
+{
+  "overlays": {
+    "start_session": {
+      "note": "Native project sessions return a bounded composition and layer summary by default. Use get_project_state for paged detail, or detail:\"full\" to include the full agent project snapshot in this reply. Omit access (or use \"project\") for full project and editor tools; \"editor\" is the restricted Composition-only (internal) or inspection-only (external) mode. The tool schemas are in tools/list and the on-disk API pack, not in the reply.",
+      "properties": {"detail": {"type": "string", "enum": ["summary", "full"], "default": "summary"}}
+    },
+    "task_cancel": {
+      "note": "You can also pass an export jobId as taskId to request cancellation. Read export_status to confirm a terminal outcome."
+    },
+    "get_timeline": {
+      "properties": {
+        "cuts": {"type": "boolean", "description": "Also list every recorded cut in the composition (kind, reason, words, check, where its join is now), in time order."}
+      }
+    },
+    "export_video": {
+      "note": "Use background:true (or wait:false) to checkpoint the session's edits, capture the current revision and return a jobId immediately. Read export_status with that jobId for progress and the output path; pass it as taskId to task_cancel to stop the export. Without an opt-in, wait:true is the default, and export_video with only a jobId resumes the legacy wait.",
+      "properties": {
+        "format": {"type": "string", "enum": ["mp4", "prores", "webm", "wav", "m4a", "mp3", "png", "jpeg"], "description": "mp4 (default), prores or webm video; wav (24-bit 48 kHz) or m4a (AAC) sound only; png or jpeg: one still frame (at). mp3 is refused: no licence-clean encoder ships."},
+        "stems": {"type": "boolean", "description": "With wav or m4a: also one file per track (each audio clip or video's sound, as it plays in the mix, master and limiter left off), named after the track."},
+        "bitrateKbps": {"type": "number", "minimum": 64, "maximum": 400000, "description": "Data rate in kb/s: the picture's for mp4/webm (instead of quality), the sound's for m4a (default 256)."},
+        "targetMegabytes": {"type": "number", "exclusiveMinimum": 0, "description": "mp4/webm: stay under this file size (MB); the picture's data rate is set from the length."},
+        "at": {"type": "number", "minimum": 0, "description": "png/jpeg: the composition time of the still. Default the playhead."},
+        "background": {"type": "boolean", "default": false},
+        "wait": {"type": "boolean", "default": true}
+      }
+    },
+    "get_project_state": {
+      "properties": {
+        "layerIds": {"type": "array", "items": {"type": "string", "minLength": 1}, "maxItems": 200, "description": "Batch read multiple layers by id in one call."}
+      }
+    },
+    "set_panel_layout": {
+      "note": "extensions makes the workspace a studio: those installed extensions turn on while it is active and, if they were off, turn off when another workspace is chosen. Only when the person asks for it.",
+      "properties": {
+        "extensions": {"type": "array", "maxItems": 16, "uniqueItems": true, "items": {"type": "string", "minLength": 1, "maxLength": 128}}
+      }
+    },
+    "computer_use_panel": {
+      "descriptionSuffix": "\n\npanelId \"toolbar\" clicks the window's native top-bar buttons (toolbar items, segmented toggles): action \"click\", one point in window points as capture_panel(\"toolbar\") shows them.",
+      "properties": {"action": {"type": "string", "enum": ["click", "doubleClick", "drag", "scroll", "type", "press"]}}
+    },
+    "render_frames": {
+      "properties": {
+        "width": {"type": "integer", "minimum": 160, "maximum": 8192},
+        "measure": {"type": "object", "additionalProperties": false, "properties": {"region": {"type": "array", "minItems": 4, "maxItems": 4, "items": {"type": "number", "minimum": 0, "maximum": 1}}}, "description": "Return colour measurements of each frame (luma and RGB statistics, white-balance cast, black and white levels, saturation, a waveform and vectorscope summary) instead of the frames; region [x0, y0, x1, y1] as fractions of the frame."}
+      }
+    },
+    "apply_commands": {
+      "note": "Replies are compact by default: per-command index and ok (or error message), newIds, changedLayerIds and revision. Set verbose:true for legacy command data and full layer results. Set atomic:false to skip invalid commands and apply the successful commands together as one undo step; the default atomic:true rejects the entire batch on any error.",
+      "descriptionSuffix": " add_composition {id?, name?, width?, height?, fps?, duration?, background?} adds an empty composition (the open one's settings fill what is left out); duplicate_composition {target, id?} copies one with its layers; neither opens it; rename_composition {target, name} names one (set_composition's name is the project's); delete_composition {target, fallback?} removes one with the pre-comp layers that use it (never the last): pass its id as compositionId to edit or export it. Use add_marker only when requested or when a few sparse structural cues would help. edit_vector accepts target, action, pathId, animatorId, time (composition seconds) and patch. Vector actions are convertShape, addPath, append, prepend, editPoints, insert, delete, bend, cut, close, open, reverse, outlineStroke, key, setMorph, morphToLayer, morphToGeometry, setStyle, addAnimator, setAnimator, removeAnimator, reorderAnimator, setFollow, staggerChildren. Use zero-based contour and segment indices and stable point IDs. Use set_property or replace_keyframes for Path and animator channels.",
+      "properties": {"atomic": {"type": "boolean", "default": true}, "verbose": {"type": "boolean", "default": false}}
+    },
+    "edit_video": {
+      "note": "cut removes several ranges of one clip in a single edit and one Undo: {operation:\"cut\", layerId, ranges:[[start,end],...]} in composition seconds (the times media_waveform compositionSilences and transcribe_media with layerId return). Ranges closer than a frame merge; a range outside the clip is refused. The kept pieces close up (ripple) and every later layer moves back by the time cut before it; a clip that reached the composition's end shortens the composition. An edge inside a word moves to the word's edge, from words ([text,start,end] or [start,end]) or, when none are given, a finished transcript of the clip. Every cut is recorded (kind, reason, words, check) on the piece beside its join; restore_cut {cutId} puts one back as its own Undo. record_cut {layerId, notes:[{kind, reason}]} records a cut made by hand (split, trim) at the join where layerId begins. hold {layerId, items} keeps cuts that were held (not cut) in the project; settle_held {heldIds} takes them out. assign_speaker {assetId, assign:{start, end, speaker}} corrects who says a stretch of the media's words.",
+      "properties": {
+        "operation": {"type": "string", "enum": ["insert", "split", "trim", "move", "speed", "remove", "separate_audio", "audio", "slip", "cut", "restore_cut", "keep_cuts", "record_cut", "hold", "settle_held", "assign_speaker"]},
+        "ranges": {"type": "array", "minItems": 1, "maxItems": 2000, "items": {"type": "array", "minItems": 2, "maxItems": 3}, "description": "cut: [start, end] composition-second ranges to remove from the clip."},
+        "words": {"type": "array", "maxItems": 20000, "items": {"type": "array", "minItems": 2, "maxItems": 3}, "description": "cut: word spans ([text, start, end] or [start, end], composition seconds) no cut edge may fall inside."},
+        "notes": {"type": "array", "maxItems": 2000, "items": {"type": "object", "properties": {"kind": {"type": "string", "enum": ["pause", "filler", "retake", "aside", "other"]}, "reason": {"type": "string", "maxLength": 300}, "words": {"type": "string", "maxLength": 2000}, "check": {"type": "string", "enum": ["unsure", "creative"]}}}, "description": "cut: one note per range, in order: its kind, a one-line reason, the words it removes, and check (\"unsure\" or \"creative\") when a person should look. Recorded on the cut for review, Keep and Restore."},
+        "cutId": {"type": "string", "description": "restore_cut: the cut to put back (one Undo), from get_timeline {cuts:true}."},
+        "cutIds": {"type": "array", "maxItems": 2000, "items": {"type": "string"}, "description": "keep_cuts: the cuts a person reviewed and kept."},
+        "items": {"type": "array", "minItems": 1, "maxItems": 500, "items": {"type": "object"}, "description": "hold: cuts held for review (kind, reason, text, words, source [start, end] media seconds, why, options), kept on the clip layerId until settled; get_timeline {cuts:true} lists them as held."},
+        "heldIds": {"type": "array", "minItems": 1, "maxItems": 500, "items": {"type": "string"}, "description": "settle_held: the held cuts settled or dismissed."},
+        "assign": {"type": "object", "properties": {"start": {"type": "number"}, "end": {"type": "number"}, "speaker": {"type": "integer", "minimum": 0, "maximum": 7}, "text": {"type": "string", "maxLength": 2000}}, "required": ["start", "end", "speaker"], "description": "assign_speaker {assetId, assign}: the words of assetId whose middle falls in [start, end] (media seconds) are said by speaker; kept with the media and applied to its dialogue read."}
+      }
+    },
+    "probe_media": {
+      "properties": {
+        "path": {"type": "string", "minLength": 1, "description": "An absolute path to a media file to read instead of assetId/layerId (an export or any file; not imported)."}
+      }
+    },
+    "sample_media_frames": {
+      "properties": {
+        "compare": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number"}}, "description": "Pairs [from, to] of source seconds: returns how much the picture changes between them (change 0–1) instead of images."},
+        "faces": {"type": "boolean", "description": "With compare: also each side's faces and how far the picture slid (shift)."},
+        "insets": {"type": "boolean", "description": "Return where a picture-in-picture inset (a call's face, a webcam) sits across the sampled frames, as fractions of the frame, instead of the frames."},
+        "layout": {"type": "boolean", "description": "Return what each sampled frame holds instead of the frames: its faces and the lines of text drawn into the picture (subtitles, banners, tags), and the graphics that stay put across the frames, as fractions of the frame."},
+        "luma": {"type": "array", "maxItems": 16, "items": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4}, "description": "Regions [x0, y0, x1, y1] (fractions of the source frame): return how light, dark and busy the picture is under each, per sampled frame, instead of the frames."},
+        "structure": {"type": "boolean", "description": "Return the source's shots and transitions (hard cuts, dissolves, fades to and from black) over start–end (source seconds, default the whole file), each shot with its faces and text, instead of frames. pm.media.structure reads programme sections from it."},
+        "path": {"type": "string", "minLength": 1, "description": "An absolute path to a media file to read instead of assetId/layerId (an export or any file; not imported)."},
+        "measure": {"type": "object", "additionalProperties": false, "properties": {"region": {"type": "array", "minItems": 4, "maxItems": 4, "items": {"type": "number", "minimum": 0, "maximum": 1}}}, "description": "Return colour measurements of each decoded frame instead of the frames; region [x0, y0, x1, y1] as fractions of the frame."}
+      }
+    },
+    "media_contact_sheet": {
+      "properties": {
+        "path": {"type": "string", "minLength": 1, "description": "An absolute path to a media file to read instead of assetId/layerId (an export or any file; not imported)."}
+      }
+    },
+    "media_waveform": {
+      "note": "Pass target:\"composition\" to measure the composition's rendered audio mix (integrated LUFS, true peak dBTP, loudness range LU, sample peak and clipping).",
+      "properties": {
+        "path": {"type": "string", "minLength": 1, "description": "An absolute path to a media file to read instead of assetId/layerId (an export or any file; not imported)."},
+        "spans": {"type": "array", "maxItems": 4000, "items": {"type": "array", "minItems": 2, "maxItems": 3, "items": {"type": ["number", "string"]}}, "description": "Loudness of each [start, end, group?] span from the same read (composition or source seconds as the target reads them): integrated, short-term and momentary maxima, true peak; spans sharing a group are also measured together."},
+        "beats": {"type": ["boolean", "object"], "properties": {"tempo": {"type": "number", "minimum": 30, "maximum": 300}}, "additionalProperties": false, "description": "Read the music instead: tempo (with confidence and half/double-time alternatives), beat and downbeat times, meter, and onsets with their strength, over the window. tempo: beats per minute to prefer when the pulse is ambiguous."},
+        "align": {"type": "object", "additionalProperties": false, "properties": {"assetId": {"type": "string", "minLength": 1}, "layerId": {"type": "string", "minLength": 1}, "path": {"type": "string", "minLength": 1}, "search": {"type": "number", "exclusiveMinimum": 0}}, "description": "Line up a second recording of the same sound (another camera, a separate recorder) with this one: returns the offset (b's time of a sound minus this one's), confidence, drift, and for clips how far to move the second. search: the largest offset tried, seconds."},
+        "target": {"type": "string", "enum": ["composition"]},
+        "levels": {"type": "boolean", "description": "Also return the window's peak level per 10 ms in dBFS (levels {start, rate, db}); at most 600 s per call."}
+      }
+    },
+    "transcribe_media": {
+      "note": "query returns only the segments whose text contains it (case-insensitive), with context segments around each (default 1). output:true writes the whole transcript with word times to a JSON file in the session workspace and returns its path and counts instead of the text. perceive:\"dialogue\" (assetId or layerId) returns what the recording holds around its words instead: each gap of 0.4 s or more (quiet, or sound at speaking level no word explains), stretches read again for words the transcript missed, fillers by word and by sound, restarts and retakes with each delivery's level, and retake cues. perceive:\"joins\" measures every join of the composition as heard: the pause, an edge in a sounding word, the voice's entry after the cut and words played on both sides.",
+      "properties": {
+        "query": {"type": "string", "minLength": 1, "maxLength": 200},
+        "context": {"type": "integer", "minimum": 0, "maximum": 5},
+        "output": {"type": "boolean"},
+        "perceive": {"type": "string", "enum": ["dialogue", "joins", "locate"]},
+        "word": {"type": "integer", "minimum": 0, "description": "With perceive:\"locate\": the index of a word in the media's dialogue read (pm.media.dialogue): where it sounds (onset and offset by level), with confidence and the boundary to each neighbour."},
+        "listen": {"type": "boolean", "description": "With perceive:\"joins\": also hear each join again (the mix around it transcribed on this Mac and forced through the word aligner) and give it a verdict."},
+        "at": {"type": "array", "items": {"type": "number"}, "maxItems": 200, "description": "With perceive:\"joins\": only the joins at these composition times (within 0.02 s)."}
+      }
+    },
+    "generate_captions": {
+      "properties": {
+        "maxWords": {"type": "integer", "minimum": 1, "maximum": 12, "description": "Most words a cue shows. Default: 3 for the pop style, else as many as fit two lines."},
+        "fromEdit": {"type": "boolean", "description": "Caption the edit as it plays: every piece's kept words from its media's dialogue read, in composition time, without transcribing (layerIds not needed). Cuts made since need no remapping."},
+        "into": {"type": "string", "minLength": 1, "description": "With fromEdit: the captions layer whose cues are made again from the edit (its style and placement kept) instead of adding a layer."},
+        "replace": {"type": "object", "additionalProperties": {"type": "string", "maxLength": 80}, "description": "Misheard words or phrases (matched case- and punctuation-insensitively) and what was said, e.g. {\"power move\":\"Powermove\"}. A phrase becomes one word spanning the words it replaced."}
+      }
+    },
+    "export_captions": {
+      "properties": {
+        "sentences": {"type": "boolean", "description": "Return the spoken sentences the cues hold (to translate), not a file."},
+        "translate": {"type": "array", "maxItems": 5000, "items": {"type": "string", "maxLength": 2000}, "description": "One translated line per sentence (from sentences: true), in order: returns cues timed to the speech each translates, cut to rules."},
+        "rules": {"type": "object", "additionalProperties": false, "properties": {"maxCharsPerLine": {"type": "integer", "minimum": 8, "maximum": 200}, "maxLines": {"type": "integer", "minimum": 1, "maximum": 4}, "minDuration": {"type": "number", "minimum": 0}, "maxDuration": {"type": "number", "minimum": 0.5}, "maxCps": {"type": "number", "minimum": 5}, "dropFillers": {"type": "boolean"}, "gap": {"type": "number", "minimum": 0}}, "description": "Re-cut the cues by phrase from their words to these deliverable rules before writing them."},
+        "path": {"type": "string", "minLength": 1, "description": "Write the file into the export folder under this name."},
+        "replace": {"type": "boolean"},
+        "returnCues": {"type": "boolean", "description": "With rules: also return the re-cut cues (layer seconds, with their words)."}
+      }
+    }
+  },
+  "commandFields": {
+    "set_layer": ["time"],
+    "set_transition": ["pairedWith", "offset"],
+    "edit_vector": ["type", "target", "action", "pathId", "animatorId", "time", "patch"],
+    "edit_timing": [
+      "type",
+      "target",
+      "targets",
+      "action",
+      "edge",
+      "time",
+      "delta",
+      "speed",
+      "ripple",
+      "keepPitch",
+      "sourceIn",
+      "newId",
+      "start",
+      "end",
+      "close",
+      "track",
+      "lanes"
+    ],
+    "set_media_ext": ["type", "asset", "ext"],
+    "edit_mask": ["type", "target", "action", "maskId", "shape", "index", "time", "patch"],
+    "add_composition": ["type", "id", "name", "width", "height", "fps", "duration", "background"],
+    "duplicate_composition": ["type", "target", "id"],
+    "rename_composition": ["type", "target", "name"],
+    "delete_composition": ["type", "target", "fallback"]
+  }
+}

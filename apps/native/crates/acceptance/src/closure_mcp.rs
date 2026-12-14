@@ -165,7 +165,7 @@ pub fn video_refusals() -> Check {
     for args in [
         json!({"operation":"slip","layerId":"clip","sourceIn":8}),
         json!({"operation":"split","layerId":"clip","at":2}),
-        json!({"operation":"trim","layerId":"clip","start":0,"end":5}),
+        json!({"operation":"trim","layerId":"clip","start":4,"end":4}),
         json!({"operation":"move","layerId":"missing","from":5}),
         json!({"operation":"insert","assetId":"missing","from":0,"duration":1}),
     ] {
@@ -173,6 +173,18 @@ pub fn video_refusals() -> Check {
         tool_error(&mut f.session, "edit_video", args)?;
         assert_eq!(f.document()?, before);
     }
+    // Only half a composition second is available before the clip at speed 2.
+    let trim = json!({"operation":"trim","layerId":"clip","start":0,"end":5});
+    let result = f.call("edit_video", trim.clone())?;
+    assert_eq!(result["clip"]["clamped"], true, "{result}");
+    assert!(result["clip"]["note"].as_str().unwrap().contains("asked"));
+    let after = f.document()?;
+    let changed = layer(&after, "clip");
+    assert_eq!(changed["from"], 1.5);
+    assert_eq!(changed["dur"], 3.5);
+    assert_eq!(scalar(&changed["d"]["trim"]), 0.);
+    tool_error(&mut f.session, "edit_video", trim)?;
+    assert_eq!(f.document()?, after);
     f.edit(json!([{"type":"set_layer","target":"clip","patch":{"locked":true}}]))?;
     let before = f.document()?;
     tool_error(

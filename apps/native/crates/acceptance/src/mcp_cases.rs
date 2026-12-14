@@ -4,16 +4,56 @@ use serde_json::json;
 type Check = Result<(), String>;
 pub fn union() -> Check {
     let f = Fixture::new()?;
-    let actual = f.session.tools();
-    // The pinned main catalog, then the native window tools (run_command).
-    assert_eq!(actual, json!(pm_mcp::catalog::served_tools()));
-    let names = actual
-        .as_array()
-        .unwrap()
+    let callable = pm_mcp::catalog::served_tools();
+    let names: std::collections::BTreeSet<_> = callable
         .iter()
         .map(|t| t["name"].as_str().unwrap())
-        .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(names.len(), actual.as_array().unwrap().len());
+        .collect();
+    assert_eq!(names.len(), callable.len());
+    assert_eq!(callable.len(), 76);
+    for tool in &callable {
+        assert_eq!(
+            pm_mcp::catalog::spec(tool["name"].as_str().unwrap()),
+            Some(tool)
+        );
+    }
+
+    // External clients keep the complete callable catalog. New agents discover
+    // run_script plus the tools that have no equivalent script operation.
+    let menu = f.session.tools();
+    let listed = menu.as_array().unwrap();
+    assert_eq!(listed[0], pm_mcp::script::spec());
+    let expected = [
+        "list_projects",
+        "create_project",
+        "open_project",
+        "start_session",
+        "finish_session",
+        "orchestrator_capabilities",
+        "delegate_task",
+        "task_status",
+        "task_cancel",
+        "task_send",
+        "thread_launch",
+        "thread_list",
+        "thread_read",
+        "thread_send",
+        "thread_watch",
+        "thread_unwatch",
+        "thread_cancel",
+        "publish_visual_reply",
+        "manage_project",
+        "save_project",
+        "capture_panel",
+        "render_frames",
+        "rollback_changes",
+        "export_status",
+        "render_effect_lab",
+    ];
+    assert_eq!(listed.len(), expected.len() + 1);
+    for (tool, name) in listed[1..].iter().zip(expected) {
+        assert_eq!(tool, pm_mcp::catalog::spec(name).unwrap(), "{name}");
+    }
     for subset in ["external", "inspection", "app"] {
         // The frozen external union is represented by tools itself; allowlist
         // keys present in the production catalog must reference exposed tools.

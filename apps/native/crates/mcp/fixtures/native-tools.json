@@ -149,5 +149,25 @@
         }
       }
     }
+  },
+  {
+    "name": "export_status",
+    "description": "Read a recent export started for the attached project. Returns running progress when available, cancelling until cancellation is reaped, cancelled or failed with a diagnostic, or done with the output path. Poll sparingly; status does not consume the result.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {"jobId": {"type": "string", "minLength": 1}},
+      "required": ["jobId"]
+    }
+  },
+  {
+    "name": "update_svg_from_file",
+    "description": "Refresh a linked SVG group from its original file. Matching SVG IDs keep their animation. Removed elements remain hidden.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {"layerId": {"type": "string", "minLength": 1, "description": "The linked SVG group's layer ID."}},
+      "required": ["layerId"],
+      "additionalProperties": false
+    }
   }
 ]
