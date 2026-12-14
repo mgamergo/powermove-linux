@@ -34,7 +34,7 @@
 //!   `x420` 4..1019 in the high bits), 8-bit 1..254. Alpha and RGB are full range.
 
 use crate::Error;
-use crate::dither::dither_offset;
+use crate::dither::FrameDither;
 use crate::settings::{AlphaOutput, ChromaLocation, ColorTags, InputFormat, WorkingEncoding};
 
 pub const KR: f64 = 0.2126;
@@ -328,16 +328,18 @@ pub fn rgba8_pixel(
     dither: [f64; 3],
 ) -> [u8; 4] {
     let (rgb, a) = tagged_output_rgba(w, working, alpha, tags, true);
-    let a8 = code(a * 255.0, 0.0, 255.0) as u8;
+    let a8 = (a * 255.0).round_ties_even() as u8;
     if alpha == AlphaOutput::Straight && a8 == 0 {
         return [0; 4];
     }
-    [
-        code(rgb[0] * 255.0 + dither[0], 0.0, 255.0) as u8,
-        code(rgb[1] * 255.0 + dither[1], 0.0, 255.0) as u8,
-        code(rgb[2] * 255.0 + dither[2], 0.0, 255.0) as u8,
-        a8,
-    ]
+    quantize_rgb8(rgb, a8, dither)
+}
+
+#[inline]
+fn quantize_rgb8(rgb: [f64; 3], alpha: u8, dither: [f64; 3]) -> [u8; 4] {
+    // Float-to-byte casts saturate and map NaN to zero.
+    let channel = |i: usize| (rgb[i] * 255. + dither[i]).round_ties_even() as u8;
+    [channel(0), channel(1), channel(2), alpha]
 }
 
 fn code(v: f64, lo: f64, hi: f64) -> f64 {
@@ -537,49 +539,32 @@ fn working_dimensions(frame: &WorkingFrame) -> Result<(usize, usize), Error> {
     Ok((w, h))
 }
 
-fn rgba_quant(
+fn fill_rgba8(
     frame: &WorkingFrame,
     params: &ConvertParams,
-    x: usize,
-    y: usize,
-    scale: f64,
-) -> [f64; 4] {
-    let p = pixel(frame, x, y);
-    let (c, a) = tagged_output_rgba(p, params.working, params.alpha, params.tags, true);
-    let d = |ch| {
-        if params.dither {
-            dither_offset(params.frame, x as u32, y as u32, ch)
-        } else {
-            0.0
-        }
-    };
-    [
-        code(c[0] * scale + d(0), 0.0, scale),
-        code(c[1] * scale + d(1), 0.0, scale),
-        code(c[2] * scale + d(2), 0.0, scale),
-        code(a * scale, 0.0, scale),
-    ]
-}
-
-fn fill_rgba8(frame: &WorkingFrame, params: &ConvertParams, out: &mut [u8]) {
-    let w = frame.width as usize;
-    crate::par::rows(out, w * 4, |y, row| {
-        for x in 0..w {
-            let dither = std::array::from_fn(|ch| {
-                if params.dither {
-                    dither_offset(params.frame, x as u32, y as u32, ch as u32)
-                } else {
-                    0.0
-                }
-            });
-            let q = rgba8_pixel(
-                pixel(frame, x, y),
-                params.working,
-                params.alpha,
-                params.tags,
-                dither,
-            );
-            row[x * 4..x * 4 + 4].copy_from_slice(&q);
+    tile: Option<&FrameDither>,
+    out: &mut [u8],
+) {
+    let stride = frame.width as usize * 4;
+    crate::par::rows(out, stride, |y, row| {
+        let input = &frame.rgba[y * stride..][..stride];
+        for (x, (src, dst)) in input
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(row.as_chunks_mut::<4>().0)
+            .enumerate()
+        {
+            let dither = tile.map_or([0.; 3], |tile| std::array::from_fn(|ch| tile.at(x, y, ch)));
+            // Standard opaque SDR already has the output encoding. Offsets
+            // below half a code let the saturating cast do the delivery clip.
+            *dst = if params.working == WorkingEncoding::Standard
+                && (params.alpha == AlphaOutput::None || src[3] >= 1.)
+            {
+                quantize_rgb8([src[0] as f64, src[1] as f64, src[2] as f64], 255, dither)
+            } else {
+                rgba8_pixel(*src, params.working, params.alpha, params.tags, dither)
+            };
         }
     });
 }
@@ -598,7 +583,8 @@ pub fn convert_rgba8_into(
         ));
     }
     out.resize(frame.rgba.len(), 0);
-    fill_rgba8(frame, params, out);
+    let tile = params.dither.then(|| FrameDither::new(params.frame));
+    fill_rgba8(frame, params, tile.as_ref(), out);
     Ok(())
 }
 
@@ -653,9 +639,7 @@ pub fn convert_tagged(
             "subsampled encoder input needs even dimensions".into(),
         ));
     }
-    let dither = params
-        .dither
-        .then(|| crate::dither::FrameDither::new(params.frame));
+    let dither = params.dither.then(|| FrameDither::new(params.frame));
     let d = |x: usize, y: usize, ch: u32| -> f64 {
         dither
             .as_ref()
@@ -881,29 +865,23 @@ pub fn convert_tagged(
             let (luma, cbcr, _) = planes_420(w, h, false, &fill, across, down, luma10, chroma10);
             vec![u16_plane(luma, w, h), u16_plane(cbcr, w, h / 2)]
         }
-        InputFormat::Rgba8 | InputFormat::Rgba16 => {
-            // Full-range RGB in the output encoding, straight alpha (PNG), never
-            // dithered alpha. Opaque outputs are over black with alpha at full.
-            let (scale, wide) = match format {
-                InputFormat::Rgba8 => (255.0, false),
-                _ => (65535.0, true),
-            };
-            if wide {
-                let mut out = vec![0u16; w * h * 4];
-                crate::par::rows(&mut out, w * 4, |y, row| {
-                    for x in 0..w {
-                        let q = rgba_quant(frame, params, x, y, scale);
-                        for k in 0..4 {
-                            row[x * 4 + k] = q[k] as u16;
-                        }
+        InputFormat::Rgba8 => {
+            let mut out = vec![0; frame.rgba.len()];
+            fill_rgba8(frame, params, dither.as_ref(), &mut out);
+            vec![u8_plane(out, w * 4, h)]
+        }
+        InputFormat::Rgba16 => {
+            let mut out = vec![0; frame.rgba.len()];
+            crate::par::rows(&mut out, w * 4, |y, row| {
+                for (x, dst) in row.chunks_exact_mut(4).enumerate() {
+                    let (rgb, alpha) = delivered(x, y);
+                    for ch in 0..3 {
+                        dst[ch] = code(rgb[ch] * 65535. + d(x, y, ch as u32), 0., 65535.) as u16;
                     }
-                });
-                vec![u16_plane(out, w * 4, h)]
-            } else {
-                let mut out = Vec::new();
-                convert_rgba8_into(frame, params, &mut out)?;
-                vec![u8_plane(out, w * 4, h)]
-            }
+                    dst[3] = code(alpha * 65535., 0., 65535.) as u16;
+                }
+            });
+            vec![u16_plane(out, w * 4, h)]
         }
     };
     Ok(EncoderInput {
@@ -1245,6 +1223,26 @@ mod tests {
                     };
                     let expected = convert(&frame, InputFormat::Rgba8, &params).unwrap();
                     convert_rgba8_into(&frame, &params, &mut reused).unwrap();
+                    for (i, bytes) in reused.as_chunks::<4>().0.iter().enumerate() {
+                        let (x, y) = (i % 4, i / 4);
+                        let offsets = std::array::from_fn(|ch| {
+                            if dither {
+                                crate::dither::dither_offset(
+                                    params.frame,
+                                    x as u32,
+                                    y as u32,
+                                    ch as u32,
+                                )
+                            } else {
+                                0.
+                            }
+                        });
+                        assert_eq!(
+                            *bytes,
+                            rgba8_pixel(pixel(&frame, x, y), working, alpha, params.tags, offsets),
+                            "pixel {i}, {params:?}"
+                        );
+                    }
                     assert_eq!(
                         reused.as_slice(),
                         expected.planes[0].u8().unwrap(),

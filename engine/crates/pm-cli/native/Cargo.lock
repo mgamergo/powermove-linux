@@ -2436,7 +2436,6 @@ dependencies = [
  "block2",
  "image",
  "libc",
- "libm",
  "objc2",
  "objc2-av-foundation",
  "objc2-avf-audio",
