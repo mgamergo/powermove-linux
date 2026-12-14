@@ -15,7 +15,7 @@ use pm_protocol::{
     common::SessionId,
     priority::{ExportSettings, JobSpec, JobState},
 };
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering},
@@ -390,52 +390,22 @@ impl ExportChild for EngineJobs {
             _ if request.options.format == "png" => "PNG".to_owned(),
             other => format!("{other:?}"),
         };
-        // The captions the file should show, read back once it is written
-        // (w243: a reel came out bare while every check read the project).
-        // What the file should hold, read back once it is written (w257):
-        // the words the edit keeps, its joins and every cue.
-        let verify_plan = {
-            use pm_promedia::export_panel::Format;
+        // One plan covers both heard words and burned captions in the written file.
+        use pm_promedia::export_panel::Format;
+        let video = matches!(options.format, Format::Mp4 | Format::Prores | Format::Webm);
+        let burn_captions = video && options.captions_burn && plan.captions > 0;
+        let verify_plan = if video {
             let tick = pm_protocol::common::TICKS_PER_SECOND as f64;
-            let (start, end) = (settings.range.start.get() as f64 / tick, settings.range.end.get() as f64 / tick);
-            let snapshot = &published.snapshot;
-            matches!(options.format, Format::Mp4 | Format::Prores | Format::Webm)
-                .then(|| snapshot.root())
-                .flatten()
-                .and_then(|root| pm_kernel::model::comp_node(root, snapshot.open_comp().as_deref()))
-                .and_then(|comp| {
-                    serde_json::from_str::<Value>(&pm_model::json::to_canonical_string(comp)).ok()
-                })
-                .map(|comp| {
-                    crate::verified::plan(&published, self.export_profile(), &comp, start, end)
-                })
-        };
-        let burn_captions = {
-            use pm_promedia::export_panel::Format;
-            matches!(options.format, Format::Mp4 | Format::Prores | Format::Webm) && options.captions_burn && plan.captions > 0
-        };
-        let burned = {
-            use pm_promedia::export_panel::Format;
-            let video = matches!(options.format, Format::Mp4 | Format::Prores | Format::Webm);
-            let tick = pm_protocol::common::TICKS_PER_SECOND as f64;
-            let (start, end) = (
-                settings.range.start.get() as f64 / tick,
-                settings.range.end.get() as f64 / tick,
-            );
-            let rate = f64::from(settings_rate.num) / f64::from(settings_rate.den);
+            let start = settings.range.start.get() as f64 / tick;
+            let end = settings.range.end.get() as f64 / tick;
             let snapshot = &published.snapshot;
             snapshot
                 .root()
-                .filter(|_| video && options.captions_burn && plan.captions > 0)
                 .and_then(|root| pm_kernel::model::comp_node(root, snapshot.open_comp().as_deref()))
-                .and_then(|comp| {
-                    serde_json::from_str::<Value>(&pm_model::json::to_canonical_string(
-                        &comp.to_value(),
-                    ))
-                    .ok()
-                })
-                .map(|comp| crate::captions_seen::expected(&comp, start, end, rate))
-                .unwrap_or_default()
+                .and_then(|comp| pm_model::json::to_serde(comp).ok())
+                .map(|comp| crate::verified::plan(&published, self.export_profile(), &comp, start, end))
+        } else {
+            None
         };
         std::fs::create_dir_all(&request.directory)?;
         let name = request
@@ -569,19 +539,9 @@ impl ExportChild for EngineJobs {
             Ok((out.commit().map_err(failed)?, notes))
         }).and_then(|(path, mut notes)| {
             crate::export_coordinator::write_sidecars(&sidecars, replace).map_err(failed)?;
-            // The file read back: its words heard against the edit's, every
-            // cue against when its words are said and what the frames show
-            // (w257). Without a plan, the six-cue look of w243.
             let verified = verify_plan.as_ref().map(|p| crate::verified::check(&path, p, size, fps, burn_captions));
-            let captions = match &verified {
-                Some(v) if burn_captions => Some(v["captions"].clone()),
-                Some(_) => None,
-                None => crate::captions_seen::check(&path, &burned, size),
-            };
-            match &verified {
-                Some(v) => notes.extend(crate::verified::note(v)),
-                None => notes.extend(captions.as_ref().and_then(crate::captions_seen::note)),
-            }
+            let captions = verified.as_ref().filter(|_| burn_captions).map(|v| v["captions"].clone());
+            notes.extend(verified.as_ref().and_then(crate::verified::note));
             Ok(pm_mcp::services::VideoDelivered {
                 path,
                 size: Some(size),

@@ -19,7 +19,7 @@ use pm_transcribe::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool},
 };
@@ -393,38 +393,36 @@ pub fn judge_cue_timing(cues: &[Cue], heard: &[Word], fps: f64) -> Vec<Value> {
         return vec![];
     }
     let half = 0.5 / fps.max(1.);
-    // Every cue's words in order, as the meant words.
-    let mut owner: Vec<(usize, usize)> = vec![];
-    let mut meant: Vec<Meant> = vec![];
-    for (k, c) in cues.iter().enumerate() {
-        for (i, (t, at)) in c.words.iter().enumerate() {
-            owner.push((k, i));
-            meant.push(Meant { text: t.clone(), at: *at });
-        }
-    }
+    let meant: Vec<_> = cues.iter().flat_map(|cue| {
+        cue.words.iter().map(|(text, at)| Meant { text: text.clone(), at: *at })
+    }).collect();
     let (_, matched) = diff_all(&meant, heard, false);
     let mut findings = vec![];
-    // Per cue: (its word index, heard start, heard end).
-    let mut said_at: Vec<Vec<(usize, f64, f64)>> = vec![vec![]; cues.len()];
-    for (m, h) in matched.iter().enumerate() {
-        if let Some(h) = h {
-            let (k, i) = owner[m];
-            said_at[k].push((i, heard[*h].start, heard[*h].end));
-        }
-    }
+    // Each cue owns a consecutive range of script words, including misses.
+    let mut remaining = matched.as_slice();
     for (k, c) in cues.iter().enumerate() {
-        let said = &said_at[k];
-        // Too few of its words found to say when it is said.
-        if said.is_empty() || said.len() * 2 < c.words.len() {
+        let (indices, rest) = remaining.split_at(c.words.len());
+        remaining = rest;
+        let mut said = indices.iter().enumerate().filter_map(|(i, h)| {
+            let word = &heard[(*h)?];
+            Some((i, word.start, word.end))
+        });
+        let Some(first) = said.next() else { continue };
+        let mut last = first;
+        let mut count = 1;
+        for word in said {
+            count += 1;
+            last = word;
+        }
+        if count * 2 < c.words.len() {
             continue;
         }
         let tol = SYNC + (SYNC_SHARE * (c.end - c.start - 1.).max(0.)).min(SYNC_MOST - SYNC) + half;
-        let (first, last) = (said[0], said[said.len() - 1]);
         let word = |i: usize| c.words.get(i).map_or("", |w| w.0.as_str());
         // Its start against its first word said, its end against its last
         // word's end: only when those words are the ones heard.
-        let early_or_late = (first.0 == 0).then(|| c.start - first.1).filter(|d| d.abs() > tol);
-        let cut_short = (last.0 + 1 == c.words.len()).then(|| c.end - last.2).filter(|d| *d < -tol);
+        let early_or_late = (first.0 == 0).then_some(c.start - first.1).filter(|d| d.abs() > tol);
+        let cut_short = (last.0 + 1 == c.words.len()).then_some(c.end - last.2).filter(|d| *d < -tol);
         if let Some(d) = early_or_late {
             let when = if d < 0. { "before" } else { "after" };
             findings.push(json!({"kind": "caption-out-of-sync", "rank": "blocking", "time": r2(c.start),
@@ -436,7 +434,10 @@ pub fn judge_cue_timing(cues: &[Cue], heard: &[Word], fps: f64) -> Vec<Value> {
                 "expected": c.text, "offset": r2(d), "word": word(last.0), "said": r2(last.2)}));
         }
         // Still up while the next cue's words are said.
-        if let Some(next) = said_at.get(k + 1).and_then(|n| n.first()).map(|n| n.1)
+        let next = cues.get(k + 1).and_then(|cue| {
+            remaining[..cue.words.len()].iter().flatten().next().map(|&h| heard[h].start)
+        });
+        if let Some(next) = next
             && c.end > next + tol
             && c.end > last.2 + tol
         {
@@ -449,10 +450,28 @@ pub fn judge_cue_timing(cues: &[Cue], heard: &[Word], fps: f64) -> Vec<Value> {
     // A word said under a cue is captioned, whatever the cue's words (w262:
     // subtitles in another language match no heard word, and a long run
     // whose middle fell between two cues was called uncaptioned).
-    let covered = |t: f64| cues.iter().any(|c| c.start <= t && t < c.end);
-    let mut shown: Vec<bool> = heard.iter().map(|w| covered((w.start + w.end) / 2.)).collect();
+    let mut shown = vec![false; heard.len()];
     for h in matched.iter().flatten() {
         shown[*h] = true;
+    }
+    if shown.iter().all(|&word| word) {
+        return findings;
+    }
+    // At a word's midpoint the latest end of all earlier cues covers every
+    // overlap, including a long cue that outlasts several shorter ones.
+    let mut spans: Vec<_> = cues.iter().filter(|c| c.start < c.end).map(|c| (c.start, c.end)).collect();
+    spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut until = f64::NEG_INFINITY;
+    for (_, end) in &mut spans {
+        until = until.max(*end);
+        *end = until;
+    }
+    for (word, visible) in heard.iter().zip(&mut shown) {
+        if !*visible {
+            let t = (word.start + word.end) / 2.;
+            let n = spans.partition_point(|&(start, _)| start <= t);
+            *visible = n > 0 && t < spans[n - 1].1;
+        }
     }
     let mut k = 0;
     while k < heard.len() {
@@ -466,9 +485,10 @@ pub fn judge_cue_timing(cues: &[Cue], heard: &[Word], fps: f64) -> Vec<Value> {
         }
         let words: Vec<&str> = heard[k..=e].iter().map(|w| w.text.trim()).filter(|t| !pm_transcribe::perception::is_filler(t)).collect();
         if heard[e].end - heard[k].start >= UNCAPTIONED && words.len() >= 2 {
+            let text = words.join(" ");
             findings.push(json!({"kind": "caption-missing", "rank": "blocking", "time": r2(heard[k].start),
-                "message": format!("“{}” is said at {:.2}–{:.2} s in the file with no caption.", words.join(" "), r2(heard[k].start), r2(heard[e].end)),
-                "expected": words.join(" ")}));
+                "message": format!("“{}” is said at {:.2}–{:.2} s in the file with no caption.", text, r2(heard[k].start), r2(heard[e].end)),
+                "expected": text}));
         }
         k = e + 1;
     }
@@ -484,48 +504,51 @@ pub fn judge_cue_timing(cues: &[Cue], heard: &[Word], fps: f64) -> Vec<Value> {
 /// middles, so the decoder lands on the frame meant.
 fn frame_plan(cues: &[Cue], fps: f64) -> Vec<(f64, Option<usize>, Vec<String>)> {
     let fps = fps.max(1.);
-    let frame = 1. / fps;
-    let mut out: Vec<(f64, Option<usize>, Vec<String>)> = vec![];
-    let shown_at = |c: &Cue, t: f64| -> Vec<String> {
-        c.words
-            .iter()
-            .filter(|(_, at)| !c.word_by_word || *at <= t - WORD_REVEAL)
-            .flat_map(|(w, _)| crate::captions_seen::tokens(w))
-            .collect()
-    };
-    let middle_of = |k: f64| (k + 0.5) / fps;
+    fn shown(cue: &Cue, time: f64) -> impl Iterator<Item = &str> {
+        cue.words.iter()
+            .filter(move |(_, at)| !cue.word_by_word || *at <= time - WORD_REVEAL)
+            .map(|(word, _)| word.as_str())
+    }
+
+    // Two frame middles are less than half a frame apart exactly when
+    // they have the same frame index. Keep the first cue at an overlap.
+    let mut seen = HashSet::with_capacity(cues.len() * 3);
+    let mut candidates = Vec::with_capacity(cues.len() * 3);
     for (k, c) in cues.iter().enumerate() {
-        // Frames shown wholly inside the cue at full opacity: frame n shows
-        // n/fps (the cue is up for start <= t < end).
         let lo = c.opaque.0.max(c.start);
         let hi = c.opaque.1.min(c.end);
-        let (first, last) = ((lo * fps - 1e-6).ceil(), ((hi * fps) - 1e-6).ceil() - 1.);
+        let first = (lo * fps - 1e-6).ceil();
+        let last = (hi * fps - 1e-6).ceil() - 1.;
         if last < first {
             continue;
         }
-        let mut frames = vec![first, ((first + last) / 2.).floor(), last];
-        frames.dedup();
-        for n in frames {
-            let t = middle_of(n);
-            // A word animation reveals the cue a word at a time: its first
-            // frame may show too little to read; the middle and end do.
-            let words = shown_at(c, n / fps);
-            if words.iter().map(|w| w.chars().count()).sum::<usize>() < 2 || out.iter().any(|(x, _, _)| (x - t).abs() < frame / 2.) {
-                continue;
+        for n in [first, ((first + last) / 2.).floor(), last] {
+            // A word animation can show too little to read on its first frame.
+            if shown(c, n / fps).flat_map(crate::captions_seen::letters).nth(1).is_some()
+                && seen.insert(n as i64)
+            {
+                candidates.push((n, Some(k)));
             }
-            out.push((t, Some(k), words));
         }
         if let Some(next) = cues.get(k + 1)
             && next.start - c.end >= 0.3
         {
-            out.push((middle_of((((c.end + next.start) / 2.) * fps).floor()), None, vec![]));
+            let gap = (((c.end + next.start) / 2.) * fps).floor();
+            seen.insert(gap as i64);
+            candidates.push((gap, None));
         }
     }
-    if out.len() > MOST_FRAMES {
-        let n = out.len();
-        out = (0..MOST_FRAMES).map(|i| out[i * (n - 1) / (MOST_FRAMES - 1)].clone()).collect();
-    }
-    out
+
+    // Materialize OCR tokens only for the frames actually read.
+    let len = candidates.len();
+    (0..len.min(MOST_FRAMES)).map(|i| {
+        let index = if len > MOST_FRAMES { i * (len - 1) / (MOST_FRAMES - 1) } else { i };
+        let (n, cue) = candidates[index];
+        let words = cue.into_iter().flat_map(|k| shown(&cues[k], n / fps))
+            .flat_map(crate::captions_seen::tokens)
+            .collect();
+        ((n + 0.5) / fps, cue, words)
+    }).collect()
 }
 
 /// Judges one frame's text against what should show: the cue's words
@@ -535,7 +558,7 @@ fn judge_frame(cues: &[Cue], at: f64, cue: Option<usize>, want: &[String], lines
     let read: Vec<String> = lines.iter().flat_map(|(t, _)| crate::captions_seen::tokens(t)).collect();
     let time = r2(at);
     let said = lines.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join(" / ");
-    let in_cue = |k: usize, r: &str| cues[k].words.iter().any(|(w, _)| crate::captions_seen::tokens(w).iter().any(|x| crate::captions_seen::same_word(x, r)));
+    let in_cue = |k: usize, r: &str| cues[k].words.iter().any(|(w, _)| crate::captions_seen::tokens(w).any(|x| crate::captions_seen::same_word(&x, r)));
     // Words of a neighbouring cue that this frame shouldn't show.
     let neighbours: Vec<usize> = match cue {
         Some(k) => [k.checked_sub(1), Some(k + 1)].into_iter().flatten().filter(|&n| n < cues.len()).collect(),
@@ -556,7 +579,7 @@ fn judge_frame(cues: &[Cue], at: f64, cue: Option<usize>, want: &[String], lines
                 return Some(json!({"kind": "caption-missing", "rank": "blocking", "time": time, "expected": cues[k].text, "read": said,
                     "message": if said.is_empty() { format!("No caption in the file at {time:.2} s: the project shows “{}” there.", cues[k].text) } else { format!("The file at {time:.2} s reads “{said}”, not the caption “{}” the project shows there.", cues[k].text) }}));
             }
-            let cut = lines.iter().any(|(t, b)| crate::captions_seen::tokens(t).iter().any(|r| in_cue(k, r)) && (b[0] < 0.005 || b[1] < 0.005 || b[2] > 0.995 || b[3] > 0.995));
+            let cut = lines.iter().any(|(t, b)| (b[0] < 0.005 || b[1] < 0.005 || b[2] > 0.995 || b[3] > 0.995) && crate::captions_seen::tokens(t).any(|r| in_cue(k, &r)));
             if cut {
                 return Some(json!({"kind": "caption-cut-off", "rank": "blocking", "time": time, "expected": cues[k].text, "read": said,
                     "message": format!("The caption “{}” runs off the frame in the file at {time:.2} s.", cues[k].text)}));
@@ -822,6 +845,43 @@ mod tests {
         let missing: Vec<&str> = f.iter().filter(|x| x["kind"] == "caption-missing").map(|x| x["expected"].as_str().unwrap()).collect();
         assert_eq!(missing, ["and then more"], "{f:?}");
     }
+    #[test]
+    fn frame_sampling_spans_the_export_and_keeps_the_first_overlapping_cue() {
+        let cues = (0..600).map(|i| json!({
+            "start": 2 * i, "end": 2 * i + 1, "text": format!("cue {i}")
+        })).collect::<Vec<_>>();
+        let comp = json!({"layers":[
+            {"type":"captions","on":false,"d":{"cues":[{"start":0,"end":1,"text":"hidden"}]}},
+            {"type":"captions","from":1,"dur":1200,"d":{"cues":cues}}
+        ]});
+        let cues = cues_of(&comp, 0.5, 1202.);
+        assert_eq!(cues.len(), 600);
+        let frames = frame_plan(&cues, 30.);
+        assert_eq!(frames.len(), MOST_FRAMES);
+        assert_eq!(frames[0].2, ["CUE", "0"]);
+        assert_eq!(frames.last().unwrap().2, ["CUE", "599"]);
+        let overlap = frame_plan(&[cues[0].clone(), cues[0].clone()], 30.);
+        assert_eq!(overlap.len(), 3);
+        assert!(overlap.iter().all(|(at, k, _)| *k == Some(0) && (0.5..1.5).contains(at)));
+    }
+
+    #[test]
+    fn readback_accepts_one_ocr_error_and_flags_missing_or_clipped_captions() {
+        let comp = json!({"layers":[{"type":"captions","d":{"cues":[
+            {"start":0,"end":4,"text":"decisions matter"}
+        ]}}]});
+        let cues = cues_of(&comp, 0., 4.);
+        let words: Vec<_> = crate::captions_seen::tokens(&cues[0].text).collect();
+        let judge = |text: &str, bottom| judge_frame(&cues, 2., Some(0), &words,
+            &[(text.into(), [0.2, 0.55, 0.8, bottom])]);
+        assert!(judge("DECISI0NS MATTER", 0.6).is_none());
+        assert_eq!(judge("DECISIONS MATTER", 1.).unwrap()["kind"], "caption-cut-off");
+        let missing = judge("STOP WORKING", 0.6).unwrap();
+        assert_eq!(missing["kind"], "caption-missing");
+        assert_eq!(missing["rank"], "blocking");
+        assert_eq!(missing["read"], "STOP WORKING");
+    }
+
     #[test]
     fn a_frame_with_another_cues_words_is_a_ghost_or_a_stale_cue() {
         let cue = |text: &str, start: f64, end: f64| Cue { text: text.into(), start, end, words: text.split_whitespace().enumerate().map(|(i, t)| (t.to_owned(), start + 0.1 * i as f64)).collect(), opaque: (start, end), word_by_word: false };
