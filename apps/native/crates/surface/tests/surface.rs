@@ -759,3 +759,82 @@ fn a_move_changes_the_moved_node_and_a_first_commit_always_counts() {
     apply(&mut empty, json!([])).unwrap();
     assert!(!empty.last_commit_changed());
 }
+
+#[test]
+fn accepted_views_share_unchanged_nodes_and_rejected_edits_are_isolated() {
+    let mut s = surface();
+    let first = s.clone();
+    apply(&mut s, json!([{"op":"setText","id":3,"text":"Run"}])).unwrap();
+    assert_eq!(first.node(3).unwrap().text, "");
+    assert!(std::ptr::eq(first.node(2).unwrap(), s.node(2).unwrap()));
+    assert!(!std::ptr::eq(first.node(3).unwrap(), s.node(3).unwrap()));
+    let published = s.clone();
+    s.observe_input(2, "draft".into(), (1, 2), false).unwrap();
+    assert_eq!(
+        published.node(2).unwrap().input.as_ref().unwrap().observed,
+        ""
+    );
+    let edited = s.clone();
+    assert!(
+        apply(
+            &mut s,
+            json!([
+                {"op":"remove","id":3},
+                {"op":"setProps","id":2,"patch":{"value":"lost"}},
+                {"op":"insertBefore","parent":2,"id":1}
+            ])
+        )
+        .is_err()
+    );
+    assert_eq!(s.nodes(), edited.nodes());
+    assert!(!s.unchanged_since(3, first.revision()));
+}
+
+#[test]
+fn virtual_ranges_validate_the_final_patch_even_without_a_tree_change() {
+    let mut s = Surface::default();
+    apply(
+        &mut s,
+        json!([
+            {"op":"create","id":1,"type":"virtual-list"},
+            {"op":"setProps","id":1,"patch":{"count":10,"range":[3,8]}},
+            {"op":"insertBefore","id":1,"parent":0}
+        ]),
+    )
+    .unwrap();
+    let published = s.clone();
+    let rejected = apply(
+        &mut s,
+        json!([
+            {"op":"setProps","id":1,"patch":{"count":5}}
+        ]),
+    )
+    .unwrap_err();
+    assert_eq!(rejected.reason, "virtual range exceeds count");
+    assert_eq!(s.nodes(), published.nodes());
+    apply(
+        &mut s,
+        json!([
+            {"op":"setProps","id":1,"patch":{"count":5}},
+            {"op":"setProps","id":1,"patch":{"range":[3,5]}}
+        ]),
+    )
+    .unwrap();
+    assert_eq!(s.node(1).unwrap().props["count"], 5);
+}
+
+#[test]
+fn explicitly_positioned_targets_use_the_final_order_of_the_commit() {
+    let mut s = surface();
+    let before = s.revision();
+    apply(
+        &mut s,
+        json!([
+            {"op":"insertBefore","id":2,"parent":1,"before":2},
+            {"op":"insertBefore","id":3,"parent":1,"before":2}
+        ]),
+    )
+    .unwrap();
+    assert!(!s.unchanged_since(2, before));
+    assert!(!s.unchanged_since(3, before));
+}

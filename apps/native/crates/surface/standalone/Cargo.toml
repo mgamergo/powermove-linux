@@ -18,7 +18,7 @@ name = "wire"
 path = "../examples/wire.rs"
 
 [dependencies]
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 pm-design = { path = "../../design" }
 accesskit = "=0.24.1"
@@ -44,3 +44,7 @@ path = "../examples/host_wire.rs"
 [[test]]
 name = "host_data"
 path = "../tests/host_data.rs"
+
+[[example]]
+name = "updates"
+path = "../examples/updates.rs"

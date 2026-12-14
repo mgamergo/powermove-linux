@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 pub type Id = u64;
 pub type Props = Map<String, Value>;
@@ -109,7 +110,25 @@ impl Node {
             input,
         }
     }
+    fn check_range(&self) -> Result<(), &'static str> {
+        if self.r#type == "virtual-list"
+            && let Some((_, end)) = self.props.get("range").and_then(crate::schema::range)
+            && let Some(count) = self.props.get("count").and_then(Value::as_u64)
+            && end > count
+        {
+            return Err("virtual range exceeds count");
+        }
+        Ok(())
+    }
 }
+
+#[derive(Default)]
+struct Edits {
+    touched: BTreeSet<Id>,
+    moved: BTreeSet<Id>,
+    structure: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Diagnostic {
     pub id: Id,
@@ -147,31 +166,35 @@ impl Default for Limits {
 #[derive(Clone, Debug)]
 pub struct Surface {
     revision: u64,
-    nodes: BTreeMap<Id, Node>,
+    // A publication shares the two indexes. A staged edit copies the indexes
+    // on first write, and only detaches the nodes it actually mutates.
+    nodes: Arc<BTreeMap<Id, Arc<Node>>>,
+    depth: usize,
     // Acknowledged IDs are never recycled: queued events cannot alias a new element (N7).
     high_id: Id,
     /// The revision that last changed each node's props, text, listeners,
     /// children or place. An event planned earlier may still land on an
     /// element whose subtree has not changed since.
-    changed: BTreeMap<Id, u64>,
+    changed: Arc<BTreeMap<Id, u64>>,
     /// Whether the last commit changed any node: a commit can set what is
     /// already there (a re-render that came out the same).
     last_changed: bool,
     pub limits: Limits,
     pub allow_webview: bool,
-    styles: crate::style::StyleSheet,
+    styles: Arc<crate::style::StyleSheet>,
 }
 impl Default for Surface {
     fn default() -> Self {
         Self {
             revision: 0,
-            nodes: BTreeMap::from([(0, Node::new(0, "root".into()))]),
+            nodes: Arc::new(BTreeMap::from([(0, Arc::new(Node::new(0, "root".into())))])),
+            depth: 0,
             high_id: 0,
-            changed: BTreeMap::new(),
+            changed: Arc::default(),
             last_changed: false,
             limits: Limits::default(),
             allow_webview: false,
-            styles: crate::style::StyleSheet::default(),
+            styles: Arc::default(),
         }
     }
 }
@@ -183,11 +206,11 @@ impl Surface {
     pub fn last_commit_changed(&self) -> bool {
         self.last_changed
     }
-    pub fn nodes(&self) -> &BTreeMap<Id, Node> {
+    pub fn nodes(&self) -> &BTreeMap<Id, Arc<Node>> {
         &self.nodes
     }
     pub fn node(&self, id: Id) -> Option<&Node> {
-        self.nodes.get(&id)
+        self.nodes.get(&id).map(Arc::as_ref)
     }
     pub fn apply_json(&mut self, wire: &str) -> Result<Vec<Diagnostic>, Rejected> {
         if wire.len() > self.limits.bytes {
@@ -214,84 +237,54 @@ impl Surface {
             .revision
             .checked_add(1)
             .ok_or_else(|| reject(None, "revision exhausted"))?;
-        let mut touched_ids = BTreeSet::new();
-        let mut moved_ids = BTreeSet::new();
+        let mut edits = Edits::default();
         for (index, op) in commit.ops.into_iter().enumerate() {
-            next.record_touched(&op, &mut touched_ids, &mut moved_ids);
-            next.apply_op(op, &mut diagnostics)
+            next.apply_op(op, &mut diagnostics, &mut edits)
                 .map_err(|reason| reject(Some(index), &reason))?;
         }
-        // Only what the commit really changed compared to `self`: an event
-        // planned on the last revision still lands on a node a commit set to
-        // what it was, and we compare each unique touched node once instead of
-        // cloning nodes on every op.
+        if edits.structure {
+            next.depth = next.validate().map_err(|reason| reject(None, &reason))?;
+        } else if next.depth > next.limits.depth {
+            // A host may tighten its limit between commits.
+            return Err(reject(None, "depth limit"));
+        }
+
+        // Compare each touched node once, after the entire transaction. A
+        // round trip to the old value must not invalidate an in-flight event.
         let mut changed = false;
-        for id in touched_ids {
-            if next.nodes.get(&id) != self.nodes.get(&id) {
-                next.changed.insert(id, revision);
-                changed = true;
+        for id in edits.touched {
+            let old = self.node(id);
+            let new = next.nodes.get(&id).map(Arc::as_ref);
+            if !edits.structure
+                && let Some(node) = new
+            {
+                node.check_range().map_err(|reason| reject(None, reason))?;
+            }
+            if old == new {
+                continue;
+            }
+            changed = true;
+            let Some(node) = new else { continue };
+            let revisions = Arc::make_mut(&mut next.changed);
+            revisions.insert(id, revision);
+            // An explicit move within a parent can change the target's place
+            // without changing its own fields. Compare sibling lists once per
+            // parent rather than finding every moved ID in both lists.
+            if !edits.moved.is_empty()
+                && let Some(old) = old
+            {
+                for (index, child) in node.children.iter().enumerate() {
+                    if old.children.get(index) != Some(child) && edits.moved.contains(child) {
+                        revisions.insert(*child, revision);
+                    }
+                }
             }
         }
-        // A node moved within its parent is itself unchanged; its place is not,
-        // and an event planned where it was must not land.
-        for id in moved_ids {
-            if next.place(id) != self.place(id) {
-                next.changed.insert(id, revision);
-                changed = true;
-            }
-        }
-        // A surface's first commit always counts, empty or not: it replaces
-        // whatever an earlier realm left on screen.
+        // An empty first commit replaces whatever an earlier realm displayed.
         next.last_changed = changed || self.revision == 0;
-        next.validate().map_err(|reason| reject(None, &reason))?;
-        let nodes = &next.nodes;
-        next.changed.retain(|id, _| nodes.contains_key(id));
         next.revision = revision;
         *self = next;
         Ok(diagnostics)
-    }
-    /// Records nodes whose own state an op may change: the node, and any parent
-    /// whose children it adds to or takes from.
-    fn record_touched(
-        &self,
-        op: &Op,
-        touched: &mut BTreeSet<Id>,
-        moved: &mut BTreeSet<Id>,
-    ) {
-        let parent = |id: &Id| self.nodes.get(id).and_then(|n| n.parent);
-        match op {
-            Op::Create { id, .. }
-            | Op::SetProps { id, .. }
-            | Op::SetText { id, .. }
-            | Op::SetListeners { id, .. } => {
-                touched.insert(*id);
-            }
-            Op::InsertBefore { parent: to, id, .. } => {
-                touched.insert(*id);
-                touched.insert(*to);
-                if let Some(prev) = parent(id) {
-                    touched.insert(prev);
-                }
-                moved.insert(*id);
-            }
-            Op::Remove { id } => {
-                touched.insert(*id);
-                if let Some(prev) = parent(id) {
-                    touched.insert(prev);
-                }
-            }
-        }
-    }
-    /// Where a node stands: its parent and its index there.
-    fn place(&self, id: Id) -> Option<(Id, usize)> {
-        let parent = self.nodes.get(&id)?.parent?;
-        let index = self
-            .nodes
-            .get(&parent)?
-            .children
-            .iter()
-            .position(|c| *c == id)?;
-        Some((parent, index))
     }
     /// True when `id` exists and nothing in its subtree changed after `revision`.
     pub fn unchanged_since(&self, id: Id, revision: u64) -> bool {
@@ -307,7 +300,12 @@ impl Surface {
         }
         true
     }
-    fn apply_op(&mut self, op: Op, diagnostics: &mut Vec<Diagnostic>) -> Result<(), String> {
+    fn apply_op(
+        &mut self,
+        op: Op,
+        diagnostics: &mut Vec<Diagnostic>,
+        edits: &mut Edits,
+    ) -> Result<(), String> {
         match op {
             Op::Create { id, r#type } => {
                 if id <= self.high_id || id > MAX_ID {
@@ -322,22 +320,28 @@ impl Surface {
                 if self.nodes.len() >= self.limits.nodes {
                     return Err("node limit".into());
                 }
+                edits.structure = true;
+                edits.touched.insert(id);
                 self.high_id = id;
-                self.nodes.insert(id, Node::new(id, r#type));
+                Arc::make_mut(&mut self.nodes).insert(id, Arc::new(Node::new(id, r#type)));
             }
             Op::InsertBefore { parent, id, before } => {
                 if id == 0 || id == parent {
                     return Err("invalid root/self insertion".into());
                 }
-                self.require(id)?;
-                self.require(parent)?;
+                // Even a self-anchor can finish at a new index if a later
+                // operation in this commit moves a sibling across it.
+                let previous = self.require(id)?.parent;
+                if previous.is_some() {
+                    edits.moved.insert(id);
+                }
                 if matches!(
-                    self.nodes[&parent].r#type.as_str(),
+                    self.require(parent)?.r#type.as_str(),
                     "input" | "textarea" | "img" | "path" | "canvas" | "frame" | "webview"
                 ) {
                     return Err("leaf cannot contain children".into());
                 }
-                if before == Some(id) && self.nodes[&id].parent == Some(parent) {
+                if before == Some(id) && previous == Some(parent) {
                     return Ok(());
                 }
                 if let Some(before) = before
@@ -352,37 +356,47 @@ impl Surface {
                     }
                     ancestor = self.nodes[&a].parent;
                 }
-                self.detach(id);
-                let children = &mut self.nodes.get_mut(&parent).unwrap().children;
+                self.detach(id, edits)?;
+                edits.touched.insert(parent);
+                let children = &mut self.node_mut(parent)?.children;
                 let at = before.map_or(children.len(), |b| {
                     children.iter().position(|c| *c == b).unwrap()
                 });
                 children.insert(at, id);
-                self.nodes.get_mut(&id).unwrap().parent = Some(parent);
+                self.node_mut(id)?.parent = Some(parent);
             }
             Op::Remove { id } => {
                 if id == 0 {
                     return Err("cannot remove root".into());
                 }
-                self.require(id)?;
-                self.detach(id);
+                self.detach(id, edits)?;
                 let mut pending = vec![id];
+                let nodes = Arc::make_mut(&mut self.nodes);
+                let changed = Arc::make_mut(&mut self.changed);
                 while let Some(id) = pending.pop() {
-                    pending.extend(self.nodes.remove(&id).unwrap().children);
+                    let removed = nodes.remove(&id).unwrap();
+                    changed.remove(&id);
+                    pending.extend(&removed.children);
                 }
             }
             Op::SetText { id, text } => {
-                let node = self.node_mut(id)?;
+                let node = self.require(id)?;
                 if !node.children.is_empty() {
                     return Err("setText cannot erase children; remove explicitly".into());
                 }
-                node.text = text;
+                if node.text != text {
+                    edits.touched.insert(id);
+                    self.node_mut(id)?.text = text;
+                }
             }
             Op::SetListeners { id, flags } => {
                 if flags.keys().any(|k| k.is_empty() || k.len() > 64) {
                     return Err("invalid event name".into());
                 }
-                self.node_mut(id)?.listeners = flags;
+                if self.require(id)?.listeners != flags {
+                    edits.touched.insert(id);
+                    self.node_mut(id)?.listeners = flags;
+                }
             }
             Op::SetProps { id, patch } => {
                 if let Some(rules) = patch.get("styleRules") {
@@ -395,8 +409,19 @@ impl Surface {
                         serde_json::from_value(rules.clone())
                             .map_err(|e| format!("invalid styleRules: {e}"))?
                     };
-                    self.styles.replace(rules)?;
+                    let mut sheet = crate::style::StyleSheet::default();
+                    sheet.replace(rules)?;
+                    self.styles = Arc::new(sheet);
                 }
+                // Only a value write can reset native input state. Unknown
+                // props must still report diagnostics even if repeated.
+                let old = self.require(id)?;
+                if patch.iter().all(|(key, value)| {
+                    key != "value" && old.props.get(key) == Some(value) && known_prop(key)
+                }) {
+                    return Ok(());
+                }
+                edits.touched.insert(id);
                 let node = self.node_mut(id)?;
                 for (key, value) in patch {
                     if !known_prop(&key) {
@@ -451,29 +476,32 @@ impl Surface {
         Ok(())
     }
     fn require(&self, id: Id) -> Result<&Node, String> {
-        self.nodes
-            .get(&id)
-            .ok_or_else(|| format!("missing element {id}"))
+        self.node(id).ok_or_else(|| format!("missing element {id}"))
     }
     fn node_mut(&mut self, id: Id) -> Result<&mut Node, String> {
-        self.nodes
+        Arc::make_mut(&mut self.nodes)
             .get_mut(&id)
+            .map(Arc::make_mut)
             .ok_or_else(|| format!("missing element {id}"))
     }
-    fn detach(&mut self, id: Id) {
-        if let Some(parent) = self.nodes[&id].parent {
-            self.nodes
-                .get_mut(&parent)
-                .unwrap()
-                .children
-                .retain(|c| *c != id);
+    fn detach(&mut self, id: Id, edits: &mut Edits) -> Result<(), String> {
+        edits.structure = true;
+        edits.touched.insert(id);
+        if let Some(parent) = self.require(id)?.parent {
+            edits.touched.insert(parent);
+            let children = &mut self.node_mut(parent)?.children;
+            let index = children.iter().position(|&child| child == id).unwrap();
+            children.remove(index);
+            self.node_mut(id)?.parent = None;
         }
-        self.nodes.get_mut(&id).unwrap().parent = None;
+        Ok(())
     }
-    fn validate(&self) -> Result<(), String> {
+    fn validate(&self) -> Result<usize, String> {
+        let mut max_depth = 0;
         let mut seen = BTreeSet::new();
         let mut stack = vec![(0, 0)];
         while let Some((id, depth)) = stack.pop() {
+            max_depth = max_depth.max(depth);
             if depth > self.limits.depth {
                 return Err("depth limit".into());
             }
@@ -488,18 +516,12 @@ impl Surface {
             }
         }
         for node in self.nodes.values() {
-            if node.r#type == "virtual-list"
-                && let Some((_, end)) = node.props.get("range").and_then(crate::schema::range)
-                && let Some(count) = node.props.get("count").and_then(Value::as_u64)
-                && end > count
-            {
-                return Err("virtual range exceeds count".into());
-            }
+            node.check_range()?;
         }
         if seen.len() != self.nodes.len() {
             return Err("unattached element".into());
         }
-        Ok(())
+        Ok(max_depth)
     }
     pub fn computed_style(&self, id: Id) -> Option<Props> {
         self.node(id).map(|node| self.styles.resolve(node))
