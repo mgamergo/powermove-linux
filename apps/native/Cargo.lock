@@ -7136,6 +7136,7 @@ version = "0.1.0"
 dependencies = [
  "pm-time",
  "ryu-js",
+ "serde_json",
  "sha2",
 ]
 

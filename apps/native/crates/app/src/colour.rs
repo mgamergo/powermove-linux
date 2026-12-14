@@ -539,7 +539,7 @@ impl Controller {
                     .as_ref()
                     .and_then(|p| p.snapshot.root())
                     .and_then(|root| root.get("colorDepth"))
-                    .is_some_and(|d| d.to_value().as_f64() == Some(8.));
+                    .is_some_and(|d| d.as_f64() == Some(8.));
                 let options = more_menu(rec2020, extended, output, depth8);
                 crate::v4_native::menu(window, &options, cx, move |chosen, cx| {
                     let (rec2020, extended, output) = match chosen {

@@ -162,7 +162,7 @@ impl Controller {
         let p = self.published.as_ref()?;
         let root = p.snapshot.root()?;
         let comp = pm_kernel::model::comp_node(root, p.snapshot.open_comp().as_deref())?;
-        let number = |n: Option<&pm_model::Node>| n.and_then(|n| n.to_value().as_f64());
+        let number = |n: Option<&pm_model::Node>| n.and_then(pm_model::Node::as_f64);
         let duration = number(comp.get("dur")).unwrap_or(0.);
         if let Some(id) = &self.selected
             && let Some(layer) = pm_kernel::model::layers_of(comp)

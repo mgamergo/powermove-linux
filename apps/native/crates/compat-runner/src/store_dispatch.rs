@@ -193,7 +193,7 @@ impl StoreDispatch for KernelStoreDispatch {
                             token,
                             owner: self.owner,
                             id,
-                            definition: pm_model::json::parse(&definition.to_string())
+                            definition: pm_model::json::from_serde(&definition)
                                 .map_err(|_| Error::Invalid("Store definition"))?,
                         },
                     }],

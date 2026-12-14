@@ -324,7 +324,7 @@ impl Doc {
     }
     /// One layer of the open composition as JSON.
     fn layer(&self, id: &str) -> Option<Value> {
-        self.layer_node(id).map(|l| json_value(&l.to_value()))
+        self.layer_node(id).map(json_value)
     }
     fn layer_ids(&self) -> std::collections::HashSet<&str> {
         self.layers().filter_map(|l| text_of(l.get("id"))).collect()
@@ -332,12 +332,12 @@ impl Doc {
     fn comp_field(&self, key: &str) -> Value {
         self.comp()
             .and_then(|c| c.get(key))
-            .map_or(Value::Null, |v| json_value(&v.to_value()))
+            .map_or(Value::Null, json_value)
     }
     fn root_field(&self, key: &str) -> Value {
         self.root()
             .and_then(|r| r.get(key))
-            .map_or(Value::Null, |v| json_value(&v.to_value()))
+            .map_or(Value::Null, json_value)
     }
 }
 fn text_of(node: Option<&pm_model::Node>) -> Option<&str> {
@@ -2358,7 +2358,7 @@ fn tracks(project: &Doc, only: Option<&HashSet<String>>) -> Result<Vec<(String, 
                     ) else {
                         continue;
                     };
-                    json_value(&prop.to_value())
+                    json_value(prop)
                 };
                 out.push((
                     node.get("id")

@@ -211,7 +211,8 @@ pub fn interpret(args: &[Value], published: &Published) -> Result<Plan, String> 
         .ok_or_else(|| format!("No asset {asset}."))?;
     let kind = record
         .get("kind")
-        .and_then(|k| k.to_value().as_str().map(str::to_owned));
+        .and_then(pm_model::Node::as_str)
+        .map(str::to_owned);
     if !matches!(kind.as_deref(), Some("video" | "image")) {
         return Err(format!("{asset} is not a video or image to interpret."));
     }
@@ -221,7 +222,7 @@ pub fn interpret(args: &[Value], published: &Published) -> Result<Plan, String> 
     } else {
         let stored = record
             .get("interpret")
-            .map(|i| pm_model::json::to_canonical_string(&i.to_value()))
+            .map(pm_model::json::to_canonical_string)
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_default();

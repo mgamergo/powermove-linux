@@ -88,7 +88,7 @@ fn kernel_value(value: &pm_model::Value) -> Value {
     serde_json::from_str(&pm_model::json::to_canonical_string(value)).unwrap_or(Value::Null)
 }
 fn model_value(value: &Value) -> Option<pm_model::Value> {
-    pm_model::json::parse(&value.to_string()).ok()
+    pm_model::json::from_serde(value).ok()
 }
 /// Route Save Take independently of native window construction.
 pub(crate) fn dispatch(command: &str, save: impl FnOnce()) -> bool {
@@ -101,7 +101,7 @@ pub(crate) fn dispatch(command: &str, save: impl FnOnce()) -> bool {
 /// Records the project as it stands as a new take named `label`.
 pub fn save(kernel: &KernelHandle, p: &Published, label: String) -> Result<String, String> {
     let root = p.snapshot.root().ok_or("No project is open.")?;
-    let snapshot = pm_model::json::to_canonical_string(&root.to_value());
+    let snapshot = pm_model::json::to_canonical_string(root);
     let before = Records {
         revision: 0,
         entries: read(kernel)?,

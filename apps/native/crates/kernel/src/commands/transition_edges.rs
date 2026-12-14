@@ -230,8 +230,7 @@ pub fn builtin_spec(kind: &str) -> Option<TransitionSpec> {
                 .map(|p| ParamDefinition {
                     key: p.k.clone(),
                     kind: p.kind.clone().unwrap_or_else(|| "number".into()),
-                    default: pm_model::json::parse(&p.def.to_string())
-                        .expect("JSON parameter default"),
+                    default: pm_model::json::from_serde(&p.def).expect("JSON parameter default"),
                     min: p.min.as_ref().and_then(|n| n.as_f64()),
                     max: p.max.as_ref().and_then(|n| n.as_f64()),
                     reference: false,

@@ -337,9 +337,10 @@ impl McpSession {
         // is part of a transcription's answer (w262: a kept read went on
         // naming the old speakers after every correction).
         let assigned = if name == "transcribe_media" {
-            asset_node
-                .get("speakers")
-                .map_or_else(|| Value::Null.to_string(), |n| crate::json_value(&n.to_value()).to_string())
+            asset_node.get("speakers").map_or_else(
+                || Value::Null.to_string(),
+                |n| crate::json_value(n).to_string(),
+            )
         } else {
             String::new()
         };

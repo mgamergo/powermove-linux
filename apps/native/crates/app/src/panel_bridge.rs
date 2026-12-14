@@ -3162,7 +3162,7 @@ fn model_to_json(v: &pm_model::Value) -> Value {
 }
 
 fn json_to_model(v: &Value) -> Result<pm_model::Value> {
-    pm_model::json::parse(&v.to_string()).map_err(|e| Error::invalid(e.to_string()))
+    pm_model::json::from_serde(v).map_err(|e| Error::invalid(e.to_string()))
 }
 
 fn sync_editor_to_controller(

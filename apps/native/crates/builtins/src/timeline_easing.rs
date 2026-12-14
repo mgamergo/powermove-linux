@@ -386,8 +386,8 @@ pub(crate) fn selected_ease<'a>(
 /// Read the cubic easing curve of a single consecutive segment `(from -> to)`.
 fn segment_curve(keys: &[pm_model::Node], from: usize, to: usize) -> Option<[f64; 4]> {
     use pm_eval::temporal::{Side, make_ease, unit_handle_from_ease};
-    let a = wire(&keys.get(from)?.to_value());
-    let b = wire(&keys.get(to)?.to_value());
+    let a = wire(keys.get(from)?);
+    let b = wire(keys.get(to)?);
     let dt = b["t"].as_f64()? - a["t"].as_f64()?;
     let dv = b["v"].as_f64()? - a["v"].as_f64()?;
     let span = (dt.abs(), dv * dt.signum());
@@ -428,12 +428,9 @@ fn selected_curve(root: &pm_model::Node, ids: &[String]) -> (Option<[f64; 4]>, b
 // the selected preset when just one key is selected.
 fn key_curve(keys: &[pm_model::Node], index: usize) -> Option<[f64; 4]> {
     use pm_eval::temporal::{Side, make_ease, unit_handle_from_ease};
-    let key = wire(&keys.get(index)?.to_value());
-    let next = keys.get(index + 1).map(|n| wire(&n.to_value()));
-    let previous = index
-        .checked_sub(1)
-        .and_then(|i| keys.get(i))
-        .map(|n| wire(&n.to_value()));
+    let key = wire(keys.get(index)?);
+    let next = keys.get(index + 1).map(wire);
+    let previous = index.checked_sub(1).and_then(|i| keys.get(i)).map(wire);
     let span = |other: Option<&Value>| -> Option<(f64, f64)> {
         let Some(other) = other else {
             return Some((1., 1.));

@@ -600,11 +600,8 @@ fn bind(control: &Value) -> Bind {
 }
 
 fn json_of(node: Option<&pm_model::doc::Node>) -> Value {
-    node.map(|n| {
-        serde_json::from_str(&pm_model::json::to_canonical_string(&n.to_value()))
-            .unwrap_or_default()
-    })
-    .unwrap_or_default()
+    node.map(|n| serde_json::from_str(&pm_model::json::to_canonical_string(n)).unwrap_or_default())
+        .unwrap_or_default()
 }
 /// The open composition's node (`comps/<compId>`, else the root).
 fn root(v: &Controller) -> Option<&pm_model::doc::Node> {
@@ -788,7 +785,7 @@ fn layer_command(
     time: f64,
 ) -> Result<Option<pm_kernel::Command>, &'static str> {
     use pm_kernel::commands::{layers::LayerPatch, properties::SetProperty};
-    let model = |v: &Value| pm_model::json::parse(&v.to_string()).ok();
+    let model = |v: &Value| pm_model::json::from_serde(v).ok();
     if let Some(key) = path.strip_prefix("content.") {
         let mut patch = pm_model::Map::new();
         if let Some(v) = model(next) {
@@ -895,7 +892,7 @@ impl Controller {
             Ok(n) => n,
             Err(e) => return self.note(e.diagnostic().to_string(), cx),
         };
-        let model = |v: &Value| pm_model::json::parse(&v.to_string()).ok();
+        let model = |v: &Value| pm_model::json::from_serde(v).ok();
         let time = self.time();
         use pm_kernel::commands::comps::CompPatch;
         let command: Option<pm_kernel::Command> = match bind(&control) {

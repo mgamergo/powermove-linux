@@ -637,9 +637,10 @@ impl Controller {
             let at = pm_kernel::model::find_layer(root, &layer)?;
             let node = pm_kernel::model::layer_at(root, &at)?;
             Some((
-                node.get("type")?.to_value().as_str()?.to_owned(),
+                node.get("type")?.as_str()?.to_owned(),
                 node.get("name")
-                    .and_then(|n| n.to_value().as_str().map(str::to_owned)),
+                    .and_then(pm_model::Node::as_str)
+                    .map(str::to_owned),
             ))
         });
         if let Some((kind, name)) = &kind
@@ -847,7 +848,7 @@ impl Controller {
                 let root = published.snapshot.root()?;
                 let at = pm_kernel::model::find_layer(root, id)?;
                 let node = pm_kernel::model::layer_at(root, &at)?;
-                Some(node.get("type")?.to_value().as_str()? == "audio")
+                Some(node.get("type")?.as_str()? == "audio")
             };
             if is_audio(outgoing) == Some(false) && is_audio(incoming) == Some(false) {
                 use pm_kernel::commands::effects::{EffectCommand, add_transition};

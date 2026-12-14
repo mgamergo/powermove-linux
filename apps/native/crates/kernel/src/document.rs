@@ -949,7 +949,7 @@ impl DocumentStore {
                         } else if builtin_effects.contains(ty) {
                             let version = fx.get("version").and_then(|v| {
                                 serde_json::from_str::<serde_json::Value>(
-                                    &pm_model::json::to_canonical_string(&v.to_value()),
+                                    &pm_model::json::to_canonical_string(v),
                                 )
                                 .ok()
                             });

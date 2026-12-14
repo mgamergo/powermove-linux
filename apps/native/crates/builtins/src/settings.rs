@@ -631,9 +631,7 @@ impl Backend {
                 "Project",
                 "Name",
                 "text",
-                root.get("name")
-                    .map(|n| wire(&n.to_value()))
-                    .unwrap_or(json!("")),
+                root.get("name").map(wire).unwrap_or(json!("")),
                 "Shown in the title bar and used for exported file names.",
             ),
             (
@@ -641,9 +639,7 @@ impl Backend {
                 "Composition",
                 "Frame Rate",
                 "number",
-                comp.get("fps")
-                    .map(|n| wire(&n.to_value()))
-                    .unwrap_or(json!(30)),
+                comp.get("fps").map(wire).unwrap_or(json!(30)),
                 "Frames rendered per second of the composition — any rate from 1 to 240.",
             ),
             (
@@ -651,9 +647,7 @@ impl Backend {
                 "Composition",
                 "Duration",
                 "number",
-                comp.get("dur")
-                    .map(|n| wire(&n.to_value()))
-                    .unwrap_or(json!(0.1)),
+                comp.get("dur").map(wire).unwrap_or(json!(0.1)),
                 "",
             ),
         ] {
@@ -674,7 +668,7 @@ impl Backend {
         // The shipped presets (v1.2.0 RESOLUTION_PRESETS), then Custom with the size.
         let size = |k: &str| {
             comp.get(k)
-                .and_then(|n| n.to_value().as_f64())
+                .and_then(pm_model::Node::as_f64)
                 .unwrap_or(0.)
                 .round()
         };
@@ -713,7 +707,7 @@ impl Backend {
             // As the renderer reads it (and Powermove 1's normalizeColorDepth):
             // 8 and 32 as written, anything else, absent included, 16.
             "label":"Color Depth","control":"choice","value":match root.get("colorDepth")
-                .and_then(|n| n.to_value().as_f64()) {
+                .and_then(pm_model::Node::as_f64) {
                 Some(d) if d == 8. || d == 32. => json!(d as u32),
                 _ => json!(16),
             },
@@ -733,7 +727,7 @@ impl Backend {
             json!({"id":"project.masteringPeak","section":"project","group":"Color",
             "label":"Mastering Peak","control":"choice","value":color
                 .and_then(|c| c.get("masteringPeak"))
-                .map(|n| wire(&n.to_value())).unwrap_or(json!(1000)),
+                .map(wire).unwrap_or(json!(1000)),
             "options":MASTERING_PEAKS.iter()
                 .map(|p| json!({"v":p,"label":format!("{p} nits")})).collect::<Vec<_>>(),
             "detail":"The brightest light HDR delivery keeps. Brighter sources roll off to it.",
@@ -753,10 +747,7 @@ impl Backend {
     pub(crate) fn export_defaults(&self, root: &pm_model::Node, fps: f64) -> Value {
         // As main: the project's own, normalized (a project without any reads
         // the defaults); the last export's options never stand in.
-        let stored = root
-            .get("exportDefaults")
-            .map(|n| wire(&n.to_value()))
-            .unwrap_or(Value::Null);
+        let stored = root.get("exportDefaults").map(wire).unwrap_or(Value::Null);
         let mut defaults = pm_promedia::export_panel::normalize_defaults(&stored, fps);
         // The frame rate is the composition's unless the person chose one:
         // a stored rate nobody chose is the one the project was created at
@@ -776,7 +767,7 @@ impl Backend {
     ) -> Result<Vec<Value>, String> {
         let fps = comp
             .get("fps")
-            .and_then(|n| n.to_value().as_f64())
+            .and_then(pm_model::Node::as_f64)
             .unwrap_or(30.);
         let d = self.export_defaults(root, fps);
         use pm_promedia::export_panel::Format;
@@ -1261,7 +1252,7 @@ impl Backend {
                         let fps =
                             pm_kernel::model::comp_node(root, p.snapshot.open_comp().as_deref())
                                 .and_then(|c| c.get("fps"))
-                                .and_then(|n| n.to_value().as_f64())
+                                .and_then(pm_model::Node::as_f64)
                                 .unwrap_or(30.);
                         let mut defaults = self.export_defaults(root, fps);
                         defaults[*field] = value.clone();
@@ -1277,8 +1268,7 @@ impl Backend {
                             checked[EXPORT_RATE_CHOSEN] = json!(true);
                         }
                         patch.export_defaults = Some(
-                            pm_model::json::parse(&checked.to_string())
-                                .map_err(|e| format!("{e:?}"))?,
+                            pm_model::json::from_serde(&checked).map_err(|e| format!("{e:?}"))?,
                         );
                     }
                     _ => return Err("Settings service is unavailable for this row".into()),

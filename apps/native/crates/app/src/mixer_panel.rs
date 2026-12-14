@@ -39,7 +39,7 @@ fn level_label(strip: Option<&Strip>) -> &'static str {
 fn kernel_command(command: &Value) -> Option<Command> {
     use pm_kernel::commands::{comps::CompPatch, layers::LayerPatch, properties::SetProperty};
     let target = || command["target"].as_str().map(str::to_owned);
-    let model = |v: &Value| pm_model::json::parse(&v.to_string()).ok();
+    let model = |v: &Value| pm_model::json::from_serde(v).ok();
     Some(match command["type"].as_str()? {
         "set_composition" => pm_kernel::CompCommand::Set {
             patch: Box::new(CompPatch {
@@ -360,7 +360,7 @@ fn format_pan(pan: f64) -> String {
 
 /// A plain JSON object as a model map.
 pub(crate) fn model_map(v: &Value) -> pm_model::Map {
-    match pm_model::json::parse(&v.to_string()) {
+    match pm_model::json::from_serde(v) {
         Ok(pm_model::Value::Object(map)) => map,
         _ => pm_model::Map::new(),
     }
@@ -397,7 +397,7 @@ impl MixerSource for Source<'_> {
         let index = self.layers.iter().position(|l| l["id"] == layer["id"]);
         let open = self.published.snapshot.open_comp();
         let query = json!({"op":"evP","comp":open,"open":open,"layer":index,"t":time,"key":path,"prop":raw});
-        let value = pm_model::json::parse(&query.to_string())
+        let value = pm_model::json::from_serde(&query)
             .ok()
             .and_then(|q| self.mirror.borrow_mut().queries().query(&q).ok())
             .map(|v| pm_model::json::to_canonical_string(&v));
@@ -457,7 +457,7 @@ impl Controller {
             let open = published.snapshot.open_comp();
             let comp = pm_kernel::model::comp_node(root, open.as_deref()).unwrap_or(root);
             let wire = |n: &pm_model::Node| -> Option<Value> {
-                serde_json::from_str(&pm_model::json::to_canonical_string(&n.to_value())).ok()
+                serde_json::from_str(&pm_model::json::to_canonical_string(n)).ok()
             };
             let comp = wire(comp)?;
             let comps = root
@@ -561,7 +561,7 @@ impl Controller {
                         e["on"] = json!(on);
                     }
                 }
-                let Ok(chain) = pm_model::json::parse(&chain.to_string()) else {
+                let Ok(chain) = pm_model::json::from_serde(&chain) else {
                     return;
                 };
                 pm_kernel::CompCommand::Set {

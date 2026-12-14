@@ -524,8 +524,7 @@ pub(crate) fn project_value(id: &str, values: &NewProject) -> Result<Value, Fail
         f64::from(values.mastering_peak),
     )
     .map_err(|_| Failure::Service(ServiceErrorCode::InvalidInput))?;
-    pm_model::json::parse(&value.to_string())
-        .map_err(|_| Failure::Service(ServiceErrorCode::InvalidData))
+    pm_model::json::from_serde(&value).map_err(|_| Failure::Service(ServiceErrorCode::InvalidData))
 }
 
 fn valid_colour(value: &str) -> bool {

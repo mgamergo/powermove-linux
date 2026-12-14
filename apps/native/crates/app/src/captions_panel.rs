@@ -150,7 +150,7 @@ pub struct Doc {
     pub project: String,
 }
 fn wire(node: &pm_model::Node) -> Option<Value> {
-    serde_json::from_str(&pm_model::json::to_canonical_string(&node.to_value())).ok()
+    serde_json::from_str(&pm_model::json::to_canonical_string(node)).ok()
 }
 /// Reads the published open composition (`None` without a document).
 pub fn read(published: &pm_kernel::Published) -> Option<Doc> {
@@ -229,7 +229,7 @@ fn read_composition(
 }
 
 pub(crate) fn model(value: Value) -> pm_model::Value {
-    pm_model::json::parse(&value.to_string()).unwrap_or(pm_model::Value::Null)
+    pm_model::json::from_serde(&value).unwrap_or(pm_model::Value::Null)
 }
 pub(crate) fn edit(layer: &str, edit: CaptionEdit) -> Command {
     CaptionCommand::Edit {

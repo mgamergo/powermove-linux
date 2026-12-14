@@ -239,8 +239,7 @@ impl EffectIndex {
                     let catalog = pm_fx_defs::catalog::EffectCatalog::new(vec![definition]);
                     let Ok(catalog) = catalog else { continue };
                     let version = effect.get("version").and_then(|node| {
-                        serde_json::from_str(&pm_model::json::to_canonical_string(&node.to_value()))
-                            .ok()
+                        serde_json::from_str(&pm_model::json::to_canonical_string(node)).ok()
                     });
                     let Ok(definition) = catalog.instance(kind, version.as_ref()) else {
                         continue;
@@ -287,7 +286,7 @@ impl EffectIndex {
             if string("type") == Some("shader") {
                 if let Some(raw) = layer.get("d").and_then(|d| d.get("viewerHandles")) {
                     if let Ok(handles) = serde_json::from_str::<Vec<Handle>>(
-                        &pm_model::json::to_canonical_string(&raw.to_value()),
+                        &pm_model::json::to_canonical_string(raw),
                     ) {
                         declarations.push(("u.".into(), handles, None));
                     }

@@ -47,7 +47,7 @@ impl Controller {
         let comp = pm_kernel::model::comp_node(root, open.as_deref()).unwrap_or(root);
         let number = |key: &str, default: f64| {
             comp.get(key)
-                .and_then(|n| n.to_value().as_f64())
+                .and_then(pm_model::Node::as_f64)
                 .filter(|n| n.is_finite() && *n > 0.)
                 .unwrap_or(default)
         };

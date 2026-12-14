@@ -403,8 +403,12 @@ impl ExportChild for EngineJobs {
                 .then(|| snapshot.root())
                 .flatten()
                 .and_then(|root| pm_kernel::model::comp_node(root, snapshot.open_comp().as_deref()))
-                .and_then(|comp| serde_json::from_str::<Value>(&pm_model::json::to_canonical_string(&comp.to_value())).ok())
-                .map(|comp| crate::verified::plan(&published, self.export_profile(), &comp, start, end))
+                .and_then(|comp| {
+                    serde_json::from_str::<Value>(&pm_model::json::to_canonical_string(comp)).ok()
+                })
+                .map(|comp| {
+                    crate::verified::plan(&published, self.export_profile(), &comp, start, end)
+                })
         };
         let burn_captions = {
             use pm_promedia::export_panel::Format;

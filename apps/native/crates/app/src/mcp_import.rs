@@ -222,7 +222,7 @@ impl MediaImporter for EngineJobs {
                     .ok_or_else(|| Error::invalid("The target composition was removed."))?;
                 let number = |key: &str, fallback| {
                     node.get(key)
-                        .and_then(|n| n.to_value().as_f64())
+                        .and_then(pm_model::Node::as_f64)
                         .unwrap_or(fallback)
                 };
                 let place = pm_builtins::svg_import::Placement {
@@ -345,8 +345,7 @@ impl MediaImporter for EngineJobs {
                 .root()
                 .and_then(|root| root.get("assets")?.get(asset)?.get("audioStreams"))
                 .and_then(|streams| {
-                    serde_json::from_str(&pm_model::json::to_canonical_string(&streams.to_value()))
-                        .ok()
+                    serde_json::from_str(&pm_model::json::to_canonical_string(streams)).ok()
                 });
             pm_builtins::media_import::relink_streams(
                 &mut metadata,
@@ -485,7 +484,7 @@ impl EngineJobs {
                 &catalog.stamp,
                 vec![pm_panel_media::StoredAsset {
                     id: id.to_owned(),
-                    metadata: pm_model::json::parse(&metadata.to_string()).map_err(failed)?,
+                    metadata: pm_model::json::from_serde(metadata).map_err(failed)?,
                     original_version: original.version().into(),
                 }],
                 request.folder.clone(),

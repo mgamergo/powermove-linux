@@ -212,10 +212,7 @@ impl StoreRuntimeHost {
                     let value = params
                         .get(1)
                         .ok_or(StorageFailure(Error::Invalid("Store storage value")))?;
-                    values.insert(
-                        key,
-                        pm_model::json::parse(&value.to_string()).map_err(|_| invalid)?,
-                    );
+                    values.insert(key, pm_model::json::from_serde(value).map_err(|_| invalid)?);
                 }
                 "delete" => {
                     values.remove(key);
@@ -366,7 +363,7 @@ impl KernelHooks for StoreRuntimeHost {
                 .ok_or(StorageFailure(Error::Invalid("Store source")))?;
             source.insert(
                 "storeRuntimeStorageV1",
-                pm_model::json::parse(&storage.to_string())
+                pm_model::json::from_serde(storage)
                     .map_err(|_| StorageFailure(Error::Invalid("Store storage")))?,
             );
             entry.source = pm_model::Value::Object(source);

@@ -1062,7 +1062,7 @@ pub(crate) fn frame_renderer(
             let comp = pm_kernel::model::comp_node(root, open.as_deref()).unwrap_or(root);
             let fps = comp
                 .get("fps")
-                .and_then(|n| n.to_value().as_f64())
+                .and_then(pm_model::Node::as_f64)
                 .unwrap_or(30.);
             std::fs::create_dir_all(&jobs.cache).map_err(|e| e.to_string())?;
             let look = Look {
@@ -1562,7 +1562,7 @@ impl EngineJobs {
             })
             .collect::<Result<Vec<_>>>()?;
         let mut disabled = pm_model::Document::new(
-            Some(pm_model::json::parse(&raw.to_string()).map_err(failed)?),
+            Some(pm_model::json::from_serde(&raw).map_err(failed)?),
             revision + 1,
         );
         disabled.set_saving_app_version(original.saving_app_version().map(str::to_owned));

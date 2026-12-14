@@ -660,7 +660,7 @@ fn registrations(value: &Value, owner: Writer, project: &str) -> Vec<StateOp> {
             let Some(id) = item["id"].as_str() else {
                 continue;
             };
-            let Ok(definition) = pm_model::json::parse(&item.to_string()) else {
+            let Ok(definition) = pm_model::json::from_serde(item) else {
                 continue;
             };
             ops.push(StateOp::Register {
@@ -2503,7 +2503,7 @@ impl Owner {
                         summary["provides"] = json!(provides);
                         kept.insert(id.to_owned(), provides);
                     }
-                    source.insert("hostRecord", pm_model::json::parse(&summary.to_string()).ok()?);
+                    source.insert("hostRecord", pm_model::json::from_serde(&summary).ok()?);
                     let next = pm_kernel::state::ExtensionEntry {
                         id: id.to_owned(),
                         installed: true,

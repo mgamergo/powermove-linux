@@ -190,6 +190,13 @@ impl Node {
         }
     }
 
+    pub fn as_object(&self) -> Option<&ObjectMap<Node>> {
+        match self.kind() {
+            NodeKind::Object(fields) => Some(fields),
+            _ => None,
+        }
+    }
+
     /// Whether this subtree changed after revision `rev`.
     pub fn changed_since(&self, rev: u64) -> bool {
         self.rev > rev
@@ -209,10 +216,7 @@ impl Node {
 
     /// Object member.
     pub fn get(&self, key: &str) -> Option<&Node> {
-        match self.kind() {
-            NodeKind::Object(map) => map.get(key.as_bytes()),
-            _ => None,
-        }
+        self.as_object()?.get(key.as_bytes())
     }
 
     /// Array element.

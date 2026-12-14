@@ -199,7 +199,7 @@ fn node_num(n: Option<&Node>) -> Option<f64> {
     n.and_then(Node::as_f64)
 }
 fn node_json(n: Option<&Node>) -> Value {
-    n.map_or(Value::Null, |node| json_value(&node.to_value()))
+    n.map_or(Value::Null, json_value)
 }
 fn comp_summary(id: &str, c: &Node, open: Option<&str>) -> Value {
     let layer_count = pm_kernel::model::layers_of(c).count();

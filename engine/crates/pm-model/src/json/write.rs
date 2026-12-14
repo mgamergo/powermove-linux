@@ -23,7 +23,6 @@
 //! The canonical hash ([`crate::hash`]) is the SHA-256 of those UTF-8 bytes,
 //! written as 64 lowercase hex digits.
 
-use super::jsnum::push_js_number;
 use super::string::utf16_order_matches_bytes;
 use super::{JsString, Value};
 
@@ -70,7 +69,7 @@ impl Sink for String {
 /// The canonical serialization as a `String`.
 pub fn to_canonical_string<T: JsonTree>(value: &T) -> String {
     let mut out = String::new();
-    write_canonical(value, &mut out);
+    write_tree(value, &mut out, &mut Whole);
     out
 }
 
@@ -110,7 +109,7 @@ pub(crate) fn write_canonical_split<'a, T: JsonTree>(
 
 /// Decides, before a member is written, whether it is written elsewhere.
 trait Cut<'a, T, S: Sink> {
-    fn cut(&mut self, member: &'a T, out: &mut Buffered<'_, S>) -> bool;
+    fn cut(&mut self, member: &'a T, out: &mut S) -> bool;
 }
 
 /// Every member written in place.
@@ -118,7 +117,7 @@ struct Whole;
 
 impl<T, S: Sink> Cut<'_, T, S> for Whole {
     #[inline(always)]
-    fn cut(&mut self, _: &T, _: &mut Buffered<'_, S>) -> bool {
+    fn cut(&mut self, _: &T, _: &mut S) -> bool {
         false
     }
 }
@@ -140,7 +139,7 @@ struct Split<'a, T, F> {
     split: F,
 }
 
-impl<'a, T, F: FnMut(&'a T) -> bool> Cut<'a, T, Pieces> for Split<'a, T, F> {
+impl<'a, T, F: FnMut(&'a T) -> bool> Cut<'a, T, Buffered<'_, Pieces>> for Split<'a, T, F> {
     fn cut(&mut self, member: &'a T, out: &mut Buffered<'_, Pieces>) -> bool {
         if !(self.split)(member) {
             return false;
@@ -159,7 +158,16 @@ struct Buffered<'a, S: Sink> {
 }
 
 impl<S: Sink> Buffered<'_, S> {
-    fn push(&mut self, mut s: &str) {
+    fn flush(&mut self) {
+        if !self.buf.is_empty() {
+            self.sink.push_str(&self.buf);
+            self.buf.clear();
+        }
+    }
+}
+
+impl<S: Sink> Sink for Buffered<'_, S> {
+    fn push_str(&mut self, mut s: &str) {
         while !s.is_empty() {
             let available = 8192usize.saturating_sub(self.buf.len());
             let mut end = available.min(s.len());
@@ -177,7 +185,9 @@ impl<S: Sink> Buffered<'_, S> {
             }
         }
     }
+}
 
+impl<S: Sink> Output for Buffered<'_, S> {
     fn push_char(&mut self, c: char) {
         self.buf.push(c);
         if self.buf.len() >= 8192 {
@@ -185,9 +195,30 @@ impl<S: Sink> Buffered<'_, S> {
         }
     }
 
+    fn number(&mut self, n: f64) {
+        super::jsnum::push_js_number(n, &mut self.buf);
+        if self.buf.len() >= 8192 {
+            self.flush();
+        }
+    }
+}
+
+impl Output for String {
+    fn push_char(&mut self, c: char) {
+        self.push(c);
+    }
+    fn number(&mut self, n: f64) {
+        super::jsnum::push_js_number(n, self);
+    }
+}
+
+pub(super) trait Output: Sink {
+    fn push_char(&mut self, c: char);
+    fn number(&mut self, n: f64);
+
     fn unicode_escape(&mut self, unit: u32) {
         const HEX: &[u8; 16] = b"0123456789abcdef";
-        self.push("\\u");
+        self.push_str("\\u");
         for shift in [12, 8, 4, 0] {
             self.push_char(HEX[((unit >> shift) & 0xf) as usize] as char);
         }
@@ -195,63 +226,61 @@ impl<S: Sink> Buffered<'_, S> {
 
     fn escaped_char(&mut self, c: char) {
         match c {
-            '"' => self.push("\\\""),
-            '\\' => self.push("\\\\"),
-            '\u{8}' => self.push("\\b"),
-            '\t' => self.push("\\t"),
-            '\n' => self.push("\\n"),
-            '\u{c}' => self.push("\\f"),
-            '\r' => self.push("\\r"),
+            '"' => self.push_str("\\\""),
+            '\\' => self.push_str("\\\\"),
+            '\u{8}' => self.push_str("\\b"),
+            '\t' => self.push_str("\\t"),
+            '\n' => self.push_str("\\n"),
+            '\u{c}' => self.push_str("\\f"),
+            '\r' => self.push_str("\\r"),
             c if (c as u32) < 0x20 => self.unicode_escape(c as u32),
             c => self.push_char(c),
         }
     }
 
-    fn quoted(&mut self, text: &JsString) {
+    fn quoted_str(&mut self, text: &str) {
         self.push_char('"');
-        if let Some(text) = text.as_str() {
-            let mut start = 0;
-            for (i, &b) in text.as_bytes().iter().enumerate() {
-                if b < 0x20 || b == b'"' || b == b'\\' {
-                    self.push(&text[start..i]);
-                    self.escaped_char(b as char);
-                    start = i + 1;
-                }
-            }
-            self.push(&text[start..]);
-        } else {
-            for cp in text.code_points() {
-                match char::from_u32(cp) {
-                    Some(c) => self.escaped_char(c),
-                    None => self.unicode_escape(cp),
-                }
+        let mut start = 0;
+        for (i, &b) in text.as_bytes().iter().enumerate() {
+            if b < 0x20 || b == b'"' || b == b'\\' {
+                self.push_str(&text[start..i]);
+                self.escaped_char(b as char);
+                start = i + 1;
             }
         }
+        self.push_str(&text[start..]);
         self.push_char('"');
     }
 
-    fn flush(&mut self) {
-        if !self.buf.is_empty() {
-            self.sink.push_str(&self.buf);
-            self.buf.clear();
+    fn quoted(&mut self, text: &JsString) {
+        if let Some(text) = text.as_str() {
+            return self.quoted_str(text);
         }
+        self.push_char('"');
+        for cp in text.code_points() {
+            match char::from_u32(cp) {
+                Some(c) => self.escaped_char(c),
+                None => self.unicode_escape(cp),
+            }
+        }
+        self.push_char('"');
     }
 }
 
-fn write_tree<'a, T: JsonTree, S: Sink, C: Cut<'a, T, S>>(
+fn write_tree<'a, T: JsonTree, S: Output, C: Cut<'a, T, S>>(
     value: &'a T,
-    out: &mut Buffered<'_, S>,
+    out: &mut S,
     cut: &mut C,
 ) {
     match value.view() {
-        View::Null => out.push("null"),
-        View::Bool(true) => out.push("true"),
-        View::Bool(false) => out.push("false"),
+        View::Null => out.push_str("null"),
+        View::Bool(true) => out.push_str("true"),
+        View::Bool(false) => out.push_str("false"),
         View::Number(n) => {
             if n.is_finite() {
-                push_js_number(n, &mut out.buf);
+                out.number(n);
             } else {
-                out.push("null");
+                out.push_str("null");
             }
         }
         View::String(s) => out.quoted(s),
@@ -270,7 +299,7 @@ fn write_tree<'a, T: JsonTree, S: Sink, C: Cut<'a, T, S>>(
         View::Object(map) => {
             out.push_char('{');
             let mut first = true;
-            let mut entry = |key: &JsString, child: &'a T, out: &mut Buffered<'_, S>| {
+            let mut entry = |key: &JsString, child: &'a T, out: &mut S| {
                 if !first {
                     out.push_char(',');
                 }
@@ -295,61 +324,11 @@ fn write_tree<'a, T: JsonTree, S: Sink, C: Cut<'a, T, S>>(
             out.push_char('}');
         }
     }
-    if out.buf.len() >= 8192 {
-        out.flush();
-    }
 }
 
 /// Appends `QuoteJSONString(s)`.
 pub fn push_quoted(s: &JsString, out: &mut String) {
-    out.push('"');
-    match s.as_str() {
-        Some(text) => push_escaped_str(text, out),
-        None => {
-            for cp in s.code_points() {
-                match char::from_u32(cp) {
-                    Some(c) => push_escaped_char(c, out),
-                    None => push_unicode_escape(cp, out), // unpaired surrogate
-                }
-            }
-        }
-    }
-    out.push('"');
-}
-
-fn push_escaped_str(text: &str, out: &mut String) {
-    let bytes = text.as_bytes();
-    let mut start = 0;
-    for (i, &b) in bytes.iter().enumerate() {
-        if b < 0x20 || b == b'"' || b == b'\\' {
-            out.push_str(&text[start..i]);
-            push_escaped_char(b as char, out);
-            start = i + 1;
-        }
-    }
-    out.push_str(&text[start..]);
-}
-
-fn push_escaped_char(c: char, out: &mut String) {
-    match c {
-        '"' => out.push_str("\\\""),
-        '\\' => out.push_str("\\\\"),
-        '\u{8}' => out.push_str("\\b"),
-        '\t' => out.push_str("\\t"),
-        '\n' => out.push_str("\\n"),
-        '\u{c}' => out.push_str("\\f"),
-        '\r' => out.push_str("\\r"),
-        c if (c as u32) < 0x20 => push_unicode_escape(c as u32, out),
-        c => out.push(c),
-    }
-}
-
-fn push_unicode_escape(unit: u32, out: &mut String) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    out.push_str("\\u");
-    for shift in [12, 8, 4, 0] {
-        out.push(HEX[((unit >> shift) & 0xf) as usize] as char);
-    }
+    out.quoted(s);
 }
 
 #[cfg(test)]

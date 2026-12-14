@@ -327,7 +327,7 @@ pub(crate) fn composition_fps(published: Option<&Arc<pm_kernel::Published>>) -> 
             let comp = pm_kernel::model::comp_node(root, open.as_deref()).unwrap_or(root);
             comp.get("fps")
                 .or_else(|| root.get("fps"))
-                .and_then(|n| n.to_value().as_f64())
+                .and_then(pm_model::Node::as_f64)
         })
         .and_then(|fps| Choice::fps(&fps.to_string()))
         .unwrap_or(30.)
@@ -450,7 +450,7 @@ impl Controller {
                 let comp = pm_kernel::model::comp_node(root, open.as_deref()).unwrap_or(root);
                 comp.get("fps")
                     .or_else(|| root.get("fps"))
-                    .and_then(|n| n.to_value().as_f64())
+                    .and_then(pm_model::Node::as_f64)
             })
             .and_then(|fps| Choice::fps(&fps.to_string()))
             .unwrap_or(30.)

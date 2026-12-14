@@ -7,12 +7,12 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 
 fn value(node: Option<&pm_model::Node>) -> Value {
-    node.map(|n| pm_model::json::to_canonical_string(&n.to_value()))
+    node.map(pm_model::json::to_canonical_string)
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or(Value::Null)
 }
 fn number(node: Option<&pm_model::Node>) -> f64 {
-    node.and_then(|n| n.to_value().as_f64()).unwrap_or(0.)
+    node.and_then(pm_model::Node::as_f64).unwrap_or(0.)
 }
 
 /// `{ cuts: [...], kept: n }`: every cut not yet kept, in time order (where

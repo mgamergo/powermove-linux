@@ -561,7 +561,7 @@ fn model_text(p: &pm_kernel::Published, id: &str) -> String {
             let text = pm_kernel::model::layer_at(root, &at)?
                 .get("d")?
                 .get("text")?;
-            text.to_value().as_str().map(str::to_owned)
+            text.as_str().map(str::to_owned)
         })
         .unwrap_or_default()
 }
@@ -571,7 +571,8 @@ pub fn read_text(p: &pm_kernel::Published, id: &str, time: f64) -> Option<TextPo
         .and_then(|at| pm_kernel::model::layer_at(root, &at))?;
     let name = layer
         .get("name")
-        .and_then(|n| n.to_value().as_str().map(str::to_owned))
+        .and_then(pm_model::Node::as_str)
+        .map(str::to_owned)
         .unwrap_or_default();
     // Fonts come from the registry when the layout needs them; the caret
     // follows typography anchoring as the painted glyphs do.
@@ -601,7 +602,8 @@ pub fn read_text(p: &pm_kernel::Published, id: &str, time: f64) -> Option<TextPo
             layer
                 .get("d")
                 .and_then(|d| d.get("text"))
-                .and_then(|t| t.to_value().as_str().map(str::to_owned))
+                .and_then(pm_model::Node::as_str)
+                .map(str::to_owned)
         })
         .unwrap_or_default();
     let font = value("c.font")

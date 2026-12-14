@@ -434,7 +434,7 @@ fn document(
     let raw = json!({"id":"effect-lab","name":"Effect Lab","w":size.width,"h":size.height,
         "fps":30,"dur":86401,"compId":"effect-lab-comp","compName":"Effect Lab","bg":"#000000",
         "backgroundFill":{"type":"none"},"layers":[subject,backdrop],"assets":assets,"comps":{}});
-    let value = pm_model::json::parse(&raw.to_string()).map_err(|e| anyhow!("{e:?}"))?;
+    let value = pm_model::json::from_serde(&raw).map_err(|e| anyhow!("{e:?}"))?;
     let mut document = pm_model::Document::new(Some(value), revision);
     // This is a new composition. Resolve version-one effects against the
     // current catalog when their ID also existed in the older 1.2.0 file format.

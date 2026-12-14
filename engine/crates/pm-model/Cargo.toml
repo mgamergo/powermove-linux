@@ -9,11 +9,13 @@ publish.workspace = true
 
 [features]
 read-tracking = []
+serde-json = ["dep:serde_json"]
 
 [dependencies]
 pm-time = { path = "../pm-time" }
 sha2.workspace = true
 ryu-js.workspace = true
+serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest.workspace = true

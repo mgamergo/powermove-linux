@@ -44,7 +44,7 @@ pub struct State {
 }
 
 fn value(node: Option<&pm_model::Node>) -> Value {
-    node.map(|n| pm_model::json::to_canonical_string(&n.to_value()))
+    node.map(pm_model::json::to_canonical_string)
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or(Value::Null)
 }

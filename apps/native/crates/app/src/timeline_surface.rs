@@ -4952,7 +4952,7 @@ impl TimelineSurface {
                     .ok()
                     .map(|f| (f.duration, f.offset))
                 } else {
-                    let length = clip.get("dur")?.to_value().as_f64()?;
+                    let length = clip.get("dur")?.as_f64()?;
                     let duration = if drag.part == 0 {
                         drag.duration
                     } else {
@@ -7833,7 +7833,7 @@ impl Presenter<'_> {
             .and_then(|root| root.get("assets")?.get(asset));
         let node = self.layers.get(&layer.id)?;
         let trim = node.get("d").and_then(|d| d.get("trim"))
-            .and_then(|trim| trim.get("v").unwrap_or(trim).to_value().as_f64())
+            .and_then(|trim| trim.get("v").unwrap_or(trim).as_f64())
             .filter(|trim| trim.is_finite())
             .map_or(layer.trim, |trim| trim.max(0.));
         let key = crate::waveforms::Key::of(path.clone(), record);
@@ -7903,8 +7903,7 @@ impl ModelPresenter for Presenter<'_> {
             return vec![];
         };
         let cues: Vec<pm_captions::CaptionCue> =
-            serde_json::from_str(&pm_model::json::to_canonical_string(&cues.to_value()))
-                .unwrap_or_default();
+            serde_json::from_str(&pm_model::json::to_canonical_string(cues)).unwrap_or_default();
         cues.into_iter()
             .map(|c| pm_panel_timeline::render::CueMark {
                 id: c.id,
@@ -7929,7 +7928,7 @@ impl ModelPresenter for Presenter<'_> {
             return vec![];
         };
         let raw: serde_json::Value =
-            serde_json::from_str(&pm_model::json::to_canonical_string(&animators.to_value()))
+            serde_json::from_str(&pm_model::json::to_canonical_string(animators))
                 .unwrap_or_default();
         if !raw.as_array().into_iter().flatten().any(|animator| {
             animator["enabled"] != false
@@ -8091,7 +8090,7 @@ fn build_with(
         .into_iter()
         .flat_map(pm_kernel::model::layers_of)
         .filter_map(|node| {
-            let id = node.get("id")?.to_value().as_str()?.to_owned();
+            let id = node.get("id")?.as_str()?.to_owned();
             Some((id, node))
         })
         .collect();
@@ -12136,21 +12135,20 @@ fn time_map(
     const SAMPLES: usize = 256;
     let root = published.snapshot.root()?;
     let d = layer.get("d")?;
-    let remapped = d.get("timeRemap").map(|n| n.to_value()).is_some_and(|v| {
-        v.as_bool() == Some(true) || v.get("v").and_then(pm_model::Value::as_bool) == Some(true)
+    let remapped = d.get("timeRemap").is_some_and(|v| {
+        v.as_bool() == Some(true) || v.get("v").and_then(pm_model::Node::as_bool) == Some(true)
     });
-    let speed = d.get("speed").map(|n| n.to_value());
-    let unit = match &speed {
+    let unit = match d.get("speed") {
         None => true,
         Some(v) => match v.as_f64() {
             Some(s) => s == 1.,
             None => {
-                v.get("v").and_then(pm_model::Value::as_f64) == Some(1.)
+                v.get("v").and_then(pm_model::Node::as_f64) == Some(1.)
                     && v.get("kf")
-                        .and_then(pm_model::Value::as_array)
+                        .and_then(pm_model::Node::as_array)
                         .is_none_or(|k| k.is_empty())
                     && v.get("expr")
-                        .and_then(pm_model::Value::as_str)
+                        .and_then(pm_model::Node::as_str)
                         .is_none_or(str::is_empty)
             }
         },
@@ -12158,8 +12156,7 @@ fn time_map(
     if !remapped && unit || duration <= 0. {
         return None;
     }
-    let root_id = root.get("id").map(pm_model::Node::to_value);
-    let comp_id = composition.or_else(|| root_id.as_ref().and_then(pm_model::Value::as_str))?;
+    let comp_id = composition.or_else(|| root.get("id")?.as_str())?;
     let comp = pm_eval::Comp::in_root(root, comp_id, published.revision()).ok()?;
     let mut ev = pm_eval::Evaluator::new();
     let mut cache = pm_eval::retime::RetimeCache::new();

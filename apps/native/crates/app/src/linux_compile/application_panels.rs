@@ -194,7 +194,8 @@ impl Controller {
             .snapshot
             .root()
             .and_then(|root| root.get("name"))
-            .and_then(|name| name.to_value().as_str().map(str::to_owned))
+            .and_then(pm_model::Node::as_str)
+            .map(str::to_owned)
             .unwrap_or_else(|| "Untitled".into());
         json!({
             "path": path,

@@ -104,8 +104,7 @@ pub fn open_comp(published: &Published) -> Option<(String, Value)> {
     let root = published.snapshot.root()?;
     let id = published.snapshot.open_comp();
     let node = pm_kernel::model::comp_node(root, id.as_deref()).unwrap_or(root);
-    let comp: Value =
-        serde_json::from_str(&pm_model::json::to_canonical_string(&node.to_value())).ok()?;
+    let comp: Value = serde_json::from_str(&pm_model::json::to_canonical_string(node)).ok()?;
     Some((published.snapshot.render_comp(), comp))
 }
 /// The composition an agent names by `compositionId` (the root's id or a
@@ -125,7 +124,7 @@ pub fn composition(published: &Published, wanted: Option<&str>) -> Option<(Strin
         None if root.get("compId").and_then(pm_model::Node::as_str) == Some(id) => root,
         None => return None,
     };
-    let comp = serde_json::from_str(&pm_model::json::to_canonical_string(&node.to_value())).ok()?;
+    let comp = serde_json::from_str(&pm_model::json::to_canonical_string(node)).ok()?;
     Some((id.to_owned(), comp))
 }
 /// The clip's composition → source map: two samples when constant, else the
@@ -146,7 +145,7 @@ pub fn clip_timing(published: &Published, target: &Target) -> Result<ClipTiming,
     for i in 0..=steps {
         let t = target.from + target.dur * i as f64 / steps as f64;
         let request = json!({"op":"sourceTime","comp":comp,"open":comp,"layer":target.index,"t":t,"retiming":"legacy"});
-        let value = pm_model::json::parse(&request.to_string())
+        let value = pm_model::json::from_serde(&request)
             .ok()
             .and_then(|r| queries.query(&r).ok())
             .and_then(|v| v.as_f64())

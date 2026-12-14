@@ -20,7 +20,7 @@ pm-builtins = { path = "../builtins" }
 pm-text = { path = "../../../../engine/crates/pm-text", default-features = false, features = ["system"] }
 pm-runtime-v8 = { path = "../runtime-v8" }
 pm-ext-history = { path = "../ext-history" }
-pm-model = { path = "../../../../engine/crates/pm-model" }
+pm-model = { path = "../../../../engine/crates/pm-model", features = ["serde-json"] }
 pm-captions = { path = "../../../../engine/crates/pm-captions" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

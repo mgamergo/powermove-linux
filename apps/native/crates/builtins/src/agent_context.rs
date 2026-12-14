@@ -4,7 +4,7 @@ use pm_kernel::{KernelHandle, Published};
 use serde_json::{Value, json};
 use std::path::Path;
 pub type FrameCapture = dyn Fn(&str, u64, u64, f64) -> Result<Vec<u8>, String> + Send + Sync;
-fn json_value(v: &pm_model::Value) -> Value {
+fn json_value(v: &pm_model::Node) -> Value {
     serde_json::from_str(&pm_model::json::to_canonical_string(v)).unwrap_or(Value::Null)
 }
 pub fn append(
@@ -37,7 +37,7 @@ pub fn append(
     let Some(comp) = pm_kernel::model::comp_node(root, comp_id.as_deref()).or(Some(root)) else {
         return;
     };
-    let comp = json_value(&comp.to_value());
+    let comp = json_value(comp);
     let layers = comp["layers"].as_array().cloned().unwrap_or_default();
     let time = p
         .ui_state

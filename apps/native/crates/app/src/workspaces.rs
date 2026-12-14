@@ -21,7 +21,7 @@ fn json(v: &pm_model::Value) -> serde_json::Value {
     serde_json::from_str(&pm_model::json::to_canonical_string(v)).unwrap_or_default()
 }
 fn model(v: &serde_json::Value) -> Option<pm_model::Value> {
-    pm_model::json::parse(&v.to_string()).ok()
+    pm_model::json::from_serde(v).ok()
 }
 
 impl Controller {

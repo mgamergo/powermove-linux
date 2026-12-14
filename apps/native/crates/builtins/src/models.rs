@@ -904,8 +904,8 @@ impl Backend {
         {
             let name = |node: Option<&pm_model::Node>| {
                 node.and_then(|n| n.get("name"))
-                    .map(|n| n.to_value())
-                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .and_then(pm_model::Node::as_str)
+                    .map(str::to_owned)
                     .filter(|s| !s.is_empty())
             };
             for item in snapshot["rows"]["items"]
@@ -1440,7 +1440,7 @@ impl Backend {
                         "enabled": Self::node_bool(fx.get("on"), true),
                         // Its settings as stored: each parameter's value
                         // (`v`) and keyframes (`kf`).
-                        "params": fx.get("p").map(|p| crate::data::wire(&p.to_value())),
+                        "params": fx.get("p").map(crate::data::wire),
                     })
                 })
                 .collect(),
@@ -1487,7 +1487,7 @@ impl Backend {
                 .and_then(|t| Self::node_num(Some(t)).or_else(|| Self::node_num(t.get("v")))),
             "speed": Self::node_num(d.and_then(|d| d.get("speed"))),
             "track": Self::node_num(layer.get("track")),
-            "ext": layer.get("ext").map(|n| crate::data::wire(&n.to_value())),
+            "ext": layer.get("ext").map(crate::data::wire),
         })
     }
 
@@ -1612,7 +1612,7 @@ impl Backend {
                     "fps": Self::node_num(asset.get("fps")),
                     "duration": Self::node_num(asset.get("dur")).or_else(|| Self::node_num(asset.get("duration"))),
                     "folderId": Self::node_str(asset.get("folder")),
-                    "ext": asset.get("ext").map(|n| crate::data::wire(&n.to_value())),
+                    "ext": asset.get("ext").map(crate::data::wire),
                 })
             })
             .collect()
@@ -1964,7 +1964,7 @@ impl Backend {
         };
         let comp_fps = pm_kernel::model::comp_node(root, p.snapshot.open_comp().as_deref())
             .and_then(|c| c.get("fps"))
-            .and_then(|n| n.to_value().as_f64())
+            .and_then(pm_model::Node::as_f64)
             .unwrap_or(30.);
         let mut defaults = self.export_defaults(root, comp_fps);
         if defaults["fps"]
@@ -1975,7 +1975,7 @@ impl Backend {
         }
         defaults["fps"] = json!(fps);
         defaults[pm_kernel::commands::comps::EXPORT_RATE_CHOSEN] = json!(true);
-        let Ok(defaults) = pm_model::json::parse(&defaults.to_string()) else {
+        let Ok(defaults) = pm_model::json::from_serde(&defaults) else {
             return;
         };
         let request = Request::new(
@@ -2114,7 +2114,7 @@ impl Backend {
             // work area to use; say so in the sheet.
             let work = comp
                 .get("work")
-                .and_then(|w| crate::settings::work_span(&wire(&w.to_value())));
+                .and_then(|w| crate::settings::work_span(&wire(w)));
             if options["range"] == "work" && work.is_none() {
                 options["range"] = json!("all");
             }
@@ -2142,7 +2142,7 @@ impl Backend {
             // unchecked encoder says so until the sheet opens and checks.
             let work_area = comp
                 .get("work")
-                .and_then(|w| crate::settings::work_span(&wire(&w.to_value())));
+                .and_then(|w| crate::settings::work_span(&wire(w)));
             let last = &self.native.export["project"];
             let same = last["id"].as_str() == Some(p.project.as_str());
             let kept = |key: &str, default: Value| {
@@ -2176,7 +2176,7 @@ impl Backend {
         // work area starts as its whole length.
         let work_area = comp
             .get("work")
-            .and_then(|w| crate::settings::work_span(&wire(&w.to_value())));
+            .and_then(|w| crate::settings::work_span(&wire(w)));
         self.native.export["project"] = json!({"id":p.project,"name":name,"width":width,"height":height,"hasAudio":plan.has_audio,"captionLayers":plan.captions,"hasWorkArea":comp.get("work").is_some(),"workArea":work_area.map(|(a, b)| [a, b]),"duration":n("dur", 0.),"hdr":pm_kernel::model::project_output(root).hdr(),"summary":plan.summary,"note":plan.note});
         // A composition with 3D layers offers a per-export 3D quality; the sheet
         // names the composition's own preset as the default choice.
@@ -2192,7 +2192,7 @@ impl Backend {
             .as_ref()
             .is_none_or(|(key, _)| *key != comp_key)
         {
-            self.native.export_comp = Some((comp_key, std::sync::Arc::new(wire(&comp.to_value()))));
+            self.native.export_comp = Some((comp_key, std::sync::Arc::new(wire(comp))));
         }
         let comp_value = self.native.export_comp.as_ref().unwrap().1.clone();
         if let Some((_, label)) = pm_panel_studio3d::properties::export_quality(&comp_value, None) {
@@ -3869,7 +3869,7 @@ pub(crate) fn pin_speed_request(
         let after = constant_video_speed(&layer)?;
         let fps = pm_kernel::model::comp_node(root, loc.comp_id.as_deref())
             .and_then(|comp| comp.get("fps"))
-            .and_then(|value| value.to_value().as_f64())
+            .and_then(pm_model::Node::as_f64)
             .filter(|fps| fps.is_finite() && *fps > 0.)
             .unwrap_or(30.);
         (from_start || ((duration * before / after).max(1. / fps) - duration).abs() > 1e-8)

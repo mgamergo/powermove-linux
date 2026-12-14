@@ -739,7 +739,7 @@ fn value_to_json(value: &Value) -> Result<serde_json::Value, String> {
 }
 
 fn value_from_json(value: &serde_json::Value) -> Result<Value, String> {
-    pm_model::json::parse(&value.to_string())
+    pm_model::json::from_serde(value)
         .map_err(|error| format!("clipboard JSON is not a project value: {error}"))
 }
 

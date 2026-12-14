@@ -972,10 +972,7 @@ fn update_result(published: &pm_kernel::Published, layer: &str, revision: u64) -
             pm_kernel::model::layer_at(root, &pm_kernel::model::find_layer(root, layer)?)
         })
         .and_then(|layer| layer.get("d")?.get("importNotes"))
-        .map(|node| node.to_value());
-    let notes = notes
-        .as_ref()
-        .and_then(pm_model::Value::as_array)
+        .and_then(pm_model::Node::as_array)
         .into_iter()
         .flatten()
         .filter_map(|note| note.as_str().map(str::to_owned))
@@ -994,7 +991,7 @@ pub fn update_from_file(
     let root = published.snapshot.root().ok_or("Open a project first")?;
     let loc = pm_kernel::model::find_layer(root, layer).ok_or("The SVG group was removed")?;
     let group = pm_kernel::model::layer_at(root, &loc).ok_or("The SVG group was removed")?;
-    let wire = crate::data::wire(&group.to_value());
+    let wire = crate::data::wire(group);
     let source = &wire["d"]["svgSource"];
     let path = source["path"]
         .as_str()

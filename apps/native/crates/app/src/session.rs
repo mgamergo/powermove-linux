@@ -9815,7 +9815,7 @@ impl Controller {
             .as_ref()
             .map(|s| s.project.clone())
             .ok_or_else(|| "No open project".to_owned())?;
-        let patch_model = pm_model::json::parse(&patch.to_string()).map_err(|e| e.to_string())?;
+        let patch_model = pm_model::json::from_serde(patch).map_err(|e| e.to_string())?;
         let state = self.kernel.state();
         let mut preview_ui = state
             .ui

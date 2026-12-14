@@ -29,9 +29,9 @@ pub(crate) fn fail<T>(message: impl Into<String>) -> Result<T> {
     Err(Error(message.into()))
 }
 pub fn to_model(v: &Value) -> pm_model::Value {
-    pm_model::json::parse(&v.to_string()).expect("JSON is representable in pm-model")
+    pm_model::json::from_serde(v).expect("JSON is representable in pm-model")
 }
-pub fn from_model(v: &pm_model::Value) -> Result<Value> {
+pub fn from_model<T: pm_model::json::write::JsonTree>(v: &T) -> Result<Value> {
     serde_json::from_str(&pm_model::json::to_canonical_string(v)).map_err(|e| Error(e.to_string()))
 }
 

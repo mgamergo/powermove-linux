@@ -108,7 +108,7 @@ pub(crate) fn asset_names(
     assets
         .iter()
         .filter_map(|(id, record)| {
-            let name = record.get("name")?.to_value().as_str()?.to_owned();
+            let name = record.get("name")?.as_str()?.to_owned();
             Some((id.as_str()?.to_owned(), name))
         })
         .collect()

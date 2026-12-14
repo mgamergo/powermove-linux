@@ -16,7 +16,7 @@ pm-eval = { path = "../../../../engine/crates/pm-eval" }
 pm-panel-inspector = { path = "../panel-inspector" }
 pm-panel-studio3d = { path = "../panel-studio3d" }
 pm-scene3d = { path = "../scene3d" }
-pm-model = { path = "../../../../engine/crates/pm-model" }
+pm-model = { path = "../../../../engine/crates/pm-model", features = ["serde-json"] }
 serde_json = "1"
 pm-time = { path = "../../../../engine/crates/pm-time" }
 pm-protocol = { path = "../../../../engine/crates/pm-protocol" }

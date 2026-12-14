@@ -18,7 +18,7 @@ use std::{
         mpsc::SyncSender,
     },
 };
-pub(crate) fn wire(value: &pm_model::Value) -> Value {
+pub(crate) fn wire<T: pm_model::json::write::JsonTree>(value: &T) -> Value {
     serde_json::from_str(&pm_model::json::to_canonical_string(value)).expect("model JSON")
 }
 /// The effect parameter rows a binding writes, or `None` if it may not. A
@@ -66,7 +66,7 @@ pub(crate) fn effect_binding_rows<'a>(
         .then_some(found)
 }
 pub(crate) fn model(value: &Value) -> Result<pm_model::Value, String> {
-    pm_model::json::parse(&value.to_string()).map_err(|e| format!("{e:?}"))
+    pm_model::json::from_serde(value).map_err(|e| format!("{e:?}"))
 }
 static NEXT_WRITER: AtomicU32 = AtomicU32::new(10_000);
 struct Inflight {

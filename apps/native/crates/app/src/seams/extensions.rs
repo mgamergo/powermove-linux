@@ -286,7 +286,7 @@ fn scan_composition(
             let unsupported_revision = builtin
                 && kind == "effect"
                 && node.get("version").is_some_and(|version| {
-                    let raw = pm_model::json::to_canonical_string(&version.to_value());
+                    let raw = pm_model::json::to_canonical_string(version);
                     serde_json::from_str(&raw).ok().is_none_or(|v| {
                         pm_fx_defs::catalog::definition_for_file(id, Some(&v), saving_version)
                             .is_err()

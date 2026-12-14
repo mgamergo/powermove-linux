@@ -1198,7 +1198,7 @@ impl Builtins {
                     .snapshot
                     .root()
                     .and_then(|root| root.get("assets")?.get(id))
-                    .map(|record| crate::data::wire(&record.to_value()));
+                    .map(crate::data::wire);
                 timing = asset_timing(record.as_ref());
                 if request.sequence.is_none() {
                     relinked = relinked_sequence(record.as_ref(), &request.paths);
@@ -1906,7 +1906,7 @@ fn placement(
     let number = |key: &str, default: f64| {
         composition
             .get(key)
-            .and_then(|n| n.to_value().as_f64())
+            .and_then(pm_model::Node::as_f64)
             .unwrap_or(default)
     };
     let (fps, dur, w, h) = (
@@ -1978,7 +1978,7 @@ fn placement(
                 .iter()
                 .any(|(_, a)| a.get("kind").and_then(Value::as_str) == Some("model"))
             {
-                let wire = crate::data::wire(&composition.to_value());
+                let wire = crate::data::wire(composition);
                 let existing = wire["layers"].as_array().cloned().unwrap_or_default();
                 for args in pm_panel_studio3d::view::starter(&existing, &layer) {
                     commands.push(

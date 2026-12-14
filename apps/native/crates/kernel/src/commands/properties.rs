@@ -215,7 +215,7 @@ fn reset(
         };
         let value =
             pm_fx_defs::builtins().reset_default(values::text(&layer, "type")?, &key, context)?;
-        pm_model::json::parse(&value.to_string()).ok()
+        pm_model::json::from_serde(&value).ok()
     });
     keyframes::KeyframeCommand::Replace(Box::new(keyframes::ReplaceKeyframes {
         layer_id: layer_id.into(),

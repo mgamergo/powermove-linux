@@ -593,7 +593,7 @@ pub(crate) fn published(engine: &EngineService, p: &pm_kernel::Published) {
         .and_then(|root| {
             let open = p.snapshot.open_comp();
             let comp = pm_kernel::model::comp_node(root, open.as_deref()).unwrap_or(root);
-            comp.get("fps")?.to_value().as_f64()
+            comp.get("fps")?.as_f64()
         })
         .filter(|fps| *fps > 0.)
         .unwrap_or(30.);

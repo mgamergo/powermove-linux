@@ -42,7 +42,7 @@ pm-shell = { path = "../shell" }
 anyhow = "1"
 pm-kernel = { path = "../kernel" }
 pm-design = { path = "../design" }
-pm-model = { path = "../../../../engine/crates/pm-model" }
+pm-model = { path = "../../../../engine/crates/pm-model", features = ["serde-json"] }
 pm-gpu = { path = "../../../../engine/crates/pm-gpu" }
 pm-time = { path = "../../../../engine/crates/pm-time" }
 pm-protocol = { path = "../../../../engine/crates/pm-protocol" }
