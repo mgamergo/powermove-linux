@@ -668,6 +668,48 @@ fn application_extension_hosting_refusal_reaches_the_settings_backend() {
 }
 
 #[test]
+fn offline_panel_and_onboarding_prompts_remain_in_the_selected_composer() {
+    let actor = KernelActor::spawn(KernelConfig::default());
+    let panels = Builtins::application(actor.handle(), || {}, None).unwrap();
+    assert_eq!(
+        panels.ask_agent("Ask"),
+        Err("Open the Agent panel to ask it.".to_owned())
+    );
+    finish(panels.mount("agent").unwrap());
+    finish(panels.show("agent").unwrap());
+    assert_eq!(panels.ask_agent("Ask"), Ok(false));
+    let (agent, link) = panels.agent_state().unwrap();
+    {
+        let mut state = agent.shared();
+        let thread = state.panel.active_id().to_owned();
+        let session = state.panel.session(&thread).unwrap();
+        assert_eq!(session.settings.access, pm_agents::Access::Project);
+        assert_eq!(session.draft.text(), "Ask");
+        assert!(session.run.is_none());
+        let epoch = session.composer_epoch();
+
+        let request = ProjectPrompt::Onboarding {
+            provider: pm_agents::Provider::Chatgpt,
+            model: "unknown-model",
+            effort: "unknown-effort",
+        };
+        let effect = request
+            .prepare(&mut state, &link, &thread, "Edit", agent_host::now_ms())
+            .unwrap();
+        assert!(effect.is_none());
+        let session = state.panel.session(&thread).unwrap();
+        assert_eq!(session.settings.provider, pm_agents::Provider::Chatgpt);
+        assert!(session.settings.model.is_empty());
+        assert!(session.settings.effort.is_empty());
+        assert_eq!(session.draft.text(), "Edit");
+        assert!(session.composer_epoch() > epoch);
+        assert!(session.run.is_none());
+    }
+    panels.close();
+    actor.shutdown();
+}
+
+#[test]
 fn bring_my_workspace_opens_a_thread_with_the_request_and_sends_the_agent_its_steps() {
     let actor = KernelActor::spawn(KernelConfig::default());
     let panels = Builtins::application(actor.handle(), || {}, None).unwrap();

@@ -109,6 +109,7 @@ pub(crate) struct Backend {
     timeline_waiter: Option<(HostRequest, SyncSender<HostAck>)>,
 }
 impl Backend {
+    #[cfg(test)]
     pub fn new(
         kernel: KernelHandle,
         identity: Identity,
