@@ -206,7 +206,7 @@ impl<'d> Comp<'d> {
     pub fn rate(&self) -> Option<IngestRate> {
         *self
             .rate
-            .get_or_init(|| IngestRate::of_composition(&self.node.to_value_shallow_rate()).ok())
+            .get_or_init(|| IngestRate::of_composition(self.node).ok())
     }
 
     /// `comp.layers`, or no layers when it is not an array.
@@ -373,23 +373,6 @@ pub(crate) fn layer_position(layers: &[Node], layer: &Node) -> Option<usize> {
     let offset = (std::ptr::from_ref(layer) as usize).checked_sub(start)?;
     let size = std::mem::size_of::<Node>();
     (offset < std::mem::size_of_val(layers) && offset.is_multiple_of(size)).then(|| offset / size)
-}
-
-trait RateSource {
-    fn to_value_shallow_rate(&self) -> pm_model::Value;
-}
-
-impl RateSource for Node {
-    /// Only the members `IngestRate::of_composition` reads.
-    fn to_value_shallow_rate(&self) -> pm_model::Value {
-        let mut map = pm_model::Map::new();
-        for key in ["fps", "fpsRational"] {
-            if let Some(v) = self.get(key) {
-                map.insert(key, v.to_value());
-            }
-        }
-        pm_model::Value::Object(map)
-    }
 }
 
 /// A layer id as a `Map` key (SameValueZero): strings, numbers, booleans.

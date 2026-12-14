@@ -21,6 +21,29 @@ const NTSC_FLOATS: [(f64, Rate); 4] = [
     (29.97002997, Rate::FPS_29_97),
 ];
 
+#[test]
+fn published_compositions_use_the_same_rate_as_their_editable_form() {
+    for text in [
+        r#"{"fps":29.97,"fpsRational":[30000,1001]}"#,
+        r#"{"fps":24,"fpsRational":[30,1]}"#,
+        r#"{"fps":23.976,"fpsRational":[24,1,1]}"#,
+        r#"{"fps":25,"fpsRational":[0.5,1]}"#,
+        r#"{"fps":30,"name":"\ud800"}"#,
+        r#"{"fpsRational":[30000,1001]}"#,
+        r#"{"fps":0}"#,
+        "null",
+    ] {
+        let value = parse(text).unwrap();
+        let expected = IngestRate::from_document(
+            pm_model::ingest::fps_rational_of(value.get("fpsRational")),
+            value.get("fps").and_then(Value::as_f64),
+        );
+        assert_eq!(IngestRate::of_composition(&value), expected, "{text}");
+        let node = pm_model::Node::from_value(value, 0);
+        assert_eq!(IngestRate::of_composition(&node), expected, "{text}");
+    }
+}
+
 fn rate(fps: f64) -> IngestRate {
     IngestRate::from_document(None, Some(fps)).unwrap()
 }

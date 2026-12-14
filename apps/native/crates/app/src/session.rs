@@ -9075,12 +9075,7 @@ impl Controller {
     }
 }
 fn composition_rate(composition: &pm_model::Node) -> pm_time::Rate {
-    let rational = composition.get("fpsRational").map(|n| n.to_value());
-    pm_model::ingest::IngestRate::from_document(
-        pm_model::ingest::fps_rational_of(rational.as_ref()),
-        composition.get("fps").and_then(pm_model::Node::as_f64),
-    )
-    .map_or(pm_time::Rate::FPS_30, |r| r.rate)
+    pm_model::IngestRate::of_composition(composition).map_or(pm_time::Rate::FPS_30, |r| r.rate)
 }
 
 /// Status note for a save in flight, including saves started by MCP or the
