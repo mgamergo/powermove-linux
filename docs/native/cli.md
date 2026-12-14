@@ -5,28 +5,20 @@ It uses the kernel actor and the frozen MCP catalog, planners and read digests.
 No Node, Chromium, GPUI, WebKit, installed profile discovery or display server is
 needed for project reads, edits, validation or migration dry-runs.
 
-The existing engine `pm-cli` render/parity/scope binary remains unchanged because
-it still has consumers. This new entrypoint is an isolated nested workspace with
-its own committed lockfile. Putting an independent workspace at
-`apps/native/crates/cli` would conflict with the native workspace's `crates/*`
-membership; joining either parent instead would require changing its lockfile,
-which is outside this lane. Both parent workspaces remain valid. No new
-`apps/native/crates/cli` is created. Integrating the two CLI entrypoints and any
-parent-workspace lock update is later integration work; do not install both
-binaries under the same name.
+The native CLI belongs to the native Cargo workspace and shares the app's
+lockfile and renderer patches. The engine's separate parity and rendering
+commands also build a binary named `pm-cli`. Use separate target directories
+if you need both binaries at once.
 
 ## Build and commands
 
-From the repository root (the session activation script supplies Rust and the
-build target directory):
+From the repository root, run the following with Rust 1.96.1.
 
 ```sh
-source /workspace/.tools/activate.sh
-cd /workspace/powermove/engine
-cargo +1.96.1 build --locked --manifest-path crates/pm-cli/native/Cargo.toml
-cargo +1.96.1 test --locked --manifest-path crates/pm-cli/native/Cargo.toml -p pm-native-cli
-cargo +1.96.1 clippy --locked --manifest-path crates/pm-cli/native/Cargo.toml -p pm-native-cli --all-targets --no-deps -- -D warnings
-cargo +1.96.1 fmt --manifest-path crates/pm-cli/native/Cargo.toml -p pm-native-cli --check
+cargo +1.96.1 build --locked --manifest-path apps/native/Cargo.toml -p pm-native-cli
+cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-native-cli
+cargo +1.96.1 clippy --locked --manifest-path apps/native/Cargo.toml -p pm-native-cli --all-targets --no-deps -- -D warnings
+cargo +1.96.1 fmt --manifest-path apps/native/Cargo.toml -p pm-native-cli --check
 ```
 
 On macOS use the existing `engine/env.sh` toolchain/FFmpeg setup. The CLI forwards

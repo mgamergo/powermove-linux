@@ -205,21 +205,14 @@ paths preserved, existing v1.2.0/v1.3.0 references available): **273 passed,
 0 failed, 1 pre-existing ignored**. This is a Linux regression check, not a
 successful run of the macOS workspace or its shared lock.
 
-Run the crate checks with the repository toolchain:
+Run the production package and its integration tests from the repository
+root with Rust 1.96.1. The Linux and macOS builds share the native lockfile.
 
 ```sh
-source /workspace/.tools/activate.sh
-cd /workspace/powermove
-cargo +1.96.1 test --locked --manifest-path apps/native/crates/panel-media/isolated/Cargo.toml
-cargo +1.96.1 clippy --locked --manifest-path apps/native/crates/panel-media/isolated/Cargo.toml --all-targets -- -D warnings
-cargo +1.96.1 fmt --manifest-path apps/native/crates/panel-media/isolated/Cargo.toml --check
+cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-panel-media
+cargo +1.96.1 clippy --locked --manifest-path apps/native/Cargo.toml -p pm-panel-media --all-targets --no-deps -- -D warnings
+cargo +1.96.1 fmt --manifest-path apps/native/Cargo.toml -p pm-panel-media --check
 ```
-
-The requested `cd apps/native && cargo test --locked -p pm-panel-media` was
-attempted. It refuses because the **shared Cargo.lock needs the new workspace
-member**; that lock is outside this lane's write ownership. The integrating lane
-must update it and rerun the native workspace checks. No shared lock/manifests,
-other crates, app, vendor, spikes or private docs were edited.
 
 macOS verification must cover native pickers and Finder failure/success,
 actual import/archive/relink/undo byte provenance, image sequences and Option

@@ -156,8 +156,7 @@ capturing projects. Failed preflights stop setup and retain private diagnostics
 with `--retain-for-debug`. Rotation qualification remains a separate explicit
 `synthetic.py --rotated` check; the production guard is intentionally unchanged.
 
-Portable checks live in the standalone workspace `tools/corpus/checks` (own
-lockfile). Build `pm-glsl-compiler` with `--locked` from `engine`, export its
+Portable checks in `tools/corpus/checks` share the native workspace lockfile. Build `pm-glsl-compiler` with `--locked` from `engine`, export its
 absolute path as `POWERMOVE_GLSL_COMPILER`, then run:
 
 ```sh

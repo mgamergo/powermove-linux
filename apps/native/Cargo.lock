@@ -6761,6 +6761,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "pm-corpus-checks"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "pm-glsl",
+ "pm-kernel",
+ "pm-model",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "pm-design"
 version = "0.1.0"
 dependencies = [
@@ -7215,6 +7227,30 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "zeroize",
+]
+
+[[package]]
+name = "pm-native-cli"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "blake3",
+ "fs2",
+ "libc",
+ "pm-engine-service",
+ "pm-export",
+ "pm-first-launch",
+ "pm-kernel",
+ "pm-mcp",
+ "pm-media",
+ "pm-model",
+ "pm-protocol",
+ "pm-render",
+ "pm-text",
+ "pm-time",
+ "png",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
