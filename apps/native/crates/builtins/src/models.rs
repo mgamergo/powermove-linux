@@ -2446,20 +2446,18 @@ impl Backend {
         // combined position sibling keys so multi-keyframe & multi-layer easing
         // updates every selected track cleanly without failing on a locked layer
         // when unlocked keyframes are also selected.
-        let index = pm_panel_timeline::TimelineIndex::from_snapshot(&p.snapshot);
         let mut model = pm_panel_timeline::TimelineModel::default();
         model.sync(&p);
+        let index = &model.index;
         let expanded = model.expand_graph_keys(&raw_keys);
-        let mut unlocked_keys: Vec<String> = Vec::with_capacity(expanded.len());
-        for id in &expanded {
-            if let Some((layer, _, _)) = index.key(id) {
-                if !layer.effectively_locked {
-                    unlocked_keys.push(id.clone());
-                }
-            } else {
-                unlocked_keys.push(id.clone());
-            }
-        }
+        let unlocked_keys: Vec<String> = expanded
+            .into_iter()
+            .filter(|id| {
+                index
+                    .key(id)
+                    .is_none_or(|(layer, _, _)| !layer.effectively_locked)
+            })
+            .collect();
         let key_ids = if unlocked_keys.is_empty() {
             raw_keys
         } else {
@@ -2485,28 +2483,26 @@ impl Backend {
                     continue;
                 }
                 for channel in &layer.channels {
-                    let sel: Vec<bool> = channel
+                    let mut selected = channel
                         .keys
                         .iter()
-                        .map(|k| id_set.contains(k.id.as_str()))
-                        .collect();
-                    let len = channel.keys.len();
-                    for i in 0..len {
-                        if !sel[i] {
-                            continue;
-                        }
-                        let prev_sel = i > 0 && sel[i - 1];
-                        let next_sel = i + 1 < len && sel[i + 1];
-                        if prev_sel || next_sel {
-                            if next_sel {
-                                out_only.push(channel.keys[i].id.clone());
+                        .map(|k| (k, id_set.contains(k.id.as_str())))
+                        .peekable();
+                    let mut previous = false;
+                    while let Some((key, current)) = selected.next() {
+                        if current {
+                            let next = selected.peek().is_some_and(|(_, selected)| *selected);
+                            if next {
+                                out_only.push(key.id.clone());
                             }
-                            if prev_sel {
-                                in_only.push(channel.keys[i].id.clone());
+                            if previous {
+                                in_only.push(key.id.clone());
                             }
-                        } else {
-                            isolated.push(channel.keys[i].id.clone());
+                            if !previous && !next {
+                                isolated.push(key.id.clone());
+                            }
                         }
+                        previous = current;
                     }
                 }
             }

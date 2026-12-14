@@ -354,9 +354,13 @@ impl TimelineIndex {
         self.source.as_ref()?.root()
     }
 
-    /// The native painter and panel outline read the same immutable index.
+    /// Reuse the timeline's index when a command reads the same publication.
     /// Weak entries never keep a closed document or an old edit alive.
-    pub(crate) fn shared(snapshot: &Snapshot, previous: &Self) -> Arc<Self> {
+    pub fn for_snapshot(snapshot: &Snapshot) -> Arc<Self> {
+        Self::shared(snapshot, None)
+    }
+
+    pub(crate) fn shared(snapshot: &Snapshot, previous: Option<&Self>) -> Arc<Self> {
         type Key = (u64, u64, u64);
         static INDEXES: OnceLock<Mutex<HashMap<Key, Weak<TimelineIndex>>>> = OnceLock::new();
         let mut indexes = INDEXES.get_or_init(Default::default).lock().unwrap();
@@ -371,7 +375,10 @@ impl TimelineIndex {
         if let Some(index) = indexes.get(&key).and_then(Weak::upgrade) {
             return index;
         }
-        let index = Arc::new(previous.updated(snapshot));
+        let index = Arc::new(previous.map_or_else(
+            || Self::from_snapshot(snapshot),
+            |old| old.updated(snapshot),
+        ));
         indexes.insert(key, Arc::downgrade(&index));
         index
     }
@@ -1158,6 +1165,11 @@ impl TimelineIndex {
     pub fn layer(&self, id: &str) -> Option<&Layer> {
         self.by_id.get(id).map(|i| &*self.layers[*i])
     }
+    /// The layer as stored, including media details that the timeline does
+    /// not index. A skipped or duplicate layer can change its source ordinal.
+    pub fn source_layer(&self, id: &str) -> Option<&Node> {
+        self.source_layers().get(self.source_ordinal(id)?)
+    }
     pub fn has_locked_descendant(&self, group: &str) -> bool {
         self.layer_ordinal(group)
             .is_some_and(|i| self.locked_descendants[i])
@@ -1671,6 +1683,33 @@ fn part_channel_label(field: &str) -> String {
         "visible" => "Visible".into(),
         other => pm_surface::humanize(other),
     }
+}
+
+#[test]
+fn commands_reuse_the_live_index_only_for_the_same_document_edition() {
+    let make = |id: &str| {
+        let doc = pm_model::json::parse(&format!(r#"{{"layers":[{{}},{{"id":"{id}","dur":1}}]}}"#))
+            .unwrap();
+        pm_kernel::Snapshot {
+            doc_id: 42,
+            revision: 1,
+            document: Arc::new(pm_model::Document::new(Some(doc), 1)),
+            extension_bundle: Default::default(),
+        }
+    };
+    let a = make("a");
+    let live = TimelineIndex::shared(&a, Some(&TimelineIndex::default()));
+    assert!(Arc::ptr_eq(&live, &TimelineIndex::for_snapshot(&a.clone())));
+    let b = TimelineIndex::for_snapshot(&make("b"));
+    assert!(!Arc::ptr_eq(&live, &b));
+    assert_eq!(
+        b.source_layer("b")
+            .unwrap()
+            .get("id")
+            .and_then(Node::as_str),
+        Some("b")
+    );
+    assert!(b.source_layer("a").is_none());
 }
 
 #[cfg(test)]

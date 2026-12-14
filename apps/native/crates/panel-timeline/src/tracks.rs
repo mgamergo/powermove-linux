@@ -575,12 +575,27 @@ pub fn shown(index: &TimelineIndex, reveal: &RevealState) -> HashMap<String, cra
 /// (a layer's stored `track`), for an edit that must keep clips on their
 /// tracks (`TimingCommand::InTracks`).
 pub fn relative_lanes(index: &TimelineIndex, reveal: &RevealState) -> Vec<(String, u32)> {
-    plan_move(index, reveal, &[], 0., LaneDelta::default())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|l| (l.id, u32::try_from(l.track).unwrap_or(u32::MAX)))
-        .collect()
+    layout(index, reveal).relative_lanes(index)
 }
+
+impl Layout {
+    /// Preserve the stack order of a zero-distance drag without repacking tracks.
+    pub fn relative_lanes(&self, index: &TimelineIndex) -> Vec<(String, u32)> {
+        arrange(
+            index,
+            self,
+            |_| false,
+            LaneDelta::default(),
+            |i, track| {
+                (
+                    index.layers[i].id.clone(),
+                    u32::try_from(track).unwrap_or(u32::MAX),
+                )
+            },
+        )
+    }
+}
+
 /// Where a new layer made over `from..end` goes in Tracks (PM-512): the
 /// lowest track above every clip of its area it overlaps (a new track when
 /// that is past the last), and the stack place directly above the topmost of
@@ -670,18 +685,32 @@ pub fn plan_move(
         }
     }
     let current = layout(index, reveal);
+    Ok(arrange(
+        index,
+        &current,
+        |i| roots[i],
+        lanes,
+        |i, track| {
+            let layer = &index.layers[i];
+            MovedLayer {
+                id: layer.id.clone(),
+                from: layer.from + if shifted[i] { delta } else { 0. },
+                track,
+            }
+        },
+    ))
+}
+
+fn arrange<T>(
+    index: &TimelineIndex,
+    current: &Layout,
+    is_root: impl Fn(usize) -> bool,
+    lanes: LaneDelta,
+    emit: impl Fn(usize, usize) -> T,
+) -> Vec<T> {
     let bands: HashMap<_, _> = current.bands.iter().map(|b| (b.id.as_str(), b)).collect();
     let mut desired: Vec<_> = index.layers.iter().map(|l| l.preferred_track).collect();
     let mut out = Vec::with_capacity(index.layers.len());
-    let emit = |i: usize, track| {
-        let l = &index.layers[i];
-        MovedLayer {
-            id: l.id.clone(),
-            from: l.from + if shifted[i] { delta } else { 0. },
-            track,
-        }
-    };
-
     // An explicit stack emits each sorted sibling followed by its members.
     // Disconnected cycles and children of non-groups keep their stored tracks.
     let mut visited = vec![false; index.layers.len()];
@@ -715,7 +744,7 @@ pub fn plan_move(
                 .by_id
                 .get(&layer.id)
                 .map_or(layer.preferred_track, |p| p.track);
-            desired[i] = if roots[i] {
+            desired[i] = if is_root(i) {
                 let area = root_area.unwrap_or_else(|| area(&layer.kind));
                 let limit = band.map_or_else(
                     || match area {
@@ -733,7 +762,7 @@ pub fn plan_move(
         for current_area in [Area::Video, Area::Audio, Area::Captions] {
             let in_area = |i: usize| area(&index.layers[i].kind) == current_area;
             let mut sorted: Vec<_> = siblings.iter().copied().filter(|&i| in_area(i)).collect();
-            sorted.sort_by_key(|&i| std::cmp::Reverse((desired[i], roots[i])));
+            sorted.sort_by_key(|&i| std::cmp::Reverse((desired[i], is_root(i))));
             for (slot, i) in siblings.iter_mut().filter(|i| in_area(**i)).zip(sorted) {
                 *slot = i;
             }
@@ -750,5 +779,5 @@ pub fn plan_move(
             out.push(emit(i, layer.preferred_track));
         }
     }
-    Ok(out)
+    out
 }

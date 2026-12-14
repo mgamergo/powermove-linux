@@ -3355,7 +3355,12 @@ impl TimelineSurface {
             });
         let across = match (&layer, edge) {
             (Some(layer), Some(edge)) if self.model.mode == TimelineMode::Tracks => {
-                crate::transitions::neighbour(&self.model.index, &self.model.reveal, layer, edge)
+                crate::transitions::neighbour(
+                    &self.model.index,
+                    &self.model.track_layout(),
+                    layer,
+                    edge,
+                )
             }
             _ => None,
         };
@@ -7813,8 +7818,7 @@ struct Presenter<'a> {
     sources: Sources,
     wanted: RefCell<Vec<crate::waveforms::Key>>,
     published: &'a Published,
-    layers: std::collections::HashMap<String, &'a pm_model::Node>,
-    composition: Option<&'a str>,
+    index: &'a pm_panel_timeline::TimelineIndex,
 }
 impl Presenter<'_> {
     /// A clip's sound as its waveform draws it: the streams its asset plays,
@@ -7831,7 +7835,7 @@ impl Presenter<'_> {
             .snapshot
             .root()
             .and_then(|root| root.get("assets")?.get(asset));
-        let node = self.layers.get(&layer.id)?;
+        let node = self.index.source_layer(&layer.id)?;
         let trim = node.get("d").and_then(|d| d.get("trim"))
             .and_then(|trim| trim.get("v").unwrap_or(trim).as_f64())
             .filter(|trim| trim.is_finite())
@@ -7841,7 +7845,13 @@ impl Presenter<'_> {
             Some(levels) => Some(pm_panel_timeline::render::Waveform {
                 levels,
                 trim,
-                map: time_map(self.published, node, self.composition, layer.from, layer.duration),
+                map: time_map(
+                    self.published,
+                    node,
+                    self.index.comp_id.as_deref(),
+                    layer.from,
+                    layer.duration,
+                ),
             }),
             None => {
                 self.wanted.borrow_mut().push(key);
@@ -7896,7 +7906,7 @@ impl ModelPresenter for Presenter<'_> {
         if layer.kind != "captions" {
             return vec![];
         }
-        let Some(node) = self.layers.get(&layer.id) else {
+        let Some(node) = self.index.source_layer(&layer.id) else {
             return vec![];
         };
         let Some(cues) = node.get("d").and_then(|d| d.get("cues")) else {
@@ -7921,7 +7931,7 @@ impl ModelPresenter for Presenter<'_> {
         if layer.kind != "text" {
             return vec![];
         }
-        let Some(node) = self.layers.get(&layer.id) else {
+        let Some(node) = self.index.source_layer(&layer.id) else {
             return vec![];
         };
         let Some(animators) = node.get("d").and_then(|d| d.get("animators")) else {
@@ -8083,24 +8093,12 @@ fn build_with(
         (disclosure || model.mode != previous_mode)
             && runtime.update_timeline_outline(model.clone(), true)
     });
-    let layers = published
-        .snapshot
-        .root()
-        .and_then(|root| pm_kernel::model::comp_node(root, model.index.comp_id.as_deref()))
-        .into_iter()
-        .flat_map(pm_kernel::model::layers_of)
-        .filter_map(|node| {
-            let id = node.get("id")?.as_str()?.to_owned();
-            Some((id, node))
-        })
-        .collect();
     let presenter = Presenter {
         offline,
         sources,
         wanted: Default::default(),
         published: &published,
-        layers,
-        composition: model.index.comp_id.as_deref(),
+        index: &model.index,
     };
     let scene = match Scene::from_model_reusing(&model, &presenter, tokens, 0., previous) {
         Ok(scene) => scene,

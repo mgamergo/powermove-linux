@@ -37,27 +37,27 @@ pub(crate) fn place_on_top(
     time: f64,
     duration: Option<f64>,
 ) -> Option<(u32, usize)> {
-    if !shows_tracks(published) {
-        return None;
-    }
+    let reveal = track_reveal(published)?;
     let fps = comp_number(published, "fps")
         .filter(|f| *f > 0.)
         .unwrap_or(30.);
     let from = (time * fps).round() / fps;
     let comp_end = comp_number(published, "dur").unwrap_or(0.);
     let end = from + duration.unwrap_or_else(|| (comp_end - from).max(0.1));
-    let mut view = pm_panel_timeline::TimelineModel::default();
-    view.restore_ui(&published.ui_state);
-    let index = pm_panel_timeline::TimelineIndex::from_snapshot(&published.snapshot);
-    let (track, at) = pm_panel_timeline::tracks::top_place(&index, &view.reveal, kind, from, end);
+    let index = pm_panel_timeline::TimelineIndex::for_snapshot(&published.snapshot);
+    let (track, at) = pm_panel_timeline::tracks::top_place(&index, &reveal, kind, from, end);
     Some((u32::try_from(track).ok()?, at))
 }
 
 /// Whether the timeline shows tracks (its published view).
 pub(crate) fn shows_tracks(published: &Published) -> bool {
+    track_reveal(published).is_some()
+}
+
+pub(crate) fn track_reveal(published: &Published) -> Option<pm_panel_timeline::RevealState> {
     let mut view = pm_panel_timeline::TimelineModel::default();
     view.restore_ui(&published.ui_state);
-    view.mode == pm_panel_timeline::TimelineMode::Tracks
+    (view.mode == pm_panel_timeline::TimelineMode::Tracks).then_some(view.reveal)
 }
 
 /// A number of the open composition (`w`, `h`, `fps`, `dur`): the one being
@@ -68,7 +68,6 @@ pub(crate) fn comp_number(published: &Published, key: &str) -> Option<f64> {
     pm_kernel::model::comp_node(root, open.as_deref())
         .or_else(|| pm_kernel::model::comp_node(root, None))?
         .get(key)?
-        .to_value()
         .as_f64()
 }
 /// The Text tool follows v1 in Layers; Tracks titles use five seconds.

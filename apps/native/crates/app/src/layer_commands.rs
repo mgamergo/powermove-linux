@@ -64,13 +64,11 @@ fn kind(layer: &Value) -> Option<&str> {
 /// clip on the track it shows on (`TimingCommand::InTracks`); in the Layers
 /// timeline it is After Effects' layer edit, as it is.
 pub(crate) fn in_tracks(published: &Published, command: TimingCommand) -> TimingCommand {
-    let mut view = pm_panel_timeline::TimelineModel::default();
-    view.restore_ui(&published.ui_state);
-    if view.mode != pm_panel_timeline::TimelineMode::Tracks {
+    let Some(reveal) = crate::layer_placement::track_reveal(published) else {
         return command;
-    }
-    let index = pm_panel_timeline::TimelineIndex::from_snapshot(&published.snapshot);
-    pm_panel_timeline::tracks::in_tracks(&index, &view.reveal, command)
+    };
+    let index = pm_panel_timeline::TimelineIndex::for_snapshot(&published.snapshot);
+    pm_panel_timeline::tracks::in_tracks(&index, &reveal, command)
 }
 
 fn plain(label: &str, commands: Vec<Command>) -> Plan {
@@ -2106,13 +2104,11 @@ fn ripple_delete(
         }
     }
     let mut commands: Vec<Command> = vec![];
-    if shows_tracks(published) {
-        let mut view = pm_panel_timeline::TimelineModel::default();
-        view.restore_ui(&published.ui_state);
-        let index = pm_panel_timeline::TimelineIndex::from_snapshot(&published.snapshot);
+    if let Some(reveal) = crate::layer_placement::track_reveal(published) {
+        let index = pm_panel_timeline::TimelineIndex::for_snapshot(&published.snapshot);
         commands.push(
             TimingCommand::PinTracks {
-                lanes: pm_panel_timeline::tracks::relative_lanes(&index, &view.reveal),
+                lanes: pm_panel_timeline::tracks::relative_lanes(&index, &reveal),
             }
             .into(),
         );

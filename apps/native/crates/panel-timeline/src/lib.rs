@@ -417,7 +417,7 @@ impl TimelineModel {
             if !same_composition {
                 self.focused_group = None;
             }
-            self.index = TimelineIndex::shared(&published.snapshot, &self.index);
+            self.index = TimelineIndex::shared(&published.snapshot, Some(&self.index));
             if self.focused_group.is_some() && self.active_focused_group().is_none() {
                 self.focused_group = None;
             }

@@ -2093,7 +2093,7 @@ impl Controller {
         let Some(published) = self.published.clone() else {
             return;
         };
-        let index = pm_panel_timeline::TimelineIndex::from_snapshot(&published.snapshot);
+        let index = pm_panel_timeline::TimelineIndex::for_snapshot(&published.snapshot);
         let owner = index.locking_layer(layer_id);
         let owner_id = owner
             .map(|l| l.id.clone())
@@ -2126,7 +2126,7 @@ impl Controller {
             self.note(message, cx);
             return;
         };
-        let index = pm_panel_timeline::TimelineIndex::from_snapshot(&published.snapshot);
+        let index = pm_panel_timeline::TimelineIndex::for_snapshot(&published.snapshot);
         let mut owners = Vec::new();
         for id in index.expanded_ids(published.selection.layers()) {
             if let Some(owner) = index.locking_layer(&id)

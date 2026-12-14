@@ -626,7 +626,7 @@ impl Controller {
             return cx.notify();
         };
         if let Some(published) = &self.published {
-            let index = pm_panel_timeline::TimelineIndex::from_snapshot(&published.snapshot);
+            let index = pm_panel_timeline::TimelineIndex::for_snapshot(&published.snapshot);
             if index.layer(&layer).is_some_and(|l| l.effectively_locked) {
                 self.show_locked_layer_toast_for(&layer, "add effect", cx);
                 return;
@@ -709,7 +709,9 @@ impl Controller {
             return cx.notify();
         };
         let edge = drop.edge.unwrap_or(Edge::In);
-        let index = pm_panel_timeline::TimelineIndex::from_snapshot(&published.snapshot);
+        let state = self.kernel.state();
+        let planner = crate::transitions::Planner::new(&published, &state, self.time());
+        let index = &planner.index;
         if let Some(locked_id) = std::iter::once(layer.as_str())
             .chain(drop.across.as_deref())
             .find(|id| index.layer(id).is_some_and(|l| l.effectively_locked))
@@ -718,11 +720,9 @@ impl Controller {
             self.show_locked_layer_toast_for(&locked_id, "add transition", cx);
             return;
         }
-        let placed = self.place_transition(&layer, edge, drop.across.as_deref(), id);
+        let placed = planner.place(&layer, edge, drop.across.as_deref(), id);
         // Named by the registry (a search row's label also names its group).
-        let label = self
-            .kernel
-            .state()
+        let label = state
             .provider("transitions", id)
             .and_then(|r| r.definition.get("label")?.as_str().map(str::to_owned))
             .unwrap_or_else(|| drop.label.clone());
@@ -738,10 +738,9 @@ impl Controller {
         let Some(published) = self.published.clone() else {
             return;
         };
-        let mut view = pm_panel_timeline::TimelineModel::default();
-        view.restore_ui(&published.ui_state);
-        let tracks = view.mode == pm_panel_timeline::TimelineMode::Tracks;
-        let index = pm_panel_timeline::TimelineIndex::from_snapshot(&published.snapshot);
+        let state = self.kernel.state();
+        let planner = crate::transitions::Planner::new(&published, &state, self.time());
+        let index = &planner.index;
         let clips: Vec<String> = published
             .selection
             .layers()
@@ -767,18 +766,14 @@ impl Controller {
             self.message = "Select a clip to add a transition to".into();
             return cx.notify();
         }
-        let label = self
-            .kernel
-            .state()
+        let label = state
             .provider("transitions", DEFAULT)
             .and_then(|r| r.definition.get("label")?.as_str().map(str::to_owned))
             .unwrap_or_else(|| "Crossfade".into());
         let (mut commands, mut notice, mut refused) = (vec![], None, None);
         for clip in &clips {
-            let across = tracks
-                .then(|| crate::transitions::neighbour(&index, &view.reveal, clip, Edge::In))
-                .flatten();
-            match self.place_transition(clip, Edge::In, across.as_deref(), DEFAULT) {
+            let across = planner.previous(clip);
+            match planner.place(clip, Edge::In, across.as_deref(), DEFAULT) {
                 Ok(placed) => {
                     commands.extend(placed.commands);
                     notice = notice.or(placed.notice);
@@ -825,96 +820,6 @@ impl Controller {
                 cx.notify();
             }
         }
-    }
-    /// The commands for transition `id` on `layer`'s `edge`, or across the
-    /// cut to `across` (the clip on the other side, on the same track). An
-    /// audio clip fades at its edge and crossfades across a cut.
-    pub(crate) fn place_transition(
-        &self,
-        layer: &str,
-        edge: pm_kernel::commands::effects::Edge,
-        across: Option<&str>,
-        id: &str,
-    ) -> Result<crate::transitions::Placed, String> {
-        use pm_kernel::commands::effects::Edge;
-        let published = self.published.clone().ok_or("No open project")?;
-        let state = self.kernel.state();
-        if let Some(other) = across {
-            let (outgoing, incoming) = match edge {
-                Edge::In => (other, layer),
-                Edge::Out => (layer, other),
-            };
-            let is_audio = |id| {
-                let root = published.snapshot.root()?;
-                let at = pm_kernel::model::find_layer(root, id)?;
-                let node = pm_kernel::model::layer_at(root, &at)?;
-                Some(node.get("type")?.as_str()? == "audio")
-            };
-            if is_audio(outgoing) == Some(false) && is_audio(incoming) == Some(false) {
-                use pm_kernel::commands::effects::{EffectCommand, add_transition};
-                let EffectCommand::SetTransition { transition, .. } =
-                    add_transition(&state, layer, edge, id, None).map_err(|e| e.to_string())?
-                else {
-                    unreachable!("add_transition returns a single-edge transition");
-                };
-                return Ok(crate::transitions::Placed {
-                    commands: vec![
-                        EffectCommand::SetPairedTransition {
-                            left: outgoing.to_owned(),
-                            right: incoming.to_owned(),
-                            transition,
-                            offset: None,
-                        }
-                        .into(),
-                    ],
-                    notice: None,
-                });
-            }
-            let wrap = |c| crate::layer_commands::in_tracks(&published, c);
-            return crate::transitions::across_cut(
-                &state,
-                &published,
-                outgoing,
-                incoming,
-                id,
-                0.5,
-                self.time(),
-                wrap,
-            );
-        }
-        let kind = published.snapshot.root().and_then(|root| {
-            let at = pm_kernel::model::find_layer(root, layer)?;
-            Some(
-                pm_kernel::model::layer_at(root, &at)?
-                    .get("type")?
-                    .to_value()
-                    .as_str()?
-                    .to_owned(),
-            )
-        });
-        let command: pm_kernel::Command = if kind.as_deref() == Some("audio") {
-            let mut patch = pm_model::Map::new();
-            let field = if edge == Edge::In {
-                "fadeIn"
-            } else {
-                "fadeOut"
-            };
-            patch.insert(field, pm_model::Value::Number(0.5));
-            pm_kernel::ContentCommand::Set {
-                layer_id: layer.to_owned(),
-                patch,
-                time: self.time(),
-            }
-            .into()
-        } else {
-            pm_kernel::commands::effects::add_transition(&state, layer, edge, id, None)
-                .map_err(|e| e.to_string())?
-                .into()
-        };
-        Ok(crate::transitions::Placed {
-            commands: vec![command],
-            notice: None,
-        })
     }
     pub(crate) fn place_project_items(
         &mut self,
