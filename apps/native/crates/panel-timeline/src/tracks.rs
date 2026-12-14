@@ -34,11 +34,18 @@ pub struct Layout {
     pub captions: usize,
     pub items: Vec<Item>,
     pub bands: Vec<Band>,
-    by_id: HashMap<String, usize>,
+    by_id: HashMap<String, Placement>,
+}
+#[derive(Clone, Debug, PartialEq)]
+struct Placement {
+    item: usize,
+    /// Packed base before adding the parent band's offset and group header.
+    track: usize,
+    rooted: bool,
 }
 impl Layout {
     pub fn item(&self, id: &str) -> Option<&Item> {
-        self.by_id.get(id).map(|i| &self.items[*i])
+        self.by_id.get(id).map(|p| &self.items[p.item])
     }
     /// Lanes top to bottom, as v1 and Premiere stack them: captions, then
     /// video from the highest track down to V1, then audio from A1 down.
@@ -106,28 +113,17 @@ pub fn layout_focused(
     reveal: &RevealState,
     focused_group: Option<&str>,
 ) -> Layout {
-    let children = index.children();
-    let roots = if let Some(gid) = focused_group {
-        children
-            .get(&Some(gid.to_owned()))
-            .cloned()
-            .unwrap_or_default()
-    } else {
-        index.roots(&children)
-    };
+    let roots = index.siblings(focused_group);
     let mut units = vec![Unit::default(); index.layers.len()];
-    let mut visited = HashSet::new();
-    let mut order = Vec::new();
-    let mut todo = roots.clone();
+    let mut visited = vec![false; units.len()];
+    let mut order = Vec::with_capacity(units.len());
+    let mut todo = roots.to_vec();
     while let Some(i) = todo.pop() {
-        if visited.insert(i) {
+        if !std::mem::replace(&mut visited[i], true) {
             order.push(i);
-            if let Some(kids) = children.get(&Some(index.layers[i].id.clone())) {
-                todo.extend(kids);
-            }
+            todo.extend(index.child_ordinals(i));
         }
     }
-    let mut built = HashSet::new();
     for i in order.into_iter().rev() {
         let l = &index.layers[i];
         if l.kind != "group" {
@@ -144,31 +140,21 @@ pub fn layout_focused(
                 ..Default::default()
             };
         } else {
-            let kids: Vec<_> = children
-                .get(&Some(l.id.clone()))
-                .into_iter()
-                .flatten()
+            // A zero-height unit has not been built yet (a cycle).
+            let kids: Vec<_> = index
+                .child_ordinals(i)
+                .iter()
                 .copied()
-                .filter(|k| built.contains(k))
+                .filter(|&k| units[k].height != 0)
                 .collect();
-            let from = kids
-                .iter()
-                .map(|k| units[*k].from)
-                .reduce(f64::min)
-                .unwrap_or(0.);
-            let end = kids
-                .iter()
-                .map(|k| units[*k].end)
-                .reduce(f64::max)
-                .unwrap_or(index.duration);
-            let (from, end) = if kids.is_empty() {
-                if l.duration > 0. {
-                    (l.from, l.from + l.duration)
-                } else {
-                    (0., index.duration)
-                }
-            } else {
-                (from, end)
+            let (from, end) = match kids.split_first() {
+                Some((&first, rest)) => rest
+                    .iter()
+                    .fold((units[first].from, units[first].end), |(from, end), &k| {
+                        (from.min(units[k].from), end.max(units[k].end))
+                    }),
+                None if l.duration > 0. => (l.from, l.from + l.duration),
+                None => (0., index.duration),
             };
             let open = !reveal
                 .layers
@@ -191,9 +177,12 @@ pub fn layout_focused(
                 tail: 0.,
             };
         }
-        built.insert(i);
     }
-    let mut out = Layout::default();
+    let mut out = Layout {
+        items: Vec::with_capacity(roots.len()),
+        by_id: HashMap::with_capacity(roots.len()),
+        ..Layout::default()
+    };
     for current in [Area::Video, Area::Audio, Area::Captions] {
         let roots: Vec<_> = roots
             .iter()
@@ -216,17 +205,25 @@ pub fn layout_focused(
         let mut todo: Vec<_> = roots
             .into_iter()
             .rev()
-            .map(|i| (i, 0usize, 0usize, None))
+            .map(|i| (i, 0usize, 0usize, None, index.parent_ordinal(i).is_none()))
             .collect();
-        let mut seen = HashSet::new();
-        while let Some((i, offset, depth, parent)) = todo.pop() {
-            if !seen.insert(i) {
+        visited.fill(false);
+        while let Some((i, offset, depth, parent, rooted)) = todo.pop() {
+            if std::mem::replace(&mut visited[i], true) {
                 continue;
             }
             let u = &units[i];
             let l = &index.layers[i];
             let base = offset.saturating_add(u.base);
-            out.by_id.insert(l.id.clone(), out.items.len());
+            // Cyclic groups remain visible but have no editable root.
+            out.by_id.insert(
+                l.id.clone(),
+                Placement {
+                    item: out.items.len(),
+                    track: u.base,
+                    rooted,
+                },
+            );
             out.items.push(Item {
                 id: l.id.clone(),
                 area: current,
@@ -248,7 +245,7 @@ pub fn layout_focused(
                 u.children
                     .iter()
                     .rev()
-                    .map(|k| (*k, base, depth + 1, Some(l.id.clone()))),
+                    .map(|k| (*k, base, depth + 1, Some(l.id.clone()), rooted)),
             );
         }
     }
@@ -273,71 +270,95 @@ fn pack(
     index: &TimelineIndex,
     held: &HashMap<String, crate::reveal::Held>,
 ) -> usize {
-    let holds: HashMap<usize, usize> = ids
-        .iter()
-        .filter_map(|&i| {
-            let u = &units[i];
-            held.get(&index.layers[i].id)
-                .filter(|h| (h.from - u.from).abs() < 1e-6 && (h.end - u.end).abs() < 1e-6)
-                .map(|h| (i, h.lane))
-        })
-        .collect();
-    if holds.is_empty() {
+    if held.is_empty() || ids.is_empty() {
         return pack_fresh(ids, units, index);
     }
-    // Held clips first, each on its lane when free there (an edited clip
-    // keeps its lane only if its time is unchanged); then every other one
-    // above whatever it overlaps (a new clip, or one an edit moved).
-    let overlap = |a: &Unit, b: (f64, f64)| a.held().0 < b.1 - 1e-5 && b.0 < a.held().1 - 1e-5;
-    // Each placed unit: its held time, its lanes, and its place in the stack.
-    let mut placed: Vec<(f64, f64, usize, usize, usize)> = Vec::new();
+    let held_lane = |i: usize, u: &Unit| {
+        held.get(&index.layers[i].id)
+            .filter(|h| (h.from - u.from).abs() < 1e-6 && (h.end - u.end).abs() < 1e-6)
+            .map(|h| h.lane)
+    };
+    // Index by the base lane, not by all lanes a group occupies. A stored
+    // track can be sparse and a nested group can be arbitrarily tall.
+    let mut placed = Occupied::default();
     let mut rest = Vec::new();
     for &i in ids.iter().rev() {
-        let u = &units[i];
-        match holds.get(&i).copied() {
-            Some(lane)
-                if !placed.iter().any(|&(f, e, lo, hi, _)| {
-                    overlap(u, (f, e)) && lane < hi && lo < lane + u.height
-                }) =>
-            {
-                placed.push((u.held().0, u.held().1, lane, lane + u.height, i));
-                units[i].base = lane;
-            }
-            _ => rest.push(i),
+        if let Some(base) = held_lane(i, &units[i])
+            && placed.blocked_until(&units[i], base).is_none()
+        {
+            placed.insert(i, &mut units[i], base);
+        } else {
+            rest.push(i);
         }
+    }
+    if placed.lanes.is_empty() {
+        return pack_fresh(ids, units, index);
     }
     for i in rest {
-        let u = &units[i];
-        // A clip getting its first lane (a new layer) goes above every clip
-        // it overlaps that is under it in the stack: the higher track is drawn
-        // on top, so the timeline never contradicts the picture. One an edit
-        // moved keeps its track where it can (nothing else re-packs).
-        let fresh = !held.contains_key(&index.layers[i].id);
-        let floor = placed
-            .iter()
-            .filter(|&&(f, e, _, _, at)| fresh && at > i && overlap(u, (f, e)))
-            .map(|&(_, _, _, hi, _)| hi)
-            .max()
-            .unwrap_or(0);
-        let mut base = floor.max(index.layers[i].preferred_track);
-        // Then the lowest lane from there free over its time.
-        loop {
-            let top = base + u.height;
-            match placed
-                .iter()
-                .filter(|&&(f, e, lo, hi, _)| overlap(u, (f, e)) && base < hi && lo < top)
-                .map(|&(_, _, _, hi, _)| hi)
-                .max()
-            {
-                Some(hi) => base = hi,
-                None => break,
+        let layer = &index.layers[i];
+        let mut base = layer.preferred_track;
+        // New clips must sit above every overlap below them in the stack.
+        // Moved clips can keep their preferred lane wherever it is free.
+        if !held.contains_key(&layer.id) {
+            let span = units[i].held();
+            for clip in placed.lanes.values().flatten() {
+                if clip.ordinal > i && clip.overlaps(span) {
+                    base = base.max(clip.top);
+                }
             }
         }
-        placed.push((u.held().0, u.held().1, base, base + u.height, i));
-        units[i].base = base;
+        while let Some(top) = placed.blocked_until(&units[i], base) {
+            base = top;
+        }
+        placed.insert(i, &mut units[i], base);
     }
-    placed.iter().map(|&(_, _, _, hi, _)| hi).max().unwrap_or(0)
+    placed.height
 }
+
+struct Clip {
+    span: (f64, f64),
+    top: usize,
+    ordinal: usize,
+}
+
+impl Clip {
+    fn overlaps(&self, (from, end): (f64, f64)) -> bool {
+        from < self.span.1 - 1e-5 && self.span.0 < end - 1e-5
+    }
+}
+
+#[derive(Default)]
+struct Occupied {
+    lanes: BTreeMap<usize, Vec<Clip>>,
+    tallest: usize,
+    height: usize,
+}
+
+impl Occupied {
+    fn blocked_until(&self, unit: &Unit, base: usize) -> Option<usize> {
+        let first = base.saturating_sub(self.tallest.saturating_sub(1));
+        let span = unit.held();
+        self.lanes
+            .range(first..base.saturating_add(unit.height))
+            .flat_map(|(_, lane)| lane)
+            .filter(|clip| base < clip.top && clip.overlaps(span))
+            .map(|clip| clip.top)
+            .max()
+    }
+
+    fn insert(&mut self, ordinal: usize, unit: &mut Unit, base: usize) {
+        unit.base = base;
+        let top = base.saturating_add(unit.height);
+        self.lanes.entry(base).or_default().push(Clip {
+            span: unit.held(),
+            top,
+            ordinal,
+        });
+        self.height = self.height.max(top);
+        self.tallest = self.tallest.max(unit.height);
+    }
+}
+
 fn pack_fresh(ids: &[usize], units: &mut [Unit], index: &TimelineIndex) -> usize {
     let mut starts: Vec<_> = ids.iter().map(|i| Total(units[*i].held().0)).collect();
     starts.sort();
@@ -470,44 +491,30 @@ pub fn move_order(
     let insert = anchor
         .and_then(|a| rest.iter().position(|id| id == a))
         .unwrap_or(rest.len());
-    let mut candidate = rest.clone();
-    for (i, id) in block.iter().enumerate() {
-        candidate.insert(insert + i, id);
-    }
+    let mut candidate = Vec::with_capacity(original.len());
+    candidate.extend_from_slice(&rest[..insert]);
+    candidate.extend_from_slice(&block);
+    candidate.extend_from_slice(&rest[insert..]);
     if candidate == original {
         return None;
     }
-    // The untouched layers the block passes.
-    let before = |order: &[&str], id: &str| {
-        order.iter().position(|x| *x == id) < order.iter().position(|x| *x == first)
-    };
     let root = index.layer(first)?;
+    let nodes = index.source_layers();
     let matte = |id: &str| {
         index
-            .source
-            .as_ref()
-            .and_then(|s| {
-                let root = s.root()?;
-                let loc = pm_kernel::model::find_layer(root, id)?;
-                let node = pm_kernel::model::layer_at(root, &loc)?;
-                Some(
-                    node.get("matteMode")
-                        .is_some_and(|m| !matches!(m.kind(), pm_model::NodeKind::Null)),
-                )
-            })
-            .unwrap_or(false)
+            .source_ordinal(id)
+            .and_then(|i| nodes.get(i))
+            .and_then(|node| node.get("matteMode"))
+            .is_some_and(|m| !matches!(m.kind(), pm_model::NodeKind::Null))
     };
     let three_d = block
         .iter()
         .any(|id| index.layer(id).is_some_and(|l| l.three_d));
     let block_matte = block.iter().any(|id| matte(id));
-    for id in &rest {
-        if before(&original, id) == before(&candidate, id) {
-            continue;
-        }
-        let Some(x) = index.layer(id) else {
-            return None;
-        };
+    // Exactly this slice of untouched layers changes sides of the block.
+    let old = index.layer_ordinal(first)?;
+    for id in &rest[old.min(insert)..old.max(insert)] {
+        let x = index.layer(id)?;
         if x.effectively_locked
             || area(&x.kind) != area(&root.kind)
             || x.group != root.group
@@ -542,18 +549,24 @@ pub fn move_order(
 /// through the next change (`RevealState::held`).
 pub fn shown(index: &TimelineIndex, reveal: &RevealState) -> HashMap<String, crate::reveal::Held> {
     let current = layout(index, reveal);
-    relative_lanes(index, reveal)
+    current
+        .by_id
         .into_iter()
-        .filter_map(|(id, lane)| {
-            let item = current.item(&id)?;
-            Some((
+        .map(|(id, placement)| {
+            let item = &current.items[placement.item];
+            let track = if placement.rooted {
+                placement.track
+            } else {
+                index.layer(&id).unwrap().preferred_track
+            };
+            (
                 id,
                 crate::reveal::Held {
-                    lane: lane as usize,
+                    lane: track.min(u32::MAX as usize),
                     from: item.from,
                     end: item.from + item.duration,
                 },
-            ))
+            )
         })
         .collect()
 }
@@ -598,7 +611,7 @@ pub fn top_place(
     let place = index
         .expanded_ids(&ids)
         .iter()
-        .filter_map(|id| index.layers.iter().position(|l| &l.id == id))
+        .filter_map(|id| index.layer_ordinal(id))
         .min()
         .unwrap_or(0);
     (track, place)
@@ -627,175 +640,115 @@ pub fn plan_move(
     lanes: LaneDelta,
 ) -> Result<Vec<MovedLayer>, crate::ModelError> {
     crate::interaction::finite(delta)?;
-    let selected: HashSet<_> = ids.iter().cloned().collect();
-    let mut roots = HashSet::new();
+    let selected: HashSet<_> = ids.iter().map(String::as_str).collect();
+    let mut roots = vec![false; index.layers.len()];
+    let mut shifted = vec![false; index.layers.len()];
+    let mut todo = Vec::new();
     for id in ids {
-        let l = index
-            .layer(id)
+        let i = index
+            .layer_ordinal(id)
             .ok_or_else(|| crate::ModelError::UnknownId(id.clone()))?;
-        let mut parent = l.group.as_ref();
+        let mut parent = index.parent_ordinal(i);
         let mut seen = HashSet::new();
-        let mut implied = false;
-        while let Some(id) = parent {
-            if !seen.insert(id) {
+        while let Some(p) = parent {
+            if !seen.insert(p) || selected.contains(index.layers[p].id.as_str()) {
                 break;
             }
-            if selected.contains(id) {
-                implied = true;
-                break;
-            }
-            parent = index.layer(id).and_then(|l| l.group.as_ref());
+            parent = index.parent_ordinal(p);
         }
-        if !implied {
-            roots.insert(id.clone());
+        if !parent.is_some_and(|p| selected.contains(index.layers[p].id.as_str())) {
+            roots[i] = true;
+            todo.push(i);
         }
     }
-    let shifted: HashSet<_> = index
-        .expanded_ids(&roots.iter().cloned().collect::<Vec<_>>())
-        .into_iter()
-        .collect();
-    for id in &shifted {
-        if index.layer(id).unwrap().effectively_locked {
-            return Err(crate::ModelError::Locked(id.clone()));
+    while let Some(i) = todo.pop() {
+        if !std::mem::replace(&mut shifted[i], true) {
+            if index.layers[i].effectively_locked {
+                return Err(crate::ModelError::Locked(index.layers[i].id.clone()));
+            }
+            todo.extend(index.child_ordinals(i));
         }
     }
     let current = layout(index, reveal);
     let bands: HashMap<_, _> = current.bands.iter().map(|b| (b.id.as_str(), b)).collect();
-    let children = index.children();
-    let mut out = Vec::new();
-    let mut todo = vec![(None, None)];
-    let mut seen = HashSet::new();
-    while let Some((parent, root_area)) = todo.pop() {
-        let siblings = children.get(&parent).cloned().unwrap_or_default();
-        let mut desired = HashMap::new();
-        for i in &siblings {
-            let l = &index.layers[*i];
-            let inner = bands
-                .get(l.id.as_str())
-                .map_or(0, |b| b.lane_end - b.lane_start);
-            let relative = current
-                .item(&l.id)
-                .and_then(|item| {
-                    let lane = item.lane.saturating_sub(inner);
-                    match parent.as_deref() {
-                        None => Some(lane),
-                        Some(p) => bands.get(p).map(|b| lane.saturating_sub(b.lane_start)),
-                    }
-                })
-                .unwrap_or(l.preferred_track);
-            let area = root_area.unwrap_or_else(|| area(&l.kind));
-            let limit = parent.as_deref().and_then(|p| bands.get(p)).map_or_else(
-                || match area {
-                    Area::Video => current.video,
-                    Area::Audio => current.audio,
-                    Area::Captions => current.captions.saturating_sub(1),
-                },
-                |b| b.lane_end - b.lane_start,
-            );
-            let lane = if roots.contains(&l.id) {
-                relative.saturating_add_signed(lanes.get(area)).min(limit)
-            } else {
-                relative
-            };
-            desired.insert(*i, lane);
+    let mut desired: Vec<_> = index.layers.iter().map(|l| l.preferred_track).collect();
+    let mut out = Vec::with_capacity(index.layers.len());
+    let emit = |i: usize, track| {
+        let l = &index.layers[i];
+        MovedLayer {
+            id: l.id.clone(),
+            from: l.from + if shifted[i] { delta } else { 0. },
+            track,
         }
-        let mut ordered = siblings.clone();
-        for current_area in [Area::Video, Area::Audio, Area::Captions] {
-            let slots: Vec<_> = siblings
-                .iter()
-                .enumerate()
-                .filter(|(_, i)| area(&index.layers[**i].kind) == current_area)
-                .map(|(position, i)| (position, *i))
-                .collect();
-            let mut sorted = slots.clone();
-            sorted.sort_by(|(a, ia), (b, ib)| {
-                desired[ib]
-                    .cmp(&desired[ia])
-                    .then_with(|| {
-                        roots
-                            .contains(&index.layers[*ib].id)
-                            .cmp(&roots.contains(&index.layers[*ia].id))
-                    })
-                    .then(a.cmp(b))
-            });
-            for ((position, _), (_, i)) in slots.into_iter().zip(sorted) {
-                ordered[position] = i;
-            }
-        }
-        // A flat task stack emits parents immediately before their members.
-        let mut emit = Vec::new();
-        for i in ordered {
-            if !seen.insert(i) {
+    };
+
+    // An explicit stack emits each sorted sibling followed by its members.
+    // Disconnected cycles and children of non-groups keep their stored tracks.
+    let mut visited = vec![false; index.layers.len()];
+    let mut tasks = vec![(None, None)];
+    while let Some((parent, root_area)) = tasks.pop() {
+        if let Some(i) = parent {
+            // A self-parent occupies a root sorting slot, but has no
+            // reachable parent. Emit it with the other orphans at the end.
+            if index.parent_ordinal(i) == Some(i) {
                 continue;
             }
-            let l = &index.layers[i];
-            let area = root_area.unwrap_or_else(|| area(&l.kind));
-            emit.push((
-                MovedLayer {
-                    id: l.id.clone(),
-                    from: l.from + if shifted.contains(&l.id) { delta } else { 0. },
-                    track: desired[&i],
-                },
-                if l.kind == "group" {
-                    Some((Some(l.id.clone()), Some(area)))
-                } else {
-                    None
-                },
-            ));
-        }
-        // Queue a separate traversal below; use output insertion frames to retain
-        // source order without recursion for deeply nested groups.
-        for (item, child) in emit {
-            out.push(item);
-            if let Some(child) = child {
-                todo.push(child);
+            visited[i] = true;
+            out.push(emit(i, desired[i]));
+            if index.layers[i].kind != "group" {
+                continue;
             }
         }
-    }
-    // Reorder into hierarchy order; sibling lane sorting is already represented
-    // by the order in each parent's output block.
-    let by_id: HashMap<_, _> = out
-        .iter()
-        .enumerate()
-        .map(|(i, l)| (l.id.clone(), i))
-        .collect();
-    let mut ordered = Vec::new();
-    let mut tasks: Vec<_> = out
-        .iter()
-        .filter(|l| {
-            index
-                .layer(&l.id)
-                .is_some_and(|l| l.group.as_ref().is_none_or(|p| index.layer(p).is_none()))
-        })
-        .map(|l| l.id.clone())
-        .rev()
-        .collect();
-    let mut visited = HashSet::new();
-    let mut new_children: HashMap<String, Vec<String>> = HashMap::new();
-    for l in &out {
-        if let Some(p) = index.layer(&l.id).and_then(|l| l.group.as_ref()) {
-            new_children
-                .entry(p.clone())
-                .or_default()
-                .push(l.id.clone());
+        let mut siblings = match parent {
+            Some(i) => index.child_ordinals(i).to_vec(),
+            None => index
+                .root_ordinals()
+                .iter()
+                .copied()
+                .filter(|&i| index.parent_ordinal(i).is_none_or(|p| p == i))
+                .collect(),
+        };
+        let band = parent.and_then(|i| bands.get(index.layers[i].id.as_str()));
+        for &i in &siblings {
+            let layer = &index.layers[i];
+            let track = current
+                .by_id
+                .get(&layer.id)
+                .map_or(layer.preferred_track, |p| p.track);
+            desired[i] = if roots[i] {
+                let area = root_area.unwrap_or_else(|| area(&layer.kind));
+                let limit = band.map_or_else(
+                    || match area {
+                        Area::Video => current.video,
+                        Area::Audio => current.audio,
+                        Area::Captions => current.captions.saturating_sub(1),
+                    },
+                    |b| b.lane_end - b.lane_start,
+                );
+                track.saturating_add_signed(lanes.get(area)).min(limit)
+            } else {
+                track
+            };
         }
-    }
-    while let Some(id) = tasks.pop() {
-        if visited.insert(id.clone()) {
-            ordered.push(out[by_id[&id]].clone());
-            if let Some(kids) = new_children.get(&id) {
-                tasks.extend(kids.iter().rev().cloned());
+        for current_area in [Area::Video, Area::Audio, Area::Captions] {
+            let in_area = |i: usize| area(&index.layers[i].kind) == current_area;
+            let mut sorted: Vec<_> = siblings.iter().copied().filter(|&i| in_area(i)).collect();
+            sorted.sort_by_key(|&i| std::cmp::Reverse((desired[i], roots[i])));
+            for (slot, i) in siblings.iter_mut().filter(|i| in_area(**i)).zip(sorted) {
+                *slot = i;
             }
         }
+        tasks.extend(siblings.into_iter().rev().map(|i| {
+            (
+                Some(i),
+                root_area.or_else(|| Some(area(&index.layers[i].kind))),
+            )
+        }));
     }
-    for l in &index.layers {
-        if !visited.contains(&l.id) {
-            ordered.push(MovedLayer {
-                id: l.id.clone(),
-                from: l.from + if shifted.contains(&l.id) { delta } else { 0. },
-                track: l.preferred_track,
-            });
+    for (i, layer) in index.layers.iter().enumerate() {
+        if !visited[i] {
+            out.push(emit(i, layer.preferred_track));
         }
     }
-    Ok(ordered)
+    Ok(out)
 }

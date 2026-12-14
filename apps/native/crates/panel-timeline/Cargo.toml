@@ -21,3 +21,7 @@ pm-kernel = { path = "../kernel", features = ["synthetic"] }
 [[bench]]
 name = "timeline_scale"
 harness = false
+
+[[bench]]
+name = "gestures"
+harness = false

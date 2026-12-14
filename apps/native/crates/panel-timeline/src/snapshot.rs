@@ -157,6 +157,29 @@ impl Layer {
         self.channel_at.get(path).map(|i| &self.channels[*i])
     }
 
+    pub(crate) fn track_axes(&self, path: &str) -> &'static [&'static str] {
+        let axes = match path {
+            "position" => &["position.x", "position.y", "position.z"],
+            "scale" => &["scale.x", "scale.y", "scale.z"],
+            "anchor" => &["anchor.x", "anchor.y", "anchor.z"],
+            "orientation" if self.three_d => &["orientation.x", "orientation.y", "orientation.z"],
+            _ => return &[],
+        };
+        &axes[..if self.three_d { 3 } else { 2 }]
+    }
+
+    pub(crate) fn key_times(&self, track: Option<&str>) -> impl Iterator<Item = f64> {
+        let axes = track.map_or(&[][..], |path| self.track_axes(path));
+        self.channels
+            .iter()
+            .filter(move |channel| {
+                track.is_none_or(|path| {
+                    channel.path == path || axes.contains(&channel.path.as_str())
+                })
+            })
+            .flat_map(|channel| channel.keys.iter().map(|key| self.from + key.time))
+    }
+
     pub fn can_be_3d(&self) -> bool {
         !matches!(self.kind.as_str(), "audio" | "adjustment")
     }
@@ -233,7 +256,9 @@ pub struct TimelineIndex {
     /// Key ids by layer position, [`KEY_BLOCK`] layers a block. A block whose
     /// layers are all reused is reused, so an edit re-indexes one block.
     key_blocks: Vec<Arc<KeyBlock>>,
-    split_targets: Arc<OnceLock<Vec<(f64, usize)>>>,
+    split_targets: Arc<OnceLock<crate::snap::SnapTimes>>,
+    scrub_targets: Arc<OnceLock<crate::snap::SnapTimes>>,
+    key_times: Arc<OnceLock<Vec<f64>>>,
 }
 
 #[derive(Debug, Default)]
@@ -318,6 +343,8 @@ impl Default for TimelineIndex {
             layer_time_bounds: (0., 0.),
             key_blocks: Vec::new(),
             split_targets: Default::default(),
+            scrub_targets: Default::default(),
+            key_times: Default::default(),
         }
     }
 }
@@ -1194,29 +1221,50 @@ impl TimelineIndex {
         let (c, k) = layer.key_at.get(id)?;
         Some((layer, &layer.channels[*c], &layer.channels[*c].keys[*k]))
     }
+    pub(crate) fn scrub_targets(&self) -> &crate::snap::SnapTimes {
+        self.scrub_targets
+            .get_or_init(|| crate::snap::SnapTimes::from_sorted(crate::playhead_targets(self)))
+    }
+
+    /// Looking up each selected key probes every block. For bulk moves a
+    /// single pass through all channels is cheaper.
+    pub(crate) fn key_owner_subset(&self, keys: &HashSet<&String>) -> Option<HashSet<&String>> {
+        (keys.len() <= KEY_BLOCK).then(|| {
+            self.key_blocks
+                .iter()
+                .flat_map(|block| keys.iter().flat_map(|id| block.holders(id)))
+                .map(|layer| &layer.id)
+                .collect()
+        })
+    }
+
     /// The nearest razor target can be found with a binary search. Equal
     /// distances prefer the playhead, then markers, then the original stack.
-    pub(crate) fn split_targets(&self) -> &[(f64, usize)] {
+    pub(crate) fn split_targets(&self) -> &crate::snap::SnapTimes {
         self.split_targets.get_or_init(|| {
             let markers = self.markers.iter().map(|marker| marker.time);
             let layers = self.layers.iter().flat_map(|layer| {
-                let keys = layer
-                    .channels
-                    .iter()
-                    .flat_map(|c| c.keys.iter().map(|k| layer.from + k.time));
                 [layer.from, layer.from + layer.duration]
                     .into_iter()
-                    .chain(keys)
+                    .chain(layer.key_times(None))
             });
-            let mut targets: Vec<_> = markers
-                .chain(layers)
-                .enumerate()
-                .filter(|(_, time)| time.is_finite())
-                .map(|(i, time)| (time, i + 1))
+            crate::snap::SnapTimes::new(markers.chain(layers))
+        })
+    }
+
+    /// Shared across navigation commands on this snapshot only. Row-scoped
+    /// jumps can read the much smaller channel directly.
+    pub(crate) fn key_times(&self) -> &[f64] {
+        self.key_times.get_or_init(|| {
+            let mut times: Vec<_> = self
+                .layers
+                .iter()
+                .flat_map(|layer| layer.key_times(None))
+                .filter(|t| t.is_finite() && *t >= 0. && *t <= self.duration)
                 .collect();
-            targets.sort_by(|(a, _), (b, _)| a.partial_cmp(b).expect("finite time"));
-            targets.dedup_by(|(a, _), (b, _)| *a == *b);
-            targets
+            times.sort_unstable_by(f64::total_cmp);
+            times.dedup();
+            times
         })
     }
 
@@ -1249,6 +1297,15 @@ impl TimelineIndex {
         &self.hierarchy.roots
     }
 
+    pub(crate) fn siblings(&self, parent: Option<&str>) -> &[usize] {
+        match parent {
+            Some(id) => self
+                .layer_ordinal(id)
+                .map_or(&[], |i| self.child_ordinals(i)),
+            None => self.root_ordinals(),
+        }
+    }
+
     pub(crate) fn source_layers(&self) -> &[Node] {
         let comp = self
             .root()
@@ -1260,40 +1317,10 @@ impl TimelineIndex {
         self.layer_ordinal(id).map(|i| self.source_ordinals[i])
     }
 
-    pub fn children(&self) -> HashMap<Option<String>, Vec<usize>> {
-        let mut children: HashMap<Option<String>, Vec<usize>> = HashMap::new();
-        for (i, l) in self.layers.iter().enumerate() {
-            let group = l
-                .group
-                .as_ref()
-                .filter(|id| id.as_str() != l.id && self.by_id.contains_key(*id))
-                .cloned();
-            children.entry(group).or_default().push(i);
-        }
-        children
+    pub(crate) fn parent_ordinal(&self, ordinal: usize) -> Option<usize> {
+        self.hierarchy.parent[ordinal]
     }
-    pub fn roots(&self, children: &HashMap<Option<String>, Vec<usize>>) -> Vec<usize> {
-        let mut roots = children.get(&None).cloned().unwrap_or_default();
-        let mut seen = HashSet::new();
-        let mut root_set: HashSet<_> = roots.iter().copied().collect();
-        for candidate in roots.clone().into_iter().chain(0..self.layers.len()) {
-            if seen.contains(&candidate) {
-                continue;
-            }
-            if root_set.insert(candidate) {
-                roots.push(candidate);
-            }
-            let mut todo = vec![candidate];
-            while let Some(i) = todo.pop() {
-                if seen.insert(i)
-                    && let Some(kids) = children.get(&Some(self.layers[i].id.clone()))
-                {
-                    todo.extend(kids);
-                }
-            }
-        }
-        roots
-    }
+
     /// Accumulate descendants once, from leaves to parents. On malformed
     /// cycles, each participant can reach the same remaining subtree.
     fn group_extents(&self) -> Vec<Option<(f64, f64)>> {
