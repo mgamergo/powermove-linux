@@ -49,7 +49,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::hash::canonical_digest_parallel;
 use crate::json::write::{JsonTree, View};
-use crate::json::{JsString, Map, ObjectMap, Value};
+use crate::json::{JsString, ObjectMap, Value};
 use crate::ops::{self, Op};
 use crate::patch::{self, NodeMut, Patch, PatchError, PathPart, Tree};
 
@@ -110,9 +110,8 @@ impl Node {
                     .collect(),
             )),
             Value::Object(map) => NodeKind::Object(Arc::new(
-                map.into_iter()
-                    .map(|(k, v)| (k, Node::from_value(v, rev)))
-                    .collect(),
+                map.into_members()
+                    .into_mapped(|_, v| Node::from_value(v, rev)),
             )),
         };
         Node { rev, kind }
@@ -204,11 +203,7 @@ impl Node {
             NodeKind::Number(n) => Value::Number(*n),
             NodeKind::String(s) => Value::String(s.clone()),
             NodeKind::Array(items) => Value::Array(items.iter().map(Node::to_value).collect()),
-            NodeKind::Object(map) => Value::Object(
-                map.iter()
-                    .map(|(k, v)| (k.clone(), v.to_value()))
-                    .collect::<Map>(),
-            ),
+            NodeKind::Object(map) => Value::Object(map.map_values(Node::to_value).into()),
         }
     }
 
@@ -278,10 +273,10 @@ impl Node {
             // (a resync, a structural diff) keeps every unchanged subtree
             // shared. A container this tree owns alone is reconciled in place.
             (NodeKind::Object(old), Value::Object(new)) => {
-                if Arc::get_mut(old).is_none() && same_object(old, &new) {
+                if Arc::get_mut(old).is_none() && same_object(old, new.as_members()) {
                     false
                 } else {
-                    reconcile_object(Arc::make_mut(old), new, rev)
+                    reconcile_object(Arc::make_mut(old), new.into_members(), rev)
                 }
             }
             (NodeKind::Array(old), Value::Array(new)) => {
@@ -311,22 +306,50 @@ fn same(node: &Node, value: &Value) -> bool {
         (NodeKind::Bool(a), Value::Bool(b)) => a == b,
         (NodeKind::Number(a), Value::Number(b)) => a.to_bits() == b.to_bits(),
         (NodeKind::String(a), Value::String(b)) => a == b,
-        (NodeKind::Object(a), Value::Object(b)) => same_object(a, b),
+        (NodeKind::Object(a), Value::Object(b)) => same_object(a, b.as_members()),
         (NodeKind::Array(a), Value::Array(b)) => same_array(a, b),
         _ => false,
     }
 }
 
-fn same_object(old: &ObjectMap<Node>, new: &Map) -> bool {
-    old.len() == new.len()
-        && old
-            .iter()
-            .zip(new.iter())
-            .all(|((k, n), (key, v))| k == key && same(n, v))
+// A resync may arrive as plain JSON or as a tree parsed at the new
+// revision. Both must use the same rules for matching and stamping records.
+trait Incoming: Tree {
+    fn matches(&self, node: &Node) -> bool;
+    fn update(self, node: &mut Node, rev: u64) -> bool;
+    fn into_node(self, rev: u64) -> Node;
 }
 
-fn same_array(old: &[Node], new: &[Value]) -> bool {
-    old.len() == new.len() && old.iter().zip(new).all(|(n, v)| same(n, v))
+impl Incoming for Value {
+    fn matches(&self, node: &Node) -> bool {
+        same(node, self)
+    }
+    fn update(self, node: &mut Node, rev: u64) -> bool {
+        node.reconcile(self, rev)
+    }
+    fn into_node(self, rev: u64) -> Node {
+        Node::from_value(self, rev)
+    }
+}
+
+impl Incoming for Node {
+    fn matches(&self, node: &Node) -> bool {
+        same_nodes(node, self)
+    }
+    fn update(self, node: &mut Node, rev: u64) -> bool {
+        node.reconcile_node(self, rev)
+    }
+    fn into_node(self, _: u64) -> Node {
+        self
+    }
+}
+
+fn same_object<T: Incoming>(old: &ObjectMap<Node>, new: &ObjectMap<T>) -> bool {
+    old.same_keys(new) && old.values().zip(new.values()).all(|(n, v)| v.matches(n))
+}
+
+fn same_array<T: Incoming>(old: &[Node], new: &[T]) -> bool {
+    old.len() == new.len() && old.iter().zip(new).all(|(n, v)| v.matches(n))
 }
 
 /// Builds [`Node`]s while parsing (`Node::parse_bytes`).
@@ -397,19 +420,21 @@ impl Node {
                 changed
             }
             (NodeKind::Object(old), NodeKind::Object(new)) => {
-                if Arc::get_mut(old).is_none() && same_nodes_object(old, &new) {
+                if Arc::ptr_eq(old, &new) || (Arc::get_mut(old).is_none() && same_object(old, &new))
+                {
                     false
                 } else {
-                    let new = Arc::try_unwrap(new).unwrap_or_else(|shared| (*shared).clone());
-                    reconcile_object_nodes(Arc::make_mut(old), new, rev)
+                    let new = Arc::unwrap_or_clone(new);
+                    reconcile_object(Arc::make_mut(old), new, rev)
                 }
             }
             (NodeKind::Array(old), NodeKind::Array(new)) => {
-                if Arc::get_mut(old).is_none() && same_nodes_array(old, &new) {
+                if Arc::ptr_eq(old, &new) || (Arc::get_mut(old).is_none() && same_array(old, &new))
+                {
                     false
                 } else {
-                    let new = Arc::try_unwrap(new).unwrap_or_else(|shared| (*shared).clone());
-                    reconcile_array_nodes(Arc::make_mut(old), new, rev)
+                    let new = Arc::unwrap_or_clone(new);
+                    reconcile_array(Arc::make_mut(old), new, rev)
                 }
             }
             (_, kind) => {
@@ -431,113 +456,58 @@ fn same_nodes(a: &Node, b: &Node) -> bool {
         (NodeKind::Bool(x), NodeKind::Bool(y)) => x == y,
         (NodeKind::Number(x), NodeKind::Number(y)) => x.to_bits() == y.to_bits(),
         (NodeKind::String(x), NodeKind::String(y)) => x == y,
-        (NodeKind::Object(x), NodeKind::Object(y)) => Arc::ptr_eq(x, y) || same_nodes_object(x, y),
-        (NodeKind::Array(x), NodeKind::Array(y)) => Arc::ptr_eq(x, y) || same_nodes_array(x, y),
+        (NodeKind::Object(x), NodeKind::Object(y)) => Arc::ptr_eq(x, y) || same_object(x, y),
+        (NodeKind::Array(x), NodeKind::Array(y)) => Arc::ptr_eq(x, y) || same_array(x, y),
         _ => false,
     }
 }
 
-fn same_nodes_object(old: &ObjectMap<Node>, new: &ObjectMap<Node>) -> bool {
-    old.len() == new.len()
-        && old
-            .iter()
-            .zip(new.iter())
-            .all(|((k, n), (key, v))| k == key && same_nodes(n, v))
-}
-
-fn same_nodes_array(old: &[Node], new: &[Node]) -> bool {
-    old.len() == new.len() && old.iter().zip(new).all(|(n, v)| same_nodes(n, v))
-}
-
-fn reconcile_object_nodes(old: &mut ObjectMap<Node>, new: ObjectMap<Node>, rev: u64) -> bool {
-    let before = old.len();
-    old.retain(|key, _| new.contains_key(key.as_bytes()));
-    let mut changed = old.len() != before;
-    for (key, value) in new {
-        match old.get_mut(key.as_bytes()) {
-            Some(node) => changed |= node.reconcile_node(value, rev),
-            None => {
-                old.insert(key, value);
-                changed = true;
-            }
+fn reconcile_object<T: Incoming>(old: &mut ObjectMap<Node>, new: ObjectMap<T>, rev: u64) -> bool {
+    if old.same_keys(&new) {
+        let mut changed = false;
+        for (node, value) in old.values_mut().zip(new.into_values()) {
+            changed |= value.update(node, rev);
         }
+        return changed;
     }
-    changed
+
+    // Both key sequences are sorted. Reuse the new schema and move retained
+    // children across in one pass instead of rebuilding it on each insertion.
+    let mut previous = std::mem::take(old).into_iter().peekable();
+    *old = new.into_mapped(|key, value| {
+        while previous.next_if(|(k, _)| k < key).is_some() {}
+        if let Some((_, mut node)) = previous.next_if(|(k, _)| k == key) {
+            value.update(&mut node, rev);
+            node
+        } else {
+            value.into_node(rev)
+        }
+    });
+    true
 }
 
-fn reconcile_array_nodes(old: &mut Vec<Node>, new: Vec<Node>, rev: u64) -> bool {
-    let new_ids: std::collections::BTreeSet<_> =
-        new.iter().filter_map(Node::record_id).cloned().collect();
+fn reconcile_array<T: Incoming>(old: &mut Vec<Node>, new: Vec<T>, rev: u64) -> bool {
     let mut changed = old.len() != new.len();
-    let mut pool: Vec<Option<Node>> = std::mem::take(old).into_iter().map(Some).collect();
-    let mut by_id: BTreeMap<JsString, VecDeque<usize>> = BTreeMap::new();
-    for (index, node) in pool.iter().enumerate() {
-        if let Some(id) = node.as_ref().and_then(Node::record_id) {
-            by_id.entry(id.clone()).or_default().push_back(index);
+    // When the common prefix has the same identities, even duplicate ids
+    // match in order. No lookup tables or replacement vector are needed.
+    if old
+        .iter()
+        .zip(&new)
+        .all(|(a, b)| a.record_id() == b.record_id())
+    {
+        old.truncate(new.len());
+        let mut remaining = new.into_iter();
+        for (node, value) in old.iter_mut().zip(&mut remaining) {
+            changed |= value.update(node, rev);
         }
+        old.extend(remaining.map(|v| v.into_node(rev)));
+        return changed;
     }
-    let mut out = Vec::with_capacity(new.len());
-    for (position, value) in new.into_iter().enumerate() {
-        let source = match value.record_id() {
-            Some(id) => by_id.get_mut(id).and_then(VecDeque::pop_front).or_else(|| {
-                pool.get(position)
-                    .and_then(Option::as_ref)
-                    .filter(|node| node.record_id().is_none())
-                    .map(|_| position)
-            }),
-            None => pool
-                .get(position)
-                .and_then(Option::as_ref)
-                .filter(|node| node.record_id().is_none_or(|id| !new_ids.contains(id)))
-                .map(|_| position),
-        };
-        match source.and_then(|index| pool[index].take().map(|node| (index, node))) {
-            Some((index, mut node)) => {
-                changed |= index != position;
-                changed |= node.reconcile_node(value, rev);
-                out.push(node);
-            }
-            None => {
-                out.push(value);
-                changed = true;
-            }
-        }
-    }
-    *old = out;
-    changed
-}
-
-fn reconcile_object(old: &mut ObjectMap<Node>, new: Map, rev: u64) -> bool {
-    let new = new.into_members();
-    let before = old.len();
-    old.retain(|key, _| new.contains_key(key));
-    let mut changed = old.len() != before;
-    for (key, value) in new {
-        match old.get_mut(&key) {
-            Some(node) => changed |= node.reconcile(value, rev),
-            None => {
-                old.insert(key, Node::from_value(value, rev));
-                changed = true;
-            }
-        }
-    }
-    changed
-}
-
-fn value_record_id(value: &Value) -> Option<&JsString> {
-    match value.as_object()?.get("id") {
-        Some(Value::String(s)) => Some(s),
-        _ => None,
-    }
-}
-
-fn reconcile_array(old: &mut Vec<Node>, new: Vec<Value>, rev: u64) -> bool {
     // Adding/removing an id on an otherwise retained positional record must
     // match leaf patches. Do not steal an old identified record whose id is
     // still present elsewhere in the new array.
     let new_ids: std::collections::BTreeSet<_> =
-        new.iter().filter_map(value_record_id).cloned().collect();
-    let mut changed = old.len() != new.len();
+        new.iter().filter_map(Tree::record_id).cloned().collect();
     let mut pool: Vec<Option<Node>> = std::mem::take(old).into_iter().map(Some).collect();
     // Old element indices by id, in document order (duplicates queue up).
     let mut by_id: BTreeMap<JsString, VecDeque<usize>> = BTreeMap::new();
@@ -548,7 +518,7 @@ fn reconcile_array(old: &mut Vec<Node>, new: Vec<Value>, rev: u64) -> bool {
     }
     let mut out = Vec::with_capacity(new.len());
     for (position, value) in new.into_iter().enumerate() {
-        let source = match value_record_id(&value) {
+        let source = match Tree::record_id(&value) {
             Some(id) => by_id.get_mut(id).and_then(VecDeque::pop_front).or_else(|| {
                 pool.get(position)
                     .and_then(Option::as_ref)
@@ -564,11 +534,11 @@ fn reconcile_array(old: &mut Vec<Node>, new: Vec<Value>, rev: u64) -> bool {
         match source.and_then(|index| pool[index].take().map(|node| (index, node))) {
             Some((index, mut node)) => {
                 changed |= index != position;
-                changed |= node.reconcile(value, rev);
+                changed |= value.update(&mut node, rev);
                 out.push(node);
             }
             None => {
-                out.push(Node::from_value(value, rev));
+                out.push(value.into_node(rev));
                 changed = true;
             }
         }
@@ -833,93 +803,60 @@ impl Document {
     /// consecutive resyncs of one large document hold one tree plus what
     /// differs.
     pub fn reconciled(base: &Document, root: Option<Value>, revision: u64) -> Document {
-        assert!(
-            revision >= base.revision,
-            "revision {revision} must not precede {}",
-            base.revision
-        );
-        let mut document = base.clone();
-        document.revision = revision;
-        document.digest.take();
-        document.edition = next_edition();
-        match (document.root.as_mut(), root) {
-            (Some(node), Some(value)) => {
-                node.reconcile(value, revision);
-            }
-            (_, value) => document.root = value.map(|v| Node::from_value(v, revision)),
-        }
-        document
+        Self::reconcile_root(base, root, revision)
     }
 
     /// [`Document::reconciled`] with a tree parsed at `revision`
     /// ([`Node::parse_bytes`]): identical results, without a `Value`.
     pub fn reconciled_node(base: &Document, root: Option<Node>, revision: u64) -> Document {
+        Self::reconcile_root(base, root, revision)
+    }
+
+    fn reconcile_root<T: Incoming>(base: &Document, root: Option<T>, revision: u64) -> Document {
         assert!(
             revision >= base.revision,
             "revision {revision} must not precede {}",
             base.revision
         );
         let mut document = base.clone();
-        document.revision = revision;
-        document.digest.take();
-        document.edition = next_edition();
-        match (document.root.as_mut(), root) {
-            (Some(node), Some(new)) => {
-                node.reconcile_node(new, revision);
-            }
-            (_, new) => document.root = new,
-        }
+        document.replace_root(root, revision);
         document
     }
 
     /// [`Document::resync`] with a tree parsed at `revision`.
     pub fn resync_node(&mut self, root: Option<Node>, revision: u64) -> ApplyOutcome {
-        assert!(
-            revision > self.revision,
-            "revision {revision} must exceed {}",
-            self.revision
-        );
-        self.revision = revision;
-        self.digest.take();
-        self.edition = next_edition();
-        let changed = match (self.root.as_mut(), root) {
-            (Some(node), Some(new)) => node.reconcile_node(new, revision),
-            (None, Some(new)) => {
-                self.root = Some(new);
-                true
-            }
-            (node, None) => {
-                let had = node.is_some();
-                self.root = None;
-                had
-            }
-        };
-        ApplyOutcome { revision, changed }
+        self.resync_root(root, revision)
     }
 
     /// Replaces the whole document (a resync), reconciling against the current
     /// tree so unchanged subtrees keep their revisions.
     pub fn resync(&mut self, root: Option<Value>, revision: u64) -> ApplyOutcome {
+        self.resync_root(root, revision)
+    }
+
+    fn resync_root<T: Incoming>(&mut self, root: Option<T>, revision: u64) -> ApplyOutcome {
         assert!(
             revision > self.revision,
             "revision {revision} must exceed {}",
             self.revision
         );
+        self.replace_root(root, revision)
+    }
+
+    fn replace_root<T: Incoming>(&mut self, root: Option<T>, revision: u64) -> ApplyOutcome {
         self.revision = revision;
-        self.digest.take();
         self.edition = next_edition();
         let changed = match (self.root.as_mut(), root) {
-            (Some(node), Some(value)) => node.reconcile(value, revision),
+            (Some(node), Some(value)) => value.update(node, revision),
             (None, Some(value)) => {
-                self.root = Some(Node::from_value(value, revision));
+                self.root = Some(value.into_node(revision));
                 true
             }
-            (node, None) => {
-                let had = node.is_some();
-                self.root = None;
-                had
-            }
+            (_, None) => self.root.take().is_some(),
         };
+        if changed {
+            self.digest.take();
+        }
         ApplyOutcome { revision, changed }
     }
 
