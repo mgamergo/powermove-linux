@@ -12,12 +12,12 @@
 //! edges sit. A word inside a recorded cut's span that the cut doesn't name
 //! is owed: the edit means to keep it, so a check that doesn't hear it has
 //! found a word lost at the join. Only audible layers play words.
+use crate::dialogue::WordRanges;
 use pm_transcribe::{perception as p, pipeline::Word};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
-    sync::Arc,
 };
 
 /// A named word this far outside its cut's span (seconds) is still that
@@ -51,11 +51,8 @@ pub fn audible(layer: &Value) -> bool {
     loudest.is_none_or(|g| g > 1e-3)
 }
 
-/// A word of a media's reading, by identity: its media and its start
-/// (milliseconds, source seconds).
-pub type WordId = (PathBuf, i64);
-pub fn id_of(path: &std::path::Path, w: &Word) -> WordId {
-    (path.to_path_buf(), (w.start * 1000.).round() as i64)
+fn source_ms(w: &Word) -> i64 {
+    (w.start * 1000.).round() as i64
 }
 
 /// One recorded cut's intent.
@@ -65,8 +62,6 @@ pub struct CutIntent {
     pub path: PathBuf,
     /// Where its join plays now (composition seconds).
     pub time: f64,
-    /// The media span it leaves out (source seconds).
-    pub source: (f64, f64),
     /// The words it removes, in order.
     pub removes: Vec<Word>,
     /// The words inside its span it doesn't name: the edit keeps them.
@@ -76,11 +71,11 @@ pub struct CutIntent {
 #[derive(Clone, Debug, Default)]
 pub struct Intent {
     pub cuts: Vec<CutIntent>,
-    pub removed: HashSet<WordId>,
+    removed: HashMap<PathBuf, HashSet<i64>>,
 }
 impl Intent {
     pub fn removes(&self, path: &std::path::Path, w: &Word) -> bool {
-        self.removed.contains(&id_of(path, w))
+        self.removed.get(path).is_some_and(|times| times.contains(&source_ms(w)))
     }
     /// The recorded cut whose join plays at `at` (composition seconds,
     /// within half a frame of `frame`) on `path`.
@@ -97,17 +92,26 @@ fn named(words: &str) -> Vec<String> {
 /// Every recorded cut of `comp` (its layers' cut records) set against its
 /// media's reading (`words`, by media path; `originals` maps a media id to
 /// its path).
-pub fn of(comp: &Value, originals: &BTreeMap<String, PathBuf>, words: &HashMap<PathBuf, Arc<crate::dialogue::Reading>>) -> Intent {
+pub fn of(comp: &Value, originals: &BTreeMap<String, PathBuf>, words: &HashMap<PathBuf, WordRanges>) -> Intent {
     let mut out = Intent::default();
-    let audible_layers: HashSet<&str> = comp["layers"].as_array().into_iter().flatten().filter(|l| audible(l)).filter_map(|l| l["id"].as_str()).collect();
+    let mut audible_layers = HashSet::new();
+    let mut audible_cuts = HashSet::new();
+    for layer in comp["layers"].as_array().into_iter().flatten().filter(|l| audible(l)) {
+        audible_layers.extend(layer["id"].as_str());
+        // The list shows only the video copy of a linked pair's cut.
+        audible_cuts.extend(layer["cuts"].as_array().into_iter().flatten().map(|c| c["id"].as_str()));
+    }
     for r in pm_mcp::cut_review::list(comp) {
-        if r["layerId"].as_str().is_none_or(|l| !audible_layers.contains(l)) && !audible_partner(comp, &r) {
+        if r["layerId"].as_str().is_none_or(|l| !audible_layers.contains(l))
+            && !audible_cuts.contains(&r["id"].as_str())
+        {
             continue;
         }
         let Some(path) = r["mediaId"].as_str().and_then(|m| originals.get(m)) else { continue };
         let Some(reading) = words.get(path) else { continue };
         let (Some(s0), Some(s1)) = (r["source"][0].as_f64(), r["source"][1].as_f64()) else { continue };
-        let spoken: Vec<&Word> = reading.words.iter().filter(|w| p::spoken(w)).collect();
+        let nearby = reading.overlapping(s0 - NEAR_SPAN, s1 + NEAR_SPAN);
+        let spoken: Vec<&Word> = nearby.iter().filter(|w| p::spoken(w)).collect();
         let mid = |w: &Word| (w.start + w.end) / 2.;
         let inside = |w: &Word| mid(w) > s0 && mid(w) < s1;
         let mut tokens = named(r["words"].as_str().unwrap_or(""));
@@ -125,7 +129,7 @@ pub fn of(comp: &Value, originals: &BTreeMap<String, PathBuf>, words: &HashMap<P
         let mut candidates: Vec<&Word> = spoken
             .iter()
             .copied()
-            .filter(|w| w.end > s0 - NEAR_SPAN && w.start < s1 + NEAR_SPAN && owed_count.contains_key(&p::token(&w.text)))
+            .filter(|w| owed_count.contains_key(&p::token(&w.text)))
             .collect();
         candidates.sort_by(|a, b| inside(b).cmp(&inside(a)).then(overlap(b).total_cmp(&overlap(a))));
         let mut removes: Vec<Word> = vec![];
@@ -142,27 +146,16 @@ pub fn of(comp: &Value, originals: &BTreeMap<String, PathBuf>, words: &HashMap<P
             .filter(|w| inside(w) && !removes.iter().any(|x| x.start == w.start) && !p::is_filler(&p::token(&w.text)))
             .map(|w| (*w).clone())
             .collect();
-        for w in &removes {
-            out.removed.insert(id_of(path, w));
-        }
+        out.removed.entry(path.clone()).or_default().extend(removes.iter().map(source_ms));
         out.cuts.push(CutIntent {
             id: r["id"].as_str().unwrap_or_default().to_owned(),
             path: path.clone(),
             time: r["time"].as_f64().unwrap_or(0.),
-            source: (s0, s1),
             removes,
             owed,
         });
     }
     out
-}
-/// A cut listed on a muted picture whose linked sound plays (the list shows
-/// the video's copy of a linked pair's record).
-fn audible_partner(comp: &Value, r: &Value) -> bool {
-    let id = r["id"].as_str();
-    comp["layers"].as_array().into_iter().flatten().any(|l| {
-        audible(l) && l["cuts"].as_array().is_some_and(|cs| cs.iter().any(|c| c["id"].as_str() == id))
-    })
 }
 
 #[cfg(test)]
@@ -172,9 +165,25 @@ mod tests {
     fn word(text: &str, start: f64, end: f64) -> Word {
         Word { text: text.into(), start, end, confidence: None }
     }
-    fn reading(words: &[(&str, f64, f64)]) -> Arc<crate::dialogue::Reading> {
-        Arc::new(crate::dialogue::Reading { words: words.iter().map(|(t, a, b)| word(t, *a, *b)).collect(), recovered: vec![], value: json!({}) })
+    fn reading(words: &[(&str, f64, f64)]) -> WordRanges {
+        WordRanges::new(std::sync::Arc::new(crate::dialogue::Reading {
+            words: words.iter().map(|(t, a, b)| word(t, *a, *b)).collect(),
+            recovered: vec![],
+            value: json!({}),
+        }))
     }
+    #[test]
+    fn word_ranges_keep_strict_boundaries_and_transcript_order() {
+        let ordered = reading(&[("a", 0., 1.), ("b", 1., 2.), ("c", 1.5, 3.)]);
+        assert!(matches!(ordered.overlapping(1., 1.5), std::borrow::Cow::Borrowed(_)));
+        assert_eq!(ordered.overlapping(1., 1.5)[0].text, "b");
+        assert_eq!(ordered.overlapping(1., 1.5).len(), 1);
+        assert_eq!(ordered.overlapping(1.6, 1.6).len(), 2);
+        let nested = reading(&[("long", 0., 6.), ("before", 1., 2.), ("after", 4., 5.)]);
+        let slice = nested.overlapping(3., 4.5);
+        assert_eq!(slice.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), ["long", "after"]);
+    }
+
     /// A clip of media `m` cut once: the piece before plays source 0–`a`,
     /// the piece after from `b`, with a cut record naming `named`.
     fn comp(a: f64, b: f64, named: &str, muted: bool) -> Value {

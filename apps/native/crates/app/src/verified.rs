@@ -151,7 +151,7 @@ fn pieces(comp: &Value, originals: &std::collections::BTreeMap<String, PathBuf>)
 pub fn plan_of(
     comp: &Value,
     pieces: &[(PathBuf, crate::dialogue::Linear)],
-    words: &HashMap<PathBuf, Arc<crate::dialogue::Reading>>,
+    words: &HashMap<PathBuf, crate::dialogue::WordRanges>,
     intent: &crate::intent::Intent,
     start: f64,
     end: f64,
@@ -167,7 +167,7 @@ pub fn plan_of(
             continue;
         };
         let (lo, hi) = (c.trim, c.source(c.from + c.dur));
-        for w in reading.words.iter().filter(|w| pm_transcribe::perception::spoken(w)) {
+        for w in reading.overlapping(lo, hi).iter().filter(|w| pm_transcribe::perception::spoken(w)) {
             let mid = (w.start + w.end) / 2.;
             if mid <= lo || mid >= hi || intent.removes(path, w) {
                 continue;
@@ -209,7 +209,8 @@ pub fn plan_of(
             // The read's words this join's edges cut inside.
             let edges = [(pa, a.source(at))].into_iter().chain(pieces.iter().filter(|(_, b)| (b.from - at).abs() < 1e-3).map(|(pb, b)| (pb, b.trim)));
             for (path, edge) in edges {
-                for w in words.get(path).into_iter().flat_map(|r| r.words.iter()) {
+                let Some(reading) = words.get(path) else { continue };
+                for w in reading.overlapping(edge, edge).iter() {
                     if pm_transcribe::perception::spoken(w) && w.start + 0.05 < edge && edge < w.end - 0.05 && !intent.removes(path, w) {
                         plan.cut_words.push((at - start, w.text.trim().to_owned()));
                     }
@@ -276,7 +277,7 @@ pub fn plan(published: &pm_kernel::Published, profile: &Path, comp: &Value, star
         if !words.contains_key(path)
             && let Some(r) = crate::dialogue::kept_reading(path, profile)
         {
-            words.insert(path.clone(), r);
+            words.insert(path.clone(), crate::dialogue::WordRanges::new(r));
         }
     }
     let intent = crate::intent::of(comp, &originals, &words);

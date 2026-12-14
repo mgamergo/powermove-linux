@@ -13,6 +13,7 @@ use pm_transcribe::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, atomic::AtomicBool},
@@ -52,6 +53,42 @@ pub struct Reading {
     pub recovered: Vec<Word>,
     pub value: Value,
 }
+
+/// A transcript shared across every clip, cut and join from one file.
+pub struct WordRanges {
+    reading: Arc<Reading>,
+    ordered: bool,
+}
+
+impl WordRanges {
+    pub fn new(reading: Arc<Reading>) -> Self {
+        // Recovered words may overlap, so sorted starts alone are insufficient.
+        let ordered = reading.words.windows(2).all(|w| {
+            w[0].start <= w[1].start && w[0].end <= w[1].end
+        });
+        Self { reading, ordered }
+    }
+
+    pub fn value(&self) -> &Value {
+        &self.reading.value
+    }
+
+    /// Words that intersect an open interval. Equal endpoints select words
+    /// straddling a cut. Keep transcript order even for irregular timings.
+    pub fn overlapping(&self, start: f64, end: f64) -> Cow<'_, [Word]> {
+        let words = &self.reading.words;
+        if start.is_nan() {
+            return Cow::Borrowed(&[]);
+        }
+        if self.ordered {
+            let first = words.partition_point(|w| w.end <= start || w.end.is_nan());
+            let rest = &words[first..];
+            return Cow::Borrowed(&rest[..rest.partition_point(|w| w.start < end)]);
+        }
+        words.iter().filter(|w| w.end > start && w.start < end).cloned().collect()
+    }
+}
+
 impl Reading {
     /// Whether a word of this reading is a filler the read heard but no
     /// transcript wrote (w248, put in as "uh" so cuts can name it): captions

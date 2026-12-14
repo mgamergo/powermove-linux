@@ -55,7 +55,7 @@ struct Played {
 /// never expected, wherever the cut's edge sits in it (w261).
 fn played(
     pieces: &[Piece],
-    words: &HashMap<PathBuf, Arc<crate::dialogue::Reading>>,
+    words: &HashMap<PathBuf, crate::dialogue::WordRanges>,
     intent: &crate::intent::Intent,
 ) -> Vec<Played> {
     let mut out: Vec<Played> = vec![];
@@ -65,8 +65,8 @@ fn played(
         };
         let c = piece.clip;
         let (s0, s1) = (c.trim, c.source(c.from + c.dur));
-        for w in reading.words.iter().filter(|w| p::spoken(w)) {
-            if w.end <= s0 || w.start >= s1 || intent.removes(piece.path, w) {
+        for w in reading.overlapping(s0, s1).iter().filter(|w| p::spoken(w)) {
+            if intent.removes(piece.path, w) {
                 continue;
             }
             let (a, b) = (w.start.max(s0), w.end.min(s1));
@@ -109,7 +109,7 @@ const QUIETER_VOICE_DB: f64 = 6.;
 /// seconds) sits under its file's loudest voice, when it is a quieter one.
 fn quieter_voice(
     played: &[Played],
-    words: &HashMap<PathBuf, Arc<crate::dialogue::Reading>>,
+    words: &HashMap<PathBuf, crate::dialogue::WordRanges>,
     a: f64,
     b: f64,
     word: &str,
@@ -117,7 +117,7 @@ fn quieter_voice(
     let w = played
         .iter()
         .find(|w| w.said.start < b && w.said.end > a && p::token(&w.said.text) == p::token(word))?;
-    let value = &words.get(&w.path)?.value;
+    let value = words.get(&w.path)?.value();
     let levels: Vec<f64> = value["speakers"]["levelsDb"]
         .as_array()?
         .iter()
@@ -212,7 +212,7 @@ pub fn joins(
     comp: &str,
     duration: f64,
     pieces: &[Piece],
-    words: &HashMap<PathBuf, Arc<crate::dialogue::Reading>>,
+    words: &HashMap<PathBuf, crate::dialogue::WordRanges>,
     intent: &crate::intent::Intent,
     joins: &mut [Value],
 ) -> Value {

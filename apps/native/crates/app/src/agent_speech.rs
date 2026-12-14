@@ -795,23 +795,23 @@ impl AgentSpeech {
         }
         // What each recorded cut means to remove, and keep (w261): the
         // joins are judged against it, not against where the edges landed.
-        let intent = {
-            let reads: HashMap<PathBuf, Arc<crate::dialogue::Reading>> = readings.iter().map(|(path, (r, _))| (path.clone(), r.clone())).collect();
-            crate::intent::of(&comp, &originals, &reads)
-        };
+        let words = readings.iter()
+            .map(|(path, (r, _))| (path.clone(), crate::dialogue::WordRanges::new(r.clone())))
+            .collect();
+        let intent = crate::intent::of(&comp, &originals, &words);
         // Each side hears only what its piece plays (a word cut before or
         // after the piece is not at the join).
-        let played = |path: &PathBuf, l: &crate::dialogue::Linear| -> Vec<pm_transcribe::pipeline::Word> {
+        let played = |path: &PathBuf, l: &crate::dialogue::Linear| {
             let (lo, hi) = (l.trim, l.source(l.from + l.dur));
-            readings[path].0.words.iter().filter(|w| w.end > lo + 1e-3 && w.start < hi - 1e-3).cloned().collect()
+            words[path].overlapping(lo + 1e-3, hi - 1e-3)
         };
         // The words heard in playback order (composition seconds), each once
         // (a linked picture and sound play the same words).
         let mut heard: Vec<(f64, f64, String)> = vec![];
         for (_, _, l, path) in &pieces {
-            let Some((reading, _)) = readings.get(path) else { continue };
+            let Some(reading) = words.get(path) else { continue };
             let (lo, hi) = (l.trim, l.source(l.from + l.dur));
-            for w in reading.words.iter().filter(|w| p::spoken(w)) {
+            for w in reading.overlapping(lo, hi).iter().filter(|w| p::spoken(w)) {
                 let mid = (w.start + w.end) / 2.;
                 let (x, y) = (l.composition(w.start), l.composition(w.end));
                 if mid > lo && mid < hi && !intent.removes(path, w) && !heard.iter().any(|h| (h.0 - x).abs() < 1e-3 && h.2 == w.text.trim()) {
@@ -861,7 +861,7 @@ impl AgentSpeech {
                             join["cutId"] = json!(c.id);
                         }
                         None => {
-                            join["gone"] = json!(readings[&a.3].0.words.iter()
+                            join["gone"] = json!(words[&a.3].overlapping(x, y).iter()
                                 .filter(|w| p::spoken(w) && (w.start + w.end) / 2. > x && (w.start + w.end) / 2. < y)
                                 .map(|w| w.text.trim().to_owned()).collect::<Vec<_>>());
                         }
@@ -886,10 +886,6 @@ impl AgentSpeech {
         }
         // Listening: the mix around each join heard again (`listen: true`).
         let listened = (args["listen"] == true).then(|| {
-            let words: HashMap<PathBuf, Arc<crate::dialogue::Reading>> = readings
-                .iter()
-                .map(|(path, (reading, _))| (path.clone(), reading.clone()))
-                .collect();
             let listened_pieces: Vec<crate::listen::Piece> = pieces
                 .iter()
                 .map(|x| crate::listen::Piece {
