@@ -142,6 +142,53 @@ fn reads_reuse_mcp_digests_without_source_side_writes() {
     assert_eq!(fs::read_dir(f.dir.path()).unwrap().count(), 1);
 }
 #[test]
+fn read_only_projects_reject_apply_before_mutation() {
+    let f = Fixture::new();
+    let mut p = Project::open(&f.source, false).unwrap();
+    let before = p.document().unwrap();
+    let output = f.path("not-written.pmv");
+    let result = p.apply(&json!({"commands":[add()]}), &output);
+    assert_eq!(result.unwrap_err().code, "invalid_arguments");
+    assert_eq!(p.document().unwrap(), before);
+    assert!(!output.exists());
+}
+
+#[test]
+fn snapshot_views_preserve_clip_audio_paging_and_composition_scopes() {
+    let f = Fixture::new();
+    let mut doc = synthetic();
+    doc["layers"] = json!([
+        {"id":"a","name":"First","type":"video","from":0.25,"dur":1,"on":true,
+         "locked_intent":{"x":true,"y":false},"d":{"asset":"m","embeddedAudio":true,
+         "speed":2,"trim":{"v":0.5,"kf":[]},"audioGain":{"v":0,"kf":[]}}},
+        {"id":"b","name":"Last","type":"audio","from":1.25,"dur":0.5,"parent":"missing",
+         "d":{"asset":"m","gain":1}}
+    ]);
+    doc["comps"]["other"] = json!({"id":"other","name":"Other","w":320,"h":180,"fps":24,"dur":2,
+        "layers":[{"id":"a","type":"solid","group":"absent"}]});
+    fs::write(&f.source, doc.to_string()).unwrap();
+    let p = Project::open(&f.source, false).unwrap();
+    let first = p.timeline(&json!({"limit":1})).unwrap();
+    assert_eq!(first["nextOffset"], 1);
+    assert_eq!(first["strips"][0]["audible"], false);
+    assert_eq!(first["strips"][0]["protected"], json!(["x"]));
+    assert_eq!(first["strips"][0]["sourceOut"], 2.5);
+    let last = p.timeline(&json!({"offset":1})).unwrap();
+    assert_eq!(last["strips"][0]["audible"], true);
+    assert!(last["nextOffset"].is_null());
+    let found = p
+        .info(&json!({"indexOnly":true,"layerIds":["a","b","a"],"layerSearch":" LAST "}))
+        .unwrap();
+    assert_eq!(found["pagination"]["matchingLayerCount"], 1);
+    assert_eq!(found["layers"][0]["index"], 1);
+    let report = p.validate().unwrap();
+    let issues = report["issues"].as_array().unwrap();
+    assert_eq!(issues.len(), 2);
+    assert_eq!(issues[0]["target"], "missing");
+    assert_eq!(issues[1]["target"], "absent");
+}
+
+#[test]
 fn apply_resolves_ids_in_order_and_persists_one_undo_entry() {
     let f = Fixture::new();
     let before = fs::read(&f.source).unwrap();
@@ -600,7 +647,10 @@ fn failed_save_keeps_acknowledged_edits_in_a_recovery_archive() {
 fn anonymous_and_named_composition_identities_reach_the_engine_unchanged() {
     let f = Fixture::new();
     let p = Project::open(&f.source, false).unwrap();
-    assert_eq!(p.composition_id().unwrap(), "@root:synthetic-project");
+    // Legacy flat projects acquire a composition id on open. Pass the same id to the renderer.
+    let generated = p.document().unwrap()["compId"].as_str().unwrap().to_owned();
+    assert!(!generated.is_empty());
+    assert_eq!(p.composition_id().unwrap(), generated);
     drop(p);
     let mut doc = synthetic();
     doc["compId"] = json!("authored-comp-id");

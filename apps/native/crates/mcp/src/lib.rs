@@ -142,7 +142,7 @@ pub(crate) fn model(value: &Value) -> pm_model::Value {
 }
 /// A lone UTF-16 surrogate (valid in a saved project, as in JavaScript) has no
 /// serde form; such a string reads as U+FFFD instead of stopping the worker.
-pub(crate) fn json_value(value: &pm_model::Value) -> Value {
+pub fn json_value(value: &pm_model::Value) -> Value {
     match value {
         pm_model::Value::Null => Value::Null,
         pm_model::Value::Bool(b) => Value::Bool(*b),

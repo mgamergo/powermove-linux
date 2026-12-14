@@ -101,8 +101,9 @@ pub fn frame_plan(document: &Value, args: &Value, revision: u64) -> Result<Vec<F
     Ok(out)
 }
 pub fn render_frames(project: &Project, args: &Value, backend: &mut dyn Backend) -> Result<Value> {
-    let revision = project.published()?.revision();
-    let plan = frame_plan(&project.document()?, args, revision)?;
+    let published = project.published()?;
+    let revision = published.revision();
+    let plan = frame_plan(&Project::render_settings(&published)?, args, revision)?;
     let mut images = vec![];
     for request in &plan {
         let image = backend.frame(project, request)?;
@@ -151,7 +152,7 @@ pub fn export(
             "Export child did not publish a nonempty output",
         ));
     }
-    let p = project.document()?;
+    let p = Project::render_settings(project.published()?.as_ref())?;
     let mut result = json!({"path":destination,"projectId":p["id"],"width":p["w"],"height":p["h"],"fps":p["fps"],"missingMedia":[]});
     if backend.is_test_double() {
         result["testDouble"] = json!(true);
@@ -201,7 +202,11 @@ impl ExportChild for TestDouble {
             options.mode(0o600);
         }
         let mut file = options.open(destination)?;
-        let manifest = json!({"testDouble":true,"encodedVideo":false,"revision":project.published()?.revision(),"projectId":project.document()?["id"],"arguments":args});
+        let published = project.published()?;
+        let manifest = json!({
+            "testDouble":true, "encodedVideo":false, "revision":published.revision(),
+            "projectId":Project::render_settings(&published)?["id"], "arguments":args
+        });
         file.write_all(&serde_json::to_vec(&manifest).expect("manifest JSON"))?;
         file.sync_all()?;
         Ok(())

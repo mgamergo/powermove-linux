@@ -1,9 +1,10 @@
-use crate::{Error, Result, error, to_json};
+use crate::{Error, Result, error};
 use pm_kernel::session::{SessionHandle, SessionSource, ShellCall, ShellReply};
 use pm_kernel::{
     Call, Caller, KernelActor, KernelConfig, OpenSource, Origin, Published, Reply, Request,
     WriteBody,
 };
+use pm_model::{Node, NodeKind};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -27,12 +28,20 @@ pub struct Project {
 impl Project {
     pub fn open(path: &Path, editing: bool) -> Result<Self> {
         let source = path.canonicalize()?;
-        let opened = pm_kernel::open_project(&source, Default::default()).map_err(Error::kernel)?;
-        let source_version = opened
-            .file
-            .version
-            .clone()
-            .ok_or_else(|| error("kernel_error", "Missing source version"))?;
+        // File sessions acquire their lock and decode the file themselves. Keep a
+        // version guard here so a change during that handoff still aborts the edit.
+        let (opened, version) = if editing {
+            let version =
+                pm_kernel::project_io::FileVersion::read(&source).map_err(Error::kernel)?;
+            (None, version.map(Arc::new))
+        } else {
+            let opened =
+                pm_kernel::open_project(&source, Default::default()).map_err(Error::kernel)?;
+            let version = opened.file.version.clone();
+            (Some(opened), version)
+        };
+        let source_version =
+            version.ok_or_else(|| error("kernel_error", "Missing source version"))?;
         let scratch = tempfile::Builder::new()
             .prefix("powermove-cli-")
             .tempdir()?;
@@ -52,7 +61,15 @@ impl Project {
             applied_unsaved: false,
             history_rejected: false,
         };
-        if editing {
+        if let Some(opened) = opened {
+            let info = project
+                .kernel
+                .open(SLOT, OpenSource::File(opened))
+                .wait()
+                .ok_or_else(|| error("kernel_error", "Actor stopped"))?
+                .map_err(Error::kernel)?;
+            project.history_rejected = info.history_rejected;
+        } else {
             match project
                 .kernel
                 .shell(ShellCall::Open {
@@ -76,14 +93,6 @@ impl Project {
                     ));
                 }
             }
-        } else {
-            let info = project
-                .kernel
-                .open(SLOT, OpenSource::File(opened))
-                .wait()
-                .ok_or_else(|| error("kernel_error", "Actor stopped"))?
-                .map_err(Error::kernel)?;
-            project.history_rejected = info.history_rejected;
         }
         project.source_version.check(true).map_err(|_| {
             Error::conflict("Source changed during open; retry against the current file")
@@ -112,44 +121,52 @@ impl Project {
             .document
             .to_value()
             .ok_or_else(|| error("kernel_error", "Missing document"))?;
-        let mut value = to_json(&pm_model::canonical::realize_project(value));
+        let mut value = pm_mcp::json_value(&pm_model::canonical::realize_project(value));
         value["revision"] = json!(published.revision());
         Ok(value)
     }
-    pub fn composition_id(&self) -> Result<String> {
-        if let Some(id) = self.published()?.snapshot.open_comp() {
-            return Ok(id);
-        }
-        let document = self.document()?;
-        let id = document["id"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| Error::invalid("Project has no composition identity"))?;
-        Ok(format!("@root:{id}"))
+    /// Only the geometry and timing fields the render and export backends read.
+    pub(crate) fn render_settings(published: &Published) -> Result<Value> {
+        let root = published
+            .snapshot
+            .root()
+            .ok_or_else(|| error("kernel_error", "Missing document"))?;
+        let fields = ["id", "w", "h", "fps", "fpsRational", "dur", "work"];
+        Ok(Value::Object(
+            fields
+                .into_iter()
+                .filter_map(|key| {
+                    let value = pm_model::canonical::realized_comp_field(root, key)?;
+                    Some((key.to_owned(), pm_mcp::json_value(&value.to_value())))
+                })
+                .collect(),
+        ))
     }
-    fn selection(&self) -> Result<Value> {
-        let p = self.published()?;
-        Ok(
-            json!({"layers":p.selection.layers(), "keys":p.selection.keys(), "chan":p.selection.channel()}),
-        )
+    pub fn composition_id(&self) -> Result<String> {
+        self.published()?
+            .snapshot
+            .root()
+            .and_then(pm_kernel::model::render_comp_id)
+            .ok_or_else(|| Error::invalid("Project has no composition identity"))
     }
     pub fn info(&self, args: &Value) -> Result<Value> {
-        pm_mcp::views::project_state_data(
-            self.document()?,
-            self.selection()?,
+        let p = self.published()?;
+        let selection = json!({
+            "layers": p.selection.layers(),
+            "keys": p.selection.keys(),
+            "chan": p.selection.channel()
+        });
+        pm_mcp::views::project_state_from_document(
+            &p.snapshot.document,
+            selection,
             0.,
-            self.published()?.revision(),
+            p.revision(),
             args,
         )
     }
     pub fn timeline(&self, args: &Value) -> Result<Value> {
-        pm_mcp::views::timeline_data(
-            self.document()?,
-            self.selection()?,
-            0.,
-            self.published()?.revision(),
-            args,
-        )
+        let p = self.published()?;
+        pm_mcp::views::timeline_data(&p, 0., args)
     }
     pub fn check_revision(&self, expected: u64) -> Result<()> {
         let actual = self.published()?.revision();
@@ -161,6 +178,10 @@ impl Project {
         Ok(())
     }
     pub fn apply(&mut self, args: &Value, output: &Path) -> Result<Value> {
+        let session = self
+            .session
+            .clone()
+            .ok_or_else(|| Error::invalid("Open an edit session before applying commands"))?;
         // Check before admitting a write. SaveAs still performs its own locking
         // and version checks, so a concurrent destination creator wins safely.
         self.source_version.check(true).map_err(|_| {
@@ -168,13 +189,13 @@ impl Project {
         })?;
         let output = new_destination(output)?;
         let published = self.published()?;
-        let document = self.document()?;
-        let batch = pm_mcp::commands::plan_with_definitions(
-            &document,
+        let commands = args["commands"]
+            .as_array()
+            .ok_or_else(|| Error::invalid("commands must be an array"))?;
+        let batch = pm_mcp::commands::plan_snapshot(
+            &published.snapshot,
             published.selection.layers(),
-            args["commands"]
-                .as_array()
-                .ok_or_else(|| Error::invalid("commands must be an array"))?,
+            &pm_mcp::commands::clean_commands(commands)?,
             0.,
             Some(&self.kernel.state()),
         )?;
@@ -200,10 +221,6 @@ impl Project {
             return Err(Error::kernel(failure));
         }
         self.applied_unsaved = true;
-        let session = self
-            .session
-            .clone()
-            .ok_or_else(|| error("kernel_error", "Missing edit session"))?;
         let saved = self
             .kernel
             .shell(ShellCall::SaveAs {
@@ -248,39 +265,61 @@ impl Project {
     /// Container/media integrity is checked by open_project. This structural
     /// report deliberately does not claim the pending MCP creative lint body.
     pub fn validate(&self) -> Result<Value> {
-        let p = self.document()?;
+        let published = self.published()?;
+        let root = published
+            .snapshot
+            .root()
+            .ok_or_else(|| error("kernel_error", "Missing document"))?;
         let mut issues = vec![];
         if self.history_rejected {
             issues.push(json!({"code":"history_rejected","message":"Saved history was preserved but could not be replayed"}));
         }
-        fn layers(value: &Value, issues: &mut Vec<Value>) {
-            let Some(layers) = value["layers"].as_array() else {
+        fn layers(value: Option<&Node>, issues: &mut Vec<Value>) {
+            let Some(layers) = value.and_then(Node::as_array) else {
                 issues.push(json!({"code":"missing_layers"}));
                 return;
             };
-            let mut ids = std::collections::HashSet::new();
+            let layer_id = |layer: &Node| {
+                layer
+                    .get("id")
+                    .map_or(Value::Null, |id| pm_mcp::json_value(&id.to_value()))
+            };
+            let mut ids = std::collections::HashSet::with_capacity(layers.len());
             for layer in layers {
-                match layer["id"].as_str().filter(|id| !id.is_empty()) {
-                    Some(id) if ids.insert(id) => (),
-                    _ => issues.push(
-                        json!({"code":"duplicate_or_missing_layer_id","layerId":layer["id"]}),
-                    ),
+                match layer.get("id").and_then(Node::as_js_string) {
+                    Some(id) if !id.as_bytes().is_empty() && ids.insert(id) => (),
+                    _ => issues.push(json!({
+                        "code":"duplicate_or_missing_layer_id", "layerId":layer_id(layer)
+                    })),
                 }
             }
             for layer in layers {
                 for key in ["parent", "group", "matteSource"] {
-                    if let Some(target) = layer[key].as_str().filter(|id| !id.is_empty())
+                    if let Some(target) = layer.get(key).and_then(Node::as_js_string)
+                        && !target.as_bytes().is_empty()
                         && !ids.contains(target)
                     {
-                        issues.push(json!({"code":"missing_layer_reference","layerId":layer["id"],"field":key,"target":target}));
+                        issues.push(json!({
+                            "code":"missing_layer_reference", "layerId":layer_id(layer),
+                            "field":key, "target":target.to_string_lossy()
+                        }));
                     }
                 }
             }
         }
-        layers(&p, &mut issues);
-        if let Some(comps) = p["comps"].as_object() {
-            for comp in comps.values() {
-                layers(comp, &mut issues);
+        layers(
+            pm_model::canonical::realized_comp_field(root, "layers"),
+            &mut issues,
+        );
+        if let Some(NodeKind::Object(comps)) = root.get("comps").map(Node::kind) {
+            let open = root
+                .get("compId")
+                .and_then(Node::as_js_string)
+                .filter(|s| !s.as_bytes().is_empty());
+            for (id, comp) in comps.iter() {
+                if open != Some(id) || !matches!(comp.kind(), NodeKind::Object(_)) {
+                    layers(comp.get("layers"), &mut issues);
+                }
             }
         }
         Ok(

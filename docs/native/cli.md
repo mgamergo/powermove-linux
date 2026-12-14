@@ -60,8 +60,9 @@ unchanged, so the hash is an explicit CLI precondition, not an added MCP field.
 Headless playhead is zero with empty ephemeral selection. A command batch may
 select/address new layers through MCP's planner; source workspace/envelope,
 unknown project fields, reachable embedded media and replayable history use the
-existing kernel save format. Named and anonymous root compositions keep their
-existing identities (`compId` and the engine's `@root:<project-id>` view).
+existing kernel save format. Rendering uses the kernel's composition ID. Opening a legacy
+project can assign its first `compId`. If the layers remain at the root,
+the renderer uses the project ID.
 
 ## Output and exit codes
 
@@ -77,8 +78,8 @@ results contain the text summary `{times,width,rendered}` followed by real PNG
 MCP image blocks `{type:"image",mimeType:"image/png",data:"<base64>"}`.
 Export results use `{path,projectId,width,height,fps,missingMedia}`. Native child
 export refuses offline originals before writing, so successful native exports
-have no missing media. Errors use `pm_mcp::failure` and its structured
-`{code,message,backing?}` text. Diagnostics go to stderr. Export-child protocol
+have no missing media. The CLI returns `isError: true` with
+`{code,message,backing?}` encoded in its text block. Diagnostics go to stderr. Export-child protocol
 lines are private inherited pipes, not public CLI stdout.
 
 | Exit | Meaning |
