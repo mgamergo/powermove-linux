@@ -77,21 +77,23 @@ fn source_density(
 }
 
 impl Resolved {
-    /// A finished layer or group placed back on the same pixel grid.
-    /// Filtering even a nominal texel center introduces crop-dependent error.
-    fn aligned_target(&self) -> bool {
+    /// For axis-aligned rasters, compute UVs from the pixel position so a
+    /// clipped quad uses the same coordinates as the full frame.
+    fn raster_grid(&self) -> bool {
         let [w, b, c, h, x, y] = self.matrix;
-        self.from_fbo
-            && self.plane.is_none()
+        self.plane.is_none()
             && self.uv == [0.0, 0.0, 1.0, 1.0]
             && b == 0.0
             && c == 0.0
+            && w > 0.0
+            && h > 0.0
             && x.fract() == 0.0
             && y.fract() == 0.0
-            && self.view.as_ref().is_some_and(|view| {
-                let texture = view.texture();
-                w == f64::from(texture.width()) && h == f64::from(texture.height())
-            })
+            && (self.from_fbo
+                || self.view.as_ref().is_some_and(|view| {
+                    let texture = view.texture();
+                    w == f64::from(texture.width()) && h == f64::from(texture.height())
+                }))
     }
 
     /// Pixel density the viewer actually reads. Round to powers of two to
@@ -1303,9 +1305,8 @@ impl Exec<'_> {
             ]);
             let mut u = quad(r.matrix, r.uv, color);
             u.m = r.uniform_matrix();
-            if r.aligned_target() {
-                u.color[1] = 2.0;
-            }
+            // m0.w is spare matrix padding. Row order stays independent.
+            u.m[0][3] = f32::from(r.raster_grid());
             if let Some(bounds) = r.sample_bounds {
                 u.scene = bounds;
             }

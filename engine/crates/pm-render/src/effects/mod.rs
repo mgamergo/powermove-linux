@@ -537,13 +537,14 @@ impl Effects {
             self.entries.remove(&key);
             return None;
         };
-        let source_key = self.cache.key(&glsl.source, glsl.body_line_offset);
+        let source = versions::native_source(snapshot, &glsl.source);
+        let source_key = self.cache.key(source, glsl.body_line_offset);
         if let Some(entry) = self.entries.get(&key)
             && entry.key == source_key
         {
             return definition_error(&snapshot.id, &entry.status);
         }
-        let prepared = self.cache.prepare(&glsl.source, glsl.body_line_offset);
+        let prepared = self.cache.prepare(source, glsl.body_line_offset);
         if let Err(f) = prepared.as_ref()
             && f.stage.retryable()
         {

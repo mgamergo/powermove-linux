@@ -4,6 +4,63 @@ use super::Effects;
 use pm_fx_defs::{Definition, catalog::*};
 use pm_protocol::{common::DefinitionId, definitions::*};
 
+/// Built-in effects draw fullscreen. Except for a grid pass, the input
+/// and original have the output's dimensions, so a direct v_st lookup
+/// names the current texel. Filtering interpolated UVs here can bleed HDR
+/// values into an adjacent pixel. Keep the saved GLSL and its identity
+/// intact; specialize only exact sources from the pinned catalog.
+pub(super) fn native_source<'a>(snapshot: &DefinitionSnapshot, source: &'a str) -> &'a str {
+    use std::{collections::HashMap, sync::LazyLock};
+    if snapshot.kind != DefinitionKind::Effect || snapshot.origin != DefinitionOrigin::BuiltIn {
+        return source;
+    }
+    static SOURCES: LazyLock<HashMap<&str, String>> = LazyLock::new(|| {
+        main_effects()
+            .shaders
+            .iter()
+            .filter_map(|shader| {
+                let def = main_catalog().get(&shader.id, shader.version)?;
+                if def.metadata.contains_key("grid") {
+                    return None;
+                }
+                let source = shader.source.as_str();
+                let mut native = source.to_owned();
+                for texture in ["u_tex", "u_orig"] {
+                    let exact = format!("texelFetch({texture},ivec2(gl_FragCoord.xy),0)");
+                    for space in ["", " "] {
+                        native = native.replace(&format!("texture({texture},{space}v_st)"), &exact);
+                    }
+                }
+                (native != source).then_some((source, native))
+            })
+            .collect()
+    });
+    SOURCES.get(source).map_or(source, String::as_str)
+}
+
+#[test]
+fn only_pinned_same_grid_effects_fetch_their_own_texel() {
+    let set = builtin_snapshot();
+    let effect = |id: &str| {
+        set.definitions
+            .iter()
+            .find(|d| d.kind == DefinitionKind::Effect && d.id.as_str() == id)
+            .unwrap()
+    };
+    let mut blur = effect("blur").clone();
+    let source = &blur.glsl.as_ref().unwrap().source;
+    let native = native_source(&blur, source);
+    assert!(native.contains("texelFetch(u_tex,ivec2(gl_FragCoord.xy),0)"));
+    assert!(native.contains("textureLod(u_tex,"));
+    let edited = format!("{source}\n");
+    assert_eq!(native_source(&blur, &edited), edited);
+    blur.origin = DefinitionOrigin::Fork;
+    assert_eq!(native_source(&blur, source), source);
+    let grid = effect("pixelate");
+    let source = &grid.glsl.as_ref().unwrap().source;
+    assert_eq!(native_source(grid, source), source);
+}
+
 fn alias(id: &str, version: u64, tagged: bool) -> String {
     format!(
         "pm.history.{}.{id}.{version}",

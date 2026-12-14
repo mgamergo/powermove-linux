@@ -18,7 +18,7 @@
 // ONE_MINUS_SRC_ALPHA) set on the pipeline, as today's `blendFunc`.
 
 struct Quad {
-    m0: vec4<f32>,
+    m0: vec4<f32>, // xyz: matrix column, w: axis-aligned raster grid
     m1: vec4<f32>,
     m2: vec4<f32>,
     // xy: the full frame's size; zw: the target's origin in it when it is a
@@ -27,8 +27,7 @@ struct Quad {
     // Content UV window: offset (xy), scale (zw).
     uv: vec4<f32>,
     // Solid: premultiplied color. Texture: x = alpha, y = 1 when the source
-    // is in GL row order (2 for a pixel-aligned target), z = 1 when
-    // it holds premultiplied E values to be
+    // is in GL row order, z = 1 when it holds premultiplied E values to be
     // read into linear light. A linear 3D source: z = 2 (linear working
     // frame) or 3, w = 1 with a display background, + 2 for luminance-weighted
     // samples.
@@ -63,11 +62,17 @@ fn vs(@builtin(vertex_index) i: u32) -> VsOut {
 // `FRAG_DRAW`: no mipmaps, bilinear, hard edges outside the UV window;
 // `color.y` = 1 for sources in GL row order (`u_fromFbo`).
 fn sample_quad(in: VsOut) -> vec4<f32> {
-    if (q.color.y > 1.5) {
-        let origin = vec2<f32>(q.m2.x, q.res.y - q.m2.y - q.m1.y);
-        return textureLoad(tex, vec2<i32>(in.pos.xy + q.res.zw - origin), 0);
-    }
     var uv = in.uv;
+    if (q.m0.w > 0.5) {
+        let pos = in.pos.xy + q.res.zw;
+        let local = vec2<f32>(pos.x, q.res.y - pos.y) - q.m2.xy;
+        let size = vec2<f32>(q.m0.x, q.m1.y);
+        if (all(size == vec2<f32>(textureDimensions(tex, 0)))) {
+            let row = select(local.y, size.y - local.y, q.color.y > 0.5);
+            return textureLoad(tex, vec2<i32>(i32(local.x), i32(row)), 0);
+        }
+        uv = local / size;
+    }
     if (q.color.y > 0.5) {
         uv = vec2<f32>(uv.x, 1.0 - uv.y);
     }
