@@ -2963,10 +2963,9 @@ pub mod linux_adapter {
             };
             let preview_frame = match cached {
                 Some((size, pixels)) => {
-                    let frame = preview.cached_frame(
+                    let frame = preview.disk_frame(
                         &pixels,
-                        size.width,
-                        size.height,
+                        size,
                         request.channels,
                         output_mastering,
                         request.presentation_size,

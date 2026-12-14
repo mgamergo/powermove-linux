@@ -23,6 +23,56 @@ struct PreviewTarget {
     texture: Arc<wgpu::Texture>,
 }
 
+struct PreviewTargets {
+    label: &'static str,
+    format: wgpu::TextureFormat,
+    usage: wgpu::TextureUsages,
+    slots: Vec<PreviewTarget>,
+}
+
+impl PreviewTargets {
+    fn new(
+        label: &'static str,
+        format: wgpu::TextureFormat,
+        transfers: wgpu::TextureUsages,
+    ) -> Self {
+        Self {
+            label,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | transfers,
+            slots: Vec::new(),
+        }
+    }
+
+    fn acquire(&mut self, device: &wgpu::Device, [width, height]: [u32; 2]) -> &PreviewTarget {
+        self.slots
+            .retain(|slot| (slot.target.width(), slot.target.height()) == (width, height));
+        // GPUI and the scopes hold the Arc until their draws are submitted.
+        // Once released, queue ordering protects work already in flight.
+        if let Some(i) = self
+            .slots
+            .iter()
+            .position(|slot| Arc::strong_count(&slot.texture) == 1)
+        {
+            return &self.slots[i];
+        }
+        let target = Target::new(device, self.label, width, height, self.format, self.usage);
+        let texture = Arc::new(target.texture.clone());
+        self.slots.push(PreviewTarget { target, texture });
+        self.slots.last().unwrap()
+    }
+}
+
+struct DiskPresentation {
+    pixels: std::sync::Weak<Vec<u8>>,
+    channels: Channels,
+    mastering: crate::color::Mastering,
+    source: Arc<wgpu::Texture>,
+    texture: Arc<wgpu::Texture>,
+}
+
 struct StudioScene {
     edition: u64,
     composition: String,
@@ -41,9 +91,10 @@ pub struct Preview {
     fonts: RenderFonts,
     installed_fonts: Option<u64>,
     prewarmed: Option<(u64, u64, Arc<ResourceSnapshot>)>,
-    targets: Vec<PreviewTarget>,
-    pre_tone_targets: Vec<PreviewTarget>,
+    targets: PreviewTargets,
+    pre_tone_targets: PreviewTargets,
     display: Option<display::Renderer>,
+    last_disk: Option<DiskPresentation>,
 }
 
 pub fn preview_size(
@@ -232,9 +283,18 @@ impl Preview {
             fonts,
             installed_fonts: None,
             prewarmed: None,
-            targets: Vec::new(),
-            pre_tone_targets: Vec::new(),
+            targets: PreviewTargets::new(
+                "Powermove SDR preview",
+                wgpu::TextureFormat::Rgba16Float,
+                wgpu::TextureUsages::COPY_DST,
+            ),
+            pre_tone_targets: PreviewTargets::new(
+                "Powermove pre-tone scope frame",
+                wgpu::TextureFormat::Rgba16Float,
+                wgpu::TextureUsages::empty(),
+            ),
             display: None,
+            last_disk: None,
         }
     }
 
@@ -301,6 +361,7 @@ impl Preview {
         size: [u32; 2],
         deadline: Instant,
     ) -> Result<CaptureAttempt> {
+        self.last_disk = None;
         let time_left = |what: &str| -> Result<std::time::Duration> {
             let left = deadline
                 .checked_duration_since(Instant::now())
@@ -355,14 +416,7 @@ impl Preview {
         request.output_tone = crate::color::HdrView::of(&snapshot.document, &composition, media)
             .and_then(|view| view.tone(crate::color::Mastering::LinearP3));
 
-        let target = Target::new(
-            self.renderer.device(),
-            "Powermove settled frame",
-            size[0],
-            size[1],
-            wgpu::TextureFormat::Rgba16Float,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        );
+        let target = &self.targets.acquire(self.renderer.device(), size).target;
         // Exact paused frames may otherwise wait out the renderer's own
         // still/decode patience. Capture patience is the caller's deadline:
         // media that misses it comes back as a stand-in or pending decode and
@@ -374,7 +428,7 @@ impl Preview {
             time,
             &request,
             media,
-            &target,
+            target,
             None,
         ) {
             Ok(rendered) => rendered,
@@ -418,22 +472,16 @@ impl Preview {
                 .collect::<Vec<_>>()
                 .join("; ")
         );
-        if self.display.is_none() {
-            self.display = Some(display::Renderer::new(self.renderer.device()));
-        }
         let display = self
             .display
-            .as_mut()
-            .context("viewer display pass is unavailable")?;
+            .get_or_insert_with(|| display::Renderer::new(self.renderer.device()));
         let texture = display.render(
             self.renderer.device(),
             self.renderer.queue(),
-            &target.texture,
+            &target.view,
             crate::Channels::Rgb,
             crate::color::Mastering::LinearP3,
-            size[0],
-            size[1],
-            None,
+            size,
         )?;
         let remaining = time_left("the composition did not finish rendering")?;
         let rgba8 = pm_gpu::readback::read_raw_timeout(
@@ -569,6 +617,7 @@ impl Preview {
         scopes: bool,
         presentation_size: [u32; 2],
     ) -> Result<PreviewFrame> {
+        self.last_disk = None;
         self.prewarm(snapshot, resources)?;
         self.fonts
             .sync(&mut self.renderer, &mut self.installed_fonts);
@@ -591,62 +640,18 @@ impl Preview {
         request.viewer = true;
         request.output_tone = output_tone;
 
-        self.targets.retain(|slot| {
-            (slot.target.width(), slot.target.height()) == (size.width, size.height)
-        });
-        // The editor and GPUI's scenes keep a texture alive until draws using it
-        // have been submitted. Work already submitted uses the same ordered queue.
-        let slot = match self
-            .targets
-            .iter()
-            .find(|slot| Arc::strong_count(&slot.texture) == 1)
-        {
-            Some(slot) => slot,
-            None => {
-                let target = Target::new(
-                    self.renderer.device(),
-                    "Powermove SDR preview",
-                    size.width,
-                    size.height,
-                    wgpu::TextureFormat::Rgba16Float,
-                    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                );
-                let texture = Arc::new(target.texture.clone());
-                self.targets.push(PreviewTarget { target, texture });
-                self.targets.last().unwrap()
-            }
+        let dimensions = [size.width, size.height];
+        let slot = self.targets.acquire(self.renderer.device(), dimensions);
+        // Scopes need a second output only when the display tone differs.
+        let pre_tone_slot = if scopes && output_tone.is_some() {
+            Some(
+                self.pre_tone_targets
+                    .acquire(self.renderer.device(), dimensions),
+            )
+        } else {
+            self.pre_tone_targets.slots.clear();
+            None
         };
-        // Scopes analyze the frame before the viewer's output tone. Writing it
-        // is only the renderer's final color pass again, not a second composition
-        // render; no target exists for the common untoned or unscoped frame.
-        let pre_tone = scopes && output_tone.is_some();
-        self.pre_tone_targets.retain(|slot| {
-            (slot.target.width(), slot.target.height()) == (size.width, size.height)
-        });
-        if pre_tone
-            && !self
-                .pre_tone_targets
-                .iter()
-                .any(|slot| Arc::strong_count(&slot.texture) == 1)
-        {
-            let target = Target::new(
-                self.renderer.device(),
-                "Powermove pre-tone scope frame",
-                size.width,
-                size.height,
-                wgpu::TextureFormat::Rgba16Float,
-                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            );
-            let texture = Arc::new(target.texture.clone());
-            self.pre_tone_targets
-                .push(PreviewTarget { target, texture });
-        }
-        let pre_tone_slot = pre_tone.then(|| {
-            self.pre_tone_targets
-                .iter()
-                .find(|slot| Arc::strong_count(&slot.texture) == 1)
-                .expect("a pre-tone target was just made available")
-        });
         // The preview draws on the window's device and queue, which GPUI also
         // submits to. A frame is timed from its encode to the queue drain that
         // carries both the render and display submissions; the timestamp
@@ -700,22 +705,16 @@ impl Preview {
             .failures
             .first()
             .map(|failure| format!("{failure:?}"));
-        if self.display.is_none() {
-            self.display = Some(display::Renderer::new(self.renderer.device()));
-        }
-
-        let Some(display) = self.display.as_mut() else {
-            bail!("viewer display pass is unavailable");
-        };
+        let display = self
+            .display
+            .get_or_insert_with(|| display::Renderer::new(self.renderer.device()));
         let texture = display.render(
             self.renderer.device(),
             self.renderer.queue(),
-            &slot.texture,
+            &slot.target.view,
             channels,
             mastering,
-            presentation_size[0],
-            presentation_size[1],
-            None,
+            presentation_size,
         )?;
         // Not a per-submission fence — wgpu has none: the callback hangs on
         // this registration's submission index and fires once every submission
@@ -744,13 +743,62 @@ impl Preview {
         };
         Ok(PreviewFrame {
             texture,
-            source: pre_tone_slot.map_or_else(|| slot.texture.clone(), |slot| slot.texture.clone()),
+            source: pre_tone_slot.unwrap_or(slot).texture.clone(),
             failure,
             cost: FrameCost {
                 total_ms,
                 gpu_ms: gpu_us / 1000.,
             },
         })
+    }
+
+    /// The disk reader shares the same immutable buffer across repeated draws
+    /// of one content frame. A weak key lets it evict those bytes at any time.
+    pub fn disk_frame(
+        &mut self,
+        pixels: &Arc<Vec<u8>>,
+        size: pm_protocol::common::Size,
+        channels: Channels,
+        mastering: crate::color::Mastering,
+        presentation_size: [u32; 2],
+    ) -> Result<PreviewFrame> {
+        if let Some(last) = &self.last_disk
+            && last.pixels.as_ptr() == Arc::as_ptr(pixels)
+            && [last.source.width(), last.source.height()] == [size.width, size.height]
+            && [last.texture.width(), last.texture.height()] == presentation_size
+            && last.channels == channels
+            && last.mastering == mastering
+        {
+            if let Some(error) = self.renderer.watchdog_stopped() {
+                bail!("{error}");
+            }
+            return Ok(PreviewFrame {
+                source: last.source.clone(),
+                texture: last.texture.clone(),
+                failure: None,
+                // No submission took place. Auto must not advance its sample clock.
+                cost: FrameCost {
+                    total_ms: f64::NAN,
+                    gpu_ms: f64::NAN,
+                },
+            });
+        }
+        let frame = self.cached_frame(
+            pixels,
+            size.width,
+            size.height,
+            channels,
+            mastering,
+            presentation_size,
+        )?;
+        self.last_disk = Some(DiskPresentation {
+            pixels: Arc::downgrade(pixels),
+            channels,
+            mastering,
+            source: frame.source.clone(),
+            texture: frame.texture.clone(),
+        });
+        Ok(frame)
     }
 
     /// Present one validated disk-cache frame. The stored bytes are the
@@ -765,83 +813,44 @@ impl Preview {
         mastering: crate::color::Mastering,
         presentation_size: [u32; 2],
     ) -> Result<PreviewFrame> {
+        self.last_disk = None;
+        self.pre_tone_targets.slots.clear();
+        let limit = self.renderer.device().limits().max_texture_dimension_2d;
         ensure!(width > 0 && height > 0, "empty cached frame");
-        let row = width as usize * 8;
         ensure!(
-            rgba16f.len() == row * height as usize,
+            width <= limit && height <= limit,
+            "cached frame exceeds GPU size limit"
+        );
+        ensure!(
+            rgba16f.len() as u64 == u64::from(width) * u64::from(height) * 8,
             "cached frame byte length does not match its size"
         );
-        let presentation_size = bounded_presentation_size(
-            presentation_size,
-            self.renderer.device().limits().max_texture_dimension_2d,
-        );
-        let texture = Arc::new(
-            self.renderer
-                .device()
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some("Powermove disk render cache frame"),
-                    size: wgpu::Extent3d {
-                        width,
-                        height,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba16Float,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                }),
-        );
-        // Texture writes need a 256-byte row stride; cache rows are tightly
-        // packed. Copy through a padded staging row layout when needed.
-        let stride = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
-        let mut staged;
-        let bytes: &[u8] = if stride == row {
-            rgba16f
-        } else {
-            staged = vec![0u8; stride * height as usize];
-            for y in 0..height as usize {
-                staged[y * stride..y * stride + row]
-                    .copy_from_slice(&rgba16f[y * row..(y + 1) * row]);
-            }
-            &staged
-        };
+        let presentation_size = bounded_presentation_size(presentation_size, limit);
+        let slot = self
+            .targets
+            .acquire(self.renderer.device(), [width, height]);
+        // Queue writes accept packed rows. Only buffer-to-texture copies need 256-byte alignment.
         self.renderer.queue().write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            bytes,
+            slot.texture.as_image_copy(),
+            rgba16f,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(stride as u32),
+                bytes_per_row: Some(width * 8),
                 rows_per_image: Some(height),
             },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
+            slot.texture.size(),
         );
-        if self.display.is_none() {
-            self.display = Some(display::Renderer::new(self.renderer.device()));
-        }
-        let Some(display) = self.display.as_mut() else {
-            bail!("viewer display pass is unavailable");
-        };
+        let display = self
+            .display
+            .get_or_insert_with(|| display::Renderer::new(self.renderer.device()));
         let started = Instant::now();
         let output = display.render(
             self.renderer.device(),
             self.renderer.queue(),
-            &texture,
+            &slot.target.view,
             channels,
             mastering,
-            presentation_size[0],
-            presentation_size[1],
-            None,
+            presentation_size,
         )?;
         self.renderer.wait_idle();
         if let Some(error) = self.renderer.watchdog_stopped() {
@@ -850,7 +859,7 @@ impl Preview {
         let cost = started.elapsed().as_secs_f64() * 1000.;
         Ok(PreviewFrame {
             texture: output,
-            source: texture,
+            source: slot.texture.clone(),
             failure: None,
             cost: FrameCost {
                 total_ms: cost,
@@ -936,14 +945,67 @@ impl Media {
 
 #[path = "linux_viewer/display.rs"]
 pub mod display;
-#[path = "linux_viewer/overlay.rs"]
-pub mod overlay;
 
 #[cfg(test)]
 mod tests {
     use super::{PlaybackQuality, bounded_presentation_size, preview_size};
     use crate::policy::{self, Moment};
     use pm_protocol::common::Size;
+
+    #[test]
+    fn disk_presentation_reuses_only_the_same_live_pixels_and_display_settings() {
+        use super::{Preview, RenderFonts};
+        use crate::{Channels, color::Mastering};
+        use std::sync::Arc;
+
+        let _guard = pm_gpu::test_admission::acquire();
+        let Ok(gpu) = pm_gpu::Gpu::new("Linux disk presentation") else {
+            return;
+        };
+        let mut preview = Preview::new(
+            gpu.device.clone(),
+            gpu.queue.clone(),
+            RenderFonts::new(pm_text::host::FontBroker::new()),
+        );
+        let red = Arc::new([0, 60, 0, 0, 0, 0, 0, 60].repeat(6));
+        let green = Arc::new([0, 0, 0, 60, 0, 0, 0, 60].repeat(6));
+        let size = Size::new(3, 2);
+        let rgb = Channels::Rgb;
+        let p3 = Mastering::LinearP3;
+        let read = |frame: &super::PreviewFrame| {
+            pm_gpu::readback::read_raw(&gpu.device, &gpu.queue, &frame.texture).unwrap()
+        };
+        let first = preview.disk_frame(&red, size, rgb, p3, [3, 2]).unwrap();
+        let repeated = preview.disk_frame(&red, size, rgb, p3, [3, 2]).unwrap();
+        assert!(Arc::ptr_eq(&first.texture, &repeated.texture));
+        assert!(Arc::ptr_eq(&first.source, &repeated.source));
+        assert!(repeated.cost.total_ms.is_nan());
+        assert_eq!(Arc::strong_count(&red), 1);
+        let channel = preview
+            .disk_frame(&red, size, Channels::Blue, p3, [3, 2])
+            .unwrap();
+        assert_eq!(read(&channel), [0, 0, 0, 255].repeat(6));
+        let second = preview.disk_frame(&green, size, rgb, p3, [3, 2]).unwrap();
+        assert_eq!(read(&second), [0, 255, 0, 255].repeat(6));
+        assert_eq!(read(&first), [255, 0, 0, 255].repeat(6));
+        let scaled = preview.disk_frame(&green, size, rgb, p3, [2, 1]).unwrap();
+        assert_eq!(read(&scaled), [0, 255, 0, 255].repeat(2));
+        assert!(
+            preview
+                .disk_frame(&green, size, rgb, Mastering::Edr, [2, 1])
+                .is_err()
+        );
+        assert!(
+            preview
+                .disk_frame(&green, Size::new(1, 1), rgb, p3, [3, 2])
+                .is_err()
+        );
+        assert!(
+            preview
+                .cached_frame(&[], u32::MAX, u32::MAX, rgb, p3, [3, 2])
+                .is_err()
+        );
+    }
 
     #[test]
     fn lut_assets_resolve_their_retained_source_path() {

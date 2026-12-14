@@ -1,15 +1,14 @@
 //! Viewer-only presentation pass for Linux's wgpu presenter. This is the
 //! equivalent of the channel branch in `viewer.metal`; it never changes the
 //! rendered frame, only the texture handed to the window.
+use super::PreviewTargets;
 use crate::Channels;
-use pm_render::CommandBracket;
 use std::sync::Arc;
-use wgpu::util::DeviceExt;
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 #[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 struct Params {
     channels: u32,
     target_width: u32,
@@ -24,7 +23,9 @@ struct Params {
 pub struct Renderer {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
-    targets: Vec<Arc<wgpu::Texture>>,
+    targets: PreviewTargets,
+    params: wgpu::Buffer,
+    last_params: Option<Params>,
 }
 
 impl Renderer {
@@ -101,24 +102,32 @@ impl Renderer {
         Self {
             pipeline,
             layout,
-            targets: Vec::new(),
+            targets: PreviewTargets::new(
+                "Viewer channel display target",
+                FORMAT,
+                wgpu::TextureUsages::COPY_SRC,
+            ),
+            params: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Viewer channel display params"),
+                size: size_of::<Params>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            last_params: None,
         }
     }
 
     /// Scale `source` to presentation pixels and convert it for `channels`.
     /// The source is the renderer's pre-SDR-clip floating-point, display-encoded
-    /// premultiplied frame. `span`, when timestamp queries are enabled, measures
-    /// this pass as part of the preview's GPU cost.
+    /// premultiplied frame.
     pub fn render(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        source: &wgpu::Texture,
+        source: &wgpu::TextureView,
         channels: Channels,
         mastering: crate::color::Mastering,
-        target_width: u32,
-        target_height: u32,
-        span: Option<&pm_export::gpu_time::GpuSpan>,
+        [target_width, target_height]: [u32; 2],
     ) -> anyhow::Result<Arc<wgpu::Texture>> {
         anyhow::ensure!(
             !matches!(mastering, crate::color::Mastering::Edr),
@@ -131,70 +140,41 @@ impl Renderer {
             mastering_reference,
         ] = mastering.params()?;
         let (width, height) = (target_width.max(1), target_height.max(1));
-        self.targets
-            .retain(|t| t.width() == width && t.height() == height);
-        let texture = if let Some(texture) = self.targets.iter().find(|t| Arc::strong_count(t) == 1)
-        {
-            texture.clone()
-        } else {
-            let texture = Arc::new(device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("Viewer channel display target"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            }));
-            self.targets.push(texture.clone());
-            texture
+        let target = self.targets.acquire(device, [width, height]);
+        let params = Params {
+            channels: channels as u32,
+            target_width: width,
+            target_height: height,
+            mastering_mode: mastering_mode as u32,
+            mastering_source,
+            mastering_target,
+            mastering_reference,
+            pad0: 0.,
         };
-        let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Viewer channel display params"),
-            contents: bytemuck::bytes_of(&Params {
-                channels: channels as u32,
-                target_width: width,
-                target_height: height,
-                mastering_mode: mastering_mode as u32,
-                mastering_source,
-                mastering_target,
-                mastering_reference,
-                pad0: 0.,
-            }),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let source_view = source.create_view(&Default::default());
+        if self.last_params != Some(params) {
+            queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
+            self.last_params = Some(params);
+        }
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Viewer channel display bind group"),
             layout: &self.layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&source_view),
+                    resource: wgpu::BindingResource::TextureView(source),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: params.as_entire_binding(),
+                    resource: self.params.as_entire_binding(),
                 },
             ],
         });
-        let target_view = texture.create_view(&Default::default());
         let mut encoder = device.create_command_encoder(&Default::default());
-        if let Some(span) = span {
-            span.begin(&mut encoder);
-        }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Viewer channel display pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target_view,
+                    view: &target.target.view,
                     resolve_target: None,
                     depth_slice: None,
                     ops: wgpu::Operations {
@@ -208,11 +188,8 @@ impl Renderer {
             pass.set_bind_group(0, &bind, &[]);
             pass.draw(0..3, 0..1);
         }
-        if let Some(span) = span {
-            span.end(&mut encoder, &target_view);
-        }
         queue.submit([encoder.finish()]);
-        Ok(texture)
+        Ok(target.texture.clone())
     }
 }
 
@@ -446,115 +423,37 @@ mod tests {
         }
     }
 
-    fn read_rgba(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        texture: &wgpu::Texture,
-        width: u32,
-        height: u32,
-    ) -> Vec<u8> {
-        let stride = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let size = u64::from(stride) * u64::from(height);
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("display test readback"),
-            size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = device.create_command_encoder(&Default::default());
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(stride),
-                    rows_per_image: Some(height),
-                },
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-        let submission = queue.submit([encoder.finish()]);
-        let slice = buffer.slice(..size);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        device
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
-                timeout: None,
-            })
-            .unwrap();
-        rx.recv().unwrap().unwrap();
-        let data = slice.get_mapped_range().unwrap();
-        let mut out = vec![0; (width * height * 4) as usize];
-        for row in 0..height as usize {
-            let from = row * stride as usize;
-            let to = row * width as usize * 4;
-            out[to..to + width as usize * 4]
-                .copy_from_slice(&data[from..from + width as usize * 4]);
-        }
-        drop(data);
-        buffer.unmap();
-        out
-    }
-
     fn rgba16_source(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         width: u32,
         height: u32,
         pixels: &[f32],
-    ) -> wgpu::Texture {
+    ) -> wgpu::TextureView {
         assert_eq!(pixels.len(), width as usize * height as usize * 4);
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("display test source"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        let texels: Vec<half::f16> = pixels.iter().map(|v| half::f16::from_f32(*v)).collect();
-        let bytes = unsafe {
-            std::slice::from_raw_parts(texels.as_ptr().cast::<u8>(), size_of_val(texels.as_slice()))
-        };
+        let target = pm_gpu::target::Target::new(
+            device,
+            "display test source",
+            width,
+            height,
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        );
+        let bytes: Vec<_> = pixels
+            .iter()
+            .flat_map(|v| half::f16::from_f32(*v).to_le_bytes())
+            .collect();
         queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            bytes,
+            target.texture.as_image_copy(),
+            &bytes,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(width * 8),
                 rows_per_image: Some(height),
             },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
+            target.texture.size(),
         );
-        texture
+        target.view
     }
 
     #[test]
@@ -568,54 +467,14 @@ mod tests {
             gpu.info.name, gpu.info.backend
         );
         let (width, height) = (2u32, 1u32);
-        let source = gpu.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("display test source"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        // Premultiplied display-encoded input: opaque (0.8, 0.4, 0.2), then
-        // half-alpha straight (0.2, 0.4, 1.2). The last channel is over SDR
-        // white before presentation's delivery clip.
-        let texels = [
-            half::f16::from_f32(0.8),
-            half::f16::from_f32(0.4),
-            half::f16::from_f32(0.2),
-            half::f16::from_f32(1.0),
-            half::f16::from_f32(0.1),
-            half::f16::from_f32(0.2),
-            half::f16::from_f32(0.6),
-            half::f16::from_f32(0.5),
-        ];
-        let bytes = unsafe {
-            std::slice::from_raw_parts(texels.as_ptr().cast::<u8>(), size_of_val(&texels))
-        };
-        gpu.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &source,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            bytes,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 8),
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
+        // Opaque (0.8, 0.4, 0.2) followed by half-alpha (0.2, 0.4, 1.2).
+        // Blue exceeds SDR white before the presentation pass.
+        let source = rgba16_source(
+            &gpu.device,
+            &gpu.queue,
+            width,
+            height,
+            &[0.8, 0.4, 0.2, 1., 0.1, 0.2, 0.6, 0.5],
         );
         let mut renderer = Renderer::new(&gpu.device);
         for mode in [
@@ -634,12 +493,10 @@ mod tests {
                     &source,
                     mode,
                     crate::color::Mastering::LinearP3,
-                    width,
-                    height,
-                    None,
+                    [width, height],
                 )
                 .unwrap();
-            let px = read_rgba(&gpu.device, &gpu.queue, &out, width, height);
+            let px = pm_gpu::readback::read_raw(&gpu.device, &gpu.queue, &out).unwrap();
             assert_eq!(out.format(), FORMAT);
             match mode {
                 Channels::Rgb => {
@@ -697,12 +554,10 @@ mod tests {
                 &source,
                 Channels::Rgb,
                 crate::color::Mastering::LinearP3,
-                width,
-                height,
-                None,
+                [width, height],
             )
             .unwrap();
-        let px = read_rgba(&gpu.device, &gpu.queue, &out, width, height);
+        let px = pm_gpu::readback::read_raw(&gpu.device, &gpu.queue, &out).unwrap();
         assert_eq!(
             px,
             vec![204, 102, 51, 255, 34, 59, 128, 128],
@@ -742,12 +597,10 @@ mod tests {
                     &source,
                     Channels::Rgb,
                     mastering,
-                    width,
-                    height,
-                    None,
+                    [width, height],
                 )
                 .unwrap();
-            let px = read_rgba(&gpu.device, &gpu.queue, &out, width, height);
+            let px = pm_gpu::readback::read_raw(&gpu.device, &gpu.queue, &out).unwrap();
             for pixel in 0..2 {
                 let expected = mastering_pixel(
                     [input[pixel * 4], input[pixel * 4 + 1], input[pixel * 4 + 2]],
