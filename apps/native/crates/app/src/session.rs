@@ -3241,7 +3241,7 @@ impl Controller {
             .document
             .root()
             .and_then(|r| r.get("name"))
-            .and_then(crate::node_string)
+            .and_then(pm_model::Node::as_str)
             .unwrap_or("Untitled");
         // Named as its Home card names it: a project still "Untitled" saved
         // as "RC Edit.pmv" reads "RC Edit" in its tab, the window title and
@@ -5183,7 +5183,7 @@ impl Controller {
             .snapshot
             .root()
             .and_then(|r| r.get("name"))
-            .and_then(crate::node_string)
+            .and_then(pm_model::Node::as_str)
             .unwrap_or("Untitled")
             .to_owned();
         self.message = format!("“{name}” stopped after an internal error. Reopen it to recover.");
@@ -5635,7 +5635,7 @@ impl Controller {
         let media = self.media.clone();
         self.background = composition
             .get("bg")
-            .and_then(crate::node_string)
+            .and_then(pm_model::Node::as_str)
             .and_then(panels::parse_background);
         #[cfg(target_os = "linux")]
         let surface = Some(pm_engine_service::runtime::ViewerSurface::engine_handle(
@@ -5963,7 +5963,7 @@ impl Controller {
             .as_ref()
             .and_then(|p| p.snapshot.document.root())
             .and_then(|r| r.get("name"))
-            .and_then(crate::node_string)
+            .and_then(pm_model::Node::as_str)
             .unwrap_or("Untitled")
             .to_owned()
     }
@@ -7818,12 +7818,12 @@ impl Controller {
                     p.snapshot
                         .root()
                         .and_then(|r| r.get("w"))
-                        .and_then(crate::node_number)
+                        .and_then(pm_model::Node::as_f64)
                         .unwrap_or(1920.),
                     p.snapshot
                         .root()
                         .and_then(|r| r.get("h"))
-                        .and_then(crate::node_number)
+                        .and_then(pm_model::Node::as_f64)
                         .unwrap_or(1080.),
                 );
                 self.message = if p.dirty {
@@ -9034,14 +9034,14 @@ fn composition_frame(composition: &pm_model::Node) -> ([f64; 2], Option<u32>) {
     let number = |key: &str, default| {
         composition
             .get(key)
-            .and_then(crate::node_number)
+            .and_then(pm_model::Node::as_f64)
             .unwrap_or(default)
     };
     (
         composition_size(number("w", 1920.), number("h", 1080.)),
         composition
             .get("bg")
-            .and_then(crate::node_string)
+            .and_then(pm_model::Node::as_str)
             .and_then(panels::parse_background),
     )
 }
@@ -9067,7 +9067,7 @@ pub fn composition_duration(p: &Published) -> f64 {
                 .unwrap_or(root)
                 .get("dur")
         })
-        .and_then(crate::node_number)
+        .and_then(pm_model::Node::as_f64)
         .unwrap_or(1.)
         .max(0.001)
 }
@@ -9081,7 +9081,7 @@ fn composition_rate(composition: &pm_model::Node) -> pm_time::Rate {
     let rational = composition.get("fpsRational").map(|n| n.to_value());
     pm_model::ingest::IngestRate::from_document(
         pm_model::ingest::fps_rational_of(rational.as_ref()),
-        composition.get("fps").and_then(crate::node_number),
+        composition.get("fps").and_then(pm_model::Node::as_f64),
     )
     .map_or(pm_time::Rate::FPS_30, |r| r.rate)
 }

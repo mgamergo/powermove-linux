@@ -1014,7 +1014,7 @@ mod tests {
             let root = published.snapshot.root().unwrap();
             let comp =
                 pm_kernel::model::comp_node(root, Some(&published.snapshot.render_comp())).unwrap();
-            comp.get("w").and_then(crate::node_number).unwrap()
+            comp.get("w").and_then(pm_model::Node::as_f64).unwrap()
         }
         fn width(controller: &crate::session::Controller) -> f64 {
             published_width(controller.published.as_ref().unwrap())
@@ -1445,7 +1445,7 @@ mod tests {
                     let root = published.snapshot.root()?;
                     pm_kernel::model::comp_node(root, Some(&published.snapshot.render_comp()))
                         .and_then(|comp| comp.get("w"))
-                        .and_then(crate::node_number)
+                        .and_then(pm_model::Node::as_f64)
                 })
         });
         assert_eq!(width, Some(640.));
@@ -1481,7 +1481,7 @@ mod tests {
             let root = published.snapshot.root()?;
             pm_kernel::model::comp_node(root, Some(&published.snapshot.render_comp()))
                 .and_then(|comp| comp.get("w"))
-                .and_then(crate::node_number)
+                .and_then(pm_model::Node::as_f64)
         });
         assert_eq!(width, Some(640.));
     }

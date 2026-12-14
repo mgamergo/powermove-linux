@@ -257,7 +257,7 @@ impl Controller {
         };
         let document = p.snapshot.doc_id;
         let filename = format!("{}.{}", p.snapshot.root().and_then(|r| r.get("name"))
-            .and_then(crate::node_string).unwrap_or("Untitled"), typed.format.extension());
+            .and_then(pm_model::Node::as_str).unwrap_or("Untitled"), typed.format.extension());
         let profile = self.profile.clone();
         let project_path = self.path.clone();
         let project = p.project.clone();
@@ -375,7 +375,7 @@ impl Controller {
             p.snapshot
                 .root()
                 .and_then(|r| r.get("name"))
-                .and_then(crate::node_string)
+                .and_then(pm_model::Node::as_str)
                 .unwrap_or("Untitled"),
             typed.format.extension()
         );
@@ -933,7 +933,7 @@ async fn execute(
                 .snapshot
                 .root()
                 .and_then(|r| r.get("name"))
-                .and_then(crate::node_string)
+                .and_then(pm_model::Node::as_str)
                 .unwrap_or("Untitled");
             let queued = {
                 let mut tasks = tasks.lock().unwrap();
@@ -1868,7 +1868,7 @@ impl Frozen {
     fn record(&self) -> Result<Value, String> {
         let root = self.publication.snapshot.root().ok_or("Missing queued composition")?;
         let comp = pm_kernel::model::comp_node(root, self.publication.snapshot.open_comp().as_deref());
-        let name = comp.and_then(|c| c.get("name")).or_else(|| root.get("name")).and_then(crate::node_string).unwrap_or("Untitled");
+        let name = comp.and_then(|c| c.get("name")).or_else(|| root.get("name")).and_then(pm_model::Node::as_str).unwrap_or("Untitled");
         Ok(json!({"name":name,
             "project": self.publication.project, "document": pm_model::json::to_canonical_string(root),
             "options": self.options, "originals": frozen_record_paths(&self.media.originals), "proxies":frozen_record_paths(&self.media.proxies),

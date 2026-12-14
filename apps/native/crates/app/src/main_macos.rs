@@ -670,19 +670,6 @@ fn main() -> Result<()> {
     result
 }
 
-fn node_number(node: &pm_model::Node) -> Option<f64> {
-    match node.kind() {
-        pm_model::NodeKind::Number(n) => Some(*n),
-        _ => None,
-    }
-}
-fn node_string(node: &pm_model::Node) -> Option<&str> {
-    match node.kind() {
-        pm_model::NodeKind::String(s) => s.as_str(),
-        _ => None,
-    }
-}
-
 /// Review captures may force a scheme or accessibility setting for one
 /// process (`--appearance`, `--accessibility`) or open surfaces by command
 /// (`--open settings,palette`), in development builds only;

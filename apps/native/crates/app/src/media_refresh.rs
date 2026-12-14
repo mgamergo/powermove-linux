@@ -525,7 +525,7 @@ impl Controller {
             .map(|(id, path)| {
                 let kind = assets
                     .and_then(|a| a.get(id)?.get("kind"))
-                    .and_then(crate::node_string)
+                    .and_then(pm_model::Node::as_str)
                     .unwrap_or_default();
                 (id.clone(), kind.to_owned(), path.clone())
             })

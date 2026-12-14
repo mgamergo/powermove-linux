@@ -61,7 +61,7 @@ fn extension(media_type: &str, asset: Option<&pm_model::Node>) -> String {
     if known != "bin" {
         return known.into();
     }
-    let field = |key| asset?.get(key).and_then(crate::node_string);
+    let field = |key| asset?.get(key).and_then(pm_model::Node::as_str);
     let name_extension = field("name")
         .and_then(|name| Path::new(name).extension()?.to_str())
         .map(str::to_ascii_lowercase);
@@ -316,7 +316,7 @@ fn for_session_within(
             if let Some(p) = value
                 .get("sourcePath")
                 .or_else(|| value.get("path"))
-                .and_then(crate::node_string)
+                .and_then(pm_model::Node::as_str)
             {
                 let p = Path::new(p);
                 let p = if p.is_absolute() {
@@ -337,7 +337,7 @@ fn for_session_within(
                         provider,
                     }),
                     None => {
-                        if value.get("kind").and_then(crate::node_string) == Some("model") {
+                        if value.get("kind").and_then(pm_model::Node::as_str) == Some("model") {
                             match pm_scene3d::import::path::prepare(&p) {
                                 Ok(model) => {
                                     use sha2::{Digest, Sha256};

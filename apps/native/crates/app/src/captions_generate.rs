@@ -122,7 +122,7 @@ pub fn composition(published: &Published, wanted: Option<&str>) -> Option<(Strin
     let root = published.snapshot.root()?;
     let node = match pm_kernel::model::comp_node(root, Some(id)) {
         Some(node) => node,
-        None if root.get("compId").and_then(crate::node_string) == Some(id) => root,
+        None if root.get("compId").and_then(pm_model::Node::as_str) == Some(id) => root,
         None => return None,
     };
     let comp = serde_json::from_str(&pm_model::json::to_canonical_string(&node.to_value())).ok()?;
@@ -234,7 +234,7 @@ pub fn originals(
     use pm_kernel::project_io::MediaSource;
 
     fn extension(media_type: &str, asset: Option<&pm_model::Node>) -> String {
-        let field = |key| asset?.get(key).and_then(crate::node_string);
+        let field = |key| asset?.get(key).and_then(pm_model::Node::as_str);
         let name_extension = field("name")
             .and_then(|name| Path::new(name).extension()?.to_str())
             .map(str::to_ascii_lowercase);
@@ -384,7 +384,7 @@ pub fn originals(
             if let Some(p) = value
                 .get("sourcePath")
                 .or_else(|| value.get("path"))
-                .and_then(crate::node_string)
+                .and_then(pm_model::Node::as_str)
             {
                 let p = Path::new(p);
                 let p = if p.is_absolute() {

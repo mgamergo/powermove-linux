@@ -152,7 +152,7 @@ impl EffectIndex {
         let mut candidates = std::collections::HashMap::new();
         if let Some(pm_model::NodeKind::Array(layers)) = layers.map(pm_model::Node::kind) {
             for (i, layer) in layers.iter().enumerate() {
-                let kind = layer.get("type").and_then(crate::node_string);
+                let kind = layer.get("type").and_then(pm_model::Node::as_str);
                 let has_effect = matches!(layer.get("fx").map(pm_model::Node::kind),
                 Some(pm_model::NodeKind::Array(fx)) if fx.iter().any(|effect| {
                     !matches!(effect.get("on").map(pm_model::Node::kind),
@@ -165,7 +165,7 @@ impl EffectIndex {
                             .get("d")
                             .and_then(|d| d.get("viewerHandles"))
                             .is_some()))
-                    && let Some(id) = layer.get("id").and_then(crate::node_string)
+                    && let Some(id) = layer.get("id").and_then(pm_model::Node::as_str)
                 {
                     candidates.insert(id.to_owned(), i);
                 }
@@ -209,7 +209,7 @@ impl EffectIndex {
             let Some(layer) = pm_kernel::model::layer_at(root, &loc) else {
                 continue;
             };
-            let string = |key| layer.get(key).and_then(crate::node_string);
+            let string = |key| layer.get(key).and_then(pm_model::Node::as_str);
             let mut declarations = Vec::new();
             if let Some(pm_model::NodeKind::Array(fx)) = layer.get("fx").map(pm_model::Node::kind) {
                 for effect in fx.iter() {
@@ -217,14 +217,14 @@ impl EffectIndex {
                     if matches!(enabled, Some(pm_model::NodeKind::Bool(false))) {
                         continue;
                     }
-                    let Some(eid) = effect.get("id").and_then(crate::node_string) else {
+                    let Some(eid) = effect.get("id").and_then(pm_model::Node::as_str) else {
                         continue;
                     };
                     let open = !matches!(
                         effect.get("open").map(pm_model::Node::kind),
                         Some(pm_model::NodeKind::Bool(false))
                     );
-                    let Some(kind) = effect.get("type").and_then(crate::node_string) else {
+                    let Some(kind) = effect.get("type").and_then(pm_model::Node::as_str) else {
                         continue;
                     };
                     let Some(registration) = state.provider("effects", kind) else {
@@ -264,7 +264,7 @@ impl EffectIndex {
                 if let Some(registration) = layer
                     .get("d")
                     .and_then(|d| d.get("definition"))
-                    .and_then(crate::node_string)
+                    .and_then(pm_model::Node::as_str)
                     .and_then(|id| state.provider("layerTypes", id))
                 {
                     if let Ok(raw) = serde_json::from_str::<serde_json::Value>(

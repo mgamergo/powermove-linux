@@ -371,7 +371,7 @@ fn create_opens_a_library_project_with_the_forms_format_and_saves_it() {
     );
     let root = published.snapshot.root().unwrap();
     assert_eq!(
-        root.get("name").and_then(crate::node_string),
+        root.get("name").and_then(pm_model::Node::as_str),
         Some("Untitled 2")
     );
     actor

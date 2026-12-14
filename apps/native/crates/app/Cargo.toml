@@ -64,46 +64,40 @@ pm-panel-viewerchrome = { path = "../panel-viewerchrome" }
 pm-panel-studio3d = { path = "../panel-studio3d" }
 pm-scene3d = { path = "../scene3d" }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1", features = ["fs"] }
-pm-telemetry = { path = "../telemetry" }
-libc = "0.2"
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 base64 = "0.22"
-sha2 = "0.10"
+gpui_parley = { package = "gpui_ce_parley", path = "../../vendor/gpui-ce/crates/gpui_ce_parley" }
+libc = "0.2"
 pm-agents = { path = "../agents" }
-ashpd = { version = "0.13", default-features = false, features = ["async-io", "screenshot"] }
-pollster = "0.4"
-pm-mcp = { path = "../mcp" }
-pm-services = { path = "../services" }
-pm-panel-media = { path = "../panel-media" }
-pm-runtime-v8 = { path = "../runtime-v8" }
+pm-color = { path = "../../../../engine/crates/pm-color" }
 pm-engine-service = { path = "../engine-service" }
 pm-eval = { path = "../../../../engine/crates/pm-eval" }
 pm-expr = { path = "../../../../engine/crates/pm-expr" }
-pm-color = { path = "../../../../engine/crates/pm-color" }
+pm-mcp = { path = "../mcp" }
+pm-panel-agentpanel = { path = "../panel-agentpanel" }
+pm-panel-media = { path = "../panel-media" }
 pm-promedia = { path = "../promedia" }
 pm-proxy = { path = "../../../../engine/crates/pm-proxy" }
+pm-services = { path = "../services" }
+pm-telemetry = { path = "../telemetry" }
 pm-transcribe = { path = "../transcribe" }
+sha2 = "0.10"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "screenshot"] }
+pollster = "0.4"
+pm-runtime-v8 = { path = "../runtime-v8" }
 pm-first-launch = { path = "../first-launch" }
-pm-panel-agentpanel = { path = "../panel-agentpanel" }
 notify-rust = { version = "4.19.0", default-features = false, features = ["z"] }
 gpui_wgpu = { package = "gpui_ce_wgpu", path = "../../vendor/gpui-ce/crates/gpui_wgpu" }
-gpui_parley = { package = "gpui_ce_parley", path = "../../vendor/gpui-ce/crates/gpui_ce_parley" }
 wayland-client = "0.31.11"
 wayland-protocols = { version = "0.32.9", features = ["client", "staging"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 pm-runtime-v8 = { path = "../runtime-v8", features = ["macos-sandbox"] }
 gpui_apple = { package = "gpui_ce_apple", path = "../../vendor/gpui-ce/crates/gpui_apple", features = ["headless-support"] }
-gpui_parley = { package = "gpui_ce_parley", path = "../../vendor/gpui-ce/crates/gpui_ce_parley" }
-
-pm-mcp = { path = "../mcp" }
 pm-ext-history = { path = "../ext-history" }
-pm-telemetry = { path = "../telemetry" }
-pm-engine-service = { path = "../engine-service" }
-pm-expr = { path = "../../../../engine/crates/pm-expr" }
-pm-color = { path = "../../../../engine/crates/pm-color" }
-pm-eval = { path = "../../../../engine/crates/pm-eval" }
 metal = "0.33"
 foreign-types = "0.5"
 objc2 = "0.6"
@@ -112,21 +106,11 @@ objc2-foundation = "0.3"
 objc2-quartz-core = "0.3"
 objc2-core-graphics = "0.3"
 block2 = "0.6"
-libc = "0.2"
-sha2 = "0.10"
-base64 = "0.22"
-pm-agents = { path = "../agents" }
 pm-compat-runner = { path = "../compat-runner", features = ["macos-sandbox"] }
 pm-compat-host = { path = "../compat-host" }
 pm-recorder = { path = "../recorder" }
 raw-window-handle = "0.6"
-pm-promedia = { path = "../promedia" }
-pm-proxy = { path = "../../../../engine/crates/pm-proxy" }
 gpui_macos = { package = "gpui_ce_macos", path = "../../vendor/gpui-ce/crates/gpui_macos", features = ["frame-capture"] }
-pm-panel-media = { path = "../panel-media" }
-pm-services = { path = "../services" }
-pm-transcribe = { path = "../transcribe" }
-pm-panel-agentpanel = { path = "../panel-agentpanel" }
 objc2-user-notifications = "0.3"
 
 [[test]]

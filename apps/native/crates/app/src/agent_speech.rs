@@ -1676,7 +1676,7 @@ impl pm_mcp::services::Speech for AgentSpeech {
                     .snapshot
                     .root()
                     .and_then(|r| r.get("assets")?.get(asset)?.get("name"))
-                    .and_then(crate::node_string)
+                    .and_then(pm_model::Node::as_str)
                     .unwrap_or(asset)
                     .to_owned();
                 (asset.to_owned(), None, name)

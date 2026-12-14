@@ -1229,7 +1229,7 @@ impl Controller {
             let name = self
                 .published
                 .as_ref()
-                .and_then(|p| p.snapshot.root()?.get("name").and_then(crate::node_string))
+                .and_then(|p| p.snapshot.root()?.get("name").and_then(pm_model::Node::as_str))
                 .unwrap_or("Untitled")
                 .to_owned();
             Alert::new(
@@ -1482,7 +1482,7 @@ impl Controller {
                 p.snapshot
                     .root()?
                     .get("name")
-                    .and_then(crate::node_string)
+                    .and_then(pm_model::Node::as_str)
                     .map(str::to_owned)
             })
             .unwrap_or_else(|| "Untitled".into());

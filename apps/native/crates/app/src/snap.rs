@@ -37,7 +37,7 @@ pub fn points(p: &pm_kernel::Published, moving: &[String], time: f64) -> Option<
     let root = p.snapshot.root()?;
     // The composition the viewer renders (a root-level project is its own).
     let comp = pm_kernel::model::comp_node(root, Some(&p.snapshot.render_comp())).unwrap_or(root);
-    let size = |k: &str| comp.get(k).and_then(crate::node_number).unwrap_or(0.);
+    let size = |k: &str| comp.get(k).and_then(pm_model::Node::as_f64).unwrap_or(0.);
     let mut out = corners_and_centre([0., 0., size("w"), size("h")]).to_vec();
     let mut mirror = QueryMirror::new(p);
     for (layer, id) in pm_kernel::model::layers_of(comp)

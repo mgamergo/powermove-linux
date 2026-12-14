@@ -4249,7 +4249,7 @@ fn outline(p: &pm_kernel::Published, id: &str, time: f64) -> Option<[[f64; 2]; 4
     if !mirror.queries().active(None, id, time).unwrap_or(false) {
         return None;
     }
-    if layer.get("type").and_then(crate::node_string) == Some("group") {
+    if layer.get("type").and_then(pm_model::Node::as_str) == Some("group") {
         let list = pm_kernel::model::list_layers(root, None);
         let descendants = group_descendants(&list, id);
         let mut any_3d_child = false;
@@ -4322,8 +4322,8 @@ pub(crate) fn focused_group(p: &pm_kernel::Published) -> Option<String> {
     let comp = pm_kernel::model::comp_node(root, comp.as_deref())?;
     pm_kernel::model::layers_of(comp)
         .any(|layer| {
-            layer.get("id").and_then(crate::node_string) == Some(id)
-                && layer.get("type").and_then(crate::node_string) == Some("group")
+            layer.get("id").and_then(pm_model::Node::as_str) == Some(id)
+                && layer.get("type").and_then(pm_model::Node::as_str) == Some("group")
         })
         .then(|| id.to_owned())
 }
@@ -4424,8 +4424,8 @@ fn pick_target(p: &pm_kernel::Published, press: Press) -> Option<Option<String>>
     let parents: std::collections::HashMap<_, _> = pm_kernel::model::layers_of(comp)
         .filter_map(|layer| {
             Some((
-                layer.get("id").and_then(crate::node_string)?,
-                layer.get("group").and_then(crate::node_string)?,
+                layer.get("id").and_then(pm_model::Node::as_str)?,
+                layer.get("group").and_then(pm_model::Node::as_str)?,
             ))
         })
         .collect();

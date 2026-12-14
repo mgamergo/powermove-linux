@@ -1727,7 +1727,7 @@ fn workspace(
                 .as_ref()
                 .and_then(|p| p.snapshot.document.root())
                 .and_then(|r| r.get("name"))
-                .and_then(crate::node_string)
+                .and_then(pm_model::Node::as_str)
                 .map(str::to_owned);
             Some(json!({"id":id,"name":name,"active":Some(&id) == active.as_ref()}))
         })

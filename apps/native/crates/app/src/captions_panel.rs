@@ -174,7 +174,7 @@ fn read_composition(
     let mut on = vec![];
     let mut languages = vec![];
     for layer in pm_kernel::model::layers_of(comp) {
-        let string = |key| layer.get(key).and_then(crate::node_string);
+        let string = |key| layer.get(key).and_then(pm_model::Node::as_str);
         if string("type") != Some("captions") {
             continue;
         }
@@ -201,7 +201,7 @@ fn read_composition(
         languages.push(
             content
                 .and_then(|d| d.get("language"))
-                .and_then(crate::node_string)
+                .and_then(pm_model::Node::as_str)
                 .map(str::to_owned),
         );
     }
@@ -222,7 +222,7 @@ fn read_composition(
         work,
         project: root
             .get("name")
-            .and_then(crate::node_string)
+            .and_then(pm_model::Node::as_str)
             .unwrap_or("Captions")
             .to_owned(),
     }

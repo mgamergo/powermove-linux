@@ -407,7 +407,7 @@ pub fn copy_layers(
         .filter(|layer| {
             layer
                 .get("id")
-                .and_then(crate::node_string)
+                .and_then(pm_model::Node::as_str)
                 .is_some_and(|id| expanded.contains(id))
         })
         .map(pm_model::Node::to_value)
@@ -490,7 +490,7 @@ impl CopiedLayers {
                 let taken = root
                     .get("comps")
                     .is_some_and(|comps| comps.get(id).is_some())
-                    || root.get("id").and_then(crate::node_string) == Some(id);
+                    || root.get("id").and_then(pm_model::Node::as_str) == Some(id);
                 (id.clone(), if taken { new_id("C") } else { id.clone() })
             })
             .collect::<HashMap<_, _>>();
@@ -1375,7 +1375,7 @@ fn parent_candidates<'a>(
                         && ["parent", "group"].iter().all(|key| {
                             node.get(key).is_none_or(|value| {
                                 matches!(value.kind(), pm_model::NodeKind::Null)
-                                    || crate::node_string(value).is_some()
+                                    || pm_model::Node::as_str(value).is_some()
                             })
                         })
                 })
@@ -3198,11 +3198,11 @@ pub(crate) fn disabled_indexed(
     && published.snapshot.root().and_then(|root| {
         let comp = pm_kernel::model::comp_node(root, published.snapshot.open_comp().as_deref())?;
         comp.get("layers").and_then(|stack| stack.at(l.index))
-            .filter(|node| node.get("id").and_then(crate::node_string) == Some(l.id.as_str()))
+            .filter(|node| node.get("id").and_then(pm_model::Node::as_str) == Some(l.id.as_str()))
             .or_else(|| pm_kernel::model::find_layer(root, &l.id)
                 .and_then(|loc| pm_kernel::model::layer_at(root, &loc)))
     }).is_some_and(|node| {
-        node.get("type").and_then(crate::node_string) == Some("video")
+        node.get("type").and_then(pm_model::Node::as_str) == Some("video")
             && matches!(node.get("d").and_then(|d| d.get("embeddedAudio")).map(pm_model::Node::kind),
                 Some(pm_model::NodeKind::Bool(true)))
     }));

@@ -166,7 +166,7 @@ impl Controller {
         let duration = number(comp.get("dur")).unwrap_or(0.);
         if let Some(id) = &self.selected
             && let Some(layer) = pm_kernel::model::layers_of(comp)
-                .find(|l| l.get("id").and_then(crate::node_string) == Some(id.as_str()))
+                .find(|l| l.get("id").and_then(pm_model::Node::as_str) == Some(id.as_str()))
         {
             let from = number(layer.get("from")).unwrap_or(0.);
             let dur = number(layer.get("dur")).unwrap_or(0.);
@@ -295,7 +295,7 @@ impl Controller {
             .snapshot
             .root()
             .and_then(|r| r.get("name"))
-            .and_then(crate::node_string)
+            .and_then(pm_model::Node::as_str)
             .map_or("Render".to_owned(), |name| format!("Render {name}"));
         // Spawning the child serializes the document: off the main thread.
         let fill = disk.clone();

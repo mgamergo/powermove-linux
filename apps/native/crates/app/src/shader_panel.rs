@@ -558,7 +558,7 @@ fn read_shader_layers(p: &pm_kernel::Published) -> Vec<Layer> {
                 code: node
                     .get("d")
                     .and_then(|d| d.get("code"))
-                    .and_then(crate::node_string)
+                    .and_then(pm_model::Node::as_str)
                     .unwrap_or_default()
                     .into(),
                 id: l.id,

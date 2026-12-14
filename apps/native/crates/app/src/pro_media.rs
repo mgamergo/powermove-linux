@@ -3104,7 +3104,7 @@ impl crate::session::Controller {
             .and_then(|r| r.get("assets"))
             .and_then(|a| a.get(id))
             .and_then(|a| a.get("name"))
-            .and_then(crate::node_string)
+            .and_then(pm_model::Node::as_str)
             .unwrap_or(id)
             .to_owned()
     }
