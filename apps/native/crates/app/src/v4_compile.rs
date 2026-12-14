@@ -5,6 +5,7 @@ use pm_design::{
     ControlMaterial, ControlStyleRegistry, ResolvedControlStyle, Tokens,
     look::{Host, Slot},
 };
+pub use pm_surface::kit::{NumberFacts, number_facts};
 use pm_surface::{
     Id, Node, Surface,
     kit::{Component, Decoration, Panel},
@@ -457,15 +458,6 @@ impl Rich {
         })
     }
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct NumberFacts {
-    pub value: f64,
-    pub step: f64,
-    pub speed: f64,
-    pub min: f64,
-    pub max: f64,
-    pub precision: Option<u32>,
-}
 pub struct Prepared {
     pub nodes: HashMap<Id, NodeView>,
     pub semantics: HashMap<String, Id>,
@@ -474,41 +466,6 @@ pub struct Prepared {
     pub anchors: Vec<Id>,
     /// The clock button and its containing transport group.
     pub timeline_time: Option<(Id, Id)>,
-}
-impl NumberFacts {
-    /// The shipped field's reading: the declared precision, else two places
-    /// for fine steps, one under ten and none above; trailing zeros trimmed.
-    /// Without a declared precision, a small value keeps two significant
-    /// digits.
-    pub fn text(self, value: f64) -> String {
-        let mut places = self.precision.map_or(
-            if self.step > 0. && self.step < 1. {
-                2
-            } else if value.abs() < 10. {
-                1
-            } else {
-                0
-            },
-            |digits| digits as usize,
-        );
-        // A field without a declared precision keeps two significant digits
-        // of a small value (fog density 0.002, not "0").
-        if self.precision.is_none()
-            && value != 0.
-            && value.is_finite()
-            && value.abs() * 10f64.powi(places as i32) < 10.
-        {
-            places = places.max(((-value.abs().log10()).ceil() as usize + 1).min(6));
-        }
-        let mut text = format!("{value:.places$}");
-        if places > 0 && text.contains('.') {
-            text = text.trim_end_matches('0').trim_end_matches('.').to_owned();
-        }
-        if text == "-0" {
-            text = "0".into();
-        }
-        text
-    }
 }
 impl Prepared {
     pub fn new(surface: Arc<Surface>, table: &TokenTable) -> Self {
@@ -1569,26 +1526,6 @@ fn compile(
 /// Characters a split value well shows at `body` size (half the value
 /// column of a panel at its usual width, less a trailing control).
 const SPLIT_WELL_CHARS: usize = 9;
-pub(crate) fn number_facts(node: &Node) -> NumberFacts {
-    let number = |key: &str, default| {
-        node.props
-            .get(key)
-            .and_then(Value::as_f64)
-            .unwrap_or(default)
-    };
-    NumberFacts {
-        value: number("value", 0.),
-        step: number("step", 1.),
-        speed: number("speed", 0.5),
-        min: number("min", -f64::MAX),
-        max: number("max", f64::MAX),
-        precision: node
-            .props
-            .get("precision")
-            .and_then(Value::as_u64)
-            .map(|n| n.min(9) as u32),
-    }
-}
 /// A list of numbers (a grouped control's values); anything else is none.
 fn numbers(value: Option<&Value>) -> Vec<f64> {
     value

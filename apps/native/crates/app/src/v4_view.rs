@@ -4242,27 +4242,14 @@ impl SurfaceView {
             return;
         };
         let n = drag.number;
-        let sampled = if let Some(dx) = drag.infinite.take_delta_x() {
-            drag.motion.sample_delta(
-                dx,
-                threshold as f64,
-                n.step,
-                n.speed,
-                modifiers.shift,
-                modifiers.alt,
-                (n.min, n.max),
-            )
-        } else {
-            drag.motion.sample(
-                f64::from(x),
-                threshold as f64,
-                n.step,
-                n.speed,
-                modifiers.shift,
-                modifiers.alt,
-                (n.min, n.max),
-            )
-        };
+        let sampled = drag.motion.sample(
+            f64::from(x),
+            drag.infinite.take_delta_x(),
+            threshold.into(),
+            n,
+            modifiers.shift,
+            modifiers.alt,
+        );
         let Some(value) = sampled else {
             return;
         };

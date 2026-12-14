@@ -1,7 +1,6 @@
 //! Embedded GPUI sheets on Linux. The portable model lives in `seams::sheet`;
 //! this presenter owns only controls, placement and event translation.
 
-use super::panel_input::{Edit as FieldEdit, Field};
 use crate::colour_model::Color;
 use crate::colour_picker::{self, Picker};
 use crate::seams::modal::{ModalContentFactory, ModalHost, ModalId, ModalPlacement};
@@ -14,7 +13,7 @@ use crate::seams::window::WindowRef;
 use crate::surfaces::dialog_model::Surface;
 use crate::surfaces::sheet_layout::SheetLayout;
 use gpui::{prelude::*, *};
-use pm_shell::text_input::TextInputKind;
+use pm_shell::text_input::{Edit as FieldEdit, TextInputKind, TextInputView as Field};
 use std::collections::BTreeMap;
 use std::{cell::RefCell, rc::Rc};
 

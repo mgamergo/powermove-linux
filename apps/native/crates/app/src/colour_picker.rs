@@ -7,7 +7,7 @@ const VALUE_COPY_STOP: usize = 23;
 const STOP_COUNT: usize = 24;
 thread_local! {static PREFERENCES: std::cell::Cell<(bool, &'static str, u8)> = const { std::cell::Cell::new((false,"Hex",0)) };}
 #[cfg(target_os = "linux")]
-use crate::linux::panel_input::{Edit as FieldEdit, Field as PickerField};
+use pm_shell::text_input::{Edit as FieldEdit, TextInputView as PickerField};
 use gpui::{prelude::*, *};
 use pm_shell::kit::{Button, Kit, Recipes};
 #[cfg(target_os = "macos")]

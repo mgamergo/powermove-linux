@@ -5167,12 +5167,11 @@ impl TimelineSurface {
                         if motion
                             .sample(
                                 f64::from(event.position.x),
+                                None,
                                 f64::from(threshold),
-                                1.,
-                                0.5,
+                                pm_surface::kit::NumberFacts::PROPERTY,
                                 event.modifiers.shift,
                                 event.modifiers.alt,
-                                (-f64::MAX, f64::MAX),
                             )
                             .is_none()
                         {
@@ -5362,27 +5361,19 @@ impl TimelineSurface {
                 }
                 let property_delta = property_motion.as_mut().and_then(|motion| {
                     let threshold = f64::from(self.tokens.metrics.drag_threshold);
-                    if !just_began_property && let Some(dx) = property_infinite.take_delta_x() {
-                        motion.sample_delta(
-                            dx,
-                            threshold,
-                            1.,
-                            0.5,
-                            event.modifiers.shift,
-                            event.modifiers.alt,
-                            (-f64::MAX, f64::MAX),
-                        )
+                    let relative = if just_began_property {
+                        None
                     } else {
-                        motion.sample(
-                            f64::from(event.position.x),
-                            threshold,
-                            1.,
-                            0.5,
-                            event.modifiers.shift,
-                            event.modifiers.alt,
-                            (-f64::MAX, f64::MAX),
-                        )
-                    }
+                        property_infinite.take_delta_x()
+                    };
+                    motion.sample(
+                        f64::from(event.position.x),
+                        relative,
+                        threshold,
+                        pm_surface::kit::NumberFacts::PROPERTY,
+                        event.modifiers.shift,
+                        event.modifiers.alt,
+                    )
                 });
                 let (origin, proedit, keys, work, marker_origin_time, handle, track_drag) = (
                     *origin,

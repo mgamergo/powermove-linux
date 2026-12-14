@@ -6,6 +6,10 @@
 //! this file over the existing AppKit-backed `text::TextField`.
 use gpui::{prelude::*, *};
 #[cfg(target_os = "linux")]
+pub use pm_surface::kit::NumberFacts;
+#[cfg(target_os = "linux")]
+use pm_surface::kit::NumericMotion;
+#[cfg(target_os = "linux")]
 use std::{cell::RefCell, ops::Range, rc::Rc};
 #[cfg(target_os = "linux")]
 use zeroize::{Zeroize, Zeroizing};
@@ -75,114 +79,6 @@ pub trait TextInput: Sized {
     /// Secure fields zeroize every owned copy. For non-secure fields this is
     /// semantically a clear, with the same owned-buffer wiping.
     fn wipe(&mut self);
-}
-
-/// Numeric field facts needed by the shell's dense-number implementation.
-/// This mirrors the panel compiler's public semantics without making the
-/// shell depend on panel compilation.
-#[cfg(target_os = "linux")]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct NumberFacts {
-    pub value: f64,
-    pub step: f64,
-    pub speed: f64,
-    pub min: f64,
-    pub max: f64,
-    pub precision: Option<u32>,
-}
-
-#[cfg(target_os = "linux")]
-impl NumberFacts {
-    /// The shipped field's reading: the declared precision, else two places
-    /// for fine steps, one under ten and none above; trailing zeros trimmed.
-    pub fn text(self, value: f64) -> String {
-        let mut places = self.precision.map_or(
-            if self.step > 0. && self.step < 1. {
-                2
-            } else if value.abs() < 10. {
-                1
-            } else {
-                0
-            },
-            |digits| digits as usize,
-        );
-        if self.precision.is_none()
-            && value != 0.
-            && value.is_finite()
-            && value.abs() * 10f64.powi(places as i32) < 10.
-        {
-            places = places.max(((-value.abs().log10()).ceil() as usize + 1).min(6));
-        }
-        let mut text = format!("{value:.places$}");
-        if places > 0 && text.contains('.') {
-            text = text.trim_end_matches('0').trim_end_matches('.').to_owned();
-        }
-        if text == "-0" {
-            text = "0".into();
-        }
-        text
-    }
-}
-
-/// Horizontal mouse travel for numeric scrubbing. Accumulate each segment at
-/// the speed in effect when it arrives, including the threshold-crossing one.
-#[cfg(target_os = "linux")]
-#[derive(Clone, Debug)]
-struct NumericMotion {
-    previous_x: f64,
-    travel: f64,
-    active: bool,
-    current: f64,
-}
-
-#[cfg(target_os = "linux")]
-impl NumericMotion {
-    fn new(x: f64, value: f64) -> Self {
-        Self {
-            previous_x: x,
-            travel: 0.,
-            active: false,
-            current: value,
-        }
-    }
-
-    fn sample(
-        &mut self,
-        x: f64,
-        threshold: f64,
-        step: f64,
-        speed: f64,
-        shift: bool,
-        alt: bool,
-        bounds: (f64, f64),
-    ) -> Option<f64> {
-        if !x.is_finite() {
-            return None;
-        }
-        let delta = x - self.previous_x;
-        self.previous_x = x;
-        if !delta.is_finite() {
-            return None;
-        }
-        self.travel += delta;
-        let multiplier = if shift {
-            10.
-        } else if alt {
-            0.1
-        } else {
-            1.
-        };
-        self.current = (self.current + delta * step * speed * multiplier).clamp(bounds.0, bounds.1);
-        self.active |= self.travel.abs() >= threshold;
-        let scaled = self.current * 1000.;
-        self.active.then(|| {
-            if scaled.is_finite() {
-                (scaled.round() / 1000.).clamp(bounds.0, bounds.1)
-            } else {
-                self.current
-            }
-        })
-    }
 }
 
 #[cfg(target_os = "linux")]
@@ -720,12 +616,11 @@ impl TextInputView {
         let n = drag.facts;
         let Some(value) = drag.motion.sample(
             event.position.x.into(),
+            None,
             self.tokens.metrics.drag_threshold.into(),
-            n.step,
-            n.speed,
+            n,
             event.modifiers.shift,
             event.modifiers.alt,
-            (n.min, n.max),
         ) else {
             return;
         };
