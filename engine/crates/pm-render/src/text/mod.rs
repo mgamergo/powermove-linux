@@ -1764,10 +1764,8 @@ impl TextContext {
         Ok(Some((fx_animators, quads)))
     }
 
-    /// A `compat` level 2 captions layer at output resolution: the same
-    /// frame (layout, word states, box) drawn with exact outlines at
-    /// exact positions through `m` (layer pixels to target pixels).
-    pub(crate) fn captions_layer_level2<'d>(
+    /// Both compatibility levels paint the same caption layout in device space.
+    pub(crate) fn captions_device<'d>(
         &mut self,
         scope: &mut Scope<'_, 'd>,
         layer: &'d Node,
@@ -1790,35 +1788,6 @@ impl TextContext {
             items: Vec::new(),
         };
         self.caption_items(&frame, base, &mut scene);
-        Ok(self.finish(scene))
-    }
-
-    pub(crate) fn captions_layer_level1_device<'d>(
-        &mut self,
-        scope: &mut Scope<'_, 'd>,
-        layer: &'d Node,
-        time: f64,
-        world: Affine,
-        target: (u32, u32),
-    ) -> JsResult<Option<TextPlan>> {
-        self.sync_fonts();
-        let frame = {
-            let fonts = self.fonts.as_deref_mut().expect("checked by the caller");
-            scope.caption_frame(layer, time, fonts.measure())?
-        };
-        let Some(frame) = frame else {
-            return Ok(None);
-        };
-        let mut scene = TextScene {
-            width: target.0,
-            height: target.1,
-            items: Vec::new(),
-        };
-        self.caption_items(
-            &frame,
-            world * Affine::translate((frame.block.x0, frame.block.y0)),
-            &mut scene,
-        );
         Ok(self.finish(scene))
     }
 
@@ -1934,13 +1903,17 @@ impl TextContext {
         };
         for line in &layout.lines {
             // The gaps hold while a word is scaled up (w221: "MOSTIMPORTANT").
-            let shifts = pm_eval::captions::word_shifts(line, &f.states, stroke);
+            let shifts = if f.states.is_empty() {
+                Vec::new()
+            } else {
+                pm_eval::captions::word_shifts(line, &f.states, stroke)
+            };
             for (i, word) in line.words.iter().enumerate() {
                 let state = state_of(word.index);
                 if state.alpha <= 0.0 {
                     continue;
                 }
-                let x = pad + word.x + shifts[i];
+                let x = pad + word.x + shifts.get(i).copied().unwrap_or_default();
                 let y = pad + line.y + ascent;
                 let mut m = m0;
                 if state.scale != 1.0 {

@@ -4257,7 +4257,7 @@ fn text_quad<'d>(
         let plan = if ty == "text" {
             text.text_layer_level2(scope, layer, time, m, target)?
         } else {
-            text.captions_layer_level2(scope, layer, time, m, target)?
+            text.captions_device(scope, layer, time, m, target)?
         };
         for what in text.take_unsupported() {
             b.unsupported
@@ -4299,7 +4299,7 @@ fn text_quad<'d>(
             let paint = deferred.map(|defer| (defer.paint, defer.slot));
             text.level1_device(scope, layer, time, m, target, measured, paint)?
         } else {
-            text.captions_layer_level1_device(scope, layer, time, m, target)?
+            text.captions_device(scope, layer, time, m, target)?
         };
         for what in text.take_unsupported() {
             b.unsupported
@@ -4434,9 +4434,8 @@ fn local_text<'d>(
     let mut lay =
         |scope: &mut Scope<'_, 'd>, m: kurbo::Affine, target: (u32, u32)| match (ty, level2) {
             ("text", true) => text.text_layer_level2(scope, layer, time, m, target),
-            ("captions", true) => text.captions_layer_level2(scope, layer, time, m, target),
+            ("captions", _) => text.captions_device(scope, layer, time, m, target),
             ("text", false) => text.text_layer_level1_device(scope, layer, time, m, target),
-            ("captions", false) => text.captions_layer_level1_device(scope, layer, time, m, target),
             _ => unreachable!("text and captions only"),
         };
     let side = (2.0 * MARGIN) as u32;

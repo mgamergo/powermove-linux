@@ -688,7 +688,10 @@ impl<'a> CueRef<'a> {
 
 /// `cueWords({ ...cue, text })`: word timings, one per layout token.
 pub fn cue_words(cue: CueRef<'_>, text: &JsString) -> JsResult<Vec<CaptionWord>> {
-    let tokens: Vec<JsString> = cue_tokens(text).into_iter().map(|t| t.text).collect();
+    timed_words(cue, cue_tokens(text).into_iter().map(|t| t.text).collect())
+}
+
+fn timed_words(cue: CueRef<'_>, tokens: Vec<JsString>) -> JsResult<Vec<CaptionWord>> {
     let words = cue.get("words");
     let length = match &words {
         Got::Node(w) if !node::is_nullish(Some(w)) => node::get(w, b"length"),
@@ -792,43 +795,38 @@ pub struct CaptionLayout {
     pub words: Vec<CaptionWord>,
 }
 
-#[derive(Clone, Debug)]
 struct Token {
-    index: usize,
-    text: JsString,
     width: f64,
     break_before: bool,
     gap: bool,
 }
 
-fn wrap(tokens: &[Token], space: f64, limit: f64) -> Vec<Vec<usize>> {
-    let mut lines = Vec::new();
-    let mut line: Vec<usize> = Vec::new();
-    let mut width = 0.0;
-    for (i, token) in tokens.iter().enumerate() {
-        let next = if line.is_empty() {
-            token.width
-        } else {
-            width + if token.gap { space } else { 0.0 } + token.width
-        };
-        if !line.is_empty() && (token.break_before || next > limit) {
-            lines.push(std::mem::take(&mut line));
-            line.push(i);
-            width = token.width;
-        } else {
-            line.push(i);
-            width = next;
+// A line is always a contiguous range. The fit passes need only a count,
+// so they need no allocation or copies of the word indices.
+fn wrap(
+    tokens: &[Token],
+    space: f64,
+    limit: f64,
+) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    let mut next = 0;
+    std::iter::from_fn(move || {
+        let first = next;
+        let mut width = tokens.get(first)?.width;
+        next += 1;
+        while let Some(token) = tokens.get(next) {
+            width += if token.gap { space } else { 0.0 };
+            width += token.width;
+            if token.break_before || width > limit {
+                break;
+            }
+            next += 1;
         }
-    }
-    if !line.is_empty() {
-        lines.push(line);
-    }
-    lines
+        Some(first..next)
+    })
 }
 
-fn line_width(tokens: &[Token], line: &[usize], space: f64) -> f64 {
-    line.iter().enumerate().fold(0.0, |sum, (position, &i)| {
-        let t = &tokens[i];
+fn line_width(tokens: &[Token], space: f64) -> f64 {
+    tokens.iter().enumerate().fold(0.0, |sum, (position, t)| {
         sum + t.width + if position > 0 && t.gap { space } else { 0.0 }
     })
 }
@@ -866,49 +864,48 @@ pub fn layout_caption(
             _ => return Err(JsThrow::type_error("caption text is not a string")),
         }
     };
-    let words = cue_words(cue, &text)?;
-    let paragraphs = paragraphs(&text);
+    let mut labels = Vec::new();
+    let mut tokens = Vec::new();
+    for paragraph in paragraphs(&text) {
+        for (position, token) in text_tokens(&paragraph).into_iter().enumerate() {
+            labels.push(token.text);
+            tokens.push(Token {
+                width: 0.0,
+                break_before: position == 0 && !tokens.is_empty(),
+                gap: token.gap,
+            });
+        }
+    }
+    let words = timed_words(cue, labels)?;
     let padding = if style.boxed {
         style.box_padding * 2.0
     } else {
         0.0
     };
     let limit = js_max(1.0, composition_width * style.max_width / 100.0 - padding);
-    let mut build = |size: f64| {
-        let mut tokens: Vec<Token> = Vec::new();
-        let mut index = 0;
-        for paragraph in &paragraphs {
-            for (position, token) in text_tokens(paragraph).into_iter().enumerate() {
-                let width = measure(&token.text, size);
-                tokens.push(Token {
-                    index,
-                    text: token.text,
-                    width,
-                    break_before: position == 0 && !tokens.is_empty(),
-                    gap: token.gap,
-                });
-                index += 1;
-            }
+    let space_text = JsString::from(" ");
+    let mut fit = |tokens: &mut [Token], size: f64| {
+        for (token, word) in tokens.iter_mut().zip(&words) {
+            token.width = measure(&word.text, size);
         }
-        let space = measure(&JsString::from(" "), size);
-        (tokens, space)
+        let space = measure(&space_text, size);
+        (space, wrap(tokens, space, limit).count())
     };
 
     let mut size = style.size;
-    let (mut tokens, mut space) = build(size);
-    let mut lines = wrap(&tokens, space, limit);
+    let (mut space, mut count) = fit(&mut tokens, size);
     let mut step = 0;
-    while (lines.len() as f64) > style.max_lines && step < 8 {
+    while (count as f64) > style.max_lines && step < 8 {
         size = js_max(style.size * 0.6, size * 0.94);
-        (tokens, space) = build(size);
-        lines = wrap(&tokens, space, limit);
+        (space, count) = fit(&mut tokens, size);
         if size <= style.size * 0.6 {
             break;
         }
         step += 1;
     }
 
-    if lines.len() > 1 && !tokens.iter().any(|t| t.break_before) {
+    let mut wrap_at = limit;
+    if count > 1 && !tokens.iter().any(|t| t.break_before) {
         let mut lo = tokens
             .iter()
             .fold(f64::NEG_INFINITY, |m, t| js_max(m, t.width));
@@ -916,43 +913,44 @@ pub fn layout_caption(
         let mut step = 0;
         while step < 12 && hi - lo > 1.0 {
             let mid = (lo + hi) / 2.0;
-            if wrap(&tokens, space, mid).len() <= lines.len() {
+            if wrap(&tokens, space, mid).count() <= count {
                 hi = mid;
             } else {
                 lo = mid;
             }
             step += 1;
         }
-        lines = wrap(&tokens, space, hi);
+        wrap_at = hi;
     }
 
     let line_height = size * style.leading;
-    let widths: Vec<f64> = lines
-        .iter()
-        .map(|l| line_width(&tokens, l, space))
+    let lines: Vec<_> = wrap(&tokens, space, wrap_at)
+        .map(|line| {
+            let width = line_width(&tokens[line.clone()], space);
+            (line, width)
+        })
         .collect();
-    let width = widths.iter().fold(1.0, |m, &w| js_max(m, w));
+    let width = lines.iter().fold(1.0, |m, &(_, w)| js_max(m, w));
+    let height = js_max(line_height, lines.len() as f64 * line_height);
     let laid = lines
-        .iter()
+        .into_iter()
         .enumerate()
-        .map(|(row, line)| {
-            let w = widths[row];
+        .map(|(row, (line, w))| {
             let mut x = match style.align {
                 Align::Left => 0.0,
                 Align::Right => width - w,
                 Align::Center => (width - w) / 2.0,
             };
             let words = line
-                .iter()
                 .enumerate()
-                .map(|(position, &i)| {
+                .map(|(position, i)| {
                     let token = &tokens[i];
                     if position > 0 && token.gap {
                         x += space;
                     }
                     let word = LaidWord {
-                        index: token.index,
-                        text: token.text.clone(),
+                        index: i,
+                        text: words[i].text.clone(),
                         x,
                         width: token.width,
                     };
@@ -972,7 +970,7 @@ pub fn layout_caption(
         line_height,
         lines: laid,
         width,
-        height: js_max(line_height, lines.len() as f64 * line_height),
+        height,
         words,
     })
 }
@@ -1091,19 +1089,25 @@ pub fn word_states(words: &[CaptionWord], style: &CaptionStyle, t: f64) -> Vec<W
 /// with `stroke` either side), so the gaps between words hold through the
 /// animation instead of words running together.
 pub fn word_shifts(line: &LaidLine, states: &[WordState], stroke: f64) -> Vec<f64> {
-    let grown: Vec<f64> = line
-        .words
-        .iter()
-        .map(|word| match states.get(word.index) {
-            Some(s) if s.alpha > 0.0 && s.scale > 1.0 => {
-                (s.scale - 1.0) * (word.width + 2.0 * stroke) / 2.0
-            }
-            _ => 0.0,
-        })
-        .collect();
-    (0..grown.len())
-        .map(|i| grown[..i].iter().sum::<f64>() - grown[i + 1..].iter().sum::<f64>())
-        .collect()
+    let growth = |word: &LaidWord| match states.get(word.index) {
+        Some(s) if s.alpha > 0.0 && s.scale > 1.0 => {
+            (s.scale - 1.0) * (word.width + 2.0 * stroke) / 2.0
+        }
+        _ => 0.0,
+    };
+    // Accumulate each side once. Neither side includes the word itself.
+    let mut left = 0.0;
+    let mut shifts = Vec::with_capacity(line.words.len());
+    for word in &line.words {
+        shifts.push(left);
+        left += growth(word);
+    }
+    let mut right = 0.0;
+    for (shift, word) in shifts.iter_mut().zip(&line.words).rev() {
+        *shift -= right;
+        right += growth(word);
+    }
+    shifts
 }
 
 /// Pop reveals a line word by word: the words shown so far sit where a line
@@ -1113,15 +1117,17 @@ pub fn word_shifts(line: &LaidLine, states: &[WordState], stroke: f64) -> Vec<f6
 pub fn centre_shown_words(layout: &mut CaptionLayout, states: &[WordState], align: Align) {
     let width = layout.width;
     for line in &mut layout.lines {
-        let shown: Vec<&LaidWord> = line
+        let mut shown = line
             .words
             .iter()
-            .filter(|w| states.get(w.index).is_some_and(|s| s.alpha > 0.0))
-            .collect();
-        let (Some(first), Some(last)) = (shown.first(), shown.last()) else {
-            continue;
-        };
-        if shown.len() == line.words.len() {
+            .filter(|w| states.get(w.index).is_some_and(|s| s.alpha > 0.0));
+        let Some(first) = shown.next() else { continue };
+        let (mut last, mut count) = (first, 1);
+        for word in shown {
+            last = word;
+            count += 1;
+        }
+        if count == line.words.len() {
             continue;
         }
         let (left, right) = (first.x, last.x + last.width);
@@ -1169,19 +1175,24 @@ pub fn caption_frame(
     };
     let cue = CueRef { node: &cues[index] };
     let style = frame_style(node::member(content, "style"));
+    let mut font = measure_content(&style, style.size);
     let mut m = |text: &JsString, size: f64| {
-        measure.spaced_width(&measure_content(&style, size), &text.to_string_lossy())
+        if font.size != Some(size) {
+            font.size = Some(size);
+            font.tracking = Some(style.tracking * size / style.size);
+        }
+        match text.as_str() {
+            Some(text) => measure.spaced_width(&font, text),
+            None => measure.spaced_width(&font, &text.to_string_lossy()),
+        }
     };
-    let mut layout = layout_caption(cue, &style, &mut m, composition_width, true)?;
+    let layout = layout_caption(cue, &style, &mut m, composition_width, true)?;
     let animated = style.highlight || style.word_animation != WordAnimation::None;
     let states = if animated {
         word_states(&layout.words, &style, local)
     } else {
         Vec::new()
     };
-    if style.word_animation == WordAnimation::Pop {
-        centre_shown_words(&mut layout, &states, style.align);
-    }
     let block = place_block(
         layout.width,
         layout.height,
@@ -1189,42 +1200,7 @@ pub fn caption_frame(
         composition_width,
         composition_height,
     );
-    let growth = js_max(
-        js_max(1.0, style.highlight_scale / 100.0),
-        if style.word_animation == WordAnimation::Pop {
-            1.1
-        } else {
-            1.0
-        },
-    );
-    // A grown word moves its neighbours out by its growth on their side
-    // (the renderer keeps the gaps), so the outer words can pass the block
-    // by up to half the widest word's growth.
-    let widest = layout
-        .lines
-        .iter()
-        .flat_map(|line| line.words.iter().map(|w| w.width))
-        .fold(0.0, f64::max);
-    let pushed = if animated {
-        (widest + 2.0 * style.stroke) * (growth - 1.0) / 2.0
-    } else {
-        0.0
-    };
-    // A shadow or a backplate reaches past the words too.
-    let shadow = if style.shadow > 0.0 {
-        let (drop, sigma) = shadow_geometry(style.shadow, layout.size);
-        drop + 3.0 * sigma
-    } else {
-        0.0
-    };
-    let plate = if style.backplate > 0.0 {
-        let (x, y, _) = backplate_geometry(layout.size);
-        x.max(y)
-    } else {
-        0.0
-    };
-    let margin =
-        (style.stroke + layout.size * (growth - 1.0) + pushed + shadow.max(plate) + 4.0).ceil();
+    let margin = (style.stroke + layout.size * word_growth(&style) + 4.0).ceil();
     Ok(Some(CaptionFrame {
         cue: index,
         style,
@@ -1233,6 +1209,59 @@ pub fn caption_frame(
         block,
         margin,
     }))
+}
+
+fn word_growth(style: &CaptionStyle) -> f64 {
+    js_max(
+        js_max(1.0, style.highlight_scale / 100.0),
+        if style.word_animation == WordAnimation::Pop {
+            1.1
+        } else {
+            1.0
+        },
+    ) - 1.0
+}
+
+impl CaptionFrame {
+    // The compatibility layout describes the full cue. Only the native
+    // raster re-centres a partial reveal and needs extra room for its ink.
+    fn into_raster_frame(mut self) -> Self {
+        let (style, layout) = (&self.style, &mut self.layout);
+        if style.word_animation == WordAnimation::Pop {
+            centre_shown_words(layout, &self.states, style.align);
+        }
+        let growth = word_growth(style);
+        let animated = style.highlight || style.word_animation != WordAnimation::None;
+        // A grown word moves its neighbours out by its growth on their side
+        // (the renderer keeps the gaps), so the outer words can pass the block
+        // by up to half the widest word's growth.
+        let pushed = if animated && growth > 0.0 {
+            let widest = layout
+                .lines
+                .iter()
+                .flat_map(|line| line.words.iter().map(|w| w.width))
+                .fold(0.0, f64::max);
+            (widest + 2.0 * style.stroke) * growth / 2.0
+        } else {
+            0.0
+        };
+        // A shadow or a backplate reaches past the words too.
+        let shadow = if style.shadow > 0.0 {
+            let (drop, sigma) = shadow_geometry(style.shadow, layout.size);
+            drop + 3.0 * sigma
+        } else {
+            0.0
+        };
+        let plate = if style.backplate > 0.0 {
+            let (x, y, _) = backplate_geometry(layout.size);
+            x.max(y)
+        } else {
+            0.0
+        };
+        self.margin =
+            (style.stroke + layout.size * growth + pushed + shadow.max(plate) + 4.0).ceil();
+        self
+    }
 }
 
 /// `idleBounds(content, compositionWidth, compositionHeight)`: where the
@@ -1271,7 +1300,10 @@ impl<'d> Scope<'_, 'd> {
     ) -> JsResult<Option<CaptionFrame>> {
         let local = time - node::to_number(node::member(Some(layer), "from"));
         let (w, h) = self.comp_size();
-        caption_frame(node::member(Some(layer), "d"), local, w, h, measure)
+        Ok(
+            caption_frame(node::member(Some(layer), "d"), local, w, h, measure)?
+                .map(CaptionFrame::into_raster_frame),
+        )
     }
 
     /// `PM.captionBounds(L, T)`: the showing caption's block, or the idle
@@ -1336,6 +1368,14 @@ mod word_shift_tests {
             assert!(gap >= rest - 1e-9, "gap {i}: {gap} < {rest}");
         }
         assert_eq!(shifts[1], 0.0, "the grown word stays where it was");
+        let hidden = WordState {
+            alpha: 0.0,
+            ..still(2.0)
+        };
+        assert_eq!(
+            word_shifts(&line, &[still(1.5), hidden, still(1.5)], stroke),
+            [-28.5, 25.0, 53.5],
+        );
         // Nothing scaled: nothing moves; a word still popping in (below 100%) pulls nothing in.
         assert!(
             word_shifts(&line, &[still(1.0); 3], stroke)
@@ -1364,7 +1404,11 @@ mod word_shift_tests {
             size: 80.0,
             line_height: 96.0,
             lines: vec![LaidLine {
-                words: vec![word(0, 0.0, 200.0), word(1, 220.0, 400.0), word(2, 640.0, 100.0)],
+                words: vec![
+                    word(0, 0.0, 200.0),
+                    word(1, 220.0, 400.0),
+                    word(2, 640.0, 100.0),
+                ],
                 width: 740.0,
                 y: 0.0,
             }],
@@ -1392,5 +1436,34 @@ mod word_shift_tests {
         let mut full = laid();
         centre_shown_words(&mut full, &shown(3), Align::Center);
         assert_eq!(full, laid(), "the whole line keeps its layout");
+
+        let style = CaptionStyle {
+            word_animation: WordAnimation::Pop,
+            align: Align::Center,
+            stroke: 4.0,
+            highlight_scale: 150.0,
+            backplate: 50.0,
+            shadow: 3.0,
+            ..default_caption_style()
+        };
+        let block = place_block(full.width, full.height, &style, 1080.0, 720.0);
+        let frame = CaptionFrame {
+            cue: 0,
+            style,
+            block,
+            layout: full,
+            states: shown(1),
+            margin: 48.0,
+        };
+        let paint = frame.clone().into_raster_frame();
+        assert_eq!(paint.block, block);
+        assert_eq!(paint.layout.lines[0].words[0].x, 270.0);
+        assert_eq!(
+            paint.margin, 178.0,
+            "growth, push and backplate share one rounding"
+        );
+        let mut shadow = frame;
+        shadow.style.shadow = 50.0;
+        assert_eq!(shadow.into_raster_frame().margin, 203.0);
     }
 }
