@@ -9,13 +9,17 @@
 //! map becomes a normal map, line and point materials keep their copied
 //! basic parameters, images are flipped for glTF's top-left origin and
 //! stored as PNG, and multi-material objects get per-group indices.
+//!
+//! Studio writes the final GLB directly. It caps and deduplicates textures,
+//! packs alpha maps, and writes just the vertices used by each group.
 
-use super::loader::{self, Kind, Phong, TextureParams};
+use super::loader::{self, Kind, TextureParams};
 use crate::js;
 use crate::model_import::glb::GlbWriter;
-use crate::model_import::{Error, Result};
+use crate::model_import::{Error, Result, err, texture};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
+use texture::MAX_EDGE;
 
 /// A selected file: its name, MIME type (`File.type`, may be empty), and bytes.
 #[derive(Clone, Debug)]
@@ -35,12 +39,11 @@ pub enum Prepared {
 }
 
 const MAX_FILES: usize = 128;
-const MAX_TOTAL: usize = 128 * 1024 * 1024;
-/// `bumpNormals` draws the bump image at most this size.
-const MAX_BUMP: u32 = 2048;
 
-fn err<T>(m: impl Into<String>) -> Result<T> {
-    Err(Error(m.into()))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Chromium,
+    Studio,
 }
 
 fn ends_with_ci(name: &str, exts: &[&str]) -> bool {
@@ -56,9 +59,8 @@ fn leaf(path: &str) -> Result<String> {
 }
 
 /// Blob.text(): UTF-8 with replacement, a leading BOM removed.
-fn text(bytes: &[u8]) -> String {
-    let s = String::from_utf8_lossy(bytes);
-    s.strip_prefix('\u{FEFF}').unwrap_or(&s).to_string()
+fn text(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    String::from_utf8_lossy(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
 }
 
 fn is_image(f: &ImportFile) -> bool {
@@ -68,16 +70,25 @@ fn is_image(f: &ImportFile) -> bool {
 
 /// A decoded texture image (RGBA8, EXIF orientation applied as an `<img>`
 /// applies it).
-fn decode(bytes: &[u8]) -> Option<image::RgbaImage> {
+fn decode(bytes: &[u8], target: Target) -> Option<image::RgbaImage> {
     use image::ImageDecoder;
-    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
+    if target == Target::Studio {
+        reader.limits(texture::limits());
+    }
     let mut decoder = reader.into_decoder().ok()?;
+    if target == Target::Studio {
+        decoder.set_limits(texture::limits()).ok()?;
+    }
     let orientation = decoder.orientation().ok()?;
     let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
     img.apply_orientation(orientation);
-    Some(img.to_rgba8())
+    Some(match target {
+        Target::Studio => texture::capped(img.into_rgba8()),
+        Target::Chromium => img.into_rgba8(),
+    })
 }
 
 fn png(img: &image::RgbaImage) -> Vec<u8> {
@@ -87,15 +98,27 @@ fn png(img: &image::RgbaImage) -> Vec<u8> {
     out
 }
 
-/// `bumpNormals(texture, strength)`: scalar bump to a tangent-space normal
-/// map, central differences with wrap-around, on the image as drawn.
-pub fn bump_normals(img: &image::RgbaImage, strength: f64) -> image::RgbaImage {
-    let (w, h) = (img.width().min(MAX_BUMP), img.height().min(MAX_BUMP));
-    let src = if (w, h) == img.dimensions() {
-        img.clone()
-    } else {
-        image::imageops::resize(img, w, h, image::imageops::FilterType::Triangle)
-    };
+/// Convert a Studio bump map, preserving aspect ratio when resizing.
+pub fn studio_bump_normals(img: &image::RgbaImage, strength: f64) -> image::RgbaImage {
+    let resized = texture::resize_if_needed(img);
+    normals(resized.as_ref().unwrap_or(img), strength)
+}
+
+// Chromium draws into a canvas with independently clamped axes.
+fn bump_normals(img: &image::RgbaImage, strength: f64) -> image::RgbaImage {
+    let (w, h) = (img.width().min(MAX_EDGE), img.height().min(MAX_EDGE));
+    if img.dimensions() == (w, h) {
+        return normals(img, strength);
+    }
+    normals(
+        &image::imageops::resize(img, w, h, image::imageops::FilterType::Triangle),
+        strength,
+    )
+}
+
+/// Scalar bump to a tangent-space normal map, central differences with wrap-around.
+fn normals(src: &image::RgbaImage, strength: f64) -> image::RgbaImage {
+    let (w, h) = src.dimensions();
     let (wi, hi) = (i64::from(w), i64::from(h));
     let sample = |x: i64, y: i64| -> f64 {
         let p = src.get_pixel(
@@ -147,6 +170,7 @@ enum TexSource {
     /// `bumpNormals` of a file with its strength (`f64` bits); each
     /// material conversion draws its own canvas.
     Bump(usize, u64, usize),
+    Opacity(Option<usize>, usize),
 }
 
 /// The converted material of one primitive.
@@ -169,56 +193,110 @@ const CLAMP: u32 = 33071;
 const LINEAR: u32 = 9729;
 const LINEAR_MIPMAP_LINEAR: u32 = 9987;
 
+// Browser output preserves the order and multiplicity of GLTFExporter's
+// records. Only Studio interns records by content.
+struct Table<K> {
+    entries: Vec<Value>,
+    index: Option<HashMap<K, usize>>,
+}
+
+impl<K: Eq + std::hash::Hash> Table<K> {
+    fn new(target: Target) -> Self {
+        Self {
+            entries: vec![],
+            index: (target == Target::Studio).then(HashMap::new),
+        }
+    }
+
+    fn add(&mut self, key: impl FnOnce() -> K, make: impl FnOnce() -> Value) -> usize {
+        let i = self.entries.len();
+        if let Some(index) = &mut self.index {
+            let existing = *index.entry(key()).or_insert(i);
+            if existing != i {
+                return existing;
+            }
+        }
+        self.entries.push(make());
+        i
+    }
+}
+
 struct Exporter<'a> {
+    target: Target,
     w: GlbWriter,
     decoded: &'a HashMap<usize, image::RgbaImage>,
-    images: Vec<Value>,
-    image_cache: HashMap<TexSource, usize>,
-    textures: Vec<Value>,
-    samplers: Vec<Value>,
-    materials: Vec<Value>,
+    image_cache: HashMap<(TexSource, bool), usize>,
+    images: Table<[u8; 32]>,
+    textures: Table<(usize, usize)>,
+    samplers: Table<u32>,
+    materials: Table<String>,
     transform_used: bool,
 }
 
 impl Exporter<'_> {
-    fn image(&mut self, source: &TexSource) -> usize {
-        if let Some(&i) = self.image_cache.get(source) {
-            return i;
+    fn image(&mut self, source: &TexSource, color: bool) -> Result<usize> {
+        let key = (source.clone(), color && self.target == Target::Studio);
+        if let Some(&i) = self.image_cache.get(&key) {
+            return Ok(i);
         }
-        let (TexSource::File(f) | TexSource::Bump(f, _, _)) = *source;
-        let decoded = &self.decoded[&f];
-        let drawn = match source {
-            TexSource::File(_) => decoded.clone(),
-            TexSource::Bump(_, strength, _) => bump_normals(decoded, f64::from_bits(*strength)),
+        let flipped = match *source {
+            TexSource::File(index) => image::imageops::flip_vertical(&self.decoded[&index]),
+            TexSource::Bump(index, strength, _) => {
+                let mut img = bump_normals(&self.decoded[&index], f64::from_bits(strength));
+                image::imageops::flip_vertical_in_place(&mut img);
+                img
+            }
+            TexSource::Opacity(base, index) => {
+                let mut opacity = self.decoded[&index].clone();
+                for pixel in opacity.pixels_mut() {
+                    // OBJ's alphaMap uses green as the linear scalar.
+                    pixel[0] = pixel[1];
+                }
+                let mut img =
+                    texture::with_opacity(base.map(|index| self.decoded[&index].clone()), opacity);
+                image::imageops::flip_vertical_in_place(&mut img);
+                img
+            }
         };
-        // flipY: drawn bottom-up into the export canvas.
-        let flipped = image::imageops::flip_vertical(&drawn);
-        let view = self.w.view(&png(&flipped), None);
-        let mut image = json!({ "mimeType": "image/png", "bufferView": view });
-        if let TexSource::File(file) = source {
-            // The compatibility exporter must use the selected HTML image,
-            // not this intermediate PNG. JPEG/WebP color conversion through
-            // a second ImageBitmap decode changes Chromium's final PNG bytes.
-            image["extras"] = json!({ "__pmSourceFile": file });
-        }
-        self.images.push(image);
-        self.image_cache
-            .insert(source.clone(), self.images.len() - 1);
-        self.images.len() - 1
+        let (mime, bytes) = match self.target {
+            Target::Studio => texture::encode(flipped, color)?,
+            Target::Chromium => ("image/png", png(&flipped)),
+        };
+        let index = self.images.add(
+            || pm_model::hash::sha256(&bytes),
+            || {
+                let view = self.w.view(&bytes, None);
+                let mut image = json!({ "mimeType": mime, "bufferView": view });
+                // A second decode of a JPEG/WebP changes the final PNG bytes.
+                if self.target == Target::Chromium
+                    && let TexSource::File(file) = source
+                {
+                    image["extras"] = json!({ "__pmSourceFile": file });
+                }
+                image
+            },
+        );
+        self.image_cache.insert(key, index);
+        Ok(index)
     }
 
-    fn texture(&mut self, t: &Tex) -> Value {
-        let source = self.image(&t.source);
-        self.samplers.push(json!({
-            "magFilter": LINEAR,
-            "minFilter": LINEAR_MIPMAP_LINEAR,
-            "wrapS": t.wrap,
-            "wrapT": t.wrap,
-        }));
-        self.textures
-            .push(json!({ "sampler": self.samplers.len() - 1, "source": source }));
+    fn texture(&mut self, t: &Tex, color: bool) -> Result<Value> {
+        let source = self.image(&t.source, color)?;
+        let sampler = self.samplers.add(
+            || t.wrap,
+            || {
+                json!({
+                    "magFilter": LINEAR, "minFilter": LINEAR_MIPMAP_LINEAR,
+                    "wrapS": t.wrap, "wrapT": t.wrap,
+                })
+            },
+        );
+        let index = self.textures.add(
+            || (source, sampler),
+            || json!({ "sampler": sampler, "source": source }),
+        );
         let mut def = Map::new();
-        def.insert("index".into(), json!(self.textures.len() - 1));
+        def.insert("index".into(), json!(index));
         def.insert("texCoord".into(), json!(0));
         // applyTextureTransform.
         let mut transform = Map::new();
@@ -235,10 +313,10 @@ impl Exporter<'_> {
             );
             self.transform_used = true;
         }
-        Value::Object(def)
+        Ok(Value::Object(def))
     }
 
-    fn material(&mut self, m: &Mat) -> usize {
+    fn material(&mut self, m: &Mat) -> Result<usize> {
         let mut pbr = Map::new();
         let color = [m.color[0], m.color[1], m.color[2], m.opacity];
         if color != [1.0; 4] {
@@ -252,7 +330,7 @@ impl Exporter<'_> {
             pbr.insert("roughnessFactor".into(), json!(1));
         }
         if let Some(t) = &m.map {
-            let t = self.texture(t);
+            let t = self.texture(t, true)?;
             pbr.insert("baseColorTexture".into(), t);
         }
         let mut def = Map::new();
@@ -262,23 +340,24 @@ impl Exporter<'_> {
                 def.insert("emissiveFactor".into(), json!(m.emissive));
             }
             if let Some(t) = &m.emissive_map {
-                let t = self.texture(t);
+                let t = self.texture(t, true)?;
                 def.insert("emissiveTexture".into(), t);
             }
             if let Some(t) = &m.normal_map {
-                let t = self.texture(t);
+                let t = self.texture(t, false)?;
                 def.insert("normalTexture".into(), t);
             }
             // The intermediate GLB is imported back into the compatibility
             // Object3D before final Chromium export. Mark only oversized bump
             // sources so Chromium can perform the exact canvas resize used by
             // today's prepareImport; image::Triangle has different pixels.
-            if let Some(Tex {
-                source: TexSource::Bump(file, strength, _),
-                ..
-            }) = &m.normal_map
+            if self.target == Target::Chromium
+                && let Some(Tex {
+                    source: TexSource::Bump(file, strength, _),
+                    ..
+                }) = &m.normal_map
                 && let Some(image) = self.decoded.get(file)
-                && (image.width() > MAX_BUMP || image.height() > MAX_BUMP)
+                && (image.width() > MAX_EDGE || image.height() > MAX_EDGE)
             {
                 def.insert(
                     "extras".into(),
@@ -297,8 +376,12 @@ impl Exporter<'_> {
         if !m.name.is_empty() {
             def.insert("name".into(), json!(m.name));
         }
-        self.materials.push(Value::Object(def));
-        self.materials.len() - 1
+        let material = Value::Object(def);
+        let key = match self.target {
+            Target::Studio => material.to_string(),
+            Target::Chromium => String::new(),
+        };
+        Ok(self.materials.add(|| key, || material))
     }
 }
 
@@ -336,11 +419,31 @@ fn export_normals(normals: Vec<[f32; 3]>) -> Vec<[f32; 3]> {
 
 /// `prepareModelImport(files)`.
 pub fn prepare_import(files: &[ImportFile]) -> Result<Prepared> {
+    prepare(files, Target::Chromium)
+}
+
+/// Pack a Studio bundle with a 512 MiB input and output budget.
+pub fn prepare_studio_import(files: &[ImportFile]) -> Result<Prepared> {
+    prepare(files, Target::Studio)
+}
+
+fn prepare(files: &[ImportFile], target: Target) -> Result<Prepared> {
+    let max_mb = match target {
+        Target::Chromium => 128,
+        Target::Studio => 512,
+    };
+    let limit = max_mb * 1024 * 1024;
     if files.is_empty() || files.len() > MAX_FILES {
         return err("Choose a model and its material/texture files");
     }
-    if files.iter().map(|f| f.bytes.len()).sum::<usize>() > MAX_TOTAL {
-        return err("Model files must be smaller than 128 MB in total");
+    if files
+        .iter()
+        .try_fold(limit, |left: usize, f| left.checked_sub(f.bytes.len()))
+        .is_none()
+    {
+        return err(format!(
+            "Model files must be smaller than {max_mb} MB in total"
+        ));
     }
     let models: Vec<usize> = (0..files.len())
         .filter(|&i| ends_with_ci(&files[i].name, &[".obj", ".glb", ".gltf"]))
@@ -353,8 +456,7 @@ pub fn prepare_import(files: &[ImportFile]) -> Result<Prepared> {
         return Ok(Prepared::Unchanged(model));
     }
     let source = text(&files[model].bytes);
-    // Validate geometry before allocating it.
-    super::parse_obj(&source).map_err(Error)?;
+    super::read_geometry(&source, |_| {}).map_err(Error)?;
     let mtls: Vec<&ImportFile> = files
         .iter()
         .filter(|f| ends_with_ci(&f.name, &[".mtl"]))
@@ -376,7 +478,7 @@ pub fn prepare_import(files: &[ImportFile]) -> Result<Prepared> {
         .join("\n");
     let infos = loader::parse_mtl(&mtl_text);
     // MaterialCreator.preload(): every material, every texture it names.
-    let mut phongs: Vec<Phong> = vec![];
+    let mut phongs = HashMap::with_capacity(infos.len());
     let mut texture_files: HashMap<String, usize> = HashMap::new();
     for (name, props) in &infos {
         let p = loader::phong(name, Some(props));
@@ -384,25 +486,18 @@ pub fn prepare_import(files: &[ImportFile]) -> Result<Prepared> {
             let f = resolve(&t.url, files, &by_name)?;
             texture_files.insert(t.url.clone(), f);
         }
-        phongs.push(p);
+        phongs.insert(name.as_str(), p);
     }
     let mut decoded = HashMap::new();
     for &f in texture_files.values() {
         if let std::collections::hash_map::Entry::Vacant(e) = decoded.entry(f) {
             e.insert(
-                decode(&files[f].bytes)
+                decode(&files[f].bytes, target)
                     .ok_or_else(|| Error("A selected texture could not be decoded".into()))?,
             );
         }
     }
     let objects = loader::parse_obj(&source);
-    let create = |name: &str| -> Phong {
-        phongs
-            .iter()
-            .find(|p| p.name == name)
-            .cloned()
-            .unwrap_or_else(|| loader::phong(name, None))
-    };
     let tex = |t: &TextureParams| Tex {
         source: TexSource::File(texture_files[&t.url]),
         wrap: REPEAT,
@@ -412,24 +507,30 @@ pub fn prepare_import(files: &[ImportFile]) -> Result<Prepared> {
     let mut ex = Exporter {
         w: GlbWriter::default(),
         decoded: &decoded,
-        images: vec![],
+        target,
         image_cache: HashMap::new(),
-        textures: vec![],
-        samplers: vec![],
-        materials: vec![],
+        images: Table::new(target),
+        textures: Table::new(target),
+        materials: Table::new(target),
+        samplers: Table::new(target),
         transform_used: false,
     };
     let mut meshes = vec![];
     let mut nodes = vec![json!({})];
-    let mut conversions = 0usize;
+    let mut conversions = 0;
     for o in &objects {
         let multi = o.materials.len() > 1;
         let mut mats = vec![];
         for u in &o.materials {
-            let p = create(&u.name);
+            let fallback;
+            let p = if let Some(p) = phongs.get(u.name.as_str()) {
+                p
+            } else {
+                fallback = loader::phong(&u.name, None);
+                &fallback
+            };
             let map_of = |slot: &str| p.maps.iter().find(|(s, _)| *s == slot).map(|(_, t)| tex(t));
             let mat = if o.kind == Kind::Mesh {
-                conversions += 1;
                 let mut normal_map = map_of("normalMap");
                 if normal_map.is_none()
                     && let Some(b) = map_of("bumpMap")
@@ -437,12 +538,32 @@ pub fn prepare_import(files: &[ImportFile]) -> Result<Prepared> {
                     let TexSource::File(f) = b.source else {
                         unreachable!()
                     };
+                    if target == Target::Chromium {
+                        conversions += 1;
+                    }
                     normal_map = Some(Tex {
                         source: TexSource::Bump(f, p.bump_scale.to_bits(), conversions),
                         wrap: CLAMP,
                         repeat: [1.0, 1.0],
                         offset: [0.0, 0.0],
                     });
+                }
+                let mut base_map = map_of("map");
+                if target == Target::Studio
+                    && let Some(mut opacity) = map_of("alphaMap")
+                {
+                    let TexSource::File(alpha) = opacity.source else {
+                        unreachable!()
+                    };
+                    if let Some(base) = &mut base_map {
+                        let TexSource::File(color) = base.source else {
+                            unreachable!()
+                        };
+                        base.source = TexSource::Opacity(Some(color), alpha);
+                    } else {
+                        opacity.source = TexSource::Opacity(None, alpha);
+                        base_map = Some(opacity);
+                    }
                 }
                 let roughness = js::max(0.02, js::min(1.0, (2.0 / (p.shininess + 2.0)).sqrt()));
                 Mat {
@@ -454,7 +575,7 @@ pub fn prepare_import(files: &[ImportFile]) -> Result<Prepared> {
                     double_sided: true,
                     roughness,
                     emissive: p.emissive,
-                    map: map_of("map"),
+                    map: base_map,
                     emissive_map: map_of("emissiveMap"),
                     normal_map,
                 }
@@ -479,49 +600,70 @@ pub fn prepare_import(files: &[ImportFile]) -> Result<Prepared> {
             };
             mats.push(mat);
         }
-        let mut attributes = Map::new();
         let positions = items::<3>(&o.vertices);
         let count = positions.len();
-        attributes.insert("POSITION".into(), json!(ex.w.floats(&positions, true)));
-        if !o.normals.is_empty() {
-            let n = export_normals(items::<3>(&o.normals));
-            attributes.insert("NORMAL".into(), json!(ex.w.floats(&n, false)));
-        }
-        if !o.colors.is_empty() {
-            attributes.insert(
-                "COLOR_0".into(),
-                json!(ex.w.floats(&items::<3>(&o.colors), false)),
-            );
-        }
-        if o.has_uv_indices {
-            attributes.insert(
-                "TEXCOORD_0".into(),
-                json!(ex.w.floats(&items::<2>(&o.uvs), false)),
-            );
-        }
+        let normals = export_normals(items::<3>(&o.normals));
+        let colors = items::<3>(&o.colors);
+        let uv = items::<2>(&o.uvs);
         let mode = match o.kind {
             Kind::Mesh => 4,
             Kind::Line => 1,
             Kind::Points => 0,
         };
-        let mut primitives = vec![];
-        if multi {
-            let wide = count > 65535;
-            for (mi, u) in o.materials.iter().enumerate() {
-                let start = u.group_start.max(0) as usize;
-                let n = (u.group_count.max(0) as usize).min(count.saturating_sub(start));
-                let mut prim = json!({ "mode": mode, "attributes": attributes.clone() });
-                if n > 0 {
-                    let idx: Vec<u32> = (start..start + n).map(|i| i as u32).collect();
-                    prim["indices"] = json!(ex.w.indices_as(&idx, wide));
+        let attributes = |w: &mut GlbWriter,
+                          range: Option<std::ops::Range<usize>>|
+         -> Result<Value> {
+            fn part<'a, T>(
+                data: &'a [T],
+                range: &Option<std::ops::Range<usize>>,
+            ) -> Result<&'a [T]> {
+                match range {
+                    None => Ok(data),
+                    Some(r) => data
+                        .get(r.clone())
+                        .ok_or_else(|| Error("Incomplete OBJ vertex attributes".into())),
                 }
-                prim["material"] = json!(ex.material(&mats[mi]));
-                primitives.push(prim);
             }
-        } else {
-            let mut prim = json!({ "mode": mode, "attributes": attributes });
-            prim["material"] = json!(ex.material(&mats[0]));
+            let mut attributes = json!({ "POSITION": w.floats(part(&positions, &range)?, true) });
+            if !normals.is_empty() {
+                attributes["NORMAL"] = json!(w.floats(part(&normals, &range)?, false));
+            }
+            if !colors.is_empty() {
+                attributes["COLOR_0"] = json!(w.floats(part(&colors, &range)?, false));
+            }
+            if o.has_uv_indices {
+                attributes["TEXCOORD_0"] = json!(w.floats(part(&uv, &range)?, false));
+            }
+            Ok(attributes)
+        };
+        let shared = (target == Target::Chromium)
+            .then(|| attributes(&mut ex.w, None))
+            .transpose()?;
+        let mut primitives = Vec::with_capacity(o.materials.len());
+        for (group, mat) in o.materials.iter().zip(&mats) {
+            let range = if multi {
+                let start = group.group_start.max(0) as usize;
+                let n = (group.group_count.max(0) as usize).min(count.saturating_sub(start));
+                start..start + n
+            } else {
+                0..count
+            };
+            let attrs = if let Some(shared) = &shared {
+                shared.clone()
+            } else if range.is_empty() {
+                continue;
+            } else {
+                attributes(&mut ex.w, Some(range.clone()))?
+            };
+            let mut prim = json!({ "mode": mode, "attributes": attrs });
+            if multi && shared.is_some() && !range.is_empty() {
+                prim["indices"] = json!(ex.w.index_data(range.map(|i| i as u32), count > 65535));
+            }
+            prim["material"] = json!(ex.material(mat)?);
             primitives.push(prim);
+        }
+        if primitives.is_empty() {
+            continue;
         }
         meshes.push(json!({ "primitives": primitives }));
         let mut node = Map::new();
@@ -546,25 +688,16 @@ pub fn prepare_import(files: &[ImportFile]) -> Result<Prepared> {
     );
     doc.insert("nodes".into(), Value::Array(nodes));
     doc.insert("meshes".into(), Value::Array(meshes));
-    doc.insert(
-        "materials".into(),
-        Value::Array(std::mem::take(&mut ex.materials)),
-    );
-    if !ex.images.is_empty() {
-        doc.insert(
-            "images".into(),
-            Value::Array(std::mem::take(&mut ex.images)),
-        );
-        doc.insert(
-            "textures".into(),
-            Value::Array(std::mem::take(&mut ex.textures)),
-        );
-        doc.insert(
-            "samplers".into(),
-            Value::Array(std::mem::take(&mut ex.samplers)),
-        );
+    doc.insert("materials".into(), Value::Array(ex.materials.entries));
+    if !ex.images.entries.is_empty() {
+        doc.insert("images".into(), Value::Array(ex.images.entries));
+        doc.insert("textures".into(), Value::Array(ex.textures.entries));
+        doc.insert("samplers".into(), Value::Array(ex.samplers.entries));
     }
     let bytes = ex.w.finish(doc);
+    if target == Target::Studio && bytes.len() > limit {
+        return err("Converted OBJ exceeds 512 MB");
+    }
     let name = files[model].name.clone();
     let stem = &name[..name.len() - 4];
     Ok(Prepared::Glb {
@@ -615,131 +748,151 @@ mod tests {
 
     #[test]
     fn checks_the_selection_like_prepare_model_import() {
-        let e = |files: &[ImportFile]| prepare_import(files).unwrap_err().0;
-        assert_eq!(e(&[]), "Choose a model and its material/texture files");
-        assert_eq!(
-            e(&[file("a.obj", b"v"), file("b.glb", b"")]),
-            "Choose one model at a time with its material and texture files"
-        );
-        assert_eq!(
-            prepare_import(&[file("a.obj", QUAD.as_bytes())]).unwrap(),
-            Prepared::Unchanged(0)
-        );
-        assert_eq!(
-            prepare_import(&[file("x.png", b""), file("a.GLB", b"")]).unwrap(),
-            Prepared::Unchanged(1)
-        );
-        assert_eq!(
-            e(&[file("a.obj", QUAD.as_bytes()), file("t.png", b"")]),
-            "Include the OBJ material (.mtl) file with its textures"
-        );
-        assert_eq!(
-            e(&[
-                file("a.obj", QUAD.as_bytes()),
-                file("m.mtl", b""),
-                file("dir/M.mtl", b"")
-            ]),
-            "Duplicate file name: dir/M.mtl"
-        );
-        let mtl = b"newmtl Paper\nmap_Kd textures/paper.png\n";
-        assert_eq!(
-            e(&[file("a.obj", QUAD.as_bytes()), file("m.mtl", mtl)]),
-            "Select the missing texture file: textures/paper.png"
-        );
-        assert_eq!(
-            e(&[
-                file("a.obj", QUAD.as_bytes()),
-                file("m.mtl", b"newmtl P\nmap_Kd https://x/a.png\n")
-            ]),
-            "Model texture references must be selected local files"
-        );
-        assert_eq!(
-            e(&[
-                file("a.obj", QUAD.as_bytes()),
-                file("m.mtl", mtl),
-                file("paper.png", b"not a png")
-            ]),
-            "A selected texture could not be decoded"
-        );
-        assert_eq!(
-            e(&[file("a.obj", b"v 0 0 0\n"), file("m.mtl", b"")]),
-            "OBJ does not contain any faces"
-        );
+        for target in [Target::Chromium, Target::Studio] {
+            let import = |files: &[ImportFile]| prepare(files, target);
+            let e = |files: &[ImportFile]| import(files).unwrap_err().0;
+            assert_eq!(e(&[]), "Choose a model and its material/texture files");
+            assert_eq!(
+                e(&[file("a.obj", b"v"), file("b.glb", b"")]),
+                "Choose one model at a time with its material and texture files"
+            );
+            assert_eq!(
+                import(&[file("a.obj", QUAD.as_bytes())]).unwrap(),
+                Prepared::Unchanged(0)
+            );
+            assert_eq!(
+                import(&[file("x.png", b""), file("a.GLB", b"")]).unwrap(),
+                Prepared::Unchanged(1)
+            );
+            assert_eq!(
+                e(&[file("a.obj", QUAD.as_bytes()), file("t.png", b"")]),
+                "Include the OBJ material (.mtl) file with its textures"
+            );
+            assert_eq!(
+                e(&[
+                    file("a.obj", QUAD.as_bytes()),
+                    file("m.mtl", b""),
+                    file("dir/M.mtl", b"")
+                ]),
+                "Duplicate file name: dir/M.mtl"
+            );
+            let mtl = b"newmtl Paper\nmap_Kd textures/paper.png\n";
+            assert_eq!(
+                e(&[file("a.obj", QUAD.as_bytes()), file("m.mtl", mtl)]),
+                "Select the missing texture file: textures/paper.png"
+            );
+            assert_eq!(
+                e(&[
+                    file("a.obj", QUAD.as_bytes()),
+                    file("m.mtl", b"newmtl P\nmap_Kd https://x/a.png\n")
+                ]),
+                "Model texture references must be selected local files"
+            );
+            assert_eq!(
+                e(&[
+                    file("a.obj", QUAD.as_bytes()),
+                    file("m.mtl", mtl),
+                    file("paper.png", b"not a png")
+                ]),
+                "A selected texture could not be decoded"
+            );
+            assert_eq!(
+                e(&[file("a.obj", b"v 0 0 0\n"), file("m.mtl", b"")]),
+                "OBJ does not contain any faces"
+            );
+        }
     }
 
     #[test]
     fn packs_textures_flipped_with_their_transform() {
-        let paper = png_of(2, 2, |_, y| {
-            if y == 0 {
-                [255, 0, 0, 255]
-            } else {
-                [0, 0, 255, 255]
+        for target in [Target::Chromium, Target::Studio] {
+            let import = |files: &[ImportFile]| prepare(files, target);
+            let paper = png_of(2, 2, |_, y| {
+                if y == 0 {
+                    [255, 0, 0, 255]
+                } else {
+                    [0, 0, 255, 255]
+                }
+            });
+            let mtl = b"newmtl Paper\nKd 1 1 1\nNs 0\nmap_Kd -o 0.25 0 0 paper.png\n";
+            let out = import(&[
+                file("card.obj", QUAD.as_bytes()),
+                file("m.mtl", mtl),
+                file("PAPER.png", &paper),
+            ])
+            .unwrap();
+            let Prepared::Glb { name, bytes } = out else {
+                panic!("packed")
+            };
+            assert_eq!(name, "card.glb");
+            let json = gltf::json_of(&bytes).unwrap();
+            match target {
+                Target::Chromium => assert_eq!(json["images"][0]["extras"]["__pmSourceFile"], 2),
+                Target::Studio => assert!(json["images"][0].get("extras").is_none()),
             }
-        });
-        let mtl = b"newmtl Paper\nKd 1 1 1\nNs 0\nmap_Kd -o 0.25 0 0 paper.png\n";
-        let out = prepare_import(&[
-            file("card.obj", QUAD.as_bytes()),
-            file("m.mtl", mtl),
-            file("PAPER.png", &paper),
-        ])
-        .unwrap();
-        let Prepared::Glb { name, bytes } = out else {
-            panic!("packed")
-        };
-        assert_eq!(name, "card.glb");
-        let json = gltf::json_of(&bytes).unwrap();
-        assert_eq!(json["images"][0]["extras"]["__pmSourceFile"], 2);
-        let (model, scene, facts) = gltf::import(&bytes).unwrap();
-        assert_eq!((facts.vertices, facts.triangles), (6, 2));
-        assert_eq!(scene.objects[0].name, "AuxScene");
-        let card = scene.objects.iter().find(|o| o.name == "Card").unwrap();
-        let m = gltf::material_facts(&model, card).unwrap();
-        assert_eq!(
-            (m.class, m.side, m.roughness),
-            ("MeshStandardMaterial", 2, Some(1.0))
-        );
-        assert_eq!(m.maps, vec![("map", 0)]);
-        let mat = &model.materials[0];
-        let t = mat.base_color_texture.as_ref().unwrap();
-        assert_eq!(t.transform.unwrap().offset, [0.25, 0.0]);
-        assert_eq!(model.textures[0].sampler.wrap_s, REPEAT);
-        // The image is stored flipped: blue (OBJ's bottom row) first.
-        let img = image::load_from_memory(&model.images[0].bytes)
-            .unwrap()
-            .to_rgba8();
-        assert_eq!(img.get_pixel(0, 0).0, [0, 0, 255, 255]);
-        assert_eq!(img.get_pixel(0, 1).0, [255, 0, 0, 255]);
+            let (model, scene, facts) = gltf::import(&bytes).unwrap();
+            assert_eq!((facts.vertices, facts.triangles), (6, 2));
+            assert_eq!(scene.objects[0].name, "AuxScene");
+            let card = scene.objects.iter().find(|o| o.name == "Card").unwrap();
+            let m = gltf::material_facts(&model, card).unwrap();
+            assert_eq!(
+                (m.class, m.side, m.roughness),
+                ("MeshStandardMaterial", 2, Some(1.0))
+            );
+            assert_eq!(m.maps, vec![("map", 0)]);
+            let mat = &model.materials[0];
+            let t = mat.base_color_texture.as_ref().unwrap();
+            assert_eq!(t.transform.unwrap().offset, [0.25, 0.0]);
+            assert_eq!(model.textures[0].sampler.wrap_s, REPEAT);
+            // The image is stored flipped: blue (OBJ's bottom row) first.
+            let img = image::load_from_memory(&model.images[0].bytes)
+                .unwrap()
+                .to_rgba8();
+            match target {
+                Target::Chromium => {
+                    assert_eq!(img.get_pixel(0, 0).0, [0, 0, 255, 255]);
+                    assert_eq!(img.get_pixel(0, 1).0, [255, 0, 0, 255]);
+                }
+                Target::Studio => {
+                    assert!(img.get_pixel(0, 0)[2] > 245 && img.get_pixel(0, 0)[0] < 10);
+                    assert!(img.get_pixel(0, 1)[0] > 245 && img.get_pixel(0, 1)[2] < 10);
+                }
+            }
+        }
     }
 
     #[test]
     fn bump_maps_become_clamped_normal_maps() {
-        // A horizontal ramp: brighter to the right, so normals lean to −x.
-        let bump = png_of(4, 3, |x, _| {
-            let v = (x * 60) as u8;
-            [v, v, v, 255]
-        });
-        let mtl = b"newmtl Paper\nbump -bm 2 b.png\n";
-        let out = prepare_import(&[
-            file("card.obj", QUAD.as_bytes()),
-            file("m.mtl", mtl),
-            file("b.png", &bump),
-        ])
-        .unwrap();
-        let Prepared::Glb { bytes, .. } = out else {
-            panic!("packed")
-        };
-        let (model, _, _) = gltf::import(&bytes).unwrap();
-        let mat = &model.materials[0];
-        assert!(mat.normal_texture.is_some() && mat.base_color_texture.is_none());
-        assert_eq!(model.textures[0].sampler.wrap_s, CLAMP);
-        let img = image::load_from_memory(&model.images[0].bytes)
-            .unwrap()
-            .to_rgba8();
-        // x = 1: samples 0 and 120 → dx = −120 / 255 · 2.
-        let dx = (0.0 - 120.0 / 255.0) * 2.0f64;
-        let len = (dx * dx + 1.0).sqrt();
-        let want = |c: f64| js::u8_clamp((c * (1.0 / len) * 0.5 + 0.5) * 255.0);
-        assert_eq!(img.get_pixel(1, 0).0, [want(dx), 128, want(1.0), 255]);
+        for target in [Target::Chromium, Target::Studio] {
+            let import = |files: &[ImportFile]| prepare(files, target);
+            // A horizontal ramp: brighter to the right, so normals lean to −x.
+            let bump = png_of(4, 3, |x, _| {
+                let v = (x * 60) as u8;
+                [v, v, v, 255]
+            });
+            let mtl = b"newmtl Paper\nbump -bm 2 b.png\n";
+            let out = import(&[
+                file("card.obj", QUAD.as_bytes()),
+                file("m.mtl", mtl),
+                file("b.png", &bump),
+            ])
+            .unwrap();
+            let Prepared::Glb { bytes, .. } = out else {
+                panic!("packed")
+            };
+            let (model, _, _) = gltf::import(&bytes).unwrap();
+            let mat = &model.materials[0];
+            assert!(mat.normal_texture.is_some() && mat.base_color_texture.is_none());
+            assert_eq!(model.textures[0].sampler.wrap_s, CLAMP);
+            let img = image::load_from_memory(&model.images[0].bytes)
+                .unwrap()
+                .to_rgba8();
+            // x = 1: samples 0 and 120 → dx = −120 / 255 · 2.
+            let dx = (0.0 - 120.0 / 255.0) * 2.0f64;
+            let len = (dx * dx + 1.0).sqrt();
+            let want = |c: f64| js::u8_clamp((c * (1.0 / len) * 0.5 + 0.5) * 255.0);
+            assert_eq!(img.get_pixel(1, 0).0, [want(dx), 128, want(1.0), 255]);
+        }
     }
 
     #[test]
@@ -759,5 +912,60 @@ mod tests {
             json["materials"][0]["extras"]["__pmBumpSource"],
             json!({"file":2,"strength":0.6})
         );
+    }
+
+    #[test]
+    fn oversized_bump_uses_native_normal_map_without_browser_metadata() {
+        let bump = png_of(2050, 2, |x, _| [(x % 256) as u8, 0, 0, 255]);
+        let out = prepare_studio_import(&[
+            file("card.obj", QUAD.as_bytes()),
+            file("m.mtl", b"newmtl Paper\nmap_bump -bm 0.6 height.png\n"),
+            file("height.png", &bump),
+        ])
+        .unwrap();
+        let Prepared::Glb { bytes, .. } = out else {
+            panic!("packed")
+        };
+        let json = gltf::json_of(&bytes).unwrap();
+        assert!(json["materials"][0].get("extras").is_none());
+        assert!(json["images"][0].get("extras").is_none());
+        let model = gltf::load(&bytes).unwrap();
+        let image = image::load_from_memory(&model.images[0].bytes).unwrap();
+        assert_eq!(image.width(), 2048);
+        assert_eq!(image.height(), 2);
+    }
+
+    #[test]
+    fn studio_refuses_incomplete_color_streams_without_panicking() {
+        let files = [
+            file("a.obj", b"v 0 0 0 1 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"),
+            file("a.mtl", b""),
+        ];
+        assert_eq!(
+            prepare_studio_import(&files).unwrap_err().0,
+            "Incomplete OBJ vertex attributes"
+        );
+        assert!(prepare_import(&files).is_ok());
+    }
+
+    #[test]
+    fn repeated_materials_keep_first_use_order_and_latest_definition() {
+        let files = [
+            file("a.obj", QUAD.as_bytes()),
+            file(
+                "a.mtl",
+                b"newmtl Paper\nmap_Kd missing.png\nnewmtl Other\nnewmtl Paper\nKd 1 0 0\n",
+            ),
+        ];
+        for import in [prepare_studio_import, prepare_import] {
+            let Prepared::Glb { bytes, .. } = import(&files).unwrap() else {
+                panic!("packed")
+            };
+            let json = gltf::json_of(&bytes).unwrap();
+            assert_eq!(
+                json["materials"][0]["pbrMetallicRoughness"]["baseColorFactor"],
+                json!([1., 0., 0., 1.])
+            );
+        }
     }
 }

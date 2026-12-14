@@ -67,6 +67,7 @@ pub enum Alpha {
     #[default]
     Opaque,
     Blend,
+    #[cfg(any(target_os = "macos", test))]
     Mask(f32),
 }
 
@@ -114,6 +115,7 @@ impl Default for Material {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub struct Part {
     pub indices: Vec<u32>,
     pub material: Option<usize>,
@@ -139,6 +141,7 @@ impl Scene {
         let mode = match m.alpha {
             Alpha::Opaque => "OPAQUE",
             Alpha::Blend => "BLEND",
+            #[cfg(any(target_os = "macos", test))]
             Alpha::Mask(_) => "MASK",
         };
         let mut material = json!({
@@ -152,6 +155,7 @@ impl Scene {
             "alphaMode": mode,
             "doubleSided": m.double_sided,
         });
+        #[cfg(any(target_os = "macos", test))]
         if let Alpha::Mask(cutoff) = m.alpha {
             material["alphaCutoff"] = json!(cutoff);
         }
@@ -245,6 +249,7 @@ impl Scene {
     /// Compact each material's vertex stream. The renderer decodes a vertex
     /// stream per primitive, so sharing an untrimmed accessor in the file
     /// would still copy and upload all parent vertices for every material.
+    #[cfg(any(target_os = "macos", test))]
     pub fn partitioned_mesh(
         &mut self,
         name: &str,
@@ -495,10 +500,10 @@ pub fn polygon(positions: &[[f32; 3]], face: &[u32], out: &mut Vec<u32>) -> Resu
     let mut normal = [0.; 3];
     for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)) {
         let (a, b) = (point(a), point(b));
-        for k in 0..3 {
+        for (k, axis) in normal.iter_mut().enumerate() {
             let j = (k + 1) % 3;
             let l = (k + 2) % 3;
-            normal[k] += a[j] * b[l] - a[l] * b[j];
+            *axis += a[j] * b[l] - a[l] * b[j];
         }
     }
     let axis = (0..3)

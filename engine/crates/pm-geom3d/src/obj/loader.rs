@@ -3,6 +3,7 @@
 //! groups, and the MTL's Phong material parameters.
 
 use crate::js;
+use std::collections::HashMap;
 
 /// `geometry.type`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -315,28 +316,18 @@ pub fn parse_obj(text: &str) -> Vec<Object> {
             }
             'f' => {
                 let data = js::trim(&line[1..]);
-                let corners: Vec<Vec<&str>> = js::split_ws(data)
-                    .into_iter()
-                    .filter(|v| !v.is_empty())
-                    .map(|v| v.split('/').collect())
-                    .collect();
-                if corners.is_empty() {
+                let mut corners = data.split(js::is_ws).filter(|s| !s.is_empty()).map(|v| {
+                    let mut fields = v.split('/');
+                    [fields.next(), fields.next(), fields.next()]
+                });
+                let (Some(first), Some(mut prev)) = (corners.next(), corners.next()) else {
                     continue;
-                }
-                fn part<'a>(c: &[&'a str], i: usize) -> Option<&'a str> {
-                    c.get(i).copied()
-                }
-                let v1 = corners[0].clone();
-                for j in 1..corners.len().saturating_sub(1) {
-                    let (v2, v3) = (&corners[j], &corners[j + 1]);
-                    let (a, b, c) = (
-                        part(&v1, 0).unwrap_or(""),
-                        part(v2, 0).unwrap_or(""),
-                        part(v3, 0).unwrap_or(""),
-                    );
-                    let uv = [part(&v1, 1), part(v2, 1), part(v3, 1)];
-                    let n = [part(&v1, 2), part(v2, 2), part(v3, 2)];
-                    state.add_face(a, b, c, uv, n);
+                };
+                for next in corners {
+                    let face = [first, prev, next];
+                    let [a, b, c] = face.map(|v| v[0].unwrap_or(""));
+                    state.add_face(a, b, c, face.map(|v| v[1]), face.map(|v| v[2]));
+                    prev = next;
                 }
             }
             'l' => {
@@ -435,6 +426,7 @@ pub struct Phong {
 /// order with its last value.
 pub fn parse_mtl(text: &str) -> Vec<(String, Vec<(String, String)>)> {
     let mut materials: Vec<(String, Vec<(String, String)>)> = vec![];
+    let mut by_name = HashMap::new();
     let mut current: Option<usize> = None;
     for raw in text.split('\n') {
         let line = js::trim(raw);
@@ -448,11 +440,12 @@ pub fn parse_mtl(text: &str) -> Vec<(String, Vec<(String, String)>)> {
         let key = key.to_lowercase();
         if key == "newmtl" {
             let info = vec![("name".to_string(), value.to_string())];
-            match materials.iter().position(|(n, _)| n == value) {
-                Some(i) => materials[i].1 = info,
-                None => materials.push((value.to_string(), info)),
-            }
-            current = materials.iter().position(|(n, _)| n == value);
+            let i = *by_name.entry(value).or_insert_with(|| {
+                materials.push((value.to_string(), vec![]));
+                materials.len() - 1
+            });
+            materials[i].1 = info;
+            current = Some(i);
         } else {
             // Before any newmtl, properties go to a throwaway object.
             let Some(i) = current else { continue };

@@ -22,28 +22,33 @@ pub const ELEMENT_ARRAY_BUFFER: u32 = 34963;
 impl GlbWriter {
     /// A buffer view over `bytes`, 4-byte aligned.
     pub fn view(&mut self, bytes: &[u8], target: Option<u32>) -> usize {
+        let index = self.begin_view(bytes.len(), target);
+        self.bin.extend_from_slice(bytes);
+        index
+    }
+
+    fn begin_view(&mut self, size: usize, target: Option<u32>) -> usize {
         while !self.bin.len().is_multiple_of(4) {
             self.bin.push(0);
         }
         let mut v = Map::new();
         v.insert("buffer".into(), json!(0));
         v.insert("byteOffset".into(), json!(self.bin.len()));
-        v.insert("byteLength".into(), json!(bytes.len()));
+        v.insert("byteLength".into(), json!(size));
         if let Some(t) = target {
             v.insert("target".into(), json!(t));
         }
-        self.bin.extend_from_slice(bytes);
+        self.bin.reserve(size);
         self.views.push(Value::Object(v));
         self.views.len() - 1
     }
 
     /// A float accessor of `N`-component items (with min and max when asked).
     pub fn floats<const N: usize>(&mut self, items: &[[f32; N]], bounds: bool) -> usize {
-        let bytes: Vec<u8> = items
-            .iter()
-            .flat_map(|v| v.iter().flat_map(|c| c.to_le_bytes()))
-            .collect();
-        let view = self.view(&bytes, Some(ARRAY_BUFFER));
+        let view = self.begin_view(std::mem::size_of_val(items), Some(ARRAY_BUFFER));
+        for item in items.as_flattened() {
+            self.bin.extend_from_slice(&item.to_le_bytes());
+        }
         let kind = match N {
             1 => "SCALAR",
             2 => "VEC2",
@@ -58,14 +63,16 @@ impl GlbWriter {
         a.insert("count".into(), json!(items.len()));
         a.insert("type".into(), json!(kind));
         if bounds && !items.is_empty() {
-            let min: Vec<f32> = (0..N)
-                .map(|c| items.iter().map(|v| v[c]).fold(f32::INFINITY, f32::min))
-                .collect();
-            let max: Vec<f32> = (0..N)
-                .map(|c| items.iter().map(|v| v[c]).fold(f32::NEG_INFINITY, f32::max))
-                .collect();
-            a.insert("min".into(), json!(min));
-            a.insert("max".into(), json!(max));
+            let mut min = [f32::INFINITY; N];
+            let mut max = [f32::NEG_INFINITY; N];
+            for item in items {
+                for i in 0..N {
+                    min[i] = min[i].min(item[i]);
+                    max[i] = max[i].max(item[i]);
+                }
+            }
+            a.insert("min".into(), json!(min.as_slice()));
+            a.insert("max".into(), json!(max.as_slice()));
         }
         self.accessors.push(Value::Object(a));
         self.accessors.len() - 1
@@ -80,20 +87,29 @@ impl GlbWriter {
     /// An index accessor of a chosen width (a range of a larger index keeps
     /// the whole index's type, as three.js exports group ranges).
     pub fn indices_as(&mut self, indices: &[u32], wide: bool) -> usize {
-        let small = !wide;
-        let bytes: Vec<u8> = if small {
-            indices
-                .iter()
-                .flat_map(|&i| (i as u16).to_le_bytes())
-                .collect()
+        self.index_data(indices.iter().copied(), wide)
+    }
+
+    pub(crate) fn index_data(
+        &mut self,
+        indices: impl ExactSizeIterator<Item = u32>,
+        wide: bool,
+    ) -> usize {
+        let count = indices.len();
+        let view = self.begin_view(count * if wide { 4 } else { 2 }, Some(ELEMENT_ARRAY_BUFFER));
+        if wide {
+            for i in indices {
+                self.bin.extend_from_slice(&i.to_le_bytes());
+            }
         } else {
-            indices.iter().flat_map(|i| i.to_le_bytes()).collect()
-        };
-        let view = self.view(&bytes, Some(ELEMENT_ARRAY_BUFFER));
+            for i in indices {
+                self.bin.extend_from_slice(&(i as u16).to_le_bytes());
+            }
+        }
         self.accessors.push(json!({
             "bufferView": view,
-            "componentType": if small { UNSIGNED_SHORT } else { UNSIGNED_INT },
-            "count": indices.len(),
+            "componentType": if wide { UNSIGNED_INT } else { UNSIGNED_SHORT },
+            "count": count,
             "type": "SCALAR",
         }));
         self.accessors.len() - 1
@@ -112,30 +128,26 @@ impl GlbWriter {
         if !self.accessors.is_empty() {
             document.insert("accessors".into(), Value::Array(self.accessors));
         }
-        let mut text = serde_json::to_vec(&Value::Object(document)).expect("JSON");
-        while !text.len().is_multiple_of(4) {
-            text.push(b' ');
+        // Reserve the file and JSON headers. Fill in their lengths after
+        // serializing, so a large scene never needs a second JSON buffer.
+        let mut out = vec![0; 20];
+        serde_json::to_writer(&mut out, &document).expect("JSON");
+        while !out.len().is_multiple_of(4) {
+            out.push(b' ');
         }
-        let total = 12
-            + 8
-            + text.len()
-            + if self.bin.is_empty() {
-                0
-            } else {
-                8 + self.bin.len()
-            };
-        let mut out = Vec::with_capacity(total);
-        out.extend_from_slice(b"glTF");
-        out.extend_from_slice(&2u32.to_le_bytes());
-        out.extend_from_slice(&(total as u32).to_le_bytes());
-        out.extend_from_slice(&(text.len() as u32).to_le_bytes());
-        out.extend_from_slice(b"JSON");
-        out.extend_from_slice(&text);
+        let json_length = out.len() - 20;
         if !self.bin.is_empty() {
+            out.reserve(8 + self.bin.len());
             out.extend_from_slice(&(self.bin.len() as u32).to_le_bytes());
             out.extend_from_slice(b"BIN\0");
             out.extend_from_slice(&self.bin);
         }
+        let total = out.len() as u32;
+        out[0..4].copy_from_slice(b"glTF");
+        out[4..8].copy_from_slice(&2u32.to_le_bytes());
+        out[8..12].copy_from_slice(&total.to_le_bytes());
+        out[12..16].copy_from_slice(&(json_length as u32).to_le_bytes());
+        out[16..20].copy_from_slice(b"JSON");
         out
     }
 }
