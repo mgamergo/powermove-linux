@@ -51,6 +51,90 @@ pub fn audible(layer: &Value) -> bool {
     loudest.is_none_or(|g| g > 1e-3)
 }
 
+/// An audible clip with a constant mapping between source and composition time.
+pub struct Piece<'a> {
+    pub id: &'a str,
+    pub path: &'a PathBuf,
+    pub clip: crate::dialogue::Linear,
+    pub layer: &'a Value,
+    index: usize,
+}
+
+impl Piece<'_> {
+    pub fn kept<'a>(&'a self, reading: &'a WordRanges, intent: &'a Intent) -> impl Iterator<Item = &'a Word> {
+        let lo = self.clip.trim;
+        let hi = self.clip.source(self.clip.from + self.clip.dur);
+        reading.overlapping(lo, hi).filter(move |w| {
+            let mid = (w.start + w.end) / 2.;
+            lo < mid && mid < hi && p::spoken(w) && !intent.removes(self.path, w)
+        })
+    }
+}
+
+/// Clip order matters for linked edits. Search by time, then return the
+/// few matching clips in the same stack order as a scan of the composition.
+pub struct Pieces<'a> {
+    clips: Vec<Piece<'a>>,
+    starts: Vec<usize>,
+}
+
+impl<'a> Pieces<'a> {
+    pub fn audible(comp: &'a Value, originals: &'a BTreeMap<String, PathBuf>) -> Self {
+        let layers = comp["layers"].as_array().map_or(&[][..], Vec::as_slice);
+        let ids = layers.iter().filter(|l| audible(l)).filter_map(|l| l["id"].as_str());
+        let clips: Vec<_> = crate::captions_generate::targets_by_id(comp, ids)
+            .into_iter()
+            .filter_map(|target| {
+                let (trim, speed) = target.linear?;
+                let layer = &layers[target.index];
+                Some(Piece {
+                    id: layer["id"].as_str()?,
+                    path: originals.get(&target.asset)?,
+                    clip: crate::dialogue::Linear { from: target.from, dur: target.dur, trim, speed },
+                    layer,
+                    index: target.index,
+                })
+            })
+            .collect();
+        let mut starts: Vec<_> = (0..clips.len()).collect();
+        starts.sort_unstable_by(|&a, &b| clips[a].clip.from.total_cmp(&clips[b].clip.from));
+        Self { clips, starts }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Piece<'a>> {
+        self.clips.iter()
+    }
+
+    pub fn starting_near(&self, at: f64, tolerance: f64) -> Vec<&Piece<'a>> {
+        let delta = |i: usize| self.clips[i].clip.from - at;
+        let first = self.starts.partition_point(|&i| delta(i) < -tolerance);
+        let mut hits: Vec<_> = self.starts[first..].iter()
+            .take_while(|&&i| delta(i) <= tolerance)
+            .map(|&i| &self.clips[i])
+            .collect();
+        hits.sort_unstable_by_key(|p| p.index);
+        hits
+    }
+
+    /// The playback and export checks use a strict difference below 1 ms.
+    pub fn at_cut(&self, at: f64) -> Vec<&Piece<'a>> {
+        self.starting_near(at, 1e-3_f64.next_down())
+    }
+}
+
+/// Keep the first occurrence of an event across linked picture and sound.
+/// Later pieces may come earlier in playback order.
+pub fn record_time(times: &mut Vec<f64>, at: f64, tolerance: f64) -> bool {
+    let i = times.partition_point(|t| t.total_cmp(&at).is_lt());
+    if times[i.saturating_sub(1)..(i + 1).min(times.len())]
+        .iter().any(|t| (t - at).abs() < tolerance)
+    {
+        return false;
+    }
+    times.insert(i, at);
+    true
+}
+
 fn source_ms(w: &Word) -> i64 {
     (w.start * 1000.).round() as i64
 }
@@ -110,8 +194,9 @@ pub fn of(comp: &Value, originals: &BTreeMap<String, PathBuf>, words: &HashMap<P
         let Some(path) = r["mediaId"].as_str().and_then(|m| originals.get(m)) else { continue };
         let Some(reading) = words.get(path) else { continue };
         let (Some(s0), Some(s1)) = (r["source"][0].as_f64(), r["source"][1].as_f64()) else { continue };
-        let nearby = reading.overlapping(s0 - NEAR_SPAN, s1 + NEAR_SPAN);
-        let spoken: Vec<&Word> = nearby.iter().filter(|w| p::spoken(w)).collect();
+        let spoken: Vec<_> = reading.overlapping(s0 - NEAR_SPAN, s1 + NEAR_SPAN)
+            .filter(|w| p::spoken(w))
+            .collect();
         let mid = |w: &Word| (w.start + w.end) / 2.;
         let inside = |w: &Word| mid(w) > s0 && mid(w) < s1;
         let mut tokens = named(r["words"].as_str().unwrap_or(""));
@@ -175,12 +260,12 @@ mod tests {
     #[test]
     fn word_ranges_keep_strict_boundaries_and_transcript_order() {
         let ordered = reading(&[("a", 0., 1.), ("b", 1., 2.), ("c", 1.5, 3.)]);
-        assert!(matches!(ordered.overlapping(1., 1.5), std::borrow::Cow::Borrowed(_)));
-        assert_eq!(ordered.overlapping(1., 1.5)[0].text, "b");
-        assert_eq!(ordered.overlapping(1., 1.5).len(), 1);
-        assert_eq!(ordered.overlapping(1.6, 1.6).len(), 2);
+        assert!(matches!(ordered.excerpt(1., 1.5), std::borrow::Cow::Borrowed(_)));
+        assert_eq!(ordered.excerpt(1., 1.5)[0].text, "b");
+        assert_eq!(ordered.excerpt(1., 1.5).len(), 1);
+        assert_eq!(ordered.excerpt(1.6, 1.6).len(), 2);
         let nested = reading(&[("long", 0., 6.), ("before", 1., 2.), ("after", 4., 5.)]);
-        let slice = nested.overlapping(3., 4.5);
+        let slice = nested.excerpt(3., 4.5);
         assert_eq!(slice.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), ["long", "after"]);
     }
 
@@ -196,6 +281,26 @@ mod tests {
     fn originals() -> BTreeMap<String, PathBuf> {
         BTreeMap::from([("m".to_owned(), PathBuf::from("/m.mov"))])
     }
+    #[test]
+    fn incoming_clips_keep_stack_order_and_the_requested_time_tolerance() {
+        let paths = originals();
+        let comp = json!({"layers": [
+            {"id":"A","type":"video","from":0.0008,"d":{"asset":"m","embeddedAudio":true}},
+            {"id":"B","type":"audio","from":-0.0004,"d":{"asset":"m"}},
+            {"id":"C","type":"audio","from":0.001,"d":{"asset":"m"}},
+            {"id":"D","type":"audio","from":0.,"d":{"asset":"m","muted":true}}
+        ]});
+        let pieces = Pieces::audible(&comp, &paths);
+        let strict: Vec<_> = pieces.at_cut(0.).iter().map(|p| p.id).collect();
+        assert_eq!(strict, ["A", "B"]);
+        assert_eq!(pieces.starting_near(0., 0.001).len(), 3);
+        let mut times = Vec::new();
+        for at in [2., 0., 1., 1.0001, 0.9999] {
+            record_time(&mut times, at, 0.001);
+        }
+        assert_eq!(times, [0., 1., 2.]);
+    }
+
     #[test]
     fn a_named_word_whose_edge_sits_inside_it_is_removed_and_an_unnamed_one_cut_is_owed() {
         // "I you know flew": the cut names "you know"; its out edge sits on

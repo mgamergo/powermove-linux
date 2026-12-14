@@ -125,23 +125,6 @@ fn r2(v: f64) -> f64 {
     (v * 100.).round() / 100.
 }
 
-/// The pieces of `comp` that play sound: (media path, timing).
-fn pieces(comp: &Value, originals: &std::collections::BTreeMap<String, PathBuf>) -> Vec<(PathBuf, crate::dialogue::Linear)> {
-    let layers = comp["layers"].as_array().cloned().unwrap_or_default();
-    let ids: Vec<String> = layers
-        .iter()
-        .filter(|l| crate::intent::audible(l))
-        .filter_map(|l| l["id"].as_str().map(str::to_owned))
-        .collect();
-    crate::captions_generate::targets(comp, &ids)
-        .into_iter()
-        .filter_map(|t| {
-            let (trim, speed) = t.linear?;
-            Some((originals.get(&t.asset)?.clone(), crate::dialogue::Linear { from: t.from, dur: t.dur, trim, speed }))
-        })
-        .collect()
-}
-
 /// The plan for an export of `start..end` (composition seconds) of `comp`,
 /// with each media's words from `words` (its kept reading; a media with
 /// none is `unread`).
@@ -150,7 +133,7 @@ fn pieces(comp: &Value, originals: &std::collections::BTreeMap<String, PathBuf>)
 /// name is, at its join (w261).
 pub fn plan_of(
     comp: &Value,
-    pieces: &[(PathBuf, crate::dialogue::Linear)],
+    pieces: &crate::intent::Pieces,
     words: &HashMap<PathBuf, crate::dialogue::WordRanges>,
     intent: &crate::intent::Intent,
     start: f64,
@@ -158,7 +141,9 @@ pub fn plan_of(
 ) -> Plan {
     let mut plan = Plan { duration: (end - start).max(0.), ..Plan::default() };
     let mut meant: Vec<(Meant, (PathBuf, f64, f64))> = vec![];
-    for (path, c) in pieces {
+    let mut seen = HashMap::new();
+    for piece in pieces.iter() {
+        let (path, c) = (piece.path, piece.clip);
         let Some(reading) = words.get(path) else {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             if !plan.unread.contains(&name) {
@@ -166,22 +151,16 @@ pub fn plan_of(
             }
             continue;
         };
-        let (lo, hi) = (c.trim, c.source(c.from + c.dur));
-        for w in reading.overlapping(lo, hi).iter().filter(|w| pm_transcribe::perception::spoken(w)) {
-            let mid = (w.start + w.end) / 2.;
-            if mid <= lo || mid >= hi || intent.removes(path, w) {
-                continue;
-            }
-            let at = c.composition(w.start.max(lo));
+        for w in piece.kept(reading, intent) {
+            let at = c.composition(w.start.max(c.trim));
             if at < start - 1e-3 || at >= end {
                 continue;
             }
-            let text = w.text.trim().to_owned();
-            // A picture and its separated sound play the same words once.
-            if meant.iter().any(|(m, _)| (m.at - (at - start)).abs() < 0.02 && m.text == text) {
+            let text = w.text.trim();
+            if !crate::intent::record_time(seen.entry(text).or_default(), at - start, 0.02) {
                 continue;
             }
-            meant.push((Meant { text, at: at - start }, (path.clone(), w.start, w.end)));
+            meant.push((Meant { text: text.to_owned(), at: at - start }, (path.clone(), w.start, w.end)));
         }
     }
     for c in &intent.cuts {
@@ -197,28 +176,29 @@ pub fn plan_of(
     (plan.meant, plan.sources) = meant.into_iter().unzip();
     // Joins: where a piece ends and another starts inside the export, other
     // than the same media carrying straight on.
-    for (pa, a) in pieces {
+    for piece in pieces.iter() {
+        let (pa, a) = (piece.path, piece.clip);
         let at = a.from + a.dur;
         if at <= start + 1e-3 || at >= end - 1e-3 {
             continue;
         }
-        let through = pieces.iter().any(|(pb, b)| pb == pa && (b.from - at).abs() < 1e-3 && (b.trim - a.source(at)).abs() < 1e-3);
-        let next = pieces.iter().any(|(_, b)| (b.from - at).abs() < 1e-3);
-        if next && !through && !plan.joins.iter().any(|j| (j - (at - start)).abs() < 1e-3) {
-            plan.joins.push(at - start);
-            // The read's words this join's edges cut inside.
-            let edges = [(pa, a.source(at))].into_iter().chain(pieces.iter().filter(|(_, b)| (b.from - at).abs() < 1e-3).map(|(pb, b)| (pb, b.trim)));
-            for (path, edge) in edges {
-                let Some(reading) = words.get(path) else { continue };
-                for w in reading.overlapping(edge, edge).iter() {
-                    if pm_transcribe::perception::spoken(w) && w.start + 0.05 < edge && edge < w.end - 0.05 && !intent.removes(path, w) {
-                        plan.cut_words.push((at - start, w.text.trim().to_owned()));
-                    }
+        let next = pieces.at_cut(at);
+        let through = next.iter().any(|p| p.path == pa && (p.clip.trim - a.source(at)).abs() < 1e-3);
+        if next.is_empty() || through || !crate::intent::record_time(&mut plan.joins, at - start, 1e-3) {
+            continue;
+        }
+        let edges = [(pa, a.source(at))].into_iter().chain(next.iter().map(|p| (p.path, p.clip.trim)));
+        for (path, edge) in edges {
+            let Some(reading) = words.get(path) else { continue };
+            for w in reading.overlapping(edge, edge) {
+                if w.start + 0.05 < edge && edge < w.end - 0.05
+                    && pm_transcribe::perception::spoken(w) && !intent.removes(path, w)
+                {
+                    plan.cut_words.push((at - start, w.text.trim().to_owned()));
                 }
             }
         }
     }
-    plan.joins.sort_by(f64::total_cmp);
     plan.cues = cues_of(comp, start, end);
     plan
 }
@@ -271,9 +251,10 @@ pub fn cues_of(comp: &Value, start: f64, end: f64) -> Vec<Cue> {
 /// kept readings of its media.
 pub fn plan(published: &pm_kernel::Published, profile: &Path, comp: &Value, start: f64, end: f64) -> Plan {
     let originals = crate::captions_generate::originals(published, profile);
-    let pieces = pieces(comp, &originals);
+    let pieces = crate::intent::Pieces::audible(comp, &originals);
     let mut words = HashMap::new();
-    for (path, _) in &pieces {
+    for piece in pieces.iter() {
+        let path = piece.path;
         if !words.contains_key(path)
             && let Some(r) = crate::dialogue::kept_reading(path, profile)
         {

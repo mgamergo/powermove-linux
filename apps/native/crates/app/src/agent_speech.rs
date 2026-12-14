@@ -722,65 +722,39 @@ impl AgentSpeech {
             captions_generate::composition(&published, args["compositionId"].as_str())
                 .ok_or_else(|| Error::invalid("No such composition."))?;
         let fps = comp["fps"].as_f64().filter(|f| *f > 0.).unwrap_or(30.);
-        let layers = comp["layers"].as_array().cloned().unwrap_or_default();
-        // Only what plays sound: a muted overlay's words are never at a
-        // dialogue join (w261).
-        let ids: Vec<String> = layers
-            .iter()
-            .filter(|l| crate::intent::audible(l))
-            .filter_map(|l| l["id"].as_str().map(str::to_owned))
-            .collect();
         let originals = captions_generate::originals(&published, &self.profile);
-        let pieces: Vec<_> = captions_generate::targets(&comp, &ids)
-            .into_iter()
-            .filter_map(|t| {
-                let (trim, speed) = t.linear?;
-                let path = originals.get(&t.asset)?.clone();
-                let layer = &layers[t.index];
-                Some((
-                    layer["id"].as_str().unwrap_or_default().to_owned(),
-                    layer["type"] == "video",
-                    crate::dialogue::Linear {
-                        from: t.from,
-                        dur: t.dur,
-                        trim,
-                        speed,
-                    },
-                    path,
-                ))
-            })
-            .collect();
+        let pieces = crate::intent::Pieces::audible(&comp, &originals);
         // Where one clip ends and another begins (within half a frame); a
         // linked picture and sound cut together count once.
         let mut pairs = vec![];
         let mut seen = std::collections::HashSet::new();
-        for a in &pieces {
-            for b in &pieces {
-                let end = a.2.from + a.2.dur;
-                if a.0 == b.0 || (b.2.from - end).abs() > 0.5 / fps {
+        for a in pieces.iter() {
+            let end = a.clip.from + a.clip.dur;
+            for b in pieces.starting_near(end, 0.5 / fps) {
+                if a.id == b.id {
                     continue;
                 }
                 // A through-edit (the same media carrying on, nothing
                 // removed, as a restored cut leaves) is not a join.
-                if a.3 == b.3 && (a.2.source(end) - b.2.trim).abs() <= 0.5 * a.2.speed / fps {
+                if a.path == b.path && (a.clip.source(end) - b.clip.trim).abs() <= 0.5 * a.clip.speed / fps {
                     continue;
                 }
                 let key = (
                     (end * fps).round() as i64,
-                    a.3.clone(),
-                    b.3.clone(),
-                    (a.2.source(end) * 100.).round() as i64,
-                    (b.2.trim * 100.).round() as i64,
+                    a.path,
+                    b.path,
+                    (a.clip.source(end) * 100.).round() as i64,
+                    (b.clip.trim * 100.).round() as i64,
                 );
                 if seen.insert(key) {
                     pairs.push((a, b));
                 }
             }
         }
-        pairs.sort_by(|x, y| x.1.2.from.total_cmp(&y.1.2.from));
+        pairs.sort_by(|x, y| x.1.clip.from.total_cmp(&y.1.clip.from));
         let mut readings: HashMap<PathBuf, FileReading> = HashMap::new();
         for (a, b) in &pairs {
-            for path in [&a.3, &b.3] {
+            for path in [a.path, b.path] {
                 if readings.contains_key(path) {
                     continue;
                 }
@@ -803,74 +777,74 @@ impl AgentSpeech {
         // after the piece is not at the join).
         let played = |path: &PathBuf, l: &crate::dialogue::Linear| {
             let (lo, hi) = (l.trim, l.source(l.from + l.dur));
-            words[path].overlapping(lo + 1e-3, hi - 1e-3)
+            words[path].excerpt(lo + 1e-3, hi - 1e-3)
         };
         // The words heard in playback order (composition seconds), each once
         // (a linked picture and sound play the same words).
-        let mut heard: Vec<(f64, f64, String)> = vec![];
-        for (_, _, l, path) in &pieces {
-            let Some(reading) = words.get(path) else { continue };
-            let (lo, hi) = (l.trim, l.source(l.from + l.dur));
-            for w in reading.overlapping(lo, hi).iter().filter(|w| p::spoken(w)) {
-                let mid = (w.start + w.end) / 2.;
-                let (x, y) = (l.composition(w.start), l.composition(w.end));
-                if mid > lo && mid < hi && !intent.removes(path, w) && !heard.iter().any(|h| (h.0 - x).abs() < 1e-3 && h.2 == w.text.trim()) {
-                    heard.push((x, y, w.text.trim().to_owned()));
+        let mut heard = Vec::new();
+        let mut starts = HashMap::new();
+        for piece in pieces.iter() {
+            let Some(reading) = words.get(piece.path) else { continue };
+            for w in piece.kept(reading, &intent) {
+                let start = piece.clip.composition(w.start);
+                let text = w.text.trim();
+                if crate::intent::record_time(starts.entry(text).or_default(), start, 1e-3) {
+                    heard.push((start, (start + piece.clip.composition(w.end)) / 2., text));
                 }
             }
         }
         heard.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let ordered = heard.windows(2).all(|w| w[0].1 <= w[1].1);
         let mut joins: Vec<Value> = pairs
             .iter()
             .map(|(a, b)| {
-                let at = a.2.from + a.2.dur;
-                let gain = |id: &str, t: f64| {
-                    layers
-                        .iter()
-                        .find(|l| l["id"] == id)
-                        .map_or(0., |l| clip_gain_db(l, t))
-                };
-                let (wa, wb) = (played(&a.3, &a.2), played(&b.3, &b.2));
+                let at = a.clip.from + a.clip.dur;
+                let (wa, wb) = (played(a.path, &a.clip), played(b.path, &b.clip));
                 let mut join = p::join_in_mix(
-                    &side(&readings, &wa, &a.3, a.2.speed, a.2.source(at)),
-                    &side(&readings, &wb, &b.3, b.2.speed, b.2.trim),
-                    [gain(&a.0, at), gain(&b.0, at)],
+                    &side(&readings, &wa, a.path, a.clip.speed, a.clip.source(at)),
+                    &side(&readings, &wb, b.path, b.clip.speed, b.clip.trim),
+                    [clip_gain_db(a.layer, at), clip_gain_db(b.layer, at)],
                 );
                 // The words heard either side of the join, across pieces.
-                let mid = |h: &(f64, f64, String)| (h.0 + h.1) / 2.;
-                let before: Vec<&str> = heard.iter().filter(|h| mid(h) < at).map(|h| h.2.as_str()).collect();
-                let after: Vec<&str> = heard.iter().filter(|h| mid(h) > at).map(|h| h.2.as_str()).take(3).collect();
-                join["outWords"] = json!(before[before.len().saturating_sub(3)..].join(" "));
+                let (left, right) = if ordered {
+                    heard.split_at(heard.partition_point(|w| w.1 < at))
+                } else {
+                    (heard.as_slice(), heard.as_slice())
+                };
+                let mut before: Vec<_> = left.iter().rev().filter(|w| w.1 < at).take(3).map(|w| w.2).collect();
+                before.reverse();
+                let after: Vec<_> = right.iter().filter(|w| w.1 > at).take(3).map(|w| w.2).collect();
+                join["outWords"] = json!(before.join(" "));
                 join["inWords"] = json!(after.join(" "));
                 join["at"] = json!(round(at));
-                join["outLayer"] = json!(a.0);
-                join["inLayer"] = json!(b.0);
-                join["outSource"] = json!(round(a.2.source(at)));
-                join["inSource"] = json!(round(b.2.trim));
+                join["outLayer"] = json!(a.id);
+                join["inLayer"] = json!(b.id);
+                join["outSource"] = json!(round(a.clip.source(at)));
+                join["inSource"] = json!(round(b.clip.trim));
                 // The words the cut removes (the same media skipped forward):
                 // listening flags one that still plays (w244). A recorded
                 // cut's are the words it names; the words inside its span it
                 // doesn't name are owed: the edit keeps them (w261). A skip
                 // with no record means what it took.
-                if a.3 == b.3 && b.2.trim > a.2.source(at) + 1e-3 {
-                    let (x, y) = (a.2.source(at), b.2.trim);
-                    match intent.at(&a.3, at, 1. / fps) {
+                if a.path == b.path && b.clip.trim > a.clip.source(at) + 1e-3 {
+                    let (x, y) = (a.clip.source(at), b.clip.trim);
+                    match intent.at(a.path, at, 1. / fps) {
                         Some(c) => {
                             join["gone"] = json!(c.removes.iter().map(|w| w.text.trim().to_owned()).collect::<Vec<_>>());
                             join["owed"] = json!(c.owed.iter().map(|w| w.text.trim().to_owned()).collect::<Vec<_>>());
                             join["cutId"] = json!(c.id);
                         }
                         None => {
-                            join["gone"] = json!(words[&a.3].overlapping(x, y).iter()
+                            join["gone"] = json!(words[a.path].overlapping(x, y)
                                 .filter(|w| p::spoken(w) && (w.start + w.end) / 2. > x && (w.start + w.end) / 2. < y)
                                 .map(|w| w.text.trim().to_owned()).collect::<Vec<_>>());
                         }
                     }
                 }
-                if !b.1 {
+                if b.layer["type"] != "video" {
                     join["voiceIn"] = Value::Null;
                 }
-                tight_join(&mut join, &layers, &a.0, &b.0);
+                tight_join(&mut join, a.layer, b.layer);
                 join
             })
             .collect();
@@ -886,20 +860,13 @@ impl AgentSpeech {
         }
         // Listening: the mix around each join heard again (`listen: true`).
         let listened = (args["listen"] == true).then(|| {
-            let listened_pieces: Vec<crate::listen::Piece> = pieces
-                .iter()
-                .map(|x| crate::listen::Piece {
-                    path: &x.3,
-                    clip: x.2,
-                })
-                .collect();
             let duration = comp["dur"].as_f64().unwrap_or(f64::INFINITY);
             crate::listen::joins(
                 &published,
                 &self.profile,
                 &comp_id,
                 duration,
-                &listened_pieces,
+                &pieces,
                 &words,
                 &intent,
                 &mut joins,
@@ -1529,8 +1496,7 @@ fn same_word_join(
 /// A join the cut gate put at the lowest point between words said in one
 /// breath, faded either side: reported as a crossfaded tight join with its
 /// dip depth, and its edge in the run-together words is not a problem.
-fn tight_join(join: &mut Value, layers: &[Value], out: &str, into: &str) {
-    let layer = |id: &str| layers.iter().find(|l| l["id"] == id);
+fn tight_join(join: &mut Value, a: &Value, b: &Value) {
     let fade = |l: &Value, edge: &str| {
         let key = match (l["type"] == "audio", edge) {
             (true, "in") => "fadeIn",
@@ -1540,9 +1506,6 @@ fn tight_join(join: &mut Value, layers: &[Value], out: &str, into: &str) {
         };
         let v = &l["d"][key];
         v.as_f64().or_else(|| v["v"].as_f64()).filter(|f| *f > 0.)
-    };
-    let (Some(a), Some(b)) = (layer(out), layer(into)) else {
-        return;
     };
     let (Some(fade_out), Some(fade_in)) = (fade(a, "out"), fade(b, "in")) else {
         return;

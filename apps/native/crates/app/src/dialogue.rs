@@ -73,19 +73,32 @@ impl WordRanges {
         &self.reading.value
     }
 
-    /// Words that intersect an open interval. Equal endpoints select words
-    /// straddling a cut. Keep transcript order even for irregular timings.
-    pub fn overlapping(&self, start: f64, end: f64) -> Cow<'_, [Word]> {
+    fn candidates(&self, start: f64, end: f64) -> &[Word] {
         let words = &self.reading.words;
+        if !self.ordered {
+            return words;
+        }
         if start.is_nan() {
-            return Cow::Borrowed(&[]);
+            return &[];
         }
+        let first = words.partition_point(|w| w.end <= start || w.end.is_nan());
+        let rest = &words[first..];
+        &rest[..rest.partition_point(|w| w.start < end)]
+    }
+
+    /// Equal endpoints select words straddling a cut. Keep transcript order
+    /// even for nested or out-of-order words.
+    pub fn overlapping(&self, start: f64, end: f64) -> impl Iterator<Item = &Word> {
+        self.candidates(start, end).iter().filter(move |w| w.end > start && w.start < end)
+    }
+
+    /// The audio judge needs a contiguous slice.
+    pub fn excerpt(&self, start: f64, end: f64) -> Cow<'_, [Word]> {
         if self.ordered {
-            let first = words.partition_point(|w| w.end <= start || w.end.is_nan());
-            let rest = &words[first..];
-            return Cow::Borrowed(&rest[..rest.partition_point(|w| w.start < end)]);
+            Cow::Borrowed(self.candidates(start, end))
+        } else {
+            self.overlapping(start, end).cloned().collect()
         }
-        words.iter().filter(|w| w.end > start && w.start < end).cloned().collect()
     }
 }
 
@@ -353,12 +366,11 @@ pub fn reading(
     // like this speaker's own fillers. Its time is its hum's.
     let voice = loc::filler_voice(&words, &pcm, RATE);
     let mut heard_as = vec![];
-    for i in 0..words.len() {
-        if !p::spoken(&words[i]) {
+    for (i, w) in words.iter_mut().enumerate() {
+        if !p::spoken(w) {
             continue;
         }
-        if let Some((hum, like, confidence)) = loc::heard_as_word(&words[i], &pcm, RATE, voice.as_ref()) {
-            let w = &mut words[i];
+        if let Some((hum, like, confidence)) = loc::heard_as_word(w, &pcm, RATE, voice.as_ref()) {
             let was = [w.start, w.end];
             w.start = w.start.max(hum.start - 0.02);
             w.end = w.end.min(hum.end + 0.02);

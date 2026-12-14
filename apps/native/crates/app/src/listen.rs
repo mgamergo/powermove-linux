@@ -5,7 +5,7 @@
 //! there ([`pm_transcribe::listen`]). A clipped word, a doubled word, a cut
 //! breath or garbled words at a join are found by ear, not by the
 //! transcript's times alone.
-use crate::{dialogue::Linear, transcription};
+use crate::{intent::Pieces, transcription};
 use pm_kernel::Published;
 use pm_transcribe::{
     align::{self, LetterFit},
@@ -39,11 +39,6 @@ const HEARING: &str = "listen-7";
 /// before them (w233: "today" at 0.63 s was flagged at three different edges).
 pub const START_CONTEXT: f64 = 1.;
 
-/// A clip whose words can be expected: its media and timing.
-pub struct Piece<'a> {
-    pub path: &'a PathBuf,
-    pub clip: Linear,
-}
 /// A word the composition plays, composition seconds, with where it comes
 /// from.
 struct Played {
@@ -54,18 +49,18 @@ struct Played {
 /// Only the words the edit means to play: a word a recorded cut removes is
 /// never expected, wherever the cut's edge sits in it (w261).
 fn played(
-    pieces: &[Piece],
+    pieces: &Pieces,
     words: &HashMap<PathBuf, crate::dialogue::WordRanges>,
     intent: &crate::intent::Intent,
 ) -> Vec<Played> {
     let mut out: Vec<Played> = vec![];
-    for piece in pieces {
+    for piece in pieces.iter() {
         let Some(reading) = words.get(piece.path) else {
             continue;
         };
         let c = piece.clip;
         let (s0, s1) = (c.trim, c.source(c.from + c.dur));
-        for w in reading.overlapping(s0, s1).iter().filter(|w| p::spoken(w)) {
+        for w in reading.overlapping(s0, s1).filter(|w| p::spoken(w)) {
             if intent.removes(piece.path, w) {
                 continue;
             }
@@ -211,7 +206,7 @@ pub fn joins(
     profile: &Path,
     comp: &str,
     duration: f64,
-    pieces: &[Piece],
+    pieces: &Pieces,
     words: &HashMap<PathBuf, crate::dialogue::WordRanges>,
     intent: &crate::intent::Intent,
     joins: &mut [Value],
@@ -224,10 +219,10 @@ pub fn joins(
     // Every join of the composition (a piece of a media meeting another that
     // skips its source), whether or not it is listened to now.
     let mut cuts_at: Vec<f64> = vec![];
-    for p in pieces {
+    for p in pieces.iter() {
         let end = p.clip.from + p.clip.dur;
-        let skips = pieces.iter().any(|q| {
-            q.path == p.path && (q.clip.from - end).abs() < 1e-3 && (q.clip.trim - p.clip.source(end)).abs() > 1e-3
+        let skips = pieces.at_cut(end).iter().any(|q| {
+            q.path == p.path && (q.clip.trim - p.clip.source(end)).abs() > 1e-3
         });
         if skips {
             cuts_at.push(end);

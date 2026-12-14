@@ -52,6 +52,11 @@ fn number(v: &Value, fallback: f64) -> f64 {
 }
 /// The captionable clips among `ids` (audio or video with media).
 pub fn targets(comp: &Value, ids: &[String]) -> Vec<Target> {
+    targets_by_id(comp, ids.iter().map(String::as_str))
+}
+
+pub fn targets_by_id<'a>(comp: &Value, ids: impl IntoIterator<Item = &'a str>) -> Vec<Target> {
+    let ids: std::collections::HashSet<_> = ids.into_iter().collect();
     let aspect =
         comp["w"].as_f64().unwrap_or(16.) / comp["h"].as_f64().filter(|h| *h > 0.).unwrap_or(9.);
     comp["layers"]
@@ -60,7 +65,7 @@ pub fn targets(comp: &Value, ids: &[String]) -> Vec<Target> {
         .flatten()
         .enumerate()
         .filter(|(_, l)| {
-            ids.iter().any(|id| l["id"] == id.as_str())
+            l["id"].as_str().is_some_and(|id| ids.contains(id))
                 && matches!(l["type"].as_str(), Some("audio" | "video"))
                 && l["d"]["asset"].as_str().is_some_and(|a| !a.is_empty())
         })
