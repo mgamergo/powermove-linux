@@ -89,11 +89,7 @@ pub fn request(
     h.update(width.to_le_bytes());
     h.update(height.to_le_bytes());
     h.update(super::plan::calls_bytes(calls));
-    let key = h
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
+    let key = pm_model::hash::to_hex(&h.finalize());
     FallbackRequest {
         key,
         layer,
@@ -293,12 +289,7 @@ pub fn request_with_textures(
             h.update(&texture_digest(&t.rgba16f));
         }
     }
-    let key = h
-        .finalize()
-        .as_bytes()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
+    let key = h.finalize().to_hex().to_string();
     let mut passes = passes.iter().map(|calls| {
         calls
             .iter()
@@ -336,7 +327,7 @@ pub fn at_color_depth(request: &FallbackRequest, depth: u8) -> FallbackRequest {
     h.update(b"pm-render fallback color depth\0");
     h.update(request.key.as_bytes());
     h.update([depth]);
-    out.key = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    out.key = pm_model::hash::to_hex(&h.finalize());
     out
 }
 

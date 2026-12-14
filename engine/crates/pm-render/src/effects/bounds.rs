@@ -34,7 +34,6 @@
 
 use super::plan::{Binding, EffectStep};
 use pm_protocol::definitions::{DefinitionOrigin, DefinitionSnapshot};
-use sha2::Digest;
 
 /// How a reviewed source preserves zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,10 +163,7 @@ const REVIEWED_EXTENSIONS: &[(&str, &str, Kind)] = &[
 ];
 
 fn sha256_hex(text: &str) -> String {
-    sha2::Sha256::digest(text.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    pm_model::hash::sha256_hex(text.as_bytes())
 }
 
 /// The kind of a reviewed extension from the id and the SHA-256 hex digest

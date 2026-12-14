@@ -5,8 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use pm_export::render::MediaPaths;
-use pm_model::{Document, Value};
-use sha2::{Digest, Sha256};
+use pm_model::{Document, Value, hash::sha256_hex};
 
 /// Where captures live.
 pub fn corpus_root() -> Option<PathBuf> {
@@ -48,13 +47,6 @@ pub fn repo_root() -> Option<PathBuf> {
     here.join("engine/fixtures")
         .exists()
         .then(|| here.canonicalize().unwrap_or(here))
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
 }
 
 pub fn member<'a>(v: &'a Value, k: &str) -> Option<&'a Value> {

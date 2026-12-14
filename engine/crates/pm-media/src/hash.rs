@@ -6,16 +6,12 @@
 
 use crate::error::{MediaError, Result};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::Read;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime};
-
-const SAMPLE_BYTES: u64 = 64 * 1024;
 
 /// The renderer's import fingerprint (`legacy/core/media.ts`,
 /// `main/media-path-cache.ts`): SHA-256 over a header and three 64 KiB
@@ -23,23 +19,7 @@ const SAMPLE_BYTES: u64 = 64 * 1024;
 /// is only a hint for finding a file's full hash.
 pub fn sampled_fingerprint(path: &Path) -> Result<String> {
     let f = File::open(path)?;
-    let size = f.metadata()?.len();
-    let sample = SAMPLE_BYTES.min(size);
-    let mut offsets: Vec<u64> = Vec::with_capacity(3);
-    for o in [0, (size - sample) / 2, size - sample] {
-        if !offsets.contains(&o) {
-            offsets.push(o);
-        }
-    }
-    let mut h = Sha256::new();
-    h.update(format!("powermove-media-v2\n{size}\n").as_bytes());
-    let mut buf = vec![0u8; sample as usize];
-    for o in offsets {
-        f.read_exact_at(&mut buf, o)?;
-        h.update(&buf);
-    }
-    let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    Ok(format!("v2:{size}:{hex}"))
+    Ok(pm_hash::sampled_fingerprint(&f, 0, f.metadata()?.len())?)
 }
 
 /// A file's full content hash.
@@ -52,12 +32,12 @@ pub struct ContentHash {
 }
 
 fn hex32<S: serde::Serializer>(b: &[u8; 32], s: S) -> std::result::Result<S::Ok, S::Error> {
-    s.serialize_str(&b.iter().map(|x| format!("{x:02x}")).collect::<String>())
+    s.serialize_str(&pm_hash::hex(b))
 }
 
 impl ContentHash {
     pub fn hex(&self) -> String {
-        self.blake3.iter().map(|x| format!("{x:02x}")).collect()
+        pm_hash::hex(&self.blake3)
     }
 }
 
@@ -347,6 +327,7 @@ impl Drop for BackgroundHasher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
 
     fn tmp(dir: &tempfile::TempDir, name: &str, bytes: &[u8]) -> PathBuf {
         let p = dir.path().join(name);
@@ -380,6 +361,23 @@ mod tests {
             sampled_fingerprint(&p).unwrap(),
             format!("v2:300000:{want}")
         );
+    }
+
+    #[test]
+    fn embedded_sample_deduplicates_offsets_and_stays_in_range() {
+        let bytes: Vec<u8> = (0..65_540u32).map(|i| (i % 251) as u8).collect();
+        let mut file = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut file, &bytes).unwrap();
+        let mut expected = Sha256::new();
+        expected.update(b"powermove-media-v2\n65537\n");
+        expected.update(&bytes[2..65_538]);
+        expected.update(&bytes[3..65_539]);
+        assert_eq!(
+            pm_hash::sampled_fingerprint(&file, 2, 65_537).unwrap(),
+            format!("v2:65537:{:x}", expected.finalize())
+        );
+        assert!(pm_hash::sampled_fingerprint(&file, 4, 65_537).is_err());
+        assert!(pm_hash::sampled_fingerprint(&file, u64::MAX, 2).is_err());
     }
 
     #[test]

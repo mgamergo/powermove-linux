@@ -10,6 +10,7 @@ publish = false
 # (docs/gpui/engine-boundary.md, section 2).
 
 [dependencies]
+pm-hash = { path = "../../../../engine/crates/pm-hash" }
 pm-paths = { path = "../../../../engine/crates/pm-paths" }
 pm-perf = { path = "../../../../engine/crates/pm-perf" }
 pm-captions = { path = "../../../../engine/crates/pm-captions" }

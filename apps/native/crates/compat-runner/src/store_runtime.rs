@@ -259,7 +259,7 @@ impl EngineProxy for StoreRuntimeHost {
                 .map_err(|_| Error::Host("Store entropy unavailable".into()))?;
             bytes[6] = (bytes[6] & 15) | 64;
             bytes[8] = (bytes[8] & 63) | 128;
-            let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+            let hex = pm_model::hash::to_hex(&bytes);
             return Ok(json!(format!(
                 "{}-{}-{}-{}-{}",
                 &hex[..8],

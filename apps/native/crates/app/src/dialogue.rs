@@ -97,7 +97,7 @@ fn identity(path: &Path) -> Option<String> {
 }
 fn disk(profile: &Path, id: &str) -> PathBuf {
     let hash = Sha256::digest(id.as_bytes());
-    let name: String = hash[..10].iter().map(|b| format!("{b:02x}")).collect();
+    let name = pm_model::hash::to_hex(&hash[..10]);
     profile
         .join("cache")
         .join("dialogue")

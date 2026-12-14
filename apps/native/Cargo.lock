@@ -7011,6 +7011,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pm-hash"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+]
+
+[[package]]
 name = "pm-import-fbx"
 version = "0.1.0"
 dependencies = [
@@ -7031,6 +7038,7 @@ dependencies = [
  "pm-eval",
  "pm-expr",
  "pm-fx-defs",
+ "pm-hash",
  "pm-model",
  "pm-paths",
  "pm-perf",
@@ -7111,6 +7119,7 @@ dependencies = [
  "md-5",
  "moxcms",
  "pm-color",
+ "pm-hash",
  "pm-perf",
  "pm-protocol",
  "pm-time",
@@ -7134,6 +7143,7 @@ dependencies = [
 name = "pm-model"
 version = "0.1.0"
 dependencies = [
+ "pm-hash",
  "pm-time",
  "ryu-js",
  "serde_json",
@@ -7267,6 +7277,7 @@ dependencies = [
  "hex",
  "libc",
  "pbkdf2",
+ "pm-hash",
  "serde",
  "serde_json",
  "sha1",

@@ -4,6 +4,7 @@
 //! `canonicalHash(canonicalProject(PM.proj))` from
 //! `apps/desktop/src/shared/canonical-json.ts`.
 
+pub use pm_hash::{hex as to_hex, sha256, sha256_hex};
 use sha2::{Digest, Sha256};
 
 use crate::json::write::{
@@ -86,29 +87,9 @@ pub fn canonical_hash<T: JsonTree>(value: &T) -> String {
     to_hex(&canonical_digest(value))
 }
 
-/// SHA-256 of raw bytes.
-pub fn sha256(bytes: &[u8]) -> [u8; 32] {
-    Sha256::digest(bytes).into()
-}
-
-/// SHA-256 of raw bytes as lowercase hex (PMV4 checksums).
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    to_hex(&Sha256::digest(bytes).into())
-}
-
 /// 32 bytes as 64 lowercase hex digits.
 pub fn hex(digest: &[u8; 32]) -> String {
     to_hex(digest)
-}
-
-fn to_hex(digest: &[u8; 32]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for &b in digest {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0xf) as usize] as char);
-    }
-    out
 }
 
 #[cfg(test)]

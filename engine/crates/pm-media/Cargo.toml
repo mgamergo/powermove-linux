@@ -9,6 +9,7 @@ publish.workspace = true
 links = "pm_media_native"
 
 [dependencies]
+pm-hash = { path = "../pm-hash" }
 pm-perf = { path = "../pm-perf" }
 pm-time = { path = "../pm-time" }
 pm-protocol = { path = "../pm-protocol" }
@@ -17,7 +18,6 @@ pm-color = { path = "../pm-color" }
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2 = { workspace = true, features = ["std"] }
 blake3 = "1.8"
 md-5 = "0.10"
 libc = "0.2"
@@ -35,6 +35,7 @@ moxcms = { version = "0.8", default-features = false, features = ["extended_rang
 tiff = "0.11"
 
 [dev-dependencies]
+sha2.workspace = true
 pm-paths = { path = "../pm-paths" }
 tempfile = "3.27"
 

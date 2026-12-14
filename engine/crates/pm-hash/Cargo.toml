@@ -1,0 +1,11 @@
+[package]
+name = "pm-hash"
+description = "Shared digest encoding and media import fingerprints"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+sha2.workspace = true

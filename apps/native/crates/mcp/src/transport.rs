@@ -1045,7 +1045,7 @@ pub fn serve_stdio<T: ToolConnection>(
 fn random_hex() -> Result<String> {
     let mut bytes = [0u8; 32];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    Ok(pm_model::hash::to_hex(&bytes))
 }
 fn constant_eq(a: &str, b: &str) -> bool {
     if a.len() != b.len() {

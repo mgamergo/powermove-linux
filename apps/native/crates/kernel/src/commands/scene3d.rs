@@ -1482,13 +1482,7 @@ fn normalize_key_ids(layer: &mut Value) {
                     let next = loop {
                         let hash =
                             Sha256::digest(format!("{id}\0{channel}\0{i}\0{suffix}").as_bytes());
-                        let k = format!(
-                            "k{}",
-                            hash[..12]
-                                .iter()
-                                .map(|b| format!("{b:02x}"))
-                                .collect::<String>()
-                        );
+                        let k = format!("k{}", pm_model::hash::to_hex(&hash[..12]));
                         if seen.insert(k.clone()) {
                             break k;
                         }

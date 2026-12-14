@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use pm_export::render::{Unrestricted, render_frame};
+use pm_model::hash::sha256_hex;
 use pm_protocol::color::Precision;
 use pm_protocol::common::{Size, Ticks};
 use pm_protocol::definitions::DefinitionSetSnapshot;
@@ -37,7 +38,6 @@ use pm_render::{
     unsupported_with_fonts,
 };
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 
 use crate::compare::{Diff, float_max_cv, interior, masked_max, opaque8, rgba8};
 use crate::corpus::{self, Project};
@@ -492,10 +492,7 @@ fn capture_definitions(document: &pm_model::Document) -> DefinitionSetSnapshot {
 /// The real project's media, unpacked from the file the capture opened.
 fn real_media(pmv: &Path, record_sha: Option<String>) -> Result<crate::render::Loaded, String> {
     let bytes = std::fs::read(pmv).map_err(|e| format!("{}: {e}", pmv.display()))?;
-    let sha: String = Sha256::digest(&bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let sha = sha256_hex(&bytes);
     if let Some(expected) = record_sha
         && expected != sha
     {
