@@ -835,7 +835,7 @@ async fn observe_polled(
     runtime: &pm_builtins::Builtins,
     run: Value,
 ) {
-    if let Ok(mut ticket) = runtime.observe_export(run) {
+    if let Ok(ticket) = runtime.observe_export(run) {
         loop {
             if ticket.try_take().is_some() {
                 break;
@@ -1370,7 +1370,8 @@ async fn execute_inner(
     let mut pace = Pace::default();
     let mut shown = Preview::default();
     let mut cancellation_sent = false;
-    let mut queue_foreground: Option<bool> = None;
+    #[cfg(target_os = "macos")]
+    let mut queue_foreground = None;
     loop {
         #[cfg(target_os = "macos")]
         if frozen.queue.is_some() {

@@ -272,7 +272,7 @@ fn e07_application_reset_at_playhead_keeps_animation_and_is_one_undo_step() {
         kernel.call("synthetic", request).wait().unwrap().unwrap();
     }
     let before = effect(&kernel);
-    let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     panels.update_facts(json!({"time":1.,"playing":false,"stage":[160.,90.]}));
     finish(panels.mount("layer-effects").unwrap());
     let projection = panels
@@ -371,7 +371,7 @@ fn e07_application_saved_ramp_v1_keeps_legacy_controls_and_reset_defaults() {
         let (actor, _) = setup_with_saved_effect(Some(saved.clone()));
         let kernel = actor.handle();
         let before = effect(&kernel);
-        let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
+        let panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
         finish(panels.mount("layer-effects").unwrap());
         let projection = panels
             .broker
@@ -761,7 +761,7 @@ fn a_missing_effect_names_its_parameters_in_words_and_shows_their_values_at_rest
         "p":{"backgroundColor":{"v":"#112233","kf":[]},"dotGrid":{"v":4,"kf":[]},"amount":{"v":0.5,"kf":[{"t":0,"v":0},{"t":1,"v":1}]}}});
     let (actor, _) = setup_with_saved_effect(Some(saved));
     let kernel = actor.handle();
-    let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     finish(panels.mount("layer-effects").unwrap());
     let projection = panels
         .broker
@@ -829,11 +829,11 @@ fn effect_controls_and_the_inspector_service_share_one_app_clipboard() {
             .unwrap();
     };
     let clipboard = crate::EffectClipboard::default();
-    let mut first = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
+    let first = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     first.share_effect_clipboard(clipboard.clone());
     first.update_facts(json!({"time":0.,"playing":false,"stage":[160.,90.]}));
     finish(first.mount("layer-effects").unwrap());
-    let mut second = Builtins::new(kernel.clone(), "other", || {}).unwrap();
+    let second = Builtins::new(kernel.clone(), "other", || {}).unwrap();
     second.share_effect_clipboard(clipboard.clone());
     finish(second.mount("inspector").unwrap());
     let desk = second.effect_desk();
@@ -923,7 +923,7 @@ fn effect_controls_folds_a_grades_wheels_and_curve_points_into_summary_rows() {
             .unwrap();
         kernel.call("synthetic", request).wait().unwrap().unwrap();
     }
-    let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     finish(panels.mount("layer-effects").unwrap());
     let projection = panels
         .broker
@@ -1101,7 +1101,7 @@ fn effect_controls_lays_out_points_the_gradient_bar_and_more_as_v1() {
         )
         .unwrap();
     kernel.call("synthetic", request).wait().unwrap().unwrap();
-    let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     finish(panels.mount("layer-effects").unwrap());
     let projection = |panels: &Builtins| {
         panels

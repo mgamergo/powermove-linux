@@ -323,6 +323,7 @@ mod tests {
 #[cfg(test)]
 mod shaped_tests {
     use super::*;
+    #[cfg(target_os = "macos")]
     use std::sync::Arc;
     struct Prose {
         selection: Rc<RefCell<Selection>>,

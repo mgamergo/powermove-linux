@@ -11,8 +11,7 @@ use pm_captions::{
     CaptionWord,
     generate::{
         ClipTiming, SegmentOptions, capitalize_sentence_starts, map_words_to_composition,
-        replace_words, segment_words,
-        segment_words_at_joins, within,
+        replace_words, segment_words_at_joins, within,
     },
 };
 use pm_kernel::Published;
@@ -966,7 +965,11 @@ mod tests {
         let comp = json!({"w":1080,"h":1920,"layers":[
             {"id":"a","type":"video","name":"Talk","from":0,"dur":10,"d":{"asset":"m1"}}]});
         let found = targets(&comp, &["a".into()]);
-        let cues = segment_words(&words, segment_options(found[0].aspect), &mut || "c".into());
+        let cues = pm_captions::generate::segment_words(
+            &words,
+            segment_options(found[0].aspect),
+            &mut || "c".into(),
+        );
         assert!(cues.len() >= 3, "{cues:?}");
         for cue in &cues {
             assert!(

@@ -1090,7 +1090,6 @@ mod tests {
 pub mod linux_adapter {
     use super::*;
     use crate::{linux_audio, linux_viewer};
-    use anyhow::Context as _;
     use pm_protocol::clock::SeekMode;
     use pm_render::text::host::RenderFonts;
     use std::sync::{

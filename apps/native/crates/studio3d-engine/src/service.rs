@@ -88,6 +88,7 @@ pub struct RenderedScene {
 struct PreparedScene {
     quality: Option<crate::extract::FinalQuality>,
     denoise: Denoise,
+    #[cfg(all(feature = "metalfx", target_os = "macos"))]
     live_guided: bool,
     orthographic: bool,
     reset: bool,
@@ -349,6 +350,7 @@ impl StudioService {
         // stratified samples: half-size single rays leave metallic bevels speckled.
         // Our linear temporal/edge-aware filter preserves its exposure. Use
         // that existing GPU path for these scenes; product sets keep MetalFX.
+        #[cfg(all(feature = "metalfx", target_os = "macos"))]
         let live_guided = input.view.orthographic_span.is_some()
             || extracted
                 .prepared
@@ -538,6 +540,7 @@ impl StudioService {
         Ok(PreparedScene {
             quality,
             denoise,
+            #[cfg(all(feature = "metalfx", target_os = "macos"))]
             live_guided,
             reset,
             width,
@@ -591,6 +594,7 @@ impl StudioService {
         let PreparedScene {
             quality,
             denoise,
+            #[cfg(all(feature = "metalfx", target_os = "macos"))]
             live_guided,
             orthographic,
             reset,
@@ -700,12 +704,17 @@ impl StudioService {
         if !metalfx {
             r.prepare_frame(passes, None)?;
         }
-        let mut layers = Vec::new();
-        for (index, (layer, mask, include_void)) in outputs.iter().enumerate() {
+        let mut layers = Vec::with_capacity(outputs.len());
+        for (layer, mask, include_void) in &outputs {
             #[cfg(all(feature = "metalfx", target_os = "macos"))]
             if metalfx {
                 r.set_output_mask(Some(*mask), *include_void);
-                match r.finish_metalfx_texture(request.width, request.height, index > 0, flip_y) {
+                match r.finish_metalfx_texture(
+                    request.width,
+                    request.height,
+                    !layers.is_empty(),
+                    flip_y,
+                ) {
                     Ok((source, _)) => {
                         let texture = r.device().create_texture(&wgpu::TextureDescriptor {
                             label: Some("Studio native MetalFX layer"),

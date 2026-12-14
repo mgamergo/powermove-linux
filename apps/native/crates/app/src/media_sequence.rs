@@ -1,8 +1,6 @@
 //! File ▸ Import Image Sequence… and numbered stills picked or dropped as
 //! media: today's `chooseSequence` sheet, then an import that reads the
 //! frames into one clip on the import worker (`pm_builtins::media_import`).
-#[cfg(target_os = "linux")]
-use crate::platform::PlatformIo;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::seams::file_drop::FileDrops;
 #[cfg(target_os = "linux")]

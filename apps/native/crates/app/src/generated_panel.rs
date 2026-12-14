@@ -1024,17 +1024,17 @@ impl Controller {
             _ if control["type"] == "color" => "A colour as #RRGGBB.".into(),
             _ => String::new(),
         };
-        use crate::alert::{Alert, Button};
-        let alert = Alert::new(
-            label.clone(),
-            range.clone(),
-            vec![
-                Button::new("Set", true).default(),
-                Button::new("Cancel", false).cancel(),
-            ],
-        );
         #[cfg(target_os = "macos")]
         {
+            use crate::alert::{Alert, Button};
+            let alert = Alert::new(
+                label.clone(),
+                range,
+                vec![
+                    Button::new("Set", true).default(),
+                    Button::new("Cancel", false).cancel(),
+                ],
+            );
             let mtm = objc2::MainThreadMarker::new().expect("main thread");
             let field = objc2_app_kit::NSTextField::textFieldWithString(
                 &objc2_foundation::NSString::from_str(&current),
@@ -2155,7 +2155,9 @@ pub(crate) fn agent_slot(
     let build = v.agent_panel_builds.get(id)?.clone();
     let mut content = None;
     let mut native_tree = false;
-    let mut web_capture: Option<(pm_shell::layout::Rect, std::sync::Arc<RenderImage>)> = None;
+    let web_capture: Option<(pm_shell::layout::Rect, std::sync::Arc<RenderImage>)> = None;
+    #[cfg(target_os = "macos")]
+    let mut web_capture = web_capture;
     if let Some(target) = &build.target {
         content = v.extension_panel(target, rect, cx);
         if content.is_none() {

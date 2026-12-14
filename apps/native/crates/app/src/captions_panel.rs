@@ -448,7 +448,9 @@ impl Controller {
         then: impl FnOnce(&mut Controller, &mut Context<Controller>) + 'static,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = &self.session else { return };
+        let Some(_session) = &self.session else {
+            return;
+        };
         let revision = self.published.as_ref().map(|p| p.revision());
         let call = Call::Transact {
             label: Some(label.into()),
@@ -462,7 +464,7 @@ impl Controller {
         }
         #[cfg(target_os = "macos")]
         {
-            let pending = self.kernel.call(&session.project, request);
+            let pending = self.kernel.call(&_session.project, request);
             let label = label.to_owned();
             cx.spawn(async move |this, cx| {
                 let result = pending.await;

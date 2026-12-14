@@ -243,7 +243,7 @@ fn vector_panels_show_selected_morph_controls_before_paint() {
         .wait()
         .unwrap()
         .unwrap();
-    let mut inspector = Inspector::new(kernel.published("synthetic").unwrap(), Default::default());
+    let inspector = Inspector::new(kernel.published("synthetic").unwrap(), Default::default());
     let layer = data::wire(&inspector.layer("a").unwrap());
     let key = layer["d"]["paths"][0]["p"]["path"]["kf"][0]["i"]
         .as_str()

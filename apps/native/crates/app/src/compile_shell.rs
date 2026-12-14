@@ -1322,7 +1322,7 @@ mod tests {
             .sheet(&window, cx)
         });
         assert!(rx.try_recv().is_err());
-        let owner_id = cx.update(|cx| fixture.entity.entity_id().as_u64());
+        let owner_id = fixture.entity.entity_id().as_u64();
         fixture.entity.update(cx, |controller, cx| {
             let owner = crate::seams::window::WindowRef::new(owner_id);
             assert!(
@@ -1409,7 +1409,7 @@ mod tests {
         }
         assert!(asked, "the recovery question did not reach the controller");
 
-        let owner_id = cx.update(|cx| fixture.entity.entity_id().as_u64());
+        let owner_id = fixture.entity.entity_id().as_u64();
         fixture.entity.update(cx, |controller, cx| {
             let owner = crate::seams::window::WindowRef::new(owner_id);
             assert!(
@@ -2517,7 +2517,7 @@ mod tests {
     #[gpui::test]
     fn the_entry_registry_finds_controller_windows(cx: &mut TestAppContext) {
         let fixture = real_controller_fixture(cx);
-        let window_id = cx.update(|cx| fixture.window.window_id().as_u64());
+        let window_id = fixture.window.window_id().as_u64();
         let found = cx.update(|cx| crate::entry::editor(window_id, cx));
         assert!(found.is_some_and(|found| found == fixture.entity));
         let editors = cx.update(|cx| crate::entry::editors(cx));
@@ -2540,7 +2540,7 @@ mod tests {
             .update(cx, |_, window, _| window.activate())
             .unwrap();
         cx.run_until_parked();
-        let asking_id = cx.update(|cx| asking.entity.entity_id());
+        let asking_id = asking.entity.entity_id();
         cx.update(|cx| crate::session::tell_front_waiting(asking_id, "Paper", cx));
         cx.run_until_parked();
         let front_message = cx.update(|cx| front.entity.read(cx).message.clone());
@@ -2584,8 +2584,8 @@ mod tests {
     fn closing_one_controller_removes_its_own_window_only(cx: &mut TestAppContext) {
         let first = open_transport_fixture(cx, "compile-shell-close-first");
         let second = open_transport_fixture(cx, "compile-shell-close-second");
-        let first_id = cx.update(|cx| first.window.window_id().as_u64());
-        let second_id = cx.update(|cx| second.window.window_id().as_u64());
+        let first_id = first.window.window_id().as_u64();
+        let second_id = second.window.window_id().as_u64();
         first.entity.update(cx, |controller, cx| {
             controller.request_close(crate::lifecycle::Intent::Window, cx);
         });

@@ -1569,20 +1569,17 @@ impl MenuWatch {
 /// covers the panel, no protected, disabled or link target, and typing or
 /// keys need an editable field.
 fn check_points(
-    c: &Entity<Controller>,
+    _c: &Entity<Controller>,
     view: Option<&Entity<crate::v4_view::SurfaceView>>,
     args: &Value,
     points: &[Point<Pixels>],
     cx: &App,
 ) -> Result<()> {
-    let covered = || {
-        Error::invalid(
-            "The panel is covered by a sheet or menu. Close it, capture the panel again, then retry.",
-        )
-    };
     #[cfg(target_os = "macos")]
-    if c.read(cx).host.borrow().window.attachedSheet().is_some() {
-        return Err(covered());
+    if _c.read(cx).host.borrow().window.attachedSheet().is_some() {
+        return Err(Error::invalid(
+            "The panel is covered by a sheet or menu. Close it, capture the panel again, then retry.",
+        ));
     }
     // Typing needs a field; a key press goes where a person's would (the
     // panel's keys, then the window's keymap).
@@ -1662,14 +1659,14 @@ fn stamp(c: &Entity<Controller>, editor: &Entity<Editor>, panel: &str, cx: &App)
     Stamp { view, rect }
 }
 fn visible_rect(
-    c: &Entity<Controller>,
+    _c: &Entity<Controller>,
     editor: &Entity<Editor>,
     panel: &str,
     cx: &App,
 ) -> Result<layout::Rect> {
     #[cfg(target_os = "macos")]
     if panel == AGENT {
-        return popover_rect(c, cx)
+        return popover_rect(_c, cx)
             .ok_or_else(|| Error::invalid("Open the Agent popover with open_panel first."));
     }
     if !registered(editor, panel, cx) {
@@ -5797,11 +5794,10 @@ fn dispatch_panels_control(
 ) -> Result<Value> {
     match op {
         "panels.slots" => {
-            let ctrl = c.read(cx);
             #[cfg(target_os = "linux")]
             let active: Vec<Value> = vec![];
             #[cfg(target_os = "macos")]
-            let active = ctrl.active_slots();
+            let active = c.read(cx).active_slots();
             let mut out: Vec<Value> = pm_builtins::BUILTIN_SLOTS
                 .iter()
                 .map(|&slot| {

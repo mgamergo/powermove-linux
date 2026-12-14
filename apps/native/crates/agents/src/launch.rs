@@ -648,7 +648,7 @@ fn claude(
     }
     let workspace = request.workspace.clone();
     let run = request.run.clone();
-    let options = claude_options(env, request, token, user_mcp);
+    let options = claude_options(env, request, user_mcp);
     let spec = ProcessSpec {
         executable,
         args: vec![],
@@ -661,7 +661,6 @@ fn claude(
 fn claude_options(
     env: &Environment,
     request: Request,
-    token: &str,
     user_mcp: &crate::user_mcp::Loaded,
 ) -> claude_launch::Options {
     let (command, args) = env.mcp();
@@ -703,8 +702,7 @@ pub fn system_prompts(
     request: &Request,
 ) -> Result<Vec<(&'static str, String)>, String> {
     let authority = Authority::new(request.access, request.approval, request.computer_consent)?;
-    let argv =
-        claude_options(env, request.clone(), "synthetic", &Default::default()).argv(&authority)?;
+    let argv = claude_options(env, request.clone(), &Default::default()).argv(&authority)?;
     let claude = argv
         .iter()
         .position(|a| a == "--system-prompt")

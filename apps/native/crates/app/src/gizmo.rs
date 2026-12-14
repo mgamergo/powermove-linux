@@ -26,6 +26,7 @@ mod effect_handles;
 mod marquee;
 #[path = "pen_tool.rs"]
 pub mod pen;
+#[cfg(target_os = "macos")]
 pub(crate) use pen::PointKey;
 
 #[path = "fly.rs"]

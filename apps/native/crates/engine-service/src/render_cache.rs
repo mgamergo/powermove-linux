@@ -2219,7 +2219,7 @@ fn fill_request(
 ) -> anyhow::Result<crate::jobs::ExportRequest> {
     use pm_protocol::{
         color::{OutputColor, Precision},
-        common::{FrameRate, SessionId, TickRange},
+        common::{SessionId, TickRange},
         priority::{AlphaOutput, ExportFormat, ExportSettings, JobSpec, QualityTier},
     };
     let first = fill.frames.iter().map(|f| f.ticks).min().unwrap_or(0);

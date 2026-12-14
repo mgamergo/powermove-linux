@@ -1441,7 +1441,7 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
+        let panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
         finish(panels.mount("inspector").unwrap());
         let publish = |selection, visible: &str| {
             kernel

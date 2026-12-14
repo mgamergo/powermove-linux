@@ -1,9 +1,9 @@
 use crate::v4_view::{Natives, SurfaceView};
-use gpui::{AppContext, Bounds, Entity, Pixels, TestAppContext, VisualTestContext, px, size};
-use pm_surface::{Commit, Op, Surface};
-use serde_json::{Value, json};
+use gpui::{Bounds, Entity, Pixels, TestAppContext, VisualTestContext, px, size};
 use pm_builtins::{Builtins, Publication};
 use pm_kernel::{KernelActor, KernelConfig, KernelHandle, OpenSource};
+use pm_surface::{Commit, Op, Surface};
+use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration, time::Instant};
 
 pub(crate) const PROJECT: &str = "host";
@@ -81,7 +81,7 @@ pub(crate) fn rig_source(panel: &str, source: OpenSource) -> Rig {
 }
 pub(crate) fn rig_opened(panel: &str, actor: KernelActor) -> Rig {
     let kernel = actor.handle();
-    let mut runtime = Builtins::new(kernel.clone(), PROJECT, || {}).unwrap();
+    let runtime = Builtins::new(kernel.clone(), PROJECT, || {}).unwrap();
     let ticket = runtime.mount(panel).unwrap();
     // A mount waits its turn in the process's shared heap account while
     // other tests' isolates hold it (the whole suite runs in parallel), then

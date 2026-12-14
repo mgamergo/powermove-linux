@@ -74,7 +74,7 @@ impl Agent {
         environment: Environment,
         opened: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     ) -> Self {
-        let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+        let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
         panels.set_agent_environment(
             environment,
             std::sync::Arc::new(move |url| {
@@ -136,7 +136,7 @@ impl Agent {
             environment,
             std::sync::Arc::new(|_| Ok(pm_agents::account::BrowserLaunch::finished())),
         );
-        let mut panels = panels;
+        let panels = panels;
         // Text-only peers never edit a project. Supply the new host seam as
         // a fake too; completion-specific tests replace it with their checks.
         panels.set_agent_completion(std::sync::Arc::new(|_, _, _, _| {

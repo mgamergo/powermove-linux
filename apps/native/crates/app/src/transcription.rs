@@ -791,7 +791,7 @@ const NO_AUDIO: &str = "This file has no audio to transcribe.";
 pub fn transcribe(
     request: Request,
     cancel: Arc<AtomicBool>,
-    mut progress: impl FnMut(f64) + Send + 'static,
+    progress: impl FnMut(f64) + Send + 'static,
 ) -> Result<Transcript, Failure> {
     if !request.path.is_absolute() {
         return Err(Failure::Failed(

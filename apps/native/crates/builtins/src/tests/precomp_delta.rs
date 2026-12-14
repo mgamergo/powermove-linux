@@ -68,7 +68,7 @@ fn e12_application_continuous_raster_switch_reaches_saved_layer_and_sharp_export
     let kernel = actor.handle();
     let mut renderer = pm_render::Renderer::headless().unwrap();
     let original = render(&kernel, &mut renderer, 0.);
-    let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     finish(panels.mount("inspector").unwrap());
     let publication = panels.take_publications().pop().unwrap();
     let toggle = publication

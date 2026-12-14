@@ -218,7 +218,7 @@ impl Controller {
         // the project runtime, this controller drains from its own foreground
         // timer and initial mount tickets are polled on a background executor.
         let carry = self.builtins.agent_carry.take();
-        let mut runtime = match Builtins::application(self.kernel.clone(), || {}, carry) {
+        let runtime = match Builtins::application(self.kernel.clone(), || {}, carry) {
             Ok(runtime) => runtime,
             Err(error) => {
                 self.message = format!("Could not start panels: {error}");

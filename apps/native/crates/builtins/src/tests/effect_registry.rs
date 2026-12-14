@@ -225,7 +225,7 @@ fn effects_panel_lists_seeded_builtins_in_registration_order() {
         pm_fx_defs::catalog::main_effects().effects.len()
     );
     assert_eq!(seeded[0].id, "blur");
-    let mut panels = Builtins::new(kernel, "synthetic", || {}).unwrap();
+    let panels = Builtins::new(kernel, "synthetic", || {}).unwrap();
     finish(panels.mount("fxbrowser").unwrap());
     let publication = panels.take_publications().pop().unwrap();
     let shown = texts(&publication.surface);
@@ -248,7 +248,7 @@ fn effects_panel_lists_seeded_builtins_in_registration_order() {
 fn transitions_panel_add_button_preserves_the_v1_edge_model() {
     let actor = setup(json!([]));
     let kernel = actor.handle();
-    let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     finish(panels.mount("fxbrowser").unwrap());
     for label in ["Crossfade, transition, Transitions", "Add Crossfade"] {
         let p = panels.take_publications().pop().unwrap();
@@ -327,7 +327,7 @@ fn add_effect_uses_the_seeded_definition_and_renders_with_undo() {
     let mut renderer = pm_render::Renderer::headless().unwrap();
     let plain = pixel(&kernel, &mut renderer);
     assert_eq!(plain, [1., 0., 0., 1.]);
-    let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     finish(panels.mount("inspector").unwrap());
     let publication = panels.take_publications().pop().unwrap();
     let button = publication
@@ -401,7 +401,7 @@ fn saved_effect_resolves_in_effect_controls_and_renders() {
         "p":{"channel":{"v":0,"kf":[]},"blendWithOriginal":{"v":0,"kf":[]}}}]),
     );
     let kernel = actor.handle();
-    let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     finish(panels.mount("layer-effects").unwrap());
     let publication = panels.take_publications().pop().unwrap();
     let shown = texts(&publication.surface);
@@ -419,7 +419,7 @@ fn saved_effect_resolves_in_effect_controls_and_renders() {
 fn effects_panel_add_button_applies_to_the_selected_layer() {
     let actor = setup(json!([]));
     let kernel = actor.handle();
-    let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     finish(panels.mount("fxbrowser").unwrap());
     let row = |panels: &Builtins, text: &str| {
         let publication = panels.take_publications().pop().unwrap();
@@ -727,7 +727,7 @@ fn unavailable_extension_keeps_channels_and_draws_the_layer() {
         "p":{"amount":{"v":0.75,"kf":[{"t":1,"v":0.25,"i":"key"}]}}}]);
     let actor = setup(saved.clone());
     let kernel = actor.handle();
-    let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     finish(panels.mount("layer-effects").unwrap());
     let shown = texts(&panels.take_publications().pop().unwrap().surface);
     assert!(

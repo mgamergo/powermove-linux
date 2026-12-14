@@ -4,7 +4,7 @@ use super::*;
 #[test]
 fn native_timeline_gestures_run_in_bundled_worker_and_dispose_cancels_preview() {
     let actor = actor();
-    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     finish(panels.mount("timeline").unwrap());
     finish(
         panels
@@ -38,7 +38,7 @@ fn native_timeline_gestures_run_in_bundled_worker_and_dispose_cancels_preview() 
 #[test]
 fn timeline_action_ack_waits_for_native_effect_reply_and_propagates_failure() {
     let actor = actor();
-    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     finish(panels.mount("timeline").unwrap());
     let ticket = panels.timeline_action(json!({"type":"play"})).unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -73,7 +73,7 @@ fn timeline_action_ack_waits_for_native_effect_reply_and_propagates_failure() {
 #[test]
 fn joined_position_projection_and_selection_keep_all_subframe_key_identities() {
     let actor = actor();
-    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     finish(panels.mount("timeline").unwrap());
     finish(
         panels
@@ -128,7 +128,7 @@ fn joined_position_projection_and_selection_keep_all_subframe_key_identities() {
 /// its own commands (Import… was refused as an unavailable effect).
 fn timeline_empty_state_buttons_run_the_apps_commands() {
     let actor = actor();
-    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     finish(panels.mount("timeline").unwrap());
     for (action, name) in [
         (json!({"type":"import"}), "import"),
@@ -165,7 +165,7 @@ fn library_action(panels: &Builtins, actor: &KernelActor, mut input: Value) -> T
 #[test]
 fn easing_service_edits_publish_with_exact_before_images_in_kernel_settings() {
     let actor = actor();
-    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     finish(panels.mount("timeline").unwrap());
     let source = library_source();
     finish(library_action(
@@ -225,7 +225,7 @@ fn easing_service_edits_publish_with_exact_before_images_in_kernel_settings() {
 #[test]
 fn stale_and_malformed_easing_libraries_refuse_without_replacing_source_or_archive() {
     let actor = actor();
-    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     finish(panels.mount("timeline").unwrap());
     finish(library_action(
         &panels,
@@ -272,7 +272,7 @@ fn stale_and_malformed_easing_libraries_refuse_without_replacing_source_or_archi
 #[test]
 fn easing_library_actions_share_service_validation_and_never_drop_prior_versions() {
     let actor = actor();
-    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     finish(panels.mount("timeline").unwrap());
     finish(library_action(
         &panels,
@@ -323,7 +323,7 @@ fn easing_library_actions_share_service_validation_and_never_drop_prior_versions
 #[test]
 fn layer_numbers_follow_the_workspace_chrome() {
     let actor = actor();
-    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     finish(panels.mount("timeline").unwrap());
     // The app republishes its panels on each kernel publication.
     let republish = |panels: &Builtins| {
@@ -371,7 +371,7 @@ fn layer_numbers_follow_the_workspace_chrome() {
 fn the_graph_intent_sets_the_panels_view_as_asked() {
     use pm_panel_timeline::GraphDisplay::{Combined, DopeSheet, Graph};
     let actor = actor();
-    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     finish(panels.mount("timeline").unwrap());
     let view = |panels: &Builtins| {
         let entry = panels.broker.entry("timeline").unwrap();
@@ -400,7 +400,7 @@ fn the_graph_intent_sets_the_panels_view_as_asked() {
 #[test]
 fn timeline_axis_value_typing_changes_only_that_axis() {
     let actor = actor();
-    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     finish(panels.mount("timeline").unwrap());
     finish(
         panels

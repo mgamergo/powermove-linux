@@ -15,6 +15,7 @@
 //! `crate::project_library` hosts this controller: File ▸ Projects…, File ▸ New
 //! Project and the library's alerts and sheets all reach the kernel through it.
 
+#[cfg(target_os = "macos")]
 pub use crate::surfaces::sheet_layout;
 
 #[cfg(target_os = "macos")]

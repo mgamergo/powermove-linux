@@ -680,7 +680,7 @@ pub(crate) fn panel(
     let controller_entity = _cx.weak_entity();
     Some(
         canvas(
-            move |bounds, window, cx| {
+            move |_, window, cx| {
                 let controller = controller_entity.upgrade()?;
                 let (frame, lines, marks) = {
                     let view = controller.read(cx);

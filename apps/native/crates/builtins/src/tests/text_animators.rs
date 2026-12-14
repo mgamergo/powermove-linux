@@ -409,7 +409,7 @@ fn text_size_control_resizes_each_selected_layer_about_its_anchor() {
         .into(),
     );
 
-    let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     finish(panels.mount("inspector").unwrap());
     let publication = panels.take_publications().pop().unwrap();
     let field = publication

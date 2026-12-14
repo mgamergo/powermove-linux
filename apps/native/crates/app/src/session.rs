@@ -1,4 +1,5 @@
 use crate::seams::file_drop::FileDrops;
+#[cfg(target_os = "macos")]
 use crate::shader_panel::ShaderPanelController as _;
 use crate::{panels, platform, platform::PlatformIo};
 use gpui::{prelude::*, *};
@@ -10,7 +11,7 @@ use pm_kernel::{
     *,
 };
 use pm_protocol::{
-    clock::{TransportCommand, TransportState},
+    clock::TransportCommand,
     common::{PlaybackRate, TICKS_PER_SECOND, Ticks},
 };
 use pm_shell::{Command as ShellCommand, Host};
@@ -3464,10 +3465,7 @@ impl Controller {
             )
             && let Some(viewer) = &self.viewer
         {
-            #[cfg(target_os = "macos")]
             viewer.input_event(input);
-            #[cfg(not(target_os = "macos"))]
-            let _ = input;
         }
         let pending = self
             .kernel
@@ -4926,6 +4924,7 @@ impl Controller {
                 #[cfg(target_os = "linux")]
                 cx.defer(crate::lifecycle::reconcile_quit);
             });
+            drop(operation);
         })
         .detach();
     }
@@ -7751,7 +7750,7 @@ impl Controller {
                     && self.viewer.as_ref().is_some_and(|v| {
                         v.status()
                             .clock
-                            .is_some_and(|c| c.state == TransportState::Stopped)
+                            .is_some_and(|c| c.state == pm_protocol::clock::TransportState::Stopped)
                     })
                 {
                     self.seek(at);

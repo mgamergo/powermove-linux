@@ -656,6 +656,7 @@ pub struct SurfaceView {
     pointer_move: Option<Task<()>>,
     /// Last label of each `role="status"` node; `None` until the first frame,
     /// so a panel's opening state is not read out.
+    #[cfg(target_os = "macos")]
     statuses: Option<HashMap<Id, String>>,
     /// Publications received, and the newest one compiled and shown.
     latest: u64,
@@ -913,6 +914,7 @@ impl SurfaceView {
             grade_reverted: None,
             ease: Default::default(),
             pointer_move: None,
+            #[cfg(target_os = "macos")]
             statuses: None,
             latest: 0,
             shown: 0,
@@ -1640,6 +1642,7 @@ impl SurfaceView {
         });
     }
     fn reconcile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
         self.announce_statuses(window);
         self.refresh_hidden();
         let prepared = self.prepared.clone();
@@ -1963,6 +1966,7 @@ impl SurfaceView {
     }
     /// `role="status"` is a live region: a status that appears or changes is
     /// posted as an NSAccessibility announcement (VoiceOver reads it).
+    #[cfg(target_os = "macos")]
     fn announce_statuses(&mut self, window: &Window) {
         let surface = self.publication.surface.clone();
         let current = self.prepared.nodes.keys().filter_map(|id| {
@@ -1976,21 +1980,18 @@ impl SurfaceView {
         if messages.is_empty() || !self.appkit {
             return;
         }
-        #[cfg(target_os = "macos")]
-        {
-            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-            let Ok(handle) = HasWindowHandle::window_handle(window) else {
-                return;
-            };
-            let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-                return;
-            };
-            let view: objc2::rc::Retained<objc2_app_kit::NSView> =
-                unsafe { objc2::rc::Retained::retain(handle.ns_view.as_ptr().cast()).unwrap() };
-            if let Some(ns_window) = view.window() {
-                for message in messages {
-                    crate::v4_native::announce(&ns_window, &message);
-                }
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let Ok(handle) = HasWindowHandle::window_handle(window) else {
+            return;
+        };
+        let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+            return;
+        };
+        let view: objc2::rc::Retained<objc2_app_kit::NSView> =
+            unsafe { objc2::rc::Retained::retain(handle.ns_view.as_ptr().cast()).unwrap() };
+        if let Some(ns_window) = view.window() {
+            for message in messages {
+                crate::v4_native::announce(&ns_window, &message);
             }
         }
     }
@@ -8346,6 +8347,7 @@ impl Render for Tooltip {
 }
 /// What to announce: statuses that appeared or changed since the last frame,
 /// with non-empty text. The first frame only records them.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn status_announcements(
     seen: &mut Option<HashMap<Id, String>>,
     current: impl IntoIterator<Item = (Id, String)>,

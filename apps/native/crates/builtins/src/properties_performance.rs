@@ -130,7 +130,7 @@ fn heavy_comp_scrub_skips_static_panels() {
             .unwrap();
     };
     select("normal");
-    let mut panels = Builtins::new(kernel.clone(), PROJECT, || {}).unwrap();
+    let panels = Builtins::new(kernel.clone(), PROJECT, || {}).unwrap();
     let facts = |time: f64| json!({"time":time,"playing":false,"timelineShown":true});
     panels.update_facts(facts(0.));
     for panel in [

@@ -72,7 +72,7 @@ impl Controller {
         mut state: Value,
         _bounds: pm_shell::layout::Rect,
         workspace_focus: &FocusHandle,
-        mut mounts: pm_shell::integration::ChromeMounts,
+        mounts: pm_shell::integration::ChromeMounts,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -109,6 +109,8 @@ impl Controller {
         // The shell has already resolved and attached these slot views while
         // collecting the native fallback zones. Their authored placeholders
         // retain the same live entities (and interaction state).
+        #[cfg(target_os = "macos")]
+        let mut mounts = mounts;
         #[cfg(target_os = "macos")]
         for slot in ["statusBar.left", "statusBar.center", "statusBar.right"] {
             let views: Vec<_> = self

@@ -134,7 +134,7 @@ mod wiring_tests {
     #[test]
     fn animation_preset_sheet_and_library_use_live_v8_surface() {
         let actor = actor();
-        let mut panels = crate::Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+        let panels = crate::Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
         let dir = tempfile::tempdir().unwrap();
         panels.set_presets_folder(dir.path());
         panels.broker.presets.shared().save(&json!({"schemaVersion":1,"id":"soft","name":"Soft Glow","effects":[],"properties":[]})).unwrap();
