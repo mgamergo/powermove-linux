@@ -108,6 +108,24 @@ pub struct SourceUniform {
     pub chroma_divisor: [f32; 4],
 }
 
+/// Native-endian bytes of initialized floating-point samples.
+pub(crate) fn f32_bytes(v: &[f32]) -> &[u8] {
+    // SAFETY: f32 has no padding and every byte pattern is a valid u8.
+    unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), size_of_val(v)) }
+}
+
+/// Texture uploads and persistent glTF keys use little-endian samples.
+pub(crate) fn f32_le_bytes(v: &[f32]) -> std::borrow::Cow<'_, [u8]> {
+    #[cfg(target_endian = "little")]
+    {
+        std::borrow::Cow::Borrowed(f32_bytes(v))
+    }
+    #[cfg(target_endian = "big")]
+    {
+        std::borrow::Cow::Owned(v.iter().flat_map(|x| x.to_le_bytes()).collect())
+    }
+}
+
 /// The bytes of a plain `repr(C)` value.
 pub fn bytes_of<T: Copy>(value: &T) -> &[u8] {
     // SAFETY: only used with the repr(C) uniform structs above, which hold

@@ -21,6 +21,7 @@
 //! the layer's quad, so effects, masks, mattes, transforms, and blending
 //! apply to them as to the layer's own raster.
 
+use pm_gpu::readback::{decode_half_row, f32_to_half};
 use std::sync::Arc;
 
 pub use pm_protocol::snapshot::{CompatFormat, CompatNeed, CompatSource};
@@ -139,8 +140,14 @@ pub(crate) fn premultiplied_f32(raster: &CompatRaster) -> Vec<f32> {
             }
         }
         CompatFormat::Rgba16fPremultiplied => {
-            for half in raster.data.chunks_exact(2).take(n * 4) {
-                out.push(f16_to_f32(u16::from_le_bytes([half[0], half[1]])));
+            let count = (raster.data.len() / 2).min(n * 4);
+            out.resize(count, 0.);
+            decode_half_row(&raster.data[..count * 2], &mut out);
+            // Legacy canvas answers use one canonical quiet NaN.
+            for value in &mut out {
+                if value.is_nan() {
+                    *value = f32::NAN;
+                }
             }
         }
         // PNG answers never become layer rasters: the protocol refuses PNG
@@ -152,110 +159,64 @@ pub(crate) fn premultiplied_f32(raster: &CompatRaster) -> Vec<f32> {
     out
 }
 
-/// IEEE 754 binary16 bits of `v`, rounded to nearest even (overflow to
-/// infinity, subnormals kept).
-fn f16_bits(v: f32) -> u16 {
-    let x = v.to_bits();
-    let sign = ((x >> 16) & 0x8000) as u16;
-    let exp = ((x >> 23) & 0xff) as i32;
-    let man = x & 0x7f_ffff;
-    if exp == 0xff {
-        // Inf or NaN (keep NaN quiet).
-        return sign | 0x7c00 | if man != 0 { 0x200 } else { 0 };
+fn expand_bytes<const N: usize>(data: &[u8], channels: usize, values: &[[u8; N]; 256]) -> Vec<u8> {
+    let mut bytes = vec![0; channels * N];
+    for (dst, &value) in bytes.as_chunks_mut::<N>().0.iter_mut().zip(data) {
+        *dst = values[value as usize];
     }
-    let e = exp - 127 + 15;
-    if e >= 0x1f {
-        return sign | 0x7c00;
-    }
-    if e <= 0 {
-        if e < -10 {
-            return sign;
-        }
-        // Subnormal: shift the implicit one in, round to nearest even.
-        let m = man | 0x80_0000;
-        let shift = (14 - e) as u32;
-        let half = 1u32 << (shift - 1);
-        let rest = m & ((1u32 << shift) - 1);
-        let mut out = m >> shift;
-        if rest > half || (rest == half && out & 1 == 1) {
-            out += 1;
-        }
-        return sign | out as u16;
-    }
-    let mut out = ((e as u32) << 10) | (man >> 13);
-    let rest = man & 0x1fff;
-    if rest > 0x1000 || (rest == 0x1000 && out & 1 == 1) {
-        out += 1;
-    }
-    sign | out as u16
-}
-
-fn f16_to_f32(bits: u16) -> f32 {
-    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
-    let exp = i32::from((bits >> 10) & 0x1f);
-    let man = f32::from(bits & 0x3ff);
-    match exp {
-        0 => sign * man * 2f32.powi(-24),
-        0x1f => {
-            if man == 0.0 {
-                sign * f32::INFINITY
-            } else {
-                f32::NAN
-            }
-        }
-        e => sign * (1.0 + man / 1024.0) * 2f32.powi(e - 15),
-    }
+    bytes
 }
 
 /// Convert each possible 8-bit channel once. The usual canvas answer is
 /// already premultiplied; expanding it through an f32 allocation and then
 /// converting every channel to half on every edit does unnecessary work.
 /// Keep exactly the same float rounding, including at Float16 precision.
-fn upload_bytes(
+fn with_upload_bytes<T>(
     raster: &CompatRaster,
     precision: pm_protocol::color::Precision,
-) -> (wgpu::TextureFormat, Vec<u8>, u32) {
+    write: impl FnOnce(&[u8]) -> T,
+) -> T {
     use pm_protocol::color::Precision;
     use std::sync::OnceLock;
+    let [_, _, w, h] = raster.held();
+    let channels = w as usize * h as usize * 4;
+    if raster.format == CompatFormat::Rgba16fPremultiplied
+        && precision != Precision::Float32
+        && let Some(bytes) = raster.data.get(..channels * 2)
+        // All finite values, signed zeroes and infinities round-trip as-is.
+        && bytes.as_chunks::<2>().0.iter().all(|&v| u16::from_le_bytes(v) & 0x7fff <= 0x7c00)
+    {
+        return write(bytes);
+    }
     if raster.format == CompatFormat::Rgba8Premultiplied {
-        let [_, _, w, h] = raster.held();
-        let channels = w as usize * h as usize * 4;
         if precision == Precision::Float32 {
             static VALUES: OnceLock<[[u8; 4]; 256]> = OnceLock::new();
             let values =
                 VALUES.get_or_init(|| std::array::from_fn(|v| (v as f32 / 255.0).to_le_bytes()));
-            let mut bytes = Vec::with_capacity(channels * 4);
-            for &value in raster.data.iter().take(channels) {
-                bytes.extend_from_slice(&values[value as usize]);
-            }
-            bytes.resize(channels * 4, 0);
-            return (wgpu::TextureFormat::Rgba32Float, bytes, 16);
+            return write(&expand_bytes(&raster.data, channels, values));
         }
         static VALUES: OnceLock<[[u8; 2]; 256]> = OnceLock::new();
         let values = VALUES
-            .get_or_init(|| std::array::from_fn(|v| f16_bits(v as f32 / 255.0).to_le_bytes()));
-        let mut bytes = Vec::with_capacity(channels * 2);
-        for &value in raster.data.iter().take(channels) {
-            bytes.extend_from_slice(&values[value as usize]);
-        }
-        bytes.resize(channels * 2, 0);
-        return (wgpu::TextureFormat::Rgba16Float, bytes, 8);
+            .get_or_init(|| std::array::from_fn(|v| f32_to_half(v as f32 / 255.0).to_le_bytes()));
+        return write(&expand_bytes(&raster.data, channels, values));
     }
     let values = premultiplied_f32(raster);
-    match precision {
-        Precision::Float32 => (
-            wgpu::TextureFormat::Rgba32Float,
-            values.iter().flat_map(|v| v.to_le_bytes()).collect(),
-            16,
-        ),
-        _ => (
-            wgpu::TextureFormat::Rgba16Float,
-            values
-                .iter()
-                .flat_map(|v| f16_bits(*v).to_le_bytes())
-                .collect(),
-            8,
-        ),
+    if precision == Precision::Float32 {
+        write(&crate::pipelines::f32_le_bytes(&values))
+    } else {
+        let bytes: Vec<_> = values
+            .into_iter()
+            .flat_map(|v| f32_to_half(v).to_le_bytes())
+            .collect();
+        write(&bytes)
+    }
+}
+
+fn upload_format(precision: pm_protocol::color::Precision) -> (wgpu::TextureFormat, u32) {
+    if precision == pm_protocol::color::Precision::Float32 {
+        (wgpu::TextureFormat::Rgba32Float, 16)
+    } else {
+        (wgpu::TextureFormat::Rgba16Float, 8)
     }
 }
 
@@ -269,12 +230,12 @@ fn upload_bytes(
 /// uploads again.
 #[derive(Default)]
 pub(crate) struct Uploads {
-    entries: Vec<Upload>,
+    // The weak reference keeps the allocation address unique until eviction.
+    entries: std::collections::HashMap<(usize, pm_protocol::color::Precision), Upload>,
 }
 
 struct Upload {
     raster: std::sync::Weak<CompatRaster>,
-    precision: pm_protocol::color::Precision,
     view: wgpu::TextureView,
     bytes: u64,
     /// The frame that last drew it.
@@ -291,32 +252,26 @@ impl Uploads {
         precision: pm_protocol::color::Precision,
         frame: u64,
     ) -> wgpu::TextureView {
-        if let Some(entry) = self.entries.iter_mut().find(|e| {
-            e.precision == precision && std::ptr::eq(e.raster.as_ptr(), Arc::as_ptr(raster))
-        }) {
-            entry.used = frame;
-            return entry.view.clone();
-        }
-        let view = upload(device, queue, raster, precision);
-        let texel = if precision == pm_protocol::color::Precision::Float32 {
-            16
-        } else {
-            8
-        };
-        self.entries.push(Upload {
-            raster: Arc::downgrade(raster),
-            precision,
-            view: view.clone(),
-            bytes: u64::from(raster.width.max(1)) * u64::from(raster.height.max(1)) * texel,
-            used: frame,
+        let key = (Arc::as_ptr(raster).addr(), precision);
+        let entry = self.entries.entry(key).or_insert_with(|| {
+            let (_, texel) = upload_format(precision);
+            Upload {
+                raster: Arc::downgrade(raster),
+                view: upload(device, queue, raster, precision),
+                bytes: u64::from(raster.width.max(1))
+                    * u64::from(raster.height.max(1))
+                    * u64::from(texel),
+                used: frame,
+            }
         });
-        view
+        entry.used = frame;
+        entry.view.clone()
     }
 
     /// Frame `frame` ended: textures neither it nor the frame before drew go.
     pub(crate) fn end_frame(&mut self, frame: u64) {
         self.entries
-            .retain(|e| e.raster.strong_count() > 0 && e.used + 1 >= frame);
+            .retain(|_, e| e.raster.strong_count() > 0 && e.used + 1 >= frame);
     }
 
     pub(crate) fn clear(&mut self) {
@@ -325,12 +280,12 @@ impl Uploads {
 
     /// Keeps only the textures frame `frame` drew.
     pub(crate) fn keep_frame(&mut self, frame: u64) {
-        self.entries.retain(|e| e.used >= frame);
+        self.entries.retain(|_, e| e.used >= frame);
     }
 
     /// GPU bytes the kept textures hold.
     pub(crate) fn bytes(&self) -> u64 {
-        self.entries.iter().map(|e| e.bytes).sum()
+        self.entries.values().map(|e| e.bytes).sum()
     }
 }
 
@@ -342,7 +297,7 @@ pub(crate) fn upload(
     raster: &CompatRaster,
     precision: pm_protocol::color::Precision,
 ) -> wgpu::TextureView {
-    let (format, bytes, texel) = upload_bytes(raster, precision);
+    let (format, texel) = upload_format(precision);
     let (w, h) = (raster.width.max(1), raster.height.max(1));
     // A window's texels go to its place; wgpu zeroes the texels never written.
     let [x, y, ww, wh] = match raster.window {
@@ -364,25 +319,27 @@ pub(crate) fn upload(
         view_formats: &[],
     });
     if ww > 0 && wh > 0 {
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d { x, y, z: 0 },
-                aspect: wgpu::TextureAspect::All,
-            },
-            &bytes,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(ww * texel),
-                rows_per_image: Some(wh),
-            },
-            wgpu::Extent3d {
-                width: ww,
-                height: wh,
-                depth_or_array_layers: 1,
-            },
-        );
+        with_upload_bytes(raster, precision, |bytes| {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x, y, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(ww * texel),
+                    rows_per_image: Some(wh),
+                },
+                wgpu::Extent3d {
+                    width: ww,
+                    height: wh,
+                    depth_or_array_layers: 1,
+                },
+            );
+        });
     }
     texture.create_view(&wgpu::TextureViewDescriptor::default())
 }
@@ -399,15 +356,34 @@ mod tests {
             ..raster(CompatFormat::Rgba8Premultiplied, (0..=255).collect())
         };
         let values = premultiplied_f32(&r);
-        let (_, bytes, _) = upload_bytes(&r, Precision::Float32);
+        let bytes = with_upload_bytes(&r, Precision::Float32, <[u8]>::to_vec);
         let expected: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
         assert_eq!(bytes, expected);
-        let (_, bytes, _) = upload_bytes(&r, Precision::Float16);
+        let bytes = with_upload_bytes(&r, Precision::Float16, <[u8]>::to_vec);
         let expected: Vec<u8> = values
             .iter()
-            .flat_map(|v| f16_bits(*v).to_le_bytes())
+            .flat_map(|v| f32_to_half(*v).to_le_bytes())
             .collect();
         assert_eq!(bytes, expected);
+    }
+
+    #[test]
+    fn half_upload_borrows_only_complete_canonical_pixels() {
+        use pm_protocol::color::Precision::Float16;
+        let half = |values: &[u16]| {
+            raster(
+                CompatFormat::Rgba16fPremultiplied,
+                values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            )
+        };
+        let ready = half(&[0x8000, 0x7c00, 0x0001, 0x3c00]);
+        with_upload_bytes(&ready, Float16, |bytes| {
+            assert!(std::ptr::eq(bytes, ready.data.as_slice()));
+        });
+        let short = half(&[0xfc01, 0x0001]);
+        with_upload_bytes(&short, Float16, |bytes| {
+            assert_eq!(bytes, &[0x00, 0x7e, 1, 0, 0, 0, 0, 0]);
+        });
     }
 
     #[test]
@@ -417,8 +393,13 @@ mod tests {
             width: 2,
             ..raster(CompatFormat::Rgba8Premultiplied, vec![255; 4])
         };
-        assert_eq!(&upload_bytes(&r, Precision::Float16).1[8..], &[0; 8]);
-        assert_eq!(&upload_bytes(&r, Precision::Float32).1[16..], &[0; 16]);
+        for precision in [Precision::Float16, Precision::Float32] {
+            with_upload_bytes(&r, precision, |bytes| {
+                let pixel = upload_format(precision).1 as usize;
+                assert_eq!(bytes.len(), 2 * pixel);
+                assert!(bytes[pixel..].iter().all(|b| *b == 0));
+            });
+        }
     }
 
     fn raster(format: CompatFormat, data: Vec<u8>) -> CompatRaster {

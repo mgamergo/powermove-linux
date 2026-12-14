@@ -6,9 +6,10 @@
 //! keep one staging buffer for successive bands and frames.
 
 #[cfg(not(target_arch = "aarch64"))]
-use std::sync::OnceLock;
-
-use pm_gpu::readback::{Readback, ReadbackError, half_to_f32};
+use pm_gpu::readback::decode_half_row;
+#[cfg(any(test, target_arch = "aarch64"))]
+use pm_gpu::readback::half_to_f32;
+use pm_gpu::readback::{Readback, ReadbackError};
 
 /// One export's serial staging buffer. Keep this across frames, on the render
 /// thread; a device restart creates a new renderer and a new readback.
@@ -47,25 +48,6 @@ impl ExportReadback {
                 decode_mapped_rows(format, data, row, padded, height, destination);
             })
     }
-}
-
-#[cfg(not(target_arch = "aarch64"))]
-fn half_table() -> &'static [f32; 1 << 16] {
-    static TABLE: OnceLock<Box<[f32; 1 << 16]>> = OnceLock::new();
-    TABLE.get_or_init(build_half_table)
-}
-
-/// The table, built straight on the heap. `Box::new(array::from_fn(..))`
-/// builds the 256 KiB array on the caller's stack first (more than once in a
-/// debug build): the first colour-picker readback on the viewer's worker
-/// thread (2 MiB stack) overflowed it.
-#[cfg(any(test, not(target_arch = "aarch64")))]
-fn build_half_table() -> Box<[f32; 1 << 16]> {
-    (0..=u16::MAX)
-        .map(half_to_f32)
-        .collect::<Box<[f32]>>()
-        .try_into()
-        .expect("one entry per binary16 code")
 }
 
 /// `data` is valid only while mapped. The caller owns the destination, so
@@ -162,14 +144,6 @@ fn decode_mapped_rows(
     }
 }
 
-#[cfg(not(target_arch = "aarch64"))]
-fn decode_half_row(input: &[u8], output: &mut [f32]) {
-    let table = half_table();
-    for (sample, bytes) in output.iter_mut().zip(input.chunks_exact(2)) {
-        *sample = table[u16::from_le_bytes([bytes[0], bytes[1]]) as usize];
-    }
-}
-
 #[cfg(target_arch = "aarch64")]
 fn decode_half_row(input: &[u8], output: &mut [f32]) {
     use std::arch::aarch64::*;
@@ -222,23 +196,24 @@ fn decode_half_row(input: &[u8], output: &mut [f32]) {
 mod tests {
     use super::*;
 
-    /// The f16 table is built on the heap: a thread with a 64 KiB stack
-    /// builds it, and every entry is its code's value.
     #[test]
-    fn the_half_table_builds_on_a_small_stack() {
-        let table = std::thread::Builder::new()
+    fn a_complete_half_row_decodes_on_a_small_stack() {
+        std::thread::Builder::new()
             .stack_size(64 << 10)
-            .spawn(build_half_table)
+            .spawn(|| {
+                let input: Vec<_> = (0..=u16::MAX).flat_map(u16::to_le_bytes).collect();
+                let mut output = vec![0.; 1 << 16];
+                decode_half_row(&input, &mut output);
+                for bits in 0..=u16::MAX {
+                    assert_eq!(
+                        output[usize::from(bits)].to_bits(),
+                        half_to_f32(bits).to_bits()
+                    );
+                }
+            })
             .unwrap()
             .join()
             .unwrap();
-        for bits in 0..=u16::MAX {
-            assert_eq!(
-                table[usize::from(bits)].to_bits(),
-                half_to_f32(bits).to_bits(),
-                "{bits:#06x}"
-            );
-        }
     }
 
     #[test]

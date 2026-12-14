@@ -81,10 +81,6 @@ fn buffer(
     b
 }
 
-fn f32_bytes(v: impl Iterator<Item = f32>) -> Vec<u8> {
-    v.flat_map(f32::to_le_bytes).collect()
-}
-
 fn address(w: Wrap) -> wgpu::AddressMode {
     match w {
         Wrap::Repeat => wgpu::AddressMode::Repeat,
@@ -521,7 +517,7 @@ struct Out { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
                 view_formats: &[],
             },
             wgpu::util::TextureDataOrder::LayerMajor,
-            &f32_bytes(data.iter().copied()),
+            &crate::pipelines::f32_le_bytes(data),
         );
         let view = t.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(if array || layers > 1 {
