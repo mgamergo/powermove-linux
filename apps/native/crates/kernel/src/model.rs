@@ -644,6 +644,19 @@ impl<'a> GroupLocks<'a> {
     }
 }
 
+/// Walk editable layers in stack order, resolving group locks once. As in
+/// `find_layer`, the first occurrence of a duplicated id determines its lock.
+pub fn unlocked_layers(comp: &Node) -> impl Iterator<Item = &Node> {
+    let groups = GroupLocks::new(layers_of(comp));
+    let mut locks = std::collections::HashMap::new();
+    layers_of(comp).filter(move |&layer| {
+        let Some(id) = layer.get("id").and_then(Node::as_str) else {
+            return false;
+        };
+        !*locks.entry(id).or_insert_with(|| groups.locked(layer, id))
+    })
+}
+
 /// The layers of the composition `comp_id` (`None`: the open one).
 pub fn list_layers(root: &Node, comp_id: Option<&str>) -> Vec<LayerInfo> {
     walked();
@@ -1391,6 +1404,31 @@ pub fn without_derived_key_ids(
         stripped = pm_model::Document::new(Some(value), revision);
     }
     std::sync::Arc::new(stripped)
+}
+
+#[test]
+fn batch_lock_filter_matches_individual_lookups_with_cycles_and_repeated_ids() {
+    let root = Node::from_value(
+        pm_model::json::parse(
+            r#"{"layers":[
+        {"id":"child","group":"a"},
+        {"id":"a","type":"group","group":"b"},
+        {"id":"b","type":"group","group":"a","lock":true},
+        {"id":"free","group":"missing"},
+        {"id":"free","lock":true},
+        {"id":"child"}
+    ]}"#,
+        )
+        .unwrap(),
+        0,
+    );
+    let id = |layer: &Node| layer.get("id").unwrap().as_str().unwrap().to_owned();
+    let expected: Vec<_> = layers_of(&root)
+        .filter(|l| !is_locked(&root, &find_layer(&root, &id(l)).unwrap()))
+        .map(id)
+        .collect();
+    assert_eq!(expected, ["free", "free"]);
+    assert_eq!(unlocked_layers(&root).map(id).collect::<Vec<_>>(), expected);
 }
 
 #[cfg(test)]

@@ -7,10 +7,12 @@ use pm_kernel::commands::comps::NewComp;
 use pm_kernel::commands::keyframes::{
     EaseSide, HandleValue, Interpolation, KeyframeCommand, TemporalEase,
 };
+use pm_kernel::model::{comp_node, layers_of, unlocked_layers};
 use pm_kernel::{
     Call, Caller, Command, CompCommand, DocumentStore, KernelHandle, Origin, Published, Request,
 };
-use pm_model::Value;
+use pm_model::{Node, NodeKind, Value};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,37 +39,26 @@ impl Context {
     pub fn project(&self) -> &str {
         &self.publication.project
     }
-    fn root(&self) -> Result<Value, DialogError> {
-        self.publication
-            .snapshot
-            .root()
-            .map(|n| n.to_value())
-            .ok_or(DialogError::Stale)
+    fn root(&self) -> Result<&Node, DialogError> {
+        self.publication.snapshot.root().ok_or(DialogError::Stale)
     }
-    fn comp(&self) -> Result<Value, DialogError> {
-        self.publication
-            .snapshot
-            .root()
-            .and_then(|r| r.get("comps"))
-            .and_then(|c| c.get(&self.composition))
-            .map(|c| c.to_value())
-            .ok_or(DialogError::Stale)
+    fn comp(&self) -> Result<&Node, DialogError> {
+        comp_node(self.root()?, Some(&self.composition)).ok_or(DialogError::Stale)
     }
     pub fn composition_draft(&self, settings: bool) -> Result<CompositionDraft, DialogError> {
         let c = self.comp()?;
-        let names = composition_names(&self.root()?);
         Ok(CompositionDraft {
             name: if settings {
-                text(&c, "name").to_owned()
+                text(c, "name").to_owned()
             } else {
-                unique_name("Comp", &names)
+                unique_name("Comp", &composition_names(self.root()?))
             },
-            width: number(&c, "w", 1920.),
-            height: number(&c, "h", 1080.),
-            fps: number(&c, "fps", 30.),
-            duration: number(&c, "dur", 10.),
+            width: number(c, "w", 1920.),
+            height: number(c, "h", 1080.),
+            fps: number(c, "fps", 30.),
+            duration: number(c, "dur", 10.),
             background: if settings {
-                text(&c, "bg").to_owned()
+                text(c, "bg").to_owned()
             } else {
                 "#000000".into()
             },
@@ -77,11 +68,10 @@ impl Context {
     /// lengthening the duration cuts none, so the sheet opens without a warning.
     pub fn layers_cut_by(&self, duration: f64) -> Result<usize, DialogError> {
         let comp = self.comp()?;
-        if duration.partial_cmp(&number(&comp, "dur", f64::NAN)) != Some(std::cmp::Ordering::Less) {
+        if duration.partial_cmp(&number(comp, "dur", f64::NAN)) != Some(std::cmp::Ordering::Less) {
             return Ok(0);
         }
-        Ok(array(&comp, "layers")
-            .iter()
+        Ok(layers_of(comp)
             .filter(|l| number(l, "from", 0.) + number(l, "dur", 0.) > duration + 1e-9)
             .count())
     }
@@ -129,7 +119,7 @@ impl Context {
             .get("comps")
             .and_then(|c| c.get(new_id.unwrap_or(&self.composition)))
             .ok_or(DialogError::Stale)?;
-        if number(comp, "dur", f64::NAN) != draft.duration {
+        if comp.get("dur").and_then(Value::as_f64) != Some(draft.duration) {
             return Err(DialogError::MissingBacking(
                 "kernel composition duration floor would change the requested duration; preserve the specified 0.1–3600 s range",
             ));
@@ -139,26 +129,8 @@ impl Context {
     /// Snapshot-derived key selection excludes locked ancestors, not just the layer.
     pub fn keys(&self, ids: &[String]) -> Result<Vec<Key>, DialogError> {
         let comp = self.comp()?;
-        let root = self.publication.snapshot.root().ok_or(DialogError::Stale)?;
-        let mut keys = Vec::new();
-        for layer in array(&comp, "layers") {
-            let layer_id = text(layer, "id");
-            let Some(loc) = pm_kernel::model::find_layer(root, layer_id) else {
-                continue;
-            };
-            if pm_kernel::model::is_locked(root, &loc) {
-                continue;
-            }
-            collect_keys(
-                layer,
-                layer_id,
-                number(layer, "from", 0.),
-                number(layer, "dur", 0.),
-                &mut keys,
-            );
-        }
-        keys.retain(|k| ids.contains(&k.id));
-        Ok(keys)
+        let selected = ids.iter().map(String::as_str).collect();
+        Ok(selected_keys(unlocked_layers(comp), &selected))
     }
     pub fn values(&self, ids: &[String], value: &MixedNumber) -> Result<PreparedEdit, DialogError> {
         let keys = self.keys(ids)?;
@@ -189,7 +161,7 @@ impl Context {
         if keys.is_empty() {
             return Ok(keys);
         }
-        let normalized = self.prepare(
+        let normalized = self.plan(
             "Keyframe Velocity",
             keys.iter()
                 .map(|key| {
@@ -202,22 +174,11 @@ impl Context {
                 .collect(),
         )?;
         let comp = normalized
-            .after
-            .get("comps")
-            .and_then(|c| c.get(&self.composition))
+            .root()
+            .and_then(|r| comp_node(r, Some(&self.composition)))
             .ok_or(DialogError::Stale)?;
-        let mut result = Vec::new();
-        for layer in array(comp, "layers") {
-            collect_keys(
-                layer,
-                text(layer, "id"),
-                number(layer, "from", 0.),
-                number(layer, "dur", 0.),
-                &mut result,
-            );
-        }
-        result.retain(|k| keys.iter().any(|target| target.id == k.id));
-        Ok(result)
+        let selected = keys.iter().map(|key| key.id.as_str()).collect();
+        Ok(selected_keys(layers_of(comp), &selected))
     }
     pub fn velocity(
         &self,
@@ -231,41 +192,36 @@ impl Context {
         if keys.is_empty() {
             return Err(DialogError::Stale);
         }
-        let mut commands = vec![Command::Keyframe(KeyframeCommand::SetInterpolation {
+        let parsed = |n: &MixedNumber| n.parsed().map_err(DialogError::Invalid);
+        let incoming = (
+            parsed(&draft.incoming_speed)?,
+            parsed(&draft.incoming_influence)?,
+        );
+        let outgoing = (
+            parsed(&draft.outgoing_speed)?,
+            parsed(&draft.outgoing_influence)?,
+        );
+        let mut commands = Vec::with_capacity(1 + keys.len() * 2);
+        commands.push(Command::Keyframe(KeyframeCommand::SetInterpolation {
             key_ids: keys.iter().map(|k| k.id.clone()).collect(),
             side: EaseSide::Both,
             interpolation: Interpolation::Bezier,
-        })];
+        }));
         for key in keys {
-            for (side, speed, influence, incoming) in [
-                (
-                    EaseSide::In,
-                    &draft.incoming_speed,
-                    &draft.incoming_influence,
-                    true,
-                ),
-                (
-                    EaseSide::Out,
-                    &draft.outgoing_speed,
-                    &draft.outgoing_influence,
-                    false,
-                ),
+            for (side, (speed, influence), old) in [
+                (EaseSide::In, incoming, key.incoming),
+                (EaseSide::Out, outgoing, key.outgoing),
             ] {
-                let old = if incoming { key.incoming } else { key.outgoing };
-                let s = speed.parsed().map_err(DialogError::Invalid)?;
-                let i = influence.parsed().map_err(DialogError::Invalid)?;
-                // Preserve mixed components from each key, never use a shared default.
-                {
-                    commands.push(Command::Keyframe(KeyframeCommand::SetHandle {
-                        key_id: key.id.clone(),
-                        side,
-                        value: HandleValue::Ease(TemporalEase {
-                            speed: s.unwrap_or(old.speed),
-                            influence: i.unwrap_or(old.influence),
-                        }),
-                        split: true,
-                    }));
-                }
+                // Blank fields keep the original ease of each key.
+                commands.push(Command::Keyframe(KeyframeCommand::SetHandle {
+                    key_id: key.id.clone(),
+                    side,
+                    value: HandleValue::Ease(TemporalEase {
+                        speed: speed.unwrap_or(old.speed),
+                        influence: influence.unwrap_or(old.influence),
+                    }),
+                    split: true,
+                }));
             }
         }
         self.prepare("Keyframe Velocity", commands)
@@ -288,44 +244,56 @@ impl Context {
             .min_by(f64::total_cmp)
             .ok_or(DialogError::Stale)?;
         let comp = self.comp()?;
-        let fps = number(&comp, "fps", 30.);
+        let fps = number(comp, "fps", 30.);
         let time_scale = draft.time_percent / 100.;
         let numeric = keys.iter().any(|k| k.value.as_f64().is_some());
-        let mut all = Vec::new();
-        for l in array(&comp, "layers") {
-            collect_keys(
-                l,
-                text(l, "id"),
-                number(l, "from", 0.),
-                number(l, "dur", 0.),
-                &mut all,
-            );
-        }
         let frame = |t: f64| (t * fps).round();
-        let at = |k: &Key| {
+        let at = |time: f64, from: f64| {
             if time_scale == 1. {
-                k.time
+                time
             } else {
-                frame(anchor - k.from + (k.time + k.from - anchor) * time_scale) / fps
+                frame(anchor - from + (time + from - anchor) * time_scale) / fps
             }
         };
+        let selected: HashSet<_> = keys.iter().map(|k| k.id.as_str()).collect();
+        // Only frames targeted by a selected key can create a new collision.
+        // Normalize -0.0 so frame equality is identical to the numeric check.
+        let slot = |time: f64| (frame(time) + 0.).to_bits();
+        let mut targets = HashMap::with_capacity(keys.len());
         for k in &keys {
-            let t = at(k);
+            let t = at(k.time, k.from);
             if !t.is_finite() || t < 0. || t > k.duration {
                 return Err(DialogError::Invalid(COLLISION_ERROR));
             }
-            for other in &all {
-                if other.id == k.id || other.track != k.track || other.layer != k.layer {
-                    continue;
-                }
-                let target = if keys.iter().any(|k| k.id == other.id) {
-                    at(other)
+            let key = (k.layer.as_str(), k.track.as_str(), slot(t));
+            if targets
+                .insert(key, k.id.as_str())
+                .is_some_and(|other| other != k.id)
+            {
+                return Err(DialogError::Invalid(COLLISION_ERROR));
+            }
+        }
+        let targeted: HashSet<_> = keys.iter().map(|k| k.layer.as_str()).collect();
+        for layer in layers_of(comp) {
+            let id = text(layer, "id");
+            if !targeted.contains(id) {
+                continue;
+            }
+            let from = number(layer, "from", 0.);
+            let mut collision = false;
+            visit_keys(layer, &mut String::new(), &mut |track, key, other| {
+                let time = number(key, "t", 0.);
+                let t = if selected.contains(other) {
+                    at(time, from)
                 } else {
-                    other.time
+                    time
                 };
-                if frame(target) == frame(t) {
-                    return Err(DialogError::Invalid(COLLISION_ERROR));
-                }
+                collision |= targets
+                    .get(&(id, track, slot(t)))
+                    .is_some_and(|&k| k != other);
+            });
+            if collision {
+                return Err(DialogError::Invalid(COLLISION_ERROR));
             }
         }
         let edit = self.prepare(
@@ -344,23 +312,32 @@ impl Context {
         )?;
         // Existing graph kernel may additionally clamp to comp bounds/neighbours.
         // Refuse any silent clamping: authored scale must be exact (N3).
+        let mut times = HashMap::with_capacity(selected.len());
+        find_key_times(&edit.after, &selected, &mut times);
         for k in &keys {
-            let actual = find_key(&edit.after, &k.id).ok_or(DialogError::Stale)?;
-            if (number(actual, "t", f64::NAN) - at(k)).abs() > 1e-8 {
+            let actual = times.get(k.id.as_str()).ok_or(DialogError::Stale)?;
+            if (actual - at(k.time, k.from)).abs() > 1e-8 {
                 return Err(DialogError::Invalid(COLLISION_ERROR));
             }
         }
         Ok(edit)
     }
     /// Pure frozen preflight. Call on a worker; never publish the scratch store.
-    fn prepare(&self, label: &str, commands: Vec<Command>) -> Result<PreparedEdit, DialogError> {
-        let root = self.root()?;
-        let mut scratch = DocumentStore::new_untitled(root);
+    fn plan(
+        &self,
+        label: &str,
+        commands: Vec<Command>,
+    ) -> Result<pm_kernel::Snapshot, DialogError> {
+        self.root()?;
+        let mut scratch = DocumentStore::scratch(&self.publication.snapshot);
         scratch
             .transact(label, Origin::Interface, &commands)
             .map_err(|e| DialogError::Kernel(e.to_string()))?;
-        let after = scratch
-            .snapshot()
+        Ok(scratch.snapshot())
+    }
+    fn prepare(&self, label: &str, commands: Vec<Command>) -> Result<PreparedEdit, DialogError> {
+        let after = self
+            .plan(label, commands)?
             .root()
             .ok_or(DialogError::Stale)?
             .to_value();
@@ -417,84 +394,116 @@ pub struct Key {
     pub incoming: TemporalEase,
     pub outgoing: TemporalEase,
 }
-fn collect_keys(layer: &Value, layer_id: &str, from: f64, duration: f64, out: &mut Vec<Key>) {
-    fn walk(v: &Value, path: &str, layer: &str, from: f64, duration: f64, out: &mut Vec<Key>) {
-        match v {
-            Value::Object(m) => {
-                if let Some(keys) = v.get("kf").and_then(Value::as_array) {
-                    for k in keys {
-                        if text(k, "i").is_empty() {
-                            continue;
-                        }
-                        let ease = |name: &str| {
-                            let e = k.get(name);
-                            TemporalEase {
-                                speed: e.map_or(0., |e| number(e, "speed", 0.)),
-                                influence: e
-                                    .map_or(100. / 3., |e| number(e, "influence", 100. / 3.)),
-                            }
-                        };
-                        out.push(Key {
-                            id: text(k, "i").into(),
-                            layer: layer.into(),
-                            track: path.into(),
-                            time: number(k, "t", 0.),
-                            from,
-                            duration,
-                            value: k.get("v").cloned().unwrap_or(Value::Null),
-                            incoming: ease("inEase"),
-                            outgoing: ease("outEase"),
-                        });
-                    }
-                }
-                for (k, v) in m {
-                    if k.as_str() != Some("kf") {
-                        walk(
-                            v,
-                            &format!("{path}.{}", k.to_string_lossy()),
-                            layer,
-                            from,
-                            duration,
-                            out,
-                        );
-                    }
-                }
-            }
-            Value::Array(a) => {
-                for (i, v) in a.iter().enumerate() {
-                    walk(v, &format!("{path}.{i}"), layer, from, duration, out);
-                }
-            }
-            _ => {}
-        }
+fn selected_keys<'a>(layers: impl Iterator<Item = &'a Node>, selected: &HashSet<&str>) -> Vec<Key> {
+    let mut out = Vec::new();
+    if selected.is_empty() {
+        return out;
     }
-    walk(layer, "", layer_id, from, duration, out)
+    let mut path = String::new();
+    for layer in layers {
+        visit_keys(layer, &mut path, &mut |track, k, id| {
+            if !selected.contains(id) {
+                return;
+            }
+            let ease = |name: &str| {
+                let e = k.get(name);
+                TemporalEase {
+                    speed: e.map_or(0., |e| number(e, "speed", 0.)),
+                    influence: e.map_or(100. / 3., |e| number(e, "influence", 100. / 3.)),
+                }
+            };
+            out.push(Key {
+                id: id.into(),
+                layer: text(layer, "id").into(),
+                track: track.into(),
+                time: number(k, "t", 0.),
+                from: number(layer, "from", 0.),
+                duration: number(layer, "dur", 0.),
+                value: k.get("v").map_or(Value::Null, Node::to_value),
+                incoming: ease("inEase"),
+                outgoing: ease("outEase"),
+            });
+        });
+    }
+    out
 }
-fn find_key<'a>(v: &'a Value, id: &str) -> Option<&'a Value> {
-    if text(v, "i") == id {
-        return Some(v);
+
+fn visit_keys(node: &Node, path: &mut String, visit: &mut impl FnMut(&str, &Node, &str)) {
+    use std::fmt::Write;
+    let len = path.len();
+    match node.kind() {
+        NodeKind::Object(m) => {
+            for key in node.get("kf").and_then(Node::as_array).unwrap_or_default() {
+                let id = text(key, "i");
+                if !id.is_empty() {
+                    visit(path, key, id);
+                }
+            }
+            for (field, child) in m.iter() {
+                if field.as_str() == Some("kf")
+                    || !matches!(child.kind(), NodeKind::Object(_) | NodeKind::Array(_))
+                {
+                    continue;
+                }
+                path.push('.');
+                match field.as_str() {
+                    Some(name) => path.push_str(name),
+                    None => path.push_str(&field.to_string_lossy()),
+                }
+                visit_keys(child, path, visit);
+                path.truncate(len);
+            }
+        }
+        NodeKind::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                write!(path, ".{i}").unwrap();
+                visit_keys(item, path, visit);
+                path.truncate(len);
+            }
+        }
+        _ => {}
+    }
+}
+
+// Keep the first occurrence, matching the planner's id lookup, and stop
+// walking as soon as the selected keys have all been accounted for.
+fn find_key_times<'a>(v: &'a Value, ids: &HashSet<&str>, times: &mut HashMap<&'a str, f64>) {
+    if times.len() == ids.len() {
+        return;
     }
     match v {
-        Value::Object(m) => m.iter().find_map(|(_, v)| find_key(v, id)),
-        Value::Array(a) => a.iter().find_map(|v| find_key(v, id)),
-        _ => None,
+        Value::Object(m) => {
+            if let Some(id) = v
+                .get("i")
+                .and_then(Value::as_str)
+                .filter(|id| ids.contains(id))
+            {
+                times
+                    .entry(id)
+                    .or_insert_with(|| v.get("t").and_then(Value::as_f64).unwrap_or(f64::NAN));
+            }
+            for (_, child) in m {
+                find_key_times(child, ids, times);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                find_key_times(item, ids, times);
+            }
+        }
+        _ => {}
     }
 }
-fn composition_names(root: &Value) -> Vec<String> {
+fn composition_names(root: &Node) -> Vec<String> {
     root.get("comps")
-        .and_then(Value::as_object)
+        .and_then(Node::as_object)
         .map_or_else(Vec::new, |m| {
             m.iter().map(|(_, c)| text(c, "name").into()).collect()
         })
 }
-fn array<'a>(v: &'a Value, key: &str) -> &'a [Value] {
-    v.get(key)
-        .and_then(Value::as_array)
-        .map_or(&[], |a| a.as_slice())
+fn number(v: &Node, key: &str, default: f64) -> f64 {
+    v.get(key).and_then(Node::as_f64).unwrap_or(default)
 }
-fn number(v: &Value, key: &str, default: f64) -> f64 {
-    v.get(key).and_then(Value::as_f64).unwrap_or(default)
-}
-fn text<'a>(v: &'a Value, key: &str) -> &'a str {
-    v.get(key).and_then(Value::as_str).unwrap_or("")
+fn text<'a>(v: &'a Node, key: &str) -> &'a str {
+    v.get(key).and_then(Node::as_str).unwrap_or("")
 }
