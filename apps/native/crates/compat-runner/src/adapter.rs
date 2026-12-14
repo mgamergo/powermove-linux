@@ -48,7 +48,7 @@ fn workspace(value: &pm_model::Value) -> Value {
     ]}})
 }
 fn wire(value: &pm_model::Value) -> Value {
-    serde_json::from_str(&pm_model::json::to_canonical_string(value)).expect("JSON model output")
+    pm_model::json::to_serde(value).expect("JSON model output")
 }
 fn ops(args: &Value) -> Result<Vec<Op>> {
     args["ops"]

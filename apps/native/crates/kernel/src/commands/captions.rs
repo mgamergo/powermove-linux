@@ -134,7 +134,7 @@ use pm_model::Map;
 use serde_json::{Value as Json, json};
 
 fn json(value: &Value) -> Result<Json, CommandError> {
-    serde_json::from_str(&pm_model::json::to_canonical_string(value)).map_err(|_| {
+    pm_model::json::to_serde(value).map_err(|_| {
         CommandError::Invalid("Caption input cannot be represented by the caption service".into())
     })
 }

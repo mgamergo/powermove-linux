@@ -344,9 +344,7 @@ impl MediaImporter for EngineJobs {
                 .snapshot
                 .root()
                 .and_then(|root| root.get("assets")?.get(asset)?.get("audioStreams"))
-                .and_then(|streams| {
-                    serde_json::from_str(&pm_model::json::to_canonical_string(streams)).ok()
-                });
+                .and_then(|streams| pm_model::json::to_serde(streams).ok());
             pm_builtins::media_import::relink_streams(
                 &mut metadata,
                 old.as_ref(),

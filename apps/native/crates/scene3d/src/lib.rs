@@ -32,7 +32,7 @@ pub fn to_model(v: &Value) -> pm_model::Value {
     pm_model::json::from_serde(v).expect("JSON is representable in pm-model")
 }
 pub fn from_model<T: pm_model::json::write::JsonTree>(v: &T) -> Result<Value> {
-    serde_json::from_str(&pm_model::json::to_canonical_string(v)).map_err(|e| Error(e.to_string()))
+    pm_model::json::to_serde(v).map_err(|e| Error(e.to_string()))
 }
 
 /// Copy just the fields a Studio operation reads, without walking other content.

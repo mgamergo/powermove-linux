@@ -19,7 +19,7 @@ use std::{
     },
 };
 pub(crate) fn wire<T: pm_model::json::write::JsonTree>(value: &T) -> Value {
-    serde_json::from_str(&pm_model::json::to_canonical_string(value)).expect("model JSON")
+    pm_model::json::to_serde(value).expect("model JSON")
 }
 /// The effect parameter rows a binding writes, or `None` if it may not. A
 /// row's own binding writes that row. A group writes several rows of one

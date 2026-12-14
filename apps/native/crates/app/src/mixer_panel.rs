@@ -457,7 +457,7 @@ impl Controller {
             let open = published.snapshot.open_comp();
             let comp = pm_kernel::model::comp_node(root, open.as_deref()).unwrap_or(root);
             let wire = |n: &pm_model::Node| -> Option<Value> {
-                serde_json::from_str(&pm_model::json::to_canonical_string(n)).ok()
+                pm_model::json::to_serde(n).ok()
             };
             let comp = wire(comp)?;
             let comps = root

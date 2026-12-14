@@ -50,7 +50,10 @@ impl Sync {
         }
         self.folders = folders.cloned();
         self.document = p.snapshot.doc_id;
-        let project = serde_json::json!({"assetFolders": folders.map(|n| serde_json::from_str::<serde_json::Value>(&pm_model::json::to_canonical_string(n)).unwrap_or_default())});
+        let mut project = serde_json::json!({});
+        project["assetFolders"] = folders
+            .and_then(|n| pm_model::json::to_serde(n).ok())
+            .unwrap_or_default();
         let roots = linked::roots(&project);
         let key = (p.snapshot.doc_id, roots.clone());
         if self.key.as_ref() != Some(&key) {

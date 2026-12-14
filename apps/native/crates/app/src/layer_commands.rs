@@ -732,7 +732,7 @@ fn hex_decode(text: &str) -> Result<Vec<u8>, String> {
 }
 
 fn value_to_json(value: &Value) -> Result<serde_json::Value, String> {
-    serde_json::from_str(&pm_model::json::to_canonical_string(value))
+    pm_model::json::to_serde(value)
         .map_err(|error| format!("project value does not encode as JSON: {error}"))
 }
 

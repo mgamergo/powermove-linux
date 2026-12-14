@@ -227,9 +227,8 @@ impl StoreDispatch for KernelStoreDispatch {
                     .rev()
                     .find(|entry| entry.id == id && entry.owner == self.owner)
                     .ok_or(Error::Invalid("Store command owner"))?;
-                let definition: Value =
-                    serde_json::from_str(&pm_model::json::to_canonical_string(&entry.definition))
-                        .map_err(|_| Error::Invalid("Store command"))?;
+                let definition: Value = pm_model::json::to_serde(&entry.definition)
+                    .map_err(|_| Error::Invalid("Store command"))?;
                 Ok(
                     json!({"callback":{"run":definition["run"],"when":definition.get("when"),"args":&params[1..]}}),
                 )

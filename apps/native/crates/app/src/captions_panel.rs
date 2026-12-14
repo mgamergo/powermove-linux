@@ -150,7 +150,7 @@ pub struct Doc {
     pub project: String,
 }
 fn wire(node: &pm_model::Node) -> Option<Value> {
-    serde_json::from_str(&pm_model::json::to_canonical_string(node)).ok()
+    pm_model::json::to_serde(node).ok()
 }
 /// Reads the published open composition (`None` without a document).
 pub fn read(published: &pm_kernel::Published) -> Option<Doc> {

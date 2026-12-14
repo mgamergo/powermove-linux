@@ -3599,7 +3599,7 @@ pub(crate) fn mod_records(
             let host = e
                 .source
                 .get("hostRecord")
-                .map(|h| serde_json::from_str::<Value>(&pm_model::json::to_canonical_string(h)))
+                .map(pm_model::json::to_serde)
                 .and_then(Result::ok)
                 .unwrap_or(Value::Null);
             let stopped = host["stopped"] == true;

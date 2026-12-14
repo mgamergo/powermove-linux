@@ -91,7 +91,7 @@ pub fn read_before(kernel: &KernelHandle, project: &str, comp: &str, writers: &[
     let Reply::Workspace(answer) = reply else {
         return None;
     };
-    let doc: Value = serde_json::from_str(&pm_model::json::to_canonical_string(&answer)).ok()?;
+    let doc: Value = pm_model::json::to_serde(&answer).ok()?;
     if doc.is_null() {
         return None;
     }

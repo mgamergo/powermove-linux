@@ -13,6 +13,7 @@ use pm_mcp::{
     services::{FrozenProject, McpServices},
     transport::ToolConnection,
 };
+#[cfg(test)]
 use pm_model::json::to_canonical_string;
 use pm_protocol::{
     color::{OutputColor, Precision},
@@ -1502,12 +1503,8 @@ impl EngineJobs {
         let comp = published.snapshot.render_comp();
         let comp = comp.as_str();
         let original = &published.snapshot.document;
-        let mut raw: Value = serde_json::from_str(&to_canonical_string(
-            &original
-                .to_value()
-                .ok_or_else(|| Error::invalid("Missing composition"))?,
-        ))
-        .map_err(failed)?;
+        let root = original.root().ok_or_else(|| Error::invalid("Missing composition"))?;
+        let mut raw = pm_model::json::to_serde(root).map_err(failed)?;
         // The stored document keeps every composition, the main one included,
         // under comps; a document without that entry keeps its layers at the root.
         let project_node = if raw["comps"].get(comp).is_some() {

@@ -31,8 +31,7 @@ pub fn prepare(root: &Node, args: &Value) -> Result<Prepared> {
                 if let Some(value) = entry.get(key) {
                     let value = match value {
                         pm_model::Value::String(text) => json!(text.to_string_lossy()),
-                        _ => serde_json::from_str(&pm_model::json::to_canonical_string(value))
-                            .unwrap_or(Value::Null),
+                        _ => pm_model::json::to_serde(value).unwrap_or(Value::Null),
                     };
                     item.insert(key.into(), value);
                 }
@@ -136,7 +135,7 @@ pub fn result(ack: Ack) -> Result<pm_model::Value> {
 /// Checked convenience projection for structured callers. Wire callers encode
 /// the model directly into MCP text so JavaScript UTF-16 remains exact.
 pub fn unicode(value: pm_model::Value) -> Result<Value> {
-    serde_json::from_str(&pm_model::json::to_canonical_string(&value)).map_err(|_| {
+    pm_model::json::to_serde(&value).map_err(|_| {
         Error::unavailable(
             "Structured Unicode projection of project notes; use the MCP text response",
         )

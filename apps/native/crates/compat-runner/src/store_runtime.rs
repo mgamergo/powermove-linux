@@ -110,7 +110,7 @@ impl StoreRuntimeHost {
         let source = &kernel.state().extensions[self.session.data_store.extension.as_str()].source;
         source
             .get("storeRuntimeStorageV1")
-            .map(|value| serde_json::from_str(&pm_model::json::to_canonical_string(value)))
+            .map(pm_model::json::to_serde)
             .transpose()
             .map(|value| value.unwrap_or_else(|| json!({})))
             .map_err(|_| Error::Invalid("Store runtime storage"))
@@ -183,9 +183,7 @@ impl StoreRuntimeHost {
                 .get("storePrivateStorageV1")
                 .and_then(pm_model::Value::as_object)
                 .and_then(|values| values.get(key))
-                .map(|value| {
-                    serde_json::from_str::<Value>(&pm_model::json::to_canonical_string(value))
-                })
+                .map(|value| pm_model::json::to_serde(value))
                 .transpose()
                 .map_err(|_| Error::Invalid("Store storage value"))?;
             return Ok(Some(

@@ -524,10 +524,7 @@ pub fn timeline_chrome(mut t: pm_design::Tokens, workspace: &pm_model::Value) ->
     let chrome = workspace
         .get("chrome")
         .and_then(|c| c.get("timeline"))
-        .map(|c| {
-            serde_json::from_str::<Value>(&pm_model::json::to_canonical_string(c))
-                .unwrap_or(Value::Null)
-        })
+        .map(|c| pm_model::json::to_serde(c).unwrap_or(Value::Null))
         .unwrap_or(Value::Null);
     // Main rounds the three lengths and keeps fractional key and corner sizes.
     let field = |key: &str, low: f64, high: f64, round: bool| {

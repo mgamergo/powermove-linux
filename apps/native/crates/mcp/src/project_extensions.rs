@@ -677,7 +677,7 @@ fn model_value(value: Value) -> Result<pm_model::Value, String> {
 }
 
 fn wire(value: &pm_model::Value) -> Result<Value, String> {
-    serde_json::from_str(&pm_model::json::to_canonical_string(value)).map_err(|e| e.to_string())
+    pm_model::json::to_serde(value).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

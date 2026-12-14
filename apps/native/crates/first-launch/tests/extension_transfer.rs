@@ -184,7 +184,7 @@ fn missing_or_unreadable_source_has_reason_and_run_writes_nothing() {
     use std::os::unix::fs::PermissionsExt;
     let (_t, c) = fixture();
     let ext = c.electron_profile.join("extensions");
-    fs::set_permissions(&ext, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(&ext, fs::Permissions::from_mode(0o000)).unwrap();
     assert!(scan(&c).unwrap().source_issue.is_some());
     assert!(run(&c, |_| {}, check).is_err());
     assert!(!c.native_profile.join("extension-import").exists());

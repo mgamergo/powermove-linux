@@ -239,7 +239,7 @@ impl EffectIndex {
                     let catalog = pm_fx_defs::catalog::EffectCatalog::new(vec![definition]);
                     let Ok(catalog) = catalog else { continue };
                     let version = effect.get("version").and_then(|node| {
-                        serde_json::from_str(&pm_model::json::to_canonical_string(node)).ok()
+                        pm_model::json::to_serde(node).ok()
                     });
                     let Ok(definition) = catalog.instance(kind, version.as_ref()) else {
                         continue;

@@ -68,8 +68,7 @@ pub fn panel(
 pub(crate) struct WorkspaceJson(Option<(pm_model::Value, Value)>);
 impl WorkspaceJson {
     fn convert(workspace: &pm_model::Value) -> Value {
-        serde_json::from_str::<Value>(&pm_model::json::to_canonical_string(workspace))
-            .unwrap_or_default()
+        pm_model::json::to_serde(workspace).unwrap_or_default()
     }
     /// Exactly `publication(builds, json(before), json(after))`.
     pub(crate) fn follow(
@@ -600,7 +599,7 @@ fn bind(control: &Value) -> Bind {
 }
 
 fn json_of(node: Option<&pm_model::doc::Node>) -> Value {
-    node.map(|n| serde_json::from_str(&pm_model::json::to_canonical_string(n)).unwrap_or_default())
+    node.map(|n| pm_model::json::to_serde(n).unwrap_or_default())
         .unwrap_or_default()
 }
 /// The open composition's node (`comps/<compId>`, else the root).

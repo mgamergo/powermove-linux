@@ -973,7 +973,7 @@ pub fn saved_builtin_definition(
     height: f64,
 ) -> Result<EffectDefinition, CommandError> {
     let version = version
-        .map(|v| serde_json::from_str::<serde_json::Value>(&pm_model::json::to_canonical_string(v)))
+        .map(pm_model::json::to_serde)
         .transpose()
         .map_err(|e| CommandError::Invalid(e.to_string()))?;
     let def = pm_fx_defs::catalog::definition_for_file(

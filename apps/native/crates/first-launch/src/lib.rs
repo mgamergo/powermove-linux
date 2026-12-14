@@ -31,7 +31,7 @@ use pm_kernel::{
     session::{ShellCall, ShellReply},
     state::{ExtensionEntry, StateOp, StateTransaction},
 };
-use pm_model::json::{Value as KernelValue, parse, to_canonical_string};
+use pm_model::json::{Value as KernelValue, from_serde, to_canonical_string};
 pub use pm_native_migrate::source_access;
 use pm_native_migrate::{
     indexeddb, local_storage,
@@ -1179,10 +1179,10 @@ fn library(
     Ok(())
 }
 fn as_json(v: &KernelValue) -> Result<serde_json::Value> {
-    Ok(serde_json::from_str(&to_canonical_string(v))?)
+    Ok(pm_model::json::to_serde(v)?)
 }
 fn to_kernel(v: &serde_json::Value) -> Result<KernelValue> {
-    parse(&serde_json::to_string(v)?).map_err(|_| anyhow::anyhow!("invalid migration JSON"))
+    from_serde(v).map_err(|_| anyhow::anyhow!("invalid migration JSON"))
 }
 /// Registers shared extension copies and applies `ops`, through the kernel so
 /// its durable state record stays the one authority on settings.

@@ -224,7 +224,7 @@ pub(crate) fn validate_handles(layer: &Value) -> Result<(), crate::error::Comman
             })
         })
         .collect::<Vec<_>>();
-    let raw = serde_json::from_str(&pm_model::json::to_canonical_string(raw))
+    let raw = pm_model::json::to_serde(raw)
         .map_err(|_| crate::error::CommandError::Invalid("Invalid viewerHandles".into()))?;
     pm_fx_defs::handles::parse(Some(&raw), &params)
         .map(|_| ())

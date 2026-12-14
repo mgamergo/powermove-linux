@@ -19,7 +19,7 @@ pub fn stored(state: &pm_kernel::state::StateSnapshot) -> Keymap {
     state
         .settings
         .get(SETTING)
-        .and_then(|v| serde_json::from_str(&pm_model::json::to_canonical_string(v)).ok())
+        .and_then(|v| pm_model::json::to_serde(v).ok())
         .and_then(|v| keymap::parse(&v).ok())
         .unwrap_or_default()
 }

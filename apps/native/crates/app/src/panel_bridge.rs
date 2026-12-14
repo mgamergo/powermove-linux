@@ -3155,7 +3155,7 @@ fn req_str_any(args: &Value, keys: &[&str]) -> Result<String> {
 }
 
 fn model_to_json(v: &pm_model::Value) -> Value {
-    serde_json::from_str(&pm_model::json::to_canonical_string(v)).unwrap_or(Value::Null)
+    pm_model::json::to_serde(v).unwrap_or(Value::Null)
 }
 
 fn json_to_model(v: &Value) -> Result<pm_model::Value> {
@@ -3231,7 +3231,7 @@ fn persist_keymap_sync(
     km: &pm_shell::keymap::Keymap,
     cx: &mut App,
 ) {
-    let Ok(value) = pm_model::json::parse(&pm_shell::keymap::to_value(km).to_string()) else {
+    let Ok(value) = pm_model::json::from_serde(&pm_shell::keymap::to_value(km)) else {
         return;
     };
     c.update(cx, |c, cx| {

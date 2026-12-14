@@ -85,7 +85,7 @@ pub fn rows_for(all: &[Value], project: &str) -> Vec<Row> {
 }
 
 fn kernel_value(value: &pm_model::Value) -> Value {
-    serde_json::from_str(&pm_model::json::to_canonical_string(value)).unwrap_or(Value::Null)
+    pm_model::json::to_serde(value).unwrap_or(Value::Null)
 }
 fn model_value(value: &Value) -> Option<pm_model::Value> {
     pm_model::json::from_serde(value).ok()

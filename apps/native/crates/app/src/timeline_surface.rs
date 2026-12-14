@@ -7938,7 +7938,7 @@ impl ModelPresenter for Presenter<'_> {
             return vec![];
         };
         let raw: serde_json::Value =
-            serde_json::from_str(&pm_model::json::to_canonical_string(animators))
+            pm_model::json::to_serde(animators)
                 .unwrap_or_default();
         if !raw.as_array().into_iter().flatten().any(|animator| {
             animator["enabled"] != false

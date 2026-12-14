@@ -62,10 +62,7 @@ impl Drop for HeldCut {
 /// The open composition as MCP plans edits on it.
 pub fn realized(p: &Published) -> Option<Value> {
     let value = p.snapshot.document.to_value()?;
-    serde_json::from_str(&pm_model::json::to_canonical_string(
-        &pm_model::canonical::realize_project(value),
-    ))
-    .ok()
+    pm_model::json::to_serde(&pm_model::canonical::realize_project(value)).ok()
 }
 /// The cut `id` as listed: its join time and length.
 pub fn find(p: &Value, id: &str) -> Option<Value> {

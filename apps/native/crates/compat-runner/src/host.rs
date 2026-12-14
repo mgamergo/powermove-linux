@@ -2103,12 +2103,7 @@ impl Owner {
                     .into_iter()
                     .flatten()
                     .filter(|entry| entry.owner == *owner)
-                    .filter_map(|entry| {
-                        serde_json::from_str::<Value>(&pm_model::json::to_canonical_string(
-                            &entry.definition,
-                        ))
-                        .ok()
-                    })
+                    .filter_map(|entry| pm_model::json::to_serde(&entry.definition).ok())
                     .map(|mut item| {
                         // Panels name the helper whose page draws them, and which run of it.
                         if kind == "panels" {

@@ -443,10 +443,7 @@ impl crate::Kernel {
             self.state.settings.get(key)
         };
         value
-            .map(|value| {
-                serde_json::from_str(&pm_model::json::to_canonical_string(value))
-                    .map_err(storage_error)
-            })
+            .map(|value| pm_model::json::to_serde(value).map_err(storage_error))
             .transpose()
     }
 

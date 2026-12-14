@@ -19,7 +19,7 @@ impl Global for Looks {}
 fn setting(kernel: &KernelHandle, key: &str) -> Option<Value> {
     let state = kernel.state();
     let value = state.settings.get(key)?;
-    serde_json::from_str(&pm_model::json::to_canonical_string(value)).ok()
+    pm_model::json::to_serde(value).ok()
 }
 
 /// The selection, read from the settings the first time.

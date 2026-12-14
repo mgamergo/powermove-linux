@@ -485,7 +485,7 @@ fn gradient_stops_at(
             .and_then(|key| key.get("v"))
     }
     .ok_or_else(|| CommandError::Invalid("Gradient stops were not found".into()))?;
-    let raw = serde_json::from_str(&pm_model::json::to_canonical_string(value))
+    let raw = pm_model::json::to_serde(value)
         .map_err(|_| CommandError::Invalid("Gradient stops were not found".into()))?;
     pm_fx_defs::handles::validate_stops(&raw).map_err(CommandError::Invalid)
 }

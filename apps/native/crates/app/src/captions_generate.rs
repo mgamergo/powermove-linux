@@ -103,7 +103,7 @@ pub fn open_comp(published: &Published) -> Option<(String, Value)> {
     let root = published.snapshot.root()?;
     let id = published.snapshot.open_comp();
     let node = pm_kernel::model::comp_node(root, id.as_deref()).unwrap_or(root);
-    let comp: Value = serde_json::from_str(&pm_model::json::to_canonical_string(node)).ok()?;
+    let comp: Value = pm_model::json::to_serde(node).ok()?;
     Some((published.snapshot.render_comp(), comp))
 }
 /// The composition an agent names by `compositionId` (the root's id or a
@@ -123,7 +123,7 @@ pub fn composition(published: &Published, wanted: Option<&str>) -> Option<(Strin
         None if root.get("compId").and_then(pm_model::Node::as_str) == Some(id) => root,
         None => return None,
     };
-    let comp = serde_json::from_str(&pm_model::json::to_canonical_string(node)).ok()?;
+    let comp = pm_model::json::to_serde(node).ok()?;
     Some((id.to_owned(), comp))
 }
 /// The clip's composition → source map: two samples when constant, else the

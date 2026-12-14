@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 pub type FrameCapture = dyn Fn(&str, u64, u64, f64) -> Result<Vec<u8>, String> + Send + Sync;
 fn json_value(v: &pm_model::Node) -> Value {
-    serde_json::from_str(&pm_model::json::to_canonical_string(v)).unwrap_or(Value::Null)
+    pm_model::json::to_serde(v).unwrap_or(Value::Null)
 }
 pub fn append(
     kernel: &KernelHandle,
