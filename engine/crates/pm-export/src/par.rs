@@ -252,7 +252,7 @@ pub(crate) fn rows_limited<T: Send>(
     if row_len == 0 || out.is_empty() {
         return;
     }
-    let total = out.len() / row_len;
+    let total = out.len().div_ceil(row_len);
     let threads = threads_for(total, max_threads);
     let refresh = QOS_REFRESH.with(|slot| slot.borrow().clone());
     if threads <= 1 {
