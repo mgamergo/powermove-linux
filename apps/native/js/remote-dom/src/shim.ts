@@ -124,8 +124,9 @@ function patchDOM() {
     const original = parentPrototype[name];
     parentPrototype[name] = function (selector: string) {
       if (!dynamicSelector.test(selector)) return original.call(this, selector);
-      const result = query(this, selector);
-      return name === 'querySelector' ? (result[0] ?? null) : result;
+      // LinkeDOM delegates document queries with a cursor containing only ownerDocument.
+      const root = this.nodeType ? this : this.ownerDocument;
+      return query(root, selector, name === 'querySelector');
     };
   }
   ep.setAttributeNS = function (namespace: string | null, name: string, value: string) {

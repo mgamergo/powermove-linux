@@ -1,4 +1,4 @@
-import { and, desc, eq, gte, inArray, isNull, lt, notInArray, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray, isNull, notInArray, sql } from 'drizzle-orm';
 import type { Db } from '../db/client';
 import { billingReversals, creditLedger, extraUsagePauses, subscriptions } from '../db/schema';
 import { PLANS, isPlanId, planById } from './plans';

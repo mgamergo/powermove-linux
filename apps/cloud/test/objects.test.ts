@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { eq, sql } from 'drizzle-orm';
+import { eq } from 'drizzle-orm';
 import { createApp } from '../src/app';
 import { claimGcCandidates, runGc, sweepClaimed } from '../src/gc';
 import { objectLeases, objects, publishers, releaseObjects, releases, repos } from '../src/db/schema';
@@ -12,7 +12,6 @@ const blob = (text: string) => new TextEncoder().encode(text);
 async function object(type: 'blob' | 'tree' | 'commit', body: Uint8Array) {
   return { sha: await hashObject(type, body), bytes: await encodeLoose(type, body), type, body };
 }
-type Obj = Awaited<ReturnType<typeof object>>;
 function form(parts: {
   sha: string;
   bytes: Uint8Array;

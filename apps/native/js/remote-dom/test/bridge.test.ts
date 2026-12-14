@@ -773,6 +773,37 @@ test('multi-select, live :checked queries, programmatic deselection and checkbox
   h.close();
 });
 
+test('live selectors preserve order, scope and sibling relations across form edits', () => {
+  const h = harness();
+  try {
+    const d: Document = h.shim.document;
+    const root = d.createElement('section');
+    root.innerHTML =
+      '<div><input type="checkbox"> text <input type="checkbox"></div><button></button><input type="checkbox">';
+    const [a, b, c] = root.querySelectorAll('input');
+    const outside = d.createElement('input');
+    outside.type = 'checkbox';
+    d.body.append(root, outside);
+    a.checked = c.checked = outside.checked = true;
+    expect(d.querySelector(':checked')).toBe(a);
+    expect([...d.querySelectorAll(':checked')]).toEqual([a, c, outside]);
+    expect(root.querySelector(':checked')).toBe(a);
+    expect([...root.querySelectorAll(':checked')]).toEqual([a, c]);
+    expect([...root.querySelectorAll(':scope > :checked')]).toEqual([c]);
+    expect(root.querySelector('div:has(:checked)')).toBe(a.parentElement);
+    expect(root.querySelector(':checked + :enabled')).toBe(b);
+    expect(root.querySelector(':scope + :checked')).toBeNull();
+    a.checked = false;
+    b.checked = b.disabled = true;
+    expect(root.querySelector(':checked')).toBe(b);
+    expect([...root.querySelectorAll(':checked:not(:disabled)')]).toEqual([c]);
+    expect(b.matches(':checked:disabled')).toBe(true);
+    expect(root.querySelector(':focus')).toBeNull();
+  } finally {
+    h.close();
+  }
+});
+
 test('mixed tree mutations and keyed moves agree with an independent real DOM over 100 batches', async () => {
   const h = harness(),
     d = h.shim.document;

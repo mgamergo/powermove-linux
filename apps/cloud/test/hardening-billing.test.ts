@@ -54,7 +54,7 @@ test('1. only a currently paid entitlement spends: active or trialing; past_due,
   }));
 
 /** A paid invoice for `sub`, shaped like Stripe's, with the given lines. */
-function invoiceOf(s: Stack, sub: Record<string, any>, lines: Array<{ price: string; subscription?: string; period?: { start: number; end: number }; amount?: number }>, extra: Record<string, unknown> = {}) {
+function invoiceOf(sub: Record<string, any>, lines: Array<{ price: string; subscription?: string; period?: { start: number; end: number }; amount?: number }>, extra: Record<string, unknown> = {}) {
   const item = sub.items.data[0];
   return {
     id: `in_test${crypto.randomUUID().replaceAll('-', '').slice(0, 16)}`, object: 'invoice', customer: sub.customer, billing_reason: 'subscription_cycle', status: 'paid', currency: 'usd',
@@ -76,14 +76,14 @@ test('2. invoice.paid grants only for a paid invoice that took money, from its e
       Object.assign(sub.items.data[0], { current_period_start: start, current_period_end: end });
       const period = { start, end };
       const aerolite = priceId(s.stripe, 'powermove_aerolite_monthly');
-      await s.stripe.emit('invoice.paid', invoiceOf(s, sub, [{ price: aerolite, period }], { amount_paid: 0 }));
-      await s.stripe.emit('invoice.paid', invoiceOf(s, sub, [{ price: aerolite, period }], { status: 'open' }));
-      await s.stripe.emit('invoice.paid', invoiceOf(s, sub, [{ price: 'price_somethingelse', period }]));
-      await s.stripe.emit('invoice.paid', invoiceOf(s, sub, [{ price: aerolite, period, subscription: 'sub_another' }]));
+      await s.stripe.emit('invoice.paid', invoiceOf(sub, [{ price: aerolite, period }], { amount_paid: 0 }));
+      await s.stripe.emit('invoice.paid', invoiceOf(sub, [{ price: aerolite, period }], { status: 'open' }));
+      await s.stripe.emit('invoice.paid', invoiceOf(sub, [{ price: 'price_somethingelse', period }]));
+      await s.stripe.emit('invoice.paid', invoiceOf(sub, [{ price: aerolite, period, subscription: 'sub_another' }]));
       expect(await grants(data, s.user.id)).toHaveLength(1);
       // The right one: credits for the line's own period, unrelated lines ignored.
       const linePeriod = { start: start + 3600, end: end - 3600 };
-      await s.stripe.emit('invoice.paid', invoiceOf(s, sub, [{ price: 'price_unrelated', amount: 5000 }, { price: aerolite, period: linePeriod }]));
+      await s.stripe.emit('invoice.paid', invoiceOf(sub, [{ price: 'price_unrelated', amount: 5000 }, { price: aerolite, period: linePeriod }]));
       const rows = await grants(data, s.user.id);
       expect(rows).toHaveLength(2);
       expect(rows[1]).toMatchObject({ credits: 1000 });
@@ -105,7 +105,7 @@ test('7. ownership comes only from the Worker’s customer mapping; client_refer
       s.stripe.state.subscriptions.set(sub.id, sub);
       await s.stripe.emit('customer.subscription.created', sub);
       await s.stripe.emit('checkout.session.completed', { id: 'cs_attacker0001', object: 'checkout.session', mode: 'subscription', customer: sub.customer, subscription: sub.id, client_reference_id: victim.id, metadata: { userId: victim.id } });
-      await s.stripe.emit('invoice.paid', invoiceOf(s, sub, [{ price: aerolite.id }], { billing_reason: 'subscription_create' }));
+      await s.stripe.emit('invoice.paid', invoiceOf(sub, [{ price: aerolite.id }], { billing_reason: 'subscription_create' }));
       expect(await data.db.select().from(subscriptions)).toHaveLength(0);
       expect(await grants(data, victim.id)).toHaveLength(0);
       // A price that merely carries Aerolite's lookup key and metadata is not Aerolite.
@@ -116,7 +116,7 @@ test('7. ownership comes only from the Worker’s customer mapping; client_refer
       expect((await data.db.select().from(subscriptions).where(eq(subscriptions.id, subscriptionId)))[0]!.stripePriceId).toBe(aerolite.id);
       // An invoice whose customer isn't its subscription's: ignored.
       const before = (await grants(data, s.user.id)).length;
-      await s.stripe.emit('invoice.paid', invoiceOf(s, real, [{ price: aerolite.id, period: { start: now + 9_000_000, end: now + 9_100_000 } }], { customer: 'cus_someoneelse' }));
+      await s.stripe.emit('invoice.paid', invoiceOf(real, [{ price: aerolite.id, period: { start: now + 9_000_000, end: now + 9_100_000 } }], { customer: 'cus_someoneelse' }));
       expect(await grants(data, s.user.id)).toHaveLength(before);
     } finally { await s.stop(); }
   }));
@@ -160,7 +160,7 @@ test('2b. a $0 invoice grants only when our own comp coupon zeroed it', async ()
       const start = sub.items.data[0].current_period_end, end = start + 30 * 86_400;
       Object.assign(sub.items.data[0], { current_period_start: start, current_period_end: end });
       const aerolite = priceId(s.stripe, 'powermove_aerolite_monthly');
-      const zero = (coupon: string) => invoiceOf(s, sub, [{ price: aerolite, period: { start, end }, amount: 0 }], { amount_paid: 0, amount_due: 0, discounts: [{ id: 'di_x', object: 'discount', source: { type: 'coupon', coupon } }] });
+      const zero = (coupon: string) => invoiceOf(sub, [{ price: aerolite, period: { start, end }, amount: 0 }], { amount_paid: 0, amount_due: 0, discounts: [{ id: 'di_x', object: 'discount', source: { type: 'coupon', coupon } }] });
       await s.stripe.emit('invoice.paid', zero('someone-elses-coupon'));
       expect(await grants(data, s.user.id)).toHaveLength(1);
       await s.stripe.emit('invoice.paid', zero('comp-forever'));

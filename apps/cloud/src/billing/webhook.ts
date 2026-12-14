@@ -29,7 +29,7 @@ type Pending = Array<{ event: string; userId: string; properties: Record<string,
 
 export async function processEvent(data: Data, env: CloudflareBindings, event: Stripe.Event, emit?: Emit): Promise<boolean> {
   const pending: Pending = [];
-  const apply = HANDLED.has(event.type) ? await prepare(env, data.db, event, pending) : null;
+  const apply = HANDLED.has(event.type) ? await prepare(env, event, pending) : null;
   const result = await data.tx(async (tx) => {
     const fresh = await tx.insert(stripeEvents).values({ id: event.id, type: event.type }).onConflictDoNothing().returning({ id: stripeEvents.id });
     if (fresh.length === 0) return { processed: false, userId: null };
@@ -81,7 +81,7 @@ async function invoiceOfCharge(env: CloudflareBindings, charge: Stripe.Charge): 
   return invoiceId ? { invoiceId, customerId: idOf(charge.customer as string | { id: string } | null) } : null;
 }
 
-async function prepare(env: CloudflareBindings, db: Db, event: Stripe.Event, pending: Pending): Promise<Apply | null> {
+async function prepare(env: CloudflareBindings, event: Stripe.Event, pending: Pending): Promise<Apply | null> {
   const at = new Date(event.created * 1000);
   switch (event.type) {
     case 'checkout.session.completed':

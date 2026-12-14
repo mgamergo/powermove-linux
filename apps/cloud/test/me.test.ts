@@ -5,11 +5,6 @@ import { makeEnv } from './env';
 import { seedSession } from './helpers';
 import { installs, objectLeases, objects, publishers, releases, repos } from '../src/db/schema';
 import { eq } from 'drizzle-orm';
-const app = createApp({
-  data: () => {
-    throw new Error('replaced');
-  },
-});
 function api(data: Parameters<typeof makeEnv>[0]) {
   return createApp({ data: () => data });
 }

@@ -2,6 +2,7 @@ import { expect, test } from 'bun:test';
 import { ne } from 'drizzle-orm';
 import { withData } from './db';
 import { billing, frames, fxReduce, periodOf, stack, subscribe, type Stack } from './billing-helpers';
+import type { Data } from '../src/db/client';
 import { creditLedger } from '../src/db/schema';
 import { consume } from '../src/abuse';
 import { MODELS, modelById } from '../src/aero/catalogue';
@@ -13,7 +14,7 @@ const TOOLS = [{ type: 'function', function: { name: 'read_file', description: '
 const SYSTEM = { role: 'system', content: 'You are Aero, the agent in Powermove.' };
 const chat = (s: Stack, body: Record<string, unknown>, headers: Record<string, string> = {}) =>
   s.request('/v2/aero/chat/completions', { json: { stream: true, stream_options: { include_usage: true }, ...body } }, { ...s.user.headers, ...headers });
-const spends = async (s: Stack, data: Parameters<Parameters<typeof withData>[0]>[0]) => data.db.select().from(creditLedger).where(ne(creditLedger.kind, 'grant'));
+const spends = async (data: Data) => data.db.select().from(creditLedger).where(ne(creditLedger.kind, 'grant'));
 
 test('the catalogue: v1 shape, provider ids, efforts, one default', async () =>
   withData(async (data) => {
@@ -123,7 +124,7 @@ for (const model of ['openai/gpt-6.2-sol', 'anthropic/claude-opus-5-5']) {
         expect(last.choices).toEqual([]);
         expect(last.usage.prompt_tokens).toBeGreaterThan(0);
         // One ledger row, from the provider's reported usage.
-        const rows = await spends(s, data);
+        const rows = await spends(data);
         expect(rows).toHaveLength(1);
         const row = rows[0]!;
         expect(row.idempotencyKey).toBe(`request:${s.user.id}:req-tool-turn-1`);
@@ -161,7 +162,7 @@ for (const model of ['openai/gpt-6.2-sol', 'anthropic/claude-opus-5-5']) {
         } else {
           expect(JSON.stringify(sent.input)).toContain('sim-encrypted-reasoning');
         }
-        expect(await spends(s, data)).toHaveLength(2);
+        expect(await spends(data)).toHaveLength(2);
       } finally { await s.stop(); }
     }));
 }
@@ -207,7 +208,7 @@ test('a replayed request id is refused and meters nothing twice', async () =>
       const again = await chat(s, body, { 'X-Powermove-Request-Id': 'req-replayed-0001' });
       expect(again.status).toBe(409);
       expect(await again.json() as unknown).toEqual({ error: { code: 'duplicate_request' } });
-      expect(await spends(s, data)).toHaveLength(1);
+      expect(await spends(data)).toHaveLength(1);
       expect(s.ai.requests).toHaveLength(1);
     } finally { await s.stop(); }
   }));
@@ -225,15 +226,15 @@ test('a client that aborts mid-stream: the provider stream is read to its end an
       let seen = '';
       while (!seen.includes('word3')) seen += decoder.decode((await reader.read()).value);
       await reader.cancel();
-      let rows = await spends(s, data);
-      for (let i = 0; i < 200 && rows[0]?.kind !== 'spend'; i++) { await new Promise(resolve => setTimeout(resolve, 20)); rows = await spends(s, data); }
+      let rows = await spends(data);
+      for (let i = 0; i < 200 && rows[0]?.kind !== 'spend'; i++) { await new Promise(resolve => setTimeout(resolve, 20)); rows = await spends(data); }
       expect(rows).toHaveLength(1);
       expect(rows[0]).toMatchObject({ kind: 'spend', usageSource: 'reported', estimated: false, inputTokens: 2_030, cachedInputTokens: 2_000, outputTokens: 700 });
       // $4/M fresh, $0.20/M cache read, $20/M output.
       expect(rows[0]!.costNanoUsd).toBe(30 * 4_000 + 2_000 * 200 + 700 * 20_000);
       expect(s.ai.aborted).toBe(0);
       await new Promise(resolve => setTimeout(resolve, 100));
-      expect(await spends(s, data)).toHaveLength(1);
+      expect(await spends(data)).toHaveLength(1);
     } finally { await s.stop(); }
   }));
 

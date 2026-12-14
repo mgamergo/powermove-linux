@@ -53,7 +53,7 @@ function listingQuery(db: Db) {
 async function listing(db: Db, row: ListingRow) {
   return toListing(row.repo, row.extension, row.owner, row.latest, await lineageFor(db, row.repo));
 }
-function browseFilter(v: Viewer) {
+function browseFilter() {
   return and(
     eq(repos.visibility, 'public'),
     eq(repos.moderation, 'none'),
@@ -182,7 +182,7 @@ export const storeRoutes = new Hono<Env>()
   .get('/browse', async (c) => {
     const db = c.var.data.db, v = await viewer(c);
     // Browse still loads the catalog; a later windowed section query can cap this at the database.
-    const base = await listingQuery(db).where(browseFilter(v));
+    const base = await listingQuery(db).where(browseFilter());
     const available = new Map(
       base.filter((row) => canBrowse(row.repo, v) && row.latest).map((row) => [row.repo.id, row]),
     );
@@ -255,7 +255,7 @@ export const storeRoutes = new Hono<Env>()
       )
       : undefined;
     const rows = await listingQuery(db).where(
-      and(browseFilter(v), query.category ? eq(extensions.category, query.category) : undefined, search, keyset),
+      and(browseFilter(), query.category ? eq(extensions.category, query.category) : undefined, search, keyset),
     )
       .orderBy(sort === 'name' ? asc(extensions.name) : desc(column), sort === 'name' ? asc(repos.id) : desc(repos.id))
       .limit(limit + 1);
