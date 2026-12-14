@@ -1627,8 +1627,8 @@ fn dispatch_local_control(
         }
 
         // --- Fonts ---
-        "fonts.list" => Ok(json!(list_system_fonts())),
-        "fonts.measure" => measure_font(args),
+        "fonts.list" => Ok(json!(crate::fonts::families())),
+        "fonts.measure" => crate::fonts::measure(args, 1.25),
 
         // --- Extended Panels ---
         "panels.slots" => {
@@ -2018,93 +2018,6 @@ fn parse_keys(v: Option<&Value>) -> Result<Vec<String>> {
         }
         _ => Err(Error::invalid("Expected keys string or string[]")),
     }
-}
-
-fn list_system_fonts() -> Vec<String> {
-    static FONTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    FONTS
-        .get_or_init(|| {
-            #[cfg(target_os = "macos")]
-            let mut names = if let Some(reg) = pm_text::registry::CoreTextRegistry::try_new() {
-                reg.family_names()
-            } else {
-                let mut families: Vec<String> = pm_text::system_fonts::available_files()
-                    .into_iter()
-                    .filter_map(|p| {
-                        p.file_stem()
-                            .and_then(|s| s.to_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                    })
-                    .collect();
-                for standard in ["Inter", "SF Pro Display", "Helvetica Neue", "Arial", "Menlo"] {
-                    families.push(standard.to_owned());
-                }
-                families
-            };
-            #[cfg(not(target_os = "macos"))]
-            let mut names = vec![
-                "Inter".into(),
-                "SF Pro Display".into(),
-                "Helvetica Neue".into(),
-                "Arial".into(),
-                "Menlo".into(),
-            ];
-            names.sort();
-            names.dedup();
-            names
-        })
-        .clone()
-}
-
-fn measure_font(args: &Value) -> Result<Value> {
-    let text = args["text"]
-        .as_str()
-        .ok_or_else(|| Error::invalid("fonts.measure requires text"))?;
-    let font = args["font"].as_str().unwrap_or("Inter");
-    let size = args["size"].as_f64().filter(|n| n.is_finite() && *n > 0.0).unwrap_or(16.0);
-    let line_height = args["lineHeight"]
-        .as_f64()
-        .filter(|n| n.is_finite() && *n > 0.0)
-        .unwrap_or(size * 1.25);
-    let max_width = args["maxWidth"].as_f64().filter(|n| n.is_finite() && *n > 0.0);
-
-    // Character-advance estimation scaled cleanly to font size; host services
-    // can override with full CoreText/Parley shaping when mounted in GPUI.
-    let avg_char_w = size * 0.54;
-    let raw_lines: Vec<&str> = text.split('\n').collect();
-    let mut width: f64 = 0.0;
-    let mut line_count: usize = 0;
-    for raw in raw_lines {
-        let chars = raw.chars().count() as f64;
-        let line_w = chars * avg_char_w;
-        if let Some(mw) = max_width
-            && line_w > mw
-            && !raw.is_empty()
-        {
-            let wrapped = (line_w / mw).ceil().max(1.0) as usize;
-            line_count += wrapped;
-            width = width.max(mw);
-        } else {
-            line_count += 1;
-            width = width.max(line_w);
-        }
-    }
-    let line_count = line_count.max(1);
-    let height = (line_count as f64) * line_height;
-    let ascent = size * 0.8;
-    let descent = size * 0.2;
-    Ok(json!({
-        "font": font,
-        "size": size,
-        "width": (width * 100.0).round() / 100.0,
-        "height": (height * 100.0).round() / 100.0,
-        "ascent": (ascent * 100.0).round() / 100.0,
-        "descent": (descent * 100.0).round() / 100.0,
-        "lineHeight": (line_height * 100.0).round() / 100.0,
-        "lines": line_count,
-    }))
 }
 
 fn opt_str(v: &Value, key: &str) -> Result<Option<String>> {

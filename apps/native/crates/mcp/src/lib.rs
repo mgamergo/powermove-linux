@@ -20,6 +20,7 @@ pub mod effect;
 pub mod effect_lab;
 pub mod export_jobs;
 pub mod extensions;
+pub mod fonts;
 pub mod inspection;
 pub mod integrity;
 pub mod join_card;

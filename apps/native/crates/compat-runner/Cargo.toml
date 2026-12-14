@@ -49,7 +49,6 @@ objc2-foundation = "0.3.2"
 objc2-core-foundation = { version = "0.3.2", features = ["CFBase", "CFCGTypes", "CFData", "CFDictionary", "CFNumber", "CFString"] }
 objc2-core-graphics = { version = "0.3.2", features = ["CGBitmapContext", "CGColorSpace", "CGContext", "CGImage"] }
 objc2-image-io = { version = "0.3.2", features = ["CGImageDestination", "CGImageSource", "objc2-core-graphics"] }
-objc2-core-text = { version = "0.3.2", default-features = false, features = ["std", "CTFontManager"] }
 objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["std", "AVAsset", "AVAssetImageGenerator", "objc2-core-graphics", "objc2-core-media"] }
 objc2-core-media = { version = "0.3.2", default-features = false, features = ["std", "CMTime"] }
 

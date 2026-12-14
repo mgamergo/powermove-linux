@@ -3518,8 +3518,8 @@ fn dispatch_control_sync_inner(
         | "keymap.set" => dispatch_keymap_control(c, editor, op, args, cx),
         "viewport.get" | "viewport.set" => dispatch_viewport_control(windows, c, args, cx),
         "timelineUi.get" => Ok(serde_json::to_value(read_timeline_ui(windows, c, cx)).unwrap_or(Value::Null)),
-        "fonts.list" => Ok(json!(list_live_fonts())),
-        "fonts.measure" => measure_live_font(args),
+        "fonts.list" => Ok(json!(pm_mcp::fonts::families())),
+        "fonts.measure" => pm_mcp::fonts::measure(args, 1.15),
         "panels.slots"
         | "panels.listRegistered"
         | "panels.replace"
@@ -5661,128 +5661,6 @@ async fn handle_timeline_ui_set(
     target.with(cx, |c, _, _, cx| {
         Ok(serde_json::to_value(read_timeline_ui(windows, c, cx)).unwrap_or(Value::Null))
     })
-}
-
-fn list_live_fonts() -> Vec<String> {
-    static FONTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    FONTS
-        .get_or_init(|| {
-            #[cfg(target_os = "macos")]
-            let mut names = if let Some(reg) = pm_text::registry::CoreTextRegistry::try_new() {
-                reg.family_names()
-            } else {
-                vec![
-                    "Inter".into(),
-                    "SF Pro Display".into(),
-                    "Helvetica Neue".into(),
-                    "Arial".into(),
-                    "Menlo".into(),
-                ]
-            };
-            #[cfg(not(target_os = "macos"))]
-            let mut names = vec![
-                "Inter".into(),
-                "SF Pro Display".into(),
-                "Helvetica Neue".into(),
-                "Arial".into(),
-                "Menlo".into(),
-            ];
-            names.sort();
-            names.dedup();
-            names
-        })
-        .clone()
-}
-
-fn measure_live_font(args: &Value) -> Result<Value> {
-    let text = args["text"]
-        .as_str()
-        .ok_or_else(|| Error::invalid("fonts.measure requires text"))?;
-    let font = args["font"].as_str().unwrap_or("Inter");
-    let size = args["size"]
-        .as_f64()
-        .filter(|n| n.is_finite() && *n > 0.0)
-        .unwrap_or(16.0);
-    let weight = args["weight"]
-        .as_f64()
-        .filter(|n| n.is_finite() && *n > 0.0);
-    let line_height = args["lineHeight"]
-        .as_f64()
-        .filter(|n| n.is_finite() && *n > 0.0)
-        .unwrap_or(size * 1.15);
-    let max_width = args["maxWidth"]
-        .as_f64()
-        .filter(|n| n.is_finite() && *n > 0.0);
-
-    #[cfg(target_os = "macos")]
-    if let Some(reg) = pm_text::registry::CoreTextRegistry::try_new() {
-        let mut compat = pm_text::compat::Compat::new(reg);
-        let content = pm_text::compat::TextContent {
-            text: text.to_owned(),
-            font: Some(font.to_owned()),
-            weight,
-            size: Some(size),
-            leading: Some(line_height / size),
-            box_width: max_width,
-            paragraph: Some(max_width.is_some()),
-            ..Default::default()
-        };
-        if let Ok(measured) = pm_text::measure::measure_compat(&mut compat, &content) {
-            let width = measured.layout_bounds.width();
-            let height = measured.layout_bounds.height().max(line_height);
-            let lines = measured.lines.len().max(1);
-            let ascent = measured
-                .lines
-                .first()
-                .map(|l| l.baseline)
-                .unwrap_or(size * 0.82);
-            let descent = (line_height - ascent).max(size * 0.18);
-            return Ok(json!({
-                "font": font,
-                "size": size,
-                "width": (width * 100.0).round() / 100.0,
-                "height": (height * 100.0).round() / 100.0,
-                "ascent": (ascent * 100.0).round() / 100.0,
-                "descent": (descent * 100.0).round() / 100.0,
-                "lineHeight": (line_height * 100.0).round() / 100.0,
-                "lines": lines,
-            }));
-        }
-    }
-
-    let avg_char_w = size * 0.54;
-    let raw_lines: Vec<&str> = text.split('\n').collect();
-    let mut width: f64 = 0.0;
-    let mut line_count: usize = 0;
-    for raw in raw_lines {
-        let chars = raw.chars().count() as f64;
-        let line_w = chars * avg_char_w;
-        if let Some(mw) = max_width
-            && line_w > mw
-            && !raw.is_empty()
-        {
-            let wrapped = (line_w / mw).ceil().max(1.0) as usize;
-            line_count += wrapped;
-            width = width.max(mw);
-        } else {
-            line_count += 1;
-            width = width.max(line_w);
-        }
-    }
-    let line_count = line_count.max(1);
-    let height = (line_count as f64) * line_height;
-    let ascent = size * 0.8;
-    let descent = size * 0.2;
-    Ok(json!({
-        "font": font,
-        "size": size,
-        "width": (width * 100.0).round() / 100.0,
-        "height": (height * 100.0).round() / 100.0,
-        "ascent": (ascent * 100.0).round() / 100.0,
-        "descent": (descent * 100.0).round() / 100.0,
-        "lineHeight": (line_height * 100.0).round() / 100.0,
-        "lines": line_count,
-    }))
 }
 
 fn dispatch_panels_control(

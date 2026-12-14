@@ -526,6 +526,11 @@ impl CoreTextRegistry {
         Some(self.custom_face(data, blob, family, Some(web), bold, italic))
     }
 
+    /// System families without project fonts. Fontconfig's scan is shared by all registries.
+    pub fn installed_family_names() -> Vec<String> {
+        Self::try_new().map_or_else(Vec::new, |registry| registry.family_names())
+    }
+
     pub fn family_names(&self) -> Vec<String> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();

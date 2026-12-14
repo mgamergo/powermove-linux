@@ -6104,7 +6104,7 @@ mod tests {
                 serde_json::from_str::<Value>(&pm_model::json::to_canonical_string(v)).unwrap()
             });
             if let Some(seen) = stored.map(|v| v["seen"].clone()).filter(|v| !v.is_null()) {
-                assert!(seen["system"].as_u64().unwrap() > 0, "this Mac's families");
+                assert!(seen["system"].as_u64().unwrap() > 0, "installed font families");
                 assert_eq!(seen["has"], true);
                 break;
             }

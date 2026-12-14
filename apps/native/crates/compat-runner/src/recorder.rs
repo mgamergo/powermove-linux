@@ -1698,7 +1698,7 @@ impl EngineProxy for NativeHost {
                 return Ok(Value::Null);
             }
             "compat.answers" => return self.raster_answers(input),
-            "fonts.families" => return Ok(json!(crate::font_families())),
+            "fonts.families" => return Ok(json!(pm_mcp::fonts::families())),
             "clipboard.text" => {
                 let clipboard = self.clipboard.lock().unwrap().clone().ok_or_else(|| {
                     Error::Host("The clipboard is not available to this extension here".into())
