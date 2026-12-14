@@ -668,7 +668,12 @@ fn a_frame_seen_running_past_the_hang_budget_is_cleared_by_its_timestamps() {
     let mut request = RenderRequest::sized(Size::new(1280, 720), Precision::Float16);
     request.background = false;
     let mut seen = false;
-    for (attempt, iterations) in [4_000u32, 16_000, 64_000].into_iter().enumerate() {
+    // Start small enough that even a software adapter finishes inside
+    // the real budget. Escalate until the poll catches a frame in flight.
+    for (attempt, iterations) in [256u32, 1_000, 4_000, 16_000, 64_000]
+        .into_iter()
+        .enumerate()
+    {
         let doc = document(vec![heavy_sky(iterations)]);
         // Warm: the program built, earlier frames judged.
         r.render(
@@ -710,10 +715,8 @@ fn a_frame_seen_running_past_the_hang_budget_is_cleared_by_its_timestamps() {
         ));
         r.wait_idle();
         assert!(!r.watchdog_holding(), "judged once it completed");
-        assert!(
-            r.watchdog_reports(true).is_empty(),
-            "cleared by its timestamps"
-        );
+        let reports = r.watchdog_reports(true);
+        assert!(reports.is_empty(), "cleared by its timestamps: {reports:?}");
         assert!(r.effects().watchdog.frames_in_flight() == 0);
         r.render(
             &doc,
