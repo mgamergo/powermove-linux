@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { HostClient, json } from "../../src";
 import { fixture, initial } from "./fixtures";
 import { ExportModel, isProgress, progress, snapshot } from "./model";

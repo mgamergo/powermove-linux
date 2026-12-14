@@ -1,4 +1,4 @@
-import { h, Fragment, type ComponentChild, type SurfaceRoot } from "../src";
+import { Fragment, type ComponentChild, type SurfaceRoot } from "../src";
 import { useState } from "../src/hooks";
 import {
   Row,

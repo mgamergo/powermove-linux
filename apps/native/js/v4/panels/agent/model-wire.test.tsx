@@ -43,7 +43,7 @@ beforeAll(() => {
 }, 120_000);
 
 async function nativeModel() {
-  let publish = (p: Publication) => {};
+  let publish: (p: Publication) => void = () => {};
   const history: Json[] = [{ native: fixture().native as unknown as Json }];
   let pendingEffects = 0;
   const client = new HostClient(

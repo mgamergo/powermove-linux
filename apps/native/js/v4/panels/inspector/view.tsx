@@ -25,12 +25,9 @@ import type {
   Finish,
   Binding,
   InspectorSectionSlot,
-  MenuItem,
   MorphShape,
   PartsSectionData,
   Row,
-  RowAction,
-  Section,
   SectionAction,
   ToolState,
   VectorAction,
@@ -1241,14 +1238,17 @@ const caption = {
 /** An audio effect's graph, drawn by the host from `metadata.audioGraph`:
  * the EQ's response over the field well, or a gain-reduction meter that
  * reads what playback hears as it draws. */
-function AudioGraph({ card }: { card: AudioEffectCard }) {
-  const curve = card.graph && "curve" in card.graph;
+function AudioGraph({ name, graph }: {
+  name: string;
+  graph: NonNullable<AudioEffectCard["graph"]>;
+}) {
+  const curve = "curve" in graph;
   return (
     <div style={{ ...horizontal, ...vectorInset, paddingBottom: token("metrics.gap") }}>
       <div
         role="img"
-        label={curve ? `${card.name} response` : `${card.name} gain reduction`}
-        metadata={{ audioGraph: card.graph }}
+        label={curve ? `${name} response` : `${name} gain reduction`}
+        metadata={{ audioGraph: graph }}
         style={{
           ...well,
           flexGrow: 1,
@@ -2448,7 +2448,7 @@ export function InspectorPanel({
                 />
               </InspectorRow>,
               ...(fx.graph
-                ? [<AudioGraph key={`${fx.id}:graph`} card={fx} />]
+                ? [<AudioGraph key={`${fx.id}:graph`} name={fx.name} graph={fx.graph} />]
                 : []),
               ...fx.rows.map((row) => (
                 <Property key={row.id} row={row} session={session} />

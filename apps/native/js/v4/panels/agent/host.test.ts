@@ -6,7 +6,7 @@ import type { Publication } from "./contract";
 import { fixture } from "./fixtures";
 
 function setup() {
-  let publish = (p: Publication) => {};
+  let publish: (p: Publication) => void = () => {};
   let stopped = 0;
   const requests: HostRequest[] = [];
   let rejected = false;

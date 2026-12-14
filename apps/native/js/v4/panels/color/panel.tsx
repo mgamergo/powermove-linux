@@ -14,7 +14,6 @@ import {
   EXPORT_CDL,
   IMPORT_CDL,
   LOAD_LUT,
-  LUT,
   PANEL_ID,
   PANEL_TITLE,
   WHEELS,

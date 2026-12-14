@@ -1,4 +1,5 @@
 import { test, expect } from "bun:test";
+import { generalRows } from "./catalogue";
 import { HostClient } from "../../src/host-api";
 import { SettingsModel, type Publication } from "./model";
 import { fixture, publication, extension, profileFor } from "./fixtures";
@@ -145,8 +146,7 @@ test("mounted backend overrides keep hidden platform rows hidden", () => {
     publication({
       rows: [
         {
-          id: "appearance",
-          section: "general",
+          ...generalRows(false).find((row) => row.id === "appearance")!,
           hidden: true,
         },
       ],

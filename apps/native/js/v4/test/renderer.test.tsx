@@ -1,5 +1,5 @@
 import { describe, test, expect } from "bun:test";
-import { h, createRoot, type Commit } from "../src";
+import { h, createRoot } from "../src";
 import { useState } from "../src/hooks";
 import { recorder } from "./helpers";
 import * as Refresh from "../src/refresh";
@@ -64,6 +64,40 @@ describe("Preact native host", () => {
     expect(root.host.root.textContent).toBe("17ba");
     expect(commits.at(-1)!.ops.some((o) => o.op === "insertBefore")).toBe(true);
     expect(commits.at(-1)!.ops.some((o) => o.op === "create")).toBe(false);
+  });
+  test("queued moves preserve the acknowledged order and detach subtrees", async () => {
+    const { root } = recorder();
+    const row = (ids: string[]) => (
+      <div>
+        {ids.map((id) => (
+          <button key={id} id={id}>
+            {id}
+          </button>
+        ))}
+      </div>
+    );
+    const order = () => {
+      const { nodes } = root.inspect();
+      const list = nodes.find((node) => node.type === "div")!;
+      return list.children.map(
+        (id) => nodes.find((node) => node.id === id)!.props.id,
+      );
+    };
+    const initial = ["a", "b", "c", "d"];
+    await root.render(row(initial));
+    const first = root.render(row(["d", "a", "b", "c"]));
+    const last = root.render(row(["c", "b", "e"]));
+    expect(order()).toEqual(initial);
+    expect(root.host.root.textContent).toBe("cbe");
+    await first;
+    expect(order()).toEqual(["d", "a", "b", "c"]);
+    await last;
+    expect(order()).toEqual(["c", "b", "e"]);
+    expect(root.inspect().nodes).toHaveLength(8);
+    await root.render(row([]));
+    expect(order()).toEqual([]);
+    expect(root.host.nodes.size).toBe(2);
+    await root.dispose();
   });
   test("all six ops, listener removal and subtree removal", async () => {
     const { root, commits } = recorder();

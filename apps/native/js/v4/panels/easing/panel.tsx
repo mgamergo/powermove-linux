@@ -105,7 +105,7 @@ export function EasingPanel({ model, bindings }: EasingProps) {
   const previous = useRef(s);
   const observedCurve = useRef(s.curve ?? reset);
   const draftOnly = useRef(false);
-  const gesture = useRef<Curve>();
+  const gesture = useRef<Curve | undefined>(undefined);
 
   useLayoutEffect(
     () =>
@@ -158,7 +158,9 @@ export function EasingPanel({ model, bindings }: EasingProps) {
   const caption = hover
     ? `${hover.name} · ${Math.round(hover.curve[0] * 100)}% / ${Math.round((1 - hover.curve[2]) * 100)}%`
     : status(s, message || hint);
-  const withScope = <T extends { scope?: ApplyScope }>(action: T): T =>
+  const withScope = (
+    action: Extract<EasingAction, { scope?: ApplyScope }>,
+  ): EasingAction =>
     scope === "all" ? { ...action, scope: "all" } : action;
   const send = (action: EasingAction) => {
     setHint("");

@@ -7,7 +7,6 @@ async function bench(widgets: number) {
     revision: c.baseRevision + 1,
   }));
   const samples: number[] = [];
-  let operations = 0;
   const tree = (revision: number) =>
     h(
       "div",
@@ -30,6 +29,7 @@ async function bench(widgets: number) {
     await root.render(tree(i));
     if (i > 30) samples.push(performance.now() - start);
   }
+  await root.dispose();
   const build = await Bun.build({
     entrypoints: ["./src/index.ts"],
     target: "browser",
@@ -49,10 +49,11 @@ async function bench(widgets: number) {
       "JS reconciliation, op generation and inspector snapshot; synthetic immediate ack; excludes Rust, IPC, layout, paint, presentation",
   };
 }
-console.log(
-  JSON.stringify(
-    { runtime: Bun.version, results: [await bench(499), await bench(1000)] },
-    null,
-    2,
-  ),
-);
+const sizes = process.argv.slice(2).map(Number);
+const results = [];
+for (const size of sizes.length ? sizes : [499, 1000]) {
+  if (!Number.isSafeInteger(size) || size <= 0)
+    throw new Error("Widget counts must be positive integers");
+  results.push(await bench(size));
+}
+console.log(JSON.stringify({ runtime: Bun.version, results }, null, 2));

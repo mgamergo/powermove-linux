@@ -9537,7 +9537,7 @@ fn v4_chrome_sdk_routes_actions_and_disposes_registrations() {
     let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     let graph = graph_of(
         r#"
-        export function activate({ api, toolbar, statusBar, panelHeader, menuBar, tools, ui, slots, menus, commands, workspace }) {
+        export async function activate({ api, toolbar, statusBar, panelHeader, menuBar, tools, ui, slots, menus, commands, workspace }) {
             const expectRejection = (action) => {
                 try { action(); } catch (error) {
                     if (String(error).includes('Settings')) return;
@@ -9554,6 +9554,12 @@ fn v4_chrome_sdk_routes_actions_and_disposes_registrations() {
                 if (!api.has(name)) throw Error('Missing capability ' + name);
             }
 
+            const initial = await tools.getState();
+            const updated = await tools.setDefaults('pen', { strokeWidth: 10, closed: true });
+            if (updated.defaults.pen.strokeWidth !== 10 || !updated.defaults.pen.closed)
+                throw Error('Tool defaults were not updated');
+            if ((await tools.getState()).tool !== initial.tool)
+                throw Error('Editing defaults changed the active tool');
             const clicks = [];
             const note = (name) => () => clicks.push(name);
             const disposers = [
@@ -9574,6 +9580,7 @@ fn v4_chrome_sdk_routes_actions_and_disposes_registrations() {
                 menuBar.contribute('Custom', [{label: 'Action', run: note('menuBar')}]),
                 tools.register({id: 'brush', title: 'Brush', showInToolbar: true}),
                 slots.contribute('panel:viewer.top', () => jsx('text', {children: 'Generic slot'})),
+                slots.inspectorSection('tool-defaults', () => jsx('text', {children: 'Inline slot'})),
                 menus.contribute('statusBar:context', () => [{label: 'Status actions'}]),
             ];
             slots.contribute('panel:viewer.bottom', () => jsx('text', {children: 'Remove on unload'}));
@@ -9642,10 +9649,10 @@ fn v4_chrome_sdk_routes_actions_and_disposes_registrations() {
     panels.platform_reply(request.id, Ok(Value::Null));
     finish(layout);
 
-    // Both slots have already reached the renderer before it gets the clears.
+    // All slots have already reached the renderer before it gets the clears.
     let mut published = std::collections::BTreeSet::new();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while published.len() < 2 {
+    while published.len() < 3 {
         assert!(
             Instant::now() < deadline,
             "missing slot publications: {published:?}"
@@ -9662,6 +9669,7 @@ fn v4_chrome_sdk_routes_actions_and_disposes_registrations() {
     assert_eq!(
         published,
         [
+            "chrome-sdk@slot:inspector.section:tool-defaults".into(),
             "chrome-sdk@slot:panel:viewer.bottom".into(),
             "chrome-sdk@slot:panel:viewer.top".into()
         ]
@@ -9688,7 +9696,10 @@ fn v4_chrome_sdk_routes_actions_and_disposes_registrations() {
     assert!(panels.panel_header_mods_since(0).unwrap().1.is_empty());
     assert_eq!(
         panels.take_cleared_slots(),
-        ["chrome-sdk@slot:panel:viewer.top"]
+        [
+            "chrome-sdk@slot:panel:viewer.top",
+            "chrome-sdk@slot:inspector.section:tool-defaults"
+        ]
     );
     panels.unmount_extension("chrome-sdk");
     assert_eq!(

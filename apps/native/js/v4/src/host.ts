@@ -21,6 +21,7 @@ export class Host {
   poisoned: unknown = null;
   constructor() {
     this.root = new Element(this, 0, "root");
+    this.nodes.set(0, this.root);
   }
   document = {
     createElement: (type: string) => this.create(type),
@@ -65,10 +66,50 @@ export class Host {
   }
 }
 
+// Preact asks for the next sibling even on unchanged rows. The speculative
+// host and acknowledged tree own separate links so queued edits stay invisible.
+export class TreeNode {
+  parent: this | null = null;
+  firstChild: this | null = null;
+  private lastChild: this | null = null;
+  private previousSibling: this | null = null;
+  nextSibling: this | null = null;
+
+  get children(): this[] {
+    const children: this[] = [];
+    for (let child = this.firstChild; child; child = child.nextSibling)
+      children.push(child);
+    return children;
+  }
+
+  detach() {
+    if (!this.parent) return;
+    const { parent, previousSibling, nextSibling } = this;
+    if (previousSibling) previousSibling.nextSibling = nextSibling;
+    else parent.firstChild = nextSibling;
+    if (nextSibling) nextSibling.previousSibling = previousSibling;
+    else parent.lastChild = previousSibling;
+    this.parent = this.previousSibling = this.nextSibling = null;
+  }
+
+  attachBefore(parent: this, before: this | null) {
+    if (before === this) return;
+    if (before && before.parent !== parent)
+      throw new Error("Invalid insertion anchor");
+    this.detach();
+    const previous = before ? before.previousSibling : parent.lastChild;
+    this.parent = parent;
+    this.previousSibling = previous;
+    this.nextSibling = before;
+    if (previous) previous.nextSibling = this;
+    else parent.firstChild = this;
+    if (before) before.previousSibling = this;
+    else parent.lastChild = this;
+  }
+}
+
 type Handler = (event: SurfaceEvent) => void;
-export class Element {
-  children: Element[] = [];
-  parent: Element | null = null;
+export class Element extends TreeNode {
   props: Props = Object.create(null);
   handlers = new Map<string, Handler>();
   private text = "";
@@ -81,9 +122,9 @@ export class Element {
     readonly type: string,
     leaf = false,
   ) {
+    super();
     this.nodeType = leaf ? 3 : 1;
     this.localName = type;
-    host.nodes.set(id, this);
   }
   get ownerDocument() {
     return this.host.document;
@@ -97,14 +138,6 @@ export class Element {
   get childNodes() {
     return this.children;
   }
-  get firstChild() {
-    return this.children[0] ?? null;
-  }
-  get nextSibling(): Element | null {
-    return (
-      this.parent?.children[this.parent.children.indexOf(this) + 1] ?? null
-    );
-  }
   get attributes() {
     return Object.keys(this.props).map((name) => ({
       name,
@@ -116,16 +149,7 @@ export class Element {
   }
   insertBefore(node: Element, before: Element | null): Element {
     if (node === before) return node;
-    if (before && before.parent !== this)
-      throw new Error("Invalid insertion anchor");
-    if (node.parent)
-      node.parent.children.splice(node.parent.children.indexOf(node), 1);
-    node.parent = this;
-    this.children.splice(
-      before ? this.children.indexOf(before) : this.children.length,
-      0,
-      node,
-    );
+    node.attachBefore(this, before);
     this.host.ops.push({
       op: "insertBefore",
       parent: this.id,
@@ -135,15 +159,14 @@ export class Element {
     return node;
   }
   removeChild(node: Element): Element {
-    const index = this.children.indexOf(node);
-    if (index < 0) throw new Error("Invalid removal");
-    this.children.splice(index, 1);
-    node.parent = null;
+    if (node.parent !== this) throw new Error("Invalid removal");
+    node.detach();
     const pending = [node];
     while (pending.length) {
       const next = pending.pop()!;
       this.host.nodes.delete(next.id);
-      pending.push(...next.children);
+      for (let child = next.firstChild; child; child = child.nextSibling)
+        pending.push(child);
     }
     this.host.ops.push({ op: "remove", id: node.id });
     return node;
@@ -162,7 +185,7 @@ export class Element {
     return this.text + this.children.map((c) => c.textContent).join("");
   }
   set textContent(text: string) {
-    for (const child of [...this.children]) this.removeChild(child);
+    while (this.firstChild) this.removeChild(this.firstChild);
     this.data = text;
   }
   setAttribute(key: string, value: unknown) {

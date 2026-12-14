@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { recorder } from "../../test/helpers";
+import { record, recorder } from "../../test/helpers";
 import { EasingModel, type EasingState } from "./model";
 import { EasingPanel } from "./panel";
 
@@ -104,7 +104,7 @@ test("preset group tabs center their label alongside the add button", async () =
     display: "flex",
     alignItems: "center",
     justifyContent: "center",
-    height: add.props.style?.height,
+    height: record(add.props.style).height,
   });
   await f.root.dispose();
 });

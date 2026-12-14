@@ -3,7 +3,6 @@ import {
   HostClient,
   type HostAck,
   type HostRequest,
-  type Json,
 } from "../../../src";
 import { EffectsController } from "../controller";
 import { platform, buildNative } from "./helpers";
