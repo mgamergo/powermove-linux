@@ -130,27 +130,35 @@ impl MediaEntry {
     /// file sat on Opening for minutes). An item's own digest proves its bytes.
     pub fn copy_to(&self, destination: &Path) -> Result<(), ProjectIoError> {
         use std::io::{Read, Seek, SeekFrom, Write};
-        let mut input: Box<dyn Read> = match &self.source {
-            MediaSource::Memory(bytes) => Box::new(std::io::Cursor::new(bytes.clone())),
-            MediaSource::File { path, length, .. } => {
+        enum Input<'a> {
+            Bytes(&'a [u8]),
+            File(std::io::Take<File>, Option<&'a str>),
+        }
+        let input = match &self.source {
+            MediaSource::Memory(bytes) => Input::Bytes(bytes),
+            MediaSource::File {
+                path,
+                length,
+                sha256,
+            } => {
                 let file = File::open(path).map_err(|e| io_err(path, e))?;
                 if file.metadata().map_err(|e| io_err(path, e))?.len() != *length {
                     return Err(ProjectIoError::Invalid("Media source changed".into()));
                 }
-                Box::new(file.take(*length))
+                Input::File(file.take(*length), sha256.as_deref())
             }
             MediaSource::Embedded {
                 file,
                 offset,
                 length,
-                ..
+                sha256,
             } => {
                 file.check(false)?;
                 let mut input = File::open(&file.path).map_err(|e| io_err(&file.path, e))?;
                 input
                     .seek(SeekFrom::Start(*offset))
                     .map_err(|e| io_err(&file.path, e))?;
-                Box::new(input.take(*length))
+                Input::File(input.take(*length), sha256.as_deref())
             }
         };
         let mut options = std::fs::OpenOptions::new();
@@ -164,31 +172,32 @@ impl MediaEntry {
             .open(destination)
             .map_err(|e| io_err(destination, e))?;
         let result = (|| {
-            let mut total = 0;
-            let mut digest = Sha256::new();
-            let mut buffer = vec![0; 1 << 20];
-            loop {
-                let n = input
-                    .read(&mut buffer)
-                    .map_err(|e| io_err(destination, e))?;
-                if n == 0 {
-                    break;
+            let dest_err = |e| io_err(destination, e);
+            let valid = match input {
+                Input::Bytes(bytes) => {
+                    output.write_all(bytes).map_err(dest_err)?;
+                    true
                 }
-                output
-                    .write_all(&buffer[..n])
-                    .map_err(|e| io_err(destination, e))?;
-                digest.update(&buffer[..n]);
-                total += n as u64;
-            }
-            let hash = match &self.source {
-                MediaSource::Embedded { sha256, .. } | MediaSource::File { sha256, .. } => {
-                    sha256.as_deref()
+                // PMV3 and some imports have no digest. Keep the range limit
+                // and exact length check while allowing direct file copies.
+                Input::File(mut reader, None) => {
+                    std::io::copy(&mut reader, &mut output).map_err(dest_err)? == self.length()
                 }
-                _ => None,
+                Input::File(mut reader, Some(expected)) => {
+                    let mut digest = Sha256::new();
+                    let mut buffer = vec![0; reader.limit().min(1 << 20) as usize];
+                    while reader.limit() != 0 {
+                        let n = reader.read(&mut buffer).map_err(dest_err)?;
+                        if n == 0 {
+                            break;
+                        }
+                        output.write_all(&buffer[..n]).map_err(dest_err)?;
+                        digest.update(&buffer[..n]);
+                    }
+                    reader.limit() == 0 && expected == durable::hex(&digest.finalize())
+                }
             };
-            if total != self.length()
-                || hash.is_some_and(|hash| hash != durable::hex(&digest.finalize()))
-            {
+            if !valid {
                 return Err(ProjectIoError::Invalid(
                     "Media source length or checksum changed".into(),
                 ));
