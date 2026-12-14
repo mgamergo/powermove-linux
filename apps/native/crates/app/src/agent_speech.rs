@@ -117,15 +117,15 @@ fn round(v: f64) -> f64 {
     (v * 100.).round() / 100.
 }
 /// Source seconds to the first composition time the clip shows them.
-fn to_composition(clip: &ClipTiming, start: f64, end: f64) -> Option<(f64, f64)> {
-    let word = pm_captions::CaptionWord {
-        text: "x".into(),
-        start,
-        end,
-    };
-    pm_captions::generate::map_words_to_composition(&[word], clip)
-        .first()
-        .map(|w| (round(w.start), round(w.end)))
+fn time_mapper(clip: Option<&ClipTiming>) -> impl Fn(f64, f64) -> Option<(f64, f64)> + '_ {
+    let map = clip.map(ClipTiming::source_mapper);
+    move |start, end| {
+        let (a, b) = match &map {
+            Some(map) => map(start, end)?,
+            None => (start, end),
+        };
+        Some((round(a), round(b)))
+    }
 }
 /// Today's transcript page: timestamped lines, or segments with their words.
 pub fn page(
@@ -134,10 +134,7 @@ pub fn page(
     args: &Value,
     mut header: Value,
 ) -> Value {
-    let map = |start: f64, end: f64| match clip {
-        Some(clip) => to_composition(clip, start, end),
-        None => Some((round(start), round(end))),
-    };
+    let map = time_mapper(clip);
     let mut segments: Vec<_> = transcript
         .segments
         .iter()
@@ -260,10 +257,7 @@ fn write(
             "This connection has no workspace to write a transcript to. Call without output, or use query.",
         )
     })?;
-    let map = |start: f64, end: f64| match clip {
-        Some(clip) => to_composition(clip, start, end),
-        None => Some((round(start), round(end))),
-    };
+    let map = time_mapper(clip);
     let mut words = 0;
     let segments: Vec<Value> = transcript
         .segments
@@ -1709,12 +1703,13 @@ impl pm_mcp::services::Speech for AgentSpeech {
             .into_iter()
             .filter_map(|job| job.wait(Duration::ZERO)?.ok())
             .find(|t| t.timing == "word")?;
+        let map = time_mapper(Some(&clip));
         Some(
             transcript
                 .segments
                 .iter()
                 .flat_map(|s| &s.words)
-                .filter_map(|w| to_composition(&clip, w.start, w.end))
+                .filter_map(|w| map(w.start, w.end))
                 .collect(),
         )
     }

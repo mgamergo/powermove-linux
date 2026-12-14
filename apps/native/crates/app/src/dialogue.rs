@@ -58,15 +58,33 @@ pub struct Reading {
 pub struct WordRanges {
     reading: Arc<Reading>,
     ordered: bool,
+    inferred: Vec<(f64, f64)>,
 }
 
 impl WordRanges {
     pub fn new(reading: Arc<Reading>) -> Self {
         // Recovered words may overlap, so sorted starts alone are insufficient.
-        let ordered = reading.words.windows(2).all(|w| {
-            w[0].start <= w[1].start && w[0].end <= w[1].end
-        });
-        Self { reading, ordered }
+        let ordered = reading
+            .words
+            .windows(2)
+            .all(|w| w[0].start <= w[1].start && w[0].end <= w[1].end);
+        let mut inferred: Vec<_> = reading.value["fillers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|f| {
+                f["note"]
+                    .as_str()
+                    .is_some_and(|n| n.starts_with("heard, not written"))
+            })
+            .filter_map(|f| Some((f["start"].as_f64()?, f["end"].as_f64()?)))
+            .collect();
+        inferred.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        Self {
+            reading,
+            ordered,
+            inferred,
+        }
     }
 
     pub fn value(&self) -> &Value {
@@ -89,7 +107,20 @@ impl WordRanges {
     /// Equal endpoints select words straddling a cut. Keep transcript order
     /// even for nested or out-of-order words.
     pub fn overlapping(&self, start: f64, end: f64) -> impl Iterator<Item = &Word> {
-        self.candidates(start, end).iter().filter(move |w| w.end > start && w.start < end)
+        self.candidates(start, end)
+            .iter()
+            .filter(move |w| w.end > start && w.start < end)
+    }
+
+    /// Caption text excludes fillers inferred from sound alone.
+    pub fn written(&self, start: f64, end: f64) -> impl Iterator<Item = &Word> {
+        self.overlapping(start, end).filter(|w| {
+            let first = self.inferred.partition_point(|&(a, _)| w.start - a >= 1e-3);
+            !self.inferred[first..]
+                .iter()
+                .take_while(|&&(a, _)| (a - w.start).abs() < 1e-3)
+                .any(|&(_, b)| (b - w.end).abs() < 1e-3)
+        })
     }
 
     /// The audio judge needs a contiguous slice.
@@ -102,20 +133,6 @@ impl WordRanges {
     }
 }
 
-impl Reading {
-    /// Whether a word of this reading is a filler the read heard but no
-    /// transcript wrote (w248, put in as "uh" so cuts can name it): captions
-    /// show what was said in words, not these.
-    pub fn heard_only(&self, w: &Word) -> bool {
-        self.value["fillers"].as_array().is_some_and(|fs| {
-            fs.iter().any(|f| {
-                f["note"].as_str().is_some_and(|n| n.starts_with("heard, not written"))
-                    && f["start"].as_f64().is_some_and(|a| (a - w.start).abs() < 1e-3)
-                    && f["end"].as_f64().is_some_and(|b| (b - w.end).abs() < 1e-3)
-            })
-        })
-    }
-}
 #[derive(Default)]
 struct Entry {
     sound: Option<Arc<Sound>>,
@@ -866,7 +883,8 @@ mod tests {
                 {"start": 2.5, "end": 2.8, "by": "transcript", "word": 2}
             ]}),
         };
-        assert!(reading.heard_only(&reading.words[1]));
-        assert!(!reading.heard_only(&reading.words[2]) && !reading.heard_only(&reading.words[0]));
+        let indexed = WordRanges::new(Arc::new(reading));
+        let words: Vec<_> = indexed.written(0., 3.).map(|w| w.text.as_str()).collect();
+        assert_eq!(words, ["I", "um"]);
     }
 }

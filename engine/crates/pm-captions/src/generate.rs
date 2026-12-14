@@ -22,6 +22,62 @@ impl ClipTiming {
             samples: vec![trim, dur * speed + trim],
         }
     }
+    /// Map source intervals to their first appearances. Reuse the lookup
+    /// across all segments and words in a transcript.
+    pub fn source_mapper(&self) -> impl Fn(f64, f64) -> Option<(f64, f64)> + '_ {
+        let samples = &self.samples;
+        // A continuous timing curve has visited every source time between its
+        // running extremes. The first prefix covering a word edge therefore ends
+        // at the first segment to show it, even when playback doubles back.
+        let forward = samples.is_sorted();
+        let reverse = !forward && samples.is_sorted_by(|a, b| a >= b);
+        let mut bounds = Vec::new();
+        let (lo, hi) = if samples.len() < 2 {
+            (f64::INFINITY, f64::NEG_INFINITY)
+        } else if forward {
+            (samples[0], samples[samples.len() - 1])
+        } else if reverse {
+            (samples[samples.len() - 1], samples[0])
+        } else {
+            let mut lo = f64::INFINITY;
+            let mut hi = f64::NEG_INFINITY;
+            bounds.reserve(samples.len());
+            for &sample in samples {
+                lo = lo.min(sample);
+                hi = hi.max(sample);
+                bounds.push((lo, hi));
+            }
+            (lo, hi)
+        };
+        let continuous = bounds.is_empty() || samples.iter().all(|s| s.is_finite());
+        let steps = samples.len().saturating_sub(1);
+        let time = move |i| self.from + self.dur * i as f64 / steps as f64;
+        let first_crossing = move |s: f64| {
+            let i = if forward {
+                samples[1..].partition_point(|&v| v < s)
+            } else if reverse {
+                samples[1..].partition_point(|&v| v > s)
+            } else if continuous {
+                bounds[1..].partition_point(|&(a, b)| s < a || s > b)
+            } else {
+                samples
+                    .windows(2)
+                    .position(|v| s >= v[0].min(v[1]) && s <= v[0].max(v[1]))?
+            };
+            let next = *samples.get(i + 1)?;
+            Some(at([time(i), time(i + 1), samples[i], next], s))
+        };
+        let (start, end) = (self.from, self.from + self.dur);
+        move |a: f64, b: f64| {
+            if steps == 0 || !(b >= lo && a <= hi) {
+                return None;
+            }
+            let ta = first_crossing(a.max(lo))?;
+            let tb = first_crossing(b.min(hi))?;
+            let (a, b) = (start.max(ta.min(tb)), end.min(ta.max(tb)));
+            (b >= a).then_some((a, b))
+        }
+    }
     /// The source span the clip shows, to transcribe only what is used.
     pub fn visible_source_range(&self) -> [f64; 2] {
         let (lo, hi) = self
@@ -48,61 +104,18 @@ fn at([t0, t1, s0, s1]: [f64; 4], s: f64) -> f64 {
 /// (a remap that loops back) is placed at its first appearance; words cut by
 /// the clip's edges are clipped to them and words it never shows are dropped.
 pub fn map_words_to_composition(words: &[CaptionWord], clip: &ClipTiming) -> Vec<CaptionWord> {
-    let samples = &clip.samples;
-    if samples.len() < 2 || words.is_empty() {
+    if words.is_empty() {
         return vec![];
     }
-    // A continuous timing curve has visited every source time between its
-    // running extremes. The first prefix covering a word edge therefore ends
-    // at the first segment to show it, even when playback doubles back.
-    let forward = samples.is_sorted();
-    let reverse = !forward && samples.is_sorted_by(|a, b| a >= b);
-    let mut bounds = Vec::new();
-    let (lo, hi) = if forward {
-        (samples[0], samples[samples.len() - 1])
-    } else if reverse {
-        (samples[samples.len() - 1], samples[0])
-    } else {
-        let mut lo = f64::INFINITY;
-        let mut hi = f64::NEG_INFINITY;
-        bounds.reserve(samples.len());
-        for &sample in samples {
-            lo = lo.min(sample);
-            hi = hi.max(sample);
-            bounds.push((lo, hi));
-        }
-        (lo, hi)
-    };
-    let continuous = bounds.is_empty() || samples.iter().all(|s| s.is_finite());
-    let steps = samples.len() - 1;
-    let time = |i| clip.from + clip.dur * i as f64 / steps as f64;
-    let first_crossing = |s: f64| {
-        let i = if forward {
-            samples[1..].partition_point(|&v| v < s)
-        } else if reverse {
-            samples[1..].partition_point(|&v| v > s)
-        } else if continuous {
-            bounds[1..].partition_point(|&(a, b)| s < a || s > b)
-        } else {
-            samples
-                .windows(2)
-                .position(|v| s >= v[0].min(v[1]) && s <= v[0].max(v[1]))?
-        };
-        let next = *samples.get(i + 1)?;
-        Some(at([time(i), time(i + 1), samples[i], next], s))
-    };
-    let (start, end) = (clip.from, clip.from + clip.dur);
+    let map = clip.source_mapper();
     let mut out: Vec<CaptionWord> = words
         .iter()
-        .filter(|w| w.end >= lo && w.start <= hi)
         .filter_map(|w| {
-            let ta = first_crossing(w.start.max(lo))?;
-            let tb = first_crossing(w.end.min(hi))?;
-            let (a, b) = (start.max(ta.min(tb)), end.min(ta.max(tb)));
-            (b >= a).then(|| CaptionWord {
+            let (start, end) = map(w.start, w.end)?;
+            Some(CaptionWord {
                 text: w.text.clone(),
-                start: a,
-                end: b,
+                start,
+                end,
             })
         })
         .collect();

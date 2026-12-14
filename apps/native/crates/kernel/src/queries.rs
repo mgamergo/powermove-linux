@@ -129,6 +129,49 @@ pub struct PickHit {
     pub revision: u64,
 }
 
+/// Sample one layer using the caption tools' legacy "sourceTime" semantics.
+/// The named composition is also the open one for this query. Its frame rate
+/// sets the midpoint step, and every sample shares the same speed integral.
+pub fn legacy_source_times(
+    document: &Document,
+    comp_id: &str,
+    layer_index: usize,
+    times: impl IntoIterator<Item = f64>,
+) -> Result<Vec<f64>, QueryError> {
+    use pm_eval::retime::{RetimeCache, Retiming};
+    let fallback;
+    let id = if comp_id.is_empty() {
+        fallback = document
+            .root()
+            .and_then(model::render_comp_id)
+            .unwrap_or_default();
+        &fallback
+    } else {
+        comp_id
+    };
+    let comp = pm_eval::Comp::resolve(document, id)
+        .map_err(|_| QueryError::CompNotFound(id.to_owned()))?;
+    let layer = comp
+        .layers()
+        .get(layer_index)
+        .ok_or_else(|| QueryError::LayerNotFound(layer_index.to_string()))?;
+    let mut ev = pm_eval::Evaluator::new()
+        .with_expressions(std::sync::Arc::new(pm_wasm::expr::PmExpressions));
+    let mut scope = pm_eval::Scope::open(&mut ev, &comp);
+    let mut cache = RetimeCache::new();
+    times
+        .into_iter()
+        .map(|t| {
+            scope
+                .source_time_with(layer, t, Retiming::Legacy, Some(&mut cache))
+                .map_err(|e| QueryError::Thrown {
+                    kind: e.kind.into(),
+                    message: e.message,
+                })
+        })
+        .collect()
+}
+
 /// Evaluates one viewport frame against a single composition and layer index.
 /// The scope shares transform and expression work between all of its items.
 pub struct ViewportQueries<'a, 'd> {
