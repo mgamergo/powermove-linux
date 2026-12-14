@@ -35,6 +35,28 @@ describe("Preact native host", () => {
       commits[1].ops.some((o) => o.op === "setProps" && o.patch.id === null),
     ).toBe(true);
   });
+  test("prefixed attributes preserve booleans, empty strings and user objects through patches", async () => {
+    const { root, commits } = recorder();
+    const data = { nativeFalse: true };
+    await root.render(
+      <input
+        key="field"
+        {...{ "pm:disabled": false, "pm:id": "", "pm:attr": data }}
+      />,
+    );
+    const node = root.host.root.firstChild!;
+    expect(node.props).toEqual({ disabled: false, id: "", attr: data });
+    await root.render(<input key="field" {...{ "pm:disabled": true }} />);
+    expect(node.props).toEqual({ disabled: true });
+    await root.render(<input key="field" />);
+    expect(node.props).toEqual({});
+    expect(commits.at(-1)!.ops).toContainEqual({
+      op: "setProps",
+      id: node.id,
+      patch: { disabled: null },
+    });
+    await root.dispose();
+  });
   test("keyed reorder retains native IDs and hooks", async () => {
     const { root, commits } = recorder();
     let update!: (v: number) => void;

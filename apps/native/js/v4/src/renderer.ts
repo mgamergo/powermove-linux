@@ -1,5 +1,5 @@
 import { render, options, type ComponentChild, type VNode } from "preact";
-import { Host, TreeNode, EMPTY_STRING } from "./host";
+import { Host, TreeNode, EMPTY_STRING, FALSE_ATTRIBUTE } from "./host";
 import {
   json,
   validateJson,
@@ -21,7 +21,9 @@ options.vnode = (vnode: VNode) => {
   previousVNode?.(vnode);
   if (typeof vnode.type !== "string") return;
   const props: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(vnode.props)) {
+  const source: Record<string, unknown> = vnode.props;
+  for (const key of Object.keys(source)) {
+    const value = source[key];
     if (key === "children" || key === "ref" || key === "key") {
       props[key] = value;
       continue;
@@ -34,9 +36,14 @@ options.vnode = (vnode: VNode) => {
       if (key === "dangerouslySetInnerHTML")
         throw new TypeError("Native surfaces do not accept HTML");
       if (value !== undefined) validateJson(value);
-      // Prevent Preact's DOM property names/style/false-attribute rules from changing native data.
-      const name = key === "value" || key.startsWith("pm:") ? key : `pm:${key}`;
-      props[name] = value === "" ? EMPTY_STRING : value;
+      if (key === "value") {
+        props.value = value === "" ? EMPTY_STRING : value;
+      } else {
+        // Send structured props through the attribute API, bypassing DOM
+        // properties such as style, checked and the element's own methods.
+        const name = key.startsWith("pm:") ? key : `pm:${key}`;
+        props[name] = value === false ? FALSE_ATTRIBUTE : value;
+      }
     }
   }
   vnode.props = props as typeof vnode.props;

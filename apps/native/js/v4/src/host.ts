@@ -10,6 +10,9 @@ import {
   type ListenerFlags,
 } from "./protocol";
 
+// Preact removes ordinary attributes on false and clears a controlled value
+// on the empty string. Only these two cases need a distinct transport value.
+export const FALSE_ATTRIBUTE = Object.freeze({ nativeFalse: true });
 export const EMPTY_STRING = Object.freeze({ nativeEmptyString: true });
 
 // Virtual adapter for Preact only. No browser, layout reads, or DOM is exposed to extensions.
@@ -34,26 +37,7 @@ export class Host {
     const id = ++this.nextId;
     if (!Number.isSafeInteger(id))
       throw new RangeError("Element ids exhausted");
-    const node = new Proxy(new Element(this, id, type, leaf), {
-      has(target, key) {
-        return (
-          (typeof key === "string" && key.startsWith("pm:")) ||
-          Reflect.has(target, key)
-        );
-      },
-      set(target, key, value, receiver) {
-        if (typeof key === "string" && key.startsWith("pm:")) {
-          if (value === "") target.removeAttribute(key.slice(3));
-          else
-            target.setAttribute(
-              key.slice(3),
-              value === EMPTY_STRING ? "" : value,
-            );
-          return true;
-        }
-        return Reflect.set(target, key, value, receiver);
-      },
-    });
+    const node = new Element(this, id, type, leaf);
     this.nodes.set(id, node);
     this.ops.push({ op: "create", id, type: type as Primitive });
     if (text) node.data = text;
@@ -190,7 +174,7 @@ export class Element extends TreeNode {
   }
   setAttribute(key: string, value: unknown) {
     if (key.startsWith("pm:")) key = key.slice(3);
-    const v = json(value);
+    const v = json(value === FALSE_ATTRIBUTE ? false : value);
     // A render builds style and metadata objects anew: an unchanged object is
     // not sent again (a long page re-sent all its rows on any change, past the
     // host's argument quota). Other props keep being sent, since a repeated
