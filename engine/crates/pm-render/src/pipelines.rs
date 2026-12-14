@@ -152,7 +152,6 @@ pub struct Pipelines {
     pub quad_layout: wgpu::BindGroupLayout,
     pub texture_layout: wgpu::BindGroupLayout,
     pub fill_layout: wgpu::BindGroupLayout,
-    pub source_layout: wgpu::BindGroupLayout,
     pub depth_layout: wgpu::BindGroupLayout,
     pub linear: wgpu::Sampler,
     pub(crate) id_draw: LazyRenderPipeline,
@@ -171,9 +170,74 @@ pub struct Pipelines {
     solid_add: [Arc<LazyRenderPipeline>; 3],
     background: [Arc<LazyRenderPipeline>; 3],
     flip: [Arc<LazyRenderPipeline>; 3],
-    source: [Arc<LazyComputePipeline>; 3],
+    source: [SourcePipelines; 3],
     /// Level 2 sampling (`crate::sampling`).
     pub(crate) resample: crate::sampling::gpu::Resampler,
+}
+
+struct SourcePipelines {
+    layout: wgpu::BindGroupLayout,
+    exact: Arc<LazyComputePipeline>,
+    downscale: Arc<LazyComputePipeline>,
+}
+
+impl SourcePipelines {
+    fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        layout: wgpu::BindGroupLayout,
+    ) -> Self {
+        let (name, bits) = match format {
+            wgpu::TextureFormat::Rgba16Float => ("rgba16float", "16u"),
+            wgpu::TextureFormat::Rgba32Float => ("rgba32float", "32u"),
+            wgpu::TextureFormat::Rgba8Unorm => ("rgba8unorm", "8u"),
+            _ => unreachable!("a 2D target format"),
+        };
+        let shared = Arc::new(OnceLock::new());
+        let pipeline = |entry| {
+            let device = device.clone();
+            let layout = layout.clone();
+            let shared = shared.clone();
+            Arc::new(LazyComputePipeline::new_lazy_on_linux(move || {
+                let (module, pipeline_layout) = shared.get_or_init(|| {
+                    let code = format!(
+                        "{}\n{}\n{}\n{}\n{}",
+                        pm_color::wgsl::COLOR,
+                        pm_color::tonemap::wgsl(),
+                        pm_color::cst::tone_wgsl(),
+                        pm_color::camera_log::wgsl(),
+                        include_str!("shaders/source.wgsl")
+                            .replace("OUT_FORMAT", name)
+                            .replace("OUT_BITS", bits)
+                    );
+                    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("pm-render source"),
+                        source: wgpu::ShaderSource::Wgsl(code.into()),
+                    });
+                    let pipeline_layout =
+                        device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                            label: None,
+                            bind_group_layouts: &[Some(&layout)],
+                            immediate_size: 0,
+                        });
+                    (module, pipeline_layout)
+                });
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("pm-render source"),
+                    layout: Some(pipeline_layout),
+                    module,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    cache: pm_gpu::pipeline_cache::for_device(&device).as_ref(),
+                })
+            }))
+        };
+        Self {
+            exact: pipeline("exact"),
+            downscale: pipeline("downscale"),
+            layout,
+        }
+    }
 }
 
 /// Formats a 2D target can have: the two working formats, and 8-bit
@@ -555,74 +619,13 @@ impl Pipelines {
                 tex(4),
             ]
         };
-        let source_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("pm source f16"),
-            entries: &source_entries(wgpu::TextureFormat::Rgba16Float),
-        });
-        let source_layout_f32 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("pm source f32"),
-            entries: &source_entries(wgpu::TextureFormat::Rgba32Float),
-        });
-        let source_layout_rgba8 =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("pm source rgba8"),
-                entries: &source_entries(wgpu::TextureFormat::Rgba8Unorm),
+        let source = TARGET_FORMATS.map(|format| {
+            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("pm source"),
+                entries: &source_entries(format),
             });
-        let source = [
-            (
-                wgpu::TextureFormat::Rgba16Float,
-                "rgba16float",
-                "16u",
-                &source_layout,
-            ),
-            (
-                wgpu::TextureFormat::Rgba32Float,
-                "rgba32float",
-                "32u",
-                &source_layout_f32,
-            ),
-            (
-                wgpu::TextureFormat::Rgba8Unorm,
-                "rgba8unorm",
-                "8u",
-                &source_layout_rgba8,
-            ),
-        ]
-        .map(|(_, name, bits, layout)| {
-            let device = device.clone();
-            let layout = layout.clone();
-            LazyComputePipeline::new_lazy_on_linux(move || {
-                let code = format!(
-                    "{}\n{}\n{}\n{}\n{}",
-                    pm_color::wgsl::COLOR,
-                    pm_color::tonemap::wgsl(),
-                    pm_color::cst::tone_wgsl(),
-                    pm_color::camera_log::wgsl(),
-                    include_str!("shaders/source.wgsl")
-                        .replace("OUT_FORMAT", name)
-                        .replace("OUT_BITS", bits)
-                );
-                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("pm-render source"),
-                    source: wgpu::ShaderSource::Wgsl(code.into()),
-                });
-                let pipeline_layout =
-                    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                        label: None,
-                        bind_group_layouts: &[Some(&layout)],
-                        immediate_size: 0,
-                    });
-                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some("pm-render source"),
-                    layout: Some(&pipeline_layout),
-                    module: &module,
-                    entry_point: Some("main"),
-                    compilation_options: Default::default(),
-                    cache: pm_gpu::pipeline_cache::for_device(&device).as_ref(),
-                })
-            })
+            SourcePipelines::new(device, format, layout)
         });
-        let source = source.map(Arc::new);
         // The depth and id surface.
         let id_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("pm-render id"),
@@ -693,7 +696,6 @@ impl Pipelines {
             quad_layout,
             texture_layout,
             fill_layout,
-            source_layout,
             linear,
             draw: draw.map(Arc::new),
             direct_group_target: std::env::var_os("PM_DIRECT_GROUP_TARGET")
@@ -819,20 +821,29 @@ impl Pipelines {
             &self.scene_add[i],
         ]
         .map(Arc::clone);
-        let source = self.source.clone();
+        let source: Vec<_> = self
+            .source
+            .iter()
+            .flat_map(|s| [s.exact.clone(), s.downscale.clone()])
+            .collect();
         move || {
             warm_parallel(&pipelines);
             warm_parallel(&source);
         }
     }
 
-    pub fn source(&self, format: wgpu::TextureFormat) -> &wgpu::ComputePipeline {
-        self.source[format_index(format)].get()
-    }
-
-    /// The source pass bind group layout for its output storage format.
-    pub fn source_layout(&self, format: wgpu::TextureFormat) -> wgpu::BindGroupLayout {
-        self.source(format).get_bind_group_layout(0)
+    pub fn source(
+        &self,
+        format: wgpu::TextureFormat,
+        exact: bool,
+    ) -> (&wgpu::BindGroupLayout, &wgpu::ComputePipeline) {
+        let source = &self.source[format_index(format)];
+        let pipeline = if exact {
+            &source.exact
+        } else {
+            &source.downscale
+        };
+        (&source.layout, pipeline.get())
     }
 
     #[cfg(test)]
