@@ -245,7 +245,9 @@ fn an_edit_reads_only_the_layers_it_touched() {
     .unwrap();
 }
 
-struct Presenter;
+use pm_panel_timeline::render::Media;
+
+struct Presenter(Media);
 impl pm_panel_timeline::render::ModelPresenter for Presenter {
     fn accessibility_label(&self, row: &pm_panel_timeline::RowId) -> String {
         format!("{row:?}")
@@ -254,7 +256,7 @@ impl pm_panel_timeline::render::ModelPresenter for Presenter {
         pm_panel_timeline::render::Label::for_kind(&layer.kind)
     }
     fn media(&self, _: &pm_panel_timeline::Layer) -> pm_panel_timeline::render::Media {
-        pm_panel_timeline::render::Media::Ready
+        self.0
     }
     fn interpolation(
         &self,
@@ -262,6 +264,88 @@ impl pm_panel_timeline::render::ModelPresenter for Presenter {
     ) -> pm_panel_timeline::render::Interpolation {
         pm_panel_timeline::render::Interpolation::Linear
     }
+}
+
+#[test]
+fn shared_rows_follow_media_selection_and_density_changes_on_the_same_model() {
+    use pm_panel_timeline::{
+        RowId,
+        render::{RowContent, Scene},
+        v4::row_id,
+    };
+    let store = DocumentStore::new_untitled(pm_kernel::synthetic::project(40));
+    let mut model = TimelineModel::default();
+    model.index = Arc::new(TimelineIndex::from_snapshot(&store.snapshot()));
+    model.rebuild_rows();
+    let mut tokens = pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default());
+    let id = row_id(&RowId::Layer("L5".into()));
+    let first = Scene::from_model(&model, &Presenter(Media::Ready), &tokens, 0.).unwrap();
+    let second = Scene::from_model(&model.clone(), &Presenter(Media::Ready), &tokens, 0.).unwrap();
+    let original = first.row(&id).unwrap();
+    assert!(std::ptr::eq(original, second.row(&id).unwrap()));
+    let offline = Scene::from_model(&model, &Presenter(Media::Offline), &tokens, 0.).unwrap();
+    let RowContent::Layer {
+        clip: Some(clip), ..
+    } = &offline.row(&id).unwrap().content
+    else {
+        panic!("expected a clip");
+    };
+    assert_eq!(clip.media, Media::Offline);
+    model.selection = Selection::from_parts(vec!["L5".into()], vec![], None);
+    tokens.metrics.track_row += 4.;
+    let selected = Scene::from_model(&model, &Presenter(Media::Ready), &tokens, 0.).unwrap();
+    assert!(selected.row(&id).unwrap().selected);
+    assert!(!original.selected);
+    assert_eq!(selected.span(0).unwrap().2, tokens.metrics.track_row as f64);
+    assert_eq!(selected.span(0).unwrap().2, first.span(0).unwrap().2 + 4.);
+}
+
+#[test]
+fn adding_another_key_to_a_visible_row_keeps_layout_and_updates_marks() {
+    use pm_panel_timeline::{
+        RowId,
+        render::{RowContent, Scene},
+        v4::row_id,
+    };
+    let actor = KernelActor::spawn(KernelConfig::default());
+    let kernel = actor.handle();
+    kernel
+        .open("p", OpenSource::Untitled(pm_kernel::synthetic::project(40)))
+        .wait()
+        .unwrap()
+        .unwrap();
+    let mut model = TimelineModel::default();
+    model.sync(&kernel.published("p").unwrap());
+    let tokens = pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default());
+    let row = row_id(&RowId::Property {
+        layer_id: "L5".into(),
+        channel: "rotation".into(),
+    });
+    let mut first_layout = None;
+    for i in 1..=2 {
+        let key_id = format!("key-{i}");
+        transact(
+            &kernel,
+            vec![
+                KeyframeCommand::Add {
+                    layer_id: "L5".into(),
+                    channel: "rotation".into(),
+                    time: i as f64 / 3.,
+                    key_id: key_id.clone(),
+                    value: Some(pm_model::Value::Number(5.)),
+                }
+                .into(),
+            ],
+        );
+        model.sync(&kernel.published("p").unwrap());
+        let scene = Scene::from_model(&model, &Presenter(Media::Ready), &tokens, 0.).unwrap();
+        let RowContent::Property { keys, .. } = &scene.row(&row).unwrap().content else {
+            panic!("expected rotation keys");
+        };
+        assert!(keys.iter().any(|key| key.id == key_id));
+        assert_eq!(*first_layout.get_or_insert(model.rebuilds), model.rebuilds);
+    }
+    actor.shutdown();
 }
 
 #[test]
@@ -290,7 +374,8 @@ fn collapsed_rows_share_their_key_marks_even_when_a_key_is_selected_elsewhere() 
                 _ => panic!("layer row"),
             }
         };
-        let before = Scene::from_model(&client.model, &Presenter, &tokens, 0.).unwrap();
+        let before =
+            Scene::from_model(&client.model, &Presenter(Media::Ready), &tokens, 0.).unwrap();
         let key = client
             .model
             .index
@@ -310,7 +395,8 @@ fn collapsed_rows_share_their_key_marks_even_when_a_key_is_selected_elsewhere() 
             )
             .unwrap();
         client.sync().unwrap();
-        let after = Scene::from_model(&client.model, &Presenter, &tokens, 0.).unwrap();
+        let after =
+            Scene::from_model(&client.model, &Presenter(Media::Ready), &tokens, 0.).unwrap();
         let marks = summary(&after, "L5");
         assert!(marks.iter().any(|k| k.id == key));
         assert!(marks.iter().all(|k| !k.selected));
@@ -363,7 +449,7 @@ fn a_key_id_two_layers_share_is_selected_on_the_layer_it_was_picked_on() {
         for id in ["first", "second"] {
             client.model.reveal_paths(id, &["opacity".into()]).unwrap();
         }
-        let scene = Scene::from_model(&client.model, &Presenter, &tokens, 0.).unwrap();
+        let scene = Scene::from_model(&client.model, &Presenter(Media::Ready), &tokens, 0.).unwrap();
         let selected = |layer: &str| {
             let row = scene.row(&pm_panel_timeline::v4::row_id(
                 &pm_panel_timeline::RowId::Property {

@@ -253,6 +253,7 @@ pub struct TimelineModel {
     pub(crate) anchor: Option<String>,
     rows: Arc<Vec<Row>>,
     row_positions: Arc<HashMap<RowId, usize>>,
+    row_layout: Arc<std::sync::OnceLock<Arc<render::RowLayout>>>,
     layer_positions: Arc<Vec<Option<usize>>>,
     track_layout: Arc<std::sync::Mutex<Option<CachedTrackLayout>>>,
     track_outline: Arc<std::sync::Mutex<Option<Arc<v4::TrackOutline>>>>,
@@ -536,7 +537,7 @@ impl TimelineModel {
                     }
                 }
             }
-            let disclosure_changed = closed_empty_strip || !added.is_empty() || !removed.is_empty();
+            let mut disclosure_changed = closed_empty_strip || !removed.is_empty();
             // Keep the final diamond's row under the pointer without opening
             // anything on deletion. A later animated-only refresh replaces it.
             for (layer, path) in removed {
@@ -579,6 +580,12 @@ impl TimelineModel {
                 {
                     continue;
                 }
+                // A second key on an already visible channel still scrolls
+                // to it, but does not change any row positions.
+                disclosure_changed |= !self.row_positions.contains_key(&RowId::Property {
+                    layer_id: layer.clone(),
+                    channel: path.clone(),
+                });
                 if self
                     .reveal
                     .layers
@@ -886,6 +893,7 @@ impl TimelineModel {
         self.row_positions = Arc::new(row_positions);
         self.layer_positions = Arc::new(layer_positions);
         self.rows = Arc::new(rows);
+        self.row_layout = Default::default();
         self.rebuilds += 1;
     }
 

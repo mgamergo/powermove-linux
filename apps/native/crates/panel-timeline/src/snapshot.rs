@@ -150,6 +150,7 @@ pub struct Layer {
     /// The collapsed row's key marks, sorted, none selected: built once per
     /// read of the layer and shared by every scene until the layer changes.
     summary: std::sync::OnceLock<Arc<[crate::render::Key]>>,
+    pub(crate) paint: crate::render::LayerPaint,
 }
 
 impl Layer {
@@ -1149,6 +1150,7 @@ impl TimelineIndex {
             channel_at: HashMap::new(),
             key_at: HashMap::new(),
             summary: Default::default(),
+            paint: Default::default(),
         };
         for (c, channel) in read.channels.iter().enumerate() {
             read.channel_at.insert(channel.path.clone(), c);
