@@ -2755,6 +2755,7 @@ impl Renderer {
                 export: request.export,
                 final_frame: request.export
                     || matches!(request.output_kind, crate::request::OutputKind::Final),
+                exact_region: request.exact_region(),
                 depth_id: depth_id.is_some(),
                 vector_trim: vector_trim_limits
                     .filter(|_| {

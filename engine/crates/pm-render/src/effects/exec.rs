@@ -1544,6 +1544,14 @@ pub(crate) struct Chain {
 }
 
 impl EffectPasses for Chain {
+    fn uses_intermediate_grid(&self) -> bool {
+        // These passes can pack reduced-resolution tiles next to each other
+        // and combine the result with the original on the last pass.
+        self.steps
+            .iter()
+            .any(|step| step.passes > 1 && step.keep_orig)
+    }
+
     fn preserves_zero(&self) -> bool {
         self.zero_preserving && self.inputs.is_empty()
     }

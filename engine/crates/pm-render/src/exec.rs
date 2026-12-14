@@ -77,6 +77,23 @@ fn source_density(
 }
 
 impl Resolved {
+    /// A finished layer or group placed back on the same pixel grid.
+    /// Filtering even a nominal texel center introduces crop-dependent error.
+    fn aligned_target(&self) -> bool {
+        let [w, b, c, h, x, y] = self.matrix;
+        self.from_fbo
+            && self.plane.is_none()
+            && self.uv == [0.0, 0.0, 1.0, 1.0]
+            && b == 0.0
+            && c == 0.0
+            && x.fract() == 0.0
+            && y.fract() == 0.0
+            && self.view.as_ref().is_some_and(|view| {
+                let texture = view.texture();
+                w == f64::from(texture.width()) && h == f64::from(texture.height())
+            })
+    }
+
     /// Pixel density the viewer actually reads. Round to powers of two to
     /// avoid decoding another still for every pixel of an animated scale.
     fn source_edge(&self) -> Option<u32> {
@@ -237,6 +254,8 @@ pub(crate) struct Exec<'a> {
     /// Final output (an export, a cached frame, an agent capture): its
     /// regions equal the whole frame bit for bit.
     pub final_frame: bool,
+    /// Offscreen crops at final sampling keep packed intermediate grids.
+    pub exact_region: bool,
     /// Allow one vector cache trim before a wide effect in a paused viewport.
     pub vector_trim: Option<(&'a CompPlan, (u64, u64))>,
     /// The frame also renders the depth and id surface (3D layers then
@@ -1284,6 +1303,9 @@ impl Exec<'_> {
             ]);
             let mut u = quad(r.matrix, r.uv, color);
             u.m = r.uniform_matrix();
+            if r.aligned_target() {
+                u.color[1] = 2.0;
+            }
             if let Some(bounds) = r.sample_bounds {
                 u.scene = bounds;
             }
