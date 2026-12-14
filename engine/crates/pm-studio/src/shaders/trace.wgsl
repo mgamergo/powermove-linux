@@ -199,7 +199,14 @@ fn hit_tri(ro: vec3f, ray: RayProjection, i: u32, minimum: f32, best: f32) -> ve
   let z = vec3f(a[k.z], b[k.z], c[k.z]);
   let x = vec3f(a[k.x], b[k.x], c[k.x]) - ray.slope.x * z;
   let y = vec3f(a[k.y], b[k.y], c[k.y]) - ray.slope.y * z;
-  let edge = cross(x, y);
+  // A fused multiply-add can round cross(x,y) differently for the two
+  // windings of a shared edge. Evaluate both from the same endpoint,
+  // then apply the winding sign so a ray on the diagonal cannot miss both.
+  let flip = x.yzx > x.zxy;
+  let lhs = select(x.yzx, x.zxy, flip) * select(y.zxy, y.yzx, flip);
+  let rhs = select(x.zxy, x.yzx, flip) * select(y.yzx, y.zxy, flip);
+  let oriented = lhs - rhs;
+  let edge = select(oriented, -oriented, flip);
   let det = edge.x + edge.y + edge.z;
   if ((any(edge < vec3f(0.)) && any(edge > vec3f(0.))) || abs(det * ray.depth) < 1e-12) {
     return vec3f(BIG, 0., 0.);

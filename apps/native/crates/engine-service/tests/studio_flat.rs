@@ -434,30 +434,24 @@ fn linux_viewer_picks_the_menu_cube_in_the_presented_camera_and_an_independent_t
     assert!(draw.frame.failure.is_none(), "{:?}", draw.frame.failure);
     let mut tile = viewer.studio_frame().unwrap();
     assert_eq!(tile.pane, front);
-    assert_eq!(
-        viewer
-            .pick_studio(&tile, [0.5; 2])
-            .unwrap()
-            .hit
-            .unwrap()
-            .layer,
-        "cube"
-    );
-    tile.pane.camera = studio::ViewCamera::Orthographic {
-        axis: studio::Axis::Top,
-        center: [0.; 3],
-        span: 4.,
-    };
-    viewer.draw_studio(&tile).unwrap();
-    assert_eq!(
-        viewer
-            .pick_studio(&tile, [0.5; 2])
-            .unwrap()
-            .hit
-            .unwrap()
-            .layer,
-        "cube"
-    );
+    // The exact center of every face lies on the two triangles' shared edge.
+    use studio::Axis::{Back, Bottom, Front, Left, Right, Top};
+    for axis in [Front, Top, Bottom, Left, Right, Back] {
+        if axis != Front {
+            tile.pane.camera = studio::ViewCamera::Orthographic {
+                axis,
+                center: [0.; 3],
+                span: 4.,
+            };
+            viewer.draw_studio(&tile).unwrap();
+        }
+        let reply = viewer.pick_studio(&tile, [0.5; 2]).unwrap();
+        assert_eq!(
+            reply.hit.as_ref().map(|hit| hit.layer.as_str()),
+            Some("cube"),
+            "missed the {axis:?} face"
+        );
+    }
     assert_eq!(viewer.studio_frame().unwrap().pane, front);
     assert!(viewer.pick_studio(&tile, [-0.1, 0.5]).is_err());
     viewer.snapshot(before.snapshot.clone()).unwrap();
