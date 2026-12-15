@@ -79,8 +79,16 @@ fn analyse(samples: &[f32], rate: f64) -> Analysis {
         .collect();
     let mut buf = vec![0f64; n];
     let mut spec = fft.make_output_vec();
-    let mut mags: Vec<Vec<f64>> = Vec::with_capacity(frames);
+    let mut scratch = fft.make_scratch_vec();
     let mut chroma = Vec::with_capacity(frames);
+    let bass_bins = ((150. / hz).ceil() as usize).clamp(1, bins);
+    let lag = ((0.012 * rate / hop as f64).round() as usize).max(1);
+    // Flux only looks back one lag. Keep those spectra and reuse the
+    // oldest slot as soon as its comparison is complete.
+    let mut history = vec![vec![0.0f64; bins]; lag];
+    let mut current = vec![0.0; bins];
+    let mut flux = vec![0f64; frames];
+    let mut bass = vec![0f64; frames];
     for i in 0..frames {
         let centre = (i * hop) as i64;
         for (j, b) in buf.iter_mut().enumerate() {
@@ -91,42 +99,36 @@ fn analyse(samples: &[f32], rate: f64) -> Analysis {
                 0.
             };
         }
-        fft.process(&mut buf, &mut spec).expect("fft");
+        fft.process_with_scratch(&mut buf, &mut spec, &mut scratch)
+            .expect("fft");
         let mut c = [0f64; 12];
-        let m: Vec<f64> = spec
-            .iter()
-            .enumerate()
-            .map(|(k, x)| {
-                let a = x.norm();
-                if let Some(p) = class[k] {
-                    c[p] += a * a;
-                }
-                (1. + 100. * a).ln()
-            })
-            .collect();
-        mags.push(m);
+        for (k, x) in spec.iter().enumerate() {
+            let a = x.norm();
+            if let Some(p) = class[k] {
+                c[p] += a * a;
+            }
+            current[k] = (1. + 100. * a).ln();
+        }
         chroma.push(c);
-    }
-    // Flux against the frame ~12 ms before, its bins max-filtered over ±1.
-    let bass_bins = ((150. / hz).ceil() as usize).clamp(1, bins);
-    let lag = ((0.012 * rate / hop as f64).round() as usize).max(1);
-    let mut flux = vec![0f64; frames];
-    let mut bass = vec![0f64; frames];
-    for i in lag..frames {
-        let (cur, prev) = (&mags[i], &mags[i - lag]);
-        for k in 0..bins {
-            let p = prev[k.saturating_sub(1)].max(prev[k]).max(prev[(k + 1).min(bins - 1)]);
-            let rise = (cur[k] - p).max(0.);
-            flux[i] += rise;
-            if k < bass_bins {
-                bass[i] += rise;
+        let previous = &mut history[i % lag];
+        if i >= lag {
+            for (k, &value) in current.iter().enumerate() {
+                let peak = previous[k.saturating_sub(1)]
+                    .max(previous[k])
+                    .max(previous[(k + 1).min(bins - 1)]);
+                let rise = (value - peak).max(0.);
+                flux[i] += rise;
+                if k < bass_bins {
+                    bass[i] += rise;
+                }
             }
         }
+        std::mem::swap(previous, &mut current);
     }
     let frame_rate = rate / hop as f64;
     Analysis {
-        onset: novelty(&flux, frame_rate),
-        bass: novelty(&bass, frame_rate),
+        onset: novelty(flux, frame_rate),
+        bass: novelty(bass, frame_rate),
         chroma,
         frame_rate,
         frame: n as f64 / rate,
@@ -135,24 +137,23 @@ fn analyse(samples: &[f32], rate: f64) -> Analysis {
 
 /// A flux curve with its local mean (±0.25 s) taken out, rectified and
 /// scaled to unit standard deviation.
-fn novelty(flux: &[f64], frame_rate: f64) -> Vec<f64> {
+fn novelty(mut flux: Vec<f64>, frame_rate: f64) -> Vec<f64> {
     let half = (0.25 * frame_rate) as usize;
     let mut prefix = vec![0.; flux.len() + 1];
     for (i, v) in flux.iter().enumerate() {
         prefix[i + 1] = prefix[i] + v;
     }
-    let out: Vec<f64> = (0..flux.len())
-        .map(|i| {
-            let (lo, hi) = (i.saturating_sub(half), (i + half + 1).min(flux.len()));
-            (flux[i] - (prefix[hi] - prefix[lo]) / (hi - lo) as f64).max(0.)
-        })
-        .collect();
-    let mean = out.iter().sum::<f64>() / out.len().max(1) as f64;
-    let sd = (out.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / out.len().max(1) as f64).sqrt();
-    if sd < 1e-12 {
-        return vec![0.; out.len()];
+    let len = flux.len();
+    for (i, v) in flux.iter_mut().enumerate() {
+        let (lo, hi) = (i.saturating_sub(half), (i + half + 1).min(len));
+        *v = (*v - (prefix[hi] - prefix[lo]) / (hi - lo) as f64).max(0.);
     }
-    out.into_iter().map(|v| v / sd).collect()
+    let mean = flux.iter().sum::<f64>() / len as f64;
+    let sd = (flux.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / len as f64).sqrt();
+    for v in &mut flux {
+        *v = if sd < 1e-12 { 0. } else { *v / sd };
+    }
+    flux
 }
 
 /// Autocorrelation of `x` (mean out) for lags 0..`max`, normalised by lag 0
@@ -171,11 +172,10 @@ fn autocorrelation(x: &[f64], max: usize) -> Vec<f64> {
     for s in spec.iter_mut() {
         *s = realfft::num_complex::Complex::new(s.norm_sqr(), 0.);
     }
-    let mut out = vec![0.; n];
-    inv.process(&mut spec, &mut out).expect("ifft");
-    let zero = out[0].max(1e-12);
+    inv.process(&mut spec, &mut buf).expect("ifft");
+    let zero = buf[0].max(1e-12);
     (0..=max.min(x.len() - 1))
-        .map(|l| out[l] / zero * x.len() as f64 / (x.len() - l) as f64)
+        .map(|l| buf[l] / zero * x.len() as f64 / (x.len() - l) as f64)
         .collect()
 }
 
@@ -192,12 +192,22 @@ fn tempo_lag(ac: &[f64], frame_rate: f64) -> Option<(f64, Vec<f64>)> {
         (-0.5 * (bpm / 120.).log2().powi(2)).exp()
     };
     let score: Vec<f64> = (0..ac.len())
-        .map(|l| if l < lo || l > hi { f64::NEG_INFINITY } else { ac[l].max(0.) * prior(l as f64) })
+        .map(|l| {
+            if l < lo || l > hi {
+                f64::NEG_INFINITY
+            } else {
+                ac[l].max(0.) * prior(l as f64)
+            }
+        })
         .collect();
     let best = (lo..=hi).max_by(|a, b| score[*a].total_cmp(&score[*b]))?;
     let (l, c, r) = (ac[best - 1], ac[best], ac[best + 1]);
     let d = l - 2. * c + r;
-    let refined = if d.abs() > 1e-12 { best as f64 + (0.5 * (l - r) / d).clamp(-0.5, 0.5) } else { best as f64 };
+    let refined = if d.abs() > 1e-12 {
+        best as f64 + (0.5 * (l - r) / d).clamp(-0.5, 0.5)
+    } else {
+        best as f64
+    };
     Some((refined, score))
 }
 
@@ -208,13 +218,19 @@ fn track(onset: &[f64], period: f64) -> Vec<usize> {
     let n = onset.len();
     let mut score = vec![0f64; n];
     let mut back = vec![usize::MAX; n];
-    let (near, far) = ((period / 2.).round() as usize, (2. * period).round() as usize);
+    let (near, far) = (
+        (period / 2.).round() as usize,
+        (2. * period).round() as usize,
+    );
+    // Every candidate interval has the same cost at every onset.
+    let penalty: Vec<_> = (1..=far.min(n))
+        .map(|gap| TIGHTNESS * (gap as f64 / period).ln().powi(2))
+        .collect();
     for t in 0..n {
         let mut best = (0., usize::MAX);
         let end = t.saturating_sub(near.max(1));
         for (prev, &prior) in score[..end].iter().enumerate().skip(t.saturating_sub(far)) {
-            let gap = (t - prev) as f64;
-            let s = prior - TIGHTNESS * (gap / period).ln().powi(2);
+            let s = prior - penalty[t - prev - 1];
             if best.1 == usize::MAX || s > best.0 {
                 best = (s, prev);
             }
@@ -244,11 +260,19 @@ fn track(onset: &[f64], period: f64) -> Vec<usize> {
         onset[lo..hi].iter().copied().fold(0., f64::max)
     };
     let strengths: Vec<f64> = beats.iter().map(|b| smooth(*b)).collect();
-    let mut sorted = strengths.clone();
-    sorted.sort_by(f64::total_cmp);
-    let floor = 0.25 * sorted.get(sorted.len() / 2).copied().unwrap_or(0.);
-    let first = strengths.iter().position(|s| *s > floor).unwrap_or(beats.len());
-    let last = strengths.iter().rposition(|s| *s > floor).map_or(0, |i| i + 1);
+    let mut ranked = strengths.clone();
+    let median = *ranked
+        .select_nth_unstable_by(strengths.len() / 2, f64::total_cmp)
+        .1;
+    let floor = 0.25 * median;
+    let first = strengths
+        .iter()
+        .position(|s| *s > floor)
+        .unwrap_or(beats.len());
+    let last = strengths
+        .iter()
+        .rposition(|s| *s > floor)
+        .map_or(0, |i| i + 1);
     if first >= last {
         return vec![];
     }
@@ -285,7 +309,9 @@ fn attack((envelope, step): &(Vec<f64>, f64), time: f64, bias: f64) -> f64 {
     if hi <= lo {
         return time + bias;
     }
-    let peak = (lo..=hi).max_by(|a, b| envelope[*a as usize].total_cmp(&envelope[*b as usize])).unwrap_or(at);
+    let peak = (lo..=hi)
+        .max_by(|a, b| envelope[*a as usize].total_cmp(&envelope[*b as usize]))
+        .unwrap_or(at);
     let level = envelope[peak as usize];
     let stop = (peak - 40).max(0);
     let mut front = peak;
@@ -312,9 +338,13 @@ pub fn beats(samples: &[f32], rate: f64, tempo_hint: Option<f64>) -> Beats {
     // A frame's flux peaks about a quarter frame before the attack.
     let bias = a.frame / 4.;
     // Onsets: local peaks of onset strength, at least 50 ms apart.
-    let mut sorted = a.onset.clone();
-    sorted.sort_by(f64::total_cmp);
-    let top = sorted[(sorted.len() as f64 * 0.995) as usize].max(1e-9);
+    let rank = (a.onset.len() as f64 * 0.995) as usize;
+    let top = a
+        .onset
+        .clone()
+        .select_nth_unstable_by(rank, f64::total_cmp)
+        .1
+        .max(1e-9);
     let reach = (0.03 * fr).ceil() as usize;
     let mut onsets: Vec<(f64, f64)> = vec![];
     for i in 1..a.onset.len().saturating_sub(1) {
@@ -335,7 +365,10 @@ pub fn beats(samples: &[f32], rate: f64, tempo_hint: Option<f64>) -> Beats {
     // Tempo.
     let max_lag = (60. * fr / MIN_BPM).ceil() as usize + 2;
     if a.onset.len() <= max_lag + 2 {
-        return Beats { onsets, ..Default::default() };
+        return Beats {
+            onsets,
+            ..Default::default()
+        };
     }
     let ac = autocorrelation(&a.onset, max_lag);
     let ac = match tempo_hint {
@@ -346,7 +379,11 @@ pub fn beats(samples: &[f32], rate: f64, tempo_hint: Option<f64>) -> Beats {
                 .map(|l| {
                     let x = l as f64 / k;
                     let (i, f) = (x.floor() as usize, x.fract());
-                    if i + 1 < ac.len() { ac[i] * (1. - f) + ac[i + 1] * f } else { 0. }
+                    if i < ac.len() - 1 {
+                        ac[i] * (1. - f) + ac[i + 1] * f
+                    } else {
+                        0.
+                    }
                 })
                 .collect::<Vec<_>>()
         }
@@ -354,13 +391,20 @@ pub fn beats(samples: &[f32], rate: f64, tempo_hint: Option<f64>) -> Beats {
     };
     let scale = tempo_hint.filter(|b| *b > 0.).map_or(1., |b| 120. / b);
     let Some((lag, score)) = tempo_lag(&ac, fr) else {
-        return Beats { onsets, ..Default::default() };
+        return Beats {
+            onsets,
+            ..Default::default()
+        };
     };
     let lag = lag * scale;
     let raw = |l: f64| {
         let l = l / scale;
         let i = l.round() as usize;
-        score.get(i).copied().filter(|v| v.is_finite()).unwrap_or(0.)
+        score
+            .get(i)
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.)
     };
     let best = raw(lag).max(1e-9);
     let alternatives: Vec<(f64, f64)> = [lag * 2., lag / 2., lag * 1.5, lag / 1.5]
@@ -369,26 +413,41 @@ pub fn beats(samples: &[f32], rate: f64, tempo_hint: Option<f64>) -> Beats {
             let bpm = 60. * fr / l;
             (MIN_BPM..=MAX_BPM).contains(&bpm)
         })
-        .map(|l| ((60. * fr / l * 10.).round() / 10., ((raw(l) / best) * 100.).round() / 100.))
+        .map(|l| {
+            (
+                (60. * fr / l * 10.).round() / 10.,
+                ((raw(l) / best) * 100.).round() / 100.,
+            )
+        })
         .collect();
     // Confidence: the autocorrelation at the period (how repetitive) and how
     // far it stands above the lags around (how clear).
-    let period_ac = ac.get((lag / scale).round() as usize).copied().unwrap_or(0.);
+    let period_ac = ac
+        .get((lag / scale).round() as usize)
+        .copied()
+        .unwrap_or(0.);
     let lo = (60. * fr / MAX_BPM) as usize;
     let hi = ((60. * fr / MIN_BPM) as usize).min(ac.len() - 1);
-    let band: Vec<f64> = ac[lo..=hi].to_vec();
+    let band = &ac[lo..=hi];
     let mean = band.iter().sum::<f64>() / band.len() as f64;
-    let sd = (band.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / band.len() as f64).sqrt().max(1e-9);
+    let sd = (band.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / band.len() as f64)
+        .sqrt()
+        .max(1e-9);
     let z = (period_ac - mean) / sd;
-    let tempo_confidence = ((period_ac / 0.35).clamp(0., 1.) * ((z - 1.) / 3.).clamp(0., 1.)).sqrt();
+    let tempo_confidence =
+        ((period_ac / 0.35).clamp(0., 1.) * ((z - 1.) / 3.).clamp(0., 1.)).sqrt();
     // Beats.
     let frames = track(&a.onset, lag);
-    let beats: Vec<f64> = frames.iter().map(|i| attack(&envelope, to_time(*i), bias)).collect();
+    let beats: Vec<f64> = frames
+        .iter()
+        .map(|i| attack(&envelope, to_time(*i), bias))
+        .collect();
     let beat_strength = frames
         .iter()
         .map(|i| {
             let (lo, hi) = (i.saturating_sub(2), (i + 3).min(a.onset.len()));
-            ((a.onset[lo..hi].iter().copied().fold(0., f64::max) / top).min(1.) * 100.).round() / 100.
+            ((a.onset[lo..hi].iter().copied().fold(0., f64::max) / top).min(1.) * 100.).round()
+                / 100.
         })
         .collect();
     let tempo = if beats.len() >= 2 {
@@ -429,8 +488,9 @@ pub fn beats(samples: &[f32], rate: f64, tempo_hint: Option<f64>) -> Beats {
     let phase_means = |m: usize| -> Vec<f64> {
         (0..m)
             .map(|p| {
-                let v: Vec<f64> = feature.iter().skip(p).step_by(m).copied().collect();
-                v.iter().sum::<f64>() / v.len().max(1) as f64
+                let phase = feature.iter().skip(p).step_by(m);
+                let len = phase.len().max(1);
+                phase.sum::<f64>() / len as f64
             })
             .collect()
     };
@@ -440,10 +500,20 @@ pub fn beats(samples: &[f32], rate: f64, tempo_hint: Option<f64>) -> Beats {
         (best - rest) / best.abs().max(1e-9)
     };
     let (m3, m4) = (phase_means(3), phase_means(4));
-    let meter = if beats.len() >= 12 && contrast(&m3) > 1.3 * contrast(&m4) { 3 } else { 4 };
+    let meter = if beats.len() >= 12 && contrast(&m3) > 1.3 * contrast(&m4) {
+        3
+    } else {
+        4
+    };
     let means = if meter == 3 { m3 } else { m4 };
-    let phase = (0..meter).max_by(|x, y| means[*x].total_cmp(&means[*y])).unwrap_or(0);
-    let downbeat_confidence = if beats.len() >= 2 * meter { contrast(&means).clamp(0., 1.) } else { 0. };
+    let phase = (0..meter)
+        .max_by(|x, y| means[*x].total_cmp(&means[*y]))
+        .unwrap_or(0);
+    let downbeat_confidence = if beats.len() >= 2 * meter {
+        contrast(&means).clamp(0., 1.)
+    } else {
+        0.
+    };
     let downbeats = beats.iter().skip(phase).step_by(meter).copied().collect();
     Beats {
         tempo,
@@ -494,16 +564,18 @@ mod tests {
                 let f = roots[bar % 4];
                 for i in 0..((4. * beat * RATE) as usize).min(n - at) {
                     let x = i as f64 / RATE;
-                    out[at + i] += 0.05 * ((2. * std::f64::consts::PI * f * x).sin()
-                        + (2. * std::f64::consts::PI * f * 1.26 * x).sin()
-                        + (2. * std::f64::consts::PI * f * 1.5 * x).sin());
+                    out[at + i] += 0.05
+                        * ((2. * std::f64::consts::PI * f * x).sin()
+                            + (2. * std::f64::consts::PI * f * 1.26 * x).sin()
+                            + (2. * std::f64::consts::PI * f * 1.5 * x).sin());
                 }
             }
             if pos.is_multiple_of(2) {
                 for i in 0..((0.15 * RATE) as usize).min(n - at) {
                     let x = i as f64 / RATE;
                     let f = 50. + 80. * (-x * 30.).exp();
-                    out[at + i] += 0.8 * (-x * 18.).exp() * (2. * std::f64::consts::PI * f * x).sin();
+                    out[at + i] +=
+                        0.8 * (-x * 18.).exp() * (2. * std::f64::consts::PI * f * x).sin();
                 }
             } else {
                 for i in 0..((0.12 * RATE) as usize).min(n - at) {
@@ -525,23 +597,63 @@ mod tests {
     }
 
     fn near(found: &[f64], truth: &[f64], tol: f64) -> f64 {
-        let hits = truth.iter().filter(|t| found.iter().any(|f| (f - *t).abs() <= tol)).count();
+        let hits = truth
+            .iter()
+            .filter(|t| found.iter().any(|f| (f - *t).abs() <= tol))
+            .count();
         hits as f64 / truth.len() as f64
     }
 
     #[test]
     fn reads_tempo_beats_and_downbeats_of_a_groove() {
-        for (bpm, lead, seed) in [(96., 0.37, 1), (124., 1.1, 2), (140., 0.05, 3), (78., 0.6, 4)] {
+        for (bpm, lead, seed) in [
+            (96., 0.37, 1),
+            (124., 1.1, 2),
+            (140., 0.05, 3),
+            (78., 0.6, 4),
+        ] {
             let (s, truth) = groove(bpm, 30., lead, seed);
             let b = beats(&s, RATE, None);
-            assert!((b.tempo - bpm).abs() < 1.5, "{bpm}: {} {:?}", b.tempo, b.alternatives);
+            assert!(
+                (b.tempo - bpm).abs() < 1.5,
+                "{bpm}: {} {:?}",
+                b.tempo,
+                b.alternatives
+            );
             assert!(b.tempo_confidence > 0.6, "{bpm}: {}", b.tempo_confidence);
-            let missed: Vec<_> = truth.iter().filter(|t| !b.beats.iter().any(|f| (f - **t).abs() <= 0.012)).map(|t| (*t, b.beats.iter().copied().min_by(|x, y| (x - t).abs().total_cmp(&(y - t).abs())))).collect();
-            assert!(near(&b.beats, &truth, 0.012) > 0.9, "{bpm}: {} found, missed {missed:?}", b.beats.len());
+            let missed: Vec<_> = truth
+                .iter()
+                .filter(|t| !b.beats.iter().any(|f| (f - **t).abs() <= 0.012))
+                .map(|t| {
+                    (
+                        *t,
+                        b.beats
+                            .iter()
+                            .copied()
+                            .min_by(|x, y| (x - t).abs().total_cmp(&(y - t).abs())),
+                    )
+                })
+                .collect();
+            assert!(
+                near(&b.beats, &truth, 0.012) > 0.9,
+                "{bpm}: {} found, missed {missed:?}",
+                b.beats.len()
+            );
             assert_eq!(b.meter, 4);
             let bars: Vec<f64> = truth.iter().step_by(4).copied().collect();
-            assert!(near(&b.downbeats, &bars, 0.012) > 0.8, "{bpm}: {:?} vs {:?}", &b.downbeats[..4], &bars[..4]);
-            assert!(near(&b.onsets.iter().map(|o| o.0).collect::<Vec<_>>(), &truth, 0.012) > 0.9);
+            assert!(
+                near(&b.downbeats, &bars, 0.012) > 0.8,
+                "{bpm}: {:?} vs {:?}",
+                &b.downbeats[..4],
+                &bars[..4]
+            );
+            assert!(
+                near(
+                    &b.onsets.iter().map(|o| o.0).collect::<Vec<_>>(),
+                    &truth,
+                    0.012
+                ) > 0.9
+            );
         }
     }
 
