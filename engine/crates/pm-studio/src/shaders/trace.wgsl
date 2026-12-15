@@ -1922,7 +1922,9 @@ fn path(px: vec2f)->Sample {
   return s;
 }
 
-@compute @workgroup_size(8, 8)
+// Keep the full tracer above 64 lanes. On RADV (Radeon 860M) the 8x8
+// kernel corrupts camera samples, even when the smaller pick kernel works.
+@compute @workgroup_size(16, 8)
 fn main(@builtin(global_invocation_id) gid: vec3u) {
   let w = P.dims.x;
   let h = P.dims.y;

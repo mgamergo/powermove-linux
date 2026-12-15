@@ -192,6 +192,7 @@ pub struct Renderer {
     last_display: usize,
     seed_salt: u32,
     base: Params,
+    auto_aspect: bool,
     exposure: f32,
     backdrop: [f32; 4],
     bounds: [f32; 4],
@@ -563,6 +564,7 @@ impl Renderer {
             last_display: 0,
             seed_salt: 0,
             base: bytemuck::Zeroable::zeroed(),
+            auto_aspect: false,
             exposure: 1.0,
             backdrop: [1.0; 4],
             bounds: [0.0, 0.0, 0.0, 1.0],
@@ -641,6 +643,9 @@ impl Renderer {
         self.history = [buffer("history a", 64, rw), buffer("history b", 64, rw)];
         self.width = width;
         self.height = height;
+        if self.auto_aspect {
+            self.base.cam_right[3] = self.base.cam_up[3] * (width as f32 / height as f32);
+        }
         self.samples = 0;
         self.history_valid = false;
         self.history_index = 0;
@@ -907,7 +912,7 @@ impl Renderer {
         rt.tlas = Some(tlas);
     }
 
-    /// Update the already serialized camera basis, keeping the editor's camera roll.
+    /// Preserve the editor's explicit projection and roll across target resizes.
     pub fn set_view(
         &mut self,
         camera: [[f32; 4]; 4],
@@ -915,6 +920,7 @@ impl Renderer {
         shadows: bool,
         bounds: [f32; 4],
     ) {
+        self.auto_aspect = false;
         self.base.cam_pos = camera[0];
         self.base.cam_fwd = camera[1];
         self.base.cam_right = camera[2];
@@ -937,6 +943,7 @@ impl Renderer {
 
     /// Camera, backdrop and environment only (no geometry upload).
     pub fn set_camera(&mut self, scene: &Scene) {
+        self.auto_aspect = true;
         let c = &scene.camera;
         let (fwd, right, up) = c.basis();
         let tan_y = (c.fov.to_radians() * 0.5).tan();
@@ -1399,7 +1406,7 @@ impl Renderer {
                     pass.set_bind_group(1, rt.group.as_ref(), &[]);
                 }
                 pass.set_bind_group(0, &group, &[]);
-                pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+                pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(8), 1);
             }
             self.queue.submit([enc.finish()]);
             if wait || step_timings {
