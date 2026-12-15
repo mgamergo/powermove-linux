@@ -160,7 +160,13 @@ pub fn plan_of(
             if !crate::intent::record_time(seen.entry(text).or_default(), at - start, 0.02) {
                 continue;
             }
-            meant.push((Meant { text: text.to_owned(), at: at - start }, (path.clone(), w.start, w.end)));
+            meant.push((
+                Meant {
+                    text: text.to_owned(),
+                    at: at - start,
+                },
+                (path.clone(), w.start, w.end),
+            ));
         }
     }
     for c in &intent.cuts {
@@ -183,16 +189,27 @@ pub fn plan_of(
             continue;
         }
         let next = pieces.at_cut(at);
-        let through = next.iter().any(|p| p.path == pa && (p.clip.trim - a.source(at)).abs() < 1e-3);
-        if next.is_empty() || through || !crate::intent::record_time(&mut plan.joins, at - start, 1e-3) {
+        let through = next
+            .iter()
+            .any(|p| p.path == pa && (p.clip.trim - a.source(at)).abs() < 1e-3);
+        if next.is_empty()
+            || through
+            || !crate::intent::record_time(&mut plan.joins, at - start, 1e-3)
+        {
             continue;
         }
-        let edges = [(pa, a.source(at))].into_iter().chain(next.iter().map(|p| (p.path, p.clip.trim)));
+        let edges = [(pa, a.source(at))]
+            .into_iter()
+            .chain(next.iter().map(|p| (p.path, p.clip.trim)));
         for (path, edge) in edges {
-            let Some(reading) = words.get(path) else { continue };
+            let Some(reading) = words.get(path) else {
+                continue;
+            };
             for w in reading.overlapping(edge, edge) {
-                if w.start + 0.05 < edge && edge < w.end - 0.05
-                    && pm_transcribe::perception::spoken(w) && !intent.removes(path, w)
+                if w.start + 0.05 < edge
+                    && edge < w.end - 0.05
+                    && pm_transcribe::perception::spoken(w)
+                    && !intent.removes(path, w)
                 {
                     plan.cut_words.push((at - start, w.text.trim().to_owned()));
                 }
@@ -381,9 +398,15 @@ pub fn judge_cue_timing(cues: &[Cue], heard: &[Word], fps: f64) -> Vec<Value> {
         return vec![];
     }
     let half = 0.5 / fps.max(1.);
-    let meant: Vec<_> = cues.iter().flat_map(|cue| {
-        cue.words.iter().map(|(text, at)| Meant { text: text.clone(), at: *at })
-    }).collect();
+    let meant: Vec<_> = cues
+        .iter()
+        .flat_map(|cue| {
+            cue.words.iter().map(|(text, at)| Meant {
+                text: text.clone(),
+                at: *at,
+            })
+        })
+        .collect();
     let (_, matched) = diff_all(&meant, heard, false);
     let mut findings = vec![];
     // Each cue owns a consecutive range of script words, including misses.
@@ -409,8 +432,12 @@ pub fn judge_cue_timing(cues: &[Cue], heard: &[Word], fps: f64) -> Vec<Value> {
         let word = |i: usize| c.words.get(i).map_or("", |w| w.0.as_str());
         // Its start against its first word said, its end against its last
         // word's end: only when those words are the ones heard.
-        let early_or_late = (first.0 == 0).then_some(c.start - first.1).filter(|d| d.abs() > tol);
-        let cut_short = (last.0 + 1 == c.words.len()).then_some(c.end - last.2).filter(|d| *d < -tol);
+        let early_or_late = (first.0 == 0)
+            .then_some(c.start - first.1)
+            .filter(|d| d.abs() > tol);
+        let cut_short = (last.0 + 1 == c.words.len())
+            .then_some(c.end - last.2)
+            .filter(|d| *d < -tol);
         if let Some(d) = early_or_late {
             let when = if d < 0. { "before" } else { "after" };
             findings.push(json!({"kind": "caption-out-of-sync", "rank": "blocking", "time": r2(c.start),
@@ -423,7 +450,11 @@ pub fn judge_cue_timing(cues: &[Cue], heard: &[Word], fps: f64) -> Vec<Value> {
         }
         // Still up while the next cue's words are said.
         let next = cues.get(k + 1).and_then(|cue| {
-            remaining[..cue.words.len()].iter().flatten().next().map(|&h| heard[h].start)
+            remaining[..cue.words.len()]
+                .iter()
+                .flatten()
+                .next()
+                .map(|&h| heard[h].start)
         });
         if let Some(next) = next
             && c.end > next + tol
@@ -447,7 +478,11 @@ pub fn judge_cue_timing(cues: &[Cue], heard: &[Word], fps: f64) -> Vec<Value> {
     }
     // At a word's midpoint the latest end of all earlier cues covers every
     // overlap, including a long cue that outlasts several shorter ones.
-    let mut spans: Vec<_> = cues.iter().filter(|c| c.start < c.end).map(|c| (c.start, c.end)).collect();
+    let mut spans: Vec<_> = cues
+        .iter()
+        .filter(|c| c.start < c.end)
+        .map(|c| (c.start, c.end))
+        .collect();
     spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     let mut until = f64::NEG_INFINITY;
     for (_, end) in &mut spans {
@@ -493,7 +528,8 @@ pub fn judge_cue_timing(cues: &[Cue], heard: &[Word], fps: f64) -> Vec<Value> {
 fn frame_plan(cues: &[Cue], fps: f64) -> Vec<(f64, Option<usize>, Vec<String>)> {
     let fps = fps.max(1.);
     fn shown(cue: &Cue, time: f64) -> impl Iterator<Item = &str> {
-        cue.words.iter()
+        cue.words
+            .iter()
             .filter(move |(_, at)| !cue.word_by_word || *at <= time - WORD_REVEAL)
             .map(|(word, _)| word.as_str())
     }
@@ -512,7 +548,10 @@ fn frame_plan(cues: &[Cue], fps: f64) -> Vec<(f64, Option<usize>, Vec<String>)> 
         }
         for n in [first, ((first + last) / 2.).floor(), last] {
             // A word animation can show too little to read on its first frame.
-            if shown(c, n / fps).flat_map(crate::captions_seen::letters).nth(1).is_some()
+            if shown(c, n / fps)
+                .flat_map(crate::captions_seen::letters)
+                .nth(1)
+                .is_some()
                 && seen.insert(n as i64)
             {
                 candidates.push((n, Some(k)));
@@ -529,28 +568,62 @@ fn frame_plan(cues: &[Cue], fps: f64) -> Vec<(f64, Option<usize>, Vec<String>)> 
 
     // Materialize OCR tokens only for the frames actually read.
     let len = candidates.len();
-    (0..len.min(MOST_FRAMES)).map(|i| {
-        let index = if len > MOST_FRAMES { i * (len - 1) / (MOST_FRAMES - 1) } else { i };
-        let (n, cue) = candidates[index];
-        let words = cue.into_iter().flat_map(|k| shown(&cues[k], n / fps))
-            .flat_map(crate::captions_seen::tokens)
-            .collect();
-        ((n + 0.5) / fps, cue, words)
-    }).collect()
+    (0..len.min(MOST_FRAMES))
+        .map(|i| {
+            let index = if len > MOST_FRAMES {
+                i * (len - 1) / (MOST_FRAMES - 1)
+            } else {
+                i
+            };
+            let (n, cue) = candidates[index];
+            let words = cue
+                .into_iter()
+                .flat_map(|k| shown(&cues[k], n / fps))
+                .flat_map(crate::captions_seen::tokens)
+                .collect();
+            ((n + 0.5) / fps, cue, words)
+        })
+        .collect()
 }
 
 /// Judges one frame's text against what should show: the cue's words
 /// there (missing, cut off), another cue's words (stale, or shown early),
 /// or a caption where none should be.
-fn judge_frame(cues: &[Cue], at: f64, cue: Option<usize>, want: &[String], lines: &[(String, [f64; 4])]) -> Option<Value> {
-    let read: Vec<String> = lines.iter().flat_map(|(t, _)| crate::captions_seen::tokens(t)).collect();
+fn judge_frame(
+    cues: &[Cue],
+    at: f64,
+    cue: Option<usize>,
+    want: &[String],
+    lines: &[(String, [f64; 4])],
+) -> Option<Value> {
+    let read: Vec<String> = lines
+        .iter()
+        .flat_map(|(t, _)| crate::captions_seen::tokens(t))
+        .collect();
     let time = r2(at);
-    let said = lines.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join(" / ");
-    let in_cue = |k: usize, r: &str| cues[k].words.iter().any(|(w, _)| crate::captions_seen::tokens(w).any(|x| crate::captions_seen::same_word(&x, r)));
+    let said = lines
+        .iter()
+        .map(|(t, _)| t.as_str())
+        .collect::<Vec<_>>()
+        .join(" / ");
+    let in_cue = |k: usize, r: &str| {
+        cues[k].words.iter().any(|(w, _)| {
+            crate::captions_seen::tokens(w).any(|x| crate::captions_seen::same_word(&x, r))
+        })
+    };
     // Words of a neighbouring cue that this frame shouldn't show.
     let neighbours: Vec<usize> = match cue {
-        Some(k) => [k.checked_sub(1), Some(k + 1)].into_iter().flatten().filter(|&n| n < cues.len()).collect(),
-        None => cues.iter().enumerate().filter(|(_, c)| (c.start - at).abs() < 2. || (c.end - at).abs() < 2.).map(|(n, _)| n).collect(),
+        Some(k) => [k.checked_sub(1), Some(k + 1)]
+            .into_iter()
+            .flatten()
+            .filter(|&n| n < cues.len())
+            .collect(),
+        None => cues
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| (c.start - at).abs() < 2. || (c.end - at).abs() < 2.)
+            .map(|(n, _)| n)
+            .collect(),
     };
     let ghost: Vec<&String> = read
         .iter()
@@ -835,9 +908,13 @@ mod tests {
     }
     #[test]
     fn frame_sampling_spans_the_export_and_keeps_the_first_overlapping_cue() {
-        let cues = (0..600).map(|i| json!({
-            "start": 2 * i, "end": 2 * i + 1, "text": format!("cue {i}")
-        })).collect::<Vec<_>>();
+        let cues = (0..600)
+            .map(|i| {
+                json!({
+                    "start": 2 * i, "end": 2 * i + 1, "text": format!("cue {i}")
+                })
+            })
+            .collect::<Vec<_>>();
         let comp = json!({"layers":[
             {"type":"captions","on":false,"d":{"cues":[{"start":0,"end":1,"text":"hidden"}]}},
             {"type":"captions","from":1,"dur":1200,"d":{"cues":cues}}
@@ -850,7 +927,11 @@ mod tests {
         assert_eq!(frames.last().unwrap().2, ["CUE", "599"]);
         let overlap = frame_plan(&[cues[0].clone(), cues[0].clone()], 30.);
         assert_eq!(overlap.len(), 3);
-        assert!(overlap.iter().all(|(at, k, _)| *k == Some(0) && (0.5..1.5).contains(at)));
+        assert!(
+            overlap
+                .iter()
+                .all(|(at, k, _)| *k == Some(0) && (0.5..1.5).contains(at))
+        );
     }
 
     #[test]
@@ -860,10 +941,20 @@ mod tests {
         ]}}]});
         let cues = cues_of(&comp, 0., 4.);
         let words: Vec<_> = crate::captions_seen::tokens(&cues[0].text).collect();
-        let judge = |text: &str, bottom| judge_frame(&cues, 2., Some(0), &words,
-            &[(text.into(), [0.2, 0.55, 0.8, bottom])]);
+        let judge = |text: &str, bottom| {
+            judge_frame(
+                &cues,
+                2.,
+                Some(0),
+                &words,
+                &[(text.into(), [0.2, 0.55, 0.8, bottom])],
+            )
+        };
         assert!(judge("DECISI0NS MATTER", 0.6).is_none());
-        assert_eq!(judge("DECISIONS MATTER", 1.).unwrap()["kind"], "caption-cut-off");
+        assert_eq!(
+            judge("DECISIONS MATTER", 1.).unwrap()["kind"],
+            "caption-cut-off"
+        );
         let missing = judge("STOP WORKING", 0.6).unwrap();
         assert_eq!(missing["kind"], "caption-missing");
         assert_eq!(missing["rank"], "blocking");

@@ -19,8 +19,8 @@ mod three_mf;
 mod usd_mtlx;
 mod xml;
 use crate::{Error, Result, fail};
-use pm_geom3d::{gltf, model_import::glb::GlbWriter, obj};
 pub use pm_geom3d::obj::ImportFile;
+use pm_geom3d::{gltf, model_import::glb::GlbWriter, obj};
 use serde_json::json;
 
 impl From<pm_geom3d::model_import::Error> for Error {

@@ -221,9 +221,10 @@ pub fn joins(
     let mut cuts_at: Vec<f64> = vec![];
     for p in pieces.iter() {
         let end = p.clip.from + p.clip.dur;
-        let skips = pieces.at_cut(end).iter().any(|q| {
-            q.path == p.path && (q.clip.trim - p.clip.source(end)).abs() > 1e-3
-        });
+        let skips = pieces
+            .at_cut(end)
+            .iter()
+            .any(|q| q.path == p.path && (q.clip.trim - p.clip.source(end)).abs() > 1e-3);
         if skips {
             cuts_at.push(end);
         }

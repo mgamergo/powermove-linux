@@ -781,8 +781,8 @@ impl Controller {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
     use super::*;
+    use serde_json::json;
     #[test]
     fn selection_and_edit_keep_their_own_word_boundary_rules() {
         let word = |text: &str, start, end| pm_transcribe::pipeline::Word {

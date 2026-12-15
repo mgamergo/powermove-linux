@@ -101,7 +101,11 @@ impl Spelling {
             let key = pair[0] as u32 * 31 + pair[1] as u32;
             bits | 1u64 << (key % 64)
         });
-        Self { letters, alias, pairs }
+        Self {
+            letters,
+            alias,
+            pairs,
+        }
     }
 
     fn agrees(&self, other: &Self, loose: bool, row: &mut Vec<usize>) -> bool {
@@ -115,7 +119,8 @@ impl Spelling {
         let limit = a.len().min(b.len()) / 4;
         // One edit removes at most two adjacent letter pairs and adds at
         // most two. Hash collisions only reduce this lower bound.
-        if limit == 0 || a.len().abs_diff(b.len()) > limit
+        if limit == 0
+            || a.len().abs_diff(b.len()) > limit
             || (self.pairs & !other.pairs).count_ones() as usize > 2 * limit
             || (other.pairs & !self.pairs).count_ones() as usize > 2 * limit
         {
@@ -131,7 +136,9 @@ impl Spelling {
             row[0] = i + 1;
             let mut best = row[0];
             for (j, cb) in b.iter().enumerate() {
-                let next = (row[j + 1] + 1).min(row[j] + 1).min(prev + usize::from(ca != cb));
+                let next = (row[j + 1] + 1)
+                    .min(row[j] + 1)
+                    .min(prev + usize::from(ca != cb));
                 prev = row[j + 1];
                 row[j + 1] = next;
                 best = best.min(next);
@@ -246,7 +253,11 @@ enum Op {
 type Step = (Op, Option<usize>, Option<usize>);
 
 fn extra_cost(token: &Token) -> f64 {
-    if HESITATIONS.contains(&token.text.as_str()) { 0.3 } else { 1. }
+    if HESITATIONS.contains(&token.text.as_str()) {
+        0.3
+    } else {
+        1.
+    }
 }
 
 fn timing_penalty(expected: &Token, actual: &Token) -> f64 {
@@ -260,9 +271,17 @@ fn alignment(e: &[Token], h: &[Token], window: bool, loose: bool) -> (usize, usi
     // penalty costs less than that, the diagonal is strictly optimal.
     if n == m
         && e.iter().zip(h).all(|(a, b)| a.text == b.text)
-        && e.iter().zip(h).map(|(a, b)| timing_penalty(a, b)).sum::<f64>() < -MATCH
+        && e.iter()
+            .zip(h)
+            .map(|(a, b)| timing_penalty(a, b))
+            .sum::<f64>()
+            < -MATCH
     {
-        return (0, n, (0..n).map(|i| (Op::Match, Some(i), Some(i))).collect());
+        return (
+            0,
+            n,
+            (0..n).map(|i| (Op::Match, Some(i), Some(i))).collect(),
+        );
     }
 
     // Compare each distinct spelling pair once, even when the same words
@@ -287,10 +306,15 @@ fn alignment(e: &[Token], h: &[Token], window: bool, loose: bool) -> (usize, usi
     let mut back = Vec::with_capacity(n * m);
     let (mut best_end, mut best_cost) = (0, cost[m]);
     for (i, expected) in e.iter().enumerate() {
-        let matches = comparisons.entry(expected.text.as_str()).or_insert_with(|| {
-            let word = Spelling::new(&expected.text);
-            spellings.iter().map(|text| word.agrees(text, loose, &mut row)).collect::<Vec<_>>()
-        });
+        let matches = comparisons
+            .entry(expected.text.as_str())
+            .or_insert_with(|| {
+                let word = Spelling::new(&expected.text);
+                spellings
+                    .iter()
+                    .map(|text| word.agrees(text, loose, &mut row))
+                    .collect::<Vec<_>>()
+            });
         // A window can start and end only between whole meant words.
         let mut diagonal = cost[0];
         let boundary = window && (i + 1 == n || expected.word != e[i + 1].word);

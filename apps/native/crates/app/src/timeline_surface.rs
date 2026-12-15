@@ -7937,9 +7937,7 @@ impl ModelPresenter for Presenter<'_> {
         let Some(animators) = node.get("d").and_then(|d| d.get("animators")) else {
             return vec![];
         };
-        let raw: serde_json::Value =
-            pm_model::json::to_serde(animators)
-                .unwrap_or_default();
+        let raw: serde_json::Value = pm_model::json::to_serde(animators).unwrap_or_default();
         if !raw.as_array().into_iter().flatten().any(|animator| {
             animator["enabled"] != false
                 && animator["mode"] == "stagger"

@@ -1424,8 +1424,7 @@ impl Scene {
                     let Some(transition) = layer.get(field) else {
                         continue;
                     };
-                    let Some(kind) = transition.get("type").and_then(pm_model::Node::as_str)
-                    else {
+                    let Some(kind) = transition.get("type").and_then(pm_model::Node::as_str) else {
                         continue;
                     };
                     let peer = transition.get("paired").and_then(pm_model::Node::as_str);
@@ -1734,8 +1733,7 @@ impl Scene {
                 } else {
                     scroll.max(bottom - height)
                 }
-            },
-        );
+            });
         self.clamp_scroll(scroll, height)
     }
 

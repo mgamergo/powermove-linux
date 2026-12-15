@@ -1503,7 +1503,9 @@ impl EngineJobs {
         let comp = published.snapshot.render_comp();
         let comp = comp.as_str();
         let original = &published.snapshot.document;
-        let root = original.root().ok_or_else(|| Error::invalid("Missing composition"))?;
+        let root = original
+            .root()
+            .ok_or_else(|| Error::invalid("Missing composition"))?;
         let mut raw = pm_model::json::to_serde(root).map_err(failed)?;
         // The stored document keeps every composition, the main one included,
         // under comps; a document without that entry keeps its layers at the root.

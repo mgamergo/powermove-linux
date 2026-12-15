@@ -238,9 +238,9 @@ impl EffectIndex {
                     // Resolve the saved revision, never bind today's keys to an old implementation.
                     let catalog = pm_fx_defs::catalog::EffectCatalog::new(vec![definition]);
                     let Ok(catalog) = catalog else { continue };
-                    let version = effect.get("version").and_then(|node| {
-                        pm_model::json::to_serde(node).ok()
-                    });
+                    let version = effect
+                        .get("version")
+                        .and_then(|node| pm_model::json::to_serde(node).ok());
                     let Ok(definition) = catalog.instance(kind, version.as_ref()) else {
                         continue;
                     };

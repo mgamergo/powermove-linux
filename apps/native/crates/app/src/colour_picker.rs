@@ -6,12 +6,12 @@ const VALUE_STOP: usize = 22;
 const VALUE_COPY_STOP: usize = 23;
 const STOP_COUNT: usize = 24;
 thread_local! {static PREFERENCES: std::cell::Cell<(bool, &'static str, u8)> = const { std::cell::Cell::new((false,"Hex",0)) };}
-#[cfg(target_os = "linux")]
-use pm_shell::text_input::{Edit as FieldEdit, TextInputView as PickerField};
 use gpui::{prelude::*, *};
 use pm_shell::kit::{Button, Kit, Recipes};
 #[cfg(target_os = "macos")]
 use pm_shell::text::{TextEvent, TextField as PickerField, TextKind};
+#[cfg(target_os = "linux")]
+use pm_shell::text_input::{Edit as FieldEdit, TextInputView as PickerField};
 
 pub struct SampleRequest {
     receiver: async_channel::Receiver<Result<[f32; 4], String>>,
@@ -628,7 +628,9 @@ impl Picker {
         self.status.clear();
         cx.emit(Edit::Sample);
         cx.notify();
-        if !cfg!(test) && let Some(rx) = screen_sampler() {
+        if !cfg!(test)
+            && let Some(rx) = screen_sampler()
+        {
             self.screen_sampling = true;
             let generation = self.generation;
             cx.spawn(async move |this, cx| {
@@ -1153,7 +1155,7 @@ impl Picker {
             self.sample_cleanup.clone()
         } else {
             self.screen_sampling = false;
-        let cleanup = self.sample_cancel.take().and_then(|cancel| cancel());
+            let cleanup = self.sample_cancel.take().and_then(|cancel| cancel());
             if let Some(receiver) = &cleanup {
                 self.sample_cleanup = Some(receiver.clone());
                 self.sample_closing = true;

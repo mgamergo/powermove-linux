@@ -212,7 +212,9 @@ pub fn quiet_steps(levels: &Levels, room: &Room) -> Vec<bool> {
 /// A word that is spoken (not a sound tag like "[laughs]", not empty).
 pub fn spoken(w: &Word) -> bool {
     let t = w.text.trim();
-    w.end > w.start && !(t.starts_with('[') || t.starts_with('(')) && t.chars().any(char::is_alphanumeric)
+    w.end > w.start
+        && !(t.starts_with('[') || t.starts_with('('))
+        && t.chars().any(char::is_alphanumeric)
 }
 /// A word as compared: lower case, letters and digits only.
 pub fn token(text: &str) -> String {

@@ -526,41 +526,44 @@ impl ExportChild for EngineJobs {
         let size = (settings_size.width, settings_size.height);
         let fps = settings_rate.num as f64 / settings_rate.den as f64;
         let seconds = plan.frames as f64 / fps.max(1e-6);
-        let result = finished(handle).and_then(|(path, notes)| {
-            if !jpeg {
-                return Ok((path, notes));
-            }
-            let picture = image::open(&path).map_err(failed)?.to_rgb8();
-            let out = atomic_output(&output, replace)?;
-            let file = std::fs::File::create_new(out.temp_path())?;
-            image::codecs::jpeg::JpegEncoder::new_with_quality(file, 92)
-                .encode_image(&picture)
-                .map_err(failed)?;
-            Ok((out.commit().map_err(failed)?, notes))
-        }).and_then(|(path, mut notes)| {
-            crate::export_coordinator::write_sidecars(&sidecars, replace).map_err(failed)?;
-            let verified = verify_plan.as_ref().map(|p| crate::verified::check(&path, p, size, fps, burn_captions));
-            let captions = verified.as_ref().filter(|_| burn_captions).map(|v| v["captions"].clone());
-            notes.extend(verified.as_ref().and_then(crate::verified::note));
-            Ok(pm_mcp::services::VideoDelivered {
-                path,
-                size: Some(size),
-                fps: Some(fps),
-                notes,
-                codec: Some(codec_name),
-                seconds: Some(seconds),
-                captions,
-                verified,
+        let result = finished(handle)
+            .and_then(|(path, notes)| {
+                if !jpeg {
+                    return Ok((path, notes));
+                }
+                let picture = image::open(&path).map_err(failed)?.to_rgb8();
+                let out = atomic_output(&output, replace)?;
+                let file = std::fs::File::create_new(out.temp_path())?;
+                image::codecs::jpeg::JpegEncoder::new_with_quality(file, 92)
+                    .encode_image(&picture)
+                    .map_err(failed)?;
+                Ok((out.commit().map_err(failed)?, notes))
             })
-        });
+            .and_then(|(path, mut notes)| {
+                crate::export_coordinator::write_sidecars(&sidecars, replace).map_err(failed)?;
+                let verified = verify_plan
+                    .as_ref()
+                    .map(|p| crate::verified::check(&path, p, size, fps, burn_captions));
+                let captions = verified
+                    .as_ref()
+                    .filter(|_| burn_captions)
+                    .map(|v| v["captions"].clone());
+                notes.extend(verified.as_ref().and_then(crate::verified::note));
+                Ok(pm_mcp::services::VideoDelivered {
+                    path,
+                    size: Some(size),
+                    fps: Some(fps),
+                    notes,
+                    codec: Some(codec_name),
+                    seconds: Some(seconds),
+                    captions,
+                    verified,
+                })
+            });
         task.finish(result.as_ref().map(|_| ()).map_err(|e| e.message.clone()));
         result
     }
     fn video_progress(&self, document: u64) -> Option<Progress> {
-        self.progress
-            .lock()
-            .unwrap()
-            .get(&document)
-            .cloned()
+        self.progress.lock().unwrap().get(&document).cloned()
     }
 }

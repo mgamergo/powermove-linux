@@ -911,7 +911,10 @@ mod tests {
         let (layer, range, words) = selected_range(&items, (2, 4)).unwrap();
         assert_eq!(layer, "v2");
         assert_eq!(words, "today we go");
-        assert!((range[0] - 0.35).abs() < 1e-9 && (range[1] - 2.65).abs() < 1e-9, "{range:?}");
+        assert!(
+            (range[0] - 0.35).abs() < 1e-9 && (range[1] - 2.65).abs() < 1e-9,
+            "{range:?}"
+        );
         // So (v1) and today (v2) are two clips.
         assert!(selected_range(&items, (0, 2)).is_none());
         let context = agent_context(&items[0..3]);

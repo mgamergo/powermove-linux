@@ -733,7 +733,9 @@ impl AgentSpeech {
                 }
                 // A through-edit (the same media carrying on, nothing
                 // removed, as a restored cut leaves) is not a join.
-                if a.path == b.path && (a.clip.source(end) - b.clip.trim).abs() <= 0.5 * a.clip.speed / fps {
+                if a.path == b.path
+                    && (a.clip.source(end) - b.clip.trim).abs() <= 0.5 * a.clip.speed / fps
+                {
                     continue;
                 }
                 let key = (
@@ -766,7 +768,8 @@ impl AgentSpeech {
         }
         // What each recorded cut means to remove, and keep (w261): the
         // joins are judged against it, not against where the edges landed.
-        let words = readings.iter()
+        let words = readings
+            .iter()
             .map(|(path, (r, _))| (path.clone(), crate::dialogue::WordRanges::new(r.clone())))
             .collect();
         let intent = crate::intent::of(&comp, &originals, &words);
@@ -781,7 +784,9 @@ impl AgentSpeech {
         let mut heard = Vec::new();
         let mut starts = HashMap::new();
         for piece in pieces.iter() {
-            let Some(reading) = words.get(piece.path) else { continue };
+            let Some(reading) = words.get(piece.path) else {
+                continue;
+            };
             for w in piece.kept(reading, &intent) {
                 let start = piece.clip.composition(w.start);
                 let text = w.text.trim();
@@ -808,9 +813,20 @@ impl AgentSpeech {
                 } else {
                     (heard.as_slice(), heard.as_slice())
                 };
-                let mut before: Vec<_> = left.iter().rev().filter(|w| w.1 < at).take(3).map(|w| w.2).collect();
+                let mut before: Vec<_> = left
+                    .iter()
+                    .rev()
+                    .filter(|w| w.1 < at)
+                    .take(3)
+                    .map(|w| w.2)
+                    .collect();
                 before.reverse();
-                let after: Vec<_> = right.iter().filter(|w| w.1 > at).take(3).map(|w| w.2).collect();
+                let after: Vec<_> = right
+                    .iter()
+                    .filter(|w| w.1 > at)
+                    .take(3)
+                    .map(|w| w.2)
+                    .collect();
                 join["outWords"] = json!(before.join(" "));
                 join["inWords"] = json!(after.join(" "));
                 join["at"] = json!(round(at));
@@ -832,9 +848,15 @@ impl AgentSpeech {
                             join["cutId"] = json!(c.id);
                         }
                         None => {
-                            join["gone"] = json!(words[a.path].overlapping(x, y)
-                                .filter(|w| p::spoken(w) && (w.start + w.end) / 2. > x && (w.start + w.end) / 2. < y)
-                                .map(|w| w.text.trim().to_owned()).collect::<Vec<_>>());
+                            join["gone"] = json!(
+                                words[a.path]
+                                    .overlapping(x, y)
+                                    .filter(|w| p::spoken(w)
+                                        && (w.start + w.end) / 2. > x
+                                        && (w.start + w.end) / 2. < y)
+                                    .map(|w| w.text.trim().to_owned())
+                                    .collect::<Vec<_>>()
+                            );
                         }
                     }
                 }

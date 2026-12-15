@@ -128,9 +128,11 @@ impl Contributions {
     }
 }
 
-fn overlay<'a>(workspace: &pm_model::Value, shown: impl Iterator<Item = (&'a str, &'a Value)>) -> pm_model::Value {
-    let mut w = pm_model::json::to_serde(workspace)
-        .unwrap_or(Value::Null);
+fn overlay<'a>(
+    workspace: &pm_model::Value,
+    shown: impl Iterator<Item = (&'a str, &'a Value)>,
+) -> pm_model::Value {
+    let mut w = pm_model::json::to_serde(workspace).unwrap_or(Value::Null);
     for (field, value) in shown {
         write(&mut w, field, value.clone());
     }

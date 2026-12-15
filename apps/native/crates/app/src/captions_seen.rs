@@ -17,7 +17,9 @@ use objc2_foundation::{NSArray, NSDictionary, NSRect, NSString};
 unsafe extern "C" {}
 
 pub(crate) fn letters(text: &str) -> impl Iterator<Item = char> + '_ {
-    text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_uppercase)
+    text.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_uppercase)
 }
 
 pub(crate) fn tokens(text: &str) -> impl Iterator<Item = String> + '_ {
@@ -194,7 +196,13 @@ mod tests {
 
     #[test]
     fn one_unicode_edit_is_allowed_only_for_long_words() {
-        for (a, b) in [("DECISIONS", "DECISI0NS"), ("CAFÉ", "CAFE"), ("VIEWS", "VIEW"), ("SCOPE", "SCOXE"), ("NORTH", "NORTHS")] {
+        for (a, b) in [
+            ("DECISIONS", "DECISI0NS"),
+            ("CAFÉ", "CAFE"),
+            ("VIEWS", "VIEW"),
+            ("SCOPE", "SCOXE"),
+            ("NORTH", "NORTHS"),
+        ] {
             assert!(same_word(a, b) && same_word(b, a));
         }
         assert!(!same_word("THE", "THÉ"));

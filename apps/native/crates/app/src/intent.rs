@@ -61,7 +61,11 @@ pub struct Piece<'a> {
 }
 
 impl Piece<'_> {
-    pub fn kept<'a>(&'a self, reading: &'a WordRanges, intent: &'a Intent) -> impl Iterator<Item = &'a Word> {
+    pub fn kept<'a>(
+        &'a self,
+        reading: &'a WordRanges,
+        intent: &'a Intent,
+    ) -> impl Iterator<Item = &'a Word> {
         let lo = self.clip.trim;
         let hi = self.clip.source(self.clip.from + self.clip.dur);
         reading.overlapping(lo, hi).filter(move |w| {
@@ -81,7 +85,10 @@ pub struct Pieces<'a> {
 impl<'a> Pieces<'a> {
     pub fn audible(comp: &'a Value, originals: &'a BTreeMap<String, PathBuf>) -> Self {
         let layers = comp["layers"].as_array().map_or(&[][..], Vec::as_slice);
-        let ids = layers.iter().filter(|l| audible(l)).filter_map(|l| l["id"].as_str());
+        let ids = layers
+            .iter()
+            .filter(|l| audible(l))
+            .filter_map(|l| l["id"].as_str());
         let clips: Vec<_> = crate::captions_generate::targets_by_id(comp, ids)
             .into_iter()
             .filter_map(|target| {
@@ -90,7 +97,12 @@ impl<'a> Pieces<'a> {
                 Some(Piece {
                     id: layer["id"].as_str()?,
                     path: originals.get(&target.asset)?,
-                    clip: crate::dialogue::Linear { from: target.from, dur: target.dur, trim, speed },
+                    clip: crate::dialogue::Linear {
+                        from: target.from,
+                        dur: target.dur,
+                        trim,
+                        speed,
+                    },
                     layer,
                     index: target.index,
                 })
@@ -108,7 +120,8 @@ impl<'a> Pieces<'a> {
     pub fn starting_near(&self, at: f64, tolerance: f64) -> Vec<&Piece<'a>> {
         let delta = |i: usize| self.clips[i].clip.from - at;
         let first = self.starts.partition_point(|&i| delta(i) < -tolerance);
-        let mut hits: Vec<_> = self.starts[first..].iter()
+        let mut hits: Vec<_> = self.starts[first..]
+            .iter()
             .take_while(|&&i| delta(i) <= tolerance)
             .map(|&i| &self.clips[i])
             .collect();
@@ -127,7 +140,8 @@ impl<'a> Pieces<'a> {
 pub fn record_time(times: &mut Vec<f64>, at: f64, tolerance: f64) -> bool {
     let i = times.partition_point(|t| t.total_cmp(&at).is_lt());
     if times[i.saturating_sub(1)..(i + 1).min(times.len())]
-        .iter().any(|t| (t - at).abs() < tolerance)
+        .iter()
+        .any(|t| (t - at).abs() < tolerance)
     {
         return false;
     }
@@ -159,7 +173,9 @@ pub struct Intent {
 }
 impl Intent {
     pub fn removes(&self, path: &std::path::Path, w: &Word) -> bool {
-        self.removed.get(path).is_some_and(|times| times.contains(&source_ms(w)))
+        self.removed
+            .get(path)
+            .is_some_and(|times| times.contains(&source_ms(w)))
     }
     /// The recorded cut whose join plays at `at` (composition seconds,
     /// within half a frame of `frame`) on `path`.
@@ -176,25 +192,49 @@ fn named(words: &str) -> Vec<String> {
 /// Every recorded cut of `comp` (its layers' cut records) set against its
 /// media's reading (`words`, by media path; `originals` maps a media id to
 /// its path).
-pub fn of(comp: &Value, originals: &BTreeMap<String, PathBuf>, words: &HashMap<PathBuf, WordRanges>) -> Intent {
+pub fn of(
+    comp: &Value,
+    originals: &BTreeMap<String, PathBuf>,
+    words: &HashMap<PathBuf, WordRanges>,
+) -> Intent {
     let mut out = Intent::default();
     let mut audible_layers = HashSet::new();
     let mut audible_cuts = HashSet::new();
-    for layer in comp["layers"].as_array().into_iter().flatten().filter(|l| audible(l)) {
+    for layer in comp["layers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|l| audible(l))
+    {
         audible_layers.extend(layer["id"].as_str());
         // The list shows only the video copy of a linked pair's cut.
-        audible_cuts.extend(layer["cuts"].as_array().into_iter().flatten().map(|c| c["id"].as_str()));
+        audible_cuts.extend(
+            layer["cuts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|c| c["id"].as_str()),
+        );
     }
     for r in pm_mcp::cut_review::list(comp) {
-        if r["layerId"].as_str().is_none_or(|l| !audible_layers.contains(l))
+        if r["layerId"]
+            .as_str()
+            .is_none_or(|l| !audible_layers.contains(l))
             && !audible_cuts.contains(&r["id"].as_str())
         {
             continue;
         }
-        let Some(path) = r["mediaId"].as_str().and_then(|m| originals.get(m)) else { continue };
-        let Some(reading) = words.get(path) else { continue };
-        let (Some(s0), Some(s1)) = (r["source"][0].as_f64(), r["source"][1].as_f64()) else { continue };
-        let spoken: Vec<_> = reading.overlapping(s0 - NEAR_SPAN, s1 + NEAR_SPAN)
+        let Some(path) = r["mediaId"].as_str().and_then(|m| originals.get(m)) else {
+            continue;
+        };
+        let Some(reading) = words.get(path) else {
+            continue;
+        };
+        let (Some(s0), Some(s1)) = (r["source"][0].as_f64(), r["source"][1].as_f64()) else {
+            continue;
+        };
+        let spoken: Vec<_> = reading
+            .overlapping(s0 - NEAR_SPAN, s1 + NEAR_SPAN)
             .filter(|w| p::spoken(w))
             .collect();
         let mid = |w: &Word| (w.start + w.end) / 2.;
@@ -228,10 +268,17 @@ pub fn of(comp: &Value, originals: &BTreeMap<String, PathBuf>, words: &HashMap<P
         removes.sort_by(|a, b| a.start.total_cmp(&b.start));
         let owed: Vec<Word> = spoken
             .iter()
-            .filter(|w| inside(w) && !removes.iter().any(|x| x.start == w.start) && !p::is_filler(&p::token(&w.text)))
+            .filter(|w| {
+                inside(w)
+                    && !removes.iter().any(|x| x.start == w.start)
+                    && !p::is_filler(&p::token(&w.text))
+            })
             .map(|w| (*w).clone())
             .collect();
-        out.removed.entry(path.clone()).or_default().extend(removes.iter().map(source_ms));
+        out.removed
+            .entry(path.clone())
+            .or_default()
+            .extend(removes.iter().map(source_ms));
         out.cuts.push(CutIntent {
             id: r["id"].as_str().unwrap_or_default().to_owned(),
             path: path.clone(),
@@ -260,13 +307,19 @@ mod tests {
     #[test]
     fn word_ranges_keep_strict_boundaries_and_transcript_order() {
         let ordered = reading(&[("a", 0., 1.), ("b", 1., 2.), ("c", 1.5, 3.)]);
-        assert!(matches!(ordered.excerpt(1., 1.5), std::borrow::Cow::Borrowed(_)));
+        assert!(matches!(
+            ordered.excerpt(1., 1.5),
+            std::borrow::Cow::Borrowed(_)
+        ));
         assert_eq!(ordered.excerpt(1., 1.5)[0].text, "b");
         assert_eq!(ordered.excerpt(1., 1.5).len(), 1);
         assert_eq!(ordered.excerpt(1.6, 1.6).len(), 2);
         let nested = reading(&[("long", 0., 6.), ("before", 1., 2.), ("after", 4., 5.)]);
         let slice = nested.excerpt(3., 4.5);
-        assert_eq!(slice.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(), ["long", "after"]);
+        assert_eq!(
+            slice.iter().map(|w| w.text.as_str()).collect::<Vec<_>>(),
+            ["long", "after"]
+        );
     }
 
     /// A clip of media `m` cut once: the piece before plays source 0–`a`,
