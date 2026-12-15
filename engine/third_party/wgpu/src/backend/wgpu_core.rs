@@ -126,6 +126,9 @@ impl ContextWgpuCore {
             id: device_id,
             error_sink: error_sink.clone(),
             features: desc.required_features,
+            // Powermove: device-local pipeline cache.
+            #[cfg(all(target_os = "linux", std))]
+            pm_pipeline_cache: Default::default(),
         };
         let queue = CoreQueue {
             context: self.clone(),
@@ -468,6 +471,9 @@ pub struct CoreDevice {
     id: wgc::id::DeviceId,
     error_sink: ErrorSink,
     features: Features,
+    // Powermove: device-local pipeline cache.
+    #[cfg(all(target_os = "linux", std))]
+    pub(crate) pm_pipeline_cache: std::sync::OnceLock<Arc<dyn core::any::Any + Send + Sync>>,
 }
 
 #[derive(Debug)]
@@ -952,6 +958,9 @@ impl dispatch::AdapterInterface for CoreAdapter {
             id: device_id,
             error_sink: error_sink.clone(),
             features: desc.required_features,
+            // Powermove: device-local pipeline cache.
+            #[cfg(all(target_os = "linux", std))]
+            pm_pipeline_cache: Default::default(),
         };
         let queue = CoreQueue {
             context: self.context.clone(),

@@ -8,7 +8,7 @@ wgpu source). Each workspace's `Cargo.lock` then lists `wgpu` 30.0.1 without a
 registry source or checksum and with `pm-perf` among its dependencies.
 `wgpu-core`, `wgpu-hal` and `wgpu-types` are unchanged from crates.io.
 
-The only change: deterministic work counters (`pm-perf`, `docs/engine/perfbench.md`).
+## Deterministic work counters (`pm-perf`, `docs/engine/perfbench.md`)
 
 - `src/pm_counters.rs` (new): re-exports `pm_perf`'s counters and computes a
   texture descriptor's bytes.
@@ -37,10 +37,23 @@ measurable.
 Not counted: `create_texture_from_hal` and `create_buffer_from_hal` (they wrap
 memory made elsewhere, such as IOSurface imports), and anything done below
 wgpu (`wgpu-hal` or Metal directly, as `pm-gpu`'s `decode_in`, `bridge_out`
-and `device.rs` do). To move to a new wgpu: copy the new release's crate here, re-apply
-the marked lines (`grep -rn "Powermove: pm-perf" src`), keep `pm_counters.rs`, and
-refresh both lock files (`cargo update -p wgpu` in `engine` and in `apps/native`):
-the two patch entries point at this one folder, so the update is made once.
+and `device.rs` do).
+
+## Device lifetime
+
+On Linux, each `CoreDevice` has one lazily initialized slot for the persistent
+pipeline cache shared by its `Device` handles. Type erasure keeps the host's
+file format and save logic in `pm-gpu`. The entry may retain a pipeline cache
+but must never retain a `Device` handle. The last handle releases the slot,
+so even a device without a save token can release its driver resources.
 
 The native device poll also lets a HAL-reported device loss return through
 the device-lost callback, so Powermove can surface the loss to the caller.
+
+## Updating wgpu
+
+Copy the new release's crate here, reapply the marked changes
+(`grep -rn "Powermove:" src`), check device loss handling, keep
+`pm_counters.rs` and its path dependency, and refresh both lock files
+(`cargo update -p wgpu` in `engine` and in `apps/native`). Both patches
+point at this folder.

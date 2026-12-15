@@ -6,7 +6,6 @@
 //! ignored, and wgpu's fallback validation turns an invalid payload into an
 //! empty cache instead of a failure.
 
-use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -16,7 +15,6 @@ const MAX_CACHE_BYTES: u64 = 512 << 20;
 const FILE_MAGIC: &[u8; 8] = b"PMPCCH01";
 const FILE_HEADER_BYTES: usize = FILE_MAGIC.len() + 32;
 const MAX_CACHE_FILE_BYTES: u64 = MAX_CACHE_BYTES + FILE_HEADER_BYTES as u64;
-const KEEP_DEVICES: usize = 8;
 
 /// Powermove's Linux cache root (`${XDG_CACHE_HOME:-$HOME/.cache}/powermove`).
 #[cfg(target_os = "linux")]
@@ -103,43 +101,23 @@ pub(crate) fn vulkan_driver_version(_adapter: &wgpu::Adapter) -> Option<u32> {
     None
 }
 
+type CacheSlot = OnceLock<Arc<dyn std::any::Any + Send + Sync>>;
+
 #[cfg(target_os = "linux")]
-fn device_key(device: &wgpu::Device) -> Option<u64> {
-    // SAFETY: only the address of the live HAL device is read. Every registry
-    // entry keeps a strong wgpu::Device, so that allocation cannot be freed and
-    // reused while it is a key.
-    unsafe {
-        device
-            .as_hal::<wgpu_hal::api::Vulkan>()
-            .map(|hal| std::ptr::from_ref(&*hal) as usize as u64)
-    }
+fn slot(device: &wgpu::Device) -> Option<&CacheSlot> {
+    device.pm_pipeline_cache_slot()
 }
 
 #[cfg(not(target_os = "linux"))]
-fn device_key(_device: &wgpu::Device) -> Option<u64> {
+fn slot(_device: &wgpu::Device) -> Option<&CacheSlot> {
     None
 }
 
+// The device owns this entry. Holding a Device here would keep both alive.
 struct Entry {
     cache: wgpu::PipelineCache,
     path: PathBuf,
     saved_hash: Mutex<Option<blake3::Hash>>,
-    _device: wgpu::Device,
-}
-
-struct Registry {
-    entries: HashMap<u64, (u64, Arc<Entry>)>,
-    next: u64,
-}
-
-fn registry() -> &'static Mutex<Registry> {
-    static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
-    REGISTRY.get_or_init(|| {
-        Mutex::new(Registry {
-            entries: HashMap::new(),
-            next: 0,
-        })
-    })
 }
 
 fn device_header_key(info: &wgpu::AdapterInfo) -> [u8; 15] {
@@ -250,11 +228,14 @@ fn install_in(
         return None;
     }
     let path = cache_path(root?, info, driver_version)?;
-    let key = device_key(device)?;
-    let mut registry = registry().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, entry)) = registry.entries.get(&key) {
-        return Some(entry.clone());
-    }
+    slot(device)?
+        .get_or_init(|| create_entry(device, info, path))
+        .clone()
+        .downcast()
+        .ok()
+}
+
+fn create_entry(device: &wgpu::Device, info: &wgpu::AdapterInfo, path: PathBuf) -> Arc<Entry> {
     let file = read_cache_file(&path);
     let payload = file
         .as_ref()
@@ -271,25 +252,11 @@ fn install_in(
             fallback: true,
         })
     };
-    let entry = Arc::new(Entry {
+    Arc::new(Entry {
         cache,
         path,
         saved_hash: Mutex::new(initial_hash),
-        _device: device.clone(),
-    });
-    registry.next += 1;
-    let inserted = registry.next;
-    registry.entries.insert(key, (inserted, entry.clone()));
-    while registry.entries.len() > KEEP_DEVICES {
-        let oldest = registry
-            .entries
-            .iter()
-            .min_by_key(|(_, (at, _))| *at)
-            .map(|(key, _)| *key);
-        let Some(oldest) = oldest else { break };
-        registry.entries.remove(&oldest);
-    }
-    Some(entry)
+    })
 }
 
 /// Installs the device's persistent pipeline cache when the Vulkan device
@@ -316,14 +283,8 @@ pub(crate) fn install_with_driver_version(
     install_in(device, info, driver_version, cache_root().as_deref()).is_some()
 }
 
-fn entry_for(device: &wgpu::Device) -> Option<Arc<Entry>> {
-    let key = device_key(device)?;
-    registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .entries
-        .get(&key)
-        .map(|(_, entry)| entry.clone())
+fn entry_for(device: &wgpu::Device) -> Option<&Entry> {
+    slot(device)?.get()?.downcast_ref()
 }
 
 /// The process cache installed for `device`, for one pipeline descriptor.
@@ -334,24 +295,22 @@ pub fn for_device(device: &wgpu::Device) -> Option<wgpu::PipelineCache> {
 
 /// Writes any new pipeline data for `device` to disk atomically.
 pub fn save_for_device(device: &wgpu::Device) -> bool {
-    entry_for(device).is_some_and(|entry| save_entry(&entry))
+    entry_for(device).is_some_and(save_entry)
 }
 
 /// Saves the device's cache when the owner of this token drops it.
-pub struct SaveOnDrop(Option<Arc<Entry>>);
+pub struct SaveOnDrop(Arc<Entry>);
 
 impl Drop for SaveOnDrop {
     fn drop(&mut self) {
-        if let Some(entry) = &self.0 {
-            save_entry(entry);
-        }
+        save_entry(&self.0);
     }
 }
 
 /// A token keeping the cache alive long enough for a final save. Renderers
 /// hold one; pipeline creation itself only uses [`for_device`].
 pub fn token(device: &wgpu::Device) -> Option<SaveOnDrop> {
-    entry_for(device).map(|entry| SaveOnDrop(Some(entry)))
+    slot(device)?.get()?.clone().downcast().ok().map(SaveOnDrop)
 }
 
 #[cfg(test)]
@@ -392,16 +351,22 @@ mod tests {
         assert_eq!(adapter_key(&backend, None), None);
     }
 
-    #[test]
-    fn atomic_write_replaces_the_cache_file() {
+    fn test_root() -> PathBuf {
         let root = std::env::temp_dir().join(format!(
-            "pm-pipeline-cache-test-{}-{}",
+            "pm-pipeline-cache-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
+        std::fs::create_dir(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn atomic_write_replaces_the_cache_file() {
+        let root = test_root();
         let path = root.join("nested/cache.bin");
         write_atomic(&path, b"one").unwrap();
         write_atomic(&path, b"two").unwrap();
@@ -429,15 +394,7 @@ mod tests {
 
     #[test]
     fn an_oversized_cache_file_falls_back_to_a_cold_compile() {
-        let root = std::env::temp_dir().join(format!(
-            "pm-pipeline-cache-oversized-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
+        let root = test_root();
         let path = root.join("cache.bin");
         std::fs::File::create(&path)
             .unwrap()
@@ -448,35 +405,58 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn test_device() -> (wgpu::Device, wgpu::AdapterInfo) {
+        let adapter = crate::device::request_adapter().unwrap();
+        let (device, _) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: wgpu::Features::PIPELINE_CACHE,
+            ..Default::default()
+        }))
+        .unwrap();
+        (device, adapter.get_info())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn device_clones_share_a_cache_and_release_it_with_the_last_owner() {
+        let (device, info) = test_device();
+        let root = test_root();
+        let entry = std::thread::scope(|scope| {
+            let install = || install_in(&device, &info, None, Some(&root)).unwrap();
+            let other = scope.spawn(install);
+            let entry = install();
+            assert!(Arc::ptr_eq(&entry, &other.join().unwrap()));
+            entry
+        });
+        let path = entry.path.clone();
+        let weak = Arc::downgrade(&entry);
+        let clone = device.clone();
+        drop(device);
+        assert!(std::ptr::eq(&*entry, entry_for(&clone).unwrap()));
+        let save = token(&clone).unwrap();
+        drop(entry);
+        drop(clone);
+        assert!(weak.upgrade().is_some());
+        drop(save);
+        assert!(weak.upgrade().is_none());
+        assert!(read_cache_file(&path).is_some());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn corrupt_and_truncated_cache_data_fall_back_to_an_empty_cache() {
-        let gpu = crate::Gpu::new("pipeline cache corruption test").unwrap();
-        let root = std::env::temp_dir().join(format!(
-            "pm-pipeline-cache-corrupt-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let path = cache_path(&root, &gpu.info, None).unwrap();
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, encode_cache_file(b"corrupt")).unwrap();
-        let key = device_key(&gpu.device).unwrap();
-        registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entries
-            .remove(&key);
-        assert!(install_in(&gpu.device, &gpu.info, None, Some(&root)).is_some());
-        assert!(for_device(&gpu.device).is_some());
-        std::fs::write(&path, encode_cache_file(b"WGPUPLCH\x01")).unwrap();
-        registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entries
-            .remove(&key);
-        assert!(install_in(&gpu.device, &gpu.info, None, Some(&root)).is_some());
+        let root = test_root();
+        for bytes in [&b"corrupt"[..], b"WGPUPLCH\x01"] {
+            let (device, info) = test_device();
+            let path = cache_path(&root, &info, None).unwrap();
+            write_atomic(&path, &encode_cache_file(bytes)).unwrap();
+            let entry = install_in(&device, &info, None, Some(&root)).unwrap();
+            assert!(for_device(&device).is_some());
+            let weak = Arc::downgrade(&entry);
+            drop(entry);
+            drop(device);
+            assert!(weak.upgrade().is_none());
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 }
