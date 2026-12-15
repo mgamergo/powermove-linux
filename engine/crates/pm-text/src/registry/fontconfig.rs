@@ -9,6 +9,7 @@ use super::{
     FaceSource, FallbackManifest, FamilyInfo, ManifestFace, ProjectDescriptors, ProjectStyle,
     ScriptFallback, StyleInfo, content_key, select_face, source_key, web_synthesis,
 };
+use crate::answers::Query;
 use crate::file_version::FileVersion;
 use crate::font::{
     FaceFacts, FaceId, FaceInfo, FontBytes, FontDesc, FontResolver, WGHT, WebDescriptors,
@@ -269,6 +270,8 @@ pub struct CoreTextRegistry {
     installed: &'static [InstalledFace],
     faces: Vec<FaceInfo>,
     by_key: HashMap<String, FaceId>,
+    families: HashMap<Query, FaceId>,
+    family_generation: u64,
     files: HashMap<PathBuf, (FontBytes, String)>,
     blobs: HashMap<String, FontBytes>,
     project: Vec<ProjectFace>,
@@ -295,6 +298,8 @@ impl CoreTextRegistry {
             installed: scan_fontconfig()?,
             faces: Vec::new(),
             by_key: HashMap::new(),
+            families: HashMap::new(),
+            family_generation: 0,
             files: HashMap::new(),
             blobs: HashMap::new(),
             project: Vec::new(),
@@ -792,8 +797,26 @@ impl FontResolver for CoreTextRegistry {
         &self.faces[id as usize]
     }
     fn family(&mut self, family: &str, desc: &FontDesc) -> Option<FaceId> {
-        self.project_face(family, desc)
-            .or_else(|| self.installed_face(family, desc))
+        // One layout asks for the same family list for each glyph. Resolve
+        // before sorting Fontconfig patterns or parsing the font tables again.
+        let generation = self.generation();
+        if self.family_generation != generation {
+            self.families.clear();
+            self.family_generation = generation;
+        }
+        let key = Query::family(family, desc);
+        if let Some(&id) = self.families.get(&key) {
+            return Some(id);
+        }
+        let id = self
+            .project_face(family, desc)
+            .or_else(|| self.installed_face(family, desc))?;
+        // Animated sizes can otherwise retain an entry for every frame.
+        if self.families.len() >= 256 {
+            self.families.clear();
+        }
+        self.families.insert(key, id);
+        Some(id)
     }
     fn standard(&mut self, desc: &FontDesc) -> Option<FaceId> {
         self.family("serif", desc)
@@ -902,6 +925,33 @@ mod tests {
             face.coords(&font, &REGULAR)
                 .contains(&(WGHT, named.coordinates[axis].get().to_f32()))
         );
+    }
+
+    #[test]
+    fn family_lookups_follow_style_and_project_font_changes() {
+        let mut registry = CoreTextRegistry::new();
+        let family = "sans-serif";
+        let installed = registry.family(family, &REGULAR).unwrap();
+        assert!(!registry.face(installed).custom);
+        registry
+            .add_project_font(family, GEIST, 0, ProjectDescriptors::default())
+            .unwrap();
+        let project = registry.family(family, &REGULAR).unwrap();
+        assert!(registry.face(project).custom);
+        assert_eq!(registry.family(family, &REGULAR), Some(project));
+        let italic = registry
+            .family(
+                family,
+                &FontDesc {
+                    italic: true,
+                    ..REGULAR
+                },
+            )
+            .unwrap();
+        assert!(registry.face(italic).synthetic_italic);
+        assert_ne!(project, italic);
+        registry.clear_project_fonts();
+        assert_eq!(registry.family(family, &REGULAR), Some(installed));
     }
 
     #[test]
