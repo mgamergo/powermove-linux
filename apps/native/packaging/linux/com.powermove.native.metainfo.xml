@@ -29,6 +29,12 @@
     <control>keyboard</control>
   </supports>
   <releases>
+    <release version="1.0.0" date="2026-12-15" type="stable">
+      <description>
+        <p>The first stable Linux release supports Wayland and X11, Vulkan previews, local transcription, and PNG and MP4 export. Editing large projects is faster and uses less peak memory.</p>
+      </description>
+      <url type="details">https://github.com/mgamergo/powermove-linux/releases/tag/v1.0.0</url>
+    </release>
     <release version="0.1.0" date="2026-12-03" type="development"/>
   </releases>
 </component>
