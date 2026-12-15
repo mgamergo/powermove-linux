@@ -1,5 +1,5 @@
-//! Pure adapters for the pinned engine's public scene contract.
-use pm_studio::{
+//! Shared material, light and triangle encoding for Studio GPU buffers.
+use crate::{
     math::Vec3,
     scene::{GpuLight, GpuMaterial, Material, Scene},
 };
@@ -19,6 +19,7 @@ impl MaterialExt for Material {
             ],
             emit: self.emission.to4(self.subsurface),
             extra: [self.ior, self.specular, 1., self.anisotropy],
+            // The display composition occupies texture layer zero.
             maps: [-1., if self.screen { 0. } else { -1. }, -1., -1.],
             layers: [self.sheen, self.film_nm, self.dispersion, self.droplets],
             policy: [1., 7., 0., self.procedural as f32],
@@ -50,7 +51,14 @@ impl SceneExt for Scene {
             .collect()
     }
 }
+
+/// Tangent and handedness for imported geometry.
 pub fn tangent(p: [Vec3; 3], uv: [[f32; 2]; 3]) -> [f32; 4] {
+    let normal = (p[1] - p[0]).cross(p[2] - p[0]).normalize();
+    tangent_with_normal(p, uv, normal)
+}
+
+pub fn tangent_with_normal(p: [Vec3; 3], uv: [[f32; 2]; 3], normal: Vec3) -> [f32; 4] {
     let (e1, e2) = (p[1] - p[0], p[2] - p[0]);
     let (d1, d2) = (
         [uv[1][0] - uv[0][0], uv[1][1] - uv[0][1]],
@@ -62,7 +70,6 @@ pub fn tangent(p: [Vec3; 3], uv: [[f32; 2]; 3]) -> [f32; 4] {
     }
     let t = (e1 * d2[1] - e2 * d1[1]) / det;
     let b = (e2 * d1[0] - e1 * d2[0]) / det;
-    let n = e1.cross(e2).normalize();
     t.normalize()
-        .to4(if n.cross(t).dot(b) < 0. { -1. } else { 1. })
+        .to4(if normal.cross(t).dot(b) < 0. { -1. } else { 1. })
 }

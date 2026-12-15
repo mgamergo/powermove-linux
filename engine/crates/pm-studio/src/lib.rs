@@ -17,6 +17,7 @@ pub mod mesh;
 pub mod nature;
 #[cfg(feature = "oidn")]
 pub mod oidn;
+pub mod packing;
 pub mod sampling;
 pub mod scatter;
 pub mod scene;

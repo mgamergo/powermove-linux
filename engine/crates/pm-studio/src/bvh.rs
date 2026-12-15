@@ -58,8 +58,9 @@ pub fn build(tris: &[[Vec3; 3]]) -> (Vec<Node>, Vec<u32>) {
     build_iter(tris.iter().copied())
 }
 
+/// Build directly from indexed geometry without expanding a second vertex buffer.
 #[allow(clippy::needless_range_loop)] // axis indexes Vec3 components
-pub(crate) fn build_iter(tris: impl Iterator<Item = [Vec3; 3]>) -> (Vec<Node>, Vec<u32>) {
+pub fn build_iter(tris: impl Iterator<Item = [Vec3; 3]>) -> (Vec<Node>, Vec<u32>) {
     let bounds: Vec<Aabb> = tris
         .map(|t| {
             let mut b = Aabb::EMPTY;

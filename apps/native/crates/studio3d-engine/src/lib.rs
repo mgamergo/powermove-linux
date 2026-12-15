@@ -14,5 +14,5 @@ pub mod splats;
 pub mod status;
 pub mod swatch;
 
-pub mod packing;
 pub use packing::{MaterialExt, SceneExt};
+pub use pm_studio::packing;

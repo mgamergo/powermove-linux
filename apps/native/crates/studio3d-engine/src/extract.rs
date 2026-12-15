@@ -2,13 +2,14 @@
 //! `extract.ts`/`blas.ts`. Evaluators own authored data; this cache owns only
 //! derived geometry. Call on a worker, never on the UI thread.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::sync::Arc;
 
 use crate::SceneExt;
 use crate::bvh::{self, WideNode};
 use crate::math::{Vec3, v3};
 use crate::mesh::Mesh;
+use crate::packing::tangent_with_normal;
 use crate::scene::{GpuMaterial, GpuTri, Prepared, Scene};
 
 pub use pm_render::scene3d::provider::SceneRequest;
@@ -326,27 +327,31 @@ pub fn validate_mesh(mesh: &Mesh, extra: Option<&VertexAttributes>) -> Result<()
 fn build(mesh: Arc<Mesh>, attributes: Option<Arc<VertexAttributes>>) -> Result<Blas, String> {
     let extra = attributes.as_deref();
     validate_mesh(&mesh, extra)?;
-    let mut corners = Vec::new();
-    let mut raw = Vec::new();
-    let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
-    for (face_index, t) in mesh.indices.iter().enumerate() {
-        if t.iter().any(|&i| i as usize >= mesh.positions.len()) {
-            return Err("Studio triangle index out of bounds".into());
-        }
+    let (nodes, order) = bvh::build_iter(
+        mesh.indices
+            .iter()
+            .map(|t| t.map(|i| mesh.positions[i as usize])),
+    );
+    let mut positions = Vec::with_capacity(order.len() * 3);
+    let mut tris = Vec::with_capacity(order.len());
+    let secondary_uvs = extra
+        .map(|a| &a.secondary_uvs)
+        .filter(|uvs| !uvs.is_empty());
+    for index in order {
+        let face_index = index as usize;
+        let t = mesh.indices[face_index];
         let p = t.map(|i| mesh.positions[i as usize]);
-        for v in p {
-            lo = lo.min(v);
-            hi = hi.max(v);
-        }
+        positions.extend(p.map(|v| v.to4(0.)));
         let face = (p[1] - p[0]).cross(p[2] - p[0]).normalize();
         let uv = t.map(|i| mesh.uvs.get(i as usize).copied().unwrap_or([0.; 2]));
-        let secondary = t.map(|i| {
-            extra
-                .and_then(|a| a.secondary_uvs.get(i as usize))
-                .copied()
-                .unwrap_or_else(|| mesh.uvs.get(i as usize).copied().unwrap_or([0.; 2]))
-        });
-        raw.push(GpuTri {
+        let tangent = tangent_with_normal(p, uv, face);
+        let (secondary, tangent_secondary) = if let Some(uvs) = secondary_uvs {
+            let secondary = t.map(|i| uvs[i as usize]);
+            (secondary, tangent_with_normal(p, secondary, face))
+        } else {
+            (uv, tangent)
+        };
+        tris.push(GpuTri {
             n: t.map(|i| {
                 let normal = if extra.is_some_and(|a| a.flat_shading) {
                     face
@@ -370,7 +375,7 @@ fn build(mesh: Arc<Mesh>, attributes: Option<Arc<VertexAttributes>>) -> Result<B
                     .unwrap_or(0) as f32,
                 0.,
             ],
-            tangent: crate::packing::tangent(p, uv),
+            tangent,
             uv01_secondary: [
                 secondary[0][0],
                 secondary[0][1],
@@ -378,45 +383,44 @@ fn build(mesh: Arc<Mesh>, attributes: Option<Arc<VertexAttributes>>) -> Result<B
                 secondary[1][1],
             ],
             uv2_secondary: [secondary[2][0], secondary[2][1], 0., 0.],
-            tangent_secondary: crate::packing::tangent(p, secondary),
+            tangent_secondary,
         });
-        corners.push(p);
     }
-    let (nodes, order) = bvh::build(&corners);
+    let root = &nodes[0]; // Extraction skips empty meshes.
+    let [lx, ly, lz] = root.min;
+    let [hx, hy, hz] = root.max;
     Ok(Blas {
         mesh,
         _attributes: attributes,
-        positions: order
-            .iter()
-            .flat_map(|&i| corners[i as usize].map(|p| p.to4(0.)))
-            .collect(),
-        tris: order.iter().map(|&i| raw[i as usize]).collect(),
+        positions,
+        tris,
         nodes: bvh::widen(&nodes),
-        bounds: (lo, hi),
+        bounds: (v3(lx, ly, lz), v3(hx, hy, hz)),
     })
 }
 
 impl Extractor {
     pub fn extract(&mut self, input: &SceneInput) -> Result<Extracted, String> {
+        let count = input.instances.len();
         let mut layers = Vec::new();
-        let mut ids = BTreeMap::new();
-        let mut used = Vec::new();
-        let mut boxes = Vec::new();
-        let mut transforms = Vec::new();
+        let mut ids = HashMap::new();
+        let mut used = HashSet::new();
+        let mut boxes = Vec::with_capacity(count);
+        let mut transforms = Vec::with_capacity(count);
         let mut materials = input
             .materials
             .clone()
             .unwrap_or_else(|| input.scene.gpu_materials());
         let mut positions = Vec::new();
         let mut tris = Vec::new();
-        let mut blases = Vec::new();
-        let mut roots = Vec::new();
+        let mut roots = Vec::with_capacity(count);
         let mut uploaded = HashMap::new();
         let mut geometries = Vec::new();
-        let mut placement_inputs = Vec::new();
+        let mut placement_inputs = Vec::with_capacity(count);
         let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
         // TLAS capacity is independent of the SAH tree's shape.
-        let capacity = input.instances.len() * 2 + 1;
+        let capacity = count * 2 + 1;
+        let mut nodes = vec![WideNode::default(); capacity];
         for instance in &input.instances {
             if instance.mesh.indices.is_empty() {
                 continue;
@@ -433,56 +437,21 @@ impl Extractor {
                         .map_or(0, |a| Arc::as_ptr(a) as usize),
                 ),
                 instance.material,
-                instance.material_palette.clone(),
+                instance.material_palette.as_deref(),
             );
-            if !uploaded.contains_key(&binding) {
-                let face_material = |local: usize| -> Result<usize, String> {
-                    let m = if instance.mesh.triangle_materials.is_empty() {
-                        instance.material
-                    } else if let Some(palette) = &instance.material_palette {
-                        *palette
-                            .get(local)
-                            .ok_or("Studio face material has no palette entry")?
-                    } else {
-                        local
-                    };
-                    if m >= materials.len() || m >= 16_777_216 {
-                        return Err("Studio face material out of bounds".into());
-                    }
-                    Ok(m)
-                };
-                let slots = instance
-                    .mesh
-                    .triangle_materials
-                    .iter()
-                    .copied()
-                    .chain(
-                        std::iter::once(0).filter(|_| instance.mesh.triangle_materials.is_empty()),
-                    )
-                    .map(face_material)
-                    .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
-                if !instance.mesh.colors.is_empty()
-                    || instance
-                        .attributes
-                        .as_ref()
-                        .is_some_and(|a| !a.colors.is_empty())
-                {
-                    for slot in slots {
-                        materials[slot].policy[1] = (materials[slot].policy[1] as u32 | 16) as f32;
-                    }
-                }
-            }
             let mut rows = instance.world.rows()?;
             let key = binding.0;
-            if let std::collections::hash_map::Entry::Vacant(entry) = self.cache.entry(key) {
-                entry.insert(build(instance.mesh.clone(), instance.attributes.clone())?);
-                self.builds += 1;
-            }
-            used.push(key);
-            let b = &self.cache[&key];
+            let b = match self.cache.entry(key) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let blas = build(instance.mesh.clone(), instance.attributes.clone())?;
+                    self.builds += 1;
+                    entry.insert(blas)
+                }
+            };
             debug_assert!(Arc::ptr_eq(&b.mesh, &instance.mesh));
             let next = layers.len() as u32;
-            let id = *ids.entry(instance.layer.clone()).or_insert_with(|| {
+            let id = *ids.entry(instance.layer.as_str()).or_insert_with(|| {
                 layers.push(instance.layer.clone());
                 next
             });
@@ -513,8 +482,9 @@ impl Extractor {
                 roots.push(root);
                 continue;
             }
+            used.insert(key);
             let tri_offset = tris.len() as u32;
-            let node_offset = (capacity + blases.len()) as u32;
+            let node_offset = nodes.len() as u32;
             roots.push(node_offset);
             let geometry_index = geometries.len();
             geometries.push(crate::gpu::RtGeometry {
@@ -524,18 +494,43 @@ impl Extractor {
             placement_inputs.push((geometry_index, tri_offset, instance.world));
             uploaded.insert(binding, (node_offset, geometry_index, tri_offset));
             positions.extend_from_slice(&b.positions);
-            tris.extend(b.tris.iter().map(|t| {
-                let mut t = *t;
-                t.uv2m[2] = if instance.mesh.triangle_materials.is_empty() {
-                    instance.material
-                } else if let Some(palette) = &instance.material_palette {
-                    palette[t.uv2m[2] as usize]
-                } else {
-                    t.uv2m[2] as usize
-                } as f32;
-                t
-            }));
-            blases.extend(b.nodes.iter().map(|n| {
+            let has_colors = !instance.mesh.colors.is_empty()
+                || instance
+                    .attributes
+                    .as_ref()
+                    .is_some_and(|a| !a.colors.is_empty());
+            let mut bind = |slot: usize| -> Result<f32, String> {
+                if slot >= materials.len() || slot >= 16_777_216 {
+                    return Err("Studio face material out of bounds".into());
+                }
+                if has_colors {
+                    let flags = &mut materials[slot].policy[1];
+                    *flags = (*flags as u32 | 16) as f32;
+                }
+                Ok(slot as f32)
+            };
+            if instance.mesh.triangle_materials.is_empty() {
+                let slot = bind(instance.material)?;
+                tris.extend(b.tris.iter().copied().map(|mut tri| {
+                    tri.uv2m[2] = slot;
+                    tri
+                }));
+            } else {
+                tris.reserve(b.tris.len());
+                for mut tri in b.tris.iter().copied() {
+                    let local = tri.uv2m[2] as usize;
+                    let slot = if let Some(palette) = &instance.material_palette {
+                        *palette
+                            .get(local)
+                            .ok_or("Studio face material has no palette entry")?
+                    } else {
+                        local
+                    };
+                    tri.uv2m[2] = bind(slot)?;
+                    tris.push(tri);
+                }
+            }
+            nodes.extend(b.nodes.iter().map(|n| {
                 let mut n = *n;
                 for (link, count) in [(&mut n.left, n.lcount), (&mut n.right, n.rcount)] {
                     if count != u32::MAX {
@@ -547,9 +542,8 @@ impl Extractor {
         }
         self.cache.retain(|k, _| used.contains(k));
         let (top, order) = bvh::build(&boxes);
-        let mut nodes = bvh::widen(&top);
-        nodes.resize(capacity, WideNode::default());
-        nodes.extend(blases);
+        let wide = bvh::widen(&top);
+        nodes[..wide.len()].copy_from_slice(&wide);
         // Reuse exactly the source's softbox/light encoding.
         let lights = input.scene.gpu_lights();
         let trailer = self.world_cache.pack(&input.scene.world, &lights);

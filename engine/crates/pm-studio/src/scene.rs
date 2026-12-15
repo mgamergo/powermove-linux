@@ -4,6 +4,7 @@
 use crate::bvh;
 use crate::math::{Vec3, srgb_hex, v3};
 use crate::mesh::{self, Mesh};
+use crate::packing::{SceneExt, tangent_with_normal};
 
 /// The layered material (an OpenPBR subset): base metal/dielectric, specular
 /// GGX, a clear coat, transmission, and emission (optionally from the screen
@@ -430,28 +431,7 @@ impl Scene {
     }
 
     pub(crate) fn prepare_buffers(&self) -> Prepared {
-        let mut materials: Vec<_> = self
-            .materials
-            .iter()
-            .map(|m| GpuMaterial {
-                base: m.base.to4(m.metallic),
-                spec: [
-                    m.roughness.max(0.002),
-                    m.coat,
-                    m.coat_roughness.max(0.002),
-                    m.transmission,
-                ],
-                emit: m.emission.to4(m.subsurface),
-                extra: [m.ior, m.specular, 1.0, m.anisotropy],
-                // The display's composition is texture layer 0.
-                maps: [-1.0, if m.screen { 0.0 } else { -1.0 }, -1.0, -1.0],
-                layers: [m.sheen, m.film_nm, m.dispersion, m.droplets],
-                policy: [1.0, 7.0, 0.0, m.procedural as f32],
-                maps2: [-1.0, -1.0, -1.0, 1.0],
-                imported: [[0.; 4]; 6],
-                physical_maps: [GpuTextureMap::default(); 18],
-            })
-            .collect();
+        let mut materials = self.gpu_materials();
         for object in &self.objects {
             if object.mesh.colors.is_empty() {
                 continue;
@@ -463,18 +443,7 @@ impl Scene {
                 }
             }
         }
-        let lights: Vec<GpuLight> = self
-            .lights
-            .iter()
-            .map(|l| GpuLight {
-                pos: l.center.to4(0.0),
-                u: l.u.to4(4.0 * l.u.cross(l.v).length()),
-                v: l.v.to4(0.0),
-                radiance: l.radiance.to4(0.0),
-            })
-            .chain(self.extra_lights.iter().copied())
-            .chain(self.world.sun())
-            .collect();
+        let lights = self.gpu_lights();
         let mut sdata = Vec::with_capacity(4 * lights.len() + 9 * self.instances.len().max(1));
         sdata.extend(lights.iter().flat_map(|l| [l.pos, l.u, l.v, l.radiance]));
         let triangles = self.triangle_count();
@@ -524,7 +493,8 @@ impl Scene {
                 .get(face)
                 .copied()
                 .unwrap_or(o.material);
-            let tangent = tangent(corners, [m.uvs[a], m.uvs[b], m.uvs[c]]);
+            let normal = (corners[1] - corners[0]).cross(corners[2] - corners[0]);
+            let tangent = tangent_with_normal(corners, [m.uvs[a], m.uvs[b], m.uvs[c]], normal);
             out.tris.push(GpuTri {
                 n: [a, b, c].map(|i| {
                     m.normals[i].to4(m.colors.get(i).map_or(f32::from_bits(0xffffffff), |c| {
@@ -550,25 +520,6 @@ impl Scene {
     pub fn triangle_count(&self) -> usize {
         self.objects.iter().map(|o| o.mesh.indices.len()).sum()
     }
-}
-
-/// A triangle's tangent (the direction of increasing u) and handedness, from its UVs.
-fn tangent(p: [Vec3; 3], uv: [[f32; 2]; 3]) -> [f32; 4] {
-    let (e1, e2) = (p[1] - p[0], p[2] - p[0]);
-    let (d1, d2) = (
-        [uv[1][0] - uv[0][0], uv[1][1] - uv[0][1]],
-        [uv[2][0] - uv[0][0], uv[2][1] - uv[0][1]],
-    );
-    let r = d1[0] * d2[1] - d2[0] * d1[1];
-    if r.abs() < 1e-12 {
-        return [0.0; 4];
-    }
-    let t = ((e1 * d2[1]) - (e2 * d1[1])) / r;
-    let b = ((e2 * d1[0]) - (e1 * d2[0])) / r;
-    let n = e1.cross(e2);
-    let handed = if n.cross(t).dot(b) < 0.0 { -1.0 } else { 1.0 };
-    let t = t.normalize();
-    [t.x, t.y, t.z, handed]
 }
 
 /// The finish of the tablet's aluminium.
