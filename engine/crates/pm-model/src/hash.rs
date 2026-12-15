@@ -7,9 +7,7 @@
 pub use pm_hash::{hex as to_hex, sha256, sha256_hex};
 use sha2::{Digest, Sha256};
 
-use crate::json::write::{
-    JsonTree, Sink, to_canonical_string, write_canonical, write_canonical_split,
-};
+use crate::json::write::{JsonTree, Sink, write_canonical, write_canonical_parallel};
 
 struct HashSink(Sha256);
 
@@ -26,49 +24,11 @@ pub fn canonical_digest<T: JsonTree>(value: &T) -> [u8; 32] {
     sink.0.finalize().into()
 }
 
-/// Serialize independent subtrees in parallel while the caller hashes
-/// them in canonical order. Each worker queues at most two completed
-/// pieces without restarting the threads between batches.
+/// SHA-256 of the same canonical bytes using the parallel document writer.
 pub fn canonical_digest_parallel<T: JsonTree + Sync>(value: &T) -> [u8; 32] {
-    let workers = crate::parallel::workers() - 1;
-    if workers == 0 {
-        return canonical_digest(value);
-    }
-    // A typical layer fits in one piece. Split larger layers at their
-    // keyframes and keep small properties inline.
-    let (texts, members) = write_canonical_split(value, 256..=8192);
-    let mut sha = Sha256::new();
-    let mut texts = texts.into_iter();
-    sha.update(texts.next().expect("one piece more than members"));
-    // Amortize thread startup across at least two members per worker.
-    if members.len() < workers * 2 {
-        for (member, text) in members.into_iter().zip(texts) {
-            sha.update(to_canonical_string(member));
-            sha.update(text);
-        }
-    } else {
-        std::thread::scope(|scope| {
-            let receivers: Vec<_> = (0..workers)
-                .map(|i| {
-                    let (send, receive) = std::sync::mpsc::sync_channel(2);
-                    let lane = members.iter().skip(i).step_by(workers);
-                    scope.spawn(move || {
-                        for &member in lane {
-                            if send.send(to_canonical_string(member)).is_err() {
-                                break;
-                            }
-                        }
-                    });
-                    receive
-                })
-                .collect();
-            for (receiver, text) in receivers.iter().cycle().zip(texts) {
-                sha.update(receiver.recv().expect("canonical serializer exited early"));
-                sha.update(text);
-            }
-        });
-    }
-    sha.finalize().into()
+    let mut sink = HashSink(Sha256::new());
+    write_canonical_parallel(value, &mut sink);
+    sink.0.finalize().into()
 }
 
 /// [`canonical_digest`] as lowercase hex.
@@ -105,8 +65,7 @@ mod tests {
 
     #[test]
     fn the_parallel_digest_is_the_canonical_digest() {
-        // Layers of keyframes: members on both sides of each unit bound, keys
-        // out of order, nested and top-level splits.
+        // Nested keyframe arrays, unsorted keys and a flat array of numbers.
         let layer = |i: usize, keys: usize| {
             let frames: Vec<String> = (0..keys)
                 .map(|k| format!(r#"{{"v":[{k},{i}.5,"é\u0000"],"t":{k}}}"#))

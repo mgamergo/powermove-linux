@@ -889,6 +889,9 @@ pub mod reads {
     /// Threads tracing now: every node read of a build with the feature
     /// passes here, and looks up the thread's set only while one traces.
     static TRACING: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) fn active() -> bool {
+        TRACING.load(Ordering::Relaxed) > 0 && READS.with_borrow(Option::is_some)
+    }
     pub fn begin() {
         READS.with(|r| {
             if r.borrow_mut().replace(HashSet::new()).is_none() {

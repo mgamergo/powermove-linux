@@ -69,73 +69,94 @@ impl Sink for String {
 /// The canonical serialization as a `String`.
 pub fn to_canonical_string<T: JsonTree>(value: &T) -> String {
     let mut out = String::new();
-    write_tree(value, &mut out, &mut Whole);
+    write_tree(value, &mut out, serial);
     out
 }
 
 /// Writes the canonical serialization into `sink`.
 pub fn write_canonical<T: JsonTree, S: Sink>(value: &T, sink: &mut S) {
-    let mut buffer = Buffered {
-        sink,
-        buf: String::with_capacity(8192),
-    };
-    write_tree(value, &mut buffer, &mut Whole);
+    let mut buffer = Buffered::new(sink);
+    write_tree(value, &mut buffer, serial);
     buffer.flush();
 }
 
-/// Return the text around each deferred member, plus the members in order.
-/// Interleaving their canonical strings gives exactly [`write_canonical`].
-pub(crate) fn write_canonical_split<T: JsonTree>(
-    value: &T,
-    sizes: std::ops::RangeInclusive<usize>,
-) -> (Vec<String>, Vec<&T>) {
-    let mut split = Split {
-        sizes,
-        texts: Vec::new(),
-        members: Vec::new(),
-    };
-    let mut text = String::new();
-    write_tree(value, &mut text, &mut split);
-    split.texts.push(text);
-    (split.texts, split.members)
-}
-
-/// Decides, before a member is written, whether it is written elsewhere.
-trait Cut<'a, T, S: Sink> {
-    fn cut(&mut self, member: &'a T, out: &mut S) -> bool;
-}
-
-/// Every member written in place.
-struct Whole;
-
-impl<T, S: Sink> Cut<'_, T, S> for Whole {
-    #[inline(always)]
-    fn cut(&mut self, _: &T, _: &mut S) -> bool {
-        false
+/// Writes canonical bytes in order, letting document workers serialize large
+/// arrays. The sink stays on the caller, including when it is not thread safe.
+pub fn write_canonical_parallel<T: JsonTree + Sync, S: Sink>(value: &T, sink: &mut S) {
+    // Tracing records input paths on the caller's thread.
+    #[cfg(feature = "read-tracking")]
+    if crate::doc::reads::active() {
+        return write_canonical(value, sink);
     }
+    let mut out = Buffered::new(sink);
+    write_tree(value, &mut out, parallel_array);
+    out.flush();
 }
 
-struct Split<'a, T> {
-    sizes: std::ops::RangeInclusive<usize>,
-    texts: Vec<String>,
-    members: Vec<&'a T>,
+fn serial<T, S>(_: &[T], _: &mut S) -> bool {
+    false
 }
 
-impl<'a, T: JsonTree> Cut<'a, T, String> for Split<'a, T> {
-    fn cut(&mut self, member: &'a T, out: &mut String) -> bool {
-        let max = *self.sizes.end();
-        let mut remaining = max;
-        if !fits(member, &mut remaining) {
-            return false; // Recurse to find smaller pieces.
+fn parallel_array<T: JsonTree + Sync, S: Output>(items: &[T], out: &mut S) -> bool {
+    if items.len() < 24 || crate::parallel::workers() < 2 {
+        return false;
+    }
+    // Sample one prefix. Tiny arrays stay inline. Size each group for a
+    // few thousand nodes, with at least two groups per worker.
+    let mut budget = 8192;
+    let Some(fit) = items.iter().position(|item| !fits(item, &mut budget)) else {
+        return false;
+    };
+    let workers = crate::parallel::workers() - 1;
+    let group_size = (fit / 3).clamp(1, items.len().div_ceil(2 * workers));
+    // Bound each worker's queued text even for giant keys and strings.
+    // None ends one group. Reading workers in turn restores array order.
+    struct Lane(std::sync::mpsc::SyncSender<Option<String>>);
+    impl Sink for Lane {
+        fn push_str(&mut self, s: &str) {
+            let _ = self.0.send(Some(s.to_owned()));
         }
-        if max - remaining < *self.sizes.start() {
-            // No child can be large enough. Write the subtree in one pass.
-            write_tree(member, out, &mut Whole);
-        } else {
-            self.texts.push(core::mem::take(out));
-            self.members.push(member);
+    }
+    std::thread::scope(|scope| {
+        let groups = items.chunks(group_size);
+        let lanes: Vec<_> = (0..workers)
+            .map(|i| {
+                let (tx, rx) = std::sync::mpsc::sync_channel(6);
+                let lane = groups.clone().enumerate().skip(i).step_by(workers);
+                scope.spawn(move || {
+                    let mut tx = Lane(tx);
+                    let mut buffer = Buffered::new(&mut tx);
+                    for (ix, group) in lane {
+                        write_items(group, ix == 0, &mut buffer, serial);
+                        buffer.flush();
+                        if buffer.sink.0.send(None).is_err() {
+                            break;
+                        }
+                    }
+                });
+                rx
+            })
+            .collect();
+        for rx in lanes.iter().cycle().take(groups.len()) {
+            while let Some(chunk) = rx.recv().expect("canonical serializer stopped") {
+                out.push_str(&chunk);
+            }
         }
-        true
+    });
+    true
+}
+
+fn write_items<T: JsonTree, S: Output>(
+    items: &[T],
+    first: bool,
+    out: &mut S,
+    parallel: impl Fn(&[T], &mut S) -> bool + Copy,
+) {
+    for (i, item) in items.iter().enumerate() {
+        if i != 0 || !first {
+            out.push_char(',');
+        }
+        write_tree(item, out, parallel);
     }
 }
 
@@ -157,7 +178,14 @@ struct Buffered<'a, S: Sink> {
     buf: String,
 }
 
-impl<S: Sink> Buffered<'_, S> {
+impl<'a, S: Sink> Buffered<'a, S> {
+    fn new(sink: &'a mut S) -> Self {
+        Self {
+            sink,
+            buf: String::with_capacity(8192),
+        }
+    }
+
     fn flush(&mut self) {
         if !self.buf.is_empty() {
             self.sink.push_str(&self.buf);
@@ -267,10 +295,10 @@ pub(super) trait Output: Sink {
     }
 }
 
-fn write_tree<'a, T: JsonTree, S: Output, C: Cut<'a, T, S>>(
-    value: &'a T,
+fn write_tree<T: JsonTree, S: Output>(
+    value: &T,
     out: &mut S,
-    cut: &mut C,
+    parallel: impl Fn(&[T], &mut S) -> bool + Copy,
 ) {
     match value.view() {
         View::Null => out.push_str("null"),
@@ -286,29 +314,22 @@ fn write_tree<'a, T: JsonTree, S: Output, C: Cut<'a, T, S>>(
         View::String(s) => out.quoted(s),
         View::Array(items) => {
             out.push_char('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push_char(',');
-                }
-                if !cut.cut(item, out) {
-                    write_tree(item, out, cut);
-                }
+            if !parallel(items, out) {
+                write_items(items, true, out, parallel);
             }
             out.push_char(']');
         }
         View::Object(map) => {
             out.push_char('{');
             let mut first = true;
-            let mut entry = |key: &JsString, child: &'a T, out: &mut S| {
+            let mut entry = |key: &JsString, child: &T, out: &mut S| {
                 if !first {
                     out.push_char(',');
                 }
                 first = false;
                 out.quoted(key);
                 out.push_char(':');
-                if !cut.cut(child, out) {
-                    write_tree(child, out, cut);
-                }
+                write_tree(child, out, parallel);
             };
             if map.keys().all(|k| utf16_order_matches_bytes(k.as_bytes())) {
                 for (key, child) in map {
@@ -337,12 +358,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn split_includes_both_bounds_and_descends_only_into_oversized_members() {
-        let value = parse(r#"{"z":[0,[1],[2,3],[4,5,6]],"a":{"x":7}}"#).unwrap();
-        let (pieces, members) = write_canonical_split(&value, 2..=3);
-        let written: Vec<_> = members.into_iter().map(to_canonical_string).collect();
-        assert_eq!(written, [r#"{"x":7}"#, "[1]", "[2,3]"]);
-        assert_eq!(pieces, [r#"{"a":"#, r#","z":[0,"#, ",", ",[4,5,6]]}"]);
+    fn parallel_stream_preserves_group_order_and_the_chunk_bound() {
+        let mut rows: Vec<Value> = (0..1031)
+            .map(|i| {
+                parse(&format!(
+                    r#"{{"z":[{i},1,2,3,4,5,6,7,8],"💡":"\ud800","a":-0}}"#
+                ))
+                .unwrap()
+            })
+            .collect();
+        rows[877] = Value::String("😀\0".repeat(20000).into());
+        let data = Value::Array(rows);
+        let mut sink = Chunked::default();
+        write_canonical_parallel(&data, &mut sink);
+        assert_eq!(sink.text, to_canonical_string(&data));
+        assert!(sink.peak <= 8192 + 32);
+        #[cfg(feature = "read-tracking")]
+        {
+            use crate::doc::{Node, reads};
+            let root = Node::from_value(data, 0);
+            let index = reads::Index::new(&root);
+            reads::begin();
+            let digest = crate::hash::canonical_digest(&root);
+            let count = reads::finish(Some(&index)).len();
+            reads::begin();
+            let parallel = crate::hash::canonical_digest_parallel(&root);
+            let traced = reads::finish(Some(&index));
+            assert_eq!(parallel, digest);
+            assert_eq!(traced.len(), count);
+        }
     }
 
     #[derive(Default)]
