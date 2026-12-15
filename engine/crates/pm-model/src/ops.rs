@@ -216,7 +216,7 @@ pub fn apply_ops(root: &mut Option<Value>, ops: &[Op]) -> Result<bool, PatchErro
     apply_batch(root, ops, 0)
 }
 
-pub(crate) fn apply_batch<T: Tree>(
+pub(crate) fn apply_batch<T: Tree + Send>(
     root: &mut Option<T>,
     ops: &[Op],
     rev: u64,
@@ -251,7 +251,7 @@ pub(crate) fn apply_batch<T: Tree>(
 /// Check the entire run before modifying the array. A deletion in stack
 /// order is undone by inserting at non-increasing indices. Merging those
 /// inserts backwards also restores equal-index records in the right order.
-fn apply_siblings<T: Tree>(items: &mut Vec<T>, ops: &[Op], rev: u64) -> bool {
+fn apply_siblings<T: Tree + Send>(items: &mut Vec<T>, ops: &[Op], rev: u64) -> bool {
     let mut positions = HashMap::with_capacity(items.len());
     for (i, item) in items.iter().enumerate() {
         let Some(id) = item.record_id() else {
@@ -278,7 +278,6 @@ fn apply_siblings<T: Tree>(items: &mut Vec<T>, ops: &[Op], rev: u64) -> bool {
         if ops.len() > MAX_ARRAY_LENGTH.saturating_sub(items.len()) {
             return false;
         }
-        let mut inserts = Vec::with_capacity(ops.len());
         let mut limit = items.len();
         for op in ops {
             let Op::Insert { index, value, .. } = op else {
@@ -291,15 +290,20 @@ fn apply_siblings<T: Tree>(items: &mut Vec<T>, ops: &[Op], rev: u64) -> bool {
             if at > limit || positions.insert(id, at).is_some() {
                 return false;
             }
-            inserts.push((at, value));
             limit = at;
         }
+        let inserts = crate::parallel::map_records(ops, |op| {
+            let Op::Insert { index, value, .. } = op else {
+                unreachable!()
+            };
+            (*index as usize, T::create(value.json_normalized(), rev))
+        });
         let mut old = std::mem::take(items).into_iter();
         items.reserve(old.len() + ops.len());
         let mut copied = 0;
         for (at, value) in inserts.into_iter().rev() {
             items.extend(old.by_ref().take(at - copied));
-            items.push(T::create(value.json_normalized(), rev));
+            items.push(value);
             copied = at;
         }
         items.extend(old);
@@ -763,6 +767,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_large_inverse_batch_rebuilds_the_same_records_in_stack_order() {
+        let rows: Vec<_> = (0..513)
+            .map(|i| {
+                crate::json!({
+                    "id": (i.to_string()), "points": [i,{"n":(i as f64 / 7.0)}]
+                })
+            })
+            .collect();
+        let mut expected = Some(Value::Array(rows.clone()));
+        let mut doc = crate::Document::new(expected.clone(), 1);
+        let deletes: Vec<_> = (0..rows.len())
+            .filter(|i| i % 3 != 2)
+            .map(|i| Op::Delete {
+                path: vec![],
+                id: i.to_string().into(),
+            })
+            .collect();
+        let undo: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(i, _)| i % 3 != 2)
+            .map(|(i, row)| Op::Insert {
+                path: vec![],
+                index: (i / 3) as u32,
+                value: row.clone(),
+            })
+            .collect();
+        for run in [&deletes, &undo] {
+            for op in run {
+                apply_op(&mut expected, op, 0, 0).unwrap();
+            }
+            doc.apply_ops(run).unwrap();
+            assert_eq!(doc.to_value(), expected);
+        }
+        assert_eq!(expected, Some(Value::Array(rows)));
     }
 
     #[test]

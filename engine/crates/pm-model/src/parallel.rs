@@ -37,6 +37,16 @@ pub fn join<A: Send, B>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B) -> 
     }
 }
 
+/// Convert independent document records in order. Small selections cost
+/// less than starting a worker group.
+pub fn map_records<R: Sync, T: Send>(rows: &[R], convert: impl Fn(&R) -> T + Sync) -> Vec<T> {
+    if rows.len() < 128 {
+        rows.iter().map(convert).collect()
+    } else {
+        map(rows.len(), |i| convert(&rows[i]))
+    }
+}
+
 /// `f(0), f(1), …, f(n - 1)` in order, computed on up to [`workers`] threads.
 pub fn map<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let threads = workers().min(n);

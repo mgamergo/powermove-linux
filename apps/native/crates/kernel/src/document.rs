@@ -2751,27 +2751,25 @@ impl Captured {
 }
 
 fn deleted_rows(root: Option<&Node>, deletes: &[Op]) -> Option<Vec<Op>> {
-    let mut rows = root?
-        .lookup(deletes.first()?.path())?
-        .as_array()?
-        .iter()
-        .enumerate();
-    deletes
-        .iter()
-        .enumerate()
-        .map(|(removed, op)| {
-            let Op::Delete { path, id } = op else {
-                return None;
-            };
-            let (i, row) =
-                rows.find(|(_, item)| item.get("id").and_then(Node::as_js_string) == Some(id))?;
-            Some(Op::Insert {
-                path: path.clone(),
-                index: (i - removed) as u32,
-                value: row.to_value(),
-            })
-        })
-        .collect()
+    let path = deletes.first()?.path();
+    let mut rows = root?.lookup(path)?.as_array()?.iter().enumerate();
+    let mut removed = Vec::with_capacity(deletes.len());
+    for op in deletes {
+        let Op::Delete { id, .. } = op else {
+            return None;
+        };
+        let (i, row) =
+            rows.find(|(_, item)| item.get("id").and_then(Node::as_js_string) == Some(id))?;
+        removed.push(((i - removed.len()) as u32, row));
+    }
+    Some(pm_model::parallel::map_records(
+        &removed,
+        |&(index, row)| Op::Insert {
+            path: path.to_vec(),
+            index,
+            value: row.to_value(),
+        },
+    ))
 }
 
 fn value_at(root: Option<&Node>, path: &[PathPart]) -> Patch {
