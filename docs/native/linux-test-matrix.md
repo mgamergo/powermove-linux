@@ -36,7 +36,7 @@ repeat manual pass with a pointer automation driver.
 | File drops | Project item dragged inside Project or to timeline | Implemented; manual pass pending | Same-panel item drops now reach the panel's `drop` activation; timeline item placement was already wired. |
 | Clipboard | Copy/paste a selected video layer with Ctrl+C/Ctrl+V | Pass | Paste creates `clip.mp4 2` on the timeline; the system clipboard carries plain-text layer names with typed internal metadata. |
 | Clipboard | Copy/paste selected keyframes | Implemented; manual pass pending | Timeline `CopyKeys` now feeds the Linux application clipboard and paste uses the timeline's own paste plan. |
-| Clipboard | Text copy/paste in panel fields and to/from other apps | Existing implementation; smoke pending | `panel_input.rs` owns Ctrl+C/X/V and selection editing. |
+| Clipboard | Text copy/paste in panel fields and to/from other apps | Existing implementation; smoke pending | [The shell text input](../../apps/native/crates/shell/src/text_input.rs) handles Ctrl+C/X/V and selection editing. Secure fields allow paste and refuse copy and cut. |
 | IME | Real ibus/fcitx5 composition | Not run | `ibus-daemon` is installed but was not running in the test session. The existing Wayland input-method protocol implementation remains the covered path. |
 | Small layout | 1024×640 | Pass with notes | Project, viewer, timeline, Properties and Effects remain docked and scrollable; viewer transport controls are crowded. |
 | Small layout | 800×600 | Failure | The shell keeps panels docked, but the Viewer panel's transport/time controls overlap or clip. |
