@@ -23,6 +23,7 @@ use pm_model::{Map, Value};
 use super::channels::{self, Step};
 use super::{Cx, new_id, properties, track, values};
 use crate::error::CommandError;
+use crate::model::LayerLoc;
 
 /// Where each numeric key's direction handles sit, as `[in, out]` points in
 /// layer-local seconds and value units: the points `SetHandle` takes back.
@@ -483,81 +484,93 @@ pub(crate) fn value_at(prop: &Value, t: f64, channel: &str) -> Value {
 
 // ── finding keys ────────────────────────────────────────────────────────────
 
-/// Runs `f` on every channel holding one of `ids` (layers refusing when
-/// locked), then writes each touched layer back.
-fn edit_tracks(
-    cx: &mut Cx<'_>,
-    ids: &HashSet<&str>,
-    mut f: impl FnMut(&Value, &mut Value, &str) -> Result<(), CommandError>,
-) -> Result<(), CommandError> {
-    if ids.is_empty() {
-        return Ok(());
-    }
-    // Only a layer holding one of the keys is converted and searched.
-    let locs = cx.all_layers();
-    let held = {
-        let nodes = locs
-            .iter()
-            .map(|loc| cx.layer_node(loc))
-            .collect::<Result<Vec<_>, _>>()?;
-        crate::model::animation::holding_keys(&nodes, ids)
-    };
-    for (loc, held) in locs.into_iter().zip(held) {
-        if held == 0 {
-            continue;
+/// Keep the locations in stack order so a drag and its write agree on
+/// the first composition's frame rate and on ids shared by several layers.
+struct KeySelection<'a> {
+    ids: &'a HashSet<&'a str>,
+    layers: Vec<LayerLoc>,
+}
+
+impl<'a> KeySelection<'a> {
+    fn new(cx: &Cx<'_>, ids: &'a HashSet<&'a str>) -> Self {
+        if ids.is_empty() {
+            return Self {
+                ids,
+                layers: Vec::new(),
+            };
         }
-        let layer = cx.layer_node(&loc)?.to_value();
-        let hits: Vec<(String, Vec<Step>)> = channels::keyed(&layer)
+        let (locations, nodes): (Vec<_>, Vec<_>) = cx.layer_entries().unzip();
+        let held = crate::model::animation::holding_keys(&nodes, ids);
+        let layers = locations
             .into_iter()
-            .filter(|(_, path)| {
-                channels::get(&layer, path).is_some_and(|p| {
-                    track::keys_of(p).iter().any(|k| {
-                        k.get("i")
-                            .and_then(Value::as_str)
-                            .is_some_and(|i| ids.contains(i))
-                    })
+            .zip(held)
+            .filter_map(|(loc, count)| (count > 0).then_some(loc))
+            .collect();
+        Self { ids, layers }
+    }
+
+    fn tracks(&self, layer: &Value) -> Vec<(String, Vec<Step>)> {
+        let mut tracks = channels::keyed(layer);
+        tracks.retain(|(_, path)| {
+            channels::get(layer, path).is_some_and(|p| {
+                track::keys_of(p).iter().any(|k| {
+                    k.get("i")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| self.ids.contains(id))
                 })
             })
-            .collect();
-        if hits.is_empty() {
-            continue;
-        }
-        let layer_id = values::text(&layer, "id").unwrap_or_default().to_owned();
-        cx.check_lock(&loc, &layer_id)?;
-        let snapshot = layer.clone();
-        let mut layer = layer;
-        for (channel, path) in hits {
-            let prop = channels::get_mut(&mut layer, &path).expect("found");
-            f(&snapshot, prop, &channel)?;
-            // A key this command moved or removed makes the channel data, not
-            // what the open derived: the save writes it.
-            if let Some(prop) = prop.as_object_mut() {
-                prop.remove("legacyVertices");
-                prop.remove("legacyShape");
-            }
-            // An animator field's marker lives on its record, not on the field:
-            // the record is the person's from now on, and the stack with it.
-            if let Some(Step::Index(i)) = path
-                .iter()
-                .rev()
-                .nth(1)
-                .filter(|_| channel.starts_with("sa."))
-                && let Some(d) = layer
-                    .as_object_mut()
-                    .and_then(|l| l.get_mut("d"))
-                    .and_then(Value::as_object_mut)
-            {
-                if let Some(Value::Array(records)) = d.get_mut("shapeAnimators")
-                    && let Some(Value::Object(record)) = records.get_mut(*i)
-                {
-                    record.remove("legacyNative");
-                }
-                d.insert("shapeStackEdited", Value::Bool(true));
-            }
-        }
-        cx.put_layer(&loc, layer)?;
+        });
+        tracks
     }
-    Ok(())
+
+    fn edit(
+        self,
+        cx: &mut Cx<'_>,
+        mut f: impl FnMut(&Value, &mut Value, &str) -> Result<(), CommandError>,
+    ) -> Result<(), CommandError> {
+        for loc in &self.layers {
+            let layer = cx.layer_node(loc)?.to_value();
+            let hits = self.tracks(&layer);
+            if hits.is_empty() {
+                continue;
+            }
+            let layer_id = values::text(&layer, "id").unwrap_or_default().to_owned();
+            cx.check_lock(loc, &layer_id)?;
+            let snapshot = layer.clone();
+            let mut layer = layer;
+            for (channel, path) in hits {
+                let prop = channels::get_mut(&mut layer, &path).expect("found");
+                f(&snapshot, prop, &channel)?;
+                // A key this command moved or removed makes the channel data, not
+                // what the open derived: the save writes it.
+                if let Some(prop) = prop.as_object_mut() {
+                    prop.remove("legacyVertices");
+                    prop.remove("legacyShape");
+                }
+                // An animator field's marker lives on its record, not on the field:
+                // the record is the person's from now on, and the stack with it.
+                if let Some(Step::Index(i)) = path
+                    .iter()
+                    .rev()
+                    .nth(1)
+                    .filter(|_| channel.starts_with("sa."))
+                    && let Some(d) = layer
+                        .as_object_mut()
+                        .and_then(|l| l.get_mut("d"))
+                        .and_then(Value::as_object_mut)
+                {
+                    if let Some(Value::Array(records)) = d.get_mut("shapeAnimators")
+                        && let Some(Value::Object(record)) = records.get_mut(*i)
+                    {
+                        record.remove("legacyNative");
+                    }
+                    d.insert("shapeStackEdited", Value::Bool(true));
+                }
+            }
+            cx.put_layer(loc, layer)?;
+        }
+        Ok(())
+    }
 }
 
 /// Runs `f(keys, index)` on each selected key, after `temporalKeys` when
@@ -570,7 +583,7 @@ fn per_key(
 ) -> Result<(), CommandError> {
     let ids: HashSet<&str> = key_ids.iter().map(String::as_str).collect();
     let mut found = false;
-    edit_tracks(cx, &ids, |_, prop, _| {
+    KeySelection::new(cx, &ids).edit(cx, |_, prop, _| {
         let keys = track::keys_mut(prop);
         if adopt {
             track::temporal_keys(keys);
@@ -771,7 +784,7 @@ fn set_easing(cx: &mut Cx<'_>, key_ids: &[String], curve: &EaseSpec) -> Result<(
     }
     let curve = easing_curve(curve)?;
     let mut found = false;
-    edit_tracks(cx, &ids, |_, prop, _| {
+    KeySelection::new(cx, &ids).edit(cx, |_, prop, _| {
         let keys = track::keys_mut(prop);
         track::temporal_keys(keys);
         let selected: Vec<bool> = keys
@@ -1077,7 +1090,7 @@ fn delete_keys(cx: &mut Cx<'_>, key_ids: &[String], time: Option<f64>) -> Result
         None => None,
     };
     let ids: HashSet<&str> = key_ids.iter().map(String::as_str).collect();
-    edit_tracks(cx, &ids, |layer, prop, channel| {
+    KeySelection::new(cx, &ids).edit(cx, |layer, prop, channel| {
         let all_removed = !track::keys_of(prop).is_empty()
             && track::keys_of(prop).iter().all(|k| {
                 k.get("i")
@@ -1128,8 +1141,9 @@ fn move_keys(cx: &mut Cx<'_>, key_ids: &[String], delta: f64) -> Result<(), Comm
     let mut fps = None;
     let mut min_delta = f64::NEG_INFINITY;
     let mut max_delta = f64::INFINITY;
-    for loc in cx.all_layers() {
-        let layer = cx.layer_node(&loc)?.to_value();
+    let selection = KeySelection::new(cx, &ids);
+    for loc in &selection.layers {
+        let layer = cx.layer_node(loc)?.to_value();
         let from = values::num(&layer, "from").unwrap_or(0.0);
         let dur = cx.duration(loc.comp_id.as_deref());
         for (_, path) in channels::keyed(&layer) {
@@ -1162,7 +1176,7 @@ fn move_keys(cx: &mut Cx<'_>, key_ids: &[String], delta: f64) -> Result<(), Comm
     if delta.abs() <= 1e-12 {
         return Ok(());
     }
-    edit_tracks(cx, &ids, |_, prop, _| {
+    selection.edit(cx, |_, prop, _| {
         let keys = track::keys_mut(prop);
         let selected = |k: &Value| {
             k.get("i")
@@ -1211,25 +1225,19 @@ fn edit_key(
     }
     let ids: HashSet<&str> = [key_id].into_iter().collect();
     let mut found = false;
-    let info: std::collections::HashMap<String, (f64, f64)> = cx
-        .all_layers()
-        .into_iter()
-        .filter_map(|loc| {
-            let id = cx
-                .layer_node(&loc)
-                .ok()?
-                .get("id")
-                .and_then(pm_model::Node::as_str)?
-                .to_owned();
-            let c = loc.comp_id.as_deref();
-            Some((id, (track::safe_fps(cx.fps(c)), cx.duration(c))))
-        })
-        .collect();
-    edit_tracks(cx, &ids, |layer, prop, _| {
-        let (fps, dur) = values::text(layer, "id")
-            .and_then(|id| info.get(id).copied())
-            .unwrap_or((30.0, 0.0));
-        let from = values::num(layer, "from").unwrap_or(0.0);
+    let mut info = HashMap::new();
+    if time.is_some() {
+        for (loc, node) in cx.layer_entries() {
+            if let Some(id) = node.get("id").and_then(pm_model::Node::as_str) {
+                let comp = loc.comp_id.as_deref();
+                info.insert(
+                    id.to_owned(),
+                    (track::safe_fps(cx.fps(comp)), cx.duration(comp)),
+                );
+            }
+        }
+    }
+    KeySelection::new(cx, &ids).edit(cx, |layer, prop, _| {
         let keys = track::keys_mut(prop);
         let Some(index) = track::index_of(keys, key_id) else {
             return Ok(());
@@ -1239,6 +1247,10 @@ fn edit_key(
             values::obj(&mut keys[index]).insert("v", v.clone());
         }
         if let Some(t) = time {
+            let (fps, dur) = values::text(layer, "id")
+                .and_then(|id| info.get(id).copied())
+                .unwrap_or((30.0, 0.0));
+            let from = values::num(layer, "from").unwrap_or(0.0);
             let current = track::js_number(keys[index].get("t").unwrap_or(&Value::Null));
             let next = values::snap(t - from, fps);
             let min = current.min(-from);
@@ -1677,22 +1689,14 @@ fn graph_edit(cx: &mut Cx<'_>, key_ids: &[String], edit: GraphEdit) -> Result<()
     let mut items: Vec<GraphItem> = Vec::new();
     let mut properties = 0usize;
     let mut fps = None;
-    for loc in cx.all_layers() {
-        let layer = cx.layer_node(&loc)?.to_value();
+    let selection = KeySelection::new(cx, &ids);
+    for loc in &selection.layers {
+        let layer = cx.layer_node(loc)?.to_value();
         let from = values::num(&layer, "from").unwrap_or(0.0);
         let dur = cx.duration(loc.comp_id.as_deref());
-        for (_, path) in channels::keyed(&layer) {
-            let Some(prop) = channels::get(&layer, &path) else {
-                continue;
-            };
+        for (_, path) in selection.tracks(&layer) {
+            let prop = channels::get(&layer, &path).expect("selected track");
             let keys = track::keys_of(prop);
-            if !keys.iter().any(|k| {
-                k.get("i")
-                    .and_then(Value::as_str)
-                    .is_some_and(|i| ids.contains(i))
-            }) {
-                continue;
-            }
             fps.get_or_insert_with(|| track::safe_fps(cx.fps(loc.comp_id.as_deref())));
             for k in keys {
                 let t = track::js_number(k.get("t").unwrap_or(&Value::Null));
@@ -1721,7 +1725,7 @@ fn graph_edit(cx: &mut Cx<'_>, key_ids: &[String], edit: GraphEdit) -> Result<()
         .filter(|i| i.selected && i.time.is_finite())
         .collect();
     // id → (time, value)
-    let mut moves: Vec<(String, f64, Option<f64>)> = Vec::new();
+    let mut moves = HashMap::with_capacity(selected.len());
     let mut speed_ratio = 1.0;
     match edit {
         GraphEdit::Move { delta, value_delta } => {
@@ -1751,7 +1755,7 @@ fn graph_edit(cx: &mut Cx<'_>, key_ids: &[String], edit: GraphEdit) -> Result<()
             let dv = values::finite(value_delta, "value delta")?;
             for m in &selected {
                 let v = m.value.map(|v| track::round3(v + dv));
-                moves.push((m.id.clone(), m.time + d, v));
+                moves.entry(m.id.as_str()).or_insert((m.time + d, v));
             }
         }
         GraphEdit::Scale {
@@ -1806,17 +1810,19 @@ fn graph_edit(cx: &mut Cx<'_>, key_ids: &[String], edit: GraphEdit) -> Result<()
                     .map(|v| anchor_value + (v - anchor_value) * vs)
                     .filter(|v| v.is_finite())
                     .map(track::round3);
-                moves.push((m.id.clone(), if t == 0.0 { 0.0 } else { t }, v));
+                moves
+                    .entry(m.id.as_str())
+                    .or_insert((if t == 0.0 { 0.0 } else { t }, v));
             }
             speed_ratio = if ts > 1e-6 { vs / ts } else { 1.0 };
         }
     }
     let scaled = matches!(edit, GraphEdit::Scale { .. });
-    edit_tracks(cx, &ids, |_, prop, _| {
+    selection.edit(cx, |_, prop, _| {
         let keys = track::keys_mut(prop);
         for k in keys.iter_mut() {
-            let id = track::key_id(k);
-            let Some((_, t, v)) = moves.iter().find(|(m, _, _)| *m == id) else {
+            let id = k.get("i").and_then(Value::as_str).unwrap_or_default();
+            let Some((t, v)) = moves.get(id) else {
                 continue;
             };
             let m = values::obj(k);
@@ -2044,39 +2050,40 @@ fn simplify_track(source: &[Value], o: &SimplifyOptions) -> Option<Vec<Value>> {
 /// the tree; only the layers in scope are converted.
 fn simplify(cx: &mut Cx<'_>, scope: &SimplifyScope) -> Result<(), CommandError> {
     use crate::model::truthy;
-    let locs = cx.all_layers();
-    let nodes = locs
-        .iter()
-        .map(|loc| cx.layer_node(loc))
-        .collect::<Result<Vec<_>, _>>()?;
-    let ids: Vec<Option<&str>> = nodes
-        .iter()
-        .map(|n| n.get("id").and_then(pm_model::Node::as_str))
-        .collect();
+    let (locs, nodes): (Vec<_>, Vec<_>) = cx.layer_entries().unzip();
+    let ids = || {
+        nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, layer)| Some((i, layer.get("id")?.as_str()?)))
+    };
     let mut first = HashMap::new();
-    if !matches!(scope, SimplifyScope::All) {
-        for (i, id) in ids.iter().enumerate() {
-            if let Some(id) = *id {
-                first.entry(id).or_insert(i);
-            }
-        }
-    }
-    let find = |id: &str| first.get(id).copied();
     let in_scope: Vec<usize> = match scope {
         SimplifyScope::All => (0..nodes.len()).collect(),
         SimplifyScope::Layers(wanted) => {
-            if wanted.iter().any(|id| find(id).is_none()) {
+            let mut targets: HashMap<_, _> = wanted.iter().map(|id| (id.as_str(), false)).collect();
+            let mut at = Vec::new();
+            for (i, id) in ids() {
+                if let Some(found) = targets.get_mut(id) {
+                    *found = true;
+                    at.push(i);
+                }
+            }
+            if targets.values().any(|&found| !found) {
                 return Err(CommandError::Invalid(
                     "Simplification layer not found".into(),
                 ));
             }
-            let wanted: HashSet<_> = wanted.iter().map(String::as_str).collect();
-            (0..nodes.len())
-                .filter(|&i| ids[i].is_some_and(|id| wanted.contains(id)))
-                .collect()
+            at
         }
         SimplifyScope::Properties(list) => {
-            let mut at: Vec<usize> = list.iter().filter_map(|(id, _)| find(id)).collect();
+            for (i, id) in ids() {
+                first.entry(id).or_insert(i);
+            }
+            let mut at: Vec<usize> = list
+                .iter()
+                .filter_map(|(id, _)| first.get(id.as_str()).copied())
+                .collect();
             at.sort_unstable();
             at.dedup();
             at
@@ -2098,7 +2105,9 @@ fn simplify(cx: &mut Cx<'_>, scope: &SimplifyScope) -> Result<(), CommandError> 
         }
         SimplifyScope::Properties(list) => {
             for (id, path) in list {
-                let i = find(id)
+                let i = first
+                    .get(id.as_str())
+                    .copied()
                     .filter(|&i| channels::find(layer(i), values::channel_key(path)).is_some())
                     .ok_or_else(|| {
                         CommandError::Invalid("Simplification property not found".into())

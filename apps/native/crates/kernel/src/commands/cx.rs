@@ -208,21 +208,28 @@ impl<'a> Cx<'a> {
         }
     }
 
-    /// Every layer of every composition: the open one first.
-    pub fn all_layers(&self) -> Vec<LayerLoc> {
+    /// Every layer of every composition, with the open one first.
+    pub fn layer_entries(&self) -> impl Iterator<Item = (LayerLoc, &Node)> {
         let root = self.root();
-        let mut out = Vec::new();
-        for comp_id in model::comp_ids(root) {
-            if let Some(comp) = model::comp_node(root, comp_id.as_deref()) {
-                for index in 0..model::layers_of(comp).count() {
-                    out.push(LayerLoc {
-                        comp_id: comp_id.clone(),
-                        index,
-                    });
-                }
-            }
-        }
-        out
+        model::comp_ids(root).into_iter().flat_map(move |comp_id| {
+            model::comp_node(root, comp_id.as_deref())
+                .into_iter()
+                .flat_map(model::layers_of)
+                .enumerate()
+                .map(move |(index, node)| {
+                    (
+                        LayerLoc {
+                            comp_id: comp_id.clone(),
+                            index,
+                        },
+                        node,
+                    )
+                })
+        })
+    }
+
+    pub fn all_layers(&self) -> Vec<LayerLoc> {
+        self.layer_entries().map(|(loc, _)| loc).collect()
     }
 
     /// A measure for an edit kernel. Text that needs real fonts is refused
