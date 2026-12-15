@@ -3,6 +3,7 @@
 import { SourceTextModule, createContext } from "node:vm";
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
+import { nativeSnapshots } from "../scripts/edition-inputs.mjs";
 
 const context = createContext({});
 const cache = new Map();
@@ -24,6 +25,12 @@ await runtime.link((specifier, referencing) => {
 });
 await runtime.evaluate();
 // All inputs and all allocations inside the test originate in the same realm.
+const darkSolid = nativeSnapshots().find(
+  ({ scheme, accessibility }) =>
+    scheme === "Dark" &&
+    accessibility.increase_contrast &&
+    accessibility.reduce_transparency,
+);
 const driver = new SourceTextModule(
   `
   import { translateTheme, evaluateTheme, ThemeController, ThemePublication, createCompatEdition, compatThemeMessage, CompatThemeReceiver } from './index.mjs';
@@ -39,7 +46,7 @@ const driver = new SourceTextModule(
   const publication = new ThemePublication({ replace(value) { current = value; } });
   publication.commit(publication.request(), snapshot);
   if (current.snapshot.id !== 'fixture') throw Error('V8 publication failed');
-  const native = ${readFileSync(new URL("../fixtures/native-tokens-v1.json", import.meta.url), "utf8")}[7];
+  const native = ${JSON.stringify(darkSolid)};
   const edition = createCompatEdition(native);
   let render;
   const receiver = new CompatThemeReceiver('panel@1', {replaceTheme(value) {render = value;}});

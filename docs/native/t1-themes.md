@@ -3876,8 +3876,9 @@ inline contributions; it still enforces the Store registration gate.
 
 The checked-in `editions/v1/manifest.json` identifies eight CSS goldens and their
 SHA-256 digests: light/dark × Increase Contrast on/off × Reduce Transparency
-on/off. Dark neutral surfaces and ink derive from the native neutral-grey
-palette, replacing the tag's Stone/brown neutrals. Native text, separators,
+on/off. The generator reads all eight appearances directly from the design
+crate. Each edition preserves its native surface and ink colours, including
+the warm dark palette. Native text, separators,
 focus, mapped geometry and type sizes are projected into the legacy namespace.
 Unmapped legacy font, timing, status and expression tokens retain the shipped
 foundation. The native Reduce Motion flag travels as metadata; existing extension
@@ -4003,7 +4004,7 @@ const receiver = new CompatThemeReceiver(
 
 | Decision | Rule that picked it |
 | --- | --- |
-| Native tokens are the input; dark surfaces use neutral grey; contrast and opaque material editions compose. | N1 pro-grade accessibility, N2 better than shipped, N3 explicit intended palette. |
+| Editions preserve native colours and combine contrast with opaque material settings. | N1 pro-grade accessibility, N2 better than shipped, N3 explicit intended palette. |
 | Preserve custom-property names, original selector specificity/order, density, inline/workspace priority and authored CSS/attributes. Keep radius and accent alias chains live; apply the recorded design-review surface corrections. | N3 authored intent exact; N6 v1–3 contract. |
 | Read the design crate’s serialized snapshot (including labels, semantics and new type/metric roles), validate every native target and use the first target as its CSS role. | N3 one authoritative token source; N7 inspectable fixtures. |
 | Apply review items 2–9: lift floats, keep pill/hairline/final heading foundation values, make density relative, use solid compat grounds, native type roles, lifted rows and translucent accent tints. | N1 pro-grade readability/density; N2 better than shipped; N3 recorded design intent wins over tagged material quirks. |
@@ -4026,9 +4027,9 @@ node --experimental-vm-modules apps/native/js/themes/test/bare-v8.mjs
 node apps/native/js/themes/scripts/editions.mjs
 ```
 
-The edition suite contains **35 tests** (**3,438** theme tests total). It verifies all
-eight exact CSS goldens/digests; current native Rust-serialized snapshots and tagged
-root CSS; native-input changes; neutral dark surfaces; opaque material fallbacks;
+The edition suite contains **35 tests**. It verifies all eight CSS goldens and
+digests, the Rust snapshots, tagged root CSS, changes to native inputs,
+neutral and tinted palettes, opaque material fallbacks,
 per-edition text contrast ≥7, secondary/muted ≥4.5 (secondary ≥7 with Increase
 Contrast) on panel, panel-secondary, field, floating and window surfaces;
 Increase Contrast separators ≥3 and base-root tabular figures;

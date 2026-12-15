@@ -29,30 +29,13 @@ export function appRootCss() {
     .join("\n");
 }
 
-// The design crate owns serialization, including nested labels and new roles.
-// Expand its four appearance snapshots with the material-only RT axis.
-// Fixture generation is not a replacement for the design crate's Rust tests.
+// The design crate serializes every scheme, contrast and transparency combination.
 export function nativeSnapshots() {
-  const snapshots = JSON.parse(
+  return JSON.parse(
     readFileSync(
       `${root}/apps/native/crates/design/tests/tokens.snapshot.json`,
       "utf8",
     ),
-  );
-  return ["Light", "Dark"].flatMap((scheme) =>
-    [false, true].flatMap((increase_contrast) => {
-      const native = snapshots.find(
-        (snapshot) =>
-          snapshot.scheme === scheme &&
-          snapshot.accessibility.increase_contrast === increase_contrast,
-      );
-      if (!native)
-        throw Error(`Missing native snapshot ${scheme} ${increase_contrast}`);
-      return [false, true].map((reduce_transparency) => ({
-        ...native,
-        accessibility: { ...native.accessibility, reduce_transparency },
-      }));
-    }),
   );
 }
 
