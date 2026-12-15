@@ -13,7 +13,7 @@
 use pm_model::{JsString, Node};
 use pm_vector::{PathLayer, PathNode, PathValues, Vertex};
 
-use crate::evaluator::Content;
+use crate::evaluator::{Content, content_get};
 use crate::js_sem::{JsResult, JsThrow, JsValue};
 use crate::node::{self, Got};
 use crate::parenting::Role3d;
@@ -94,11 +94,6 @@ fn unpickable(layer: &Node) -> bool {
     ["audio", "adjustment", "group"]
         .iter()
         .any(|t| is_type(layer, t))
-}
-
-fn content_get<'c>(d: &'c Content, key: &str) -> &'c JsValue {
-    static UNDEFINED: JsValue = JsValue::Undefined;
-    d.get(&JsString::from(key)).unwrap_or(&UNDEFINED)
 }
 
 /// `a || b` on JavaScript values, then `Number`.

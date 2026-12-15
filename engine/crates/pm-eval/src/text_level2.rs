@@ -3,12 +3,12 @@
 
 use crate::{
     anchor::{BoundsValues, Offset, font_anchor_offset},
-    evaluator::Content,
+    evaluator::{Content, content_get as get},
     js_sem::{JsResult, JsThrow, JsValue},
     node,
     scope::Scope,
     text_anim::{StyleState, TextAnimation},
-    text_geom::{Selection, TextMeasure, TextRaster, text_content},
+    text_geom::{Selection, TextMeasure, TextRaster, glyph_style, text_content},
     transform::{Mat2d, mul},
 };
 use pm_model::{JsString, Node};
@@ -129,11 +129,6 @@ const IDENTITY: Mat2d = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 fn translate(x: f64, y: f64) -> Mat2d {
     [1.0, 0.0, 0.0, 1.0, x, y]
 }
-fn get<'a>(d: &'a Content, key: &str) -> &'a JsValue {
-    static UNDEFINED: JsValue = JsValue::Undefined;
-    d.get(&JsString::from(key)).unwrap_or(&UNDEFINED)
-}
-
 /// Resolve spans at grapheme boundaries; the last authored style wins for
 /// each property. Includes whitespace, which participates in line breaking.
 fn spans(d: &Content, styles: &[StyleState]) -> Vec<StyleSpan> {
@@ -154,11 +149,13 @@ fn spans(d: &Content, styles: &[StyleState]) -> Vec<StyleSpan> {
     let mut spans: Vec<StyleSpan> = Vec::new();
     // Graphemes under the same styles share one resolved content: it is
     // built once per change of the covering styles, not per grapheme.
-    let mut covering: Option<Vec<bool>> = None;
+    let mut covering = Vec::with_capacity(styles.len());
+    let mut now = Vec::with_capacity(styles.len());
     for r in pm_text::compat::graphemes(&units) {
         let at = r.start as f64;
-        let now: Vec<bool> = ranges.iter().map(|(s, e)| at >= *s && at < *e).collect();
-        if covering.as_ref() == Some(&now)
+        now.clear();
+        now.extend(ranges.iter().map(|(s, e)| at >= *s && at < *e));
+        if covering == now
             && let Some(last) = spans.last_mut()
         {
             last.end = r.end;
@@ -168,7 +165,7 @@ fn spans(d: &Content, styles: &[StyleState]) -> Vec<StyleSpan> {
         for (style, _) in styles.iter().zip(&now).filter(|(_, on)| **on) {
             content.extend(style.p.clone());
         }
-        covering = Some(now);
+        std::mem::swap(&mut covering, &mut now);
         let content = text_content(&content);
         if let Some(last) = spans.last_mut()
             && last.content == content
@@ -228,32 +225,25 @@ impl<'d> Scope<'_, 'd> {
                 styles: controls.styles,
             }
         };
-        let poses = self.level2_glyphs(&d, &layout.units, &state);
-        let poses: HashMap<_, _> = poses.iter().map(|g| (g.unit.source_start, g)).collect();
-        let units: HashMap<_, _> = layout
-            .units
-            .characters
-            .iter()
-            .map(|g| (g.source_start, g))
-            .collect();
-        let mut draws = Vec::new();
         let posed = !state.animators.is_empty() || !state.styles.is_empty();
-        let has_fx_anim = state.animators.iter().any(|a| a.has_effect_channels());
-        let fx_key_for = |source: usize| -> Vec<i64> {
-            if !has_fx_anim {
-                return Vec::new();
-            }
-            let Some(u) = units.get(&source) else {
-                return Vec::new();
-            };
-            state
-                .animators
-                .iter()
-                .filter(|a| a.has_effect_channels())
-                .map(|a| (crate::text_anim::animator_weight_for_unit(a, u) * 1000.0).round() as i64)
-                .collect()
-        };
-        let mut last_fx_key: Vec<i64> = Vec::new();
+        let mut poses = HashMap::new();
+        if posed {
+            let glyphs = self.level2_glyphs(&glyph_style(&d), &layout.units, &state);
+            poses.extend(
+                glyphs
+                    .into_iter()
+                    .zip(&layout.units.characters)
+                    .map(|(pose, unit)| (unit.source_start, (pose, unit))),
+            );
+        }
+        let channels: Vec<_> = state
+            .animators
+            .iter()
+            .filter(|a| a.has_effect_channels())
+            .collect();
+        let mut fx_key = Vec::with_capacity(channels.len());
+        let mut last_fx_key = Vec::with_capacity(channels.len());
+        let mut draws = Vec::new();
         for run in &layout.runs {
             let data = shaped
                 .faces
@@ -276,10 +266,13 @@ impl<'d> Scope<'_, 'd> {
                     .get(i)
                     .copied()
                     .ok_or_else(|| JsThrow::type_error("level 2 glyph source unavailable"))?;
-                let pose = poses.get(&source);
-                let unit = units.get(&source);
-                let (matrix, opacity, blur, color) = match (pose, unit) {
-                    (Some(p), Some(u)) => {
+                fx_key.clear();
+                let (matrix, opacity, blur, color) = match poses.get(&source) {
+                    Some((p, u)) => {
+                        fx_key.extend(channels.iter().map(|a| {
+                            (crate::text_anim::animator_weight_for_unit(a, u) * 1000.0).round()
+                                as i64
+                        }));
                         let baseline = layout.lines[run.line].baseline;
                         let matrix = if p.matrix[..4] == IDENTITY[..4] {
                             // Do not subtract and re-add the baseline for a
@@ -302,40 +295,38 @@ impl<'d> Scope<'_, 'd> {
                                 .unwrap_or_else(|| color_at(&d, &state.styles, source)),
                         )
                     }
-                    _ => (IDENTITY, 1.0, 0.0, color_at(&d, &state.styles, source)),
-                };
-                let fx_key = fx_key_for(source);
-                let atom = Run {
-                    line: run.line,
-                    font: run.font.clone(),
-                    size: run.size,
-                    coords: run.coords.clone(),
-                    synthetic_bold: run.synthetic_bold,
-                    skew: run.skew,
-                    glyphs: vec![*glyph],
-                    sources: vec![source],
+                    None => (IDENTITY, 1.0, 0.0, color_at(&d, &state.styles, source)),
                 };
                 if let Some(last) = draws.last_mut()
-                    && last.run.font == atom.font
-                    && last.run.line == atom.line
-                    && last.run.size == atom.size
-                    && last.run.coords == atom.coords
-                    && last.run.skew == atom.skew
-                    && last.run.synthetic_bold == atom.synthetic_bold
+                    && last.run.font == run.font
+                    && last.run.line == run.line
+                    && last.run.size == run.size
+                    && last.run.coords == run.coords
+                    && last.run.skew == run.skew
+                    && last.run.synthetic_bold == run.synthetic_bold
                     && last.matrix == matrix
                     && last.opacity == opacity
                     && last.blur == blur
                     && last.color == color
-                    && (!has_fx_anim || last_fx_key == fx_key)
+                    && last_fx_key == fx_key
                 {
                     // One paint operation for equal poses retains the
                     // shaped run's coverage/compositing behavior at rest.
-                    last.run.glyphs.extend(atom.glyphs);
-                    last.run.sources.extend(atom.sources);
+                    last.run.glyphs.push(*glyph);
+                    last.run.sources.push(source);
                 } else {
-                    last_fx_key = fx_key;
+                    std::mem::swap(&mut last_fx_key, &mut fx_key);
                     draws.push(Draw {
-                        run: atom,
+                        run: Run {
+                            line: run.line,
+                            font: run.font.clone(),
+                            size: run.size,
+                            coords: run.coords.clone(),
+                            synthetic_bold: run.synthetic_bold,
+                            skew: run.skew,
+                            glyphs: vec![*glyph],
+                            sources: vec![source],
+                        },
                         data: data.clone(),
                         matrix,
                         opacity,
