@@ -5,11 +5,11 @@
  * asset id the app assigned. Fixture media comes from engine/fixtures;
  * generated media is synthesized deterministically by the generator.
  */
-import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fixturesDir, repoRoot } from './catalog';
 import { corpusGlb, corpusMaterialsGlb, corpusObj, corpusSvg } from './glb';
+import { sha256 } from './output';
 import { GENERATED_STILLS } from './stills';
 import { GENERATED_VIDEOS } from './videos';
 
@@ -66,7 +66,8 @@ export function resolveMedia(name: string, corpusDir: string): MediaSource {
 
 function describe(name: string, origin: MediaSource['origin'], file: string): MediaSource {
   const bytes = readFileSync(file);
-  return { name, origin, path: path.relative(repoRoot, file).startsWith('..') ? file : path.relative(repoRoot, file), bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') };
+  const relative = path.relative(repoRoot, file);
+  return { name, origin, path: relative.startsWith('..') ? file : relative, bytes: bytes.length, sha256: sha256(bytes) };
 }
 
 /** Every `media:` reference anywhere in a document. */

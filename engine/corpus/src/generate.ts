@@ -7,10 +7,10 @@
  * Output layout: <dir>/projects/<id>/document.json, <dir>/media/<file>,
  * <dir>/index.json. Generation is deterministic: two runs produce identical bytes.
  */
-import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { GENERATED_MEDIA, mediaRefs, MISSING_MEDIA } from './media';
+import { writeFile, sha256 } from './output';
 import { allProjects, textLevel2Projects, type CorpusProject } from './projects';
 import { validateDocument, type Issue } from './validate';
 
@@ -23,7 +23,6 @@ export interface GeneratedProject {
 export interface GeneratedCorpus { projects: GeneratedProject[]; media: Record<string, { bytes: number; sha256: string }> }
 
 export const stableJson = (value: unknown): string => JSON.stringify(value, null, 1) + '\n';
-const sha256 = (bytes: string | Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 
 function layerTypesOf(doc: any): string[] {
   const types = new Set<string>();
@@ -33,12 +32,13 @@ function layerTypesOf(doc: any): string[] {
   return [...types].sort();
 }
 
-export function describeProject(item: CorpusProject): GeneratedProject {
-  const document = stableJson(item.doc);
+function writeProject(outDir: string, item: CorpusProject): GeneratedProject {
+  const file = path.join('projects', item.id, 'document.json');
+  const { sha256: documentSha256 } = writeFile(outDir, file, stableJson(item.doc));
   return {
     id: item.id, group: item.group, title: item.title, covers: item.covers, samples: item.samples, alpha: !!item.alpha,
     size: item.size ?? [item.doc.w, item.doc.h],
-    media: [...mediaRefs(item.doc)].sort(), documentSha256: sha256(document),
+    media: [...mediaRefs(item.doc)].sort(), documentSha256,
     ...(item.notes ? { notes: item.notes } : {}), layerTypes: layerTypesOf(item.doc),
   };
 }
@@ -60,12 +60,7 @@ export function generateCorpus(outDir: string, projects = allProjects()): Genera
     writeFileSync(path.join(outDir, 'media', name), bytes);
     media[name] = { bytes: bytes.length, sha256: sha256(bytes) };
   }
-  const described = projects.map(item => {
-    const dir = path.join(outDir, 'projects', item.id);
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(path.join(dir, 'document.json'), stableJson(item.doc));
-    return describeProject(item);
-  });
+  const described = projects.map(item => writeProject(outDir, item));
   const corpus = { projects: described, media };
   writeFileSync(path.join(outDir, 'index.json'), stableJson(corpus));
   return corpus;

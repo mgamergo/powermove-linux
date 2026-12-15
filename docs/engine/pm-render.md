@@ -426,7 +426,7 @@ output share the matrix.
 - `bun engine/crates/pm-geom3d/tools/three-primitives.ts`: primitive hashes.
 - `engine/corpus/src/projects/render.ts`: the render corpus cases (`--only
   render/ --label render`; the still cases need `cwebp` from libwebp and
-  macOS `sips` at generation), including 3D in a precomp, a parented rig with an
+  Linux `heif-enc` or macOS `sips`), including 3D in a precomp, a parented rig with an
   orthographic rolled camera, the studio sun with a background and a faded
   layer, and a scaled 3D capture.
 
@@ -465,7 +465,7 @@ output share the matrix.
 - `engine/corpus/src/stills.ts` (new), `media.ts`, and
   `test/corpus.test.ts`: the generated stills (a dependency-free JPEG, PNG,
   and baseline TIFF encoder, a Display P3 ICC profile, and WebP, AVIF, and
-  HEIC derived with `cwebp` and `sips`).
+  HEIC derived with the [corpus encoders](corpus.md#commands)).
 
 ## Output depth and gamut mapping
 
