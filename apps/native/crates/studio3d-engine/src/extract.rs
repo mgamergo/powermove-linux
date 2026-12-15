@@ -271,7 +271,7 @@ struct Blas {
 #[derive(Default)]
 pub struct Extractor {
     cache: HashMap<(usize, usize), Blas>,
-    world_cache: Option<(Vec<u8>, Vec<[f32; 4]>)>,
+    world_cache: crate::environment::WorldCache,
     pub builds: u64,
 }
 
@@ -552,11 +552,10 @@ impl Extractor {
         nodes.extend(blases);
         // Reuse exactly the source's softbox/light encoding.
         let lights = input.scene.gpu_lights();
-        let mut sdata: Vec<_> = lights
-            .iter()
-            .flat_map(|l| [l.pos, l.u, l.v, l.radiance])
-            .collect();
-        let mut placements = Vec::new();
+        let trailer = self.world_cache.pack(&input.scene.world, &lights);
+        let mut sdata = Vec::with_capacity(4 * lights.len() + 9 * order.len() + trailer.len());
+        sdata.extend(lights.iter().flat_map(|l| [l.pos, l.u, l.v, l.radiance]));
+        let mut placements = Vec::with_capacity(order.len());
         for &i in &order {
             let (geometry, triangle_offset, transform) = placement_inputs[i as usize];
             let w = transform.0;
@@ -571,34 +570,7 @@ impl Extractor {
             rows[3][3] = roots[i as usize] as f32;
             sdata.extend(rows);
         }
-        // The physical sky bake is independent of camera and object motion.
-        // Retain its trailer until the exact world/light input changes.
-        let world = &input.scene.world;
-        let mut key = format!(
-            "{:?}{:?}{:?}{:?}{lights:?}",
-            world.sky, world.atmosphere, world.volumes, world.adaptive
-        )
-        .into_bytes();
-        if let Some(map) = &world.hdri {
-            key.extend_from_slice(
-                format!(
-                    "map:{:?}",
-                    (
-                        map.width,
-                        map.height,
-                        map.rotation,
-                        map.intensity,
-                        map.visible
-                    )
-                )
-                .as_bytes(),
-            );
-            key.extend_from_slice(bytemuck::cast_slice(&map.pixels));
-        }
-        if self.world_cache.as_ref().is_none_or(|(old, _)| *old != key) {
-            self.world_cache = Some((key, world.pack(&lights)));
-        }
-        sdata.extend_from_slice(&self.world_cache.as_ref().unwrap().1);
+        sdata.extend_from_slice(trailer);
         if boxes.is_empty() {
             lo = Vec3::ZERO;
             hi = Vec3::ZERO;
