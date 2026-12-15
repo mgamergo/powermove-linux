@@ -154,9 +154,7 @@ fn node_string(node: &Node) -> Option<&str> {
 }
 
 fn member(node: &Node, key: &str) -> Value {
-    node.get(key)
-        .map(|value| super::data::wire(&value.to_value()))
-        .unwrap_or_default()
+    node.get(key).map(super::data::wire).unwrap_or_default()
 }
 
 // The studio and extrusion presenters consume a JSON record. Give them only
@@ -2535,7 +2533,7 @@ impl Properties {
                         .snapshot
                         .root()
                         .and_then(|r| r.get("assets"))
-                        .map(|a| super::data::wire(&a.to_value()))
+                        .map(super::data::wire)
                         && let Some(assets) = assets.as_object()
                     {
                         for (id, asset) in assets {

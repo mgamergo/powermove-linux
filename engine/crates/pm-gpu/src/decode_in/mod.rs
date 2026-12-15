@@ -1,5 +1,8 @@
-//! Decoded frames into wgpu without copies (contract 3 `import_decoded`,
+//! Decoded frames into wgpu (contract 3 `import_decoded`,
 //! section 13 "Metal import"), and the section 13 normalization pass.
+//!
+//! Linux uploads packed planes directly and skips row padding on strided inputs.
+//! On macOS these imports alias the original storage.
 //!
 //! * **CoreVideo buffers** (VideoToolbox, `v216`, `y416`, `v0a8`, biplanar
 //!   formats) come in per plane through `CVMetalTextureCache`: `R8`/`RG8`
@@ -29,6 +32,8 @@ use objc2_metal::{
 #[cfg(target_os = "macos")]
 use pm_media::apple::cf::*;
 use pm_media::frame::{DecodedFrame, Layout, PixelFormat, Pixels, PlaneFormat};
+#[cfg(not(target_os = "macos"))]
+use pm_media::frame::{PlaneDesc, PoolPlane};
 use pm_protocol::color::ColorDescription;
 use pm_protocol::common::{PixelRect, Size};
 use pm_protocol::interop::DecodedFrameDesc;
@@ -103,6 +108,40 @@ fn plane_format(f: PlaneFormat) -> wgpu::TextureFormat {
         PlaneFormat::Rgba16Float => wgpu::TextureFormat::Rgba16Float,
         PlaneFormat::Rgba32Float => wgpu::TextureFormat::Rgba32Float,
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn plane_fits(desc: &PlaneDesc, plane: &PoolPlane, limit: usize) -> bool {
+    let (w, h) = (desc.width, desc.height);
+    if w == 0 || h == 0 || w > limit || h > limit {
+        return false;
+    }
+    let Some(row) = w.checked_mul(desc.format.bytes()) else {
+        return false;
+    };
+    (h == 1 || plane.stride >= row)
+        && plane
+            .stride
+            .checked_mul(h - 1)
+            .and_then(|n| n.checked_add(row))
+            .and_then(|n| n.checked_add(plane.offset))
+            .is_some_and(|end| end <= plane.slot.len())
+}
+
+// SAFETY: the decoder must have finished writing all visible texels of the
+// validated plane. Pitch padding may be uninitialized even on aligned rows.
+#[cfg(not(target_os = "macos"))]
+unsafe fn upload_bytes(plane: &PoolPlane, row: usize, height: usize) -> std::borrow::Cow<'_, [u8]> {
+    use std::borrow::Cow;
+    if plane.stride == row || height == 1 {
+        return Cow::Borrowed(unsafe { std::slice::from_raw_parts(plane.ptr(), row * height) });
+    }
+    let mut packed = Vec::with_capacity(row * height);
+    for y in 0..height {
+        let line = unsafe { std::slice::from_raw_parts(plane.ptr().add(y * plane.stride), row) };
+        packed.extend_from_slice(line);
+    }
+    Cow::Owned(packed)
 }
 
 /// A decoded frame's planes as wgpu textures over the decoder's memory.
@@ -547,7 +586,13 @@ impl DecodeImporter {
             return Err(ImportError::Unsupported("pool plane count".into()));
         }
         let mut textures = Vec::with_capacity(f.planes.len());
-        for p in &f.planes {
+        let limit = self.device.limits().max_texture_dimension_2d as usize;
+        for (p, plane) in f.planes.iter().zip(&pf.planes) {
+            if !plane_fits(p, plane, limit) {
+                return Err(ImportError::Unsupported(
+                    "invalid decoded plane extent or pitch".into(),
+                ));
+            }
             textures.push(self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("decoded plane"),
                 size: wgpu::Extent3d {
@@ -589,48 +634,25 @@ impl DecodeImporter {
             return;
         };
         let Pixels::Pool(pf) = &frame.pixels;
-        for (desc, (plane, texture)) in imp
+        for (desc, (plane, texture)) in frame
             .format
             .planes
             .iter()
             .zip(pf.planes.iter().zip(&imp.textures))
         {
-            let bpp = desc.format.bytes();
-            let row_bytes = desc.width * bpp;
-            let needed = plane.stride.saturating_mul(desc.height.saturating_sub(1)) + row_bytes;
-            if needed > plane.slot.len() - plane.offset.min(plane.slot.len()) {
-                continue;
-            }
-            let src = unsafe { std::slice::from_raw_parts(plane.ptr(), needed) };
-            let (data, bytes_per_row): (std::borrow::Cow<'_, [u8]>, u32) =
-                if plane.stride % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize == 0 {
-                    (std::borrow::Cow::Borrowed(src), plane.stride as u32)
-                } else {
-                    let mut packed = vec![0u8; row_bytes * desc.height];
-                    for y in 0..desc.height {
-                        packed[y * row_bytes..(y + 1) * row_bytes]
-                            .copy_from_slice(&src[y * plane.stride..y * plane.stride + row_bytes]);
-                    }
-                    (std::borrow::Cow::Owned(packed), row_bytes as u32)
-                };
+            let row = desc.width * desc.format.bytes();
+            // SAFETY: import validated this exact decoded frame. Its pool lease
+            // remains held and immutable until the queue has copied the bytes.
+            let data = unsafe { upload_bytes(plane, row, desc.height) };
             queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
+                texture.as_image_copy(),
                 &data,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(bytes_per_row),
+                    bytes_per_row: Some(row as u32),
                     rows_per_image: Some(desc.height as u32),
                 },
-                wgpu::Extent3d {
-                    width: desc.width as u32,
-                    height: desc.height as u32,
-                    depth_or_array_layers: 1,
-                },
+                texture.size(),
             );
         }
     }
@@ -919,5 +941,47 @@ pub fn descriptor(
             ..color
         },
         clean_aperture: None::<PixelRect>,
+    }
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+mod upload_tests {
+    use super::*;
+    use std::borrow::Cow;
+
+    #[test]
+    fn packed_and_padded_frames_copy_only_the_visible_texels() {
+        let pool = pm_media::pool::FramePool::new(4096);
+        let desc = PlaneDesc {
+            format: PlaneFormat::Rg8,
+            width: 3,
+            height: 2,
+        };
+        for stride in [6, 8, 256] {
+            let mut plane = PoolPlane {
+                slot: pool.acquire(512).unwrap(),
+                offset: 3,
+                stride,
+                decoder_ptr: 0,
+            };
+            assert!(plane_fits(&desc, &plane, 3));
+            // SAFETY: the fresh slot is exclusively held and both rows fit.
+            unsafe {
+                plane.ptr().cast_mut().write_bytes(11, 6);
+                plane.ptr().cast_mut().add(stride).write_bytes(22, 6);
+                let bytes = upload_bytes(&plane, 6, 2);
+                assert_eq!(matches!(bytes, Cow::Borrowed(_)), stride == 6);
+                assert_eq!(bytes.as_ref(), &[[11u8; 6], [22; 6]].concat());
+            }
+            plane.offset = plane.slot.len() - stride - 6;
+            assert!(plane_fits(&desc, &plane, 3));
+            plane.offset += 1;
+            assert!(!plane_fits(&desc, &plane, 3));
+            plane.offset = 0;
+            plane.stride = 5;
+            assert!(!plane_fits(&desc, &plane, 3));
+            plane.stride = usize::MAX;
+            assert!(!plane_fits(&desc, &plane, 3));
+        }
     }
 }

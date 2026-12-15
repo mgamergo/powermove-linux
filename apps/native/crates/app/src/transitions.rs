@@ -3,9 +3,11 @@
 //! clips run on into each other by the media they have past it, half the
 //! transition each when they can; an audio cut crossfades. The commands
 //! come back for one undo step; nothing here writes.
-use pm_kernel::commands::effects::{Edge, add_transition};
+use pm_kernel::commands::effects::{Edge, EffectCommand, add_transition};
 use pm_kernel::{Command, ContentCommand, Published, TimingCommand, state::StateSnapshot};
-use pm_model::Value;
+use pm_model::{Node, Value};
+use pm_panel_timeline::{RevealState, TimelineIndex, tracks};
+use std::{cell::OnceCell, sync::Arc};
 
 /// The least transition the kernel takes.
 const LEAST: f64 = 0.02;
@@ -31,41 +33,35 @@ struct Side {
     head: f64,
 }
 
-fn number(v: &Value, key: &str) -> Option<f64> {
-    v.get(key).and_then(Value::as_f64).filter(|n| n.is_finite())
+fn number(v: &Node, key: &str) -> Option<f64> {
+    v.get(key).and_then(Node::as_f64).filter(|n| n.is_finite())
 }
 
-fn side(published: &Published, id: &str) -> Option<Side> {
-    let root = published.snapshot.root()?;
-    let loc = pm_kernel::model::find_layer(root, id)?;
-    let layer = pm_kernel::model::layer_at(root, &loc)?.to_value();
-    let kind = layer.get("type").and_then(Value::as_str).unwrap_or("");
-    let from = number(&layer, "from")?;
-    let dur = number(&layer, "dur")?;
-    let d = layer.get("d").cloned().unwrap_or(Value::Null);
+fn side(index: &TimelineIndex, id: &str) -> Option<Side> {
+    let root = index.root()?;
+    let stack = index.layer_ordinal(id)?;
+    let layer = index.source_layer(id)?;
+    let kind = layer.get("type").and_then(Node::as_str).unwrap_or("");
+    let from = number(layer, "from")?;
+    let dur = number(layer, "dur")?;
+    let d = layer.get("d");
+    let detail = |key| d.and_then(|d| number(d, key));
     let timed = matches!(kind, "video" | "audio");
     let (tail, head) = if !timed {
         (f64::INFINITY, f64::INFINITY)
-    } else if number(&d, "timeRemap").is_some_and(|r| r != 0.) {
+    } else if detail("timeRemap").is_some_and(|r| r != 0.) {
         // A remapped clip's frames come from its keys: no handles.
         (0., 0.)
     } else {
-        let rate = number(&d, "speed").filter(|r| *r > 0.).unwrap_or(1.);
-        let trim = number(&d, "trim").unwrap_or(0.).max(0.);
+        let rate = detail("speed").filter(|r| *r > 0.).unwrap_or(1.);
+        let trim = detail("trim").unwrap_or(0.).max(0.);
         let length = d
-            .get("asset")
-            .and_then(Value::as_str)
-            .and_then(|a| root.get("assets")?.get(a)?.get("dur"))
-            .map(|n| n.to_value())
-            .and_then(|v| v.as_f64())
-            .filter(|n| n.is_finite());
+            .and_then(|d| d.get("asset"))
+            .and_then(Node::as_str)
+            .and_then(|id| number(root.get("assets")?.get(id)?, "dur"));
         let tail = length.map_or(0., |l| ((l - trim - dur * rate) / rate).max(0.));
         (tail, trim / rate)
     };
-    let stack = pm_panel_timeline::TimelineIndex::from_snapshot(&published.snapshot)
-        .layers
-        .iter()
-        .position(|l| l.id == id)?;
     Some(Side {
         id: id.to_owned(),
         from,
@@ -92,98 +88,197 @@ pub(crate) fn handles(want: f64, tail: f64, head: f64, spans: (f64, f64), fps: f
     (frames(out), frames(into))
 }
 
-/// The transition `id` of `want` seconds across the cut where `outgoing`
-/// ends and `incoming` starts. The upper clip carries it (it reveals from
-/// what is under it); audio fades both.
-pub(crate) fn across_cut(
-    state: &StateSnapshot,
-    published: &Published,
-    outgoing: &str,
-    incoming: &str,
-    id: &str,
-    want: f64,
+/// One drop or menu action. Every selected clip sees the same layer order
+/// and track layout, even when earlier clips will move in the transaction.
+pub(crate) struct Planner<'a> {
+    pub index: Arc<TimelineIndex>,
+    state: &'a StateSnapshot,
     time: f64,
-    wrap: impl Fn(TimingCommand) -> TimingCommand,
-) -> Result<Placed, String> {
-    let (Some(a), Some(b)) = (side(published, outgoing), side(published, incoming)) else {
-        return Err("The clips at the cut are gone".into());
-    };
-    let fps = pm_panel_timeline::TimelineIndex::from_snapshot(&published.snapshot).fps;
-    let fps = if fps > 0. { fps } else { 30. };
-    let (out, into) = handles(want, a.tail, b.head, (a.dur, b.dur), fps);
-    let total = out + into;
-    if total < LEAST - 1e-9 {
-        return Err(
-            "Neither clip has media past the cut. Trim one back to make room for a transition."
-                .into(),
-        );
+    reveal: Option<RevealState>,
+    layout: OnceCell<tracks::Layout>,
+    lanes: OnceCell<Vec<(String, u32)>>,
+}
+
+impl<'a> Planner<'a> {
+    pub fn new(published: &Published, state: &'a StateSnapshot, time: f64) -> Self {
+        Self {
+            index: TimelineIndex::for_snapshot(&published.snapshot),
+            state,
+            time,
+            reveal: crate::layer_placement::track_reveal(published),
+            layout: OnceCell::new(),
+            lanes: OnceCell::new(),
+        }
     }
-    let mut commands = vec![];
-    if out > 0. {
-        commands.push(
-            wrap(TimingCommand::TrimOut {
-                layer_ids: vec![a.id.clone()],
-                time: a.from + a.dur + out,
-            })
-            .into(),
-        );
+
+    fn layout(&self) -> Option<&tracks::Layout> {
+        let reveal = self.reveal.as_ref()?;
+        Some(
+            self.layout
+                .get_or_init(|| tracks::layout(&self.index, reveal)),
+        )
     }
-    if into > 0. {
-        commands.push(
-            wrap(TimingCommand::TrimIn {
-                layer_ids: vec![b.id.clone()],
-                time: b.from - into,
-            })
-            .into(),
-        );
+
+    #[cfg(any(target_os = "macos", test))]
+    pub fn previous(&self, clip: &str) -> Option<String> {
+        neighbour(&self.index, self.layout()?, clip, Edge::In)
     }
-    if a.audio && b.audio {
-        for (layer, field) in [(&a.id, "fadeOut"), (&b.id, "fadeIn")] {
-            let mut patch = pm_model::Map::new();
-            patch.insert(field, Value::Number(total));
+
+    fn trim(&self, command: TimingCommand) -> TimingCommand {
+        let Some(layout) = self.layout() else {
+            return command;
+        };
+        let lanes = self
+            .lanes
+            .get_or_init(|| layout.relative_lanes(&self.index));
+        TimingCommand::InTracks {
+            lanes: lanes.clone(),
+            command: Box::new(command),
+        }
+    }
+
+    pub fn place(
+        &self,
+        layer: &str,
+        edge: Edge,
+        across: Option<&str>,
+        id: &str,
+    ) -> Result<Placed, String> {
+        let audio = |id: &str| Some(self.index.source_layer(id)?.get("type")?.as_str()? == "audio");
+        if let Some(other) = across {
+            let (left, right) = match edge {
+                Edge::In => (other, layer),
+                Edge::Out => (layer, other),
+            };
+            if audio(left) != Some(false) || audio(right) != Some(false) {
+                return self.across_cut(left, right, id, 0.5);
+            }
+            let EffectCommand::SetTransition { transition, .. } =
+                add_transition(self.state, layer, edge, id, None).map_err(|e| e.to_string())?
+            else {
+                unreachable!("add_transition returns a single-edge transition");
+            };
+            return Ok(Placed {
+                commands: vec![
+                    EffectCommand::SetPairedTransition {
+                        left: left.to_owned(),
+                        right: right.to_owned(),
+                        transition,
+                        offset: None,
+                    }
+                    .into(),
+                ],
+                notice: None,
+            });
+        }
+        let command = if audio(layer) == Some(true) {
+            fade(layer, edge, 0.5, self.time)
+        } else {
+            add_transition(self.state, layer, edge, id, None)
+                .map_err(|e| e.to_string())?
+                .into()
+        };
+        Ok(Placed {
+            commands: vec![command],
+            notice: None,
+        })
+    }
+
+    /// Trim into the available handles. The upper clip carries the transition
+    /// unless both sides are audio, in which case they crossfade.
+    fn across_cut(
+        &self,
+        outgoing: &str,
+        incoming: &str,
+        id: &str,
+        want: f64,
+    ) -> Result<Placed, String> {
+        let missing = || "The clips at the cut are gone".to_owned();
+        let a = side(&self.index, outgoing).ok_or_else(missing)?;
+        let b = side(&self.index, incoming).ok_or_else(missing)?;
+        let fps = self.index.fps;
+        let (out, into) = handles(want, a.tail, b.head, (a.dur, b.dur), fps);
+        let total = out + into;
+        if total < LEAST - 1e-9 {
+            return Err(
+                "Neither clip has media past the cut. Trim one back to make room for a transition."
+                    .into(),
+            );
+        }
+        let mut commands = vec![];
+        if out > 0. {
             commands.push(
-                ContentCommand::Set {
-                    layer_id: layer.clone(),
-                    patch,
-                    time,
-                }
+                self.trim(TimingCommand::TrimOut {
+                    layer_ids: vec![a.id.clone()],
+                    time: a.from + a.dur + out,
+                })
                 .into(),
             );
         }
-    } else {
-        let (upper, edge) = if b.stack < a.stack {
-            (&b.id, Edge::In)
-        } else {
-            (&a.id, Edge::Out)
-        };
-        commands.push(
-            add_transition(state, upper, edge, id, Some(total))
-                .map_err(|e| e.to_string())?
+        if into > 0. {
+            commands.push(
+                self.trim(TimingCommand::TrimIn {
+                    layer_ids: vec![b.id.clone()],
+                    time: b.from - into,
+                })
                 .into(),
-        );
+            );
+        }
+        if a.audio && b.audio {
+            commands.push(fade(&a.id, Edge::Out, total, self.time));
+            commands.push(fade(&b.id, Edge::In, total, self.time));
+        } else {
+            let (upper, edge) = if b.stack < a.stack {
+                (&b.id, Edge::In)
+            } else {
+                (&a.id, Edge::Out)
+            };
+            commands.push(
+                add_transition(self.state, upper, edge, id, Some(total))
+                    .map_err(|e| e.to_string())?
+                    .into(),
+            );
+        }
+        let seconds = |s: f64| format!("{:.2} s", s);
+        let notice = (total < want - 1e-6).then(|| {
+            let short = match (a.tail < want / 2., b.head < want / 2.) {
+                (true, true) => "Both clips have little media past the cut",
+                (true, false) => "The outgoing clip has little media past its end",
+                _ => "The incoming clip has little media before its start",
+            };
+            format!("{short}: the transition is {}", seconds(total))
+        });
+        Ok(Placed { commands, notice })
     }
-    let seconds = |s: f64| format!("{:.2} s", s);
-    let notice = (total < want - 1e-6).then(|| {
-        let short = match (a.tail < want / 2., b.head < want / 2.) {
-            (true, true) => "Both clips have little media past the cut",
-            (true, false) => "The outgoing clip has little media past its end",
-            _ => "The incoming clip has little media before its start",
-        };
-        format!("{short}: the transition is {}", seconds(total))
-    });
-    Ok(Placed { commands, notice })
+}
+
+fn fade(layer: &str, edge: Edge, duration: f64, time: f64) -> Command {
+    let mut patch = pm_model::Map::new();
+    patch.insert(
+        if edge == Edge::In {
+            "fadeIn"
+        } else {
+            "fadeOut"
+        },
+        Value::Number(duration),
+    );
+    ContentCommand::Set {
+        layer_id: layer.to_owned(),
+        patch,
+        time,
+    }
+    .into()
 }
 
 /// The clip on `layer`'s track whose end meets its start (`Edge::In`) or
 /// whose start meets its end (`Edge::Out`), as the Tracks timeline shows
 /// them: the other side of a cut.
 pub(crate) fn neighbour(
-    index: &pm_panel_timeline::TimelineIndex,
-    reveal: &pm_panel_timeline::RevealState,
+    index: &TimelineIndex,
+    layout: &tracks::Layout,
     layer: &str,
     edge: Edge,
 ) -> Option<String> {
-    let layout = pm_panel_timeline::tracks::layout(index, reveal);
     let at = layout.item(layer)?;
     let half = 0.5 / index.fps.max(1.);
     layout
@@ -249,15 +344,33 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let published = kernel.published("p").unwrap();
-            let placed = across_cut(
-                &kernel.state(),
-                &published,
+            if kind == "audio" {
+                let mut tracks = (*published).clone();
+                tracks.ui_state.timeline = pm_model::json::parse(r#"{"mode":"tracks"}"#).unwrap();
+                let state = kernel.state();
+                let planner = Planner::new(&tracks, &state, 0.);
+                let previous = planner.previous("b");
+                assert_eq!(previous.as_deref(), Some("a"));
+                let plan = planner
+                    .place("b", Edge::In, previous.as_deref(), "crossfade")
+                    .unwrap();
+                let [
+                    Command::Timing(TimingCommand::InTracks { lanes: out, .. }),
+                    Command::Timing(TimingCommand::InTracks { lanes: into, .. }),
+                    Command::Content(_),
+                    Command::Content(_),
+                ] = &plan.commands[..]
+                else {
+                    panic!("expected two track trims followed by two fades");
+                };
+                assert_eq!(out, into);
+                assert_eq!(out.len(), 2);
+            }
+            let placed = Planner::new(&published, &kernel.state(), 0.).across_cut(
                 "a",
                 "b",
                 "crossfade",
                 0.5,
-                0.,
-                |c| c,
             );
             let placed = match placed {
                 Ok(placed) => placed,
@@ -291,7 +404,7 @@ mod tests {
         };
         let n = |v: &Value, path: &[&str]| {
             path.iter()
-                .fold(Some(v), |v, k| v?.get(*k))
+                .try_fold(v, |v, k| v.get(k))
                 .and_then(Value::as_f64)
                 .unwrap_or(f64::NAN)
         };

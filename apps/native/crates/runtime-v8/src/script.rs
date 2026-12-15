@@ -1174,10 +1174,10 @@ fn workers(
     queue
 }
 
-fn ensure_warm_isolate<'a>(
-    warm: &'a mut Option<WarmIsolate>,
+fn ensure_warm_isolate(
+    warm: &mut Option<WarmIsolate>,
     heap_bytes: usize,
-) -> std::result::Result<&'a mut WarmIsolate, ScriptFailure> {
+) -> std::result::Result<&mut WarmIsolate, ScriptFailure> {
     if warm.as_ref().is_some_and(|w| w.heap_bytes != heap_bytes) {
         *warm = None;
     }

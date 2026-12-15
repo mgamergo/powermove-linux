@@ -633,7 +633,7 @@ fn slip(cx: &mut Cx<'_>, layer_id: &str, source_in: f64) -> Result<(), CommandEr
         .and_then(Value::as_str);
     let source_duration = asset
         .and_then(|a| cx.root().get("assets")?.get(a)?.get("dur"))
-        .and_then(crate::model::number_of);
+        .and_then(Node::as_f64);
     if !source_duration.is_some_and(|sd| sd.is_finite() && source_in + dur * rate <= sd + 1e-6) {
         return Err(CommandError::Invalid(
             "Slip exceeds available source handles.".into(),
@@ -1226,7 +1226,7 @@ fn media_limit(cx: &Cx<'_>, layer: &Value) -> Option<f64> {
         .get("assets")
         .and_then(|a| a.get(asset))
         .and_then(|a| a.get("dur"))
-        .and_then(crate::model::number_of)
+        .and_then(Node::as_f64)
         .filter(|n| n.is_finite() && *n > 0.0)?;
     Some(((length - trim_of(layer)) / rate).max(0.0))
 }

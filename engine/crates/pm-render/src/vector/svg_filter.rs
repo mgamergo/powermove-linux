@@ -806,10 +806,13 @@ impl Filters {
         pool: &mut ScratchPool,
     ) -> Image {
         let ub = uniform(device, &fe.0);
-        let tb = pass
-            .table
-            .filter(|t| !t.is_empty())
-            .map(|t| gaussian::storage(device, "pm svg filter table", gaussian::f32_bytes(t)));
+        let tb = pass.table.filter(|t| !t.is_empty()).map(|t| {
+            gaussian::storage(
+                device,
+                "pm svg filter table",
+                crate::pipelines::f32_bytes(t),
+            )
+        });
         let views = pass.inputs.map(|i| {
             i.and_then(|i| i.texture.as_ref())
                 .unwrap_or(&self.blank)
@@ -1272,7 +1275,7 @@ impl Filters {
                 let weights = gaussian::storage(
                     device,
                     "pm svg filter gaussian",
-                    gaussian::f32_bytes(&Params::weights(&kx, &ky)),
+                    crate::pipelines::f32_bytes(&Params::weights(&kx, &ky)),
                 );
                 let sizes = gaussian::sizes(&p, 16);
                 let limits = device.limits();

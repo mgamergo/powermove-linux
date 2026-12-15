@@ -20,6 +20,7 @@ pub mod effect;
 pub mod effect_lab;
 pub mod export_jobs;
 pub mod extensions;
+pub mod fonts;
 pub mod inspection;
 pub mod integrity;
 pub mod join_card;
@@ -111,11 +112,14 @@ impl From<std::io::Error> for Error {
     }
 }
 pub fn success(value: Value) -> Value {
-    success_model(&model(&value))
+    success_text(pm_model::json::canonical_from_serde(&value).expect("valid JSON"))
 }
 /// MCP text contains JSON, whose escapes preserve every JavaScript UTF-16 unit.
 pub fn success_model(value: &pm_model::Value) -> Value {
-    json!({"content":[{"type":"text","text":pm_model::json::to_canonical_string(value)}],"isError":false})
+    success_text(pm_model::json::to_canonical_string(value))
+}
+fn success_text(text: String) -> Value {
+    json!({"content":[{"type":"text","text":text}],"isError":false})
 }
 pub fn failure(error: Error) -> Value {
     // The frozen stdio host sends Error.message verbatim. Structured diagnostics
@@ -138,37 +142,41 @@ pub(crate) fn assets_in_order(project: &Value) -> Vec<&Value> {
 }
 
 pub(crate) fn model(value: &Value) -> pm_model::Value {
-    pm_model::json::parse(&value.to_string()).expect("valid JSON")
+    pm_model::json::from_serde(value).expect("valid JSON")
 }
 /// A lone UTF-16 surrogate (valid in a saved project, as in JavaScript) has no
 /// serde form; such a string reads as U+FFFD instead of stopping the worker.
-pub(crate) fn json_value(value: &pm_model::Value) -> Value {
-    match value {
-        pm_model::Value::Null => Value::Null,
-        pm_model::Value::Bool(b) => Value::Bool(*b),
-        pm_model::Value::Number(n) if n.is_finite() => {
-            if n.fract() == 0.0 && *n >= (i64::MIN as f64) && *n <= (i64::MAX as f64) {
-                Value::from(*n as i64)
-            } else {
-                serde_json::Number::from_f64(*n).map_or(Value::Null, Value::Number)
-            }
+pub fn json_value<T: pm_model::json::write::JsonTree>(value: &T) -> Value {
+    use pm_model::json::write::View;
+    match value.view() {
+        View::Null => Value::Null,
+        View::Bool(b) => Value::Bool(b),
+        // A cast to i64 can saturate or disagree with the canonical decimal.
+        View::Number(n) if n.fract() == 0.0 => {
+            pm_model::json::to_serde(value).unwrap_or(Value::Null)
         }
-        pm_model::Value::String(s) => match s.as_str() {
-            Some(text) => Value::String(text.to_owned()),
-            None => Value::String(s.to_string_lossy()),
-        },
-        pm_model::Value::Array(items) => Value::Array(items.iter().map(json_value).collect()),
-        pm_model::Value::Object(map) => Value::Object(
+        View::Number(n) => Value::from(n),
+        View::String(s) => Value::String(s.to_string_lossy()),
+        View::Array(items) => Value::Array(items.iter().map(json_value).collect()),
+        View::Object(map) => Value::Object(
             map.iter()
                 .map(|(key, value)| (key.to_string_lossy(), json_value(value)))
                 .collect(),
         ),
-        _ => Value::Null,
     }
 }
 
 #[cfg(test)]
-mod lone_surrogate_tests {
+mod json_value_tests {
+    #[test]
+    fn integer_values_follow_the_canonical_decimal_across_the_signed_boundary() {
+        let value = pm_model::json::parse("[9223372036854776000,-9223372036854776000]").unwrap();
+        assert_eq!(
+            super::json_value(&value),
+            pm_model::json::to_serde(&value).unwrap()
+        );
+    }
+
     #[test]
     fn a_lone_surrogate_reads_as_a_replacement_instead_of_stopping_the_worker() {
         let model = pm_model::json::parse(r#"{"name":"a\ud800b","n":2,"x":0.5}"#).unwrap();

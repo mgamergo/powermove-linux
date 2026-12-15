@@ -1,4 +1,4 @@
-import{tag,evaluate}from './main-oracle.mjs';import fs from'node:fs';
+import { tag, evaluate } from './oracle.mjs';import fs from'node:fs';
 const input=JSON.parse(fs.readFileSync(0,'utf8'));const source=tag('apps/desktop/src/main/agent-tools/bridge.ts');
 const method=source.slice(source.indexOf('  private async exportVideo('),source.indexOf('  async callRenderer('));
 const {exportVideo}=evaluate(method.replace('  private async exportVideo(','async function exportVideo('),['exportVideo'],{

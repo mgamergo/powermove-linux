@@ -47,7 +47,7 @@ pub fn work_area(p: &pm_kernel::Published) -> Option<[f64; 2]> {
     let root = p.snapshot.root()?;
     let comp = pm_kernel::model::comp_node(root, Some(&p.snapshot.render_comp()))?;
     let work = comp.get("work")?;
-    let number = |i| work.at(i).and_then(|n| n.to_value().as_f64());
+    let number = |i| work.at(i).and_then(pm_model::Node::as_f64);
     Some([number(0)?, number(1)?])
 }
 #[cfg(any(test, target_os = "macos", target_os = "linux"))]

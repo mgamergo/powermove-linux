@@ -10,6 +10,8 @@ build = "../build.rs"
 macos-sandbox = ["v8/v8_enable_sandbox"]
 
 [dependencies]
+pm-perf = { path = "../../../../../engine/crates/pm-perf" }
+pm-memory = { path = "../../../../../engine/crates/pm-memory" }
 v8 = "=152.2.0"
 serde_json = "=1.0.150"
 sha2 = "=0.10.9"
@@ -39,3 +41,6 @@ path = "../src/bin/pm-store-helper.rs"
 [[test]]
 name = "store_helper"
 path = "../tests/store_helper.rs"
+
+[build-dependencies]
+sha2 = "=0.10.9"

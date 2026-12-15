@@ -150,7 +150,10 @@ impl Execution {
 }
 /// A thread's CPU time (user and system), readable from another thread.
 #[derive(Clone, Copy)]
-struct ThreadClock(#[cfg(target_os = "macos")] libc::mach_port_t);
+struct ThreadClock(
+    #[cfg(target_os = "macos")] libc::mach_port_t,
+    #[cfg(target_os = "linux")] libc::clockid_t,
+);
 impl ThreadClock {
     /// The calling thread's clock.
     fn current() -> Option<Self> {
@@ -160,7 +163,15 @@ impl ThreadClock {
             let port = unsafe { libc::pthread_mach_thread_np(libc::pthread_self()) };
             (port != 0).then_some(Self(port))
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            // CLOCK_THREAD_CPUTIME_ID on the watchdog would measure the watchdog.
+            // SAFETY: the owner is the current thread and id is writable.
+            let mut id = 0;
+            let status = unsafe { libc::pthread_getcpuclockid(libc::pthread_self(), &mut id) };
+            (status == 0).then_some(Self(id))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         None
     }
     fn cpu(&self) -> Option<Duration> {
@@ -186,7 +197,17 @@ impl ThreadClock {
             };
             (status == libc::KERN_SUCCESS).then(|| time(info.user_time) + time(info.system_time))
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            let mut time = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: the kernel writes one timespec or returns an error.
+            let status = unsafe { libc::clock_gettime(self.0, &mut time) };
+            (status == 0).then(|| Duration::new(time.tv_sec as u64, time.tv_nsec as u32))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         None
     }
 }

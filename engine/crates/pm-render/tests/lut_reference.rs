@@ -8,7 +8,6 @@
 //! for the lookup and the table's own values are kept as written, above 1 or
 //! below 0 included (Resolve and FFmpeg do the same; neither extrapolates).
 //! A table whose rows are the grid itself returns the pixel's own bits.
-mod support;
 
 use pm_protocol::{
     color::Precision,

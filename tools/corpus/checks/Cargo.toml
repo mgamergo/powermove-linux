@@ -1,13 +1,10 @@
 [package]
 name = "pm-corpus-checks"
-version = "0.1.0"
-edition = "2024"
-license = "AGPL-3.0-or-later"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 publish = false
-
-[workspace]
-resolver = "3"
-members = ["."]
+workspace = "../../../apps/native"
 
 [dependencies]
 pm-kernel = { path = "../../../apps/native/crates/kernel" }
@@ -16,7 +13,3 @@ pm-glsl = { path = "../../../engine/crates/pm-glsl" }
 serde_json = "1"
 blake3 = "1"
 tempfile = "3"
-
-[profile.dev]
-debug = 0
-incremental = false

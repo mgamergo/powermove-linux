@@ -1,5 +1,4 @@
-#[path = "support/doc.rs"]
-mod doc;
+use support::doc;
 
 use pm_eval::{Comp, Evaluator, Scope};
 use pm_model::patch::{Patch, PathPart};

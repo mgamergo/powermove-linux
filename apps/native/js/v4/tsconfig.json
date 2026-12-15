@@ -4,6 +4,8 @@
     "module": "ESNext",
     "moduleResolution": "Bundler",
     "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
     "skipLibCheck": true,
     "noEmit": true,
     "jsx": "react-jsx",
@@ -15,5 +17,5 @@
       "powermove-v4/jsx-runtime": ["./src/jsx-runtime.ts"]
     }
   },
-  "include": ["src", "test", "eval", "bench.ts"]
+  "include": ["src", "app", "panels", "scripts", "test", "eval", "bench.ts"]
 }

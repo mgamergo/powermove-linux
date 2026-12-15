@@ -5,15 +5,12 @@
 //! are covered by the pixel corpus, so video reaches effects, blending and
 //! masking exactly as any other layer does.
 
-#[path = "support/doc.rs"]
-mod doc;
-
-use doc::ch;
 use pm_protocol::color::Precision;
 use pm_protocol::common::{Size, Ticks};
 use pm_render::{MapResolver, OutputKind, RenderRequest, Renderer};
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use support::doc::{self, ch};
 
 const W: u32 = 256;
 const H: u32 = 144;

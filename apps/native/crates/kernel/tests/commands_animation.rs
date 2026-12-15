@@ -948,6 +948,93 @@ fn simplify_drops_only_constant_interior_keys() {
 }
 
 #[test]
+fn simplification_resolves_properties_once_but_layers_in_every_composition() {
+    use pm_kernel::commands::keyframes::SimplifyScope;
+    let layer = r#"{"id":"a","type":"shape","from":0,"dur":4,
+        "p":{"opacity":{"v":5,"kf":[{"t":0,"v":5},{"t":1,"v":5},{"t":2,"v":5}]}}}"#;
+    let input = parse(&format!(
+        r#"{{"id":"P","compId":"open","comps":{{
+          "other":{{"fps":30,"dur":4,"layers":[{layer}]}},
+          "open":{{"fps":24,"dur":4,"layers":[{layer}]}}
+        }}}}"#
+    ))
+    .unwrap();
+    let mut store = DocumentStore::new_untitled(input);
+    let counts = |s: &DocumentStore| {
+        let root = s.root().unwrap().to_value();
+        ["open", "other"].map(|id| {
+            at(&root, &["comps", id, "layers", "0", "p", "opacity", "kf"])
+                .as_array()
+                .unwrap()
+                .len()
+        })
+    };
+    let simplify = |scope| kc(KeyframeCommand::Simplify { scope });
+    run(
+        &mut store,
+        simplify(SimplifyScope::Properties(vec![(
+            "a".into(),
+            "opacity".into(),
+        )])),
+    );
+    assert_eq!(counts(&store), [2, 3]);
+    store.undo().unwrap();
+    assert_eq!(counts(&store), [3, 3]);
+    run(
+        &mut store,
+        simplify(SimplifyScope::Layers(vec!["a".into()])),
+    );
+    assert_eq!(counts(&store), [2, 2]);
+}
+
+#[test]
+fn key_drags_use_open_composition_order_even_when_ids_repeat() {
+    let input = parse(
+        r#"{"id":"P","compId":"open","comps":{
+        "other":{"fps":30,"dur":4,"layers":[{"id":"a","type":"shape","from":0,"dur":4,
+          "p":{"opacity":{"v":2,"kf":[{"t":0.5,"v":2,"i":"same"}]}}}]},
+        "open":{"fps":24,"dur":4,"layers":[{"id":"b","type":"shape","from":0,"dur":4,
+          "p":{"opacity":{"v":8,"kf":[{"t":1,"v":8,"i":"same"}]}}}]}
+    }}"#,
+    )
+    .unwrap();
+    let mut project = DocumentStore::new_untitled(input);
+    let original = project.snapshot().document.canonical_hash().unwrap();
+    let selected = vec!["unknown".to_owned(), "same".to_owned()];
+    run(
+        &mut project,
+        kc(KeyframeCommand::Move {
+            key_ids: selected.clone(),
+            delta: 0.06,
+        }),
+    );
+    for (id, initial) in [("a", 0.5), ("b", 1.)] {
+        let moved = keys(&project, id, "opacity");
+        assert_eq!(num(&moved[0], &["t"]), initial + 1. / 24.);
+    }
+    project.undo().unwrap();
+    run(
+        &mut project,
+        kc(KeyframeCommand::GraphMove {
+            key_ids: selected,
+            delta: 0.06,
+            value_delta: 3.,
+        }),
+    );
+    // The graph editor applies the first captured move for each id.
+    for id in ["a", "b"] {
+        let moved = keys(&project, id, "opacity");
+        assert_eq!(num(&moved[0], &["t"]), 1. + 1. / 24.);
+        assert_eq!(num(&moved[0], &["v"]), 11.);
+    }
+    project.undo().unwrap();
+    assert_eq!(
+        project.snapshot().document.canonical_hash().unwrap(),
+        original
+    );
+}
+
+#[test]
 fn graph_moves_stop_a_frame_before_keys_they_do_not_own() {
     let mut s = store();
     // k1 (0 s) towards k2 (1 s): stops at 29/30 s, never replacing it.

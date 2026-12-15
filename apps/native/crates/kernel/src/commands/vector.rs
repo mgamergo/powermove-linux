@@ -1270,11 +1270,9 @@ fn stagger(
         return Err(invalid("Choose a group to stagger its children."));
     }
     let comp = loc.comp_id.as_deref();
-    let mut children: Vec<_> = cx
-        .layer_stack(comp)
-        .into_iter()
-        .filter(|layer| values::text(layer, "group") == Some(group_id))
-        .filter_map(|layer| values::text(&layer, "id").map(str::to_owned))
+    let mut children: Vec<_> = crate::model::layers_of(cx.comp_node(comp)?)
+        .filter(|layer| layer.get("group").and_then(pm_model::Node::as_str) == Some(group_id))
+        .filter_map(|layer| layer.get("id")?.as_str().map(str::to_owned))
         .collect();
     match order {
         StaggerOrder::Layer => {}

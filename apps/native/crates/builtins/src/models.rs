@@ -904,8 +904,8 @@ impl Backend {
         {
             let name = |node: Option<&pm_model::Node>| {
                 node.and_then(|n| n.get("name"))
-                    .map(|n| n.to_value())
-                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .and_then(pm_model::Node::as_str)
+                    .map(str::to_owned)
                     .filter(|s| !s.is_empty())
             };
             for item in snapshot["rows"]["items"]
@@ -1440,7 +1440,7 @@ impl Backend {
                         "enabled": Self::node_bool(fx.get("on"), true),
                         // Its settings as stored: each parameter's value
                         // (`v`) and keyframes (`kf`).
-                        "params": fx.get("p").map(|p| crate::data::wire(&p.to_value())),
+                        "params": fx.get("p").map(crate::data::wire),
                     })
                 })
                 .collect(),
@@ -1487,7 +1487,7 @@ impl Backend {
                 .and_then(|t| Self::node_num(Some(t)).or_else(|| Self::node_num(t.get("v")))),
             "speed": Self::node_num(d.and_then(|d| d.get("speed"))),
             "track": Self::node_num(layer.get("track")),
-            "ext": layer.get("ext").map(|n| crate::data::wire(&n.to_value())),
+            "ext": layer.get("ext").map(crate::data::wire),
         })
     }
 
@@ -1612,7 +1612,7 @@ impl Backend {
                     "fps": Self::node_num(asset.get("fps")),
                     "duration": Self::node_num(asset.get("dur")).or_else(|| Self::node_num(asset.get("duration"))),
                     "folderId": Self::node_str(asset.get("folder")),
-                    "ext": asset.get("ext").map(|n| crate::data::wire(&n.to_value())),
+                    "ext": asset.get("ext").map(crate::data::wire),
                 })
             })
             .collect()
@@ -1964,7 +1964,7 @@ impl Backend {
         };
         let comp_fps = pm_kernel::model::comp_node(root, p.snapshot.open_comp().as_deref())
             .and_then(|c| c.get("fps"))
-            .and_then(|n| n.to_value().as_f64())
+            .and_then(pm_model::Node::as_f64)
             .unwrap_or(30.);
         let mut defaults = self.export_defaults(root, comp_fps);
         if defaults["fps"]
@@ -1975,7 +1975,7 @@ impl Backend {
         }
         defaults["fps"] = json!(fps);
         defaults[pm_kernel::commands::comps::EXPORT_RATE_CHOSEN] = json!(true);
-        let Ok(defaults) = pm_model::json::parse(&defaults.to_string()) else {
+        let Ok(defaults) = pm_model::json::from_serde(&defaults) else {
             return;
         };
         let request = Request::new(
@@ -2114,7 +2114,7 @@ impl Backend {
             // work area to use; say so in the sheet.
             let work = comp
                 .get("work")
-                .and_then(|w| crate::settings::work_span(&wire(&w.to_value())));
+                .and_then(|w| crate::settings::work_span(&wire(w)));
             if options["range"] == "work" && work.is_none() {
                 options["range"] = json!("all");
             }
@@ -2142,7 +2142,7 @@ impl Backend {
             // unchecked encoder says so until the sheet opens and checks.
             let work_area = comp
                 .get("work")
-                .and_then(|w| crate::settings::work_span(&wire(&w.to_value())));
+                .and_then(|w| crate::settings::work_span(&wire(w)));
             let last = &self.native.export["project"];
             let same = last["id"].as_str() == Some(p.project.as_str());
             let kept = |key: &str, default: Value| {
@@ -2176,7 +2176,7 @@ impl Backend {
         // work area starts as its whole length.
         let work_area = comp
             .get("work")
-            .and_then(|w| crate::settings::work_span(&wire(&w.to_value())));
+            .and_then(|w| crate::settings::work_span(&wire(w)));
         self.native.export["project"] = json!({"id":p.project,"name":name,"width":width,"height":height,"hasAudio":plan.has_audio,"captionLayers":plan.captions,"hasWorkArea":comp.get("work").is_some(),"workArea":work_area.map(|(a, b)| [a, b]),"duration":n("dur", 0.),"hdr":pm_kernel::model::project_output(root).hdr(),"summary":plan.summary,"note":plan.note});
         // A composition with 3D layers offers a per-export 3D quality; the sheet
         // names the composition's own preset as the default choice.
@@ -2192,7 +2192,7 @@ impl Backend {
             .as_ref()
             .is_none_or(|(key, _)| *key != comp_key)
         {
-            self.native.export_comp = Some((comp_key, std::sync::Arc::new(wire(&comp.to_value()))));
+            self.native.export_comp = Some((comp_key, std::sync::Arc::new(wire(comp))));
         }
         let comp_value = self.native.export_comp.as_ref().unwrap().1.clone();
         if let Some((_, label)) = pm_panel_studio3d::properties::export_quality(&comp_value, None) {
@@ -2446,20 +2446,18 @@ impl Backend {
         // combined position sibling keys so multi-keyframe & multi-layer easing
         // updates every selected track cleanly without failing on a locked layer
         // when unlocked keyframes are also selected.
-        let index = pm_panel_timeline::TimelineIndex::from_snapshot(&p.snapshot);
         let mut model = pm_panel_timeline::TimelineModel::default();
         model.sync(&p);
+        let index = &model.index;
         let expanded = model.expand_graph_keys(&raw_keys);
-        let mut unlocked_keys: Vec<String> = Vec::with_capacity(expanded.len());
-        for id in &expanded {
-            if let Some((layer, _, _)) = index.key(id) {
-                if !layer.effectively_locked {
-                    unlocked_keys.push(id.clone());
-                }
-            } else {
-                unlocked_keys.push(id.clone());
-            }
-        }
+        let unlocked_keys: Vec<String> = expanded
+            .into_iter()
+            .filter(|id| {
+                index
+                    .key(id)
+                    .is_none_or(|(layer, _, _)| !layer.effectively_locked)
+            })
+            .collect();
         let key_ids = if unlocked_keys.is_empty() {
             raw_keys
         } else {
@@ -2485,28 +2483,26 @@ impl Backend {
                     continue;
                 }
                 for channel in &layer.channels {
-                    let sel: Vec<bool> = channel
+                    let mut selected = channel
                         .keys
                         .iter()
-                        .map(|k| id_set.contains(k.id.as_str()))
-                        .collect();
-                    let len = channel.keys.len();
-                    for i in 0..len {
-                        if !sel[i] {
-                            continue;
-                        }
-                        let prev_sel = i > 0 && sel[i - 1];
-                        let next_sel = i + 1 < len && sel[i + 1];
-                        if prev_sel || next_sel {
-                            if next_sel {
-                                out_only.push(channel.keys[i].id.clone());
+                        .map(|k| (k, id_set.contains(k.id.as_str())))
+                        .peekable();
+                    let mut previous = false;
+                    while let Some((key, current)) = selected.next() {
+                        if current {
+                            let next = selected.peek().is_some_and(|(_, selected)| *selected);
+                            if next {
+                                out_only.push(key.id.clone());
                             }
-                            if prev_sel {
-                                in_only.push(channel.keys[i].id.clone());
+                            if previous {
+                                in_only.push(key.id.clone());
                             }
-                        } else {
-                            isolated.push(channel.keys[i].id.clone());
+                            if !previous && !next {
+                                isolated.push(key.id.clone());
+                            }
                         }
+                        previous = current;
                     }
                 }
             }
@@ -3603,7 +3599,7 @@ pub(crate) fn mod_records(
             let host = e
                 .source
                 .get("hostRecord")
-                .map(|h| serde_json::from_str::<Value>(&pm_model::json::to_canonical_string(h)))
+                .map(pm_model::json::to_serde)
                 .and_then(Result::ok)
                 .unwrap_or(Value::Null);
             let stopped = host["stopped"] == true;
@@ -3869,7 +3865,7 @@ pub(crate) fn pin_speed_request(
         let after = constant_video_speed(&layer)?;
         let fps = pm_kernel::model::comp_node(root, loc.comp_id.as_deref())
             .and_then(|comp| comp.get("fps"))
-            .and_then(|value| value.to_value().as_f64())
+            .and_then(pm_model::Node::as_f64)
             .filter(|fps| fps.is_finite() && *fps > 0.)
             .unwrap_or(30.);
         (from_start || ((duration * before / after).max(1. / fps) - duration).abs() > 1e-8)

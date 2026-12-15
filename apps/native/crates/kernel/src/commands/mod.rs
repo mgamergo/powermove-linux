@@ -236,7 +236,9 @@ pub enum Command {
     Comp(CompCommand),
     Effect(EffectCommand),
     Mask(MaskCommand),
-    Vector(VectorCommand),
+    // The animator and paint records together can be several KiB. Keep
+    // their storage out of every non-vector command and actor message.
+    Vector(Box<VectorCommand>),
     Text(TextCommand),
     Content(ContentCommand),
     Marker(MarkerCommand),
@@ -248,6 +250,12 @@ pub enum Command {
     ProEdit(ProEditCommand),
     ProLink(ProLinkCommand),
     ProSource(ProSourceCommand),
+}
+
+impl From<VectorCommand> for Command {
+    fn from(command: VectorCommand) -> Self {
+        Self::Vector(Box::new(command))
+    }
 }
 
 macro_rules! from_domain {
@@ -269,7 +277,6 @@ from_domain!(
     Comp(CompCommand),
     Effect(EffectCommand),
     Mask(MaskCommand),
-    Vector(VectorCommand),
     Text(TextCommand),
     Content(ContentCommand),
     Marker(MarkerCommand),
@@ -389,6 +396,11 @@ mod undo_roundtrip {
 
     use super::*;
     use crate::DocumentStore;
+
+    #[test]
+    fn ordinary_batches_do_not_reserve_a_vector_animator_per_command() {
+        assert!(size_of::<Command>() <= 512);
+    }
 
     const PROJECT: &str = r##"{
       "id": "P", "name": "Undo", "compId": "C1", "compName": "Main",

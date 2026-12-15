@@ -134,6 +134,7 @@ test("new and existing groups use the native library and save to the selected ta
   };
   const created = libraryAddGroup(initial, "favorites", "Favorites");
   expect(created.action).toBe("import");
+  if (!("source" in created)) throw new Error("Expected a new library");
   const stored = {
     ...initial,
     library: { stateRevision: "2", source: created.source },

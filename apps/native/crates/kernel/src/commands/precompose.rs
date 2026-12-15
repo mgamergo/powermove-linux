@@ -59,7 +59,7 @@ pub fn next_name(root: &Node, stem: &str) -> String {
     let taken: HashSet<&str> = match root.get("comps").map(Node::kind) {
         Some(NodeKind::Object(comps)) => comps
             .values()
-            .filter_map(|comp| comp.get("name").and_then(crate::model::str_of))
+            .filter_map(|comp| comp.get("name").and_then(Node::as_str))
             .collect(),
         _ => HashSet::new(),
     };
@@ -339,10 +339,7 @@ fn move_all(
                 ];
                 for index in &indices {
                     let layer = &s.layers()[*index];
-                    let kind = layer
-                        .get("type")
-                        .and_then(crate::model::str_of)
-                        .unwrap_or("");
+                    let kind = layer.get("type").and_then(Node::as_str).unwrap_or("");
                     if matches!(kind, "group" | "null" | "audio" | "camera") {
                         continue;
                     }

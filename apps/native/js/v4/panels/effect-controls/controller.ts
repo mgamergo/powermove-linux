@@ -8,7 +8,6 @@ import {
   projection,
   type Intent,
   type Platform,
-  type Projection,
   type EffectHeader,
   type MenuItem,
   type PointRow,

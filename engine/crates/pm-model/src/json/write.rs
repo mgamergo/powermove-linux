@@ -23,7 +23,6 @@
 //! The canonical hash ([`crate::hash`]) is the SHA-256 of those UTF-8 bytes,
 //! written as 64 lowercase hex digits.
 
-use super::jsnum::push_js_number;
 use super::string::utf16_order_matches_bytes;
 use super::{JsString, Value};
 
@@ -70,86 +69,107 @@ impl Sink for String {
 /// The canonical serialization as a `String`.
 pub fn to_canonical_string<T: JsonTree>(value: &T) -> String {
     let mut out = String::new();
-    write_canonical(value, &mut out);
+    write_tree(value, &mut out, serial);
     out
 }
 
 /// Writes the canonical serialization into `sink`.
 pub fn write_canonical<T: JsonTree, S: Sink>(value: &T, sink: &mut S) {
-    let mut buffer = Buffered {
-        sink,
-        buf: String::with_capacity(8192),
-    };
-    write_tree(value, &mut buffer, &mut Whole);
+    let mut buffer = Buffered::new(sink);
+    write_tree(value, &mut buffer, serial);
     buffer.flush();
 }
 
-/// The canonical serialization of `value` with the members `split` picks
-/// (array elements and object values, asked before each is written; never
-/// inside a picked one) left out: the text around them, one piece more than
-/// members picked, and those members, in order. Writing each member's
-/// canonical serialization between the pieces gives [`write_canonical`]'s.
-pub(crate) fn write_canonical_split<'a, T: JsonTree>(
-    value: &'a T,
-    split: impl FnMut(&'a T) -> bool,
-) -> (Vec<String>, Vec<&'a T>) {
-    let mut pieces = Pieces::default();
-    let mut cut = Split {
-        members: Vec::new(),
-        split,
-    };
-    let mut buffer = Buffered {
-        sink: &mut pieces,
-        buf: String::with_capacity(8192),
-    };
-    write_tree(value, &mut buffer, &mut cut);
-    buffer.flush();
-    pieces.texts.push(pieces.current);
-    (pieces.texts, cut.members)
-}
-
-/// Decides, before a member is written, whether it is written elsewhere.
-trait Cut<'a, T, S: Sink> {
-    fn cut(&mut self, member: &'a T, out: &mut Buffered<'_, S>) -> bool;
-}
-
-/// Every member written in place.
-struct Whole;
-
-impl<T, S: Sink> Cut<'_, T, S> for Whole {
-    #[inline(always)]
-    fn cut(&mut self, _: &T, _: &mut Buffered<'_, S>) -> bool {
-        false
+/// Writes canonical bytes in order, letting document workers serialize large
+/// arrays. The sink stays on the caller, including when it is not thread safe.
+pub fn write_canonical_parallel<T: JsonTree + Sync, S: Sink>(value: &T, sink: &mut S) {
+    // Tracing records input paths on the caller's thread.
+    #[cfg(feature = "read-tracking")]
+    if crate::doc::reads::active() {
+        return write_canonical(value, sink);
     }
+    let mut out = Buffered::new(sink);
+    write_tree(value, &mut out, parallel_array);
+    out.flush();
 }
 
-#[derive(Default)]
-struct Pieces {
-    texts: Vec<String>,
-    current: String,
+fn serial<T, S>(_: &[T], _: &mut S) -> bool {
+    false
 }
 
-impl Sink for Pieces {
-    fn push_str(&mut self, s: &str) {
-        self.current.push_str(s);
+fn parallel_array<T: JsonTree + Sync, S: Output>(items: &[T], out: &mut S) -> bool {
+    if items.len() < 24 || crate::parallel::workers() < 2 {
+        return false;
     }
-}
-
-struct Split<'a, T, F> {
-    members: Vec<&'a T>,
-    split: F,
-}
-
-impl<'a, T, F: FnMut(&'a T) -> bool> Cut<'a, T, Pieces> for Split<'a, T, F> {
-    fn cut(&mut self, member: &'a T, out: &mut Buffered<'_, Pieces>) -> bool {
-        if !(self.split)(member) {
-            return false;
+    // Sample one prefix. Tiny arrays stay inline. Size each group for a
+    // few thousand nodes, with at least two groups per worker.
+    let mut budget = 8192;
+    let Some(fit) = items.iter().position(|item| !fits(item, &mut budget)) else {
+        return false;
+    };
+    let workers = crate::parallel::workers() - 1;
+    let group_size = (fit / 3).clamp(1, items.len().div_ceil(2 * workers));
+    // Bound each worker's queued text even for giant keys and strings.
+    // None ends one group. Reading workers in turn restores array order.
+    struct Lane(std::sync::mpsc::SyncSender<Option<String>>);
+    impl Sink for Lane {
+        fn push_str(&mut self, s: &str) {
+            let _ = self.0.send(Some(s.to_owned()));
         }
-        out.flush();
-        let text = core::mem::take(&mut out.sink.current);
-        out.sink.texts.push(text);
-        self.members.push(member);
-        true
+    }
+    std::thread::scope(|scope| {
+        let groups = items.chunks(group_size);
+        let lanes: Vec<_> = (0..workers)
+            .map(|i| {
+                let (tx, rx) = std::sync::mpsc::sync_channel(6);
+                let lane = groups.clone().enumerate().skip(i).step_by(workers);
+                scope.spawn(move || {
+                    let mut tx = Lane(tx);
+                    let mut buffer = Buffered::new(&mut tx);
+                    for (ix, group) in lane {
+                        write_items(group, ix == 0, &mut buffer, serial);
+                        buffer.flush();
+                        if buffer.sink.0.send(None).is_err() {
+                            break;
+                        }
+                    }
+                });
+                rx
+            })
+            .collect();
+        for rx in lanes.iter().cycle().take(groups.len()) {
+            while let Some(chunk) = rx.recv().expect("canonical serializer stopped") {
+                out.push_str(&chunk);
+            }
+        }
+    });
+    true
+}
+
+fn write_items<T: JsonTree, S: Output>(
+    items: &[T],
+    first: bool,
+    out: &mut S,
+    parallel: impl Fn(&[T], &mut S) -> bool + Copy,
+) {
+    for (i, item) in items.iter().enumerate() {
+        if i != 0 || !first {
+            out.push_char(',');
+        }
+        write_tree(item, out, parallel);
+    }
+}
+
+/// Count nodes against the budget, stopping at the first one over it.
+fn fits<T: JsonTree>(value: &T, remaining: &mut usize) -> bool {
+    if *remaining == 0 {
+        return false;
+    }
+    *remaining -= 1;
+    match value.view() {
+        View::Array(items) => items.iter().all(|item| fits(item, remaining)),
+        View::Object(map) => map.values().all(|child| fits(child, remaining)),
+        _ => true,
     }
 }
 
@@ -158,8 +178,24 @@ struct Buffered<'a, S: Sink> {
     buf: String,
 }
 
-impl<S: Sink> Buffered<'_, S> {
-    fn push(&mut self, mut s: &str) {
+impl<'a, S: Sink> Buffered<'a, S> {
+    fn new(sink: &'a mut S) -> Self {
+        Self {
+            sink,
+            buf: String::with_capacity(8192),
+        }
+    }
+
+    fn flush(&mut self) {
+        if !self.buf.is_empty() {
+            self.sink.push_str(&self.buf);
+            self.buf.clear();
+        }
+    }
+}
+
+impl<S: Sink> Sink for Buffered<'_, S> {
+    fn push_str(&mut self, mut s: &str) {
         while !s.is_empty() {
             let available = 8192usize.saturating_sub(self.buf.len());
             let mut end = available.min(s.len());
@@ -177,7 +213,9 @@ impl<S: Sink> Buffered<'_, S> {
             }
         }
     }
+}
 
+impl<S: Sink> Output for Buffered<'_, S> {
     fn push_char(&mut self, c: char) {
         self.buf.push(c);
         if self.buf.len() >= 8192 {
@@ -185,9 +223,30 @@ impl<S: Sink> Buffered<'_, S> {
         }
     }
 
+    fn number(&mut self, n: f64) {
+        super::jsnum::push_js_number(n, &mut self.buf);
+        if self.buf.len() >= 8192 {
+            self.flush();
+        }
+    }
+}
+
+impl Output for String {
+    fn push_char(&mut self, c: char) {
+        self.push(c);
+    }
+    fn number(&mut self, n: f64) {
+        super::jsnum::push_js_number(n, self);
+    }
+}
+
+pub(super) trait Output: Sink {
+    fn push_char(&mut self, c: char);
+    fn number(&mut self, n: f64);
+
     fn unicode_escape(&mut self, unit: u32) {
         const HEX: &[u8; 16] = b"0123456789abcdef";
-        self.push("\\u");
+        self.push_str("\\u");
         for shift in [12, 8, 4, 0] {
             self.push_char(HEX[((unit >> shift) & 0xf) as usize] as char);
         }
@@ -195,91 +254,82 @@ impl<S: Sink> Buffered<'_, S> {
 
     fn escaped_char(&mut self, c: char) {
         match c {
-            '"' => self.push("\\\""),
-            '\\' => self.push("\\\\"),
-            '\u{8}' => self.push("\\b"),
-            '\t' => self.push("\\t"),
-            '\n' => self.push("\\n"),
-            '\u{c}' => self.push("\\f"),
-            '\r' => self.push("\\r"),
+            '"' => self.push_str("\\\""),
+            '\\' => self.push_str("\\\\"),
+            '\u{8}' => self.push_str("\\b"),
+            '\t' => self.push_str("\\t"),
+            '\n' => self.push_str("\\n"),
+            '\u{c}' => self.push_str("\\f"),
+            '\r' => self.push_str("\\r"),
             c if (c as u32) < 0x20 => self.unicode_escape(c as u32),
             c => self.push_char(c),
         }
     }
 
-    fn quoted(&mut self, text: &JsString) {
+    fn quoted_str(&mut self, text: &str) {
         self.push_char('"');
-        if let Some(text) = text.as_str() {
-            let mut start = 0;
-            for (i, &b) in text.as_bytes().iter().enumerate() {
-                if b < 0x20 || b == b'"' || b == b'\\' {
-                    self.push(&text[start..i]);
-                    self.escaped_char(b as char);
-                    start = i + 1;
-                }
-            }
-            self.push(&text[start..]);
-        } else {
-            for cp in text.code_points() {
-                match char::from_u32(cp) {
-                    Some(c) => self.escaped_char(c),
-                    None => self.unicode_escape(cp),
-                }
+        let mut start = 0;
+        for (i, &b) in text.as_bytes().iter().enumerate() {
+            if b < 0x20 || b == b'"' || b == b'\\' {
+                self.push_str(&text[start..i]);
+                self.escaped_char(b as char);
+                start = i + 1;
             }
         }
+        self.push_str(&text[start..]);
         self.push_char('"');
     }
 
-    fn flush(&mut self) {
-        if !self.buf.is_empty() {
-            self.sink.push_str(&self.buf);
-            self.buf.clear();
+    fn quoted(&mut self, text: &JsString) {
+        if let Some(text) = text.as_str() {
+            return self.quoted_str(text);
         }
+        self.push_char('"');
+        for cp in text.code_points() {
+            match char::from_u32(cp) {
+                Some(c) => self.escaped_char(c),
+                None => self.unicode_escape(cp),
+            }
+        }
+        self.push_char('"');
     }
 }
 
-fn write_tree<'a, T: JsonTree, S: Sink, C: Cut<'a, T, S>>(
-    value: &'a T,
-    out: &mut Buffered<'_, S>,
-    cut: &mut C,
+fn write_tree<T: JsonTree, S: Output>(
+    value: &T,
+    out: &mut S,
+    parallel: impl Fn(&[T], &mut S) -> bool + Copy,
 ) {
     match value.view() {
-        View::Null => out.push("null"),
-        View::Bool(true) => out.push("true"),
-        View::Bool(false) => out.push("false"),
+        View::Null => out.push_str("null"),
+        View::Bool(true) => out.push_str("true"),
+        View::Bool(false) => out.push_str("false"),
         View::Number(n) => {
             if n.is_finite() {
-                push_js_number(n, &mut out.buf);
+                out.number(n);
             } else {
-                out.push("null");
+                out.push_str("null");
             }
         }
         View::String(s) => out.quoted(s),
         View::Array(items) => {
             out.push_char('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push_char(',');
-                }
-                if !cut.cut(item, out) {
-                    write_tree(item, out, cut);
-                }
+            if !parallel(items, out) {
+                write_items(items, true, out, parallel);
             }
             out.push_char(']');
         }
         View::Object(map) => {
             out.push_char('{');
             let mut first = true;
-            let mut entry = |key: &JsString, child: &'a T, out: &mut Buffered<'_, S>| {
+            let mut entry = |key: &JsString, child: &T, out: &mut S| {
                 if !first {
                     out.push_char(',');
                 }
                 first = false;
                 out.quoted(key);
                 out.push_char(':');
-                if !cut.cut(child, out) {
-                    write_tree(child, out, cut);
-                }
+                write_tree(child, out, parallel);
             };
             if map.keys().all(|k| utf16_order_matches_bytes(k.as_bytes())) {
                 for (key, child) in map {
@@ -295,67 +345,49 @@ fn write_tree<'a, T: JsonTree, S: Sink, C: Cut<'a, T, S>>(
             out.push_char('}');
         }
     }
-    if out.buf.len() >= 8192 {
-        out.flush();
-    }
 }
 
 /// Appends `QuoteJSONString(s)`.
 pub fn push_quoted(s: &JsString, out: &mut String) {
-    out.push('"');
-    match s.as_str() {
-        Some(text) => push_escaped_str(text, out),
-        None => {
-            for cp in s.code_points() {
-                match char::from_u32(cp) {
-                    Some(c) => push_escaped_char(c, out),
-                    None => push_unicode_escape(cp, out), // unpaired surrogate
-                }
-            }
-        }
-    }
-    out.push('"');
-}
-
-fn push_escaped_str(text: &str, out: &mut String) {
-    let bytes = text.as_bytes();
-    let mut start = 0;
-    for (i, &b) in bytes.iter().enumerate() {
-        if b < 0x20 || b == b'"' || b == b'\\' {
-            out.push_str(&text[start..i]);
-            push_escaped_char(b as char, out);
-            start = i + 1;
-        }
-    }
-    out.push_str(&text[start..]);
-}
-
-fn push_escaped_char(c: char, out: &mut String) {
-    match c {
-        '"' => out.push_str("\\\""),
-        '\\' => out.push_str("\\\\"),
-        '\u{8}' => out.push_str("\\b"),
-        '\t' => out.push_str("\\t"),
-        '\n' => out.push_str("\\n"),
-        '\u{c}' => out.push_str("\\f"),
-        '\r' => out.push_str("\\r"),
-        c if (c as u32) < 0x20 => push_unicode_escape(c as u32, out),
-        c => out.push(c),
-    }
-}
-
-fn push_unicode_escape(unit: u32, out: &mut String) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    out.push_str("\\u");
-    for shift in [12, 8, 4, 0] {
-        out.push(HEX[((unit >> shift) & 0xf) as usize] as char);
-    }
+    out.quoted(s);
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::parse;
     use super::*;
+
+    #[test]
+    fn parallel_stream_preserves_group_order_and_the_chunk_bound() {
+        let mut rows: Vec<Value> = (0..1031)
+            .map(|i| {
+                parse(&format!(
+                    r#"{{"z":[{i},1,2,3,4,5,6,7,8],"💡":"\ud800","a":-0}}"#
+                ))
+                .unwrap()
+            })
+            .collect();
+        rows[877] = Value::String("😀\0".repeat(20000).into());
+        let data = Value::Array(rows);
+        let mut sink = Chunked::default();
+        write_canonical_parallel(&data, &mut sink);
+        assert_eq!(sink.text, to_canonical_string(&data));
+        assert!(sink.peak <= 8192 + 32);
+        #[cfg(feature = "read-tracking")]
+        {
+            use crate::doc::{Node, reads};
+            let root = Node::from_value(data, 0);
+            let index = reads::Index::new(&root);
+            reads::begin();
+            let digest = crate::hash::canonical_digest(&root);
+            let count = reads::finish(Some(&index)).len();
+            reads::begin();
+            let parallel = crate::hash::canonical_digest_parallel(&root);
+            let traced = reads::finish(Some(&index));
+            assert_eq!(parallel, digest);
+            assert_eq!(traced.len(), count);
+        }
+    }
 
     #[derive(Default)]
     struct Chunked {

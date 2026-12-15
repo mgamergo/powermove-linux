@@ -65,15 +65,7 @@ pub fn carry_export_folder(profile: &Path, id: &str, old: Option<&Path>, new: &P
 }
 fn preference(profile: &Path, project: Option<&str>) -> PathBuf {
     let name = project
-        .map(|id| {
-            format!(
-                "export-{}",
-                id.as_bytes()
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<String>()
-            )
-        })
+        .map(|id| format!("export-{}", pm_model::hash::to_hex(id.as_bytes())))
         .unwrap_or_else(|| "project-save".into());
     profile.join("document-folders").join(name)
 }

@@ -354,46 +354,48 @@ pub(crate) fn place(
 pub fn list(p: &Value) -> Vec<Value> {
     let mut out: Vec<Value> = vec![];
     let mut seen = HashSet::new();
-    let mut layers: Vec<&Value> = p["layers"].as_array().into_iter().flatten().collect();
-    layers.sort_by_key(|l| l["type"] != "video");
-    // A copy on a piece away from its join (an old split's) is listed only
-    // when no piece at the join holds it.
-    let mut ordered: Vec<(&Value, &Value)> = vec![];
-    for l in layers.iter().copied() {
-        for r in records(l) {
-            ordered.push((l, r));
-        }
+    let mut ordered: Vec<_> = p["layers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|l| records(l).map(move |r| (l, r)))
+        .collect();
+    if ordered.is_empty() {
+        return out;
     }
-    ordered.sort_by_key(|(l, r)| (l["type"] != "video", !at_its_join(p, l, r)));
+    let joins = Joins::new(p);
+    // A copy on a piece away from its join (an old split's) is listed only
+    // when no piece at the join holds it. Keep stack order within each class.
+    ordered.sort_by_cached_key(|(l, r)| (l["type"] != "video", !joins.at_its_join(l, r)));
     for (l, r) in ordered {
-        {
-            let Some(id) = r["id"].as_str() else { continue };
-            if !seen.insert(id.to_owned()) {
-                continue;
-            }
-            let mut r = r.clone();
-            let time = if r["edge"] == "in" { from_of(l) } else { end_of(l) };
-            r["time"] = json!(round6(time));
-            // The media the join leaves out now, read from the pieces either
-            // side (a trim or slip since the cut moves it with them).
-            if let Some((s0, s1)) = join_source(p, l, r["edge"] == "in")
-                && s1 > s0 + EPS
-            {
-                r["source"] = json!([round6(s0), round6(s1)]);
-                r["length"] = json!(round6((s1 - s0) / rate_of(l)));
-            }
-            // The two pieces the cut joins (restore puts the media back between them).
-            let other = neighbour(p, l, r["edge"] == "in").map(|n| n["id"].clone());
-            r["joins"] = if r["edge"] == "in" {
-                json!({"out": other, "in": l["id"]})
-            } else {
-                json!({"out": l["id"], "in": other})
-            };
-            r["layerId"] = l["id"].clone();
-            r["layerName"] = l["name"].clone();
-            r["mediaId"] = l["d"]["asset"].clone();
-            out.push(r);
+        let Some(id) = r["id"].as_str() else { continue };
+        if !seen.insert(id) {
+            continue;
         }
+        let mut r = r.clone();
+        let edge_in = r["edge"] == "in";
+        let time = if edge_in { from_of(l) } else { end_of(l) };
+        r["time"] = json!(round6(time));
+        // The media the join leaves out now, read from the pieces either
+        // side (a trim or slip since the cut moves it with them).
+        let other = joins.neighbour(l, edge_in).map(|i| &joins.layers[i]);
+        if let Some((s0, s1)) = join_source(l, other, edge_in)
+            && s1 > s0 + EPS
+        {
+            r["source"] = json!([round6(s0), round6(s1)]);
+            r["length"] = json!(round6((s1 - s0) / rate_of(l)));
+        }
+        // The two pieces the cut joins (restore puts the media back between them).
+        let other = other.map(|n| &n["id"]);
+        r["joins"] = if edge_in {
+            json!({"out": other, "in": l["id"]})
+        } else {
+            json!({"out": l["id"], "in": other})
+        };
+        r["layerId"] = l["id"].clone();
+        r["layerName"] = l["name"].clone();
+        r["mediaId"] = l["d"]["asset"].clone();
+        out.push(r);
     }
     out.sort_by(|a, b| {
         a["time"]
@@ -523,12 +525,14 @@ pub(crate) fn settle_held(p: &Value, a: &Value) -> Result<(Value, Value)> {
 /// its range plays now (`at`, composition seconds; null when no piece plays
 /// it) and the clip playing it. One a recorded cut now removes (most of its
 /// range gone) is settled and left out.
-pub fn list_held(p: &Value) -> Vec<Value> {
-    let layers: Vec<&Value> = p["layers"].as_array().into_iter().flatten().collect();
-    let cut = list(p);
+pub(crate) fn list_held(p: &Value, cut: &[Value]) -> Vec<Value> {
+    let layers = p["layers"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     let mut seen = HashSet::new();
     let mut out = vec![];
-    for l in &layers {
+    for l in layers {
         for h in l["held"].as_array().into_iter().flatten() {
             let Some(id) = h["id"].as_str() else { continue };
             if !seen.insert(id.to_owned()) {
@@ -570,9 +574,9 @@ pub fn list_held(p: &Value) -> Vec<Value> {
 /// same media that ends where `l` begins (edge in) to `l`'s first frame, or
 /// from `l`'s last frame to the start of the piece that begins where it ends
 /// (edge out). None without such a neighbour.
-fn join_source(p: &Value, l: &Value, edge_in: bool) -> Option<(f64, f64)> {
+fn join_source(l: &Value, other: Option<&Value>, edge_in: bool) -> Option<(f64, f64)> {
     let rate = rate_of(l);
-    let n = neighbour(p, l, edge_in)?;
+    let n = other?;
     if edge_in {
         Some((
             trim_of(n) + n["dur"].as_f64().unwrap_or(0.) * rate_of(n),
@@ -585,21 +589,74 @@ fn join_source(p: &Value, l: &Value, edge_in: bool) -> Option<(f64, f64)> {
         ))
     }
 }
-/// The piece of the same media on the other side of `l`'s join: the one
-/// that ends where `l` begins (edge in) or begins where it ends (edge out).
-fn neighbour<'a>(p: &'a Value, l: &Value, edge_in: bool) -> Option<&'a Value> {
-    let fps = p["fps"].as_f64().filter(|f| *f > 0.).unwrap_or(30.);
-    let half = 0.5 / fps;
-    let same = |n: &&Value| {
-        n["id"] != l["id"] && n["type"] == l["type"] && n["d"]["asset"] == l["d"]["asset"]
-    };
-    let layers = p["layers"].as_array()?;
-    if edge_in {
-        let at = from_of(l);
-        layers.iter().filter(same).find(|n| (end_of(n) - at).abs() <= half)
-    } else {
-        let at = end_of(l);
-        layers.iter().filter(same).find(|n| (from_of(n) - at).abs() <= half)
+
+struct Joins<'a> {
+    layers: &'a [Value],
+    starts: Vec<(f64, usize)>,
+    ends: Vec<(f64, usize)>,
+    fps: f64,
+}
+impl<'a> Joins<'a> {
+    fn new(p: &'a Value) -> Self {
+        let layers = p["layers"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let edges = |time: fn(&Value) -> f64| {
+            let mut v: Vec<_> = layers
+                .iter()
+                .enumerate()
+                .map(|(i, l)| (time(l), i))
+                .collect();
+            v.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            v
+        };
+        Self {
+            layers,
+            starts: edges(from_of),
+            ends: edges(end_of),
+            fps: p["fps"].as_f64().filter(|f| *f > 0.).unwrap_or(30.),
+        }
+    }
+
+    /// Match the first piece in stack order within half a frame. Subtract before
+    /// comparing so the same clips qualify even at floating-point boundaries.
+    fn neighbour(&self, l: &Value, edge_in: bool) -> Option<usize> {
+        let (edges, at) = if edge_in {
+            (&self.ends, from_of(l))
+        } else {
+            (&self.starts, end_of(l))
+        };
+        let half = 0.5 / self.fps;
+        let first = edges.partition_point(|(t, _)| t - at < -half);
+        edges[first..]
+            .iter()
+            .take_while(|(t, _)| t - at <= half)
+            .filter_map(|&(_, i)| {
+                let n = &self.layers[i];
+                (n["id"] != l["id"] && n["type"] == l["type"] && n["d"]["asset"] == l["d"]["asset"])
+                    .then_some(i)
+            })
+            .min()
+    }
+    fn source(&self, l: &Value, edge_in: bool) -> Option<(f64, f64)> {
+        let n = self.neighbour(l, edge_in).map(|i| &self.layers[i]);
+        join_source(l, n, edge_in)
+    }
+    /// Whether piece `l` sits where its record `r` says the cut was: its source
+    /// In at the removed media's end (edge in) or its source Out at its start.
+    fn at_its_join(&self, l: &Value, r: &Value) -> bool {
+        let rate = rate_of(l);
+        let slack = 0.5 * rate / self.fps;
+        let [sa, sb] =
+            [r["source"][0].as_f64(), r["source"][1].as_f64()].map(|v| v.unwrap_or(f64::NAN));
+        // Or a join that leaves media out (a split's continuous join leaves none).
+        let gap = |edge_in: bool| self.source(l, edge_in).is_some_and(|(a, b)| b - a > SAME);
+        if r["edge"] == "in" {
+            (trim_of(l) - sb).abs() < slack || gap(true)
+        } else {
+            (trim_of(l) + l["dur"].as_f64().unwrap_or(0.) * rate - sa).abs() < slack || gap(false)
+        }
     }
 }
 
@@ -639,6 +696,7 @@ pub(crate) fn merge_joins(p: &mut Value) -> Vec<(String, String)> {
     // record), edge).
     type Group<'a> = (usize, Vec<(usize, Value)>, &'a str);
     let mut groups: Vec<Group> = vec![];
+    let joins = Joins::new(p);
     for (i, l) in layers.iter().enumerate() {
         if !matches!(l["type"].as_str(), Some("video" | "audio")) {
             continue;
@@ -647,15 +705,17 @@ pub(crate) fn merge_joins(p: &mut Value) -> Vec<(String, String)> {
             .filter(|r| r["edge"] == "in")
             .map(|r| (i, r.clone()))
             .collect();
-        let before = neighbour(p, l, true);
-        if let Some(n) = before {
-            let j = layers.iter().position(|x| x["id"] == n["id"]).unwrap_or(i);
-            at_in.extend(records(n).filter(|r| r["edge"] != "in").map(|r| (j, r.clone())));
+        if let Some(j) = joins.neighbour(l, true) {
+            at_in.extend(
+                records(&layers[j])
+                    .filter(|r| r["edge"] != "in")
+                    .map(|r| (j, r.clone())),
+            );
         }
         if at_in.len() > 1 {
             groups.push((i, at_in, "in"));
         }
-        if neighbour(p, l, false).is_none() {
+        if joins.neighbour(l, false).is_none() {
             let at_out: Vec<(usize, Value)> = records(l)
                 .filter(|r| r["edge"] != "in")
                 .map(|r| (i, r.clone()))
@@ -683,8 +743,11 @@ pub(crate) fn merge_joins(p: &mut Value) -> Vec<(String, String)> {
             .iter()
             .map(|(_, r)| span(r))
             .filter(|(a, b)| a.is_finite() && b.is_finite())
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), (a, b)| (lo.min(a), hi.max(b)));
-        let source = join_source(p, l, edge == "in")
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), (a, b)| {
+                (lo.min(a), hi.max(b))
+            });
+        let source = joins
+            .source(l, edge == "in")
             .filter(|(a, b)| b > a)
             .or_else(|| (hi > lo).then_some((lo, hi)));
         let Some((sa, sb)) = source else { continue };
@@ -791,13 +854,19 @@ fn holders(p: &Value, id: &str) -> Vec<(usize, Value)> {
     // join holds it, per layer type.
     let layers = p["layers"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     let mut out = vec![];
+    let joins = std::cell::OnceCell::new();
     for kind in ["video", "audio"] {
         let mine: Vec<&(usize, Value)> = all.iter().filter(|(i, _)| layers[*i]["type"] == kind).collect();
         if mine.len() <= 1 {
             out.extend(mine.into_iter().cloned());
             continue;
         }
-        let at: Vec<&(usize, Value)> = mine.iter().copied().filter(|(i, r)| at_its_join(p, &layers[*i], r)).collect();
+        let index = joins.get_or_init(|| Joins::new(p));
+        let at: Vec<_> = mine
+            .iter()
+            .copied()
+            .filter(|(i, r)| index.at_its_join(&layers[*i], r))
+            .collect();
         match at.is_empty() {
             true => out.push(mine[0].clone()),
             false => out.extend(at.into_iter().cloned()),
@@ -805,21 +874,6 @@ fn holders(p: &Value, id: &str) -> Vec<(usize, Value)> {
     }
     out.extend(all.iter().filter(|(i, _)| !matches!(layers[*i]["type"].as_str(), Some("video" | "audio"))).cloned());
     out
-}
-/// Whether piece `l` sits where its record `r` says the cut was: its source
-/// In at the removed media's end (edge in) or its source Out at its start.
-fn at_its_join(p: &Value, l: &Value, r: &Value) -> bool {
-    let fps = p["fps"].as_f64().filter(|f| *f > 0.).unwrap_or(30.);
-    let rate = rate_of(l);
-    let slack = 0.5 * rate / fps;
-    let [sa, sb] = [r["source"][0].as_f64(), r["source"][1].as_f64()].map(|v| v.unwrap_or(f64::NAN));
-    // Or a join that leaves media out (a split's continuous join leaves none).
-    let gap = |edge_in: bool| join_source(p, l, edge_in).is_some_and(|(a, b)| b - a > SAME);
-    if r["edge"] == "in" {
-        (trim_of(l) - sb).abs() < slack || gap(true)
-    } else {
-        (trim_of(l) + l["dur"].as_f64().unwrap_or(0.) * rate - sa).abs() < slack || gap(false)
-    }
 }
 fn shift_keys(l: &mut Value, by: f64) {
     fn walk(v: &mut Value, by: f64) {

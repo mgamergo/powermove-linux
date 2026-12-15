@@ -63,7 +63,7 @@ pub fn key(vertex: &str, fragment: &str, math: &str) -> String {
         h.update((part.len() as u64).to_le_bytes());
         h.update(part);
     }
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    pm_model::hash::to_hex(&h.finalize())
 }
 
 fn kind_name(k: ScalarKind) -> &'static str {

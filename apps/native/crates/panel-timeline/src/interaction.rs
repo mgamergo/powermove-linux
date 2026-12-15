@@ -1,4 +1,4 @@
-use crate::snap::{Anchor, DirectionalSnap, Edge, Target};
+use crate::snap::{Anchor, DirectionalSnap, Edge, SnapTimes, Target};
 use crate::{GraphDisplay, GraphMode, PropertyFacts, TimelineIndex, TimelineMode, TimelineModel};
 use pm_kernel::commands::{
     comps::CompPatch,
@@ -1395,7 +1395,7 @@ pub struct Drag {
     pub kind: DragKind,
     pub start: Arc<TimelineIndex>,
     pub snap: DirectionalSnap,
-    fixed: Option<Vec<Target>>,
+    fixed: Option<SnapTimes>,
     anchors: Vec<Anchor>,
     pub key_snap: Option<crate::snap::GroupLock>,
     track_snap: Option<bool>,
@@ -2004,58 +2004,40 @@ impl Drag {
                 is_key,
             ));
         }
-        let mut targets = if snapping {
-            self.fixed.clone().unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        if is_key && snapping {
-            // Electron keys prefer the playhead on equal distances. They do not
-            // offer the strip-only exclusive out-edge at playhead + one frame.
-            targets.insert(0, Target::at(sample.playhead));
-        } else if snapping {
-            targets.push(Target {
-                time: sample.playhead,
-                edge: None,
-                weight: 1.5,
-            });
-            targets.push(Target {
-                time: sample.playhead + 1. / self.start.fps,
-                edge: Some(Edge::Out),
-                weight: 1.5,
-            });
-        }
-        let resolved = if matches!(
-            self.kind,
-            DragKind::Keys { .. } | DragKind::GraphKeys { .. }
-        ) {
-            if snapping {
-                let anchors: Vec<_> = self.anchors.iter().map(|a| a.time).collect();
-                let times: Vec<_> = targets
-                    .iter()
-                    .map(|t| (t.time * 1e6 + 0.5).floor() / 1e6)
-                    .collect();
-                let (delta, lock) = crate::snap::keyframe_group(
-                    &anchors,
+        let fixed = self.fixed.as_ref().filter(|_| snapping);
+        let resolved = if is_key {
+            // Keys prefer the playhead on a tie, never its exclusive out-edge.
+            let (delta, lock) = fixed.map_or((sample.time_delta, None), |times| {
+                times.resolve_keys(
+                    self.anchors.iter().map(|a| a.time),
                     sample.time_delta,
-                    &times,
+                    &[key_target(sample.playhead)],
                     sample.acquire_tolerance,
                     self.key_snap,
                     sample.release_tolerance,
-                );
-                self.key_snap = lock;
-                delta
-            } else {
-                self.key_snap = None;
-                sample.time_delta
-            }
+                )
+            });
+            self.key_snap = lock;
+            delta
         } else {
-            self.snap.resolve(
+            let playhead = Target {
+                time: sample.playhead,
+                edge: None,
+                weight: 1.5,
+            };
+            self.snap.resolve_indexed(
                 &self.anchors,
                 sample.time_delta,
-                &targets,
+                fixed,
+                &[
+                    playhead,
+                    Target {
+                        time: sample.playhead + 1. / self.start.fps,
+                        edge: Some(Edge::Out),
+                        ..playhead
+                    },
+                ],
                 sample.release_tolerance,
-                snapping,
             )
         };
         Ok(if self.snap.lock.is_some() {
@@ -2819,7 +2801,7 @@ impl Drag {
 pub struct Scrub {
     index: Arc<TimelineIndex>,
     snap: DirectionalSnap,
-    targets: Option<Vec<Target>>,
+    targets: Option<SnapTimes>,
     pub raw_time: f64,
 }
 impl Scrub {
@@ -2843,22 +2825,17 @@ impl Scrub {
         self.raw_time = time;
         let raw = time.clamp(0., self.index.duration);
         if snap && self.targets.is_none() {
-            self.targets = Some(
-                playhead_targets(&self.index)
-                    .into_iter()
-                    .map(Target::at)
-                    .collect(),
-            );
+            self.targets = Some(self.index.scrub_targets().clone());
         }
-        let delta = self.snap.resolve(
+        let delta = self.snap.resolve_indexed(
             &[Anchor {
                 time: 0.,
                 edge: None,
             }],
             raw,
-            self.targets.as_deref().unwrap_or_default(),
+            self.targets.as_ref().filter(|_| snap),
+            &[],
             tolerance,
-            snap,
         );
         Ok(HostEffect::Seek(delta))
     }
@@ -2873,43 +2850,56 @@ impl Scrub {
         self.update(self.raw_time, snap, tolerance)
     }
 }
+fn key_target(time: f64) -> f64 {
+    (time * 1e6 + 0.5).floor() / 1e6
+}
+
 fn snap_targets(
     index: &TimelineIndex,
     moving_layers: &[String],
     moving_keys: &[String],
     moving_marker: Option<&str>,
     keys: bool,
-) -> Vec<Target> {
-    let mut out: Vec<_> = [0., index.duration, index.work[0], index.work[1]]
-        .into_iter()
-        .map(Target::at)
-        .collect();
+) -> SnapTimes {
+    let moving_layers: HashSet<_> = moving_layers.iter().collect();
+    let moving_keys: HashSet<_> = moving_keys.iter().collect();
+    // Most gestures touch very few layers. Resolve those owners once so
+    // unrelated channels can append times without hashing each key id.
+    let owners = index.key_owner_subset(&moving_keys);
+    let mut out = vec![0., index.duration, index.work[0], index.work[1]];
     out.extend(
         index
             .markers
             .iter()
             .filter(|m| moving_marker.is_none() || m.id.as_deref() != moving_marker)
-            .map(|m| Target::at(m.time)),
+            .map(|m| m.time),
     );
     for l in &index.layers {
         if moving_layers.contains(&l.id) {
             continue;
         }
         if keys || l.duration > 0. {
-            out.extend([Target::at(l.from), Target::at(l.from + l.duration)]);
+            out.extend([l.from, l.from + l.duration]);
         }
         if keys {
-            for c in &l.channels {
-                for k in &c.keys {
-                    if !moving_keys.contains(&k.id) {
-                        let time = l.from + k.time;
-                        out.push(Target::at(time));
-                    }
+            if owners.as_ref().is_none_or(|ids| ids.contains(&l.id)) {
+                for c in &l.channels {
+                    out.extend(
+                        c.keys
+                            .iter()
+                            .filter(|k| !moving_keys.contains(&k.id))
+                            .map(|k| l.from + k.time),
+                    );
                 }
+            } else {
+                out.extend(l.key_times(None));
             }
         }
     }
-    out
+    SnapTimes::new(
+        out.into_iter()
+            .map(|t| if keys { key_target(t) } else { t }),
+    )
 }
 /// The command setting `layer`'s transition at `edge` to `seconds` (kept
 /// within 0.02 s and the clip, as the kernel allows), or removing it with
@@ -3478,19 +3468,11 @@ impl TimelineModel {
         if self.track_snap_disabled {
             return rounded;
         }
-        let cuts = self.index.split_targets();
-        let next = cuts.partition_point(|(time, _)| *time < raw);
-        let previous = next.checked_sub(1).and_then(|i| cuts.get(i).copied());
-        [Some((playhead, 0)), previous, cuts.get(next).copied()]
-            .into_iter()
-            .flatten()
-            .filter(|(t, _)| t.is_finite() && (*t - raw).abs() <= radius)
-            .min_by(|(a, a_order), (b, b_order)| {
-                (a - raw)
-                    .abs()
-                    .total_cmp(&(b - raw).abs())
-                    .then(a_order.cmp(b_order))
-            })
-            .map_or(rounded, |(time, _)| time)
+        // A tie belongs to the playhead, then the earliest source target.
+        std::iter::once(playhead)
+            .chain(self.index.split_targets().nearest(raw))
+            .filter(|t| t.is_finite() && (*t - raw).abs() <= radius)
+            .min_by(|a, b| (a - raw).abs().total_cmp(&(b - raw).abs()))
+            .unwrap_or(rounded)
     }
 }

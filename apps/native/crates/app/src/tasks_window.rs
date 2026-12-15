@@ -6,7 +6,7 @@
 #[cfg(target_os = "macos")]
 use crate::pro_media::{ProMedia, TaskAction};
 use gpui::{prelude::*, *};
-use pm_promedia::tasks::{BackgroundTasks, ProgressUnit, Task, TaskProgress, TaskState};
+use pm_promedia::tasks::{ProgressUnit, Task, TaskProgress, TaskState};
 #[cfg(target_os = "macos")]
 use pm_shell::tokens;
 use pm_shell::{
@@ -17,7 +17,9 @@ use pm_shell::{
 fn tokens() -> pm_design::Tokens {
     pm_shell::scale().clone()
 }
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(target_os = "macos")]
+use {pm_promedia::tasks::BackgroundTasks, std::sync::Mutex};
 
 #[cfg(target_os = "macos")]
 pub struct TasksWindow {

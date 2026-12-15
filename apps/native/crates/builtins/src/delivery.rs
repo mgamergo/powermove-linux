@@ -91,7 +91,7 @@ pub fn studio_estimate(
     }
     let mut summary = json!({ "layers": roles });
     if let Some(quality) = comp.get("studioQuality") {
-        summary["studioQuality"] = crate::data::wire(&quality.to_value());
+        summary["studioQuality"] = crate::data::wire(quality);
     }
     let comp = summary;
     let choice = options.opaque.get("studioQuality").and_then(Value::as_str);
@@ -252,8 +252,8 @@ pub fn plan(snapshot: &Snapshot, options: &Options, time: f64) -> Result<Plan, S
     if options.format == Format::Json {
         let name = root
             .get("name")
-            .map(|n| n.to_value())
-            .and_then(|v| v.as_str().map(str::to_owned))
+            .and_then(pm_model::Node::as_str)
+            .map(str::to_owned)
             .unwrap_or_default();
         return Ok(Plan {
             settings: None,
@@ -278,10 +278,7 @@ pub fn plan(snapshot: &Snapshot, options: &Options, time: f64) -> Result<Plan, S
         }
         (time, time + rate.den() as f64 / rate.num() as f64)
     } else if options.range == "work" {
-        let work = comp
-            .get("work")
-            .map(|n| n.to_value())
-            .ok_or("Work area is not set")?;
+        let work = comp.get("work").ok_or("Work area is not set")?;
         let a = work
             .as_array()
             .filter(|a| a.len() == 2)
@@ -495,8 +492,8 @@ pub fn portable_with_extensions(
             let mime = record
                 .get("mimeType")
                 .or_else(|| record.get("mime"))
-                .map(|n| n.to_value())
-                .and_then(|v| v.as_str().map(str::to_owned))
+                .and_then(pm_model::Node::as_str)
+                .map(str::to_owned)
                 .unwrap_or_else(|| "application/octet-stream".into());
             store.media_mut().insert(MediaEntry {
                 id: id.clone(),

@@ -1,6 +1,9 @@
 //! Ordered, asynchronous resolution. A pending decision has no deadline.
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::{
+    collections::{BTreeSet, HashMap, VecDeque},
+    sync::{Arc, OnceLock},
+};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Binding {
     pub id: String,
@@ -12,8 +15,14 @@ pub struct Binding {
     pub repeat: bool,
     pub loose: bool,
 }
+pub fn shipped_bindings() -> &'static [Binding] {
+    static TABLE: OnceLock<Vec<Binding>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        serde_json::from_str(include_str!("../data/keymap.json")).expect("frozen W1 table")
+    })
+}
 pub fn shipped() -> Vec<Binding> {
-    serde_json::from_str(include_str!("../data/keymap.json")).expect("frozen W1 table")
+    shipped_bindings().to_vec()
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Class {
@@ -35,10 +44,6 @@ pub fn class(command: &str) -> Class {
     } else {
         Class::MayDecline
     }
-}
-/// An explicit transition refusal must not become the loose Duplicate chord.
-fn transition_refusal_is_consumed(binding: Option<&Binding>) -> bool {
-    binding.is_some_and(|binding| binding.command == "addDefaultTransition")
 }
 /// The chord of a press (and the rest of its gesture) queued behind keys
 /// still waiting: no binding has it, so it replays in its turn.
@@ -65,64 +70,110 @@ pub enum Effect {
 }
 #[derive(Default)]
 pub struct Resolver {
-    pub bindings: Vec<Binding>,
+    by_key: HashMap<String, Vec<Arc<Binding>>>,
     queue: VecDeque<Key>,
-    pending: Option<(Key, Vec<Binding>, usize)>,
-    bypassed: HashMap<u64, Box<Resolver>>,
-    bypass_lane: bool,
-    waiting_replay: Option<u64>,
+    pending: Option<Pending>,
+    bypassed: HashMap<u64, Pending>,
 }
-fn parts(chord: &str) -> (BTreeSet<&str>, &str) {
+
+enum Pending {
+    Command {
+        token: u64,
+        fallbacks: std::vec::IntoIter<Arc<Binding>>,
+        consume_decline: bool,
+    },
+    Replay(u64),
+}
+
+fn parts(chord: &str) -> (&str, &str) {
     // A literal plus is represented by a trailing + (cmd+shift++).
     let split = if chord.ends_with("++") {
         chord.len() - 1
     } else {
         chord.rfind('+').map_or(0, |i| i + 1)
     };
-    let key = &chord[split..];
-    let mods = chord[..split]
-        .split('+')
-        .filter(|m| !m.is_empty())
-        .collect();
-    (mods, key)
+    chord.split_at(split)
 }
-fn matches(binding: &Binding, key: &Key) -> bool {
-    if key.field && !binding.in_fields || key.repeat && !binding.repeat {
-        return false;
-    }
-    if binding.chord == key.chord {
-        return true;
-    }
-    if !binding.loose {
-        return false;
-    }
-    let (bm, bk) = parts(&binding.chord);
-    let (km, kk) = parts(&key.chord);
-    let semantic = |s: BTreeSet<&str>| {
-        s.into_iter()
-            .map(|m| {
-                if m == "cmd" || m == "ctrl" {
-                    "primary"
-                } else {
-                    m
-                }
-            })
-            .map(str::to_string)
-            .collect::<BTreeSet<_>>()
-    };
-    let (bm, km) = (semantic(bm), semantic(km));
-    bk == kk && bm.is_subset(&km)
+
+fn modifiers(prefix: &str) -> impl Iterator<Item = &str> {
+    prefix.split('+').filter(|m| !m.is_empty())
 }
+
+fn semantic(modifier: &str) -> &str {
+    match modifier {
+        "cmd" | "ctrl" => "primary",
+        other => other,
+    }
+}
+
 impl Resolver {
     pub fn new() -> Self {
         Self::with(shipped())
     }
-    /// A resolver over `bindings` (the shell gives it the keymap in use).
     pub fn with(bindings: Vec<Binding>) -> Self {
-        Self {
-            bindings,
-            ..Default::default()
+        let mut resolver = Self::default();
+        resolver.set_bindings(bindings);
+        resolver
+    }
+    /// Keep pending decisions on their original bindings. Queued keys use
+    /// the new table when their turn arrives.
+    pub fn set_bindings(&mut self, bindings: impl IntoIterator<Item = Binding>) {
+        self.by_key.clear();
+        for binding in bindings {
+            self.add_binding(binding);
         }
+    }
+    pub fn add_binding(&mut self, binding: Binding) {
+        let (_, token) = parts(&binding.chord);
+        self.by_key
+            .entry(token.to_owned())
+            .or_default()
+            .push(Arc::new(binding));
+    }
+    fn candidates(&self, key: &Key) -> Vec<Arc<Binding>> {
+        let (pressed, token) = parts(&key.chord);
+        let mut matched: Vec<_> = self
+            .by_key
+            .get(token)
+            .into_iter()
+            .flatten()
+            .filter(|b| {
+                if key.field && !b.in_fields || key.repeat && !b.repeat {
+                    return false;
+                }
+                if b.chord == key.chord {
+                    return true;
+                }
+                if !b.loose {
+                    return false;
+                }
+                let (required, _) = parts(&b.chord);
+                modifiers(required).all(|m| modifiers(pressed).any(|p| semantic(p) == semantic(m)))
+            })
+            .cloned()
+            .collect();
+        if key.chord == "cmd+." && !key.repeat {
+            matched.push(Arc::new(Binding {
+                id: "shell.cancel".into(),
+                chord: key.chord.clone(),
+                command: "cancel".into(),
+                args: vec![],
+                priority: i32::MAX,
+                in_fields: true,
+                repeat: false,
+                loose: false,
+            }));
+        }
+        // Stable ties keep the order in the keymap. Specificity counts distinct
+        // physical modifiers, even when Cmd and Ctrl matched as the same primary.
+        matched.sort_by_key(|b| {
+            (
+                b.priority,
+                b.chord != key.chord,
+                std::cmp::Reverse(modifiers(parts(&b.chord).0).collect::<BTreeSet<_>>().len()),
+            )
+        });
+        matched
     }
     pub fn submit(&mut self, key: Key) -> Vec<Effect> {
         if key.compat {
@@ -131,14 +182,8 @@ impl Resolver {
         // Escape typed into a text field waits behind the keys typed before
         // it: ahead of them it ended the edit (blurField) with the last keys
         // still queued, and they then reached the editor as shortcuts.
-        let typed_behind = key.field
-            && key.chord == "escape"
-            && (!self.queue.is_empty() || self.pending.is_some() || self.waiting_replay.is_some());
-        if matches!(key.chord.as_str(), "escape" | "cmd+." | "cmd+q")
-            && !key.up
-            && !self.bypass_lane
-            && !typed_behind
-        {
+        let typed_behind = key.field && key.chord == "escape" && self.busy();
+        if matches!(key.chord.as_str(), "escape" | "cmd+." | "cmd+q") && !key.up && !typed_behind {
             if key.chord == "cmd+q" {
                 return vec![Effect::Dispatch {
                     token: key.token,
@@ -147,136 +192,104 @@ impl Resolver {
                     class: Class::NeverDeclines,
                 }];
             }
-            let mut lane = Self {
-                bindings: self.bindings.clone(),
-                bypass_lane: true,
-                ..Default::default()
-            };
-            if key.chord == "cmd+." {
-                lane.bindings.push(Binding {
-                    id: "shell.cancel".into(),
-                    chord: "cmd+.".into(),
-                    command: "cancel".into(),
-                    args: vec![],
-                    priority: i32::MAX,
-                    in_fields: true,
-                    repeat: false,
-                    loose: false,
-                });
-            }
-            let token = key.token;
-            let effects = lane.submit(key);
-            if lane.pending_token().is_some() || lane.waiting_replay.is_some() {
-                self.bypassed.insert(token, Box::new(lane));
-            }
-            return effects;
+            return vec![self.dispatch(key.token, self.candidates(&key).into_iter(), true)];
         }
         self.queue.push_back(key);
-        self.drain()
-    }
-    fn drain(&mut self) -> Vec<Effect> {
         let mut out = vec![];
-        while self.pending.is_none() && self.waiting_replay.is_none() {
+        self.drain(&mut out);
+        out
+    }
+    fn drain(&mut self, out: &mut Vec<Effect>) {
+        while self.pending.is_none() {
             let Some(key) = self.queue.pop_front() else {
                 break;
             };
-            if key.up || key.chord == POINTER {
-                self.waiting_replay = Some(key.token);
-                out.push(Effect::Replay(key.token));
-                break;
-            }
-            let mut bindings: Vec<_> = self
-                .bindings
-                .iter()
-                .enumerate()
-                .filter(|(_, b)| matches(b, &key))
-                .map(|(i, b)| (i, b.clone()))
-                .collect();
-            bindings.sort_by_key(|(i, b)| {
-                (
-                    b.priority,
-                    b.chord != key.chord,
-                    std::cmp::Reverse(parts(&b.chord).0.len()),
-                    *i,
-                )
-            });
-            let candidates = bindings.into_iter().map(|(_, b)| b).collect();
-            self.pending = Some((key, candidates, 0));
-            out.extend(self.advance());
+            let bindings = if key.up || key.chord == POINTER {
+                Vec::new()
+            } else {
+                self.candidates(&key)
+            };
+            out.push(self.dispatch(key.token, bindings.into_iter(), false));
         }
-        out
     }
-    fn advance(&mut self) -> Vec<Effect> {
-        let Some((key, bindings, index)) = self.pending.as_mut() else {
-            return vec![];
-        };
-        if let Some(binding) = bindings.get(*index) {
+    fn dispatch(
+        &mut self,
+        token: u64,
+        mut fallbacks: std::vec::IntoIter<Arc<Binding>>,
+        bypass: bool,
+    ) -> Effect {
+        let (effect, pending) = if let Some(binding) = fallbacks.next() {
             let class = class(&binding.command);
+            // A refused transition must never fall through to loose Cmd+D (Duplicate).
+            let consume_decline = binding.command == "addDefaultTransition";
             let effect = Effect::Dispatch {
-                token: key.token,
+                token,
                 command: binding.command.clone(),
                 args: binding.args.clone(),
                 class,
             };
             if class == Class::NeverDeclines {
-                self.pending = None;
+                return effect;
             }
-            vec![effect]
+            (
+                effect,
+                Pending::Command {
+                    token,
+                    fallbacks,
+                    consume_decline,
+                },
+            )
         } else {
-            let token = key.token;
-            self.pending = None;
-            self.waiting_replay = Some(token);
-            vec![Effect::Replay(token)]
+            (Effect::Replay(token), Pending::Replay(token))
+        };
+        if bypass {
+            self.bypassed.insert(token, pending);
+        } else {
+            self.pending = Some(pending);
         }
+        effect
     }
     pub fn resolve(&mut self, token: u64, handled: bool) -> Vec<Effect> {
-        if let Some(mut lane) = self.bypassed.remove(&token) {
-            let effects = lane.resolve(token, handled);
-            if lane.pending_token().is_some() || lane.waiting_replay.is_some() {
-                self.bypassed.insert(token, lane);
-            }
-            return effects;
-        }
-        let Some((key, bindings, index)) = self.pending.as_mut() else {
+        let (pending, bypass) = match self.bypassed.get(&token) {
+            Some(Pending::Command { .. }) => (self.bypassed.remove(&token), true),
+            None if self.pending_token() == Some(token) => (self.pending.take(), false),
+            _ => return vec![],
+        };
+        let Some(Pending::Command {
+            fallbacks,
+            consume_decline,
+            ..
+        }) = pending
+        else {
             return vec![];
         };
-        if key.token != token {
-            return vec![];
-        }
-        // Wait for the transition result, preserving input order, but never
-        // turn its refusal into the older loose Cmd+D Duplicate binding.
-        let handled = handled || transition_refusal_is_consumed(bindings.get(*index));
-        let mut out = vec![];
-        if handled {
-            self.pending = None;
-            out.push(Effect::Consumed(token));
+        let mut out = vec![if handled || consume_decline {
+            Effect::Consumed(token)
         } else {
-            *index += 1;
-            out.extend(self.advance());
+            self.dispatch(token, fallbacks, bypass)
+        }];
+        if !bypass {
+            self.drain(&mut out);
         }
-        out.extend(self.drain());
         out
     }
     pub fn replayed(&mut self, token: u64) -> Vec<Effect> {
-        if let Some(mut lane) = self.bypassed.remove(&token) {
-            let effects = lane.replayed(token);
-            if lane.pending.is_some() || lane.waiting_replay.is_some() {
-                self.bypassed.insert(token, lane);
+        let mut out = vec![];
+        if let Some(pending) = self.bypassed.get(&token) {
+            if matches!(pending, Pending::Replay(_)) {
+                self.bypassed.remove(&token);
             }
-            return effects;
+        } else if self.waiting_replay() == Some(token) {
+            self.pending = None;
+            self.drain(&mut out);
         }
-        if self.waiting_replay == Some(token) {
-            self.waiting_replay = None;
-            self.drain()
-        } else {
-            vec![]
-        }
+        out
     }
     /// Input still waiting its turn: keys queued, a command not yet answered,
     /// or one posted for replay. A press made now joins the queue rather
     /// than act before them (a click after ⌘T acts with the new tool).
     pub fn busy(&self) -> bool {
-        !self.queue.is_empty() || self.pending.is_some() || self.waiting_replay.is_some()
+        !self.queue.is_empty() || self.pending.is_some()
     }
     /// A press has been delivered and may have moved the keyboard (a click
     /// that opened a text): the keys queued behind it go where it now is.
@@ -292,10 +305,16 @@ impl Resolver {
     }
     /// The key posted for replay that has not been reported replayed.
     pub fn waiting_replay(&self) -> Option<u64> {
-        self.waiting_replay
+        match self.pending {
+            Some(Pending::Replay(token)) => Some(token),
+            _ => None,
+        }
     }
     pub fn pending_token(&self) -> Option<u64> {
-        self.pending.as_ref().map(|p| p.0.token)
+        match self.pending {
+            Some(Pending::Command { token, .. }) => Some(token),
+            _ => None,
+        }
     }
 }
 

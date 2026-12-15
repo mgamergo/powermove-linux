@@ -869,7 +869,7 @@ fn codex_entry_text(exe: &Path, profile: &Path, eol: &str) -> String {
     )
 }
 
-fn codex_newline_before(bytes: &[u8], mut pos: usize) -> usize {
+fn codex_newline_before(bytes: &[u8], pos: usize) -> usize {
     if pos >= 2 && &bytes[pos - 2..pos] == b"\r\n" {
         return 2;
     }

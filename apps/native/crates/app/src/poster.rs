@@ -152,7 +152,10 @@ pub(crate) fn frame_of(published: &pm_kernel::Published) -> ((u32, u32), Option<
         let open = published.snapshot.open_comp();
         pm_kernel::model::comp_node(root, open.as_deref()).unwrap_or(root)
     });
-    let number = |key: &str| comp.and_then(|c| c.get(key)).and_then(crate::node_number);
+    let number = |key: &str| {
+        comp.and_then(|c| c.get(key))
+            .and_then(pm_model::Node::as_f64)
+    };
     (
         (
             number("w").map_or(1920, |w| w.max(2.) as u32),

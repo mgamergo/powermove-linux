@@ -17,6 +17,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 unicode-segmentation = "1"
 [target.'cfg(target_os = "linux")'.dependencies]
 zeroize = "1"
+pm-surface = { path = "../surface" }
 gpui = { package = "gpui-ce", path = "../../vendor/gpui-ce/crates/gpui", default-features = false, features = ["frame-capture"] }
 gpui_linux = { package = "gpui_ce_linux", path = "../../vendor/gpui-ce/crates/gpui_linux", features = ["frame-capture"] }
 

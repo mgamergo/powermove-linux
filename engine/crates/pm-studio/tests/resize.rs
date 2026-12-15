@@ -12,11 +12,13 @@ fn resized_targets_keep_the_scene_and_match_a_fresh_final_render() {
     resized.trace(4, 4, true, 64);
     resized.finish(0);
     // Shrink, grow, then return to a previous size. No scene upload is repeated.
-    for (width, height) in [(96, 54), (160, 90), (128, 72)] {
+    for (width, height) in [(96, 54), (97, 55), (160, 90), (128, 72)] {
         assert!(resized.resize(width, height).unwrap());
         assert_eq!(resized.samples, 0);
         assert!(!resized.resize(width, height).unwrap());
         resized.trace(4, 4, true, 64);
+        assert!(resized.sample_counts().iter().all(|&count| count == 4.));
+        assert!(resized.first_hit_ids().iter().any(|&id| id != 0));
         let actual = resized.finish(0).0;
         let mut fresh = Renderer::new(width, height).unwrap();
         fresh.set_scene(&scene, &prepared);

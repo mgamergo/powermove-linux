@@ -1,6 +1,8 @@
 /** On-disk corpus formats. Shapes are documented in docs/engine/corpus.md. */
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { encodePng } from './png';
 
@@ -36,6 +38,16 @@ export function writeFile(root: string, relative: string, bytes: Uint8Array | st
   writeFileSync(file, bytes);
   const length = typeof bytes === 'string' ? Buffer.byteLength(bytes) : bytes.length;
   return { file: relative, bytes: length, sha256: sha256(bytes) };
+}
+
+export function encodeMedia(format: string, tool: string, args: (output: string, input: string) => string[], png?: Uint8Array): Uint8Array {
+  const dir = mkdtempSync(path.join(tmpdir(), 'pm-corpus-encode-'));
+  try {
+    const input = path.join(dir, 'source.png'), output = path.join(dir, `out.${format}`);
+    if (png) writeFileSync(input, png);
+    execFileSync(tool, args(output, input), { stdio: ['ignore', 'ignore', 'pipe'] });
+    return readFileSync(output);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
 export function writePng(root: string, relative: string, width: number, height: number, rgba: Uint8Array, text: Record<string, string>): FileRecord {

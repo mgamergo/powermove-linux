@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     ops::Range,
+    sync::{Arc, OnceLock},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -45,7 +46,7 @@ pub struct Op {
     pub font_size: f64,
     pub detail: Value,
     /// Sampled, softened channels for the native painter, which needs no wire encoding.
-    pub waveform: Option<std::sync::Arc<[Vec<f32>]>>,
+    pub waveform: Option<Arc<[Vec<f32>]>>,
     pub clip: Option<Rect>,
     /// A keyframe glyph identical to the key op before it at the same device
     /// half-pixel: painting it changes nothing. It stays for hit testing and
@@ -322,6 +323,101 @@ pub struct Clip {
     /// A video clip's media asset: a tall row draws its filmstrip.
     pub filmstrip: Option<String>,
 }
+/// An unchanged layer can share a single paint row between publications.
+/// Cloning a layer to edit it must drop the memoized row.
+#[derive(Debug, Default)]
+pub(crate) struct LayerPaint(OnceLock<Arc<PaintRow>>);
+
+impl Clone for LayerPaint {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+/// Everything about a clip that can change without replacing its layer.
+struct ClipPresentation {
+    span: (f64, f64),
+    label: Label,
+    media: Media,
+    audio: Option<Option<Waveform>>,
+    cues: Vec<CueMark>,
+    selected: bool,
+    transition: Option<Edge>,
+}
+
+impl ClipPresentation {
+    fn layer_row(
+        self,
+        layer: &crate::Layer,
+        depth: usize,
+        title: String,
+        marks: impl FnOnce(&crate::Layer) -> Vec<Key>,
+    ) -> Arc<PaintRow> {
+        // Never retain media buffers or transient selection in the layer.
+        let reusable = !self.selected
+            && self.transition.is_none()
+            && self.audio.is_none()
+            && self.cues.is_empty();
+        if reusable
+            && let Some(paint) = layer.paint.0.get()
+            && paint.depth == depth
+            && paint.accessibility_label == title
+            && let RowContent::Layer {
+                clip: Some(clip), ..
+            } = &paint.content
+            && self.span == (clip.from, clip.duration)
+            && self.label == clip.label
+            && self.media == clip.media
+        {
+            return paint.clone();
+        }
+        let paint = Arc::new(PaintRow {
+            id: layer.row_id.clone(),
+            accessibility_label: title,
+            depth,
+            selected: self.selected,
+            hovered: false,
+            focused: false,
+            content: RowContent::Layer {
+                clip: Some(self.clip(layer)),
+                summary: layer.summary(marks),
+            },
+        });
+        if reusable {
+            let _ = layer.paint.0.set(paint.clone());
+        }
+        paint
+    }
+
+    fn clip(self, layer: &crate::Layer) -> Clip {
+        Clip {
+            id: layer.id.clone(),
+            name: layer.name.to_string_lossy(),
+            from: self.span.0,
+            duration: self.span.1,
+            label: self.label,
+            selected: self.selected,
+            locked: layer.effectively_locked,
+            hidden: !layer.visible,
+            media: self.media,
+            audio: self.audio,
+            muted: layer.audio_muted || (layer.kind == "audio" && !layer.visible),
+            level: level_of(layer),
+            trim: None,
+            missing_effect: layer.missing_effects.first().cloned(),
+            cues: self.cues,
+            transitions: layer
+                .transitions
+                .each_ref()
+                .map(|t| t.as_ref().map(|t| t.duration)),
+            transition_selected: self.transition,
+            filmstrip: (layer.kind == "video")
+                .then(|| layer.asset.clone())
+                .flatten(),
+        }
+    }
+}
+
 /// One caption cue on its clip, in composition seconds.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CueMark {
@@ -342,12 +438,12 @@ pub fn parse_cue_op(id: &str) -> Option<(&str, &str)> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Waveform {
     /// What the clip's media sounds like, at every zoom.
-    pub levels: std::sync::Arc<crate::waveform::Levels>,
+    pub levels: Arc<crate::waveform::Levels>,
     /// Media seconds skipped before the clip starts.
     pub trim: f64,
     /// A retimed or reversed clip's media time, sampled evenly over the
     /// clip (`crate::waveform::mapped`); `None`: the trim, at speed 1.
-    pub map: Option<std::sync::Arc<[f64]>>,
+    pub map: Option<Arc<[f64]>>,
 }
 /// The last sampled region of each native clip. Zoom resamples at the
 /// current zoom, while key drags and other redraws reuse the same peaks.
@@ -362,7 +458,7 @@ struct CachedWaveform {
     step: f64,
     count: usize,
     stereo: bool,
-    peaks: std::sync::Arc<[Vec<f32>]>,
+    peaks: Arc<[Vec<f32>]>,
 }
 impl WaveformCache {
     pub fn retain(&mut self, visible: &Frame) {
@@ -381,13 +477,13 @@ impl WaveformCache {
         step: f64,
         count: usize,
         stereo: bool,
-        read: impl FnOnce() -> std::sync::Arc<[Vec<f32>]>,
-    ) -> std::sync::Arc<[Vec<f32>]> {
+        read: impl FnOnce() -> Arc<[Vec<f32>]>,
+    ) -> Arc<[Vec<f32>]> {
         if let Some(cached) = self.clips.get(&clip.id)
-            && std::sync::Arc::ptr_eq(&cached.source.levels, &w.levels)
+            && Arc::ptr_eq(&cached.source.levels, &w.levels)
             && cached.source.trim == w.trim
             && match (&cached.source.map, &w.map) {
-                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                 (None, None) => true,
                 _ => false,
             }
@@ -432,7 +528,7 @@ impl Waveform {
     pub fn from_peaks(peaks: &[f32], rate: f64, trim: f64) -> Self {
         let pairs: Vec<[f32; 2]> = peaks.iter().map(|p| [*p, *p]).collect();
         Waveform {
-            levels: std::sync::Arc::new(crate::waveform::Levels::new(rate, 1, &pairs, &pairs)),
+            levels: Arc::new(crate::waveform::Levels::new(rate, 1, &pairs, &pairs)),
             trim,
             map: None,
         }
@@ -447,7 +543,7 @@ pub enum Edge {
 pub enum RowContent {
     Layer {
         clip: Option<Clip>,
-        summary: std::sync::Arc<[Key]>,
+        summary: Arc<[Key]>,
     },
     Property {
         state: KeyState,
@@ -584,23 +680,105 @@ impl SceneSelection {
     }
 }
 
+/// Only row identity, depth and the two row heights affect the vertical
+/// layout. Key times, clip spans and selection stay with each publication.
+#[derive(Debug)]
+pub(crate) struct RowLayout {
+    heights: [f32; 2],
+    tops: Vec<f64>,
+    layer_rows: Vec<Option<usize>>,
+    layer_ends: Vec<usize>,
+    property_layers: Vec<Option<String>>,
+    property_positions: HashMap<String, Vec<usize>>,
+    positions: HashMap<String, usize>,
+}
+
+impl RowLayout {
+    fn for_rows(
+        rows: &[Arc<PaintRow>],
+        t: &Tokens,
+        model: Option<&crate::TimelineModel>,
+    ) -> Result<Arc<Self>, Error> {
+        let heights = [t.metrics.track_row, t.metrics.property_row];
+        // Tracks have their own lane order and linked audio rows.
+        let cache = model
+            .filter(|m| m.mode == crate::TimelineMode::Layers)
+            .map(|m| &m.row_layout);
+        if let Some(layout) = cache.and_then(|cache| cache.get())
+            && layout.heights == heights
+        {
+            return Ok(layout.clone());
+        }
+        let mut tops = Vec::with_capacity(rows.len() + 1);
+        tops.push(0.);
+        let mut positions = HashMap::with_capacity(rows.len());
+        let mut property_layers = Vec::with_capacity(rows.len());
+        let mut property_positions: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut layer_rows = Vec::with_capacity(rows.len());
+        let mut layer_ends = vec![rows.len(); rows.len()];
+        let mut ancestors: Vec<(usize, usize)> = Vec::new();
+        let mut layer = None;
+        for (i, row) in rows.iter().enumerate() {
+            if positions.insert(row.id.clone(), i).is_some() {
+                return Err(Error::DuplicateId);
+            }
+            let property = match &row.content {
+                RowContent::Layer { .. } => {
+                    while ancestors
+                        .last()
+                        .is_some_and(|&(_, depth)| depth >= row.depth)
+                    {
+                        let (ancestor, _) = ancestors.pop().unwrap();
+                        layer_ends[ancestor] = i;
+                    }
+                    ancestors.push((i, row.depth));
+                    layer = Some(i);
+                    None
+                }
+                RowContent::Property { .. } => match crate::v4::parse_row(&row.id) {
+                    Ok(crate::RowId::Property { layer_id, .. }) => {
+                        property_positions
+                            .entry(layer_id.clone())
+                            .or_default()
+                            .push(i);
+                        Some(layer_id)
+                    }
+                    _ => None,
+                },
+                RowContent::Track { .. } => None,
+            };
+            property_layers.push(property);
+            layer_rows.push(layer);
+            tops.push(tops.last().unwrap() + row.height(t));
+        }
+        let layout = Arc::new(Self {
+            heights,
+            tops,
+            layer_rows,
+            layer_ends,
+            property_layers,
+            property_positions,
+            positions,
+        });
+        if let Some(cache) = cache {
+            let _ = cache.set(layout.clone());
+        }
+        Ok(layout)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Scene {
-    rows: std::sync::Arc<Vec<std::sync::Arc<PaintRow>>>,
+    rows: Arc<Vec<Arc<PaintRow>>>,
     // The previewed start and its offset from the stored layer start.
     time_preview: HashMap<String, (f64, f64)>,
-    clip_styles: std::sync::Arc<ClipStyles>,
-    label_colors: std::sync::Arc<HashMap<String, String>>,
+    clip_styles: Arc<ClipStyles>,
+    label_colors: Arc<HashMap<String, String>>,
     label_mode: bool,
-    tops: std::sync::Arc<Vec<f64>>,
-    layer_rows: std::sync::Arc<Vec<Option<usize>>>,
-    layer_ends: std::sync::Arc<Vec<usize>>,
-    property_layers: std::sync::Arc<Vec<Option<String>>>,
-    property_positions: std::sync::Arc<HashMap<String, Vec<usize>>>,
-    positions: std::sync::Arc<HashMap<String, usize>>,
-    control_times: std::sync::Arc<HashMap<String, std::sync::Arc<[f64]>>>,
-    track_ends: std::sync::Arc<HashMap<String, Vec<f64>>>,
-    vector_rows: std::sync::Arc<HashMap<String, VectorRow>>,
+    layout: Arc<RowLayout>,
+    control_times: Arc<HashMap<String, Arc<[f64]>>>,
+    track_ends: Arc<HashMap<String, Vec<f64>>>,
+    vector_rows: Arc<HashMap<String, VectorRow>>,
     pub duration: f64,
     pub fps: f64,
     pub work_area: (f64, f64),
@@ -615,10 +793,10 @@ pub struct Scene {
     /// The ruler labels in timecode (`rulerTimecode`).
     pub timecode: bool,
     pub bars: Vec<Bar>,
-    stagger: std::sync::Arc<HashMap<String, Vec<crate::stagger::Band>>>,
-    transitions: std::sync::Arc<HashMap<String, Vec<TransitionCapsule>>>,
-    clip_selection: std::sync::Arc<HashSet<String>>,
-    selection: Option<std::sync::Arc<SceneSelection>>,
+    stagger: Arc<HashMap<String, Vec<crate::stagger::Band>>>,
+    transitions: Arc<HashMap<String, Vec<TransitionCapsule>>>,
+    clip_selection: Arc<HashSet<String>>,
+    selection: Option<Arc<SceneSelection>>,
     transition_selection: Option<Option<(String, String)>>,
     /// The timeline holds the keyboard: selected rows take the accent tint
     /// then, the neutral selection fill otherwise (the Mac convention, PM-367).
@@ -725,7 +903,7 @@ pub trait ModelPresenter {
     }
 }
 impl Scene {
-    pub fn set_clip_appearance(&mut self, styles: std::sync::Arc<ClipStyles>, label_mode: bool) {
+    pub fn set_clip_appearance(&mut self, styles: Arc<ClipStyles>, label_mode: bool) {
         self.clip_styles = styles;
         self.label_mode = label_mode;
     }
@@ -752,7 +930,7 @@ impl Scene {
                     .map(|layer| (id.clone(), (*from, from - layer.from)))
             })
             .collect();
-        let rows = std::sync::Arc::make_mut(&mut self.rows);
+        let rows = Arc::make_mut(&mut self.rows);
         for (layer, &(from, offset)) in &offsets {
             let indexed = model
                 .index
@@ -763,19 +941,17 @@ impl Scene {
                     .time_preview
                     .get(layer)
                     .map_or(0., |&(_, offset)| offset);
-            if let Some(&i) = self.positions.get(&indexed.row_id) {
+            if let Some(&i) = self.layout.positions.get(&indexed.row_id) {
                 let row = &mut rows[i];
                 let is_non_empty_group =
                     indexed.kind == "group" && model.index.group_has_children(layer);
                 let moving = !is_non_empty_group
                     && matches!(&row.content, RowContent::Layer { clip: Some(clip), .. } if clip.from != from);
                 if (delta != 0. || moving)
-                    && let RowContent::Layer { clip, summary } =
-                        &mut std::sync::Arc::make_mut(row).content
+                    && let RowContent::Layer { clip, summary } = &mut Arc::make_mut(row).content
                 {
                     if self.stagger.contains_key(layer)
-                        && let Some(bands) =
-                            std::sync::Arc::make_mut(&mut self.stagger).get_mut(layer)
+                        && let Some(bands) = Arc::make_mut(&mut self.stagger).get_mut(layer)
                     {
                         for band in bands {
                             band.start += delta;
@@ -785,7 +961,7 @@ impl Scene {
                     if !is_non_empty_group && let Some(clip) = clip {
                         clip.from = from;
                     }
-                    for key in std::sync::Arc::make_mut(summary) {
+                    for key in Arc::make_mut(summary) {
                         key.seconds += delta;
                     }
                 }
@@ -793,8 +969,14 @@ impl Scene {
             if delta == 0. {
                 continue;
             }
-            for &i in self.property_positions.get(layer).into_iter().flatten() {
-                let row = std::sync::Arc::make_mut(&mut rows[i]);
+            for &i in self
+                .layout
+                .property_positions
+                .get(layer)
+                .into_iter()
+                .flatten()
+            {
+                let row = Arc::make_mut(&mut rows[i]);
                 let RowContent::Property { keys, state } = &mut row.content else {
                     continue;
                 };
@@ -808,7 +990,7 @@ impl Scene {
                 } else {
                     KeyState::Animated
                 };
-                std::sync::Arc::make_mut(&mut self.control_times).insert(
+                Arc::make_mut(&mut self.control_times).insert(
                     row.id.clone(),
                     keys.iter().map(|k| k.seconds).collect::<Vec<_>>().into(),
                 );
@@ -876,7 +1058,7 @@ impl Scene {
             let mut visiting = HashSet::new();
             for ordinal in affected_groups {
                 let indexed = &model.index.layers[ordinal];
-                let Some(&row_index) = self.positions.get(&indexed.row_id) else {
+                let Some(&row_index) = self.layout.positions.get(&indexed.row_id) else {
                     continue;
                 };
                 if let Some((start, end)) =
@@ -891,7 +1073,7 @@ impl Scene {
                     if changed
                         && let RowContent::Layer {
                             clip: Some(clip), ..
-                        } = &mut std::sync::Arc::make_mut(&mut rows[row_index]).content
+                        } = &mut Arc::make_mut(&mut rows[row_index]).content
                     {
                         clip.from = start;
                         clip.duration = duration;
@@ -936,21 +1118,27 @@ impl Scene {
             .into_iter()
             .map(|(l, _, k)| (l.id.as_str(), k.id.as_str()))
             .collect();
-        let keys = |layer: &crate::Layer, channels: Vec<&crate::Channel>| {
-            channels
-                .into_iter()
-                .flat_map(|ch| ch.keys.iter())
-                .map(|k| Key {
-                    id: k.id.clone(),
-                    seconds: layer.from + k.time,
-                    selected: selected_keys.contains(&(layer.id.as_str(), k.id.as_str())),
-                    focused: false,
-                    interpolation: p.interpolation(k),
-                })
-                .collect::<Vec<_>>()
+        let key_mark = |layer: &crate::Layer, key: &crate::Key, selected| Key {
+            id: key.id.clone(),
+            seconds: layer.from + key.time,
+            selected,
+            focused: false,
+            interpolation: p.interpolation(key),
+        };
+        let presentation = |layer: &crate::Layer| ClipPresentation {
+            span: model.index.strip_span(layer),
+            label: p.layer_label(layer),
+            media: p.media(layer),
+            audio: p.waveform(layer),
+            cues: p.cues(layer),
+            selected: selected.contains(layer.id.as_str()),
+            transition: model
+                .transition
+                .as_ref()
+                .filter(|(id, _)| *id == layer.id)
+                .map(|(_, edge)| *edge),
         };
         let mut vector_rows = HashMap::new();
-        // Layers with a selected key: only their marks are copied to show it.
         let rows = model
             .rows()
             .iter()
@@ -969,7 +1157,7 @@ impl Scene {
                     |layer| Cow::Borrowed(layer.row_id.as_str()),
                 );
                 if let Some(scene) = previous
-                    && let Some(row_index) = scene.positions.get(id.as_ref())
+                    && let Some(row_index) = scene.layout.positions.get(id.as_ref())
                     && scene.rows[*row_index].depth == row.depth
                 {
                     if let Some(decoration) = scene.vector_rows.get(id.as_ref()) {
@@ -977,61 +1165,27 @@ impl Scene {
                     }
                     return Ok(scene.rows[*row_index].clone());
                 }
-                let (content, is_selected) = match &row.id {
-                    RowId::Layer(id) => {
+                let content = match &row.id {
+                    RowId::Layer(_) => {
                         let layer = layer.expect("a layer row has an indexed layer");
-                        let summary = layer.summary(|layer| {
-                            keys(layer, layer.channels.iter().collect())
-                                .into_iter()
-                                .map(|key| Key {
-                                    selected: false,
-                                    ..key
-                                })
-                                .collect()
-                        });
-                        let (from, duration) = model.index.strip_span(layer);
-                        (
-                            RowContent::Layer {
-                                clip: Some(Clip {
-                                    id: id.clone(),
-                                    name: layer.name.to_string_lossy(),
-                                    from,
-                                    duration,
-                                    label: p.layer_label(layer),
-                                    selected: selected.contains(id.as_str()),
-                                    locked: layer.effectively_locked,
-                                    hidden: !layer.visible,
-                                    media: p.media(layer),
-                                    audio: p.waveform(layer),
-                                    muted: layer.audio_muted
-                                        || (layer.kind == "audio" && !layer.visible),
-                                    level: level_of(layer),
-                                    trim: None,
-                                    missing_effect: layer.missing_effects.first().cloned(),
-                                    cues: p.cues(layer),
-                                    transitions: layer
-                                        .transitions
-                                        .each_ref()
-                                        .map(|t| t.as_ref().map(|t| t.duration)),
-                                    transition_selected: model
-                                        .transition
-                                        .as_ref()
-                                        .filter(|(l, _)| *l == id.as_str())
-                                        .map(|(_, e)| *e),
-                                    filmstrip: (layer.kind == "video").then(|| layer.asset.clone()).flatten(),
-                                }),
-                                summary,
+                        return Ok(presentation(layer).layer_row(
+                            layer,
+                            row.depth,
+                            p.accessibility_label(&row.id),
+                            |layer| {
+                                layer
+                                    .channels
+                                    .iter()
+                                    .flat_map(|ch| &ch.keys)
+                                    .map(|key| key_mark(layer, key, false))
+                                    .collect()
                             },
-                            selected.contains(id.as_str()),
-                        )
+                        ));
                     }
-                    RowId::Effect { .. } | RowId::Path { .. } => (
-                        RowContent::Property {
-                            state: KeyState::Static,
-                            keys: vec![],
-                        },
-                        false,
-                    ),
+                    RowId::Effect { .. } | RowId::Path { .. } => RowContent::Property {
+                        state: KeyState::Static,
+                        keys: vec![],
+                    },
                     RowId::Property { layer_id, channel } => {
                         let layer = model.index.layer(layer_id).ok_or(Error::DuplicateId)?;
                         if let Some(decoration) =
@@ -1039,7 +1193,16 @@ impl Scene {
                         {
                             vector_rows.insert(id.to_string(), decoration);
                         }
-                        let keys = keys(layer, model.track_channels(layer_id, channel));
+                        let keys: Vec<_> = model
+                            .track_channels(layer_id, channel)
+                            .into_iter()
+                            .flat_map(|ch| &ch.keys)
+                            .map(|key| {
+                                let selected =
+                                    selected_keys.contains(&(layer_id.as_str(), key.id.as_str()));
+                                key_mark(layer, key, selected)
+                            })
+                            .collect();
                         let state = if keys.is_empty() {
                             KeyState::Static
                         } else if keys.iter().any(|k| (k.seconds - time).abs() <= 1e-5) {
@@ -1047,7 +1210,7 @@ impl Scene {
                         } else {
                             KeyState::Animated
                         };
-                        (RowContent::Property { state, keys }, false)
+                        RowContent::Property { state, keys }
                     }
                 };
                 let accessibility_label = match &row.id {
@@ -1063,11 +1226,11 @@ impl Scene {
                         .unwrap_or_else(|| p.accessibility_label(&row.id)),
                     _ => p.accessibility_label(&row.id),
                 };
-                Ok(std::sync::Arc::new(PaintRow {
+                Ok(Arc::new(PaintRow {
                     id: id.into_owned(),
                     accessibility_label,
                     depth: row.depth,
-                    selected: is_selected,
+                    selected: false,
                     hovered: false,
                     focused: false,
                     content,
@@ -1082,34 +1245,10 @@ impl Scene {
             for item in &layout.items {
                 let layer = model.index.layer(&item.id).ok_or(Error::DuplicateId)?;
                 lane_by_layer.insert(item.id.as_str(), (item.area, item.lane));
-                let (from, duration) = model.index.strip_span(layer);
-                clips.entry((item.area, item.lane)).or_default().push(Clip {
-                    id: item.id.clone(),
-                    name: layer.name.to_string_lossy(),
-                    from,
-                    duration,
-                    label: p.layer_label(layer),
-                    selected: selected.contains(item.id.as_str()),
-                    locked: layer.effectively_locked,
-                    hidden: !layer.visible,
-                    media: p.media(layer),
-                    audio: p.waveform(layer),
-                    muted: layer.audio_muted || (layer.kind == "audio" && !layer.visible),
-                    level: level_of(layer),
-                    trim: None,
-                    missing_effect: layer.missing_effects.first().cloned(),
-                    cues: p.cues(layer),
-                    transitions: layer
-                        .transitions
-                        .each_ref()
-                        .map(|t| t.as_ref().map(|t| t.duration)),
-                    transition_selected: model
-                        .transition
-                        .as_ref()
-                        .filter(|(l, _)| *l == item.id.as_str())
-                        .map(|(_, e)| *e),
-                    filmstrip: (layer.kind == "video").then(|| layer.asset.clone()).flatten(),
-                });
+                clips
+                    .entry((item.area, item.lane))
+                    .or_default()
+                    .push(presentation(layer).clip(layer));
             }
             let mut properties: HashMap<(Area, usize), Vec<_>> = HashMap::new();
             for row in rows {
@@ -1128,7 +1267,7 @@ impl Scene {
             } else {
                 vec![]
             };
-            let linked_rows = || -> Result<Vec<std::sync::Arc<PaintRow>>, Error> {
+            let linked_rows = || -> Result<Vec<Arc<PaintRow>>, Error> {
                 let mut out = vec![];
                 for (n, (_, ids)) in linked.iter().enumerate() {
                     let mut lane_clips = vec![];
@@ -1156,7 +1295,7 @@ impl Scene {
                             filmstrip: None,
                         });
                     }
-                    out.push(std::sync::Arc::new(PaintRow {
+                    out.push(Arc::new(PaintRow {
                         id: crate::tracks::linked_row_id(n),
                         accessibility_label: format!("Audio {}", n + 1),
                         depth: 0,
@@ -1176,7 +1315,7 @@ impl Scene {
                 {
                     tracks.extend(rows);
                 }
-                tracks.push(std::sync::Arc::new(PaintRow {
+                tracks.push(Arc::new(PaintRow {
                     id: json!(["track", format!("{area:?}"), lane]).to_string(),
                     accessibility_label: p
                         .track_accessibility_label(area, lane)
@@ -1200,11 +1339,32 @@ impl Scene {
         } else {
             rows
         };
-        let mut scene = Self::from_rows(rows, model.index.duration, model.index.fps, t, previous)?;
-        scene.vector_rows = std::sync::Arc::new(vector_rows);
-        scene.label_colors = previous.map(|scene| scene.label_colors.clone()).unwrap_or_else(||
-            std::sync::Arc::new(model.index.layers.iter()
-                .filter_map(|layer| Some((layer.id.clone(), layer.label_color.clone()?))).collect()));
+        let mut scene = Self::from_rows(
+            rows,
+            model.index.duration,
+            model.index.fps,
+            t,
+            previous,
+            Some(model),
+        )?;
+        scene.vector_rows = Arc::new(vector_rows);
+        scene.label_colors = previous
+            .map(|scene| scene.label_colors.clone())
+            .unwrap_or_else(|| {
+                Arc::new(
+                    model
+                        .index
+                        .layers
+                        .iter()
+                        .filter_map(|layer| {
+                            layer
+                                .label_color
+                                .as_ref()
+                                .map(|color| (layer.id.clone(), color.clone()))
+                        })
+                        .collect(),
+                )
+            });
         scene.label_mode = model.chrome.label_color_mode;
         scene.work_area = (model.index.work[0], model.index.work[1]);
         scene.markers = model
@@ -1225,13 +1385,13 @@ impl Scene {
         scene.timecode = model.chrome.ruler_timecode;
         if let Some(previous) = previous {
             scene.stagger = previous.stagger.clone();
-            scene.preview_selection(std::sync::Arc::new(SceneSelection::new(
+            scene.preview_selection(Arc::new(SceneSelection::new(
                 model.selection.layers(),
                 &model.selected_key_pairs(),
             )));
             return Ok(scene);
         }
-        scene.stagger = std::sync::Arc::new(
+        scene.stagger = Arc::new(
             model
                 .index
                 .layers
@@ -1264,11 +1424,10 @@ impl Scene {
                     let Some(transition) = layer.get(field) else {
                         continue;
                     };
-                    let Some(kind) = transition.get("type").and_then(crate::snapshot::as_str)
-                    else {
+                    let Some(kind) = transition.get("type").and_then(pm_model::Node::as_str) else {
                         continue;
                     };
-                    let peer = transition.get("paired").and_then(crate::snapshot::as_str);
+                    let peer = transition.get("paired").and_then(pm_model::Node::as_str);
                     let paired = peer.is_some();
                     if paired && edge == "out" {
                         continue;
@@ -1323,7 +1482,7 @@ impl Scene {
                         });
                 }
             }
-            scene.transitions = std::sync::Arc::new(transitions);
+            scene.transitions = Arc::new(transitions);
         }
         Ok(scene)
     }
@@ -1331,105 +1490,74 @@ impl Scene {
     /// Sort presentation indexes only; the source model's ordering is untouched.
     pub fn new(rows: Vec<PaintRow>, duration: f64, fps: f64, t: &Tokens) -> Result<Self, Error> {
         Self::from_rows(
-            rows.into_iter().map(std::sync::Arc::new).collect(),
+            rows.into_iter().map(Arc::new).collect(),
             duration,
             fps,
             t,
+            None,
             None,
         )
     }
 
     fn from_rows(
-        mut rows: Vec<std::sync::Arc<PaintRow>>,
+        mut rows: Vec<Arc<PaintRow>>,
         duration: f64,
         fps: f64,
         t: &Tokens,
         previous: Option<&Self>,
+        model: Option<&crate::TimelineModel>,
     ) -> Result<Self, Error> {
         if !duration.is_finite() || duration < 0. || !fps.is_finite() || fps <= 0. {
             return Err(Error::InvalidTime);
         }
-        let mut tops = Vec::with_capacity(rows.len() + 1);
-        tops.push(0.);
-        let mut positions = HashMap::with_capacity(rows.len());
-        let mut property_layers = Vec::with_capacity(rows.len());
-        let mut property_positions: HashMap<String, Vec<usize>> = HashMap::new();
+        let layout = RowLayout::for_rows(&rows, t, model)?;
         let mut control_times = HashMap::new();
         let mut track_ends = HashMap::new();
-        let mut layer_rows = Vec::with_capacity(rows.len());
-        let mut layer_ends = vec![rows.len(); rows.len()];
-        let mut ancestors: Vec<(usize, usize)> = Vec::new();
-        let mut layer = None;
-        for (i, row) in rows.iter_mut().enumerate() {
-            if row.id.is_empty()
-                || row.accessibility_label.is_empty()
-                || positions.insert(row.id.clone(), i).is_some()
-            {
+        for row in &mut rows {
+            if row.id.is_empty() || row.accessibility_label.is_empty() {
                 return Err(Error::DuplicateId);
             }
-            // Shared rows already passed validation and sorting in the previous scene.
-            if let Some(row) = std::sync::Arc::get_mut(row) {
+            // Model summaries are total-ordered when the layer is read.
+            // Rows shared with a previous scene have also been sorted.
+            if let Some(row) = Arc::get_mut(row) {
                 let sorted = |keys: &[Key]| keys.is_sorted_by(|a, b| a.seconds <= b.seconds);
-                let keys: &[Key] = match &mut row.content {
-                    RowContent::Layer { clip, summary } => {
-                        if clip.as_ref().is_some_and(|clip| !valid_clip(clip)) {
-                            return Err(Error::InvalidTime);
-                        }
-                        if !sorted(summary) {
-                            let mut keys = summary.to_vec();
-                            keys.sort_by(|a, b| a.seconds.total_cmp(&b.seconds));
-                            *summary = keys.into();
-                        }
-                        summary
+                match &mut row.content {
+                    RowContent::Layer { summary, .. } if model.is_none() && !sorted(summary) => {
+                        let mut keys = summary.to_vec();
+                        keys.sort_by(|a, b| a.seconds.total_cmp(&b.seconds));
+                        *summary = keys.into();
                     }
-                    RowContent::Property { keys, .. } => {
-                        if !sorted(keys) {
-                            keys.sort_by(|a, b| a.seconds.total_cmp(&b.seconds));
-                        }
-                        keys
+                    RowContent::Property { keys, .. } if !sorted(keys) => {
+                        keys.sort_by(|a, b| a.seconds.total_cmp(&b.seconds));
                     }
-                    RowContent::Track { clips } => {
-                        if clips.iter().any(|clip| !valid_clip(clip)) {
-                            return Err(Error::InvalidTime);
-                        }
-                        clips.sort_by(|a, b| a.from.total_cmp(&b.from));
-                        &[]
-                    }
-                };
-                if keys.iter().any(|key| !key.seconds.is_finite()) {
-                    return Err(Error::InvalidTime);
+                    RowContent::Track { clips } => clips.sort_by(|a, b| a.from.total_cmp(&b.from)),
+                    _ => {}
                 }
             }
-            let property = match &row.content {
-                RowContent::Layer { .. } => {
-                    while ancestors
-                        .last()
-                        .is_some_and(|&(_, depth)| depth >= row.depth)
-                    {
-                        let (ancestor, _) = ancestors.pop().unwrap();
-                        layer_ends[ancestor] = i;
+            // Infinite times and signed NaNs sort outside the finite interval.
+            let finite = |keys: &[Key]| {
+                keys.first().is_none_or(|k| k.seconds.is_finite())
+                    && keys.last().is_none_or(|k| k.seconds.is_finite())
+            };
+            match &row.content {
+                RowContent::Layer { clip, summary } => {
+                    if clip.as_ref().is_some_and(|c| !valid_clip(c)) || !finite(summary) {
+                        return Err(Error::InvalidTime);
                     }
-                    ancestors.push((i, row.depth));
-                    layer = Some(i);
-                    None
                 }
                 RowContent::Property { keys, .. } => {
+                    if !finite(keys) {
+                        return Err(Error::InvalidTime);
+                    }
                     control_times.insert(
                         row.id.clone(),
                         keys.iter().map(|k| k.seconds).collect::<Vec<_>>().into(),
                     );
-                    match crate::v4::parse_row(&row.id) {
-                        Ok(crate::RowId::Property { layer_id, .. }) => {
-                            property_positions
-                                .entry(layer_id.clone())
-                                .or_default()
-                                .push(i);
-                            Some(layer_id)
-                        }
-                        _ => None,
-                    }
                 }
                 RowContent::Track { clips } => {
+                    if clips.iter().any(|clip| !valid_clip(clip)) {
+                        return Err(Error::InvalidTime);
+                    }
                     let mut end = f64::NEG_INFINITY;
                     track_ends.insert(
                         row.id.clone(),
@@ -1441,12 +1569,8 @@ impl Scene {
                             })
                             .collect(),
                     );
-                    None
                 }
-            };
-            property_layers.push(property);
-            layer_rows.push(layer);
-            tops.push(tops.last().unwrap() + row.height(t));
+            }
         }
         let (transitions, clip_selection) = if let Some(previous) = previous {
             (
@@ -1454,6 +1578,7 @@ impl Scene {
                 previous.clip_selection.clone(),
             )
         } else {
+            let authored = model.is_some_and(|model| model.index.root().is_some());
             let mut transitions = HashMap::new();
             let mut selection = HashSet::new();
             for row in &rows {
@@ -1465,6 +1590,9 @@ impl Scene {
                 for clip in clips {
                     if clip.selected {
                         selection.insert(clip.id.clone());
+                    }
+                    if authored {
+                        continue;
                     }
                     let mut edges = Vec::new();
                     for ((kind, edge), duration) in [(Edge::In, "in"), (Edge::Out, "out")]
@@ -1496,25 +1624,17 @@ impl Scene {
                     }
                 }
             }
-            (
-                std::sync::Arc::new(transitions),
-                std::sync::Arc::new(selection),
-            )
+            (Arc::new(transitions), Arc::new(selection))
         };
         Ok(Self {
-            rows: std::sync::Arc::new(rows),
+            rows: Arc::new(rows),
             time_preview: HashMap::new(),
             clip_styles: Default::default(),
             label_colors: Default::default(),
             label_mode: false,
-            tops: std::sync::Arc::new(tops),
-            layer_rows: std::sync::Arc::new(layer_rows),
-            layer_ends: std::sync::Arc::new(layer_ends),
-            property_layers: std::sync::Arc::new(property_layers),
-            property_positions: std::sync::Arc::new(property_positions),
-            positions: std::sync::Arc::new(positions),
-            control_times: std::sync::Arc::new(control_times),
-            track_ends: std::sync::Arc::new(track_ends),
+            layout,
+            control_times: Arc::new(control_times),
+            track_ends: Arc::new(track_ends),
             vector_rows: Default::default(),
             duration,
             fps,
@@ -1545,26 +1665,27 @@ impl Scene {
         let ruler = t.metrics.ruler as f64;
         let content = (y - ruler + v.scroll_y).max(0.);
         let row = self
+            .layout
             .tops
             .partition_point(|top| *top <= content)
             .saturating_sub(1)
             .min(total - 1);
-        let i = self.layer_rows[row]?;
+        let i = self.layout.layer_rows[row]?;
         let depth = self.rows[i].depth;
         let height = self.rows[i].height(t).max(1.);
-        let end = self.layer_ends[i];
+        let end = self.layout.layer_ends[i];
         let bottom = |j: usize| {
             if j < total {
-                self.tops[j]
+                self.layout.tops[j]
             } else {
-                self.tops[total - 1] + self.rows[total - 1].height(t)
+                self.layout.tops[total - 1] + self.rows[total - 1].height(t)
             }
         };
         Some(LayerRowAt {
             id: self.rows[i].id.clone(),
-            fraction: (content - self.tops[i]) / height,
+            fraction: (content - self.layout.tops[i]) / height,
             depth,
-            top: ruler + self.tops[i] - v.scroll_y,
+            top: ruler + self.layout.tops[i] - v.scroll_y,
             height,
             end: ruler + bottom(end) - v.scroll_y,
         })
@@ -1573,12 +1694,15 @@ impl Scene {
         self.rows.len()
     }
     pub fn row(&self, id: &str) -> Option<&PaintRow> {
-        self.positions.get(id).map(|i| self.rows[*i].as_ref())
+        self.layout
+            .positions
+            .get(id)
+            .map(|i| self.rows[*i].as_ref())
     }
     /// AX virtual navigation resolves any ID/ordinal without mounting 60k nodes.
     pub fn navigate(&self, id: &str, delta: isize) -> Option<&PaintRow> {
-        let i = self.positions.get(id)?.checked_add_signed(delta)?;
-        self.rows.get(i).map(std::sync::Arc::as_ref)
+        let i = self.layout.positions.get(id)?.checked_add_signed(delta)?;
+        self.rows.get(i).map(Arc::as_ref)
     }
     pub fn navigate_first(&self, ordinal: usize) -> Option<String> {
         self.rows.get(ordinal).map(|r| r.id.clone())
@@ -1586,37 +1710,44 @@ impl Scene {
     /// Row `i` and its top and bottom in content space.
     pub fn span(&self, i: usize) -> Option<(&PaintRow, f64, f64)> {
         let row = self.rows.get(i)?.as_ref();
-        let top = self.tops[i];
-        Some((row, top, self.tops.get(i + 1).copied().unwrap_or(top)))
+        let top = self.layout.tops[i];
+        Some((
+            row,
+            top,
+            self.layout.tops.get(i + 1).copied().unwrap_or(top),
+        ))
     }
     pub fn scroll_for(&self, id: &str) -> Option<f64> {
-        self.positions.get(id).map(|i| self.tops[*i])
+        self.layout.positions.get(id).map(|i| self.layout.tops[*i])
     }
     /// Keep the current scroll whenever the complete row is already visible.
     pub fn reveal_scroll(&self, id: &str, scroll: f64, height: f64) -> f64 {
-        let scroll = self.positions.get(id).and_then(|&i| self.span(i)).map_or(
-            scroll,
-            |(_, top, bottom)| {
+        let scroll = self
+            .layout
+            .positions
+            .get(id)
+            .and_then(|&i| self.span(i))
+            .map_or(scroll, |(_, top, bottom)| {
                 if top < scroll || bottom - top > height {
                     top
                 } else {
                     scroll.max(bottom - height)
                 }
-            },
-        );
+            });
         self.clamp_scroll(scroll, height)
     }
 
     /// The first row edge at or after a content-space y (the end of the last
     /// row is one): where a pane under the rows starts without cutting one.
     pub fn edge_from(&self, y: f64) -> Option<f64> {
-        self.tops
-            .get(self.tops.partition_point(|top| *top < y))
+        self.layout
+            .tops
+            .get(self.layout.tops.partition_point(|top| *top < y))
             .copied()
     }
     /// Content height of all rows, for scroll clamping.
     pub fn content_height(&self) -> f64 {
-        self.tops.last().copied().unwrap_or(0.)
+        self.layout.tops.last().copied().unwrap_or(0.)
     }
     /// Clamp after a viewport resize or disclosure change, using visible rows.
     pub fn clamp_scroll(&self, scroll_y: f64, height: f64) -> f64 {
@@ -1628,8 +1759,13 @@ impl Scene {
             return None;
         }
         self.rows
-            .get(self.tops.partition_point(|top| *top <= y).checked_sub(1)?)
-            .map(std::sync::Arc::as_ref)
+            .get(
+                self.layout
+                    .tops
+                    .partition_point(|top| *top <= y)
+                    .checked_sub(1)?,
+            )
+            .map(Arc::as_ref)
     }
     /// Every Tracks-mode lane row with its `(area, lane, top, bottom)` in
     /// content-space points, in top-to-bottom display order.
@@ -1639,7 +1775,7 @@ impl Scene {
             .enumerate()
             .filter_map(|(i, row)| {
                 let (area, lane) = crate::v4::parse_track_row(&row.id)?;
-                Some((area, lane, self.tops[i], self.tops[i + 1]))
+                Some((area, lane, self.layout.tops[i], self.layout.tops[i + 1]))
             })
             .collect()
     }
@@ -1652,6 +1788,7 @@ impl Scene {
     /// the bottom. Track rows (the track view) put new media on top, as v1.
     pub fn drop_before(&self, y: f64) -> DropSlot {
         let Some(slot) = self
+            .layout
             .tops
             .partition_point(|top| *top <= y.max(0.))
             .checked_sub(1)
@@ -1677,8 +1814,8 @@ impl Scene {
         let Some((depth, id)) = layer_row(owner) else {
             return DropSlot::Before(None);
         };
-        let height = self.tops[slot + 1] - self.tops[slot];
-        if owner == slot && y - self.tops[slot] < height / 2. {
+        let height = self.layout.tops[slot + 1] - self.layout.tops[slot];
+        if owner == slot && y - self.layout.tops[slot] < height / 2. {
             return DropSlot::Before(Some(id));
         }
         let next = (owner + 1..self.rows.len())
@@ -1689,11 +1826,13 @@ impl Scene {
     /// Ordinal window covering a scroll offset, for the outline's row request.
     pub fn visible_range(&self, scroll_y: f64, height: f64) -> Range<usize> {
         let first = self
+            .layout
             .tops
             .partition_point(|y| *y <= scroll_y)
             .saturating_sub(1)
             .min(self.total());
         let end = self
+            .layout
             .tops
             .partition_point(|y| *y < scroll_y + height)
             .min(self.total());
@@ -1701,13 +1840,14 @@ impl Scene {
     }
     pub fn anchor(&self, v: Viewport) -> Option<(&str, f64)> {
         let i = self
+            .layout
             .tops
             .partition_point(|y| *y <= v.scroll_y)
             .saturating_sub(1)
             .min(self.total().saturating_sub(1));
         self.rows
             .get(i)
-            .map(|r| (r.id.as_str(), v.scroll_y - self.tops[i]))
+            .map(|r| (r.id.as_str(), v.scroll_y - self.layout.tops[i]))
     }
     pub fn reanchor(&self, id: &str, offset: f64) -> Option<f64> {
         self.scroll_for(id).map(|y| (y + offset).max(0.))
@@ -1724,11 +1864,13 @@ impl Scene {
     fn range(&self, v: Viewport, t: &Tokens, reach: f64) -> Range<usize> {
         let height = (v.height - t.metrics.ruler as f64).max(0.);
         let first = self
+            .layout
             .tops
             .partition_point(|y| *y < (v.scroll_y - reach).max(0.))
             .saturating_sub(1)
             .min(self.total());
         let end = self
+            .layout
             .tops
             .partition_point(|y| *y < v.scroll_y + height + reach)
             .min(self.total());
@@ -1979,11 +2121,13 @@ impl Scene {
             area.y + area.height - ruler + v.scroll_y,
         );
         let first = self
+            .layout
             .tops
             .partition_point(|y| *y <= top)
             .saturating_sub(1)
             .min(self.total());
         let end = self
+            .layout
             .tops
             .partition_point(|y| *y <= bottom)
             .min(self.total());
@@ -1993,7 +2137,7 @@ impl Scene {
         }
         for i in first..end {
             let row = &self.rows[i];
-            let y = ruler + self.tops[i] - v.scroll_y;
+            let y = ruler + self.layout.tops[i] - v.scroll_y;
             let h = row.height(t);
             let mut pick_clip = |clip: &Clip| {
                 if clip_geometry(clip, y, h, v, t, self.clip_styles.get(&clip.id).and_then(|s| s.radius))
@@ -2037,7 +2181,7 @@ impl Scene {
                     }
                     let start = keys.partition_point(|key| key.seconds < from);
                     let end = keys.partition_point(|key| key.seconds <= to);
-                    if let Some(layer_id) = &self.property_layers[i] {
+                    if let Some(layer_id) = &self.layout.property_layers[i] {
                         covered.keys.extend(
                             keys[start..end]
                                 .iter()
@@ -2049,7 +2193,7 @@ impl Scene {
         }
         covered
     }
-    pub fn preview_selection(&mut self, selection: std::sync::Arc<SceneSelection>) {
+    pub fn preview_selection(&mut self, selection: Arc<SceneSelection>) {
         self.selection = Some(selection);
     }
 
@@ -2084,7 +2228,7 @@ impl Scene {
     }
 
     pub fn preview_transition(&mut self, layer: &str, edge: &str, start: f64, duration: f64) {
-        if let Some(capsules) = std::sync::Arc::make_mut(&mut self.transitions).get_mut(layer) {
+        if let Some(capsules) = Arc::make_mut(&mut self.transitions).get_mut(layer) {
             for capsule in capsules.iter_mut().filter(|c| c.edge == edge) {
                 capsule.from = start;
                 capsule.duration = duration;
@@ -2298,7 +2442,7 @@ impl Scene {
             keys.sort_by(|a, b| a.seconds.total_cmp(&b.seconds));
             Some(keys)
         };
-        let y = m.ruler as f64 + self.tops[i] - v.scroll_y;
+        let y = m.ruler as f64 + self.layout.tops[i] - v.scroll_y;
         let h = row.height(t);
         // Selection and hover fill the outline column only; in the tracks
         // the clip's accent ring marks the selection (the owner's demo).
@@ -2500,7 +2644,7 @@ impl Scene {
                     ops.push(lane);
                 }
                 let selected_keys = self.selection.as_ref().map(|selection| {
-                    self.property_layers[i]
+                    self.layout.property_layers[i]
                         .as_ref()
                         .and_then(|layer| selection.keys.get(layer))
                 });
@@ -3615,7 +3759,7 @@ fn intersects(a: Rect, b: Rect) -> bool {
     a.x <= b.x + b.width && b.x <= a.x + a.width && a.y <= b.y + b.height && b.y <= a.y + a.height
 }
 /// A keyframe toggle and its property's key times.
-type Control = (Op, std::sync::Arc<[f64]>);
+type Control = (Op, Arc<[f64]>);
 /// What a marquee covers. See [`Scene::marquee`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Marquee {
@@ -4241,7 +4385,7 @@ mod drop_tests {
         let content = match row {
             RowId::Layer(_) => RowContent::Layer {
                 clip: None,
-                summary: std::sync::Arc::from([]),
+                summary: Arc::from([]),
             },
             RowId::Property { .. } | RowId::Effect { .. } | RowId::Path { .. } => {
                 RowContent::Property {
@@ -4394,13 +4538,13 @@ mod key_cover_tests {
         let v = Viewport {
             width: 1000.,
             height: 300.,
-            scroll_y: scene.tops[520 * 3 + 1],
+            scroll_y: scene.layout.tops[520 * 3 + 1],
             scroll_time: 0.,
             pps: 100.,
             layer_column: 200.,
         };
         let y = f64::from(t.metrics.ruler);
-        let height = scene.tops[520 * 3 + 3] - v.scroll_y;
+        let height = scene.layout.tops[520 * 3 + 3] - v.scroll_y;
         let model = TimelineModel::default();
         let mut marquee = MarqueeSession::begin(&model, false, false);
         let empty = scene.marquee(v, &t, Rect::new(v.x(3.), y, 30., height));
@@ -4413,9 +4557,9 @@ mod key_cover_tests {
         }
         let (layers, keys) = marquee.current();
         let mut preview = scene.clone();
-        preview.preview_selection(std::sync::Arc::new(SceneSelection::new(layers, keys)));
-        assert!(std::sync::Arc::ptr_eq(&scene.rows, &preview.rows));
-        assert!(std::sync::Arc::ptr_eq(&scene.tops, &preview.tops));
+        preview.preview_selection(Arc::new(SceneSelection::new(layers, keys)));
+        assert!(Arc::ptr_eq(&scene.rows, &preview.rows));
+        assert!(Arc::ptr_eq(&scene.layout, &preview.layout));
 
         let selected = |scene: &Scene| {
             scene
@@ -4583,7 +4727,7 @@ mod audio_source_range_tests {
     #[test]
     fn waveform_source_range_respects_trim_and_speed() {
         let w = Waveform::from_peaks(&[0.1, 0.2, 0.3, 0.4], 1., 1.);
-        let map = std::sync::Arc::from([1., 5.]);
+        let map = Arc::from([1., 5.]);
         let source = crate::waveform::mapped(&map, 2.);
         let peak = |at| sample(&w, 1., source(at), source(at + 0.5));
         assert_eq!(peak(0.), 0.2);
@@ -4603,7 +4747,7 @@ mod audio_source_range_tests {
     #[test]
     fn reverse_sampling_is_silent_before_source_start() {
         let w = Waveform::from_peaks(&[0.75, 0.5], 1., 0.);
-        let map = std::sync::Arc::from([0., -2.]);
+        let map = Arc::from([0., -2.]);
         let source = crate::waveform::mapped(&map, 2.);
         assert_eq!(sample(&w, 1., source(1.), source(1.5)), 0.);
     }

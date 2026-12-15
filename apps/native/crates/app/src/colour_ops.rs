@@ -139,8 +139,10 @@ fn open_lut_effect(
 ) -> Option<String> {
     let root = p.snapshot.root()?;
     let at = pm_kernel::model::find_layer(root, layer)?;
-    let effects = pm_kernel::model::layer_at(root, &at)?.get("fx")?.to_value();
-    effects.as_array()?.iter().find_map(|effect| {
+    let effects = pm_kernel::model::layer_at(root, &at)?
+        .get("fx")?
+        .as_array()?;
+    effects.iter().find_map(|effect| {
         let id = effect.get("id")?.as_str()?;
         let asset = effect
             .get("inputs")
@@ -148,7 +150,8 @@ fn open_lut_effect(
             .and_then(|lut| lut.get("assetId"));
         let open = effect.get("type")?.as_str()? == "applyColorLut"
             && asset.is_none_or(|asset| {
-                asset.is_null() || asset.as_str().is_some_and(|id| missing.contains(id))
+                matches!(asset.kind(), pm_model::NodeKind::Null)
+                    || asset.as_str().is_some_and(|id| missing.contains(id))
             });
         open.then(|| id.to_owned())
     })
@@ -261,17 +264,14 @@ pub fn lut_commands(
 fn color_wheels(p: &Published, layer: &str) -> Option<String> {
     let root = p.snapshot.root()?;
     let at = pm_kernel::model::find_layer(root, layer)?;
-    let effects = pm_kernel::model::layer_at(root, &at)?.get("fx")?.to_value();
-    effects.as_array()?.iter().find_map(|effect| {
+    let effects = pm_kernel::model::layer_at(root, &at)?
+        .get("fx")?
+        .as_array()?;
+    effects.iter().find_map(|effect| {
         (effect.get("type")?.as_str()? == "colorWheels")
             .then(|| effect.get("id")?.as_str().map(str::to_owned))
             .flatten()
     })
-}
-
-/// Whether `layer` already has a Color Wheels correction Export CDL can read.
-pub(crate) fn has_color_wheels(p: &Published, layer: &str) -> bool {
-    color_wheels(p, layer).is_some()
 }
 
 /// Import CDL: `cdl` onto `layer`'s first Color Wheels at the playhead (as a
@@ -336,22 +336,23 @@ pub fn layer_cdl(p: &Published, layer: &str, time: f64) -> Result<pm_color::cdl:
     let root = p.snapshot.root().ok_or("No project is open.")?;
     let at = pm_kernel::model::find_layer(root, layer).ok_or("The layer is gone.")?;
     let node = pm_kernel::model::layer_at(root, &at).ok_or("The layer is gone.")?;
-    let fx = node.get("fx").map(|f| f.to_value()).unwrap_or(Value::Null);
-    let params = fx
-        .as_array()
+    let params = node
+        .get("fx")
+        .and_then(pm_model::Node::as_array)
         .and_then(|list| {
             list.iter()
-                .find(|e| e.get("id").and_then(Value::as_str) == Some(&effect))
+                .find(|e| e.get("id").and_then(pm_model::Node::as_str) == Some(&effect))
         })
-        .and_then(|e| e.get("p"))
-        .cloned()
-        .unwrap_or(Value::Null);
+        .and_then(|e| e.get("p"));
     let open = p.snapshot.open_comp().map(|c| c.as_str().to_owned());
     let mut mirror = pm_kernel::QueryMirror::new(p);
     let queries = mirror.queries();
     let mut failed = None;
     let mut cdl = pm_color::cdl::from_wheels(|key| {
-        let raw = params.get(key).cloned().unwrap_or(Value::Null);
+        let raw = params
+            .and_then(|p| p.get(key))
+            .map(pm_model::Node::to_value)
+            .unwrap_or(Value::Null);
         let animated = raw
             .get("kf")
             .and_then(Value::as_array)
@@ -389,7 +390,8 @@ pub fn layer_cdl(p: &Published, layer: &str, time: f64) -> Result<pm_color::cdl:
     }
     cdl.id = node
         .get("name")
-        .and_then(|n| n.to_value().as_str().map(str::to_owned))
+        .and_then(pm_model::Node::as_str)
+        .map(str::to_owned)
         .filter(|name| !name.is_empty());
     Ok(cdl)
 }

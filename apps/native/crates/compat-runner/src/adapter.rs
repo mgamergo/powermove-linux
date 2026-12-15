@@ -20,7 +20,7 @@ use std::{
 const OPEN_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 
 fn model(value: &Value) -> pm_model::Value {
-    pm_model::json::parse(&value.to_string()).expect("JSON model input")
+    pm_model::json::from_serde(value).expect("JSON model input")
 }
 /// The project's workspace, or the shipped app's default one when it stores
 /// none: in v1–3 `PM.WS.current` always held a workspace with `layout.docks`,
@@ -48,7 +48,7 @@ fn workspace(value: &pm_model::Value) -> Value {
     ]}})
 }
 fn wire(value: &pm_model::Value) -> Value {
-    serde_json::from_str(&pm_model::json::to_canonical_string(value)).expect("JSON model output")
+    pm_model::json::to_serde(value).expect("JSON model output")
 }
 fn ops(args: &Value) -> Result<Vec<Op>> {
     args["ops"]
@@ -258,8 +258,8 @@ impl KernelAdapter {
         if self.frozen.is_some() {
             return Ok(());
         }
-        let value = pm_model::json::parse(&value.to_string())
-            .map_err(|_| Error::Invalid("storage value"))?;
+        let value =
+            pm_model::json::from_serde(value).map_err(|_| Error::Invalid("storage value"))?;
         self.kernel
             .state_transaction(StateTransaction {
                 expected_revision: None,
@@ -420,7 +420,7 @@ impl KernelAdapter {
         let comp = pm_kernel::model::comp_node(root, open.as_deref()).unwrap_or(root);
         let number = |key: &str, default: f64| {
             comp.get(key)
-                .and_then(|n| n.to_value().as_f64())
+                .and_then(pm_model::Node::as_f64)
                 .unwrap_or(default)
         };
         Ok((number("w", 1920.), number("h", 1080.)))

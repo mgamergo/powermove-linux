@@ -1,5 +1,5 @@
 // Execute frozen validators and Store gateway bodies over synthetic services.
-import { tag, evaluate } from './main-oracle.mjs';
+import { tag, evaluate } from './oracle.mjs';
 import fs from 'node:fs';
 const input=JSON.parse(fs.readFileSync(0,'utf8'));
 let result;

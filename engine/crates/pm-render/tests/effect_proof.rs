@@ -10,8 +10,6 @@
 //! `PM_ENGINE_CORPUS` and `PM_RENDER_ONLY` as `tests/corpus.rs`;
 //! `PM_L6_EFFECT_PROOF=<file>` writes one JSON row per proved chain.
 
-mod support;
-
 use pm_protocol::color::Precision;
 use pm_protocol::common::Size;
 use pm_render::{RenderRequest, Renderer, all_builtin_definitions};

@@ -27,7 +27,7 @@ use pm_model::{Document, Map, Node, NodeKind, Op, Value};
 
 use crate::commands::{Command, Origin};
 use crate::error::{ProjectIoError, TransactionError};
-use crate::history::{History, HistoryMark, next_token};
+use crate::history::{History, HistoryMark, StoredOps, next_token};
 use crate::model::{self, LayerInfo};
 use crate::project_io::save::HistoryToWrite;
 use crate::project_io::{
@@ -722,7 +722,7 @@ impl DocumentStore {
     }
 
     pub(crate) fn has_open_layer(&self, id: &str) -> bool {
-        self.layer_index.contains_open(id)
+        self.layer_index.contains_open(self.root(), id)
     }
 
     /// `PM.selectLayers(ids, add)`. Ids not in the open composition are
@@ -737,7 +737,7 @@ impl DocumentStore {
         self.selection.select_layers(
             ids.into_iter()
                 .map(Into::into)
-                .filter(|id| index.contains_open(id)),
+                .filter(|id| index.contains_open(self.current.root(), id)),
             add,
         );
         if self.selection != before {
@@ -802,8 +802,10 @@ impl DocumentStore {
             keys
         });
         self.unchecked_key_selection = false;
-        self.selection
-            .prune(|id| self.layer_index.contains_open(id), keys.as_ref())
+        self.selection.prune(
+            |id| self.layer_index.contains_open(Some(root), id),
+            keys.as_ref(),
+        )
     }
 
     // ── transactions ───────────────────────────────────────────────────────
@@ -899,7 +901,7 @@ impl DocumentStore {
         .map_err(|e| TransactionError::Invalid(e.to_string()))?;
         let after = Node::from_value(canonical, self.revision() + 1);
         let ops = diff_node_ops(self.current.root(), Some(&after));
-        let staged = self.stage_ops(&ops, true)?;
+        let staged = self.stage_ops(ops)?;
         Ok(self.commit_staged(
             staged,
             label.to_owned(),
@@ -939,7 +941,7 @@ impl DocumentStore {
                         ) {
                             continue;
                         }
-                        let Some(ty) = fx.get("type").and_then(model::str_of) else {
+                        let Some(ty) = fx.get("type").and_then(Node::as_str) else {
                             continue;
                         };
                         let available = if effects.contains(ty) {
@@ -947,7 +949,7 @@ impl DocumentStore {
                         } else if builtin_effects.contains(ty) {
                             let version = fx.get("version").and_then(|v| {
                                 serde_json::from_str::<serde_json::Value>(
-                                    &pm_model::json::to_canonical_string(&v.to_value()),
+                                    &pm_model::json::to_canonical_string(v),
                                 )
                                 .ok()
                             });
@@ -981,7 +983,7 @@ impl DocumentStore {
                     ) {
                         continue;
                     }
-                    let Some(ty) = tr.get("type").and_then(model::str_of) else {
+                    let Some(ty) = tr.get("type").and_then(Node::as_str) else {
                         continue;
                     };
                     if transitions.contains(ty) {
@@ -1010,14 +1012,14 @@ impl DocumentStore {
         if ops.is_empty() {
             return Ok(false);
         }
-        let staged = self.stage_ops(&ops, false)?;
-        if !staged.changed {
+        let (document, changed) = self.replay(&ops)?;
+        if !changed {
             return Ok(false);
         }
         self.upgraded_on_open = true;
         self.publish(
-            staged.document,
-            staged.forward.into(),
+            document,
+            ops.into(),
             ChangeCause::Edit {
                 label: "Reconcile effects".into(),
                 origin: Origin::Extension,
@@ -1089,7 +1091,7 @@ impl DocumentStore {
         if record.selection.is_none() && !record.is_document() {
             return Err(TransactionError::ExternalEntry);
         }
-        self.kernel_undo()?;
+        self.kernel_step(Direction::Undo, false)?;
         Ok(self.revision())
     }
 
@@ -1105,7 +1107,7 @@ impl DocumentStore {
         if record.selection.is_none() && !record.is_document() {
             return Err(TransactionError::ExternalEntry);
         }
-        self.kernel_redo()?;
+        self.kernel_step(Direction::Redo, false)?;
         Ok(self.revision())
     }
 
@@ -1259,11 +1261,11 @@ impl DocumentStore {
             self.gesture_mut(id)?.scopes.extend(staged.scopes);
             return Ok(None);
         }
-        let step = self.stage_ops(&ops, false)?;
+        let (document, _) = self.replay(&ops)?;
         self.gesture_mut(id)?.scopes.extend(staged.scopes);
-        let revision = step.document.revision();
+        let revision = document.revision();
         self.publish(
-            step.document,
+            document,
             ops.into(),
             ChangeCause::GestureStep { gesture: id },
         );
@@ -1317,9 +1319,9 @@ impl DocumentStore {
         let ops = diff_node_ops(self.current.root(), gesture.base.root());
         let base_token = gesture.base_token;
         if !ops.is_empty() {
-            let staged = self.stage_ops(&ops, false)?;
+            let (document, _) = self.replay(&ops)?;
             self.publish(
-                staged.document,
+                document,
                 ops.into(),
                 ChangeCause::GestureCancel { gesture: id },
             );
@@ -1356,17 +1358,15 @@ impl DocumentStore {
         origin: Origin,
         mut layer_index: Option<&model::LayerIndex>,
     ) -> Result<Staged, TransactionError> {
-        if let Some(tree) = start {
-            if let Some(ops) = crate::commands::layers::plan_starts(tree, commands) {
-                return self.stage_ops_from(start.cloned(), &ops?, true);
-            }
+        if let Some(tree) = start
+            && let Some(ops) = crate::commands::layers::plan_starts(tree, commands)
+        {
+            return self.stage_ops_from(start.cloned(), ops?);
         }
         let revision = self.revision() + 1;
         let mut root = start.cloned();
         let mut forward = Vec::new();
-        let mut inverse = Vec::new();
-        let mut scopes = Vec::new();
-        let mut changed = false;
+        let mut captured = Captured::default();
         let mut presets = crate::commands::properties::Presets::default();
         // Flush before any other command can read or override the animation,
         // and once more at the end, matching runCommands/finishPresets.
@@ -1380,7 +1380,7 @@ impl DocumentStore {
                 Some(Command::Property(crate::PropertyCommand::Set(c))) => Some(c),
                 _ => None,
             };
-            let mut ops = if property.is_none() {
+            let ops = if property.is_none() {
                 presets.finish(tree, origin, layer_index)?
             } else {
                 Vec::new()
@@ -1390,15 +1390,8 @@ impl DocumentStore {
             if model::changes_layer_index(&ops, true) {
                 layer_index = None;
             }
-            for op in ops.drain(..) {
-                let (inv, scope) = capture_inverse(root.as_ref(), &op);
-                let (next, did) = apply_one(root, &op, revision)?;
-                root = next;
-                changed |= did;
-                inverse.push(inv);
-                scopes.push(scope);
-                forward.push(op);
-            }
+            root = captured.apply(root, &ops, revision)?;
+            forward.extend(ops);
             let tree = root.as_ref().ok_or(TransactionError::NoDocument)?;
             let ops = match (command, property) {
                 (_, Some(c)) => crate::commands::properties::plan_set(
@@ -1424,25 +1417,17 @@ impl DocumentStore {
             if model::changes_layer_index(&ops, true) {
                 layer_index = None;
             }
-            for op in ops {
-                let (inv, scope) = capture_inverse(root.as_ref(), &op);
-                let (next, did) = apply_one(root, &op, revision)?;
-                root = next;
-                changed |= did;
-                inverse.push(inv);
-                scopes.push(scope);
-                forward.push(op);
-            }
+            root = captured.apply(root, &ops, revision)?;
+            forward.extend(ops);
         }
-        for op in crate::asset_order::reconcile(start, root.as_ref(), &forward) {
-            let (inv, scope) = capture_inverse(root.as_ref(), &op);
-            let (next, did) = apply_one(root, &op, revision)?;
-            root = next;
-            changed |= did;
-            inverse.push(inv);
-            scopes.push(scope);
-            forward.push(op);
-        }
+        let order = crate::asset_order::reconcile(start, root.as_ref(), &forward);
+        root = captured.apply(root, &order, revision)?;
+        forward.extend(order);
+        let Captured {
+            mut inverse,
+            scopes,
+            changed,
+        } = captured;
         inverse.reverse();
         let document = Document::from_root(root, revision);
         validate(&document, &forward)?;
@@ -1476,42 +1461,44 @@ impl DocumentStore {
         })
     }
 
-    /// Undo and Redo: applies what still matches. A write outside history can
-    /// remove what an id-keyed operation names; that operation is skipped, as
-    /// a leaf patch without its parent is, and the entry stays usable. The
-    /// result's `forward` is what applied, the only thing that may be
-    /// published: journal replay refuses an operation that does not apply.
-    /// `inverse` is filled only when something was skipped.
-    fn stage_history_ops(&self, ops: &[Op]) -> Result<Staged, TransactionError> {
-        match self.stage_ops(ops, false) {
+    /// Replay already admitted operations. Gesture previews and history
+    /// have their own inverses, so neither needs a second copy of the edits.
+    fn replay(&self, ops: &[Op]) -> Result<(Document, bool), TransactionError> {
+        let mut document = Document::from_root(self.root().cloned(), self.revision());
+        let outcome = document
+            .apply_ops_at(ops, self.revision() + 1)
+            .map_err(|e| TransactionError::Patch(e.to_string()))?;
+        validate(&document, ops)?;
+        Ok((document, outcome.changed))
+    }
+
+    /// Outside writes can remove an operation's target. In that case only
+    /// publish the surviving edits and return their actual inverse.
+    fn stage_history_ops(
+        &self,
+        ops: &mut Vec<Op>,
+    ) -> Result<(Document, Option<Vec<Op>>), TransactionError> {
+        match self.replay(ops) {
+            Ok((document, _)) => return Ok((document, None)),
             Err(TransactionError::Patch(_)) => {}
-            staged => return staged,
+            Err(e) => return Err(e),
         }
         let revision = self.revision() + 1;
         let mut root = self.current.root().cloned();
-        let mut applied = Vec::with_capacity(ops.len());
-        let mut inverse = Vec::with_capacity(ops.len());
-        let mut changed = false;
-        for op in ops {
-            let (undo, _) = capture_inverse(root.as_ref(), op);
-            if let Ok((next, did)) = apply_one(root.clone(), op, revision) {
-                root = next;
-                changed |= did;
-                applied.push(op.clone());
-                inverse.push(undo);
-            }
-        }
+        let count = ops.len();
+        let mut inverse = Vec::with_capacity(count);
+        ops.retain(|op| {
+            let Ok((next, _)) = apply_one(root.clone(), op, revision) else {
+                return false;
+            };
+            inverse.push(capture_inverse(root.as_ref(), op).0);
+            root = next;
+            true
+        });
         inverse.reverse();
         let document = Document::from_root(root, revision);
-        validate(&document, &applied)?;
-        Ok(Staged {
-            media: vec![],
-            document,
-            forward: applied,
-            inverse,
-            scopes: vec![],
-            changed,
-        })
+        validate(&document, ops)?;
+        Ok((document, (ops.len() != count).then_some(inverse)))
     }
 
     /// `ops` as an Undo or Redo applies them, first going back to the
@@ -1519,13 +1506,22 @@ impl DocumentStore {
     /// open now (undoing New Composition while it is open, PM-475): the
     /// latest composition the editor had open that the step leaves, else the
     /// project's own. The switch is part of the same step.
-    fn keep_open_composition(&self, ops: &Arc<[Op]>) -> Arc<[Op]> {
+    fn keep_open_composition(&self, ops: &mut Vec<Op>) {
         let Some(root) = self.root() else {
-            return ops.clone();
+            return;
         };
         let Some(open) = model::open_comp_id(root) else {
-            return ops.clone();
+            return;
         };
+        // An edit below a composition cannot remove the composition
+        // itself. Only simulate changes that can replace it or its ancestors.
+        if model::comp_node(root, Some(&open)).is_some()
+            && ops
+                .iter()
+                .all(|op| model::comp_op_path(op.path()).is_some_and(|(_, path)| !path.is_empty()))
+        {
+            return;
+        }
         let revision = self.revision() + 1;
         let mut after = Some(root.clone());
         for op in ops.iter() {
@@ -1534,11 +1530,11 @@ impl DocumentStore {
             }
         }
         let Some(after) = after else {
-            return ops.clone();
+            return;
         };
         let exists = |id: &str| model::comp_node(&after, Some(id)).is_some();
         if exists(&open) {
-            return ops.clone();
+            return;
         }
         let previous = self
             .open_trail
@@ -1553,135 +1549,91 @@ impl DocumentStore {
         } else {
             Op::Leaf(Patch::set(path, Value::from(previous.as_str())))
         };
-        std::iter::once(switch).chain(ops.iter().cloned()).collect()
+        ops.insert(0, switch);
     }
 
-    /// One Undo or Redo of a document entry: publishes what applied and
-    /// returns it with the operations reversing it (`reverse` when all did).
+    /// Publish a history step. Only an open transaction needs to fold the
+    /// step into its own undo record and decode the opposite direction.
     fn history_step(
         &mut self,
-        ops: &Arc<[Op]>,
-        reverse: &Arc<[Op]>,
+        mut ops: Vec<Op>,
+        reverse: Option<&StoredOps>,
         cause: ChangeCause,
-    ) -> Result<HistoryStep, TransactionError> {
-        let ops = &self.keep_open_composition(ops);
-        let mut staged = self.stage_history_ops(ops)?;
-        let skipped = staged.forward.len() != ops.len();
-        // A key the step brought back without an id, or under a derived id
-        // its track already has, is named (see `model::naming_ops`).
-        let naming = staged
-            .document
-            .root()
-            .filter(|_| !preserves_key_ids(self.current.root(), &staged.forward))
-            .map(|root| model::naming_ops(root, Some(&staged.forward)))
-            .unwrap_or_default();
-        if !naming.is_empty() {
-            let revision = staged.document.revision();
-            let mut root = staged.document.root().cloned();
-            for op in &naming {
-                root = apply_one(root, op, revision)?.0;
+    ) -> Result<Option<Applied>, TransactionError> {
+        self.keep_open_composition(&mut ops);
+        let (mut document, inverse) = self.stage_history_ops(&mut ops)?;
+        let skipped = inverse.is_some();
+        let applied = reverse.map(|stored| Applied {
+            scopes: ops.iter().map(|op| op.path().to_vec()).collect(),
+            forward: ops.clone(),
+            inverse: inverse.unwrap_or_else(|| stored.to_vec()),
+        });
+        // History from before a save can leave keys unnamed or colliding.
+        if !preserves_key_ids(self.current.root(), &ops)
+            && let Some(tree) = document.root()
+        {
+            let naming = model::naming_ops(tree, Some(&ops));
+            if !naming.is_empty() {
+                let revision = document.revision();
+                let mut root = Some(tree.clone());
+                for op in &naming {
+                    root = apply_one(root, op, revision)?.0;
+                }
+                document = Document::from_root(root, revision);
+                ops.extend(naming);
             }
-            staged.document = Document::from_root(root, revision);
         }
-        let mut published = staged.forward.clone();
-        published.extend(naming);
-        let applied: Arc<[Op]> = staged.forward.into();
-        self.publish(staged.document, published.into(), cause);
-        if !skipped {
-            return Ok((applied, reverse.clone()));
+        self.publish(document, ops.into(), cause);
+        if skipped {
+            // This position no longer names the document it recorded.
+            self.note_outside_write();
         }
-        // This position no longer names the document it recorded.
-        self.note_outside_write();
-        Ok((applied, staged.inverse.into()))
+        Ok(applied)
     }
 
-    /// Stages raw operations (undo, redo, cancel, restore). `capture`
-    /// records inverses (only `restore_project` needs them).
-    fn stage_ops(&self, ops: &[Op], capture: bool) -> Result<Staged, TransactionError> {
-        self.stage_ops_from(self.current.root().cloned(), ops, capture)
+    /// Stage raw writes with inverses for history.
+    fn stage_ops(&self, ops: Vec<Op>) -> Result<Staged, TransactionError> {
+        self.stage_ops_from(self.current.root().cloned(), ops)
     }
 
-    /// [`stage_ops`](Self::stage_ops) on another tree.
     fn stage_ops_from(
         &self,
-        root: Option<Node>,
-        ops: &[Op],
-        capture: bool,
+        start: Option<Node>,
+        mut forward: Vec<Op>,
     ) -> Result<Staged, TransactionError> {
-        let admitted = if capture
-            && ops.iter().any(|op| {
-                op.path().is_empty()
-                    || op.path().first().is_some_and(|part| {
-                        crate::memory_metadata::ALL_FIELDS
-                            .contains(&part.property_key().as_str().unwrap_or(""))
-                    })
+        for op in &mut forward {
+            if op.path().first().is_some_and(|part| {
+                crate::memory_metadata::ALL_FIELDS
+                    .contains(&part.property_key().as_str().unwrap_or(""))
             }) {
-            let mut admitted = ops.to_vec();
-            for op in &mut admitted {
-                if op.path().first().is_some_and(|part| {
-                    crate::memory_metadata::ALL_FIELDS
-                        .contains(&part.property_key().as_str().unwrap_or(""))
-                }) {
-                    return Err(TransactionError::Invalid(
-                        "Project notes require metadata admission".into(),
-                    ));
-                }
-                if let Op::Leaf(patch) = op
-                    && patch.path.is_empty()
-                    && let (Some(value), Some(current)) = (&mut patch.value, self.root())
-                {
-                    crate::memory_metadata::preserve_value(value, current);
-                }
+                return Err(TransactionError::Invalid(
+                    "Project notes require metadata admission".into(),
+                ));
             }
-            Some(admitted)
-        } else {
-            None
-        };
-        let mut forward = admitted.unwrap_or_else(|| ops.to_vec());
+            if let Op::Leaf(patch) = op
+                && patch.path.is_empty()
+                && let (Some(value), Some(current)) = (&mut patch.value, self.root())
+            {
+                crate::memory_metadata::preserve_value(value, current);
+            }
+        }
         let revision = self.revision() + 1;
-        let start = root.clone();
-        let mut root = root;
-        let mut inverse = Vec::new();
-        let mut scopes = Vec::new();
-        let mut changed = false;
-        if capture {
-            for op in &forward {
-                let (inv, scope) = capture_inverse(root.as_ref(), op);
-                let (next, did) = apply_one(root, op, revision)?;
-                root = next;
-                changed |= did;
-                inverse.push(inv);
-                scopes.push(scope);
-            }
-            let order = crate::asset_order::reconcile(start.as_ref(), root.as_ref(), &forward);
-            for op in order {
-                let (inv, scope) = capture_inverse(root.as_ref(), &op);
-                let (next, did) = apply_one(root, &op, revision)?;
-                root = next;
-                changed |= did;
-                inverse.push(inv);
-                scopes.push(scope);
-                forward.push(op);
-            }
-            inverse.reverse();
-            // An entry holds what the edit changed, not the values it replaced:
-            // a member written whole for one new layer costs that layer.
-            if forward.iter().any(writes_large_value) {
-                forward = diff_node_ops(start.as_ref(), root.as_ref());
-                inverse = diff_node_ops(root.as_ref(), start.as_ref());
-                scopes = forward
-                    .iter()
-                    .chain(&inverse)
-                    .map(|op| op.path().to_vec())
-                    .collect();
-            }
-        } else {
-            let mut scratch = Document::from_root(root, revision - 1);
-            changed = scratch
-                .apply_ops_at(&forward, revision)
-                .map_err(|e| TransactionError::Patch(e.to_string()))?
-                .changed;
-            root = scratch.root().cloned();
+        let mut captured = Captured::default();
+        let root = captured.apply(start.clone(), &forward, revision)?;
+        let order = crate::asset_order::reconcile(start.as_ref(), root.as_ref(), &forward);
+        let root = captured.apply(root, &order, revision)?;
+        forward.extend(order);
+        captured.inverse.reverse();
+        // An entry holds what the edit changed, not the values it replaced:
+        // a member written whole for one new layer costs that layer.
+        if forward.iter().any(writes_large_value) {
+            forward = diff_node_ops(start.as_ref(), root.as_ref());
+            captured.inverse = diff_node_ops(root.as_ref(), start.as_ref());
+            captured.scopes = forward
+                .iter()
+                .chain(&captured.inverse)
+                .map(|op| op.path().to_vec())
+                .collect();
         }
         let document = Document::from_root(root, revision);
         validate(&document, &forward)?;
@@ -1689,9 +1641,9 @@ impl DocumentStore {
             media: vec![],
             document,
             forward,
-            inverse,
-            scopes,
-            changed,
+            inverse: captured.inverse,
+            scopes: captured.scopes,
+            changed: captured.changed,
         })
     }
 
@@ -1727,7 +1679,7 @@ impl DocumentStore {
         let revision = document.revision();
         debug_assert!(revision > base_revision);
         // The mirror follows before anyone hears about the revision.
-        self.queries.apply(&ops, base_revision, revision, &document);
+        self.queries.apply(&ops, base_revision, &document);
         if model::changes_layer_index(&ops, true) {
             self.layer_index = model::LayerIndex::new(document.root());
         }
@@ -1932,7 +1884,7 @@ impl DocumentStore {
                     .and_then(|r| r.get("assets"))
                     .and_then(|a| m.id.as_str().and_then(|id| a.get(id)))
                     .and_then(|a| a.get("sourcePath"))
-                    .and_then(model::str_of);
+                    .and_then(Node::as_str);
                 let retained = match (&m.source, reference) {
                     (project_io::MediaSource::File { path, .. }, Some(reference)) => {
                         path == std::path::Path::new(reference)
@@ -1958,7 +1910,7 @@ impl DocumentStore {
                         .and_then(|r| r.get("assets"))
                         .and_then(|a| m.id.as_str().and_then(|id| a.get(id)))
                         .and_then(|a| a.get("sourcePath"))
-                        .and_then(model::str_of)
+                        .and_then(Node::as_str)
                 {
                     let candidate = std::path::Path::new(reference);
                     if std::fs::metadata(candidate)
@@ -2019,7 +1971,9 @@ impl DocumentStore {
         }
         let ticket = Arc::new(());
         Ok(SavePlan {
-            container_index: self.file.envelope.container_index.clone(),
+            index_extras: crate::project_io::save::IndexExtras::from_index(
+                self.file.envelope.container_index.as_ref(),
+            ),
             revision: self.revision(),
             doc_id: self.doc_id,
             state_token: self.state_token,
@@ -2213,18 +2167,20 @@ pub(crate) struct Applied {
     pub scopes: Vec<Vec<PathPart>>,
 }
 
-/// The operations a history step applied, and those reversing them.
-type HistoryStep = (Arc<[Op]>, Arc<[Op]>);
+/// The direction of a history operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    Undo,
+    Redo,
+}
 
-/// What a kernel undo/redo step did ([`DocumentStore::kernel_undo`]).
+/// What a kernel undo/redo step did ([`DocumentStore::kernel_step`]).
 #[derive(Clone, Debug)]
 pub(crate) enum Step {
     Selection,
-    /// A document entry: its operations were applied as `revision`.
+    /// A document step, optionally captured for an open transaction.
     Document {
-        ops: Arc<[Op]>,
-        /// The operations that reverse this step (the other side of the record).
-        reverse: Arc<[Op]>,
+        applied: Option<Applied>,
         label: String,
     },
     /// An external entry: the cursor moved; its realm must run the closure.
@@ -2338,7 +2294,7 @@ impl DocumentStore {
         let plan = crate::media_versions::plan(root, &after, &self.file.media, &admission.bindings)
             .map_err(TransactionError::Invalid)?;
         let ops = diff_node_ops(self.current.root(), Some(&after));
-        let mut staged = self.stage_ops(&ops, true)?;
+        let mut staged = self.stage_ops(ops)?;
         if !admission.place.is_empty() {
             let placed =
                 self.stage_commands_on(staged.document.root(), &admission.place, origin, None)?;
@@ -2449,7 +2405,7 @@ impl DocumentStore {
     ) -> Result<Option<Applied>, TransactionError> {
         let staged = match body {
             WriteBody::Commands(commands) => self.stage_commands(commands, origin)?,
-            WriteBody::Ops(ops) => self.stage_ops(ops, true)?,
+            WriteBody::Ops(ops) => self.stage_ops(ops.clone())?,
         };
         if !staged.changed {
             for item in staged.media {
@@ -2493,7 +2449,7 @@ impl DocumentStore {
                 origin,
                 (!model::changes_layer_index(prev_inverse, true)).then_some(&self.layer_index),
             )?,
-            WriteBody::Ops(ops) => self.stage_ops_from(root, ops, true)?,
+            WriteBody::Ops(ops) => self.stage_ops_from(root, ops.clone())?,
         };
         let mut ops = prev_inverse.to_vec();
         ops.extend(staged.forward.iter().cloned());
@@ -2595,105 +2551,82 @@ impl DocumentStore {
         id
     }
 
-    /// Undo of the newest applied entry, document or external. An external
-    /// entry moves the cursor first (as `idx--` did before `entry.undo()`),
-    /// then its realm runs the closure.
-    pub(crate) fn kernel_undo(&mut self) -> Result<Step, TransactionError> {
-        let record = self
-            .history
-            .peek_undo()
-            .ok_or(TransactionError::NothingToUndo)?
-            .clone();
-        if let Some(selection) = &record.selection {
-            self.restore_history_selection(selection.0.clone());
-            self.history.mark_undone();
-            self.history_owned = true;
-            self.emit(StoreEvent::HistoryChanged);
-            return Ok(Step::Selection);
+    /// External entries move the cursor before their realm runs the
+    /// closure. A selection-only step moves it without changing the file.
+    pub(crate) fn kernel_step(
+        &mut self,
+        direction: Direction,
+        fold: bool,
+    ) -> Result<Step, TransactionError> {
+        let record = match direction {
+            Direction::Undo => self
+                .history
+                .peek_undo()
+                .ok_or(TransactionError::NothingToUndo)?,
+            Direction::Redo => self
+                .history
+                .peek_redo()
+                .ok_or(TransactionError::NothingToRedo)?,
         }
-        if let Some(external) = record.external {
-            self.history.mark_undone();
-            self.history_owned = true;
-            self.tap(|_| Tap::Undo { external: true });
-            self.set_state_token(self.history.state_token());
-            self.emit(StoreEvent::HistoryChanged);
-            return Ok(Step::External {
+        .clone();
+        let undo = direction == Direction::Undo;
+        let selected = |pair: &(Selection, Selection)| {
+            if undo { pair.0.clone() } else { pair.1.clone() }
+        };
+        let step = if let Some(selection) = &record.selection {
+            self.restore_history_selection(selected(selection));
+            Step::Selection
+        } else if let Some(external) = record.external {
+            Step::External {
                 external,
                 label: record.label,
-            });
-        }
-        let (ops, reverse) = self.history_step(
-            &record.inverse.to_vec().into(),
-            &record.forward.to_vec().into(),
-            ChangeCause::Undo {
-                label: record.label.clone(),
-            },
-        )?;
-        if let Some(selection) = &record.document_selection {
-            self.restore_history_selection(selection.0.clone());
-        }
-        self.history.mark_undone();
-        self.history_owned = true;
-        self.tap(|_| Tap::Undo { external: false });
-        self.set_state_token(self.history.state_token());
-        self.emit(StoreEvent::HistoryChanged);
-        Ok(Step::Document {
-            ops,
-            reverse,
-            label: record.label,
-        })
-    }
-
-    /// Redo, as [`kernel_undo`](Self::kernel_undo).
-    pub(crate) fn kernel_redo(&mut self) -> Result<Step, TransactionError> {
-        let record = self
-            .history
-            .peek_redo()
-            .ok_or(TransactionError::NothingToRedo)?
-            .clone();
-        if let Some(selection) = &record.selection {
-            self.restore_history_selection(selection.1.clone());
-            self.history.mark_redone();
-            self.history_owned = true;
-            self.emit(StoreEvent::HistoryChanged);
-            return Ok(Step::Selection);
-        }
-        if let Some(external) = record.external {
-            self.history.mark_redone();
-            self.history_owned = true;
-            self.tap(|_| Tap::Redo { external: true });
-            self.set_state_token(self.history.state_token());
-            self.emit(StoreEvent::HistoryChanged);
-            return Ok(Step::External {
-                external,
+            }
+        } else {
+            let label = record.label.clone();
+            let (ops, reverse, cause) = match direction {
+                Direction::Undo => (
+                    &record.inverse,
+                    &record.forward,
+                    ChangeCause::Undo { label },
+                ),
+                Direction::Redo => (
+                    &record.forward,
+                    &record.inverse,
+                    ChangeCause::Redo { label },
+                ),
+            };
+            let applied = self.history_step(ops.to_vec(), fold.then_some(reverse), cause)?;
+            if let Some(selection) = &record.document_selection {
+                self.restore_history_selection(selected(selection));
+            }
+            Step::Document {
+                applied,
                 label: record.label,
-            });
+            }
+        };
+        match direction {
+            Direction::Undo => self.history.mark_undone(),
+            Direction::Redo => self.history.mark_redone(),
         }
-        let (ops, reverse) = self.history_step(
-            &record.forward.to_vec().into(),
-            &record.inverse.to_vec().into(),
-            ChangeCause::Redo {
-                label: record.label.clone(),
-            },
-        )?;
-        if let Some(selection) = &record.document_selection {
-            self.restore_history_selection(selection.1.clone());
-        }
-        self.history.mark_redone();
         self.history_owned = true;
-        self.tap(|_| Tap::Redo { external: false });
-        self.set_state_token(self.history.state_token());
+        if !matches!(step, Step::Selection) {
+            let external = matches!(step, Step::External { .. });
+            self.tap(|_| {
+                if undo {
+                    Tap::Undo { external }
+                } else {
+                    Tap::Redo { external }
+                }
+            });
+            self.set_state_token(self.history.state_token());
+        }
         self.emit(StoreEvent::HistoryChanged);
-        Ok(Step::Document {
-            ops,
-            reverse,
-            label: record.label,
-        })
+        Ok(step)
     }
 
     // Electron restores keys/channel verbatim and filters only missing layers.
     fn restore_history_selection(&mut self, mut selection: Selection) {
-        selection.restore_live_layers(|id| self.layer_index.contains_open(id));
+        selection.restore_live_layers(|id| self.has_open_layer(id));
         self.selection = selection;
         self.unchecked_key_selection = true;
         self.emit(StoreEvent::SelectionChanged);
@@ -2770,6 +2703,77 @@ pub(crate) fn apply_one(
     Ok((step.root().cloned(), outcome.changed))
 }
 
+#[derive(Default)]
+struct Captured {
+    inverse: Vec<Op>,
+    scopes: Vec<Vec<PathPart>>,
+    changed: bool,
+}
+
+impl Captured {
+    /// A delete command emits its operations in stack order. Save the
+    /// original rows before splicing them out together, but retain the same
+    /// per-operation history and indices that sequential edits would write.
+    fn apply(
+        &mut self,
+        mut root: Option<Node>,
+        ops: &[Op],
+        revision: u64,
+    ) -> Result<Option<Node>, TransactionError> {
+        for run in ops.chunk_by(|a, b| {
+            matches!((a, b),
+                (Op::Delete {path: x, ..}, Op::Delete {path: y, ..}) if x == y
+            )
+        }) {
+            if run.len() > 1
+                && let Some(undo) = deleted_rows(root.as_ref(), run)
+            {
+                let mut step = Document::from_root(root, revision - 1);
+                step.apply_ops_at(run, revision).map_err(|mut error| {
+                    error.index = 0;
+                    TransactionError::Patch(error.to_string())
+                })?;
+                root = step.root().cloned();
+                self.changed = true;
+                self.scopes.extend(run.iter().map(|op| op.path().to_vec()));
+                self.inverse.extend(undo);
+            } else {
+                for op in run {
+                    let (inv, scope) = capture_inverse(root.as_ref(), op);
+                    let (next, did) = apply_one(root, op, revision)?;
+                    root = next;
+                    self.changed |= did;
+                    self.inverse.push(inv);
+                    self.scopes.push(scope);
+                }
+            }
+        }
+        Ok(root)
+    }
+}
+
+fn deleted_rows(root: Option<&Node>, deletes: &[Op]) -> Option<Vec<Op>> {
+    let path = deletes.first()?.path();
+    let mut rows = root?.lookup(path)?.as_array()?.iter().enumerate();
+    let mut removed = Vec::with_capacity(deletes.len());
+    for op in deletes {
+        let Op::Delete { id, .. } = op else {
+            return None;
+        };
+        let (i, row) =
+            rows.find(|(_, item)| item.get("id").and_then(Node::as_js_string) == Some(id))?;
+        removed.push(((i - removed.len()) as u32, row));
+    }
+    Some(pm_model::parallel::map_records(
+        &removed,
+        |&(index, row)| Op::Insert {
+            path: path.to_vec(),
+            index,
+            value: row.to_value(),
+        },
+    ))
+}
+
 fn value_at(root: Option<&Node>, path: &[PathPart]) -> Patch {
     match root.and_then(|r| r.lookup(path)) {
         Some(node) => Patch::set(path.to_vec(), node.to_value()),
@@ -2814,7 +2818,7 @@ fn capture_inverse(root: Option<&Node>, op: &Op) -> (Op, Vec<PathPart>) {
                 .map(|array| match array.kind() {
                     NodeKind::Array(items) => items
                         .iter()
-                        .filter_map(|i| i.get("id").and_then(model::string_of).cloned())
+                        .filter_map(|i| i.get("id").and_then(Node::as_js_string).cloned())
                         .collect(),
                     _ => Vec::new(),
                 })
@@ -2847,7 +2851,7 @@ fn capture_inverse(root: Option<&Node>, op: &Op) -> (Op, Vec<PathPart>) {
                 .and_then(|array| match array.kind() {
                     NodeKind::Array(items) => items
                         .iter()
-                        .position(|i| i.get("id").and_then(model::string_of) == Some(id))
+                        .position(|i| i.get("id").and_then(Node::as_js_string) == Some(id))
                         .map(|index| (index, items[index].to_value())),
                     _ => None,
                 });
@@ -3112,13 +3116,13 @@ pub(crate) fn validate(document: &Document, ops: &[Op]) -> Result<(), Transactio
                 crate::commands::scene3d::validate_layer(&layer.to_value())
                     .map_err(|e| TransactionError::Invalid(e.to_string()))?;
             }
-            let id = layer.get("id").and_then(model::str_of);
+            let id = layer.get("id").and_then(Node::as_str);
             match id {
                 Some(id) if !id.is_empty() => {
                     if !ids.insert(id) {
                         let name = layer
                             .get("name")
-                            .and_then(model::str_of)
+                            .and_then(Node::as_str)
                             .unwrap_or("A layer");
                         return invalid(format!("“{name}” would be in the composition twice"));
                     }

@@ -21,7 +21,7 @@
 
 pub mod anim;
 mod load;
-pub mod math;
+pub use crate::math;
 pub mod pick;
 pub mod pose;
 pub(crate) mod promise_order;

@@ -3,7 +3,26 @@ import { Evaluation } from "../../eval/harness";
 import { EffectsPanel } from "./panel";
 import { ids } from "./model";
 import { fixture, itemRow, items } from "./fixtures";
-import { replay } from "./native-test";
+import type { Commit } from "../../src";
+import { inspectPanel } from "../../eval/native-wire";
+
+function replay(commits: readonly Commit[]) {
+  return inspectPanel(commits).map(({ ax, ...row }) => ({
+    ...row,
+    accessibility: ax.map(
+      ({ id, role, label, value, selected, expanded, disabled, actions }) => ({
+        id,
+        role,
+        label,
+        value,
+        selected,
+        expanded,
+        disabled,
+        actions,
+      }),
+    ),
+  }));
+}
 
 const bindings = {
   search: "local:effects:search",

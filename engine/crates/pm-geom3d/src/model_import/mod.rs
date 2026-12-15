@@ -23,6 +23,8 @@ pub mod math;
 mod scene;
 
 pub mod glb;
+#[cfg(feature = "import")]
+pub mod texture;
 
 pub use scene::{
     ImportFacts, MaterialFacts, Object, ObjectKind, Scene, geometry_box, import, material_facts,

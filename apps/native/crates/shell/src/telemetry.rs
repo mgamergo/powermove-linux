@@ -7,9 +7,11 @@ use std::sync::OnceLock;
 
 /// The shipped command ids: the keymap, the menu bar and the tools.
 fn registry_id(name: &str) -> Option<&'static str> {
-    static IDS: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    static IDS: OnceLock<HashSet<String>> = OnceLock::new();
     IDS.get_or_init(|| {
-        let keymap = crate::keyboard::shipped().into_iter().map(|b| b.command);
+        let keymap = crate::keyboard::shipped_bindings()
+            .iter()
+            .map(|b| b.command.clone());
         let menu = crate::menu::equivalents().into_iter().map(|e| e.command);
         let fixed = [
             "toolSelect",
@@ -26,14 +28,10 @@ fn registry_id(name: &str) -> Option<&'static str> {
             "agent.steer",
         ]
         .map(str::to_owned);
-        keymap
-            .chain(menu)
-            .chain(fixed)
-            .map(|c| &*Box::leak(c.into_boxed_str()))
-            .collect()
+        keymap.chain(menu).chain(fixed).collect()
     })
     .get(name)
-    .copied()
+    .map(String::as_str)
 }
 
 /// A command a person started (call where it is sent; free when telemetry

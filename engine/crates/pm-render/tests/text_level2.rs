@@ -2,8 +2,6 @@
 //! 32-cell f64 outline coverage. Semantic bounds, picks, caret and animator
 //! invariants are in text_level2_semantics.rs.
 
-mod support;
-
 #[cfg(target_os = "macos")]
 fn main() {
     use kurbo::Affine;

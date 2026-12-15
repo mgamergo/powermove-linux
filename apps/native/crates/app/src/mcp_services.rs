@@ -13,6 +13,7 @@ use pm_mcp::{
     services::{FrozenProject, McpServices},
     transport::ToolConnection,
 };
+#[cfg(test)]
 use pm_model::json::to_canonical_string;
 use pm_protocol::{
     color::{OutputColor, Precision},
@@ -1062,7 +1063,7 @@ pub(crate) fn frame_renderer(
             let comp = pm_kernel::model::comp_node(root, open.as_deref()).unwrap_or(root);
             let fps = comp
                 .get("fps")
-                .and_then(|n| n.to_value().as_f64())
+                .and_then(pm_model::Node::as_f64)
                 .unwrap_or(30.);
             std::fs::create_dir_all(&jobs.cache).map_err(|e| e.to_string())?;
             let look = Look {
@@ -1502,12 +1503,10 @@ impl EngineJobs {
         let comp = published.snapshot.render_comp();
         let comp = comp.as_str();
         let original = &published.snapshot.document;
-        let mut raw: Value = serde_json::from_str(&to_canonical_string(
-            &original
-                .to_value()
-                .ok_or_else(|| Error::invalid("Missing composition"))?,
-        ))
-        .map_err(failed)?;
+        let root = original
+            .root()
+            .ok_or_else(|| Error::invalid("Missing composition"))?;
+        let mut raw = pm_model::json::to_serde(root).map_err(failed)?;
         // The stored document keeps every composition, the main one included,
         // under comps; a document without that entry keeps its layers at the root.
         let project_node = if raw["comps"].get(comp).is_some() {
@@ -1562,7 +1561,7 @@ impl EngineJobs {
             })
             .collect::<Result<Vec<_>>>()?;
         let mut disabled = pm_model::Document::new(
-            Some(pm_model::json::parse(&raw.to_string()).map_err(failed)?),
+            Some(pm_model::json::from_serde(&raw).map_err(failed)?),
             revision + 1,
         );
         disabled.set_saving_app_version(original.saving_app_version().map(str::to_owned));

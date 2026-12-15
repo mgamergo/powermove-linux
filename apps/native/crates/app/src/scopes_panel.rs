@@ -125,7 +125,7 @@ impl ScopesPanelController for crate::session::Controller {
             .as_ref()
             .and_then(|published| published.snapshot.root())
             .and_then(|root| root.get("colorDepth"))
-            .is_some_and(|depth| depth.to_value().as_f64() == Some(8.))
+            .is_some_and(|depth| depth.as_f64() == Some(8.))
     }
 
     fn scopes_runtime(&self) -> Option<Arc<dyn pm_engine_service::runtime::ViewerRuntime>> {

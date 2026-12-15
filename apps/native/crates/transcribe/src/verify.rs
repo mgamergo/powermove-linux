@@ -10,6 +10,7 @@
 //! break ties between repeats of the same words.
 use crate::{pipeline::Word, spoken::spoken};
 use serde::Serialize;
+use std::collections::HashMap;
 
 /// A word the edit means to play, with where the edit's read puts it (in
 /// the heard words' clock): a hint between repeated words, never a test.
@@ -80,34 +81,103 @@ const MATCH: f64 = -1.;
 /// they cost little.
 const HESITATIONS: &[&str] = &["uh", "um", "uhm", "umm", "ah", "er", "erm", "eh", "hmm", "mm", "mhm"];
 
-fn levenshtein(a: &[char], b: &[char]) -> usize {
-    let mut row: Vec<usize> = (0..=b.len()).collect();
-    for (i, ca) in a.iter().enumerate() {
-        let mut prev = row[0];
-        row[0] = i + 1;
-        for (j, cb) in b.iter().enumerate() {
-            let next = (row[j + 1] + 1).min(row[j] + 1).min(prev + usize::from(ca != cb));
-            prev = row[j + 1];
-            row[j + 1] = next;
+/// Normalized once per distinct spoken token. The two spelling exceptions
+/// apply to the original word, before removing apostrophes.
+struct Spelling {
+    letters: Vec<char>,
+    alias: Option<&'static str>,
+    pairs: u64,
+}
+
+impl Spelling {
+    fn new(word: &str) -> Self {
+        let alias = match word {
+            "one" | "a" => Some("one"),
+            "ok" | "okay" => Some("ok"),
+            _ => None,
+        };
+        let letters: Vec<_> = word.chars().filter(|&c| c != '\'').collect();
+        let pairs = letters.windows(2).fold(0, |bits, pair| {
+            let key = pair[0] as u32 * 31 + pair[1] as u32;
+            bits | 1u64 << (key % 64)
+        });
+        Self {
+            letters,
+            alias,
+            pairs,
         }
     }
-    row[b.len()]
+
+    fn agrees(&self, other: &Self, loose: bool, row: &mut Vec<usize>) -> bool {
+        if self.letters == other.letters || self.alias.is_some() && self.alias == other.alias {
+            return true;
+        }
+        if !loose {
+            return false;
+        }
+        let (a, b) = (&self.letters, &other.letters);
+        let limit = a.len().min(b.len()) / 4;
+        // One edit removes at most two adjacent letter pairs and adds at
+        // most two. Hash collisions only reduce this lower bound.
+        if limit == 0
+            || a.len().abs_diff(b.len()) > limit
+            || (self.pairs & !other.pairs).count_ones() as usize > 2 * limit
+            || (other.pairs & !self.pairs).count_ones() as usize > 2 * limit
+        {
+            return false;
+        }
+        if limit == 1 {
+            return one_edit(a, b);
+        }
+        row.clear();
+        row.extend(0..=b.len());
+        for (i, ca) in a.iter().enumerate() {
+            let mut prev = row[0];
+            row[0] = i + 1;
+            let mut best = row[0];
+            for (j, cb) in b.iter().enumerate() {
+                let next = (row[j + 1] + 1)
+                    .min(row[j] + 1)
+                    .min(prev + usize::from(ca != cb));
+                prev = row[j + 1];
+                row[j + 1] = next;
+                best = best.min(next);
+            }
+            if best > limit {
+                return false;
+            }
+        }
+        row[b.len()] <= limit
+    }
 }
-/// Two spoken tokens that are the same word to an ear: equal without
-/// apostrophes, "a" for "one" in a number, "ok" for "okay"; and, from a
-/// letter decoder (`loose`), a spelling one letter in four off (a speech
-/// model writes real words, where "billion" is not "million").
+
+fn one_edit<T: Eq>(a: &[T], b: &[T]) -> bool {
+    let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+    if short.len() < 4 || long.len() - short.len() > 1 {
+        return false;
+    }
+    let Some(i) = long.iter().zip(short).position(|(x, y)| x != y) else {
+        return true;
+    };
+    long[i + 1..] == short[i + usize::from(long.len() == short.len())..]
+}
+
+/// OCR accepts one differing letter in a word of at least four letters.
+pub fn same_printed_word(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.is_ascii() && b.is_ascii() {
+        return one_edit(a.as_bytes(), b.as_bytes());
+    }
+    let (a, b): (Vec<_>, Vec<_>) = (a.chars().collect(), b.chars().collect());
+    one_edit(&a, &b)
+}
+
+/// Spoken tokens agree without apostrophes or for common variants. Letter
+/// decoders may miss one character in four, a speech model must agree exactly.
 pub fn same_as(a: &str, b: &str, loose: bool) -> bool {
-    let strip = |s: &str| s.chars().filter(|c| *c != '\'').collect::<Vec<char>>();
-    let (x, y) = (strip(a), strip(b));
-    if x == y {
-        return true;
-    }
-    if matches!((a, b), ("a", "one") | ("one", "a") | ("ok", "okay") | ("okay", "ok")) {
-        return true;
-    }
-    let short = x.len().min(y.len());
-    loose && short >= 4 && levenshtein(&x, &y) <= short / 4
+    a == b || Spelling::new(a).agrees(&Spelling::new(b), loose, &mut vec![])
 }
 /// [`same_as`], loose.
 pub fn same(a: &str, b: &str) -> bool {
@@ -137,13 +207,15 @@ const INFORMAL: &[(&str, &[&str])] = &[
 ];
 /// A word's spoken tokens, informal spellings spelled out.
 fn said(text: &str) -> Vec<String> {
-    spoken(text)
-        .into_iter()
-        .flat_map(|t| match INFORMAL.iter().find(|(w, _)| *w == t) {
-            Some((_, full)) => full.iter().map(|s| (*s).to_owned()).collect(),
-            None => vec![t],
-        })
-        .collect()
+    let mut result = Vec::new();
+    for token in spoken(text) {
+        if let Some((_, full)) = INFORMAL.iter().find(|(word, _)| *word == token) {
+            result.extend(full.iter().map(|word| (*word).to_owned()));
+        } else {
+            result.push(token);
+        }
+    }
+    result
 }
 fn tokens_of_meant(meant: &[Meant]) -> Vec<Token> {
     let mut out = vec![];
@@ -178,6 +250,123 @@ enum Op {
     Extra,
 }
 
+type Step = (Op, Option<usize>, Option<usize>);
+
+fn extra_cost(token: &Token) -> f64 {
+    if HESITATIONS.contains(&token.text.as_str()) {
+        0.3
+    } else {
+        1.
+    }
+}
+
+fn timing_penalty(expected: &Token, actual: &Token) -> f64 {
+    (expected.at - actual.at).abs().min(60.) * 1e-4
+}
+
+/// The matched window in the script and the path through both token lists.
+fn alignment(e: &[Token], h: &[Token], window: bool, loose: bool) -> (usize, usize, Vec<Step>) {
+    let (n, m) = (e.len(), h.len());
+    // Any other path loses at least one match. When the total timing
+    // penalty costs less than that, the diagonal is strictly optimal.
+    if n == m
+        && e.iter().zip(h).all(|(a, b)| a.text == b.text)
+        && e.iter()
+            .zip(h)
+            .map(|(a, b)| timing_penalty(a, b))
+            .sum::<f64>()
+            < -MATCH
+    {
+        return (
+            0,
+            n,
+            (0..n).map(|i| (Op::Match, Some(i), Some(i))).collect(),
+        );
+    }
+
+    // Compare each distinct spelling pair once, even when the same words
+    // occur at many positions. Only the timing penalty depends on position.
+    let mut vocabulary = HashMap::new();
+    let mut spellings = Vec::new();
+    let mut columns = Vec::with_capacity(m);
+    let mut cost = Vec::with_capacity(m + 1);
+    cost.push(0.);
+    for token in h {
+        let text = token.text.as_str();
+        let id = *vocabulary.entry(text).or_insert_with(|| {
+            spellings.push(Spelling::new(text));
+            spellings.len() - 1
+        });
+        let extra = extra_cost(token);
+        cost.push(cost[columns.len()] + extra);
+        columns.push((id, extra));
+    }
+    let mut comparisons = HashMap::new();
+    let mut row = Vec::new();
+    let mut back = Vec::with_capacity(n * m);
+    let (mut best_end, mut best_cost) = (0, cost[m]);
+    for (i, expected) in e.iter().enumerate() {
+        let matches = comparisons
+            .entry(expected.text.as_str())
+            .or_insert_with(|| {
+                let word = Spelling::new(&expected.text);
+                spellings
+                    .iter()
+                    .map(|text| word.agrees(text, loose, &mut row))
+                    .collect::<Vec<_>>()
+            });
+        // A window can start and end only between whole meant words.
+        let mut diagonal = cost[0];
+        let boundary = window && (i + 1 == n || expected.word != e[i + 1].word);
+        cost[0] = if boundary { 0. } else { (i + 1) as f64 };
+        for (j, actual) in h.iter().enumerate() {
+            let (id, extra_cost) = columns[j];
+            let same_word = matches[id];
+            let near = timing_penalty(expected, actual);
+            let diag = diagonal + if same_word { MATCH } else { SUBSTITUTE } + near;
+            let skip = cost[j + 1] + 1.;
+            let extra = cost[j] + extra_cost;
+            // Only the path needs the full grid. Save the old diagonal before
+            // overwriting this column with the new row's cost.
+            diagonal = cost[j + 1];
+            let (best, op) = if diag <= skip && diag <= extra {
+                (diag, if same_word { Op::Match } else { Op::Sub })
+            } else if skip <= extra {
+                (skip, Op::Skip)
+            } else {
+                (extra, Op::Extra)
+            };
+            cost[j + 1] = best;
+            back.push(op);
+        }
+        if boundary && cost[m].total_cmp(&best_cost).is_lt() {
+            (best_end, best_cost) = (i + 1, cost[m]);
+        }
+    }
+    let mut i = if window { best_end } else { n };
+    let mut j = m;
+    let last = i;
+    let mut ops = Vec::with_capacity(n.max(m));
+    while j > 0 || (!window && i > 0) {
+        let op = match (i, j) {
+            (0, _) => Op::Extra,
+            (_, 0) => Op::Skip,
+            _ => back[(i - 1) * m + j - 1],
+        };
+        let expected = (op != Op::Extra).then(|| {
+            i -= 1;
+            i
+        });
+        let actual = (op != Op::Skip).then(|| {
+            j -= 1;
+            j
+        });
+        ops.push((op, expected, actual));
+    }
+    ops.reverse();
+    (i, last, ops)
+}
+
 /// Sets `heard` (a fresh decode of the recording) against `meant` (what the
 /// edit should say there, in order). `window`: the recording is a stretch of
 /// the edit, so it may start and end anywhere in the meant words (their
@@ -195,88 +384,7 @@ pub fn diff_with(meant: &[Meant], heard: &[Word], window: bool, loose: bool) -> 
     if n == 0 && m == 0 {
         return out;
     }
-    // Cost of the best alignment of e[..i] with h[..j].
-    let w = m + 1;
-    let mut cost = vec![f64::INFINITY; (n + 1) * w];
-    let mut back = vec![Op::Match; (n + 1) * w];
-    let extra_cost = |j: usize| -> f64 {
-        let t = h[j].text.as_str();
-        if HESITATIONS.contains(&t) { 0.3 } else { 1. }
-    };
-    // Between repeats, the place nearer where the read puts the word: a
-    // small cost per second apart, far below one mistake.
-    let near = |i: usize, j: usize| -> f64 { (e[i].at - h[j].at).abs().min(60.) * 1e-4 };
-    // A window begins and ends between meant words, never inside one: an
-    // unheard head of a word is the cut's to answer for, not free.
-    let starts_word = |i: usize| i == 0 || i == n || e[i].word != e[i - 1].word;
-    cost[0] = 0.;
-    for i in 1..=n {
-        cost[i * w] = if window && starts_word(i) { 0. } else { i as f64 };
-        back[i * w] = Op::Skip;
-    }
-    for j in 1..=m {
-        cost[j] = cost[j - 1] + extra_cost(j - 1);
-        back[j] = Op::Extra;
-    }
-    for i in 1..=n {
-        for j in 1..=m {
-            let same_word = same_as(&e[i - 1].text, &h[j - 1].text, loose);
-            let diag = cost[(i - 1) * w + j - 1] + if same_word { MATCH } else { SUBSTITUTE } + near(i - 1, j - 1);
-            let skip = cost[(i - 1) * w + j] + 1.;
-            let extra = cost[i * w + j - 1] + extra_cost(j - 1);
-            let (best, op) = if diag <= skip && diag <= extra {
-                (diag, if same_word { Op::Match } else { Op::Sub })
-            } else if skip <= extra {
-                (skip, Op::Skip)
-            } else {
-                (extra, Op::Extra)
-            };
-            cost[i * w + j] = best;
-            back[i * w + j] = op;
-        }
-    }
-    // A window may end anywhere in the meant words.
-    let mut i = if window {
-        (0..=n).filter(|&i| starts_word(i)).min_by(|&a, &b| cost[a * w + m].total_cmp(&cost[b * w + m])).unwrap_or(n)
-    } else {
-        n
-    };
-    let mut j = m;
-    let last = i;
-    let mut ops: Vec<(Op, Option<usize>, Option<usize>)> = vec![];
-    while i > 0 || j > 0 {
-        if j == 0 {
-            if window {
-                break;
-            }
-            ops.push((Op::Skip, Some(i - 1), None));
-            i -= 1;
-            continue;
-        }
-        if i == 0 {
-            ops.push((Op::Extra, None, Some(j - 1)));
-            j -= 1;
-            continue;
-        }
-        match back[i * w + j] {
-            Op::Match | Op::Sub => {
-                let op = back[i * w + j];
-                ops.push((op, Some(i - 1), Some(j - 1)));
-                i -= 1;
-                j -= 1;
-            }
-            Op::Skip => {
-                ops.push((Op::Skip, Some(i - 1), None));
-                i -= 1;
-            }
-            Op::Extra => {
-                ops.push((Op::Extra, None, Some(j - 1)));
-                j -= 1;
-            }
-        }
-    }
-    ops.reverse();
-    let first = ops.iter().find_map(|o| o.1).unwrap_or(i);
+    let (first, last, ops) = alignment(&e, &h, window, loose);
     let word_of = |t: Option<usize>| t.map(|t| e[t].word);
     out.covered = if e.is_empty() {
         (0, 0)
@@ -304,9 +412,9 @@ pub fn diff_with(meant: &[Meant], heard: &[Word], window: bool, loose: bool) -> 
         }
     }
     let whole = |k: usize| tokens_in[k] == 0 || matched_in[k] == tokens_in[k];
-    let bad = |o: &(Op, Option<usize>, Option<usize>)| match o.0 {
+    let bad = |o: &Step| match o.0 {
         Op::Match => o.1.is_some_and(|a| !whole(e[a].word)),
-        Op::Extra => o.2.is_some_and(|b| extra_cost(b) >= 1.),
+        Op::Extra => o.2.is_some_and(|b| extra_cost(&h[b]) >= 1.),
         _ => true,
     };
     let (first_heard, last_heard) = (0, m.saturating_sub(1));
@@ -399,6 +507,46 @@ mod tests {
             .map(|(i, t)| Word { text: t.into(), start: from + 0.3 * i as f64, end: from + 0.3 * i as f64 + 0.25, confidence: None })
             .collect()
     }
+    #[test]
+    fn spelling_tolerance_keeps_aliases_apostrophes_and_unicode_distinct() {
+        assert!(same_as("one", "a", false));
+        assert!(same_as("o'ne", "one", false));
+        assert!(!same_as("o'ne", "a", false));
+        assert!(!same_as("million", "billion", false));
+        assert!(same_as("million", "billion", true));
+        assert!(same_as("caféine", "cafeine", true));
+        assert!(same_as("abcdefgh", "abxdefghy", true));
+        assert!(!same_as("abcdefgh", "abxdyfghz", true));
+        assert!(!same_printed_word("abcdefgh", "abxdefghy"));
+    }
+
+    #[test]
+    fn a_window_prefers_the_nearest_repeat_and_breaks_ties_at_the_first_start() {
+        let mut script = meant("planet planet", 0.);
+        let read = heard("planet", 4.);
+        script[1].at = 4.;
+        let aligned = diff(&script, &read, true);
+        assert_eq!(aligned.matched, [None, Some(0)]);
+        script[0].at = 4.;
+        assert_eq!(diff(&script, &read, true).matched, [Some(0), None]);
+    }
+
+    #[test]
+    fn even_identical_scripts_can_line_up_better_one_word_apart() {
+        let text = "hello ".repeat(400);
+        let mut script = meant(&text, 0.);
+        let mut read = heard(&text, 0.);
+        for (i, (expected, actual)) in script.iter_mut().zip(&mut read).enumerate() {
+            expected.at = i as f64 * 60.;
+            actual.start = expected.at - 60.;
+            actual.end = actual.start + 0.3;
+        }
+        let aligned = diff(&script, &read, true);
+        assert_eq!(aligned.covered, (0, 399));
+        assert_eq!(aligned.matched[0], Some(1));
+        assert_eq!(aligned.matched[399], None);
+    }
+
     #[test]
     fn the_same_words_agree_however_they_are_written() {
         let d = diff(&meant("150,000 views, 1 million views.", 0.), &heard("one hundred fifty thousand views one million views", 0.), false);

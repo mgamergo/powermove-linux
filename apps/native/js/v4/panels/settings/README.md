@@ -169,9 +169,9 @@ introduced by this panel.
   build and standalone Settings browser bundle pass.
 - `cargo clippy --locked -p pm-services -p pm-surface --all-targets --no-deps -- -D warnings`,
   `cargo fmt -p pm-services -p pm-surface -- --check` and
-  `rustfmt --edition 2024 --check js/v4/panels/settings/validation.rs` pass.
-- The panel-owned AccessKit test executable is compiled with `rustc -D warnings`
-  against the locked validator dependencies; it does not modify shared sources.
+  `cargo fmt --check -p pm-surface` pass.
+- AccessKit inspection uses the shared `pm-surface` example `ui_kit_wire --inspect`
+  built from the native workspace lockfile.
 
 These are merge/build results. They do not resolve the service/host API gaps or
 replace macOS verification and design review listed above.
@@ -225,7 +225,7 @@ panel dependency, crate or frozen API change was needed.
 - `bun run eval --include-held-out --wire`: **40 passed**, zero failures/pending.
 - `cargo test --locked -p pm-services -p pm-surface`: **170 passed**; no failures/ignored tests.
 - Both TypeScript checks, panel/shared formatting, shared/Settings browser bundles,
-  strict all-target Clippy, cargo fmt and the panel Rust harness rustfmt pass.
+  strict all-target Clippy, cargo fmt and the UI kit example rustfmt pass.
 
 Spec coverage and the seven design TODOs above remain unchanged. Profile controls
 additionally require the explicit native profile adapter; the ordinary extension

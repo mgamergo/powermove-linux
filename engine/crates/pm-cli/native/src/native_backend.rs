@@ -33,17 +33,20 @@ impl Native {
         let p = project.published()?;
         // A project-scoped font loader is a separate host capability. Never
         // substitute a system font for a known embedded project font.
-        if project.document()?["assets"]
-            .as_object()
-            .is_some_and(|assets| {
-                assets.values().any(|a| {
-                    a["kind"] == "font"
-                        || a["type"]
-                            .as_str()
-                            .is_some_and(|t| t.starts_with("font/") || t.contains("font"))
-                })
+        let assets = p
+            .snapshot
+            .root()
+            .and_then(|root| root.get("assets"))
+            .map(|assets| pm_mcp::json_value(&assets.to_value()));
+        let assets = assets.as_ref().and_then(Value::as_object);
+        if assets.is_some_and(|assets| {
+            assets.values().any(|a| {
+                a["kind"] == "font"
+                    || a["type"]
+                        .as_str()
+                        .is_some_and(|t| t.starts_with("font/") || t.contains("font"))
             })
-        {
+        }) {
             return Err(Error::unavailable("project-scoped font asset activation"));
         }
         let mut media = MediaCatalog::default();
@@ -52,8 +55,7 @@ impl Native {
             item.copy_to(&destination).map_err(Error::kernel)?;
             media.originals.insert(item.id.to_string(), destination);
         }
-        let doc = project.document()?;
-        if let Some(assets) = doc["assets"].as_object() {
+        if let Some(assets) = assets {
             for (id, asset) in assets {
                 if media.originals.contains_key(id) {
                     continue;
@@ -138,7 +140,7 @@ impl ExportChild for Native {
     fn export(&mut self, project: &Project, args: &Value, destination: &Path) -> Result<()> {
         let media = self.media(project)?;
         let p = project.published()?;
-        let doc = project.document()?;
+        let doc = Project::render_settings(&p)?;
         let comp = project.composition_id()?;
         let format = match args["format"].as_str().unwrap_or("mp4") {
             "mp4" => ExportFormat::H264,

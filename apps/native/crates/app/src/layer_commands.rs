@@ -64,13 +64,11 @@ fn kind(layer: &Value) -> Option<&str> {
 /// clip on the track it shows on (`TimingCommand::InTracks`); in the Layers
 /// timeline it is After Effects' layer edit, as it is.
 pub(crate) fn in_tracks(published: &Published, command: TimingCommand) -> TimingCommand {
-    let mut view = pm_panel_timeline::TimelineModel::default();
-    view.restore_ui(&published.ui_state);
-    if view.mode != pm_panel_timeline::TimelineMode::Tracks {
+    let Some(reveal) = crate::layer_placement::track_reveal(published) else {
         return command;
-    }
-    let index = pm_panel_timeline::TimelineIndex::from_snapshot(&published.snapshot);
-    pm_panel_timeline::tracks::in_tracks(&index, &view.reveal, command)
+    };
+    let index = pm_panel_timeline::TimelineIndex::for_snapshot(&published.snapshot);
+    pm_panel_timeline::tracks::in_tracks(&index, &reveal, command)
 }
 
 fn plain(label: &str, commands: Vec<Command>) -> Plan {
@@ -407,7 +405,7 @@ pub fn copy_layers(
         .filter(|layer| {
             layer
                 .get("id")
-                .and_then(crate::node_string)
+                .and_then(pm_model::Node::as_str)
                 .is_some_and(|id| expanded.contains(id))
         })
         .map(pm_model::Node::to_value)
@@ -490,7 +488,7 @@ impl CopiedLayers {
                 let taken = root
                     .get("comps")
                     .is_some_and(|comps| comps.get(id).is_some())
-                    || root.get("id").and_then(crate::node_string) == Some(id);
+                    || root.get("id").and_then(pm_model::Node::as_str) == Some(id);
                 (id.clone(), if taken { new_id("C") } else { id.clone() })
             })
             .collect::<HashMap<_, _>>();
@@ -632,10 +630,6 @@ fn encode_clipboard_envelope(kind: &str, payload: serde_json::Value) -> Result<S
     Ok(encoded)
 }
 
-pub(crate) fn valid_clipboard_envelope(text: &str, kind: &str) -> bool {
-    decode_clipboard_envelope(text, kind).is_ok()
-}
-
 fn decode_clipboard_envelope(text: &str, kind: &str) -> Result<serde_json::Value, String> {
     if text.len() > STRUCTURED_CLIPBOARD_LIMIT {
         return Err(format!(
@@ -738,12 +732,12 @@ fn hex_decode(text: &str) -> Result<Vec<u8>, String> {
 }
 
 fn value_to_json(value: &Value) -> Result<serde_json::Value, String> {
-    serde_json::from_str(&pm_model::json::to_canonical_string(value))
+    pm_model::json::to_serde(value)
         .map_err(|error| format!("project value does not encode as JSON: {error}"))
 }
 
 fn value_from_json(value: &serde_json::Value) -> Result<Value, String> {
-    pm_model::json::parse(&value.to_string())
+    pm_model::json::from_serde(value)
         .map_err(|error| format!("clipboard JSON is not a project value: {error}"))
 }
 
@@ -1375,7 +1369,7 @@ fn parent_candidates<'a>(
                         && ["parent", "group"].iter().all(|key| {
                             node.get(key).is_none_or(|value| {
                                 matches!(value.kind(), pm_model::NodeKind::Null)
-                                    || crate::node_string(value).is_some()
+                                    || pm_model::Node::as_str(value).is_some()
                             })
                         })
                 })
@@ -2110,13 +2104,11 @@ fn ripple_delete(
         }
     }
     let mut commands: Vec<Command> = vec![];
-    if shows_tracks(published) {
-        let mut view = pm_panel_timeline::TimelineModel::default();
-        view.restore_ui(&published.ui_state);
-        let index = pm_panel_timeline::TimelineIndex::from_snapshot(&published.snapshot);
+    if let Some(reveal) = crate::layer_placement::track_reveal(published) {
+        let index = pm_panel_timeline::TimelineIndex::for_snapshot(&published.snapshot);
         commands.push(
             TimingCommand::PinTracks {
-                lanes: pm_panel_timeline::tracks::relative_lanes(&index, &view.reveal),
+                lanes: pm_panel_timeline::tracks::relative_lanes(&index, &reveal),
             }
             .into(),
         );
@@ -3198,11 +3190,11 @@ pub(crate) fn disabled_indexed(
     && published.snapshot.root().and_then(|root| {
         let comp = pm_kernel::model::comp_node(root, published.snapshot.open_comp().as_deref())?;
         comp.get("layers").and_then(|stack| stack.at(l.index))
-            .filter(|node| node.get("id").and_then(crate::node_string) == Some(l.id.as_str()))
+            .filter(|node| node.get("id").and_then(pm_model::Node::as_str) == Some(l.id.as_str()))
             .or_else(|| pm_kernel::model::find_layer(root, &l.id)
                 .and_then(|loc| pm_kernel::model::layer_at(root, &loc)))
     }).is_some_and(|node| {
-        node.get("type").and_then(crate::node_string) == Some("video")
+        node.get("type").and_then(pm_model::Node::as_str) == Some("video")
             && matches!(node.get("d").and_then(|d| d.get("embeddedAudio")).map(pm_model::Node::kind),
                 Some(pm_model::NodeKind::Bool(true)))
     }));

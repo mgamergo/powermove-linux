@@ -68,8 +68,7 @@ pub fn panel(
 pub(crate) struct WorkspaceJson(Option<(pm_model::Value, Value)>);
 impl WorkspaceJson {
     fn convert(workspace: &pm_model::Value) -> Value {
-        serde_json::from_str::<Value>(&pm_model::json::to_canonical_string(workspace))
-            .unwrap_or_default()
+        pm_model::json::to_serde(workspace).unwrap_or_default()
     }
     /// Exactly `publication(builds, json(before), json(after))`.
     pub(crate) fn follow(
@@ -455,12 +454,7 @@ const BUILD_ROW: f32 = 32.;
 const BUILD_HEADER: f32 = 42.;
 const BUILD_INSET: f32 = 16.;
 
-fn slot_surface(t: &pm_design::Tokens, build: Option<&panel_build::State>) -> u32 {
-    let _ = build;
-    t.colors.panel
-}
-
-fn ground(t: &pm_design::Tokens, _build: Option<&panel_build::State>) -> Div {
+fn ground(t: &pm_design::Tokens) -> Div {
     div()
         .absolute()
         .inset_0()
@@ -605,11 +599,8 @@ fn bind(control: &Value) -> Bind {
 }
 
 fn json_of(node: Option<&pm_model::doc::Node>) -> Value {
-    node.map(|n| {
-        serde_json::from_str(&pm_model::json::to_canonical_string(&n.to_value()))
-            .unwrap_or_default()
-    })
-    .unwrap_or_default()
+    node.map(|n| pm_model::json::to_serde(n).unwrap_or_default())
+        .unwrap_or_default()
 }
 /// The open composition's node (`comps/<compId>`, else the root).
 fn root(v: &Controller) -> Option<&pm_model::doc::Node> {
@@ -793,7 +784,7 @@ fn layer_command(
     time: f64,
 ) -> Result<Option<pm_kernel::Command>, &'static str> {
     use pm_kernel::commands::{layers::LayerPatch, properties::SetProperty};
-    let model = |v: &Value| pm_model::json::parse(&v.to_string()).ok();
+    let model = |v: &Value| pm_model::json::from_serde(v).ok();
     if let Some(key) = path.strip_prefix("content.") {
         let mut patch = pm_model::Map::new();
         if let Some(v) = model(next) {
@@ -900,7 +891,7 @@ impl Controller {
             Ok(n) => n,
             Err(e) => return self.note(e.diagnostic().to_string(), cx),
         };
-        let model = |v: &Value| pm_model::json::parse(&v.to_string()).ok();
+        let model = |v: &Value| pm_model::json::from_serde(v).ok();
         let time = self.time();
         use pm_kernel::commands::comps::CompPatch;
         let command: Option<pm_kernel::Command> = match bind(&control) {
@@ -1032,17 +1023,17 @@ impl Controller {
             _ if control["type"] == "color" => "A colour as #RRGGBB.".into(),
             _ => String::new(),
         };
-        use crate::alert::{Alert, Button};
-        let alert = Alert::new(
-            label.clone(),
-            range.clone(),
-            vec![
-                Button::new("Set", true).default(),
-                Button::new("Cancel", false).cancel(),
-            ],
-        );
         #[cfg(target_os = "macos")]
         {
+            use crate::alert::{Alert, Button};
+            let alert = Alert::new(
+                label.clone(),
+                range,
+                vec![
+                    Button::new("Set", true).default(),
+                    Button::new("Cancel", false).cancel(),
+                ],
+            );
             let mtm = objc2::MainThreadMarker::new().expect("main thread");
             let field = objc2_app_kit::NSTextField::textFieldWithString(
                 &objc2_foundation::NSString::from_str(&current),
@@ -1267,7 +1258,7 @@ fn render(
         .h(px((rect.h - m.header).max(0.)))
         .overflow_y_scroll()
         .text_size(px(ty.body))
-        .child(ground(&t, build.as_ref()))
+        .child(ground(&t))
         .children(aurora)
         .child(panel_title(def, &t).filter(dot_filter(build.as_ref(), None, &t)));
     if let Some(note) = def["note"].as_str().filter(|n| !n.is_empty()) {
@@ -1911,7 +1902,7 @@ mod panel_build_capture {
                 .flex_col()
                 .overflow_hidden()
                 .rounded(px(self.tokens.radius.lg))
-                .child(super::ground(&self.tokens, Some(&self.state)))
+                .child(super::ground(&self.tokens))
                 .font_family(pm_design::TEXT_FONT);
             let rect = pm_shell::layout::Rect {
                 x: 0.,
@@ -2163,7 +2154,9 @@ pub(crate) fn agent_slot(
     let build = v.agent_panel_builds.get(id)?.clone();
     let mut content = None;
     let mut native_tree = false;
-    let mut web_capture: Option<(pm_shell::layout::Rect, std::sync::Arc<RenderImage>)> = None;
+    let web_capture: Option<(pm_shell::layout::Rect, std::sync::Arc<RenderImage>)> = None;
+    #[cfg(target_os = "macos")]
+    let mut web_capture = web_capture;
     if let Some(target) = &build.target {
         content = v.extension_panel(target, rect, cx);
         if content.is_none() {
@@ -2281,7 +2274,7 @@ pub(crate) fn agent_slot(
         .size_full()
         .overflow_hidden()
         .opacity(root_alpha)
-        .child(ground(&tokens, Some(&state)))
+        .child(ground(&tokens))
         .child(overlay);
     if let Some((source, image)) = web_capture {
         body = body.child(

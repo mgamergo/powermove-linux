@@ -42,6 +42,9 @@ use super::sampling_reference::Bitmap;
 
 use super::svg_f64;
 
+#[path = "effect_reference.rs"]
+mod effects;
+
 pub const PATH_SAMPLES: usize = 16;
 
 /// A proof variant with only one open-composition layer drawing. The other
@@ -159,7 +162,7 @@ struct Depth {
 
 // Individual gate binaries consume different parts of this shared facade.
 #[allow(unused_imports)]
-pub use super::effect_reference::{
+pub use effects::{
     Chain, Reference, Transition, apply_effects, apply_transition, composite_open, effect_chain,
     isolated_effect_layer, layer_transition,
 };
@@ -382,7 +385,7 @@ pub fn render(
     assets: &dyn AssetResolver,
 ) -> Reference {
     if document.root().is_some_and(has_effects_or_transitions) {
-        return super::effect_reference::render(
+        return effects::render(
             document,
             composition,
             time,

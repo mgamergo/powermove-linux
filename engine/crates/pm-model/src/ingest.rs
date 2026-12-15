@@ -85,6 +85,7 @@ use pm_time::{
     ticks_from_seconds,
 };
 
+use crate::json::write::{JsonTree, View};
 use crate::json::{JsString, Value};
 use crate::patch::PathPart;
 
@@ -126,15 +127,25 @@ impl IngestedTime {
 
 /// `[num, den]` from a document `fpsRational` when both are safe integers.
 pub fn fps_rational_of(value: Option<&Value>) -> Option<[i64; 2]> {
-    let items = value?.as_array()?;
-    if items.len() != 2 {
-        return None;
+    rational(value?)
+}
+
+fn number(value: &impl JsonTree) -> Option<f64> {
+    match value.view() {
+        View::Number(n) => Some(n),
+        _ => None,
     }
-    let int = |v: &Value| {
-        let x = v.as_f64()?;
+}
+
+fn rational<T: JsonTree>(value: &T) -> Option<[i64; 2]> {
+    let View::Array([num, den]) = value.view() else {
+        return None;
+    };
+    let int = |v: &T| {
+        let x = number(v)?;
         (x.fract() == 0.0 && x.abs() <= 9_007_199_254_740_991.0).then_some(x as i64)
     };
-    Some([int(&items[0])?, int(&items[1])?])
+    Some([int(num)?, int(den)?])
 }
 
 impl IngestRate {
@@ -157,11 +168,14 @@ impl IngestRate {
         })
     }
 
-    /// The rate of a composition object.
-    pub fn of_composition(comp: &Value) -> Result<IngestRate, TimeError> {
-        IngestRate::from_document(
-            fps_rational_of(comp.get("fpsRational")),
-            comp.get("fps").and_then(Value::as_f64),
+    /// Reads only the rate fields, from either an editable value or a published node.
+    pub fn of_composition(comp: &impl JsonTree) -> Result<IngestRate, TimeError> {
+        let View::Object(fields) = comp.view() else {
+            return Self::from_document(None, None);
+        };
+        Self::from_document(
+            fields.get("fpsRational".as_bytes()).and_then(rational),
+            fields.get("fps".as_bytes()).and_then(number),
         )
     }
 

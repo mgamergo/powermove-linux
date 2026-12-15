@@ -1,8 +1,29 @@
-//! Owner-pinned main catalog with the two owner-selected Studio 3D contracts.
-//! Tagged data stays available as compatibility evidence.
+//! The native tool surface extends the pinned catalog. Keep the original and
+//! the tagged contracts available for compatibility checks.
 use crate::{Error, Result};
+use serde::Deserialize;
 use serde_json::{Value, json};
-use std::sync::OnceLock;
+use std::{collections::HashMap, sync::OnceLock};
+
+#[derive(Deserialize)]
+struct Replacements {
+    tools: Vec<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NativeOptions {
+    overlays: HashMap<String, ToolOptions>,
+    command_fields: serde_json::Map<String, Value>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+struct ToolOptions {
+    note: Option<String>,
+    description_suffix: String,
+    properties: serde_json::Map<String, Value>,
+}
 
 pub fn catalog() -> &'static Value {
     static VALUE: OnceLock<Value> = OnceLock::new();
@@ -10,284 +31,62 @@ pub fn catalog() -> &'static Value {
         let mut value: Value =
             serde_json::from_str(include_str!("../fixtures/catalog-main-c7f46a056.json"))
                 .expect("frozen catalog");
-        let studio: Value =
-            serde_json::from_str(include_str!("../fixtures/studio3d-native-catalog.json"))
-                .expect("3D source catalog");
-        for replacement in studio["tools"].as_array().unwrap() {
-            let tool = value["tools"]
-                .as_array_mut()
-                .unwrap()
-                .iter_mut()
-                .find(|t| t["name"] == replacement["name"])
-                .expect("existing 3D tool");
-            *tool = replacement.clone();
+        let tools = value["tools"].as_array_mut().unwrap();
+        for source in [
+            include_str!("../fixtures/studio3d-native-catalog.json"),
+            include_str!("../fixtures/project-native-catalog.json"),
+            include_str!("../fixtures/media-native-catalog.json"),
+            include_str!("../fixtures/viewer-handles-native-catalog.json"),
+            include_str!("../fixtures/extension-session-native-catalog.json"),
+        ] {
+            let group: Replacements = serde_json::from_str(source).expect("native tool contracts");
+            for replacement in group.tools {
+                let tool = tools.iter_mut()
+                    .find(|t| t["name"] == replacement["name"])
+                    .expect("native replacement must target a pinned tool");
+                *tool = replacement;
+            }
         }
-        let projects: Value = serde_json::from_str(include_str!("../fixtures/project-native-catalog.json"))
-            .expect("native project catalog");
-        for replacement in projects["tools"].as_array().unwrap() {
-            let tool = value["tools"].as_array_mut().unwrap().iter_mut()
-                .find(|t| t["name"] == replacement["name"]).expect("existing project tool");
-            *tool = replacement.clone();
-        }
-        // The media importer takes image sequences as File ▸ Import Image
-        // Sequence does (an additive `sequence` argument).
-        let media: Value =
-            serde_json::from_str(include_str!("../fixtures/media-native-catalog.json"))
-                .expect("native media catalog");
-        for replacement in media["tools"].as_array().unwrap() {
-            let tool = value["tools"]
-                .as_array_mut()
-                .unwrap()
-                .iter_mut()
-                .find(|t| t["name"] == replacement["name"])
-                .expect("existing media tool");
-            *tool = replacement.clone();
-        }
-        // Native authoring guidance extends the frozen compatibility catalog.
-        let viewer_handles: Value =
-            serde_json::from_str(include_str!("../fixtures/viewer-handles-native-catalog.json"))
-                .expect("viewer-handle authoring catalog");
-        let extensions: Value =
-            serde_json::from_str(include_str!("../fixtures/extension-session-native-catalog.json"))
-                .expect("native extension session catalog");
-        for replacement in viewer_handles["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .chain(extensions["tools"].as_array().unwrap())
-        {
-            let tool = value["tools"]
-                .as_array_mut()
-                .unwrap()
-                .iter_mut()
-                .find(|t| t["name"] == replacement["name"])
-                .expect("existing authoring tool");
-            *tool = replacement.clone();
-        }
-        for tool in value["tools"].as_array_mut().unwrap() {
-            if COMPOSITION_TOOLS.contains(&tool["name"].as_str().unwrap_or("")) {
-                tool["inputSchema"]["properties"]["compositionId"] = serde_json::json!({
+        let mut options: NativeOptions = serde_json::from_str(include_str!("../fixtures/native-options.json"))
+            .expect("native tool options");
+        for tool in tools {
+            let name = tool["name"].as_str().unwrap();
+            let composition = COMPOSITION_TOOLS.contains(&name);
+            let captions = name == "generate_captions";
+            let overlay = options.overlays.remove(name);
+            let properties = tool["inputSchema"]["properties"].as_object_mut().unwrap();
+            if composition {
+                properties.insert("compositionId".into(), json!({
                     "type":"string", "minLength":1,
                     "description":"Target composition ID from get_project_state.compositions. Omit for the open composition. Does not navigate the editor."
-                });
+                }));
             }
-            if tool["name"] == "apply_commands" {
+            if captions {
+                let presets: Vec<_> = pm_captions::caption_presets().iter().map(|p| &p.id).collect();
+                properties["style"]["enum"] = json!(presets);
+            }
+            if let Some(overlay) = overlay {
+                properties.extend(overlay.properties);
                 let description = tool["description"].as_str().unwrap();
-                tool["description"] = Value::String(format!(
-                    "{description} add_composition {{id?, name?, width?, height?, fps?, duration?, background?}} adds an empty composition (the open one's settings fill what is left out); duplicate_composition {{target, id?}} copies one with its layers; neither opens it; rename_composition {{target, name}} names one (set_composition's name is the project's); delete_composition {{target, fallback?}} removes one with the pre-comp layers that use it (never the last): pass its id as compositionId to edit or export it. Use add_marker only when requested or when a few sparse structural cues would help. edit_vector accepts target, action, pathId, animatorId, time (composition seconds) and patch. Vector actions are {}. Use zero-based contour and segment indices and stable point IDs. Use set_property or replace_keyframes for Path and animator channels.", crate::vector_commands::ACTIONS
-                ));
-            }
-            if tool["name"] == "sample_media_frames" {
-                // How much the picture moves across a cut (review's jump cuts, w222).
-                tool["inputSchema"]["properties"].as_object_mut().unwrap().insert("compare".into(), serde_json::json!({
-                    "type":"array","minItems":1,"maxItems":64,
-                    "items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}},
-                    "description":"Pairs [from, to] of source seconds: returns how much the picture changes between them (change 0–1) instead of images."
-                }));
-                // How far a face jumps across a cut decides how to hide it (w236).
-                tool["inputSchema"]["properties"].as_object_mut().unwrap().insert("faces".into(), serde_json::json!({
-                    "type":"boolean",
-                    "description":"With compare: also each side's faces and how far the picture slid (shift)."
-                }));
-            }
-            if tool["name"] == "generate_captions" {
-                // Reels show 1–4 words at a time, and a transcript mishears
-                // names: both asked at generation, not cue by cue (w221).
-                let properties = tool["inputSchema"]["properties"].as_object_mut().unwrap();
-                // Every caption preset the caption engine ships (w254 added
-                // cinematic and documentary to the frozen six).
-                let styles: Value = serde_json::from_str(include_str!(
-                    "../../../../../engine/crates/pm-captions/src/styles.json"
-                ))
-                .expect("caption styles");
-                let ids: Vec<Value> = styles["presets"].as_array().unwrap().iter().map(|p| p["id"].clone()).collect();
-                properties.insert("style".into(), serde_json::json!({"type":"string","enum":ids}));
-                properties.insert("maxWords".into(), serde_json::json!({
-                    "type":"integer","minimum":1,"maximum":12,
-                    "description":"Most words a cue shows. Default: 3 for the pop style, else as many as fit two lines."
-                }));
-                properties.insert("fromEdit".into(), serde_json::json!({
-                    "type":"boolean",
-                    "description":"Caption the edit as it plays: every piece's kept words from its media's dialogue read, in composition time, without transcribing (layerIds not needed). Cuts made since need no remapping."
-                }));
-                properties.insert("into".into(), serde_json::json!({
-                    "type":"string","minLength":1,
-                    "description":"With fromEdit: the captions layer whose cues are made again from the edit (its style and placement kept) instead of adding a layer."
-                }));
-                properties.insert("replace".into(), serde_json::json!({
-                    "type":"object","additionalProperties":{"type":"string","maxLength":80},
-                    "description":"Misheard words or phrases (matched case- and punctuation-insensitively) and what was said, e.g. {\"power move\":\"Powermove\"}. A phrase becomes one word spanning the words it replaced."
-                }));
-            }
-            if tool["name"] == "sample_media_frames" {
-                tool["inputSchema"]["properties"]["insets"] = serde_json::json!({
-                    "type":"boolean",
-                    "description":"Return where a picture-in-picture inset (a call's face, a webcam) sits across the sampled frames, as fractions of the frame, instead of the frames."
-                });
-                tool["inputSchema"]["properties"]["layout"] = serde_json::json!({
-                    "type":"boolean",
-                    "description":"Return what each sampled frame holds instead of the frames: its faces and the lines of text drawn into the picture (subtitles, banners, tags), and the graphics that stay put across the frames, as fractions of the frame."
-                });
-                tool["inputSchema"]["properties"]["luma"] = serde_json::json!({
-                    "type":"array","maxItems":16,"items":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4},
-                    "description":"Regions [x0, y0, x1, y1] (fractions of the source frame): return how light, dark and busy the picture is under each, per sampled frame, instead of the frames."
-                });
-                tool["inputSchema"]["properties"]["structure"] = serde_json::json!({
-                    "type":"boolean",
-                    "description":"Return the source's shots and transitions (hard cuts, dissolves, fades to and from black) over start–end (source seconds, default the whole file), each shot with its faces and text, instead of frames. pm.media.structure reads programme sections from it."
-                });
-            }
-            if tool["name"] == "render_frames" {
-                tool["inputSchema"]["properties"]["width"]["maximum"] = serde_json::json!(8192);
-                // Colour reads of the frames instead of the frames (w262).
-                tool["inputSchema"]["properties"]["measure"] = serde_json::json!({
-                    "type":"object","additionalProperties":false,
-                    "properties":{"region":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"number","minimum":0,"maximum":1}}},
-                    "description":"Return colour measurements of each frame (luma and RGB statistics, white-balance cast, black and white levels, saturation, a waveform and vectorscope summary) instead of the frames; region [x0, y0, x1, y1] as fractions of the frame."
-                });
-            }
-            if matches!(tool["name"].as_str(), Some("probe_media" | "sample_media_frames" | "media_waveform" | "media_contact_sheet")) {
-                // A file read by path without importing it (an export, any media; w262).
-                tool["inputSchema"]["properties"]["path"] = serde_json::json!({
-                    "type":"string","minLength":1,
-                    "description":"An absolute path to a media file to read instead of assetId/layerId (an export or any file; not imported)."
-                });
-            }
-            if tool["name"] == "sample_media_frames" {
-                tool["inputSchema"]["properties"]["measure"] = serde_json::json!({
-                    "type":"object","additionalProperties":false,
-                    "properties":{"region":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"number","minimum":0,"maximum":1}}},
-                    "description":"Return colour measurements of each decoded frame instead of the frames; region [x0, y0, x1, y1] as fractions of the frame."
-                });
-            }
-            if tool["name"] == "media_waveform" {
-                tool["inputSchema"]["properties"]["spans"] = serde_json::json!({
-                    "type":"array","maxItems":4000,
-                    "items":{"type":"array","minItems":2,"maxItems":3,"items":{"type":["number","string"]}},
-                    "description":"Loudness of each [start, end, group?] span from the same read (composition or source seconds as the target reads them): integrated, short-term and momentary maxima, true peak; spans sharing a group are also measured together."
-                });
-                tool["inputSchema"]["properties"]["beats"] = serde_json::json!({
-                    "type":["boolean","object"],
-                    "properties":{"tempo":{"type":"number","minimum":30,"maximum":300}},
-                    "additionalProperties":false,
-                    "description":"Read the music instead: tempo (with confidence and half/double-time alternatives), beat and downbeat times, meter, and onsets with their strength, over the window. tempo: beats per minute to prefer when the pulse is ambiguous."
-                });
-                tool["inputSchema"]["properties"]["align"] = serde_json::json!({
-                    "type":"object","additionalProperties":false,
-                    "properties":{
-                        "assetId":{"type":"string","minLength":1},
-                        "layerId":{"type":"string","minLength":1},
-                        "path":{"type":"string","minLength":1},
-                        "search":{"type":"number","exclusiveMinimum":0}
-                    },
-                    "description":"Line up a second recording of the same sound (another camera, a separate recorder) with this one: returns the offset (b's time of a sound minus this one's), confidence, drift, and for clips how far to move the second. search: the largest offset tried, seconds."
-                });
-            }
-            if tool["name"] == "export_video" {
-                // Sound only, stills, a data rate or size limit, stems (w262).
-                let properties = tool["inputSchema"]["properties"].as_object_mut().unwrap();
-                properties.insert("format".into(), serde_json::json!({
-                    "type":"string","enum":["mp4","prores","webm","wav","m4a","mp3","png","jpeg"],
-                    "description":"mp4 (default), prores or webm video; wav (24-bit 48 kHz) or m4a (AAC) sound only; png or jpeg: one still frame (at). mp3 is refused: no licence-clean encoder ships."
-                }));
-                properties.insert("stems".into(), serde_json::json!({
-                    "type":"boolean",
-                    "description":"With wav or m4a: also one file per track (each audio clip or video's sound, as it plays in the mix, master and limiter left off), named after the track."
-                }));
-                properties.insert("bitrateKbps".into(), serde_json::json!({
-                    "type":"number","minimum":64,"maximum":400000,
-                    "description":"Data rate in kb/s: the picture's for mp4/webm (instead of quality), the sound's for m4a (default 256)."
-                }));
-                properties.insert("targetMegabytes".into(), serde_json::json!({
-                    "type":"number","exclusiveMinimum":0,
-                    "description":"mp4/webm: stay under this file size (MB); the picture's data rate is set from the length."
-                }));
-                properties.insert("at".into(), serde_json::json!({
-                    "type":"number","minimum":0,
-                    "description":"png/jpeg: the composition time of the still. Default the playhead."
-                }));
-            }
-            if tool["name"] == "export_captions" {
-                let properties = tool["inputSchema"]["properties"].as_object_mut().unwrap();
-                properties.insert("sentences".into(), serde_json::json!({"type":"boolean","description":"Return the spoken sentences the cues hold (to translate), not a file."}));
-                properties.insert("translate".into(), serde_json::json!({"type":"array","maxItems":5000,"items":{"type":"string","maxLength":2000},"description":"One translated line per sentence (from sentences: true), in order: returns cues timed to the speech each translates, cut to rules."}));
-                properties.insert("rules".into(), serde_json::json!({
-                    "type":"object","additionalProperties":false,
-                    "properties":{"maxCharsPerLine":{"type":"integer","minimum":8,"maximum":200},"maxLines":{"type":"integer","minimum":1,"maximum":4},
-                        "minDuration":{"type":"number","minimum":0},"maxDuration":{"type":"number","minimum":0.5},"maxCps":{"type":"number","minimum":5},
-                        "dropFillers":{"type":"boolean"},"gap":{"type":"number","minimum":0}},
-                    "description":"Re-cut the cues by phrase from their words to these deliverable rules before writing them."
-                }));
-                properties.insert("path".into(), serde_json::json!({"type":"string","minLength":1,"description":"Write the file into the export folder under this name."}));
-                properties.insert("replace".into(), serde_json::json!({"type":"boolean"}));
-                properties.insert("returnCues".into(), serde_json::json!({"type":"boolean","description":"With rules: also return the re-cut cues (layer seconds, with their words)."}));
-            }
-            let overlay = &speed_catalog()["overlays"][tool["name"].as_str().unwrap()];
-            if let Some(note) = overlay["note"].as_str() {
-                let existing = tool["description"].as_str().unwrap();
-                tool["description"] = Value::String(format!("{note}\n\n{existing}"));
-            }
-            if let Some(properties) = overlay["properties"].as_object() {
-                tool["inputSchema"]["properties"].as_object_mut().unwrap().extend(properties.clone());
+                let prefix = overlay.note.map(|note| format!("{note}\n\n")).unwrap_or_default();
+                tool["description"] = Value::String(format!("{prefix}{description}{}", overlay.description_suffix));
             }
         }
-        transition_fields(&mut value);
-        // A double-click for computer_use_panel (open, apply), as a person's.
-        if let Some(tools) = value["tools"].as_array_mut()
-            && let Some(tool) = tools.iter_mut().find(|t| t["name"] == "computer_use_panel")
-            && let Some(actions) = tool["inputSchema"]["properties"]["action"]["enum"].as_array_mut()
-            && !actions.iter().any(|a| a == "doubleClick")
-        {
-            actions.insert(1, Value::String("doubleClick".into()));
+        assert!(options.overlays.is_empty(), "native options must target pinned tools");
+
+        let commands = value["commandFields"].as_object_mut().unwrap();
+        for (command, fields) in options.command_fields {
+            let target = commands.entry(command).or_insert_with(|| json!([])).as_array_mut().unwrap();
+            let Value::Array(fields) = fields else { panic!("command fields must be arrays") };
+            target.extend(fields);
         }
-        // The window's native top bar: a click on panelId "toolbar".
-        if let Some(tools) = value["tools"].as_array_mut()
-            && let Some(tool) = tools.iter_mut().find(|t| t["name"] == "computer_use_panel")
-            && let Some(text) = tool["description"].as_str()
-            && !text.contains("\"toolbar\"")
-        {
-            tool["description"] = Value::String(format!(
-                "{text}\n\npanelId \"toolbar\" clicks the window's native top-bar buttons (toolbar items, segmented toggles): action \"click\", one point in window points as capture_panel(\"toolbar\") shows them."
-            ));
-        }
-        value["commandFields"]["edit_vector"] = serde_json::json!(["type", "target", "action", "pathId", "animatorId", "time", "patch"]);
-        value["commandFields"]["edit_timing"] = serde_json::json!(["type", "target", "targets", "action", "edge", "time", "delta", "speed", "ripple", "keepPitch", "sourceIn", "newId", "start", "end", "close", "track", "lanes"]);
-        value["commandFields"]["set_media_ext"] = serde_json::json!(["type", "asset", "ext"]);
-        value["commandFields"]["edit_mask"] = serde_json::json!(["type", "target", "action", "maskId", "shape", "index", "time", "patch"]);
-        // A reparent keeps the layer's pose at `time` (w263: pm parents
-        // at the layer's start, not wherever the playhead is).
-        if let Some(fields) = value["commandFields"]["set_layer"].as_array_mut()
-            && !fields.iter().any(|f| f == "time")
-        {
-            fields.push(Value::String("time".into()));
-        }
-        // Several videos in one project: a new or duplicated composition,
-        // which compositionId then targets.
-        value["commandFields"]["add_composition"] = serde_json::json!(["type", "id", "name", "width", "height", "fps", "duration", "background"]);
-        value["commandFields"]["duplicate_composition"] = serde_json::json!(["type", "target", "id"]);
-        value["commandFields"]["rename_composition"] = serde_json::json!(["type", "target", "name"]);
-        value["commandFields"]["delete_composition"] = serde_json::json!(["type", "target", "fallback"]);
-        // Native build tools extend the app subset beside the pinned contract.
-        value["app"].as_array_mut().unwrap().extend([
-            Value::String("panel_begin".into()),
-            Value::String("panel_build".into()),
-            Value::String("export_project".into()),
-        ]);
+        value["app"].as_array_mut().unwrap().extend(
+            ["panel_begin", "panel_build", "export_project"].map(Value::from)
+        );
         value
     })
 }
-/// Keep the pinned v1 contract intact; the native cleaner accepts these
-/// optional fields for reciprocal edge pairs and stored offset intent.
-fn transition_fields(value: &mut Value) {
-    let fields = value["commandFields"]["set_transition"]
-        .as_array_mut()
-        .unwrap();
-    for key in ["pairedWith", "offset"] {
-        if !fields.iter().any(|field| field == key) {
-            fields.push(Value::String(key.into()));
-        }
-    }
-}
+
 pub fn legacy_catalog() -> &'static Value {
     static LEGACY: OnceLock<Value> = OnceLock::new();
     LEGACY.get_or_init(|| {
@@ -299,51 +98,45 @@ pub fn tools() -> &'static Vec<Value> {
     catalog()["tools"].as_array().unwrap()
 }
 pub fn spec(name: &str) -> Option<&'static Value> {
-    tools()
-        .iter()
-        .chain(native_tools())
-        .find(|t| t["name"] == name)
+    callable_tools().find(|t| t["name"] == name)
 }
-/// What a session lists: the pinned main catalog, then the native tools.
+pub(crate) fn callable_tools() -> impl Iterator<Item = &'static Value> {
+    tools().iter().chain(native_tools())
+}
+/// Complete callable catalog, including legacy tools omitted from tools/list.
 pub fn served_tools() -> Vec<Value> {
-    tools().iter().chain(native_tools()).cloned().collect()
+    callable_tools().cloned().collect()
 }
 /// Tools the native app serves beside the pinned main catalog (which they
 /// are not part of): the window's commands, by id.
 pub fn native_tools() -> &'static Vec<Value> {
     static NATIVE: OnceLock<Vec<Value>> = OnceLock::new();
     NATIVE.get_or_init(|| {
-        let mut tools: Vec<Value> = serde_json::from_str(include_str!("../fixtures/native-tools.json"))
-            .expect("native tools");
-        tools.extend(speed_catalog()["tools"].as_array().unwrap().iter().cloned());
-        tools.push(serde_json::json!({
-            "name": "update_svg_from_file",
-            "description": "Refresh a linked SVG group from its original file. Matching SVG IDs keep their animation. Removed elements remain hidden.",
-            "inputSchema": {"type": "object", "properties": {
-                "layerId": {"type": "string", "minLength": 1, "description": "The linked SVG group's layer ID."}
-            }, "required": ["layerId"], "additionalProperties": false}
-        }));
-        let mut lab: Value = serde_json::from_str(include_str!("../fixtures/effect-lab-native-tool.json"))
-            .expect("native effect lab tool");
+        let mut tools: Vec<Value> =
+            serde_json::from_str(include_str!("../fixtures/native-tools.json"))
+                .expect("native tools");
+        let mut lab: Value =
+            serde_json::from_str(include_str!("../fixtures/effect-lab-native-tool.json"))
+                .expect("native effect lab tool");
         if cfg!(target_os = "linux") {
-            lab["description"] = Value::String(lab["description"].as_str().unwrap()
-                .replace("a built-in, installed, or staged effect", "a built-in effect on Linux"));
-            lab["inputSchema"]["properties"].as_object_mut().unwrap().remove("extensionId");
+            lab["description"] = Value::String(lab["description"].as_str().unwrap().replace(
+                "a built-in, installed, or staged effect",
+                "a built-in effect on Linux",
+            ));
+            lab["inputSchema"]["properties"]
+                .as_object_mut()
+                .unwrap()
+                .remove("extensionId");
         }
         tools.push(lab);
         tools
     })
 }
-fn speed_catalog() -> &'static Value {
-    static SPEED: OnceLock<Value> = OnceLock::new();
-    SPEED.get_or_init(|| serde_json::from_str(include_str!("../fixtures/mcp-speed-catalog.json"))
-        .expect("MCP speed catalog"))
-}
+
 pub fn permits(subset: &str, name: &str) -> bool {
     if name == "render_effect_lab" {
         return matches!(subset, "app" | "inspection");
     }
-    if subset == "app" && ["panel_begin", "panel_build"].contains(&name) { return true; }
     catalog()[subset]
         .as_array()
         .unwrap()

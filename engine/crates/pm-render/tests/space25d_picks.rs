@@ -18,8 +18,6 @@
 //! `PM_ENGINE_CORPUS`); passes with a note when there are none. Runs
 //! without the harness (the CoreText registry needs the main thread).
 
-mod support;
-
 #[cfg(target_os = "macos")]
 fn main() {
     use pm_eval::bounds::LayerHost;

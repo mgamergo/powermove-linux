@@ -752,7 +752,7 @@ impl pm_services::store::StoreTransport for Loopback {
                 max_response_bytes: max,
                 deadline: Instant::now() + Duration::from_secs(10),
             },
-            pm_compat_runner::net::Reach::Origin(self.origin),
+            pm_compat_runner::net::Reach::Origin(self.origin.into()),
         )
         .map_err(|e| {
             pm_services::ServiceError::message(

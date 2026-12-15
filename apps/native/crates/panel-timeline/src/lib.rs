@@ -36,7 +36,7 @@ pub use marquee::*;
 pub use reveal::{Disclosure, PropertyFacts, RevealState, RevealTarget};
 pub use snapshot::{Channel, Key, Layer, Marker, Row, RowId, TimelineIndex, Transition, Window};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use pm_kernel::{Call, Caller, Command, Published, Request, Selection, SelectionCall, WriteBody};
@@ -253,6 +253,7 @@ pub struct TimelineModel {
     pub(crate) anchor: Option<String>,
     rows: Arc<Vec<Row>>,
     row_positions: Arc<HashMap<RowId, usize>>,
+    row_layout: Arc<std::sync::OnceLock<Arc<render::RowLayout>>>,
     layer_positions: Arc<Vec<Option<usize>>>,
     track_layout: Arc<std::sync::Mutex<Option<CachedTrackLayout>>>,
     track_outline: Arc<std::sync::Mutex<Option<Arc<v4::TrackOutline>>>>,
@@ -417,7 +418,7 @@ impl TimelineModel {
             if !same_composition {
                 self.focused_group = None;
             }
-            self.index = TimelineIndex::shared(&published.snapshot, &self.index);
+            self.index = TimelineIndex::shared(&published.snapshot, Some(&self.index));
             if self.focused_group.is_some() && self.active_focused_group().is_none() {
                 self.focused_group = None;
             }
@@ -536,7 +537,7 @@ impl TimelineModel {
                     }
                 }
             }
-            let disclosure_changed = closed_empty_strip || !added.is_empty() || !removed.is_empty();
+            let mut disclosure_changed = closed_empty_strip || !removed.is_empty();
             // Keep the final diamond's row under the pointer without opening
             // anything on deletion. A later animated-only refresh replaces it.
             for (layer, path) in removed {
@@ -579,6 +580,12 @@ impl TimelineModel {
                 {
                     continue;
                 }
+                // A second key on an already visible channel still scrolls
+                // to it, but does not change any row positions.
+                disclosure_changed |= !self.row_positions.contains_key(&RowId::Property {
+                    layer_id: layer.clone(),
+                    channel: path.clone(),
+                });
                 if self
                     .reveal
                     .layers
@@ -886,6 +893,7 @@ impl TimelineModel {
         self.row_positions = Arc::new(row_positions);
         self.layer_positions = Arc::new(layer_positions);
         self.rows = Arc::new(rows);
+        self.row_layout = Default::default();
         self.rebuilds += 1;
     }
 
@@ -908,32 +916,12 @@ impl TimelineModel {
         self.rebuild_rows();
     }
     pub fn track_channels(&self, layer: &str, path: &str) -> Vec<&Channel> {
-        let three_d = self.index.layer(layer).is_some_and(|l| l.three_d);
-        if path == "position" {
-            ["position.x", "position.y", "position.z"]
-                .iter()
-                .filter(|p| **p != "position.z" || three_d)
-                .filter_map(|p| self.index.channel(layer, p))
-                .collect()
-        } else if path == "scale" {
-            ["scale.x", "scale.y", "scale.z"]
-                .iter()
-                .filter(|p| **p != "scale.z" || three_d)
-                .filter_map(|c| self.index.channel(layer, c))
-                .collect()
-        } else if path == "anchor" {
-            ["anchor.x", "anchor.y", "anchor.z"]
-                .iter()
-                .filter(|p| **p != "anchor.z" || three_d)
-                .filter_map(|c| self.index.channel(layer, c))
-                .collect()
-        } else if path == "orientation" && three_d {
-            ["orientation.x", "orientation.y", "orientation.z"]
-                .iter()
-                .filter_map(|c| self.index.channel(layer, c))
-                .collect()
-        } else {
-            self.index.channel(layer, path).into_iter().collect()
+        let Some(layer) = self.index.layer(layer) else {
+            return Vec::new();
+        };
+        match layer.track_axes(path) {
+            [] => layer.channel(path).into_iter().collect(),
+            axes => axes.iter().filter_map(|axis| layer.channel(axis)).collect(),
         }
     }
     /// The property the graph plots: the focused curve, else the selected
@@ -1000,51 +988,54 @@ impl TimelineModel {
     /// selection while they still exist; else the target property's axes.
     pub fn graph_series(&self) -> (Vec<(String, String)>, bool) {
         let numeric = |c: &Channel| c.value.as_f64().is_some() && !c.keys.is_empty();
-        let family = |path: &str| {
-            ["x", "y", "z"]
+        // A selected axis brings its animated siblings. Distinguish the
+        // scalar "x" from the family "x.*" even on custom property paths.
+        fn family(path: &str) -> (&str, bool) {
+            match path.rsplit_once('.') {
+                Some((base, "x" | "y" | "z")) => (base, true),
+                _ => (path, false),
+            }
+        }
+        // Resolve owners through the key index. Scan only those layers, in
+        // storage order, so repeated ids within a layer still pick every curve.
+        let mut picked = BTreeMap::<usize, HashSet<&str>>::new();
+        for (layer, _, key) in self.index.selected_keys(&self.selection) {
+            if let Some(i) = self.index.layer_ordinal(&layer.id) {
+                picked.entry(i).or_default().insert(&key.id);
+            }
+        }
+        let mut series = Vec::new();
+        for (i, keys) in picked {
+            let layer = &self.index.layers[i];
+            let families: HashSet<_> = layer
+                .channels
                 .iter()
-                .find_map(|axis| path.strip_suffix(&format!(".{axis}")))
-                .map(str::to_owned)
-        };
-        let mut picked: HashSet<(String, String)> = HashSet::new();
-        let mut families: HashSet<(String, String)> = HashSet::new();
-        for layer in &self.index.layers {
-            for channel in layer.channels.iter().filter(|c| numeric(c)) {
-                if channel
-                    .keys
-                    .iter()
-                    .any(|k| self.selection.key_selected(&layer.id, &k.id))
-                {
-                    picked.insert((layer.id.clone(), channel.path.clone()));
-                    if let Some(f) = family(&channel.path) {
-                        families.insert((layer.id.clone(), f));
-                    }
+                .filter(|c| numeric(c) && c.keys.iter().any(|k| keys.contains(k.id.as_str())))
+                .map(|c| family(&c.path))
+                .collect();
+            for c in &layer.channels {
+                if numeric(c) && families.contains(&family(&c.path)) {
+                    series.push((layer.id.clone(), c.path.clone()));
                 }
             }
         }
-        let in_order = |keep: &dyn Fn(&Layer, &Channel) -> bool| -> Vec<(String, String)> {
-            self.index
-                .layers
-                .iter()
-                .flat_map(|layer| {
-                    layer
-                        .channels
-                        .iter()
-                        .filter(|c| numeric(c) && keep(layer, c))
-                        .map(|c| (layer.id.clone(), c.path.clone()))
-                        .collect::<Vec<_>>()
-                })
-                .collect()
-        };
-        if !picked.is_empty() {
-            let series = in_order(&|layer, c| {
-                picked.contains(&(layer.id.clone(), c.path.clone()))
-                    || family(&c.path).is_some_and(|f| families.contains(&(layer.id.clone(), f)))
-            });
+        if !series.is_empty() {
             return (series, true);
         }
-        let shown: HashSet<_> = self.graph_shown.iter().cloned().collect();
-        let series = in_order(&|layer, c| shown.contains(&(layer.id.clone(), c.path.clone())));
+        let mut shown = BTreeMap::<usize, HashSet<&str>>::new();
+        for (layer, path) in &self.graph_shown {
+            if let Some(i) = self.index.layer_ordinal(layer) {
+                shown.entry(i).or_default().insert(path);
+            }
+        }
+        for (i, paths) in shown {
+            let layer = &self.index.layers[i];
+            for c in &layer.channels {
+                if numeric(c) && paths.contains(c.path.as_str()) {
+                    series.push((layer.id.clone(), c.path.clone()));
+                }
+            }
+        }
         if !series.is_empty() {
             return (series, false);
         }
@@ -1086,32 +1077,23 @@ impl TimelineModel {
 
     /// Select sibling layers in the focused group, or the composition's roots.
     pub fn select_all(&mut self, focused_layer: Option<&str>) -> Call {
-        let children = self.index.children();
         let group = focused_layer
-            .filter(|id| self.row_position(&RowId::Layer((*id).into())).is_some())
-            .and_then(|id| self.index.layer(id)?.group.clone())
+            .filter(|id| self.layer_row_position(id).is_some())
+            .and_then(|id| self.index.layer(id)?.group.as_deref())
             .filter(|id| {
                 self.index.layer(id).is_some_and(|group| {
                     !self
                         .reveal
                         .layers
-                        .get(id)
+                        .get(*id)
                         .map_or(group.group_collapsed, |state| state.group_collapsed)
                 })
-            });
-        let siblings = if group.is_some() {
-            children.get(&group).cloned().unwrap_or_default()
-        } else if let Some(gid) = self.active_focused_group() {
-            children
-                .get(&Some(gid.to_owned()))
-                .cloned()
-                .unwrap_or_default()
-        } else {
-            self.index.roots(&children)
-        };
+            })
+            .or_else(|| self.active_focused_group());
+        let siblings = self.index.siblings(group);
         let ids = siblings
-            .into_iter()
-            .map(|i| &self.index.layers[i])
+            .iter()
+            .map(|&i| &self.index.layers[i])
             .filter(|layer| !layer.effectively_locked)
             .map(|layer| layer.id.clone())
             .collect();
@@ -1397,49 +1379,48 @@ impl TimelineModel {
     }
 
     pub fn adjacent_key(&self, direction: i8, time: f64, row: Option<(&str, &str)>) -> Option<f64> {
-        let mut times = Vec::new();
-        for layer in &self.index.layers {
-            if row.is_none()
-                && !self.selection.layers().is_empty()
-                && !self.selection.contains(&layer.id)
-            {
-                continue;
-            }
-            for channel in &layer.channels {
-                if let Some((l, c)) = row {
-                    if layer.id != l
-                        || (channel.path != c
-                            && !self
-                                .track_channels(l, c)
-                                .iter()
-                                .any(|a| a.path == channel.path))
-                    {
-                        continue;
-                    }
-                } else if let Some(c) = self.selection.channel()
-                    && channel.path != c
-                    && !self
-                        .track_channels(&layer.id, c)
-                        .iter()
-                        .any(|a| a.path == channel.path)
-                {
+        if time.is_nan() {
+            return None;
+        }
+        let forward = direction > 0;
+        let threshold = if forward { time + 1e-5 } else { time - 1e-5 };
+        let selected = self.selection.layers();
+        let channel = self.selection.channel();
+        if row.is_none() && selected.is_empty() && channel.is_none() {
+            let times = self.index.key_times();
+            let pos = if forward {
+                times.partition_point(|t| *t <= threshold)
+            } else {
+                times.partition_point(|t| *t < threshold).checked_sub(1)?
+            };
+            return times.get(pos).copied();
+        }
+
+        let mut best: Option<f64> = None;
+        let mut visit = |layer: &Layer, path: Option<&str>| {
+            for t in layer.key_times(path) {
+                if !t.is_finite() || t < 0. || t > self.index.duration {
                     continue;
                 }
-                times.extend(
-                    channel
-                        .keys
-                        .iter()
-                        .map(|key| layer.from + key.time)
-                        .filter(|t| t.is_finite() && *t >= 0. && *t <= self.index.duration),
-                );
+                if forward && t > threshold && best.is_none_or(|b| t < b)
+                    || !forward && t < threshold && best.is_none_or(|b| t > b)
+                {
+                    best = Some(t);
+                }
+            }
+        };
+        if let Some((id, path)) = row {
+            visit(self.index.layer(id)?, Some(path));
+        } else if selected.is_empty() {
+            for layer in &self.index.layers {
+                visit(layer, channel);
+            }
+        } else {
+            for layer in selected.iter().filter_map(|id| self.index.layer(id)) {
+                visit(layer, channel);
             }
         }
-        times.sort_by(f64::total_cmp);
-        if direction > 0 {
-            times.into_iter().find(|t| *t > time + 1e-5)
-        } else {
-            times.into_iter().rev().find(|t| *t < time - 1e-5)
-        }
+        best
     }
 
     pub fn transact(&self, caller: Caller, commands: Vec<Command>, txid: u64) -> Request {

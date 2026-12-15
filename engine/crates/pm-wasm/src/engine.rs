@@ -513,6 +513,31 @@ impl Engine {
 
     /// Applies a `canonicalV1` body as `revision`, on top of `base`.
     pub fn apply(&mut self, body: &[u8], base: u64, revision: u64) -> Result<usize, ApplyError> {
+        self.validate_revision(base, revision)?;
+        let ops = pm_model::binary::decode(body).map_err(|e| ApplyError::Decode(e.to_string()))?;
+        self.doc
+            .apply_ops_at(&ops, revision)
+            .map_err(|e| ApplyError::Mismatch(e.to_string()))?;
+        self.patched(base, &ops);
+        Ok(ops.len())
+    }
+
+    /// Follow a native store commit. The caller owns this history and must
+    /// supply the exact operations that took its tree from `base` to `current`.
+    /// Sharing that tree avoids a wire round trip and a second copy-on-write.
+    pub fn adopt_commit(
+        &mut self,
+        base: u64,
+        current: &Document,
+        ops: &[pm_model::Op],
+    ) -> Result<(), ApplyError> {
+        self.validate_revision(base, current.revision())?;
+        self.doc = current.clone();
+        self.patched(base, ops);
+        Ok(())
+    }
+
+    fn validate_revision(&self, base: u64, revision: u64) -> Result<(), ApplyError> {
         if base != self.doc.revision() {
             return Err(ApplyError::Gap {
                 have: self.doc.revision(),
@@ -522,14 +547,13 @@ impl Engine {
         if revision <= base {
             return Err(ApplyError::Revision);
         }
-        let ops = pm_model::binary::decode(body).map_err(|e| ApplyError::Decode(e.to_string()))?;
-        self.doc
-            .apply_ops_at(&ops, revision)
-            .map_err(|e| ApplyError::Mismatch(e.to_string()))?;
-        self.ev.document_patched(&self.doc, base, &ops);
+        Ok(())
+    }
+
+    fn patched(&mut self, base: u64, ops: &[pm_model::Op]) {
+        self.ev.document_patched(&self.doc, base, ops);
         self.stats.batches += 1;
         self.stats.ops += ops.len() as u64;
-        Ok(ops.len())
     }
 
     /// Incremental local integrity digest; the canonical wire hash is separate.

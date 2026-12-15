@@ -241,10 +241,6 @@ fn key(parts: &[&[u8]]) -> u64 {
     u64::from_le_bytes(h.finalize()[..8].try_into().unwrap())
 }
 
-fn f32_bytes(v: &[f32]) -> Vec<u8> {
-    v.iter().flat_map(|x| x.to_le_bytes()).collect()
-}
-
 /// WebGL fetches an active vertex attribute only for indices in the draw.
 /// A short attribute's unused tail does not invalidate an indexed primitive.
 fn fetched_vertex_count(geometry: &g::Geometry) -> usize {
@@ -709,7 +705,7 @@ pub fn instantiate_with_parts(
                 let skinning = d.skin.map(|s| {
                     let bones = pose::bone_matrices(model, s, &worlds);
                     let (size, data) = pose::bone_texture(&bones);
-                    let k = key(&[b"gltf bones 1", &f32_bytes(&data)]);
+                    let k = key(&[b"gltf bones 1", &crate::pipelines::f32_le_bytes(&data)]);
                     Skinning {
                         bind_matrix: math::IDENTITY,
                         bind_matrix_inverse: math::invert(&worlds[i]),

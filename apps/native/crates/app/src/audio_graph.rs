@@ -50,10 +50,8 @@ impl AudioGraph {
                             h: Pixels,
                             colour: Rgba,
                             window: &mut Window| {
-                    window.paint_quad(fill(
-                        Bounds::new(bounds.origin + point(x, y), size(w, h)),
-                        colour,
-                    ));
+                    let rect = Bounds::new(bounds.origin + point(x, y), size(w, h));
+                    window.paint_quad(PaintQuad::new(rect).background(colour));
                 };
                 let (w, h) = (bounds.size.width, bounds.size.height);
                 match &*self {

@@ -8,11 +8,12 @@
 //! advance widths, and the glyph layout. [`crate::text_measure`] implements
 //! it over `pm-text`'s level 1 layout.
 
-use pm_model::{JsString, Node};
+use pm_model::Node;
 use pm_text::compat::{GlyphLayout, TextContent};
+use std::collections::HashMap;
 
 use crate::anchor::{BoundsValues, font_anchor_offset};
-use crate::evaluator::Content;
+use crate::evaluator::{Content, content_get as get};
 use crate::js_sem::{JsResult, JsValue};
 use crate::node;
 use crate::scope::{Scope, clamp, js_max, js_min};
@@ -160,11 +161,38 @@ pub struct AnimatedRaster {
     pub y1: f64,
 }
 
+fn typography(key: &[u8]) -> bool {
+    matches!(
+        key,
+        b"font"
+            | b"weight"
+            | b"size"
+            | b"tracking"
+            | b"leading"
+            | b"align"
+            | b"italic"
+            | b"boxWidth"
+            | b"boxHeight"
+            | b"paragraph"
+    ) || key.starts_with(b"fontAxis.")
+}
+
+/// Only glyph paint and typography are inherited by every drawable unit.
+/// The layer's whole string and animation definitions can be much larger.
+pub fn glyph_style(d: &Content) -> Content {
+    d.iter()
+        .filter(|(key, _)| key.as_bytes() == b"color" || typography(key.as_bytes()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
 /// The `TextContent` the layout reads from resolved content.
 pub fn text_content(d: &Content) -> TextContent {
     let mut map = serde_json::Map::new();
     for (k, v) in d {
-        if let Some(j) = v.to_json() {
+        if (k.as_bytes() == b"text" || typography(k.as_bytes()))
+            && let Some(j) = v.to_json()
+        {
             map.insert(k.to_string_lossy(), value_to_serde(&j));
         }
     }
@@ -186,11 +214,6 @@ fn value_to_serde(v: &pm_model::Value) -> serde_json::Value {
                 .collect(),
         ),
     }
-}
-
-fn get<'c>(d: &'c Content, key: &str) -> &'c JsValue {
-    static UNDEFINED: JsValue = JsValue::Undefined;
-    d.get(&JsString::from(key)).unwrap_or(&UNDEFINED)
 }
 
 fn is_align(d: &Content, name: &str) -> bool {
@@ -464,7 +487,8 @@ impl<'d> Scope<'_, 'd> {
         state: &TextAnimation,
         measure: &mut dyn TextMeasure,
     ) -> TextRaster {
-        let Some(raster) = self.animated_raster_glyphs(d, layout, state, measure) else {
+        let Some(raster) = self.animated_raster_glyphs(&glyph_style(d), layout, state, measure)
+        else {
             let g = text_geometry(d, measure);
             return TextRaster {
                 w: g.w,
@@ -528,35 +552,42 @@ impl<'d> Scope<'_, 'd> {
             0.0
         };
         // Range font metrics contribute to the following characters' advances.
-        let mut lines: Vec<usize> = Vec::new();
-        for g in &glyphs {
-            if !lines.contains(&g.unit.line) {
-                lines.push(g.unit.line);
-            }
-        }
-        for line in lines {
-            let mut advance = 0.0;
-            for g in glyphs.iter_mut().filter(|g| g.unit.line == line) {
-                g.unit.x += advance;
-                let base = measure.plain_width(&base_font, &g.unit.text);
-                let styled = measure.plain_width(&text_content(&g.style), &g.unit.text);
-                advance += styled - base;
-            }
-            for g in glyphs.iter_mut().filter(|g| g.unit.line == line) {
-                g.unit.x -= advance * align;
-            }
+        let mut lines = HashMap::<usize, f64>::new();
+        let mut widths = Vec::with_capacity(glyphs.len());
+        let mut base_widths = HashMap::new();
+        let fixed_style = state.styles.is_empty()
+            && !state.animators.iter().any(|animator| {
+                animator
+                    .values
+                    .keys()
+                    .any(|key| key.as_bytes().starts_with(b"fontAxis."))
+            });
+        for g in &mut glyphs {
+            let advance = lines.entry(g.unit.line).or_default();
+            g.unit.x += *advance;
+            let text = g.unit.text.as_str();
+            let base = *base_widths
+                .entry(text)
+                .or_insert_with(|| measure.plain_width(&base_font, text));
+            let width = if fixed_style {
+                base
+            } else {
+                measure.plain_width(&text_content(&g.style), text)
+            };
+            *advance += width - base;
+            widths.push(width);
         }
         let d_size = get(d, "size").to_number();
         let (mut x0, mut y0, mut x1, mut y1) = (0.0f64, 0.0f64, 1.0f64, js_max(1.0, d_size));
         let mut baselines = Vec::with_capacity(glyphs.len());
-        for g in &glyphs {
+        for (g, w) in glyphs.iter_mut().zip(widths) {
+            g.unit.x -= lines[&g.unit.line] * align;
             let baseline = g.unit.y + d_size * 0.82;
             baselines.push(baseline);
             // NaN opacity draws nothing, as `g.opacity > 0` filters it.
             if g.opacity.is_nan() || g.opacity <= 0.0 {
                 continue;
             }
-            let w = measure.plain_width(&text_content(&g.style), &g.unit.text);
             let style_size = get(&g.style, "size").to_number();
             let h = if style_size == 0.0 || style_size.is_nan() {
                 d_size

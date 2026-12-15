@@ -54,7 +54,7 @@ fn an_open_settings_shows_a_finished_speech_model_without_reopening() {
     )
     .unwrap();
     pm_builtins::speech::install(store.clone());
-    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     finish(panels.mount("settings").unwrap());
     finish(panels.show("settings").unwrap());
     finish(

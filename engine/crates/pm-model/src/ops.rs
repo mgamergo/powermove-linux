@@ -213,11 +213,102 @@ pub fn ops_to_value(ops: &[Op]) -> Value {
 /// Applies operations in place to a plain document (`None` is `undefined`).
 /// Returns whether the JSON-visible document changed.
 pub fn apply_ops(root: &mut Option<Value>, ops: &[Op]) -> Result<bool, PatchError> {
+    apply_batch(root, ops, 0)
+}
+
+pub(crate) fn apply_batch<T: Tree + Send>(
+    root: &mut Option<T>,
+    ops: &[Op],
+    rev: u64,
+) -> Result<bool, PatchError> {
     let mut changed = false;
-    for (index, op) in ops.iter().enumerate() {
-        changed |= apply_op(root, op, index, 0)?;
+    let mut index = 0;
+    for run in ops.chunk_by(|a, b| match (a, b) {
+        (Op::Delete { path: a, .. }, Op::Delete { path: b, .. })
+        | (Op::Insert { path: a, .. }, Op::Insert { path: b, .. }) => a == b,
+        _ => false,
+    }) {
+        if run.len() > 1
+            && let Some(node) = root.as_mut()
+            && structural(node, run[0].path(), index, rev, |items| {
+                Ok(apply_siblings(items, run, rev))
+            })?
+        {
+            changed = true;
+            index += run.len();
+        } else {
+            // An invalid run must still apply its valid prefix and report
+            // the first error with the original operation index.
+            for op in run {
+                changed |= apply_op(root, op, index, rev)?;
+                index += 1;
+            }
+        }
     }
     Ok(changed)
+}
+
+/// Check the entire run before modifying the array. A deletion in stack
+/// order is undone by inserting at non-increasing indices. Merging those
+/// inserts backwards also restores equal-index records in the right order.
+fn apply_siblings<T: Tree + Send>(items: &mut Vec<T>, ops: &[Op], rev: u64) -> bool {
+    let mut positions = HashMap::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let Some(id) = item.record_id() else {
+            return false;
+        };
+        if positions.insert(id, i).is_some() {
+            return false;
+        }
+    }
+    if matches!(ops[0], Op::Delete { .. }) {
+        let mut keep = vec![true; items.len()];
+        for op in ops {
+            let Op::Delete { id, .. } = op else {
+                unreachable!()
+            };
+            let Some(i) = positions.remove(id) else {
+                return false;
+            };
+            keep[i] = false;
+        }
+        let mut keep = keep.into_iter();
+        items.retain(|_| keep.next().unwrap());
+    } else {
+        if ops.len() > MAX_ARRAY_LENGTH.saturating_sub(items.len()) {
+            return false;
+        }
+        let mut limit = items.len();
+        for op in ops {
+            let Op::Insert { index, value, .. } = op else {
+                unreachable!()
+            };
+            let Some(id) = record_id(value) else {
+                return false;
+            };
+            let at = *index as usize;
+            if at > limit || positions.insert(id, at).is_some() {
+                return false;
+            }
+            limit = at;
+        }
+        let inserts = crate::parallel::map_records(ops, |op| {
+            let Op::Insert { index, value, .. } = op else {
+                unreachable!()
+            };
+            (*index as usize, T::create(value.json_normalized(), rev))
+        });
+        let mut old = std::mem::take(items).into_iter();
+        items.reserve(old.len() + ops.len());
+        let mut copied = 0;
+        for (at, value) in inserts.into_iter().rev() {
+            items.extend(old.by_ref().take(at - copied));
+            items.push(value);
+            copied = at;
+        }
+        items.extend(old);
+    }
+    true
 }
 
 fn mismatch(index: usize, message: impl Into<String>) -> PatchError {
@@ -229,7 +320,7 @@ fn mismatch(index: usize, message: impl Into<String>) -> PatchError {
 }
 
 /// One operation on any tree. Nodes that change are stamped with `rev`.
-pub(crate) fn apply_op<T: Tree>(
+fn apply_op<T: Tree>(
     root: &mut Option<T>,
     op: &Op,
     index: usize,
@@ -241,15 +332,17 @@ pub(crate) fn apply_op<T: Tree>(
     let Some(node) = root.as_mut() else {
         return Err(mismatch(index, "the document is undefined"));
     };
-    structural(node, op.path(), op, index, rev)
+    structural(node, op.path(), index, rev, |items| {
+        apply_to_array(items, op, index, rev)
+    })
 }
 
 fn structural<T: Tree>(
     node: &mut T,
     path: &[PathPart],
-    op: &Op,
     index: usize,
     rev: u64,
+    update: impl FnOnce(&mut Vec<T>) -> Result<bool, PatchError>,
 ) -> Result<bool, PatchError> {
     let changed = match path.split_first() {
         Some((first, rest)) => {
@@ -268,10 +361,10 @@ fn structural<T: Tree>(
                     format!("no member '{}' on the path", key.to_string_lossy()),
                 ));
             };
-            structural(child, rest, op, index, rev)?
+            structural(child, rest, index, rev, update)?
         }
         None => match node.node_mut() {
-            NodeMut::Array(items) => apply_to_array(items, op, index, rev)?,
+            NodeMut::Array(items) => update(items)?,
             _ => return Err(mismatch(index, "the path does not address an array")),
         },
     };
@@ -618,6 +711,101 @@ mod tests {
 
     fn v(text: &str) -> Value {
         parse(text).unwrap()
+    }
+
+    #[test]
+    fn sibling_batches_match_ordered_edits_including_the_first_error() {
+        let path = path!["layers"].to_vec();
+        let del = |id: &str| Op::Delete {
+            path: path.clone(),
+            id: id.into(),
+        };
+        let add = |index, id: &str| Op::Insert {
+            path: path.clone(),
+            index,
+            value: crate::json!({"id": id}),
+        };
+        let edits = [
+            del("a"),
+            del("b"),
+            del("c"),
+            del("unknown"),
+            add(0, "x"),
+            add(0, "y"),
+            add(1, "x"),
+            add(2, "a"),
+            add(3, "z"),
+            add(4, "t"),
+            Op::Insert {
+                path,
+                index: 0,
+                value: Value::Null,
+            },
+            Op::Leaf(Patch::set(path!["meta"], true.into())),
+        ];
+        for root in [
+            v(r#"{"layers":[{"id":"a"},{"id":"b"},{"id":"c"}]}"#),
+            v(r#"{"layers":[{"id":"a"},{"id":"a"},{"id":"b"}]}"#),
+            v(r#"{"layers":[{"id":"a"},null]}"#),
+        ] {
+            for a in &edits {
+                for b in &edits {
+                    for c in &edits {
+                        let ops = [a.clone(), b.clone(), c.clone()];
+                        let mut expected = Some(root.clone());
+                        let sequential =
+                            ops.iter().enumerate().try_fold(false, |changed, (i, op)| {
+                                apply_op(&mut expected, op, i, 0).map(|did| changed || did)
+                            });
+                        let mut actual = Some(root.clone());
+                        assert_eq!(apply_ops(&mut actual, &ops), sequential, "{ops:?}");
+                        assert_eq!(actual, expected, "{ops:?}");
+                        let mut doc = crate::Document::new(Some(root.clone()), 1);
+                        assert_eq!(doc.apply_ops(&ops).map(|r| r.changed), sequential);
+                        assert_eq!(doc.to_value(), expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_large_inverse_batch_rebuilds_the_same_records_in_stack_order() {
+        let rows: Vec<_> = (0..513)
+            .map(|i| {
+                crate::json!({
+                    "id": (i.to_string()), "points": [i,{"n":(i as f64 / 7.0)}]
+                })
+            })
+            .collect();
+        let mut expected = Some(Value::Array(rows.clone()));
+        let mut doc = crate::Document::new(expected.clone(), 1);
+        let deletes: Vec<_> = (0..rows.len())
+            .filter(|i| i % 3 != 2)
+            .map(|i| Op::Delete {
+                path: vec![],
+                id: i.to_string().into(),
+            })
+            .collect();
+        let undo: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(i, _)| i % 3 != 2)
+            .map(|(i, row)| Op::Insert {
+                path: vec![],
+                index: (i / 3) as u32,
+                value: row.clone(),
+            })
+            .collect();
+        for run in [&deletes, &undo] {
+            for op in run {
+                apply_op(&mut expected, op, 0, 0).unwrap();
+            }
+            doc.apply_ops(run).unwrap();
+            assert_eq!(doc.to_value(), expected);
+        }
+        assert_eq!(expected, Some(Value::Array(rows)));
     }
 
     #[test]

@@ -1,7 +1,6 @@
 //! Pixel regression: parameter-driven transforms equal literal transforms,
 //! including nested precomps and edits to the parameter's current value.
-#[path = "support/doc.rs"]
-mod doc;
+use support::doc;
 
 use pm_model::Document;
 use pm_protocol::{

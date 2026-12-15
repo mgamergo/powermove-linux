@@ -323,7 +323,7 @@ export function librarySave(
     return {
       type: "easingLibrary",
       action: "save",
-      stateRevision: state.library.stateRevision,
+      stateRevision: state.library?.stateRevision,
       group,
       ...preset,
     };

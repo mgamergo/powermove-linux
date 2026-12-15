@@ -17,15 +17,18 @@ use std::{
 pub struct Inputs {
     document: u64,
     assets: Option<Node>,
+    versions: Option<Node>,
+    directory: Option<PathBuf>,
     media: MediaTable,
 }
-/// Asset members that select bytes. A rename or folder move changes neither.
-const STORAGE_FIELDS: [&str; 4] = ["originalVersion", "sourcePath", "path", "playbackProxy"];
 impl Inputs {
     pub fn published(p: &Published) -> Self {
+        let root = p.snapshot.root();
         Self {
             document: p.snapshot.doc_id,
-            assets: p.snapshot.root().and_then(|r| r.get("assets")).cloned(),
+            assets: root.and_then(|r| r.get("assets")).cloned(),
+            versions: root.and_then(|r| r.get("nativeMediaVersions")).cloned(),
+            directory: p.path.as_deref().and_then(Path::parent).map(Path::to_owned),
             media: p.media.clone(),
         }
     }
@@ -38,60 +41,10 @@ impl Inputs {
             }
         }
         self.document == other.document
+            && self.directory == other.directory
             && self.media.shares_entries_with(&other.media)
+            && same_node(self.versions.as_ref(), other.versions.as_ref())
             && same_node(self.assets.as_ref(), other.assets.as_ref())
-    }
-    /// Asset ids whose resolved bytes may differ from `old`. `None`: every id,
-    /// because the document itself changed. Saving moves media to new file
-    /// ranges without changing any id's content, so it retires nothing.
-    fn changed_ids(&self, old: &Self) -> Option<BTreeSet<String>> {
-        use crate::media::content_identity;
-        use std::collections::HashMap;
-        if self.document != old.document {
-            return None;
-        }
-        let identities = |table: &'_ MediaTable| {
-            table
-                .iter()
-                .map(|item| {
-                    (
-                        item.id.to_string(),
-                        (
-                            item.media_type.to_string(),
-                            content_identity(item).0.map(str::to_owned),
-                            content_identity(item).1,
-                            content_identity(item).2,
-                        ),
-                    )
-                })
-                .collect::<HashMap<_, _>>()
-        };
-        let (before, after) = (identities(&old.media), identities(&self.media));
-        let mut changed: BTreeSet<_> = before
-            .iter()
-            .filter(|(id, identity)| after.get(*id) != Some(*identity))
-            .map(|(id, _)| id.clone())
-            .collect();
-        changed.extend(after.keys().filter(|id| !before.contains_key(*id)).cloned());
-        let storage = |assets: Option<&Node>, id: &str| {
-            let asset = assets.and_then(|a| a.get(id));
-            STORAGE_FIELDS.map(|field| asset.and_then(|a| a.get(field)).map(Node::to_value))
-        };
-        let ids = |assets: Option<&Node>| -> BTreeSet<String> {
-            assets
-                .and_then(|a| match a.kind() {
-                    NodeKind::Object(map) => Some(map.keys().map(|k| k.to_string()).collect()),
-                    _ => None,
-                })
-                .unwrap_or_default()
-        };
-        let (old_assets, new_assets) = (old.assets.as_ref(), self.assets.as_ref());
-        for id in ids(old_assets).union(&ids(new_assets)) {
-            if storage(old_assets, id) != storage(new_assets, id) {
-                changed.insert(id.clone());
-            }
-        }
-        Some(changed)
     }
 }
 /// Run only on a worker.
@@ -124,10 +77,15 @@ pub struct Refresh {
     #[cfg(target_os = "linux")]
     watch_listener: Option<u64>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Change {
+    Unchanged,
+    Sources,
+    Document,
+}
+
 pub struct Plan {
-    /// Source inputs that changed; `None` means a different document.
-    /// Same-document paths keep showing until the replacement resolves.
-    pub retire: Option<BTreeSet<String>>,
+    change: Change,
     pub job: Option<u64>,
 }
 #[cfg(target_os = "linux")]
@@ -208,27 +166,32 @@ impl Refresh {
             self.observation_epoch += 1;
         }
     }
+    pub(crate) fn catalog_failed(&self, inputs: &Inputs) -> bool {
+        !self.resolved && self.settled.as_ref().is_some_and(|old| old.same(inputs))
+    }
     pub fn plan(&mut self, inputs: Inputs) -> Plan {
-        let retire = match &self.visible {
-            None => None,
-            Some(old) if old.same(&inputs) => Some(BTreeSet::new()),
-            Some(old) => inputs.changed_ids(old),
+        // Same-document replacements keep all displayed paths until adoption.
+        // Neither the watcher nor the display needs a per-asset diff.
+        let change = match &self.visible {
+            Some(old) if old.same(&inputs) => Change::Unchanged,
+            Some(old) if old.document == inputs.document => Change::Sources,
+            _ => Change::Document,
         };
-        let changed = self.visible.as_ref().is_none_or(|old| !old.same(&inputs));
-        self.visible = Some(inputs.clone());
-        if changed {
+        if change != Change::Unchanged {
+            self.visible = Some(inputs.clone());
             self.settled = None;
             self.resolved = false;
         }
-        if self.pending.is_some() || self.settled.as_ref().is_some_and(|old| old.same(&inputs)) {
-            return Plan { retire, job: None };
-        }
-        self.serial += 1;
-        self.pending = Some((self.serial, inputs));
-        Plan {
-            retire,
-            job: Some(self.serial),
-        }
+        let job = if self.pending.is_some()
+            || self.settled.as_ref().is_some_and(|old| old.same(&inputs))
+        {
+            None
+        } else {
+            self.serial += 1;
+            self.pending = Some((self.serial, inputs));
+            Some(self.serial)
+        };
+        Plan { change, job }
     }
     /// A failed current worker is settled offline until inputs change or an
     /// explicit retry resets us. Stale results replan even without another event.
@@ -275,11 +238,7 @@ fn media_file_inputs(published: &Published) -> BTreeSet<PathBuf> {
     {
         for asset in assets.values() {
             for key in ["sourcePath", "path"] {
-                if let Some(path) = asset
-                    .get(key)
-                    .map(Node::to_value)
-                    .and_then(|value| value.as_str().map(str::to_owned))
-                {
+                if let Some(path) = asset.get(key).and_then(Node::as_str) {
                     let path = PathBuf::from(path);
                     files.insert(match base.filter(|_| path.is_relative()) {
                         Some(base) => base.join(path),
@@ -294,11 +253,8 @@ fn media_file_inputs(published: &Published) -> BTreeSet<PathBuf> {
 
 /// Only a document switch clears displayed source paths immediately. A
 /// same-document replacement is published atomically by adopt_media.
-fn retire_catalog(
-    catalog: &mut pm_engine_service::MediaCatalog,
-    ids: Option<BTreeSet<String>>,
-) -> bool {
-    if ids.is_some() {
+fn retire_catalog(catalog: &mut pm_engine_service::MediaCatalog, change: Change) -> bool {
+    if change != Change::Document {
         return false;
     }
     *catalog = Default::default();
@@ -389,8 +345,8 @@ impl Controller {
             self.message = format!("Popout media: {error}");
         }
     }
-    fn retire_media(&mut self, ids: Option<BTreeSet<String>>, cx: &mut Context<Self>) {
-        if !retire_catalog(&mut self.media_base, ids) {
+    fn retire_media(&mut self, change: Change, cx: &mut Context<Self>) {
+        if !retire_catalog(&mut self.media_base, change) {
             return;
         }
         self.decorate_media(cx);
@@ -406,15 +362,15 @@ impl Controller {
         if published.session.as_ref().map(|s| &s.handle) != Some(session) {
             return;
         }
+        let plan = self.media_refresh.plan(Inputs::published(&published));
         #[cfg(target_os = "linux")]
-        {
+        if plan.change != Change::Unchanged || !self.media_refresh.watch_started {
             self.ensure_media_watch(cx);
             let files = media_file_inputs(&published);
             let owner = self.media_refresh.watch_owner();
             pm_engine_service::sequence_watch::global().track(&owner, files);
         }
-        let plan = self.media_refresh.plan(Inputs::published(&published));
-        self.retire_media(plan.retire, cx);
+        self.retire_media(plan.change, cx);
         let Some(job) = plan.job else {
             return;
         };
@@ -525,7 +481,7 @@ impl Controller {
             .map(|(id, path)| {
                 let kind = assets
                     .and_then(|a| a.get(id)?.get("kind"))
-                    .and_then(crate::node_string)
+                    .and_then(pm_model::Node::as_str)
                     .unwrap_or_default();
                 (id.clone(), kind.to_owned(), path.clone())
             })
@@ -615,6 +571,8 @@ mod tests {
     fn inputs(document: u64, asset: &str) -> Inputs {
         Inputs {
             document,
+            directory: None,
+            versions: None,
             assets: Some(
                 Node::parse_bytes(
                     format!(r#"{{"a":{{"originalVersion":"{asset}"}}}}"#).as_bytes(),
@@ -635,15 +593,13 @@ mod tests {
             .proxies
             .insert("a".into(), "/synthetic/proxy.png".into());
         let before = catalog.clone();
-        assert!(!retire_catalog(
-            &mut catalog,
-            Some(BTreeSet::from(["a".into()]))
-        ));
+        assert!(!retire_catalog(&mut catalog, Change::Sources));
+        assert!(!retire_catalog(&mut catalog, Change::Unchanged));
         assert!(
             catalog == before,
             "background refresh removed displayed pixels"
         );
-        assert!(retire_catalog(&mut catalog, None));
+        assert!(retire_catalog(&mut catalog, Change::Document));
         assert!(
             catalog == Default::default(),
             "document switches forget old sources"
@@ -655,15 +611,11 @@ mod tests {
         let b = inputs(1, "b");
         let mut refresh = Refresh::default();
         refresh.adopt(a.clone());
-        assert_eq!(refresh.plan(a.clone()).retire, Some(BTreeSet::new()));
+        assert_eq!(refresh.plan(a.clone()).change, Change::Unchanged);
         let job = refresh.plan(b.clone());
-        assert_eq!(job.retire, Some(BTreeSet::from(["a".to_owned()])));
+        assert_eq!(job.change, Change::Sources);
         let serial = job.job.unwrap();
-        assert_eq!(
-            refresh.plan(a.clone()).retire,
-            Some(BTreeSet::from(["a".to_owned()])),
-            "Undo retires replacement pixels immediately"
-        );
+        assert_eq!(refresh.plan(a.clone()).change, Change::Sources);
         assert!(!refresh.finish(serial, Some(a.clone())));
         let serial = refresh.plan(a.clone()).job.unwrap();
         let reopened = inputs(2, "a");
@@ -689,6 +641,8 @@ mod tests {
         let media = MediaTable::default();
         let make_inputs = |snapshot: &Snapshot| Inputs {
             document: snapshot.doc_id,
+            directory: None,
+            versions: None,
             assets: snapshot.root().and_then(|root| root.get("assets")).cloned(),
             media: media.clone(),
         };
@@ -710,7 +664,7 @@ mod tests {
             let next = make_inputs(&store.snapshot());
             assert!(original.same(&next), "a trim changes no media inputs");
             let plan = refresh.plan(next);
-            assert_eq!(plan.retire, Some(BTreeSet::new()));
+            assert_eq!(plan.change, Change::Unchanged);
             assert!(
                 plan.job.is_none(),
                 "a trim must not schedule media resolution"
@@ -727,7 +681,7 @@ mod tests {
         refresh.adopt(a.clone());
         for _ in 0..20 {
             let plan = refresh.plan(a.clone());
-            assert_eq!(plan.retire, Some(BTreeSet::new()));
+            assert_eq!(plan.change, Change::Unchanged);
             assert!(plan.job.is_none());
         }
         let mut changed = a.clone();
@@ -738,7 +692,7 @@ mod tests {
             source: MediaSource::Memory(Arc::from(&b"synthetic"[..])),
         });
         let plan = refresh.plan(changed.clone());
-        assert_eq!(plan.retire, Some(BTreeSet::from(["a".to_owned()])));
+        assert_eq!(plan.change, Change::Sources);
         assert!(refresh.finish(plan.job.unwrap(), Some(changed.clone())));
         assert!(refresh.plan(changed).job.is_none());
     }
@@ -765,8 +719,26 @@ mod tests {
         let mut refresh = Refresh::default();
         refresh.adopt(before);
         let plan = refresh.plan(after);
-        assert_eq!(plan.retire, Some(BTreeSet::new()));
+        assert_eq!(plan.change, Change::Sources);
         assert!(plan.job.is_some(), "paths are still re-resolved");
+    }
+    #[test]
+    fn moving_relative_paths_or_changing_ownership_replaces_the_catalog() {
+        let original = inputs(1, "a");
+        let mut moved = original.clone();
+        moved.directory = Some("/different".into());
+        let mut owned = original.clone();
+        owned.versions = Some(Node::parse_bytes(br#"{"owners":{"a":"v"}}"#, 1).unwrap());
+        for changed in [moved, owned] {
+            let mut refresh = Refresh::default();
+            refresh.adopt(original.clone());
+            assert!(!refresh.catalog_ready(&changed));
+            let plan = refresh.plan(changed.clone());
+            assert_eq!(plan.change, Change::Sources);
+            assert!(refresh.finish(plan.job.unwrap(), Some(changed.clone())));
+            refresh.catalog_adopted();
+            assert!(refresh.catalog_ready(&changed));
+        }
     }
     fn probe_inputs(document: u64, asset: &str) -> crate::builtins::MediaProbeInputs {
         (
@@ -891,6 +863,7 @@ mod tests {
         // An error never calls catalog_adopted. It stays settled without
         // launching probes against the retained display-only paths.
         assert!(!refresh.catalog_ready(&failed));
+        assert!(refresh.catalog_failed(&failed));
         assert!(refresh.plan(failed.clone()).job.is_none());
         assert!(!refresh.catalog_ready(&failed));
         assert!(!refresh.catalog_ready(&inputs(2, "failed")));
@@ -902,12 +875,12 @@ mod tests {
         refresh.adopt(current.clone());
         refresh.retry();
         let plan = refresh.plan(current.clone());
-        assert_eq!(plan.retire, Some(BTreeSet::new()));
+        assert_eq!(plan.change, Change::Unchanged);
         let job = plan.job.unwrap();
         for _ in 0..50 {
             refresh.retry();
             let plan = refresh.plan(current.clone());
-            assert_eq!(plan.retire, Some(BTreeSet::new()));
+            assert_eq!(plan.change, Change::Unchanged);
             assert!(
                 plan.job.is_none(),
                 "downloads must not add parallel resolvers"
@@ -927,7 +900,7 @@ mod tests {
         refresh.retry();
         let job = refresh.plan(current).job.unwrap();
         let other = inputs(2, "other");
-        assert_eq!(refresh.plan(other.clone()).retire, None);
+        assert_eq!(refresh.plan(other.clone()).change, Change::Document);
         assert!(!refresh.finish(job, Some(other.clone())));
         assert!(refresh.plan(other).job.is_some());
     }

@@ -1,7 +1,6 @@
 //! Embedded GPUI sheets on Linux. The portable model lives in `seams::sheet`;
 //! this presenter owns only controls, placement and event translation.
 
-use super::panel_input::{Edit as FieldEdit, Field};
 use crate::colour_model::Color;
 use crate::colour_picker::{self, Picker};
 use crate::seams::modal::{ModalContentFactory, ModalHost, ModalId, ModalPlacement};
@@ -14,7 +13,7 @@ use crate::seams::window::WindowRef;
 use crate::surfaces::dialog_model::Surface;
 use crate::surfaces::sheet_layout::SheetLayout;
 use gpui::{prelude::*, *};
-use pm_shell::text_input::TextInputKind;
+use pm_shell::text_input::{Edit as FieldEdit, TextInputKind, TextInputView as Field};
 use std::collections::BTreeMap;
 use std::{cell::RefCell, rc::Rc};
 
@@ -321,33 +320,24 @@ impl LinuxSheetHost {
         EmbeddedModalHost::new(self.registry.clone())
     }
 
+    #[cfg(test)]
     pub fn modal_element(&self) -> Option<AnyElement> {
-        let content = {
-            let registry = self.registry.borrow();
-            registry
-                .modal_active
-                .values()
-                .find_map(|id| registry.modal_content.get(id).cloned())
-        }?;
-        Some(
-            div()
-                .id("linux-modal-slot")
-                .absolute()
-                .inset_0()
-                .child(content())
-                .into_any_element(),
-        )
+        self.modal_slot(None)
     }
 
-    /// The active modal owned by one shell window. Floating panels host their
-    /// own questions; an editor must not also draw another owner's sheet.
+    /// A floating panel's questions must never appear in a different window.
     pub fn modal_element_for(&self, owner: &WindowRef) -> Option<AnyElement> {
+        self.modal_slot(Some(owner))
+    }
+
+    fn modal_slot(&self, owner: Option<&WindowRef>) -> Option<AnyElement> {
         let content = {
             let registry = self.registry.borrow();
-            registry
-                .modal_active
-                .get(&owner.key())
-                .and_then(|id| registry.modal_content.get(id).cloned())
+            let lookup = |id| registry.modal_content.get(id).cloned();
+            match owner {
+                Some(owner) => registry.modal_active.get(&owner.key()).and_then(lookup),
+                None => registry.modal_active.values().find_map(lookup),
+            }
         }?;
         Some(
             div()
@@ -357,14 +347,6 @@ impl LinuxSheetHost {
                 .child(content())
                 .into_any_element(),
         )
-    }
-
-    pub fn has_active_modal(&self) -> bool {
-        let registry = self.registry.borrow();
-        registry
-            .modal_active
-            .values()
-            .any(|id| registry.modal_content.contains_key(id))
     }
 
     pub fn has_active_modal_for(&self, owner: &WindowRef) -> bool {
@@ -416,12 +398,6 @@ impl LinuxSheetHost {
     pub(crate) fn mark_state(&self, sheet: SheetId, id: &str) -> Option<(Option<usize>, u32)> {
         self.state(sheet)
             .and_then(|state| state.borrow().marks.get(id).copied())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn enabled_state(&self, sheet: SheetId, id: &str) -> Option<bool> {
-        self.state(sheet)
-            .and_then(|state| state.borrow().enabled.get(id).copied())
     }
 
     fn state(&self, sheet: SheetId) -> Option<Rc<RefCell<SheetState>>> {
@@ -570,8 +546,6 @@ pub struct SheetPresenter {
     active_sheet: Option<SheetId>,
     popup: Option<String>,
     colour: Option<(String, ColourSlot)>,
-    #[cfg(test)]
-    pub probes: Rc<RefCell<Vec<(String, Bounds<Pixels>)>>>,
 }
 
 impl SheetPresenter {
@@ -589,8 +563,6 @@ impl SheetPresenter {
             active_sheet: None,
             popup: None,
             colour: None,
-            #[cfg(test)]
-            probes: Rc::default(),
         }
     }
 
@@ -1219,20 +1191,6 @@ impl SheetPresenter {
                         cx.notify();
                     }))
             })
-    }
-
-    #[cfg(test)]
-    fn probe(&self, id: &str) -> impl IntoElement {
-        let probes = self.probes.clone();
-        let id = id.to_owned();
-        canvas(
-            move |_, _, _| (),
-            move |bounds, _, _, _| {
-                probes.borrow_mut().push((id.clone(), bounds));
-            },
-        )
-        .absolute()
-        .inset_0()
     }
 
     fn render_rows(

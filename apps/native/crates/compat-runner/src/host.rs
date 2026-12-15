@@ -660,7 +660,7 @@ fn registrations(value: &Value, owner: Writer, project: &str) -> Vec<StateOp> {
             let Some(id) = item["id"].as_str() else {
                 continue;
             };
-            let Ok(definition) = pm_model::json::parse(&item.to_string()) else {
+            let Ok(definition) = pm_model::json::from_serde(item) else {
                 continue;
             };
             ops.push(StateOp::Register {
@@ -747,13 +747,23 @@ impl RealmEvents for Arc<Events> {
         let _ = self.inbox.send(Input::Enabled(id.to_owned(), enabled));
     }
     fn contributions(&self, mut value: Value) {
-        drop(self.kernel.state_transaction(StateTransaction {
+        let registered = self.kernel.state_transaction(StateTransaction {
             expected_revision: None,
             ops: registrations(&value, self.writer, &self.project),
-        }));
+        });
+        // The realm worker must not advertise a settled publication while its
+        // registrations are still queued. A render can pin both immediately.
+        if !matches!(registered.wait(), Some(Ok(_))) {
+            self.shared.update(|p| {
+                p.failed = Some("The kernel could not register the extension definitions.".into());
+            });
+            return;
+        }
         merge_store(&mut value, &self.shared.store.lock().unwrap());
-        self.shared
-            .update(|p| p.contributions = Some(Arc::new(value)));
+        self.shared.update(|p| {
+            p.failed = None;
+            p.contributions = Some(Arc::new(value));
+        });
     }
     fn dom_ready(&self) {
         if !self.dom_pending.swap(true, Ordering::AcqRel) {
@@ -1924,7 +1934,11 @@ impl Owner {
                 });
                 self.reopen_panels(None);
             }
-            Input::Rescan => self.rescan(),
+            Input::Rescan => {
+                // A subsequent fence should only reload edits made after this scan.
+                self.disk = self.stamp();
+                self.rescan();
+            }
             Input::FontsLoaded(keys) => {
                 self.eval(&format!("__compat.fontsLoaded({keys})"));
             }
@@ -2089,12 +2103,7 @@ impl Owner {
                     .into_iter()
                     .flatten()
                     .filter(|entry| entry.owner == *owner)
-                    .filter_map(|entry| {
-                        serde_json::from_str::<Value>(&pm_model::json::to_canonical_string(
-                            &entry.definition,
-                        ))
-                        .ok()
-                    })
+                    .filter_map(|entry| pm_model::json::to_serde(&entry.definition).ok())
                     .map(|mut item| {
                         // Panels name the helper whose page draws them, and which run of it.
                         if kind == "panels" {
@@ -2503,7 +2512,7 @@ impl Owner {
                         summary["provides"] = json!(provides);
                         kept.insert(id.to_owned(), provides);
                     }
-                    source.insert("hostRecord", pm_model::json::parse(&summary.to_string()).ok()?);
+                    source.insert("hostRecord", pm_model::json::from_serde(&summary).ok()?);
                     let next = pm_kernel::state::ExtensionEntry {
                         id: id.to_owned(),
                         installed: true,
@@ -4200,32 +4209,34 @@ mod tests {
         let fixture = Fixture::start(root);
         let doc = fixture.kernel.published("window").unwrap().snapshot.doc_id;
         settle_document(doc, Duration::from_secs(20), &|| false).unwrap();
-        fs::write(
-            fixture._root.path().join("extensions/fence/index.ts"),
-            source("After"),
-        )
-        .unwrap();
-        fixture.host.inbox.send(Input::Rescan).unwrap();
-        let publication = settle_document(doc, Duration::from_secs(20), &|| false)
-            .unwrap()
+        for label in ["After", "Changed", "Restored"] {
+            fs::write(
+                fixture._root.path().join("extensions/fence/index.ts"),
+                source(label),
+            )
             .unwrap();
-        assert!(publication.settled);
-        assert_eq!(
-            fixture
-                .kernel
-                .state()
-                .provider("effects", "fence.fx")
+            fixture.host.inbox.send(Input::Rescan).unwrap();
+            let publication = settle_document(doc, Duration::from_secs(20), &|| false)
                 .unwrap()
-                .definition
-                .get("label")
-                .unwrap()
-                .as_str(),
-            Some("After")
-        );
-        assert_eq!(
-            publication.contributions.unwrap()["effects"][0]["label"],
-            "After"
-        );
+                .unwrap();
+            assert!(publication.settled);
+            assert_eq!(
+                fixture
+                    .kernel
+                    .state()
+                    .provider("effects", "fence.fx")
+                    .unwrap()
+                    .definition
+                    .get("label")
+                    .unwrap()
+                    .as_str(),
+                Some(label)
+            );
+            assert_eq!(
+                publication.contributions.unwrap()["effects"][0]["label"],
+                label
+            );
+        }
     }
     #[test]
     fn contributed_effects_reach_kernel_registries_and_engine_definitions() {
@@ -6104,7 +6115,10 @@ mod tests {
                 serde_json::from_str::<Value>(&pm_model::json::to_canonical_string(v)).unwrap()
             });
             if let Some(seen) = stored.map(|v| v["seen"].clone()).filter(|v| !v.is_null()) {
-                assert!(seen["system"].as_u64().unwrap() > 0, "this Mac's families");
+                assert!(
+                    seen["system"].as_u64().unwrap() > 0,
+                    "installed font families"
+                );
                 assert_eq!(seen["has"], true);
                 break;
             }

@@ -1,8 +1,4 @@
-//! The captions an export burned in, read back from the written file (w243:
-//! the project, the viewer and every check showed captions while the file had
-//! none). A few frames where a cue should show are decoded from the file and
-//! their text recognized locally (Vision or Tesseract). A cue whose words are not
-//! there, or that runs off the frame, is a blocking finding.
+//! Local text recognition for the frames chosen by export verification.
 #[cfg(target_os = "macos")]
 use objc2::{
     rc::{Allocated, Retained},
@@ -15,142 +11,24 @@ use objc2_core_graphics::{
 };
 #[cfg(target_os = "macos")]
 use objc2_foundation::{NSArray, NSDictionary, NSRect, NSString};
-use serde_json::{Value, json};
 
 #[cfg(target_os = "macos")]
 #[link(name = "Vision", kind = "framework")]
 unsafe extern "C" {}
 
-/// At most this many cues are read back, spread across the export.
-const SAMPLES: usize = 6;
-
-/// One cue to look for in the file.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Expected {
-    /// Seconds into the file.
-    pub at: f64,
-    /// The words showing then, as recognized text compares them.
-    pub words: Vec<String>,
-    /// The cue as written.
-    pub text: String,
+pub(crate) fn letters(text: &str) -> impl Iterator<Item = char> + '_ {
+    text.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_uppercase)
 }
 
-/// Uppercase letters and digits of each word: how the cue's words and the
-/// recognized text are compared (captions are often set in capitals, with
-/// punctuation a reader drops).
-pub(crate) fn tokens(text: &str) -> Vec<String> {
+pub(crate) fn tokens(text: &str) -> impl Iterator<Item = String> + '_ {
     text.split_whitespace()
-        .map(|w| {
-            w.chars()
-                .filter(|c| c.is_alphanumeric())
-                .flat_map(char::to_uppercase)
-                .collect::<String>()
-        })
-        .filter(|w| !w.is_empty())
-        .collect()
+        .map(|word| letters(word).collect::<String>())
+        .filter(|word| !word.is_empty())
 }
 
-fn number(v: &Value) -> Option<f64> {
-    v.as_f64().filter(|n| n.is_finite())
-}
-
-/// The cues of `comp`'s captions layers that show in an export of
-/// `start..end` (composition seconds) at `fps`: up to [`SAMPLES`], spread
-/// evenly, each at a frame where most of its words have appeared (pop and
-/// fade words come in one by one).
-pub fn expected(comp: &Value, start: f64, end: f64, fps: f64) -> Vec<Expected> {
-    let fps = if fps > 0. { fps } else { 30. };
-    let mut found = vec![];
-    for layer in comp["layers"].as_array().into_iter().flatten() {
-        if layer["type"] != "captions" || layer["on"] == false {
-            continue;
-        }
-        let opacity = &layer["p"]["opacity"];
-        if opacity["kf"].as_array().is_none_or(Vec::is_empty)
-            && number(&opacity["v"]).is_some_and(|o| o <= 0.)
-        {
-            continue;
-        }
-        let from = number(&layer["from"]).unwrap_or(0.);
-        let until = from + number(&layer["dur"]).unwrap_or(f64::INFINITY);
-        for cue in layer["d"]["cues"].as_array().into_iter().flatten() {
-            let (Some(s), Some(e)) = (number(&cue["start"]), number(&cue["end"])) else {
-                continue;
-            };
-            let text = cue["text"].as_str().unwrap_or_default();
-            // Where it shows in the export, in composition seconds.
-            let (a, b) = (
-                (from + s).max(from).max(start),
-                (from + e).min(until).min(end),
-            );
-            if b - a < 0.2 || tokens(text).is_empty() {
-                continue;
-            }
-            let words: Vec<(f64, &str)> = cue["words"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|w| Some((from + number(&w["start"])?, w["text"].as_str()?)))
-                .collect();
-            let at = match words.last() {
-                Some((last, _)) => (last + 0.2).clamp(a + 0.15, b - 0.05),
-                None => (a + b) / 2.,
-            };
-            let shown: Vec<String> = if words.is_empty() {
-                tokens(text)
-            } else {
-                words
-                    .iter()
-                    .filter(|(t, _)| *t <= at - 0.1)
-                    .flat_map(|(_, w)| tokens(w))
-                    .collect()
-            };
-            if shown.is_empty() {
-                continue;
-            }
-            // The middle of the file's frame at `at`.
-            let frame = ((at - start) * fps).floor();
-            found.push(Expected {
-                at: (frame + 0.5) / fps,
-                words: shown,
-                text: text.to_owned(),
-            });
-        }
-    }
-    found.sort_by(|a, b| a.at.total_cmp(&b.at));
-    if found.len() > SAMPLES {
-        let n = found.len();
-        found = (0..SAMPLES)
-            .map(|i| found[i * (n - 1) / (SAMPLES - 1)].clone())
-            .collect();
-    }
-    found
-}
-
-/// Two spellings of a word a reader may confuse (one letter off in a word
-/// of four or more).
-pub(crate) fn same_word(a: &str, b: &str) -> bool {
-    if a == b {
-        return true;
-    }
-    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
-    if a.len().min(b.len()) < 4 || a.len().abs_diff(b.len()) > 1 {
-        return false;
-    }
-    let mut row: Vec<usize> = (0..=b.len()).collect();
-    for (i, ca) in a.iter().enumerate() {
-        let mut prev = row[0];
-        row[0] = i + 1;
-        for (j, cb) in b.iter().enumerate() {
-            let next = (row[j + 1] + 1)
-                .min(row[j] + 1)
-                .min(prev + usize::from(ca != cb));
-            prev = row[j + 1];
-            row[j + 1] = next;
-        }
-    }
-    row[b.len()] <= 1
-}
+pub(crate) use pm_transcribe::verify::same_printed_word as same_word;
 
 /// The lines of text in one RGBA8 frame: each line's text and its box
 /// (fractions of the frame from the top left). Empty when the recognizer
@@ -230,52 +108,6 @@ fn read(pixels: &[u8], w: u32, h: u32) -> Vec<(String, [f64; 4])> {
             })
             .collect()
     }
-}
-
-/// What one frame of the file showed against the cue expected there: the
-/// finding when it falls short.
-fn judge(cue: &Expected, lines: &[(String, [f64; 4])]) -> Option<Value> {
-    let read: Vec<String> = lines.iter().flat_map(|(t, _)| tokens(t)).collect();
-    let shown = cue
-        .words
-        .iter()
-        .filter(|w| read.iter().any(|r| same_word(w, r)))
-        .count();
-    let said = lines
-        .iter()
-        .map(|(t, _)| t.as_str())
-        .collect::<Vec<_>>()
-        .join(" / ");
-    let time = (cue.at * 1000.).round() / 1000.;
-    if shown * 2 < cue.words.len() || shown == 0 {
-        let message = if said.is_empty() {
-            format!(
-                "No caption in the file at {time:.2} s: the project shows “{}” there.",
-                cue.text
-            )
-        } else {
-            format!(
-                "The file at {time:.2} s reads “{said}”, not the caption “{}” the project shows there.",
-                cue.text
-            )
-        };
-        return Some(
-            json!({"kind": "caption-missing", "rank": "blocking", "message": message,
-            "time": time, "expected": cue.text, "read": said}),
-        );
-    }
-    // A line of the caption cut by the frame's edge.
-    let cut = lines.iter().any(|(t, b)| {
-        tokens(t)
-            .iter()
-            .any(|r| cue.words.iter().any(|w| same_word(w, r)))
-            && (b[0] < 0.005 || b[1] < 0.005 || b[2] > 0.995 || b[3] > 0.995)
-    });
-    cut.then(|| {
-        json!({"kind": "caption-cut-off", "rank": "blocking",
-            "message": format!("The caption “{}” runs off the frame in the file at {time:.2} s.", cue.text),
-            "time": time, "expected": cue.text, "read": said})
-    })
 }
 
 type Lines = Vec<(String, [f64; 4])>;
@@ -358,100 +190,25 @@ pub(crate) fn read_frames(
     }).collect()
 }
 
-/// Reads the cues back from the written file. No result if there are no cues.
-pub fn check(path: &std::path::Path, cues: &[Expected], size: (u32, u32)) -> Option<Value> {
-    if cues.is_empty() {
-        return None;
-    }
-    let times: Vec<_> = cues.iter().map(|cue| cue.at).collect();
-    let frames = match read_frames(path, &times, size) {
-        Ok(frames) => frames,
-        Err(why) => return Some(json!({"checked":0,"seen":0,"ok":false,"why":why,"findings":[]})),
-    };
-    let findings: Vec<_> = cues.iter().zip(&frames).filter_map(|(cue, lines)| judge(cue, lines)).collect();
-    Some(json!({"ok": findings.is_empty(), "checked": cues.len(),
-        "seen": cues.len() - findings.len(), "findings": findings}))
-}
-
-/// The note the person (and the agent) is told with the file when captions
-/// that should show are missing from it.
-pub fn note(result: &Value) -> Option<String> {
-    if let Some(why) = result["why"].as_str() {
-        return Some(format!("Caption visibility was not checked. {why}"));
-    }
-    let findings = result["findings"].as_array()?;
-    let first = findings.first()?;
-    Some(format!(
-        "Captions read back from the file: {} of {} cues are missing or cut off. {}",
-        findings.len(),
-        result["checked"],
-        first["message"].as_str().unwrap_or_default()
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn cues_are_read_where_their_words_have_appeared_and_spread_across_the_export() {
-        let comp = json!({"layers": [
-            {"type": "captions", "on": true, "from": 1.0, "dur": 30.0, "p": {"opacity": {"v": 100, "kf": []}},
-             "d": {"cues": [
-                {"start": 0.0, "end": 1.0, "text": "I got rich,", "words": [
-                    {"text": "I", "start": 0.0, "end": 0.2}, {"text": "got", "start": 0.3, "end": 0.5},
-                    {"text": "rich,", "start": 0.6, "end": 0.9}]},
-                {"start": 1.0, "end": 1.1, "text": "too short"},
-                {"start": 2.0, "end": 3.0, "text": "no words here"}]}},
-            {"type": "captions", "on": false, "from": 0.0, "dur": 30.0,
-             "d": {"cues": [{"start": 0.0, "end": 5.0, "text": "hidden"}]}}
-        ]});
-        let found = expected(&comp, 0.5, 30., 30.);
-        assert_eq!(found.len(), 2);
-        // The last word starts at 1.6 s: read at 1.8 s, 1.3 s into the file.
-        assert_eq!(found[0].words, ["I", "GOT", "RICH"]);
-        assert!((found[0].at - 1.3).abs() < 1. / 30., "{}", found[0].at);
-        assert_eq!(found[1].words, ["NO", "WORDS", "HERE"]);
-        assert!((found[1].at - 3.0).abs() < 1. / 30., "{}", found[1].at);
-        let many = json!({"layers": [{"type": "captions", "from": 0, "dur": 100, "d": {"cues":
-            (0..20).map(|i| json!({"start": i * 2, "end": i * 2 + 1, "text": format!("cue {i}")})).collect::<Vec<_>>()}}]});
-        let spread = expected(&many, 0., 100., 30.);
-        assert_eq!(spread.len(), SAMPLES);
-        assert_eq!(spread[0].text, "cue 0");
-        assert_eq!(spread[SAMPLES - 1].text, "cue 19");
-    }
-
-    #[test]
-    fn a_frame_without_the_cues_words_blocks_and_a_near_reading_passes() {
-        let cue = Expected {
-            at: 2.0,
-            words: tokens("I was on 150"),
-            text: "I was on 150".into(),
-        };
-        let band = [0.2, 0.55, 0.8, 0.6];
-        assert_eq!(judge(&cue, &[("I WAS ON 150".into(), band)]), None);
-        // One letter misread in a long word still counts.
-        let long = Expected {
-            at: 1.0,
-            words: tokens("decisions matter"),
-            text: "decisions matter".into(),
-        };
-        assert_eq!(judge(&long, &[("DECISI0NS MATTER".into(), band)]), None);
-        let missing = judge(&cue, &[]).unwrap();
-        assert_eq!(
-            (missing["kind"].as_str(), missing["rank"].as_str()),
-            (Some("caption-missing"), Some("blocking"))
-        );
-        assert!(
-            missing["message"]
-                .as_str()
-                .unwrap()
-                .starts_with("No caption in the file at 2.00 s")
-        );
-        let other = judge(&cue, &[("STOP WORKING".into(), band)]).unwrap();
-        assert_eq!(other["read"], "STOP WORKING");
-        let cut = judge(&cue, &[("I WAS ON 150".into(), [0.2, 0.97, 0.8, 1.0])]).unwrap();
-        assert_eq!(cut["kind"], "caption-cut-off");
+    fn one_unicode_edit_is_allowed_only_for_long_words() {
+        for (a, b) in [
+            ("DECISIONS", "DECISI0NS"),
+            ("CAFÉ", "CAFE"),
+            ("VIEWS", "VIEW"),
+            ("SCOPE", "SCOXE"),
+            ("NORTH", "NORTHS"),
+        ] {
+            assert!(same_word(a, b) && same_word(b, a));
+        }
+        assert!(!same_word("THE", "THÉ"));
+        assert!(!same_word("CAFE", "CÆFÉ"));
+        assert!(!same_word("WORDS", "WRODS"));
+        assert!(!same_word("VIEW", "VIEWS!"));
     }
 
     #[cfg(target_os = "macos")]

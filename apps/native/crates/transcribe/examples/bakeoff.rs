@@ -40,12 +40,6 @@ fn read_wav(path: &PathBuf) -> Vec<f32> {
         .map(|c| f32::from(i16::from_le_bytes([c[0], c[1]])) / 32768.)
         .collect()
 }
-fn peak_rss_mb() -> f64 {
-    // SAFETY: getrusage fills a zeroed struct.
-    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
-    usage.ru_maxrss as f64 / (1024. * 1024.) // bytes on macOS
-}
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let runtime = Runtime::load(&PathBuf::from(&args[1])).expect("runtime");
@@ -98,7 +92,7 @@ fn main() {
             "x_realtime": seconds / run_s,
             "warm_run_s": warm_run_s,
             "warm_x_realtime": warm_run_s.map(|w| seconds / w),
-            "peak_rss_mb": peak_rss_mb(),
+            "peak_rss_mb": pm_memory::ProcessUsage::read().expect("read process counters").peak_rss_mib(),
             "language": heard.language,
             "text": pipeline::join_words(&words),
             "words": words,

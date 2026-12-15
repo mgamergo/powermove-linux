@@ -235,11 +235,14 @@ mod tests {
     fn vector_command_decodes_a_multicontour_point_edit() {
         let c = json!({"type":"edit_vector","target":"a","action":"editPoints","pathId":"p","time":2,
             "patch":{"points":[{"contour":1,"pointId":"v","patch":{"x":9,"mirroring":"angle"}}]}});
-        let Command::Vector(VectorCommand::EditPath {
+        let Command::Vector(command) = plan(&c, "a".into(), 0.0).unwrap() else {
+            panic!("expected a vector command")
+        };
+        let VectorCommand::EditPath {
             edit: PathEdit::EditPoints(edits),
             time,
             ..
-        }) = plan(&c, "a".into(), 0.0).unwrap()
+        } = *command
         else {
             panic!("expected a point edit")
         };

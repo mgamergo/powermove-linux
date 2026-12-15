@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test";
 import type { Json } from "../../src/protocol";
-import type { ComponentChild } from "preact";
+import { record } from "../../test/helpers";
 import { createRoot, type Commit } from "../../src";
 import {
   AgentPanel,
@@ -12,7 +12,7 @@ import {
   returnHint,
 } from "./view";
 import { FAILED_SCRIPT, fixture, state, states, withRows } from "./fixtures";
-import type { Action, AgentModel, Publication, Row } from "./contract";
+import type { Action, AgentModel, Row } from "./contract";
 
 function mount() {
   const commits: Commit[] = [];
@@ -84,30 +84,30 @@ test("the empty thread starts at the top of the conversation above the pinned co
   const scroll = byId(root, "agent-conversation");
   const welcome = byId(root, "agent-welcome");
   const composer = byId(root, "agent-composer");
-  expect(composer.props.style.flexShrink).toBe(0);
-  expect(scroll.props.style.overflow).toBe("scroll");
-  expect(scroll.props.metadata.scrollAnchor).toBe("start");
+  expect(record(composer.props.style).flexShrink).toBe(0);
+  expect(record(scroll.props.style).overflow).toBe("scroll");
+  expect(record(scroll.props.metadata).scrollAnchor).toBe("start");
   const content = byId(root, "agent-conversation-content");
   expect(scroll.children).toContain(content.id);
   expect(content.children).toContain(welcome.id);
   expect(byId(root, "agent-panel").children).toContain(composer.id);
-  expect(welcome.props.style.paddingTop).toEqual({ token: "metrics.agent_gap" });
-  expect(welcome.props.style.flexGrow).toBeUndefined();
-  expect(welcome.props.style.justifyContent).toBeUndefined();
+  expect(record(welcome.props.style).paddingTop).toEqual({ token: "metrics.agent_gap" });
+  expect(record(welcome.props.style).flexGrow).toBeUndefined();
+  expect(record(welcome.props.style).justifyContent).toBeUndefined();
   for (const label of ["Animate a title", "Shape the scene", "Arrange my workspace"]) {
     expect(byId(root, "agent-suggestions").children).toContain(byLabel(root, label).id);
   }
   expect(byId(root, "agent-welcome-description")).toBeDefined();
   await root.drive(scroll.id, "scroll", { value: { compact: true } });
   expect(byId(root, "agent-welcome-description")).toBeUndefined();
-  const compactTitle = byId(root, "agent-welcome-title").props.style;
+  const compactTitle = record(byId(root, "agent-welcome-title").props.style);
   expect(compactTitle.fontSize).toEqual({ token: "typography.title" });
   expect(compactTitle.lineHeight).toEqual({ token: "typography.dense_leading" });
-  expect(byId(root, "agent-welcome").props.style.gap).toEqual({ token: "space.hair" });
+  expect(record(byId(root, "agent-welcome").props.style).gap).toEqual({ token: "space.hair" });
   // A short panel shows two whole suggestions, never a third sliced under
   // the composer.
   expect(has(root, "Arrange my workspace")).toBe(false);
-  expect(byLabel(root, "Shape the scene").props.style.minHeight).toEqual({ token: "metrics.hit" });
+  expect(record(byLabel(root, "Shape the scene").props.style).minHeight).toEqual({ token: "metrics.hit" });
   await root.drive(scroll.id, "scroll", { value: { compact: false } });
   expect(byId(root, "agent-welcome-description")).toBeDefined();
   root.dispose();
@@ -218,7 +218,7 @@ test("the composer is one surface: the draft sits on it with no inset field, its
     // fill (never the kit's well).
     const text = byId(root, "agent-composer-text");
     expect(composer.children).toContain(text.id);
-    expect(text.props.style.background).toEqual(composer.props.style.background);
+    expect(record(text.props.style).background).toEqual(record(composer.props.style).background);
     // Pickers are quiet on the surface until their menu is open.
     for (const id of ["agent-model", "agent-effort", "agent-access", "agent-add"])
       expect(byId(root, id).props.style).not.toHaveProperty("background");
@@ -430,7 +430,7 @@ test("provider and model share one menu; effort and approvals each have their ow
   const accessNode = byId(root, "agent-access");
   expect(accessNode.props.label).toBe("Approvals, Full access");
   const accessText = root.inspect().nodes.find((n) => accessNode.children.includes(n.id) && n.type === "text");
-  expect(accessText?.props.style.color).toEqual({ token: "colors.warning" });
+  expect(record(accessText?.props.style).color).toEqual({ token: "colors.warning" });
   root.dispose();
 });
 test("the effort picker names the model's effort, lists only its levels and hides for a model with none", async () => {
@@ -1558,8 +1558,8 @@ test("composer pop-up triggers stay pressed and open while their menu is up", as
   const turns = () =>
     root
       .inspect()
-      .nodes.filter((n) => n.props.metadata?.symbol === "composer.chevron")
-      .map((n) => n.props.metadata.turn);
+      .nodes.filter((n) => record(n.props.metadata).symbol === "composer.chevron")
+      .map((n) => record(n.props.metadata).turn);
   expect(turns()).toEqual([true, false, false]);
   expect(
     requests[0]!.options.find((o) => o.value === "model:opus"),
@@ -2246,7 +2246,7 @@ test("with Aero the composer is one row: \"+\", the split pill (the Aero mark an
     return root
       .inspect()
       .nodes.filter((n) => part.children.includes(n.id))
-      .map((n) => [n.props.metadata?.symbol ?? textOf(root, n), n.props.metadata?.pill ?? null, n.props.style?.fontSize ?? null]);
+      .map((n) => [record(n.props.metadata).symbol ?? textOf(root, n), record(n.props.metadata).pill ?? null, record(n.props.style).fontSize ?? null]);
   };
   expect(byId(root, "agent-model").props.label).toBe("Model, GPT-6 Sol");
   expect(byId(root, "agent-effort").props.label).toBe("Reasoning effort, High");
@@ -2263,11 +2263,11 @@ test("with Aero the composer is one row: \"+\", the split pill (the Aero mark an
     ["composer.chevron", null, null],
   ]);
   // Send is the pill's highlight box: its height and corner.
-  const face = root.inspect().nodes.find((n) => n.props.metadata?.symbol === "composer.send")!;
-  expect(face.props.style.height).toEqual({ token: "metrics.hit" });
-  expect(face.props.style.borderRadius).toEqual({ token: "metrics.inner_radius" });
+  const face = root.inspect().nodes.find((n) => record(n.props.metadata).symbol === "composer.send")!;
+  expect(record(face.props.style).height).toEqual({ token: "metrics.hit" });
+  expect(record(face.props.style).borderRadius).toEqual({ token: "metrics.inner_radius" });
   // The draft is the panels' body size too.
-  expect(byId(root, "agent-composer-text").props.style.fontSize).toEqual(body);
+  expect(record(byId(root, "agent-composer-text").props.style).fontSize).toEqual(body);
   // A model with no effort levels is the model part alone, its chevron shown.
   p.snapshot.catalog.efforts = [];
   await root.render(<AgentView publication={p} menu={async () => null} send={() => {}} />);
@@ -2484,8 +2484,8 @@ test("Aero out of credits says until when in the chooser, and offers the bigger 
     await root.drive(byId(root, "agent-model").id, "click");
     await Promise.resolve();
     expect(
-      asked[0]!.options.filter((o) => o.kind === "status" || o.kind === "action").map((o) => [o.kind, o.label]),
-    ).toEqual(rows);
+      asked[0]!.options.filter((o) => o.kind === "status" || o.kind === "action").map((o) => [o.kind, o.label] as const),
+    ).toEqual([...rows]);
     if (upgrade) {
       expect(asked[0]!.options.find((o) => o.label === "Upgrade to Aero…")?.value).toBe("account:");
       expect(actions).toEqual([{ type: "openSettings", section: "account" }]);
@@ -2524,7 +2524,7 @@ test("Aero on Free says it needs a plan, quietly, with Subscribe… to Settings 
     // Quiet: no fault notice in the panel.
     expect(root.inspect().nodes.some((node) => node.props.id === "agent-connect-error")).toBe(false);
     await root.drive(byId(root, "agent-model").id, "click");
-    expect(asked[0]!.options.filter((o) => o.kind !== "harness").map((o) => [o.kind, o.label])).toEqual(rows);
+    expect(asked[0]!.options.filter((o) => o.kind !== "harness").map((o) => [o.kind, o.label] as const)).toEqual([...rows]);
     root.dispose();
   }
 });
@@ -2603,7 +2603,7 @@ test("the pill shows Claude Code's logo, OpenAI's for Codex, and the Aero (Power
     p.snapshot.settings.model = model;
     await root.render(<AgentView publication={p} menu={async () => null} send={() => {}} />);
     const pill = byId(root, "agent-model");
-    const symbols = root.inspect().nodes.filter((n) => pill.children.includes(n.id)).map((n) => n.props.metadata?.symbol);
+    const symbols = root.inspect().nodes.filter((n) => pill.children.includes(n.id)).map((n) => record(n.props.metadata).symbol);
     expect(symbols[0]).toBe(mark);
     root.dispose();
   }
@@ -2708,10 +2708,10 @@ test("Stop is the same rounded rect as Send: the pill's highlight box (no circle
   p.snapshot.settings.provider = "aero";
   p.snapshot.runId = "run-1";
   await root.render(<AgentView publication={p} menu={async () => null} send={() => {}} />);
-  const stop = root.inspect().nodes.find((n) => n.props.metadata?.symbol === "composer.stop")!;
-  expect(stop.props.style.width).toEqual({ token: "metrics.hit" });
-  expect(stop.props.style.height).toEqual({ token: "metrics.hit" });
-  expect(stop.props.style.borderRadius).toEqual({ token: "metrics.inner_radius" });
+  const stop = root.inspect().nodes.find((n) => record(n.props.metadata).symbol === "composer.stop")!;
+  expect(record(stop.props.style).width).toEqual({ token: "metrics.hit" });
+  expect(record(stop.props.style).height).toEqual({ token: "metrics.hit" });
+  expect(record(stop.props.style).borderRadius).toEqual({ token: "metrics.inner_radius" });
   root.dispose();
 });
 test("with Aero a rail harness keeps the chooser open and switches the harness", async () => {
@@ -2768,7 +2768,7 @@ test("signed out: the pill reads Sign in to Powermove (Aero, with its mark) or C
     expect(pill.props.label).toBe(pillText);
     expect(pill.props.disabled).toBeFalsy();
     const inside = root.inspect().nodes.filter((n) => pill.children.includes(n.id));
-    expect(inside.map((n) => n.props.metadata?.symbol ?? textOf(root, n))).toEqual(
+    expect(inside.map((n) => record(n.props.metadata).symbol ?? textOf(root, n))).toEqual(
       [mark, pillText, "composer.chevron"].filter((x) => x !== null),
     );
     expect(byId(root, "agent-composer-text").props.disabled).toBeFalsy();

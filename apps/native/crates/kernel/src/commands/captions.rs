@@ -134,7 +134,7 @@ use pm_model::Map;
 use serde_json::{Value as Json, json};
 
 fn json(value: &Value) -> Result<Json, CommandError> {
-    serde_json::from_str(&pm_model::json::to_canonical_string(value)).map_err(|_| {
+    pm_model::json::to_serde(value).map_err(|_| {
         CommandError::Invalid("Caption input cannot be represented by the caption service".into())
     })
 }
@@ -358,7 +358,7 @@ fn height(cx: &Cx<'_>, comp: Option<&str>) -> f64 {
     cx.comp_node(comp)
         .ok()
         .and_then(|c| c.get("h"))
-        .and_then(crate::model::number_of)
+        .and_then(pm_model::Node::as_f64)
         .filter(|h| *h > 0.)
         .unwrap_or(1080.)
 }
@@ -530,7 +530,7 @@ fn add(cx: &mut Cx<'_>, c: &AddCaptions) -> Result<(), CommandError> {
     let w = cx
         .comp_node(comp)?
         .get("w")
-        .and_then(crate::model::number_of)
+        .and_then(pm_model::Node::as_f64)
         .unwrap_or(1920.);
     let dur = cx.duration(comp);
     let style = c

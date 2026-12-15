@@ -1,5 +1,4 @@
-//! Portable Settings model and fact helpers shared by the macOS form host
-//! and the Linux v4 Settings host.
+//! History, appearance and poster data for the macOS Settings form.
 
 /// Settings follows the user's appearance and accessibility preferences.
 pub(crate) fn base_tokens(editor: &pm_design::Tokens) -> pm_design::Tokens {

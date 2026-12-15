@@ -43,14 +43,11 @@ pub fn picture() -> Vec<f32> {
 
 /// Processor time this process has used, user and system, in milliseconds.
 fn cpu_ms() -> f64 {
-    // SAFETY: `getrusage` fills the zeroed struct it is given.
-    let usage = unsafe {
-        let mut usage: libc::rusage = std::mem::zeroed();
-        libc::getrusage(libc::RUSAGE_SELF, &mut usage);
-        usage
-    };
-    let ms = |t: libc::timeval| t.tv_sec as f64 * 1e3 + t.tv_usec as f64 / 1e3;
-    ms(usage.ru_utime) + ms(usage.ru_stime)
+    pm_memory::ProcessUsage::read()
+        .expect("read process counters")
+        .cpu
+        .as_secs_f64()
+        * 1e3
 }
 
 fn checksum(planes: &[pm_export::convert::Plane]) -> u64 {

@@ -28,43 +28,46 @@ pub struct Loudness {
 /// ITU-R BS.1770-4 Annex 2 4× oversampling true-peak meter (windowed sinc
 /// polyphase FIR, 16 taps per phase, unity DC gain per phase).
 pub struct TruePeak {
-    taps: [[f64; 16]; 4],
-    history: Vec<[f64; 16]>,
+    taps: &'static [[f64; 16]; 4],
+    history: Vec<[f64; 15]>,
     sample_peak: f64,
     true_peak: f64,
     /// The true peak since the last [`Self::take_block`].
     block_peak: f64,
 }
 
+static PEAK_TAPS: std::sync::LazyLock<[[f64; 16]; 4]> = std::sync::LazyLock::new(|| {
+    let mut taps = [[0.0f64; 16]; 4];
+    taps[0][7] = 1.0;
+    for (phase, row) in taps.iter_mut().enumerate().skip(1) {
+        let f = phase as f64 / 4.0;
+        let mut sum = 0.0;
+        for (k, slot) in row.iter_mut().enumerate() {
+            let x = f - (k as f64 - 7.0);
+            let sinc = (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x);
+            // 4-term Blackman-Harris window over [-8, +8].
+            let u = (x + 8.0) / 16.0;
+            let w = if (0.0..=1.0).contains(&u) {
+                let a = 2.0 * std::f64::consts::PI * u;
+                0.35875 - 0.48829 * a.cos() + 0.14128 * (2.0 * a).cos() - 0.01168 * (3.0 * a).cos()
+            } else {
+                0.0
+            };
+            *slot = sinc * w;
+            sum += *slot;
+        }
+        for slot in row.iter_mut() {
+            *slot /= sum;
+        }
+    }
+    taps
+});
+
 impl TruePeak {
     pub fn new(channels: usize) -> Self {
-        let mut taps = [[0.0f64; 16]; 4];
-        taps[0][7] = 1.0;
-        for (phase, row) in taps.iter_mut().enumerate().skip(1) {
-            let f = phase as f64 / 4.0;
-            let mut sum = 0.0;
-            for (k, slot) in row.iter_mut().enumerate() {
-                let x = f - (k as f64 - 7.0);
-                let sinc = (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x);
-                // 4-term Blackman-Harris window over [-8, +8].
-                let u = (x + 8.0) / 16.0;
-                let w = if (0.0..=1.0).contains(&u) {
-                    let a = 2.0 * std::f64::consts::PI * u;
-                    0.35875 - 0.48829 * a.cos() + 0.14128 * (2.0 * a).cos()
-                        - 0.01168 * (3.0 * a).cos()
-                } else {
-                    0.0
-                };
-                *slot = sinc * w;
-                sum += *slot;
-            }
-            for slot in row.iter_mut() {
-                *slot /= sum;
-            }
-        }
         Self {
-            taps,
-            history: vec![[0.0; 16]; channels.max(1)],
+            taps: &PEAK_TAPS,
+            history: vec![[0.0; 15]; channels.max(1)],
             sample_peak: 0.0,
             true_peak: 0.0,
             block_peak: 0.0,
@@ -77,25 +80,45 @@ impl TruePeak {
     }
 
     pub fn push(&mut self, planar: &[&[f32]], frames: usize) {
-        for (c, samples) in planar.iter().enumerate() {
-            let Some(hist) = self.history.get_mut(c) else {
-                break;
-            };
-            for &raw in &samples[..frames] {
-                let x = f64::from(raw);
-                self.sample_peak = self.sample_peak.max(x.abs());
-                hist.copy_within(1..16, 0);
-                hist[15] = x;
-                for phase in &self.taps {
-                    let mut acc = 0.0;
-                    for (h, t) in hist.iter().zip(phase) {
-                        acc += h * t;
-                    }
-                    self.true_peak = self.true_peak.max(acc.abs());
-                    self.block_peak = self.block_peak.max(acc.abs()).max(x.abs());
+        self.push_channels(planar, frames);
+    }
+
+    fn push_channels(&mut self, planar: &[impl AsRef<[f32]>], frames: usize) {
+        let mut peak = 0.0f64;
+        let mut sample = 0.0f64;
+        // Carry the preceding 15 samples once per chunk. Each window then
+        // sees the same tap order without shifting the history per sample.
+        let mut buf = [0.0; 256 + 15];
+        for (hist, samples) in self.history.iter_mut().zip(planar) {
+            buf[..15].copy_from_slice(hist);
+            for block in samples.as_ref()[..frames].chunks(256) {
+                for (&x, dest) in block.iter().zip(&mut buf[15..]) {
+                    *dest = f64::from(x);
+                    sample = sample.max(dest.abs());
                 }
+                for (index, phase) in self.taps.iter().enumerate() {
+                    // Phase zero is just the sample delayed by eight. Only the
+                    // leading windows can raise this block's raw sample peak.
+                    let n = if index == 0 {
+                        block.len().min(8)
+                    } else {
+                        block.len()
+                    };
+                    for window in buf[..n + 15].windows(16) {
+                        let mut acc = 0.;
+                        for (h, t) in window.iter().zip(phase) {
+                            acc += h * t;
+                        }
+                        peak = peak.max(acc.abs());
+                    }
+                }
+                buf.copy_within(block.len()..block.len() + 15, 0);
             }
+            hist.copy_from_slice(&buf[..15]);
         }
+        self.true_peak = self.true_peak.max(peak);
+        self.sample_peak = self.sample_peak.max(sample);
+        self.block_peak = self.block_peak.max(peak).max(sample);
     }
 
     /// The true peak so far (linear).
@@ -106,8 +129,8 @@ impl TruePeak {
     /// Flush the tail of the FIR delay line with zeros so peaks near the end
     /// of the stream are measured.
     pub fn finish(mut self) -> (f64, f64) {
-        let zeros = vec![0.0f32; 8];
-        let planar: Vec<&[f32]> = (0..self.history.len()).map(|_| zeros.as_slice()).collect();
+        let zeros = [0.0f32; 8];
+        let planar = vec![zeros.as_slice(); self.history.len()];
         self.push(&planar, 8);
         (self.true_peak.max(self.sample_peak), self.sample_peak)
     }
@@ -153,17 +176,22 @@ fn peak_percentile_db(mut peaks: Vec<f32>, q: f64) -> Option<f64> {
     if peaks.is_empty() {
         return None;
     }
-    peaks.sort_by(f32::total_cmp);
     let i = ((peaks.len() - 1) as f64 * q).round() as usize;
-    peak_db(f64::from(peaks[i]))
+    peak_db(f64::from(
+        *peaks.select_nth_unstable_by(i, f32::total_cmp).1,
+    ))
 }
 /// The `q` quantile of `values` (unsorted).
 fn quantile(mut values: Vec<f64>, q: f64) -> Option<f64> {
     if values.is_empty() {
         return None;
     }
-    values.sort_by(f64::total_cmp);
-    Some(values[((values.len() - 1) as f64 * q).round() as usize])
+    Some(percentile(&mut values, q))
+}
+
+fn percentile(values: &mut [f64], q: f64) -> f64 {
+    let i = ((values.len() - 1) as f64 * q).round() as usize;
+    *values.select_nth_unstable_by(i, f64::total_cmp).1
 }
 
 /// A second-order high-pass (RBJ, Butterworth) at `hz`: the sibilant band.
@@ -219,11 +247,7 @@ fn peak_db(linear: f64) -> Option<f64> {
 
 /// Measures the rendered mix of project samples `[first, end)` through the
 /// app's own offline audio render path (`offline::render`).
-pub fn measure_mix(
-    mixer: &mut crate::mixer::Mixer,
-    first: i64,
-    end: i64,
-) -> Result<MixLoudness> {
+pub fn measure_mix(mixer: &mut crate::mixer::Mixer, first: i64, end: i64) -> Result<MixLoudness> {
     let format = mixer.format();
     let channels = format.channels();
     let mut meter = Meter::new(format.sample_rate, channels);
@@ -311,39 +335,109 @@ pub struct SpanLoudness {
     pub momentary_max: Option<f64>,
 }
 
+fn means(samples: &[f64], width: usize) -> impl Iterator<Item = f64> {
+    samples
+        .windows(width)
+        .map(move |w| w.iter().sum::<f64>() / width as f64)
+}
+
+// The absolute gate is fixed, but the relative gate moves as playback
+// continues. Keep the original energy and its level to avoid repeating
+// logarithms or rounding a level back to an energy at the threshold.
+#[derive(Default)]
+struct Gate {
+    audible: Vec<(f64, f64)>,
+    sum: f64,
+}
+
+impl Gate {
+    fn new(energies: impl Iterator<Item = f64>) -> Self {
+        let mut gate = Self::default();
+        gate.extend(energies);
+        gate
+    }
+
+    fn extend(&mut self, energies: impl Iterator<Item = f64>) {
+        for energy in energies {
+            let level = lufs(energy);
+            if level > -70. {
+                self.audible.push((energy, level));
+                self.sum += energy;
+            }
+        }
+    }
+
+    fn threshold(&self, relative: f64) -> f64 {
+        lufs(self.sum / self.audible.len().max(1) as f64) - relative
+    }
+
+    fn integrated(&self) -> Option<f64> {
+        let mut mean = GatedMean::default();
+        mean.update(self);
+        mean.loudness()
+    }
+}
+
+// The relative gate may move without changing which previous windows
+// pass. Its valid interval runs from the loudest rejected window
+// (inclusive) up to the quietest accepted one (exclusive).
+#[derive(Default)]
+struct GatedMean {
+    valid: std::ops::Range<f64>,
+    seen: usize,
+    count: usize,
+    total: f64,
+}
+
+impl GatedMean {
+    fn update(&mut self, gate: &Gate) {
+        let threshold = gate.threshold(10.);
+        if !self.valid.contains(&threshold) {
+            // Replay in time order so the sum rounds exactly as in a batch.
+            *self = Self {
+                valid: f64::NEG_INFINITY..f64::INFINITY,
+                ..Self::default()
+            };
+        }
+        for &(energy, level) in &gate.audible[self.seen..] {
+            if level > threshold {
+                self.total += energy;
+                self.count += 1;
+                self.valid.end = self.valid.end.min(level);
+            } else {
+                self.valid.start = self.valid.start.max(level);
+            }
+        }
+        self.seen = gate.audible.len();
+    }
+
+    fn loudness(&self) -> Option<f64> {
+        (self.count > 0).then(|| lufs(self.total / self.count as f64))
+    }
+}
+
 impl Blocks {
     /// Loudness of several spans of sub-blocks (`[first, last)` each) read
     /// as one programme: their 400 ms windows gated together. One span is
     /// its own integrated loudness and maxima.
     pub fn spans(&self, spans: &[(usize, usize)]) -> SpanLoudness {
-        let mut momentary = vec![];
-        let mut short = vec![];
-        let mut singles = vec![];
-        for &(a, b) in spans {
-            let span = &self.energy[a.min(self.energy.len())..b.min(self.energy.len())];
-            singles.extend_from_slice(span);
-            let mean = |w: &[f64]| w.iter().sum::<f64>() / w.len() as f64;
-            if span.len() >= 4 {
-                momentary.extend(span.windows(4).map(mean));
-            }
-            if span.len() >= 30 {
-                short.extend(span.windows(30).map(mean));
-            }
-        }
-        let gated = |blocks: &[f64]| -> Option<f64> {
-            let loud: Vec<f64> = blocks.iter().copied().filter(|z| lufs(*z) > -70.).collect();
-            if loud.is_empty() {
-                return None;
-            }
-            let gate = lufs(loud.iter().sum::<f64>() / loud.len() as f64) - 10.;
-            let kept: Vec<f64> = loud.into_iter().filter(|z| lufs(*z) > gate).collect();
-            (!kept.is_empty()).then(|| lufs(kept.iter().sum::<f64>() / kept.len() as f64))
+        let spans = spans.iter().map(|&(a, b)| self.span(a, b));
+        let windows = |n| spans.clone().flat_map(move |s| means(s, n));
+        let gate = Gate::new(windows(4));
+        let integrated = if spans.clone().any(|s| s.len() >= 4) {
+            gate.integrated()
+        } else {
+            // Only fall back to single sub-blocks when no span has a full window.
+            Gate::new(spans.clone().flatten().copied()).integrated()
         };
-        let max = |v: &[f64]| v.iter().copied().filter(|z| lufs(*z) > -70.).fold(None, |m: Option<f64>, z| Some(m.map_or(z, |m| m.max(z)))).map(lufs);
         SpanLoudness {
-            integrated: if momentary.is_empty() { gated(&singles) } else { gated(&momentary) },
-            short_term_max: max(&short),
-            momentary_max: max(&momentary),
+            integrated,
+            short_term_max: windows(30).reduce(f64::max).map(lufs).filter(|l| *l > -70.),
+            momentary_max: gate
+                .audible
+                .iter()
+                .map(|&(_, level)| level)
+                .reduce(f64::max),
         }
     }
 }
@@ -419,12 +513,13 @@ impl Meter {
     /// `planar[c][i]` for `frames` samples. Channels past the second are
     /// summed with weight 1 (surround weights are not applied).
     pub fn push(&mut self, planar: &[&[f32]], frames: usize) {
+        self.push_channels(planar, frames);
+    }
+
+    fn push_channels(&mut self, planar: &[impl AsRef<[f32]>], frames: usize) {
         for i in 0..frames {
-            for (c, samples) in planar.iter().enumerate() {
-                let Some(filter) = self.filters.get_mut(c) else {
-                    break;
-                };
-                let x = f64::from(samples[i]);
+            for (filter, samples) in self.filters.iter_mut().zip(planar) {
+                let x = f64::from(samples.as_ref()[i]);
                 let shelved = filter[0].run(x);
                 let y = filter[1].run(shelved);
                 self.sum += y * y;
@@ -457,9 +552,8 @@ pub struct Running {
     meter: Meter,
     peak: TruePeak,
     next: Option<i64>,
-    /// Sub-blocks counted at the last integration, and its result.
-    counted: usize,
-    integrated: Option<f64>,
+    gate: Gate,
+    integrated: GatedMean,
 }
 impl Running {
     pub fn new(rate: u32, channels: usize) -> Running {
@@ -469,33 +563,38 @@ impl Running {
             meter: Meter::new(rate, channels),
             peak: TruePeak::new(channels),
             next: None,
-            counted: 0,
-            integrated: None,
+            gate: Gate::default(),
+            integrated: GatedMean::default(),
         }
     }
     /// Project samples `[start, start + frames)` of the bus, as heard.
     pub fn push(&mut self, start: i64, planar: &[Vec<f32>], frames: usize) {
-        if self.next != Some(start) {
+        if self.next.is_some_and(|next| next != start) {
             *self = Running::new(self.rate, self.channels);
         }
-        let channels: Vec<&[f32]> = planar.iter().map(|c| &c[..frames.min(c.len())]).collect();
-        let frames = channels.iter().map(|c| c.len()).min().unwrap_or(0);
-        self.meter.push(&channels, frames);
-        self.peak.push(&channels, frames);
+        let frames = planar.iter().map(Vec::len).min().unwrap_or(0).min(frames);
+        self.meter.push_channels(planar, frames);
+        self.peak.push_channels(planar, frames);
         self.next = Some(start + frames as i64);
-        // Integrate again only when a 100 ms sub-block was added.
-        let n = self.meter.blocks.energy.len();
-        if n != self.counted {
-            self.counted = n;
-            self.integrated = self.meter.blocks.loudness(0, n).integrated;
+        // Each new 100 ms block completes a 400 ms window. Carry just the
+        // last three sub-blocks over to the next audio buffer.
+        let energy = &mut self.meter.blocks.energy;
+        if energy.len() >= 4 {
+            self.gate.extend(means(energy, 4));
+            energy.drain(..energy.len() - 3);
+            self.integrated.update(&self.gate);
         }
     }
     /// Integrated LUFS (`None` under the gate) and true peak dBTP, once
     /// anything has played.
     pub fn reading(&self) -> Option<(Option<f64>, f64)> {
         let peak = self.peak.peak();
-        self.next
-            .map(|_| (self.integrated.map(|l| (l * 10.).round() / 10.), (20. * peak.max(1e-10).log10() * 10.).round() / 10.))
+        self.next.map(|_| {
+            (
+                self.integrated.loudness().map(|l| (l * 10.).round() / 10.),
+                (20. * peak.max(1e-10).log10() * 10.).round() / 10.,
+            )
+        })
     }
 }
 
@@ -504,38 +603,26 @@ fn lufs(energy: f64) -> f64 {
 }
 
 impl Blocks {
+    fn span(&self, first: usize, last: usize) -> &[f64] {
+        &self.energy[first.min(self.energy.len())..last.min(self.energy.len())]
+    }
+
     /// Loudness of sub-blocks `first..last` (100 ms each): integrated from
     /// 400 ms blocks every 100 ms, gated at −70 LUFS and 10 LU under the
     /// ungated mean; range from 3 s blocks every 100 ms, gated at −70 LUFS
     /// and 20 LU under their mean, 10th to 95th percentile.
     pub fn loudness(&self, first: usize, last: usize) -> Loudness {
-        let span = &self.energy[first.min(self.energy.len())..last.min(self.energy.len())];
-        let windows = |n: usize| -> Vec<f64> {
-            if span.len() < n {
-                return Vec::new();
-            }
-            span.windows(n)
-                .map(|w| w.iter().sum::<f64>() / n as f64)
-                .collect()
-        };
-        let gated = |blocks: &[f64], relative: f64| -> Vec<f64> {
-            let loud: Vec<f64> = blocks.iter().copied().filter(|z| lufs(*z) > -70.).collect();
-            if loud.is_empty() {
-                return loud;
-            }
-            let mean = loud.iter().sum::<f64>() / loud.len() as f64;
-            let gate = lufs(mean) - relative;
-            loud.into_iter().filter(|z| lufs(*z) > gate).collect()
-        };
-        let momentary = gated(&windows(4), 10.);
-        let integrated = (!momentary.is_empty())
-            .then(|| lufs(momentary.iter().sum::<f64>() / momentary.len() as f64));
-        let mut short: Vec<f64> = gated(&windows(30), 20.).into_iter().map(lufs).collect();
-        short.sort_by(f64::total_cmp);
-        let range = (short.len() >= 2).then(|| {
-            let at = |p: f64| short[((short.len() - 1) as f64 * p).round() as usize];
-            at(0.95) - at(0.10)
-        });
+        let span = self.span(first, last);
+        let integrated = Gate::new(means(span, 4)).integrated();
+        let gate = Gate::new(means(span, 30));
+        let threshold = gate.threshold(20.);
+        let mut short: Vec<_> = gate
+            .audible
+            .into_iter()
+            .filter_map(|(_, level)| (level > threshold).then_some(level))
+            .collect();
+        let range =
+            (short.len() >= 2).then(|| percentile(&mut short, 0.95) - percentile(&mut short, 0.10));
         Loudness { integrated, range }
     }
 }
@@ -643,9 +730,6 @@ mod tests {
         assert_eq!(Blocks::default().loudness(0, 10).integrated, None);
     }
 
-    /// 4× oversampling true peak catches inter-sample peaks: an fs/4 sine
-    /// sampled at 45° has sample peak 0.7071 (−3.01 dBFS) but true peak 1.0
-    /// (0.00 dBTP), while a well-sampled 1 kHz sine reads its true amplitude.
     #[test]
     fn spans_read_each_level_and_groups_read_together() {
         // 4 s at −6 dBFS then 4 s 10 dB down: each span reads its own level,
@@ -662,18 +746,84 @@ mod tests {
         assert!((gap - 10.).abs() < 0.3, "{loud:?} {soft:?}");
         assert!((loud.short_term_max.unwrap() - loud.integrated.unwrap()).abs() < 0.3);
         let short = blocks.spans(&[(10, 13)]);
-        assert!((short.integrated.unwrap() - loud.integrated.unwrap()).abs() < 0.3, "{short:?}");
+        assert!(
+            (short.integrated.unwrap() - loud.integrated.unwrap()).abs() < 0.3,
+            "{short:?}"
+        );
         assert_eq!(short.short_term_max, None);
+        assert_eq!(short.momentary_max, None);
+        let silent_window = Blocks {
+            energy: vec![1., 0., 0., 0., 0.],
+        };
+        assert_eq!(silent_window.spans(&[(0, 1), (1, 5)]).integrated, None);
         let both = blocks.spans(&[(0, 40), (40, 80)]);
         // The quieter half is under the relative gate's 10 LU only just: both count.
-        assert!(both.integrated.unwrap() < loud.integrated.unwrap() && both.integrated.unwrap() > soft.integrated.unwrap());
+        assert!(
+            both.integrated.unwrap() < loud.integrated.unwrap()
+                && both.integrated.unwrap() > soft.integrated.unwrap()
+        );
         assert_eq!(blocks.spans(&[(200, 300)]).integrated, None);
     }
 
     #[test]
+    fn moving_relative_gate_admits_and_drops_previous_windows() {
+        let mut gate = Gate::default();
+        let mut live = GatedMean::default();
+        // A burst pushes the soft windows below the gate. More soft windows
+        // bring them back. Check each update against a full gated sum.
+        for e in [0., 0.01, 1.].into_iter().chain([0.01; 12]).chain([1.]) {
+            gate.extend(std::iter::once(e));
+            live.update(&gate);
+            let kept: Vec<_> = gate
+                .audible
+                .iter()
+                .filter_map(|&(energy, level)| (level > gate.threshold(10.)).then_some(energy))
+                .collect();
+            assert_eq!(live.count, kept.len());
+            assert_eq!(live.total, kept.iter().sum::<f64>());
+        }
+    }
+
+    #[test]
+    fn true_peak_carries_each_channel_across_chunk_and_block_boundaries() {
+        let mut tp = TruePeak::new(2);
+        let waves = [
+            sine(48_000, 12101., 0.9, 0.05),
+            sine(48_000, 15997., 0.95, 0.05),
+        ];
+        let mut history = [[0.; 16]; 2];
+        let mut start = 0;
+        let mut peak = 0.0f64;
+        for n in [1, 15, 16, 17, 255, 256, 257, 1024, 7] {
+            let channels = waves.each_ref().map(|v| &v[start..start + n]);
+            let mut block = 0.0f64;
+            // Scalar reference with a delay line advanced one sample at a time.
+            for (line, channel) in history.iter_mut().zip(channels) {
+                for &sample in channel {
+                    line.rotate_left(1);
+                    line[15] = f64::from(sample);
+                    block = block.max(line[15].abs());
+                    for phase in tp.taps {
+                        let value = line.iter().zip(phase).map(|(v, t)| v * t).sum::<f64>();
+                        block = block.max(value.abs());
+                    }
+                }
+            }
+            peak = peak.max(block);
+            tp.push(&channels, n);
+            assert_eq!(tp.take_block(), block);
+            assert_eq!(tp.peak(), peak);
+            start += n;
+        }
+    }
+
+    /// 4× oversampling true peak catches inter-sample peaks: an fs/4 sine
+    /// sampled at 45° has sample peak 0.7071 (−3.01 dBFS) but true peak 1.0
+    /// (0.00 dBTP), while a well-sampled 1 kHz sine reads its true amplitude.
+    #[test]
     fn true_peak_measures_intersample_peaks_and_bandlimited_sine() {
         let mut tp = TruePeak::new(1);
-        for row in &tp.taps {
+        for row in tp.taps {
             let sum: f64 = row.iter().sum();
             assert!((sum - 1.0).abs() < 1e-12, "phase DC gain: {sum}");
         }
@@ -702,7 +852,7 @@ mod tests {
 
 #[cfg(test)]
 mod running_tests {
-    use super::{HighPass, Running, sibilance};
+    use super::{HighPass, Meter, Running, sibilance};
 
     /// 10 ms RMS (dB) of a tone at `hz` after the sibilant band's filter.
     fn through(hz: f64) -> f64 {
@@ -721,9 +871,15 @@ mod running_tests {
         assert!(through(9_000.).abs() < 1., "{}", through(9_000.));
         assert!(through(500.) < -35., "{}", through(500.));
         // Vowels at −20 dB with esses 12 dB under them, then esses as loud.
-        let broad: Vec<f64> = (0..1000).map(|i| if i % 10 == 0 { -24. } else { -20. }).collect();
-        let soft: Vec<f64> = (0..1000).map(|i| if i % 10 == 0 { -32. } else { -50. }).collect();
-        let harsh: Vec<f64> = (0..1000).map(|i| if i % 10 == 0 { -19. } else { -50. }).collect();
+        let broad: Vec<f64> = (0..1000)
+            .map(|i| if i % 10 == 0 { -24. } else { -20. })
+            .collect();
+        let soft: Vec<f64> = (0..1000)
+            .map(|i| if i % 10 == 0 { -32. } else { -50. })
+            .collect();
+        let harsh: Vec<f64> = (0..1000)
+            .map(|i| if i % 10 == 0 { -19. } else { -50. })
+            .collect();
         assert_eq!(sibilance(&soft, &broad), Some(-12.));
         assert_eq!(sibilance(&harsh, &broad), Some(1.));
         assert_eq!(sibilance(&[], &[]), None);
@@ -734,6 +890,28 @@ mod running_tests {
             .map(|i| amplitude * (std::f32::consts::TAU * 1000. * i as f32 / 48_000.).sin())
             .collect();
         vec![wave.clone(), wave]
+    }
+
+    #[test]
+    fn live_gate_matches_batch_loudness_with_uneven_buffers_and_seeks() {
+        let mut running = Running::new(48_000, 2);
+        for start in [0, 1_000_000, 10] {
+            let mut meter = Meter::new(48_000, 2);
+            let mut offset = 0;
+            for amp in [0., 0.005, 0.03, 0.7, 0., 0.01] {
+                for n in [257, 4600, 9600, 13, 16384] {
+                    let channels = tone(amp, offset, n);
+                    meter.push(&[&channels[0], &channels[1]], n);
+                    running.push(start + offset as i64, &channels, n);
+                    let batch = meter.blocks.loudness(0, usize::MAX).integrated;
+                    assert_eq!(
+                        running.reading().unwrap().0,
+                        batch.map(|l| (l * 10.).round() / 10.)
+                    );
+                    offset += n;
+                }
+            }
+        }
     }
 
     #[test]

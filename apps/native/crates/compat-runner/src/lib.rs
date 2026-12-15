@@ -45,27 +45,6 @@ pub fn page_bundle(dark: bool, _increase_contrast: bool, _reduce_transparency: b
     )
 }
 
-/// The font families this Mac has, as `PM.Fonts.system` lists them (main's
-/// `setSystemFamilies` list): CoreText's names without the hidden `.` ones.
-#[cfg(target_os = "macos")]
-pub(crate) fn font_families() -> Vec<String> {
-    let names = unsafe { objc2_core_text::CTFontManagerCopyAvailableFontFamilyNames() };
-    let mut out: Vec<String> = (0..names.len())
-        .filter_map(|i| {
-            let name = unsafe { names.value_at_index(i as isize) }
-                as *const objc2_core_foundation::CFString;
-            unsafe { name.as_ref() }.map(ToString::to_string)
-        })
-        .filter(|name| !name.starts_with('.'))
-        .collect();
-    out.sort();
-    out.dedup();
-    out
-}
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn font_families() -> Vec<String> {
-    vec![]
-}
 /// One realm holds every trusted extension and a live mirror of the project.
 /// An export's realm starts with room enough that V8 never collects its
 /// mirror in full over and over (`EXPORT_SLICE`); a window's starts with

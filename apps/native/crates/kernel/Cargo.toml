@@ -10,6 +10,7 @@ publish = false
 # (docs/gpui/engine-boundary.md, section 2).
 
 [dependencies]
+pm-hash = { path = "../../../../engine/crates/pm-hash" }
 pm-paths = { path = "../../../../engine/crates/pm-paths" }
 pm-perf = { path = "../../../../engine/crates/pm-perf" }
 pm-captions = { path = "../../../../engine/crates/pm-captions" }
@@ -17,7 +18,8 @@ pm-fx-defs = { path = "../../../../engine/crates/pm-fx-defs" }
 pm-telemetry = { path = "../telemetry" }
 pm-scene3d = { path = "../scene3d" }
 serde_json = "1"
-pm-model = { path = "../../../../engine/crates/pm-model" }
+indexmap = "2"
+pm-model = { path = "../../../../engine/crates/pm-model", features = ["serde-json"] }
 # The project's colour types (its Output).
 pm-protocol = { path = "../../../../engine/crates/pm-protocol" }
 pm-wasm = { path = "../../../../engine/crates/pm-wasm" }

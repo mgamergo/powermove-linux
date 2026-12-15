@@ -8,7 +8,7 @@
 //! reconstructed with Lanczos-3 at the tagged siting; the matrix comes from
 //! Kr/Kb, primaries convert in linear light through matrices derived from
 //! the published chromaticities, the sRGB curve is extended (superwhites
-//! kept), and PQ/HLG follow ST 2084, BT.2100 and the perceptual default.
+//! kept), and PQ/HLG use the reference video conversion.
 //!
 //! A 1:1 video layer is rendered at all three project depths and compared
 //! with it in display codes, as is today's viewer (its paused and playing
@@ -18,8 +18,7 @@
 //! least as close as today on average. The filter itself is proven against
 //! 4:4:4 truth in tests/chroma_truth.rs.
 
-#[path = "support/doc.rs"]
-mod doc;
+use support::doc;
 
 use pm_media::decode::service::{DecodeService, MediaSource, ServiceConfig};
 use pm_media::frame::{DecodedFrame, Layout};
@@ -261,13 +260,43 @@ fn codes(frame: &DecodedFrame) -> Codes {
         .unwrap()
 }
 
+/// Reference video conversion (2026-12-02). The chosen fit is pinned here
+/// independently of the production shader. PQ maps display luminance with
+/// BT.2390, while HLG uses scene light without the display OOTF.
+fn hdr_video(signal: [f64; 3], transfer: &str, to_709: &pm_reference::color::M3) -> [f64; 3] {
+    use pm_reference::color::{Transfer, apply, eetf_bt2390};
+
+    let curve = match transfer {
+        "pq" => Transfer::Pq,
+        "hlg" => Transfer::Hlg,
+        other => panic!("HDR transfer {other}"),
+    };
+    let light = apply(to_709, signal.map(|v| curve.to_linear(v.clamp(0.0, 1.0))));
+    let y = 0.2126 * light[0] + 0.7152 * light[1] + 0.0722 * light[2];
+    let (norm, mapped, black) = if transfer == "pq" {
+        let e = eetf_bt2390(curve.from_linear(y.max(0.0)), 1000.0, 200.0);
+        (y, curve.to_linear(e) * 10_000.0 / 200.0, 0.0)
+    } else {
+        let peak = light[0].max(light[1]).max(light[2]);
+        let n = 0.645 * y + 0.355 * peak;
+        (n, 1.0178 * n.max(0.0).powf(0.8488), 0.0558)
+    };
+    if norm <= 0.0 {
+        return [0.0; 3];
+    }
+    light.map(|c| {
+        let level = (c * mapped.min(1.0) / norm).clamp(0.0, 1.0);
+        ((1.0 + black) * Transfer::Bt1886.from_linear(level) - black).max(0.0)
+    })
+}
+
 /// Premultiplied Standard working values in display codes (unclamped), and
 /// whether each pixel's chroma is constant across the reconstruction
 /// footprint.
 fn reference(r: &Reading, frame: &DecodedFrame) -> (Vec<[f64; 4]>, Vec<bool>) {
     use pm_reference::chroma::reconstruct_lanczos3;
     use pm_reference::color::{
-        Primaries as P, Transfer as T, apply, dequantize_chroma, dequantize_luma, hlg_ootf, invert,
+        Primaries as P, Transfer as T, apply, dequantize_chroma, dequantize_luma, invert,
         matrix_coefficients, mul, ycbcr_to_rgb,
     };
     let c = codes(frame);
@@ -359,21 +388,7 @@ fn reference(r: &Reading, frame: &DecodedFrame) -> (Vec<[f64; 4]>, Vec<bool>) {
                 "srgb" => {
                     apply(&to709, rgb.map(|v| T::Srgb.to_linear(v))).map(|l| T::Srgb.from_linear(l))
                 }
-                hdr => {
-                    // PQ/HLG are defined on 0..1. No fixture carries
-                    // mastering metadata: a 1000 cd/m² content peak.
-                    let s = rgb.map(|v| v.clamp(0.0, 1.0));
-                    let nits = if hdr == "pq" {
-                        s.map(|v| T::Pq.to_linear(v) * 10_000.0)
-                    } else {
-                        hlg_ootf(s.map(|v| T::Hlg.to_linear(v)), 1000.0).map(|v| v * 1000.0)
-                    };
-                    // The default tone mapping: the one step taken from
-                    // `pm_color::perceptual` (its own tests and w155's
-                    // independent model pin it).
-                    pm_color::perceptual::map(apply(&to709, nits.map(|n| n / 203.0)), 1000.0)
-                        .map(|l| T::Srgb.from_linear(l))
-                }
+                hdr => hdr_video(rgb, hdr, &to709),
             };
             let k = alpha * 255.0;
             out.push([rgb[0] * k, rgb[1] * k, rgb[2] * k, alpha * 255.0]);

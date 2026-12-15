@@ -180,6 +180,12 @@ pub trait PropEval {
 /// `resolveContent`'s result: `{ ...layer.d }` with channels evaluated.
 pub type Content = std::collections::BTreeMap<JsString, JsValue>;
 
+/// Read a resolved property with JavaScript's missing-key behavior.
+pub fn content_get<'c>(content: &'c Content, key: &str) -> &'c JsValue {
+    static UNDEFINED: JsValue = JsValue::Undefined;
+    content.get(key.as_bytes()).unwrap_or(&UNDEFINED)
+}
+
 /// A numeric property id (the JS fast path).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PropId(u32);

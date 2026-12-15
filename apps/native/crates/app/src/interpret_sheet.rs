@@ -36,11 +36,12 @@ impl Controller {
         };
         let record = Some(asset).and_then(|asset| {
             let record = p.snapshot.root()?.get("assets")?.get(&asset)?;
-            let kind = record.get("kind")?.to_value().as_str()?.to_owned();
+            let kind = record.get("kind")?.as_str()?.to_owned();
             matches!(kind.as_str(), "video" | "image").then(|| {
                 let name = record
                     .get("name")
-                    .and_then(|n| n.to_value().as_str().map(str::to_owned))
+                    .and_then(pm_model::Node::as_str)
+                    .map(str::to_owned)
                     .unwrap_or_else(|| asset.clone());
                 let chosen = pm_render::footage::interpretation(record).unwrap_or_default();
                 let sequence = pm_render::footage::is_sequence(record);

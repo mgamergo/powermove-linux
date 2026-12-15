@@ -37,8 +37,6 @@
 //! offline gate replaces the app's first-use native/ANGLE probe (E-R1).
 //! Without a corpus the test reports and passes vacuously.
 
-mod support;
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 

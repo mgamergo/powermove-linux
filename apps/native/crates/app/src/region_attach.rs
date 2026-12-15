@@ -469,10 +469,14 @@ mod tests {
         composition_region_in_visible, crop, decode_png, encode_png, region_layers,
     };
 
-    use gpui::{AnyElement, App, AppContext, Context, Entity, TestAppContext, Window};
-    use pm_shell::{integration::Integration, view::Editor};
-    use serde_json::{Value, json};
-    use std::{cell::RefCell, rc::Rc};
+    use serde_json::json;
+    #[cfg(target_os = "macos")]
+    use {
+        gpui::{AnyElement, App, AppContext, Context, Entity, TestAppContext, Window},
+        pm_shell::{integration::Integration, view::Editor},
+        serde_json::Value,
+        std::{cell::RefCell, rc::Rc},
+    };
 
     #[cfg(target_os = "macos")]
     #[gpui::test]

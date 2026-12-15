@@ -21,7 +21,7 @@ use url::{Host, Url};
 const MAX_REDIRECTS: usize = 8;
 
 /// Who a request is for.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Reach {
     /// Trusted code and the app's own downloads.
     Open,
@@ -33,7 +33,7 @@ pub enum Reach {
     /// The app's reads of one service (the Store): that origin only, at the
     /// request and before every redirect hop, so a foreign hop is never
     /// contacted and a scheme downgrade is refused.
-    Origin(&'static str),
+    Origin(String),
 }
 /// Media downloads follow at most this many redirects.
 #[cfg(target_os = "macos")]
@@ -72,8 +72,8 @@ fn local(ip: IpAddr) -> bool {
 }
 /// Worker-only: a hostname is looked up here.
 #[cfg(any(target_os = "macos", test))]
-fn admit(url: &str, reach: Reach) -> Result<()> {
-    if reach == Reach::Open {
+fn admit(url: &str, reach: &Reach) -> Result<()> {
+    if *reach == Reach::Open {
         return Ok(());
     }
     if let Reach::Origin(origin) = reach {
@@ -193,7 +193,7 @@ mod system {
                 let allowed = if *count > limit {
                     Err(Error::Host("Too many redirects".into()))
                 } else {
-                    admit(&next, delivery.reach)
+                    admit(&next, &delivery.reach)
                 };
                 drop(count);
                 if let Err(error) = allowed {
@@ -445,7 +445,7 @@ fn begin(
     );
     // Name resolution blocks, and the caller may be serving other requests.
     std::thread::spawn(move || {
-        let started = admit(&request.url, reach)
+        let started = admit(&request.url, &reach)
             .and_then(|()| system::start(&request, reach, result.clone(), chunks));
         match started {
             Ok(started) => {
@@ -478,12 +478,12 @@ pub fn get(url: &str, max_bytes: usize, seconds: u64) -> Result<FetchResponse> {
 }
 /// Worker-only: a read that may not leave `origin`, even by redirect.
 pub fn get_within(
-    origin: &'static str,
+    origin: &str,
     url: &str,
     max_bytes: usize,
     seconds: u64,
 ) -> Result<FetchResponse> {
-    request(url, max_bytes, seconds, Reach::Origin(origin))
+    request(url, max_bytes, seconds, Reach::Origin(origin.to_owned()))
 }
 /// Worker-only: `assets.importUrl`'s download (`Reach::Media`).
 pub fn download(url: &str, max_bytes: usize, seconds: u64) -> Result<FetchResponse> {
@@ -609,9 +609,6 @@ mod tests {
         assert!(server.join().unwrap()[0].contains("Bearer synthetic"));
         assert!(!target_server.join().unwrap()[0].contains("Bearer synthetic"));
     }
-    fn leak(s: String) -> &'static str {
-        Box::leak(s.into_boxed_str())
-    }
     #[test]
     fn origin_reads_follow_redirects_only_within_the_origin() {
         // A hop to another origin is refused before it is contacted.
@@ -620,8 +617,8 @@ mod tests {
             "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{foreign}/elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         );
         let (port, server) = serve(vec![redirect.into_bytes()]);
-        let origin = leak(format!("http://127.0.0.1:{port}"));
-        let refused = get_within(origin, &format!("{origin}/v1/store/a"), 1024, 10);
+        let origin = format!("http://127.0.0.1:{port}");
+        let refused = get_within(&origin, &format!("{origin}/v1/store/a"), 1024, 10);
         assert!(
             matches!(&refused, Err(Error::Host(m)) if m.contains("sent elsewhere")),
             "{refused:?}"
@@ -633,21 +630,21 @@ mod tests {
             b"HTTP/1.1 302 Found\r\nLocation: /v1/store/b\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
         ]);
-        let origin = leak(format!("http://127.0.0.1:{port}"));
-        let reply = get_within(origin, &format!("{origin}/v1/store/a"), 1024, 10).unwrap();
+        let origin = format!("http://127.0.0.1:{port}");
+        let reply = get_within(&origin, &format!("{origin}/v1/store/a"), 1024, 10).unwrap();
         assert_eq!(reply.body, b"ok");
         server.join().unwrap();
         // A start elsewhere, or the same host on another scheme or port, is refused.
-        let store = "https://store.example";
+        let store = Reach::Origin("https://store.example".into());
         for url in [
             "http://store.example/v1/store/a",
             "https://store.example:8443/v1/store/a",
             "https://other.example/v1/store/a",
             "https://store.example.evil/v1/store/a",
         ] {
-            assert!(admit(url, Reach::Origin(store)).is_err(), "{url}");
+            assert!(admit(url, &store).is_err(), "{url}");
         }
-        assert!(admit("https://store.example/v1/store/a", Reach::Origin(store)).is_ok());
+        assert!(admit("https://store.example/v1/store/a", &store).is_ok());
     }
     #[test]
     fn confined_requests_stay_on_public_https() {
@@ -667,9 +664,9 @@ mod tests {
             "https://[fd00::1]/",
             "https://[fe80::1]/",
         ] {
-            assert!(admit(url, Reach::Public).is_err(), "{url}");
+            assert!(admit(url, &Reach::Public).is_err(), "{url}");
         }
-        assert!(admit("https://93.184.216.34/", Reach::Public).is_ok());
-        assert!(admit("http://127.0.0.1/", Reach::Open).is_ok());
+        assert!(admit("https://93.184.216.34/", &Reach::Public).is_ok());
+        assert!(admit("http://127.0.0.1/", &Reach::Open).is_ok());
     }
 }

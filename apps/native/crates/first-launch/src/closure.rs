@@ -230,10 +230,7 @@ fn convert(v: &pm_model::json::Value) -> Result<Value> {
             "playbackProxyVersion",
         ] {
             if let Some(value) = v.get(field) {
-                out.insert(
-                    field.into(),
-                    serde_json::from_str(&pm_model::json::to_canonical_string(value))?,
-                );
+                out.insert(field.into(), pm_model::json::to_serde(value)?);
             }
         }
         if !out.contains_key("id")

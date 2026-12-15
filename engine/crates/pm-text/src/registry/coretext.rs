@@ -498,14 +498,19 @@ impl CoreTextRegistry {
 
     // ------------------------------------------------------------ enumeration
 
-    /// Installed families (`CTFontManagerCopyAvailableFontFamilyNames`)
-    /// followed by project families not already listed, in order.
-    pub fn family_names(&self) -> Vec<String> {
+    /// System families without project fonts. The CoreText query also works off the main thread.
+    pub fn installed_family_names() -> Vec<String> {
         let families = unsafe { CTFontManagerCopyAvailableFontFamilyNames() };
         // SAFETY: the array holds CFStrings.
         let families: CFRetained<CFArray<CFString>> =
             unsafe { CFRetained::cast_unchecked(families) };
-        let mut out: Vec<String> = families.iter().map(|s| s.to_string()).collect();
+        families.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Installed families (`CTFontManagerCopyAvailableFontFamilyNames`)
+    /// followed by project families not already listed, in order.
+    pub fn family_names(&self) -> Vec<String> {
+        let mut out = Self::installed_family_names();
         let mut seen: HashSet<String> = out.iter().map(|s| s.to_lowercase()).collect();
         for p in &self.project {
             if seen.insert(p.family.to_lowercase()) {

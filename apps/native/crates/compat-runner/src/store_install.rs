@@ -38,7 +38,7 @@ const PINNED_KEYS: &[(&str, &str, [u8; 32])] = &[];
 /// billing and Aero there; a shipped release never reads it.
 pub fn origin() -> &'static str {
     choose_origin(
-        dev().map(|dev| dev.origin).or_else(local_cloud),
+        dev().map(|dev| dev.origin.as_str()).or_else(local_cloud),
         cfg!(debug_assertions),
         lane_launch(),
     )
@@ -52,7 +52,7 @@ pub fn is_dev() -> bool {
 /// with. Release builds compile this away; no catalog or extension input can
 /// reach it.
 struct DevStore {
-    origin: &'static str,
+    origin: String,
     key: Option<(String, String, [u8; 32])>,
 }
 fn dev() -> Option<&'static DevStore> {
@@ -75,10 +75,7 @@ fn dev() -> Option<&'static DevStore> {
                 }
                 Some((publisher.to_owned(), key.to_owned(), bytes))
             });
-            Some(DevStore {
-                origin: Box::leak(origin.into_boxed_str()),
-                key,
-            })
+            Some(DevStore { origin, key })
         })
         .as_ref()
     }
@@ -536,7 +533,7 @@ fn install_registered(
             max_response_bytes: 1 << 20,
             deadline: std::time::Instant::now() + std::time::Duration::from_secs(30),
         },
-        net::Reach::Origin(origin),
+        net::Reach::Origin(origin.into()),
     )?)?;
     let owner = &versions["items"][0];
     if text(owner, "repoId") != request.repo || text(owner, "state") != "ok" {

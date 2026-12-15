@@ -278,41 +278,13 @@ impl McpSession {
                 .unwrap_or(view.snapshot);
             (host, baseline, scopes)
         };
-        let mut worker = McpSession {
-            host: self.host.clone(),
-            active: self.active.take(),
-            agent_token: self.agent_token.clone(),
-            writer: self.writer,
-            closed: false,
-            pending: None,
-            bypass_hold: true,
-            hold_note: None,
-            // This worker only replays the four editing tools admitted above.
-            // Panel tools stay on the parent session and use its trusted lease.
-            panel_lease: None,
-            aero_project: None,
-            aero_revision: None,
-            aero_captions: false,
-            rolled_back: false,
-            script_deadline: None,
-            script_halt: None,
-            connection_lost: Arc::default(),
-            defer_reads: false,
-            deferred: None,
-            script_shown: Vec::new(),
-            script_not_shown: 0,
-            progress_sink: None,
-            script_frames: Arc::new(Mutex::new(FrameStore::default())),
-            script_state: std::collections::BTreeMap::new(),
-            script_overflow: None,
-            script_focus: None,
-            seen_comp: None,
-            presenting: false,
-            presented: Vec::new(),
-            control_plane: crate::control_plane::SessionControlPlane::default(),
-            script_ui: None,
-            ui: self.ui.clone(),
-        };
+        // The worker owns the suspended write, while panel leases and script
+        // state stay with the original connection.
+        let mut worker = McpSession::with_writer(self.host.clone(), self.writer);
+        worker.active = self.active.take();
+        worker.agent_token = self.agent_token.clone();
+        worker.bypass_hold = true;
+        worker.ui = self.ui.clone();
         let (send, receive) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
@@ -498,7 +470,9 @@ impl McpSession {
                 worker.active = active;
                 let _ = worker.finish(true);
             }
+            // The parent owns the returned transaction. Drop must not roll it back.
             worker.closed = true;
+            drop(worker);
         });
         self.pending = Some(PendingHold { receive, cancel });
         // The first result waits up to four seconds. Later calls report held

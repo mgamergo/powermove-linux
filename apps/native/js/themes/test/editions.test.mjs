@@ -23,7 +23,7 @@ import {
 import { APP_ROOT_CSS } from "../edition-foundation.mjs";
 const json = (path) =>
   JSON.parse(readFileSync(new URL(path, import.meta.url), "utf8"));
-const natives = json("../fixtures/native-tokens-v1.json");
+const natives = nativeSnapshots();
 const manifest = json("../editions/v1/manifest.json");
 const usages = json("../fixtures/builtin-variable-reads.json");
 const tree = {
@@ -44,6 +44,7 @@ function inspect(edition, nodeTree = tree) {
   plan.inlineTokens = edition.inlineTokens;
   return evaluateTheme(plan, nodeTree);
 }
+const hex = (rgb) => "#" + rgb.toString(16).padStart(6, "0");
 function variables(edition) {
   return inspect(edition).surfaces.root.base.variables.values;
 }
@@ -58,8 +59,7 @@ function native(scheme = "Light", contrast = false, solid = false) {
   );
 }
 
-test("native snapshot and app root source oracles are current", () => {
-  assert.deepEqual(natives, nativeSnapshots());
+test("app root and built-in variable reads match the pinned sources", () => {
   assert.equal(APP_ROOT_CSS, appRootCss());
   assert.deepEqual(
     usages.sources,
@@ -112,11 +112,21 @@ for (const input of natives) {
           values[read.name] != null || source.declarations.includes(read.name),
           `${source.path}:${read.line}: ${read.name}`,
         );
+    const neutral = structuredClone(input);
+    for (const [key, rgb] of Object.entries(neutral.colors))
+      neutral.colors[key] = (rgb & 0xff) * 0x010101;
+    const grays = variables(createCompatEdition(neutral));
     for (const [token, field] of [
       ["--bg-panel", "panel"],
       ["--bg-panel-2", "panel_secondary"],
       ["--bg-float", "floating"],
       ["--bg-window", "window"],
+      ["--bg-window-solid", "window"],
+      ["--bg-rail", "window"],
+      ["--bg-row-hi", "hover"],
+      ["--bg-field", "field"],
+      ["--bg-sunken", "viewer"],
+      ["--gray", "muted"],
       ["--tx", "text"],
       ["--tx-2", "secondary"],
       ["--tx-3", "muted"],
@@ -127,25 +137,9 @@ for (const input of natives) {
       assert.equal(
         typed.channels.reduce((n, c) => n * 256 + Math.round(c * 255), 0),
         input.colors[field],
+        token,
       );
-    }
-    if (edition.scheme === "dark") {
-      for (const token of [
-        "--bg-window",
-        "--bg-window-solid",
-        "--bg-rail",
-        "--bg-panel",
-        "--bg-panel-2",
-        "--bg-row-hi",
-        "--bg-field",
-        "--bg-float",
-        "--bg-sunken",
-        "--tx",
-        "--tx-2",
-        "--tx-3",
-        "--gray",
-      ])
-        assert.equal(new Set(color(values[token]).channels).size, 1, token);
+      assert.equal(new Set(color(grays[token]).channels).size, 1, token);
     }
     if (input.accessibility.reduce_transparency) {
       for (const name of [
@@ -182,21 +176,20 @@ test("native values are inputs, not a frozen second palette", () => {
   assert.equal(values["--fs-md"], "19px");
 });
 
-test("review 1: edition fixtures expand the design crate's serialized snapshots", () => {
-  const snapshots = json("../../../crates/design/tests/tokens.snapshot.json");
-  for (const input of natives) {
-    const expected = structuredClone(
-      snapshots.find(
-        (snapshot) =>
-          snapshot.scheme === input.scheme &&
-          snapshot.accessibility.increase_contrast ===
-            input.accessibility.increase_contrast,
-      ),
-    );
-    expected.accessibility.reduce_transparency =
-      input.accessibility.reduce_transparency;
-    assert.deepEqual(input, expected);
+test("all eight native appearances have distinct editions", () => {
+  assert.equal(natives.length, 8);
+  const ids = new Set();
+  for (const scheme of ["Light", "Dark"]) {
+    for (const contrast of [false, true]) {
+      for (const solid of [false, true]) {
+        const input = native(scheme, contrast, solid);
+        const edition = createCompatEdition(input);
+        assert.deepEqual(edition.accessibility, input.accessibility);
+        ids.add(edition.id);
+      }
+    }
   }
+  assert.equal(ids.size, 8);
   assert.deepEqual(FOUNDATION_TOKENS["--fs-md"].native, [
     "typography.title",
     "typography.reading",
@@ -316,17 +309,21 @@ test("density, source specificity, inline/workspace, important and radius alias 
     css: ":root{--bg-panel:#998877;--accent:#000000!important}.corpus-panel{--local-fill:var(--local-brand);color:var(--tx);background:var(--local-fill);padding:var(--gut)}",
     rootAttributes: { "data-corpus": "enabled", class: "corpus-root" },
   };
-  const edition = createCompatEdition(native("Dark"), {
+  const input = native("Dark");
+  const edition = createCompatEdition(input, {
     theme,
     workspace: { density: "compact", theme: { accent: "#335577", radius: 24 } },
   });
   const result = inspect(edition);
   const values = result.surfaces.root.base.variables.values;
   assert.equal(values["--accent"], "#000000"); // !important wins over normal inline
-  assert.equal(values["--bg-panel"], "#1a1a1a"); // dark specificity beats later :root
+  assert.equal(values["--bg-panel"], hex(input.colors.panel)); // dark specificity beats later :root
   assert.equal(values["--row-h"], "24px");
   assert.equal(scalar(values["--r-lg"]).value, 24);
-  assert.equal(scalar(values["--r-sm"]).value, 18);
+  assert.equal(
+    scalar(values["--r-sm"]).value,
+    (24 * input.metrics.control_radius) / input.metrics.panel_radius,
+  );
   assert.equal(result.surfaces.panel.base.style.background, "#123456");
   assert.equal(result.surfaces.panel.base.style.padding, "7px");
   assert.equal(edition.rootAttributes["data-corpus"], "enabled");
@@ -600,7 +597,10 @@ test("accessibility modes compose and preserve explicit authored colours", () =>
   assert.equal(values["--line-strong"], values["--line"]);
   assert.equal(values["--dur-1"], "75ms"); // existing extension media/motion rules remain in charge
   assert.equal(values["--hairline"], "0.5px");
-  assert.equal(values["--focus-ring"], "0 0 0 2px #123456,0 0 0 5px #e0e0e0");
+  assert.equal(
+    values["--focus-ring"],
+    `0 0 0 2px #123456,0 0 0 5px ${hex(input.colors.focus)}`,
+  );
 });
 
 test("bad native inputs and unresolved fixed scheme fail visibly", () => {

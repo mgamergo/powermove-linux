@@ -148,9 +148,9 @@ fn draws_over_the_stack(n: &LayerNode) -> bool {
 /// `v_st` scale with it, and a program may pack reduced-resolution tiles
 /// into its target), so only the whole frame's passes produce the whole
 /// frame's bits. A viewer's crop keeps the declared spread.
-fn node_padding(node: &Node, final_frame: bool) -> Padding {
+fn node_padding(node: &Node, final_frame: bool, exact_region: bool) -> Padding {
     let of = |e: &PreparedEffects| {
-        if final_frame {
+        if final_frame || (exact_region && e.passes.uses_intermediate_grid()) {
             Padding::Full
         } else {
             e.padding
@@ -589,7 +589,7 @@ impl Exec<'_> {
             .draws
             .iter()
             .filter_map(|d| match &d.content {
-                Content::Composite(n) => Some(node_padding(n, self.final_frame)),
+                Content::Composite(n) => Some(node_padding(n, self.final_frame, self.exact_region)),
                 _ => None,
             })
             .fold(Padding::NONE, Padding::max);
@@ -769,7 +769,7 @@ impl Exec<'_> {
                         depth,
                         alpha: n.alpha,
                         solid: None,
-                        from_fbo: true,
+                        flip_v: true,
                         encoded: false,
                         scene: None,
                         uv: [0.0, 0.0, 1.0, 1.0],

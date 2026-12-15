@@ -30,7 +30,8 @@ function wrapped(source: string, body: string, at = source.lastIndexOf(body)) {
 }
 function params(list: Data[] | undefined) {
   return (list ?? []).map((param) => {
-    if (param.type === "gradientStops") return { type: "gradientStops", key: param.k, default: param.def };
+    if (param.type === "gradientStops")
+      return { type: "gradientStops", key: param.k, default: param.def };
     if (param.type === "color")
       return {
         type: "color",
@@ -85,7 +86,9 @@ export function definitionSnapshots(
   each(kernel.effects, ({ item }) => {
     const source = legacyEffect(item).frag;
     // A short shader body can also occur in the wrapper's closing lines.
-    const start = item.rawShader ? 0 : source.length - item.frag.length - "\n}\n".length;
+    const start = item.rawShader
+      ? 0
+      : source.length - item.frag.length - "\n}\n".length;
     return {
       kind: "effect",
       version: 0,

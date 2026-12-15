@@ -20,8 +20,6 @@
 //! formats.sh`, outside the repository); without it each test reports and
 //! passes vacuously, like the rest of this crate's corpus tests.
 
-mod support;
-
 use pm_color::chroma::{Factors, Plane, upsample};
 use pm_color::tonemap::{HdrSignal, bt2020_to_709};
 use pm_color::ycbcr::Matrix;

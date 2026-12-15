@@ -416,7 +416,7 @@ impl Automation {
         }
     }
     /// The script API's live registry for `project` (the app's when none).
-    pub fn script_registry(&self, project: Option<&str>) -> crate::script::Registry {
+    pub fn script_registry(&self, project: Option<&str>) -> Arc<crate::script::Registry> {
         crate::script::registry(&self.state(), project)
     }
     /// The headless binary's own kernel; none when attached to the app's actor.
@@ -463,13 +463,17 @@ impl Automation {
             let non_open = view.snapshot.open_comp().as_ref() != Some(comp);
             view.snapshot = composition_snapshot(&view.snapshot, comp)?;
             if non_open {
-                let layers = view.snapshot.layers(Some(comp));
+                let layers = view
+                    .snapshot
+                    .root()
+                    .map(|root| pm_kernel::model::layer_ids(root, Some(comp)))
+                    .unwrap_or_default();
                 let selection = self
                     .composition_selections
                     .get(&(view.document, comp.clone()))
                     .into_iter()
                     .flatten()
-                    .filter(|id| layers.iter().any(|layer| layer.id == **id))
+                    .filter(|id| layers.contains(*id))
                     .cloned()
                     .collect();
                 view.selection = Selection::from_parts(selection, vec![], None);

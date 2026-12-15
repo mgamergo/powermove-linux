@@ -1,5 +1,4 @@
 //! Visible premultiplied halos, animated controls and preview/export parity.
-mod support;
 use pm_protocol::{color::Precision, common::Size};
 use pm_render::{MapResolver, RenderRequest, Renderer};
 use serde_json::{Value, json};

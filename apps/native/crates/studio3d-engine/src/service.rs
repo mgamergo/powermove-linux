@@ -1,54 +1,10 @@
 //! Worker-owned rendering facade. The core lane supplies evaluated scenes by
 //! stable ID; a compositor consumes per-layer textures from the shared trace.
-use crate::extract::{Extracted, Extractor, SceneInput, SceneRequest, SceneSource};
+use crate::extract::{
+    Extracted, Extractor, SceneInput, SceneRequest, SceneSource, UploadedGeometry, same_bytes,
+};
 use crate::gpu::{PresentTarget, Renderer};
 
-#[derive(Clone)]
-struct GeometryIdentity {
-    shape: [usize; 3],
-    // Strong references make pointer identity safe across immutable snapshots:
-    // neither address reuse nor Arc::make_mut can hide a geometry edit.
-    instances: Vec<crate::extract::MeshInstance>,
-}
-impl GeometryIdentity {
-    fn shape(e: &Extracted) -> [usize; 3] {
-        [
-            e.tlas_capacity,
-            e.prepared.sdata.len(),
-            e.prepared.materials.len(),
-        ]
-    }
-    fn matches(&self, input: &SceneInput, e: &Extracted) -> bool {
-        use std::sync::Arc;
-        self.shape == Self::shape(e)
-            && self.instances.len() == input.instances.len()
-            && self.instances.iter().zip(&input.instances).all(|(a, b)| {
-                Arc::ptr_eq(&a.mesh, &b.mesh)
-                    && match (&a.attributes, &b.attributes) {
-                        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                        (None, None) => true,
-                        _ => false,
-                    }
-                    && a.material == b.material
-                    && a.material_palette == b.material_palette
-            })
-    }
-}
-fn geometry_content(e: &Extracted) -> Vec<u8> {
-    let mut key = Vec::new();
-    for size in GeometryIdentity::shape(e) {
-        key.extend_from_slice(&(size as u64).to_le_bytes());
-    }
-    for data in [
-        bytemuck::cast_slice(&e.prepared.positions),
-        bytemuck::cast_slice(&e.prepared.tris),
-        bytemuck::cast_slice(&e.prepared.nodes[e.tlas_capacity..]),
-    ] {
-        key.extend_from_slice(&(data.len() as u64).to_le_bytes());
-        key.extend_from_slice(data);
-    }
-    key
-}
 pub mod calibration;
 #[cfg(feature = "oidn")]
 thread_local! { static DENOISER: std::cell::RefCell<Option<crate::oidn::Denoiser>> = const { std::cell::RefCell::new(None) }; }
@@ -88,16 +44,14 @@ pub struct RenderedScene {
 struct PreparedScene {
     quality: Option<crate::extract::FinalQuality>,
     denoise: Denoise,
+    #[cfg(all(feature = "metalfx", target_os = "macos"))]
     live_guided: bool,
     orthographic: bool,
     reset: bool,
     width: u32,
     height: u32,
     outputs: Vec<(String, u32, bool)>,
-    key: Vec<u8>,
-    resource_start: usize,
     adaptive: crate::environment::AdaptiveSampling,
-    layers: Vec<String>,
     failures: Vec<pm_render::LayerFailure>,
 }
 
@@ -139,11 +93,9 @@ pub struct StudioService {
     shared_device: Option<(wgpu::Device, wgpu::Queue)>,
     extractor: Extractor,
     fast: Option<Box<dyn FastRenderer>>,
-    previous: Option<(SceneRequest, Vec<u8>)>,
-    previous_tier: Option<Tier>,
-    geometry_key: Vec<u8>,
-    geometry_identity: Option<GeometryIdentity>,
-    resource_start: usize,
+    previous: Option<(SceneRequest, Tier)>,
+    resident: Option<FrameKey>,
+    geometry: Option<UploadedGeometry>,
     geometry_uploads: u64,
     scene_updates: u64,
     texture_uploads: u64,
@@ -182,22 +134,15 @@ impl StudioService {
         } else {
             tier
         };
-        let prepared = self.prepare_scene(source, request.clone(), tier)?;
-        if self
-            .previous
-            .as_ref()
-            .is_none_or(|(r, k)| *r != request || *k != prepared.key)
-            || self.previous_tier != Some(tier)
-        {
-            // Querying another view must not let its GPU state masquerade as
-            // the previous view's progressive accumulation on the next render.
-            self.previous = None;
-            self.previous_tier = None;
-        }
+        self.prepare_scene(source, request, tier)?;
         let Some(hit) = self.renderer.as_mut().unwrap().pick_surface(x, y) else {
             return Ok(None);
         };
-        let layer = prepared
+        let layer = self
+            .resident
+            .as_ref()
+            .unwrap()
+            .view
             .layers
             .get(hit.layer as usize)
             .ok_or("Surface pick returned an unknown layer")?
@@ -339,7 +284,9 @@ impl StudioService {
         let compile_start = std::time::Instant::now();
         let failures = source.layer_failures(&request)?;
         let auxiliary = source.auxiliary_layers(&request)?;
-        let extracted = self.extractor.extract(&input)?;
+        let (mut extracted, geometry_changed) = self
+            .extractor
+            .extract_for_upload(&input, &mut self.geometry)?;
         validate(&input, &extracted)?;
         let compile_ms = compile_start.elapsed().as_secs_f64() * 1000.;
         let upload_start = std::time::Instant::now();
@@ -349,30 +296,16 @@ impl StudioService {
         // stratified samples: half-size single rays leave metallic bevels speckled.
         // Our linear temporal/edge-aware filter preserves its exposure. Use
         // that existing GPU path for these scenes; product sets keep MetalFX.
+        #[cfg(all(feature = "metalfx", target_os = "macos"))]
         let live_guided = input.view.orthographic_span.is_some()
             || extracted
                 .prepared
                 .materials
                 .iter()
                 .any(|m| m.policy[3] == 1. && (m.policy[1] as u32 & 16) != 0);
-        // Camera/instance motion retains immutable geometry. On a new identity,
-        // compare all geometry bytes once, preserving reuse even for a caller
-        // that replaces an Arc with byte-identical data. Dynamic resources are
-        // still compared exactly every frame, independently of revision IDs.
-        let identical_geometry = self
-            .geometry_identity
-            .as_ref()
-            .is_some_and(|identity| identity.matches(&input, &extracted));
-        let geometry_key = (!identical_geometry).then(|| geometry_content(&extracted));
-        let geometry_changed = self.geometry_uploads == 0
-            || geometry_key
-                .as_ref()
-                .is_some_and(|key| *key != self.geometry_key);
         let epoch = self.geometry_uploads + u64::from(geometry_changed);
         let textures_changed = self.texture_uploads == 0 || self.uploaded_maps != input.maps;
         let texture_epoch = self.texture_uploads + u64::from(textures_changed);
-        let (mut key, resource_start) = content(&input, &extracted, epoch, texture_epoch);
-        key.extend_from_slice(format!("{auxiliary:?}").as_bytes());
         let mut outputs: Vec<_> = extracted
             .layers
             .iter()
@@ -380,8 +313,8 @@ impl StudioService {
             .map(|(index, id)| (id.clone(), index as u32, false))
             .collect();
         let mut auxiliary_ids = std::collections::HashSet::new();
-        for layer in auxiliary {
-            if layer.id.is_empty() || !auxiliary_ids.insert(layer.id.clone()) {
+        for layer in &auxiliary {
+            if layer.id.is_empty() || !auxiliary_ids.insert(&layer.id) {
                 return Err("Duplicate or empty Studio output layer".into());
             }
             // An empty procedural layer still owes the compositor a transparent
@@ -390,16 +323,39 @@ impl StudioService {
                 output.2 |= layer.include_void;
                 continue;
             }
-            outputs.push((layer.id, extracted.layers.len() as u32, layer.include_void));
+            outputs.push((
+                layer.id.clone(),
+                extracted.layers.len() as u32,
+                layer.include_void,
+            ));
         }
         if outputs.iter().filter(|(_, _, void)| *void).count() > 1 {
             return Err("Studio backdrop has multiple output owners".into());
         }
-        let reset = self
-            .previous
-            .as_ref()
-            .is_none_or(|(r, k)| r != &request || *k != key)
-            || !matches!(self.previous_tier, Some(Tier::QualityRefine { .. }))
+        let view = FrameView {
+            layers: std::mem::take(&mut extracted.layers),
+            camera: input.scene.camera,
+            backdrop: input.scene.backdrop,
+            environment: input.scene.environment,
+            bounds: extracted.bounds,
+            exposure: input.scene.exposure,
+            shadow_catcher: input.scene.shadow_catcher,
+            meters_per_unit: input.scene.meters_per_unit,
+            view: input.view,
+        };
+        let p = &extracted.prepared;
+        let changed = self.resident.as_ref().is_none_or(|old| {
+            old.geometry_epoch != epoch
+                || old.texture_epoch != texture_epoch
+                || old.auxiliary != auxiliary
+                || !same_bytes(&old.top, &p.nodes[..extracted.tlas_capacity])
+                || !same_bytes(&old.materials, &p.materials)
+                || !same_bytes(&old.sdata, &p.sdata)
+        });
+        let same_view = !changed && self.resident.as_ref().is_some_and(|old| old.view == view);
+        let same_request = same_view && self.previous.as_ref().is_some_and(|(r, _)| r == &request);
+        let reset = !same_request
+            || !matches!(self.previous, Some((_, Tier::QualityRefine { .. })))
             || !matches!(tier, Tier::QualityRefine { .. });
         let (width, height) = match tier {
             Tier::QualityLive if input.view.orthographic_span.is_none() => {
@@ -407,13 +363,13 @@ impl StudioService {
             }
             _ => (request.width, request.height),
         };
-        if self.renderer.is_some() {
-            self.renderer.as_mut().unwrap().resize(width, height)?;
+        if let Some(r) = &mut self.renderer {
+            r.resize(width, height)?;
         } else {
             self.ensure_renderer(width, height)?;
         }
         let r = self.renderer.as_mut().unwrap();
-        let limit = u64::from(r.device().limits().max_storage_buffer_binding_size);
+        let limit = r.device().limits().max_storage_buffer_binding_size;
         for size in [
             extracted.prepared.positions.len() * std::mem::size_of::<[f32; 4]>(),
             extracted.prepared.tris.len() * std::mem::size_of::<crate::scene::GpuTri>(),
@@ -425,31 +381,15 @@ impl StudioService {
                 return Err("Studio scene exceeds the device storage-buffer limit".into());
             }
         }
-        let changed = self
-            .previous
-            .as_ref()
-            .is_none_or(|(_, old)| old.get(self.resource_start..) != Some(&key[resource_start..]));
-        if changed || geometry_changed {
-            let instancing = extracted.prepared.instancing.as_ref().unwrap();
-            r.set_instanced_scene(
-                &input.scene,
-                &extracted.prepared,
-                &instancing.geometries,
-                &instancing.placements,
-                instancing.top_nodes,
-                geometry_changed,
-            );
+        if changed {
+            let previous = self
+                .resident
+                .as_ref()
+                .filter(|_| !geometry_changed)
+                .map(|old| old.sdata.as_slice());
+            r.sync_scene(&input.scene, &extracted.prepared, previous);
             self.geometry_uploads += u64::from(geometry_changed);
             self.scene_updates += 1;
-            if let Some(key) = geometry_key {
-                self.geometry_key = key;
-            }
-        }
-        if !identical_geometry {
-            self.geometry_identity = Some(GeometryIdentity {
-                shape: GeometryIdentity::shape(&extracted),
-                instances: input.instances.clone(),
-            });
         }
         let texture_start = std::time::Instant::now();
         if textures_changed {
@@ -535,19 +475,36 @@ impl StudioService {
                 r.set_clip_planes(Some(near), Some(far));
             }
         }
+        let top = extracted.prepared.nodes[..extracted.tlas_capacity].to_vec();
+        self.geometry = Some(UploadedGeometry::take(
+            input.instances,
+            &mut extracted.prepared,
+        ));
+        // Uploads take effect immediately, even if a subsequent render is
+        // cancelled. Only completed renders can resume progressive sampling.
+        if !same_request || self.previous.as_ref().is_none_or(|(_, t)| *t != tier) {
+            self.previous = None;
+        }
+        self.resident = Some(FrameKey {
+            view,
+            auxiliary,
+            geometry_epoch: epoch,
+            texture_epoch,
+            top,
+            materials: extracted.prepared.materials,
+            sdata: extracted.prepared.sdata,
+        });
         Ok(PreparedScene {
             quality,
             denoise,
+            #[cfg(all(feature = "metalfx", target_os = "macos"))]
             live_guided,
             reset,
             width,
             height,
             outputs,
-            key,
-            resource_start,
             orthographic: input.view.orthographic_span.is_some(),
             adaptive: input.scene.world.adaptive,
-            layers: extracted.layers,
             failures,
         })
     }
@@ -591,18 +548,18 @@ impl StudioService {
         let PreparedScene {
             quality,
             denoise,
+            #[cfg(all(feature = "metalfx", target_os = "macos"))]
             live_guided,
             orthographic,
             reset,
             width,
             height,
             outputs,
-            key,
-            resource_start,
             adaptive,
             failures,
             ..
         } = self.prepare_scene(source, request.clone(), tier)?;
+        self.previous = None;
         #[cfg(not(feature = "oidn"))]
         let _ = (width, height);
         let r = self.renderer.as_mut().unwrap();
@@ -700,12 +657,17 @@ impl StudioService {
         if !metalfx {
             r.prepare_frame(passes, None)?;
         }
-        let mut layers = Vec::new();
-        for (index, (layer, mask, include_void)) in outputs.iter().enumerate() {
+        let mut layers = Vec::with_capacity(outputs.len());
+        for (layer, mask, include_void) in &outputs {
             #[cfg(all(feature = "metalfx", target_os = "macos"))]
             if metalfx {
                 r.set_output_mask(Some(*mask), *include_void);
-                match r.finish_metalfx_texture(request.width, request.height, index > 0, flip_y) {
+                match r.finish_metalfx_texture(
+                    request.width,
+                    request.height,
+                    !layers.is_empty(),
+                    flip_y,
+                ) {
                     Ok((source, _)) => {
                         let texture = r.device().create_texture(&wgpu::TextureDescriptor {
                             label: Some("Studio native MetalFX layer"),
@@ -787,9 +749,7 @@ impl StudioService {
         }
         timings.pipeline = r.timings;
         timings.total_ms = frame_start.elapsed().as_secs_f64() * 1000.;
-        self.resource_start = resource_start;
-        self.previous = Some((request.clone(), key));
-        self.previous_tier = Some(tier);
+        self.previous = Some((request.clone(), tier));
         Ok(RenderedScene {
             request,
             layers,
@@ -827,44 +787,29 @@ impl StudioService {
     }
 }
 
-fn content(
-    input: &SceneInput,
-    e: &Extracted,
+#[derive(PartialEq)]
+struct FrameView {
+    layers: Vec<String>,
+    camera: crate::scene::Camera,
+    backdrop: crate::math::Vec3,
+    environment: (crate::math::Vec3, crate::math::Vec3),
+    bounds: (crate::math::Vec3, crate::math::Vec3),
+    exposure: f32,
+    shadow_catcher: bool,
+    meters_per_unit: f32,
+    view: crate::extract::View,
+}
+
+// Own the exact dynamic buffers after submission. Geometry and texture epochs
+// advance only on a verified content change and never stand in for a partial hash.
+struct FrameKey {
+    view: FrameView,
+    auxiliary: Vec<crate::extract::AuxiliaryLayer>,
     geometry_epoch: u64,
     texture_epoch: u64,
-) -> (Vec<u8>, usize) {
-    let p = &e.prepared;
-    let mut key = format!(
-        "{:?}{:?}{:?}{:?}{:?}{}{}:{}",
-        e.layers,
-        input.scene.camera,
-        input.scene.backdrop,
-        input.scene.environment,
-        e.bounds,
-        input.scene.exposure,
-        input.scene.shadow_catcher,
-        input.scene.meters_per_unit
-    )
-    .into_bytes();
-    key.extend_from_slice(format!("{:?}", input.view).as_bytes());
-    let resource_start = key.len();
-    // The epoch is backed by immutable identity plus an exact-byte fallback,
-    // never a partial hash. Keep only the changing TLAS here, not another copy
-    // of every vertex, triangle and BLAS node in the scene.
-    key.extend_from_slice(&geometry_epoch.to_le_bytes());
-    // Exact equality of the shared pixels advances this epoch above. A
-    // second copy of every map in each frame's identity costs both memory
-    // and a large byte copy on the interactive worker at Play.
-    key.extend_from_slice(&texture_epoch.to_le_bytes());
-    for data in [
-        bytemuck::cast_slice(&p.nodes[..e.tlas_capacity]),
-        bytemuck::cast_slice(&p.materials),
-        bytemuck::cast_slice(&p.sdata),
-    ] {
-        key.extend_from_slice(&(data.len() as u64).to_le_bytes());
-        key.extend_from_slice(data);
-    }
-    (key, resource_start)
+    top: Vec<crate::bvh::WideNode>,
+    materials: Vec<crate::scene::GpuMaterial>,
+    sdata: Vec<[f32; 4]>,
 }
 
 fn validate(input: &SceneInput, e: &Extracted) -> Result<(), String> {

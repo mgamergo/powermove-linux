@@ -787,20 +787,18 @@ impl UiComponentSpec {
     /// Returns the effective accessibility label for this node (`accessibility_label`
     /// -> `label` -> `tooltip` -> `id`).
     pub fn effective_accessibility_label(&self) -> String {
-        for candidate in [
+        [
             self.accessibility_label.as_deref(),
             self.label.as_deref(),
             self.tooltip.as_deref(),
             Some(self.id.as_str()),
-        ] {
-            if let Some(s) = candidate {
-                let trimmed = s.trim();
-                if !trimmed.is_empty() {
-                    return trimmed.to_owned();
-                }
-            }
-        }
-        String::new()
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .unwrap_or_default()
+        .to_owned()
     }
 
     /// Validates this component tree recursively (depth <= 8, total nodes <= 128,

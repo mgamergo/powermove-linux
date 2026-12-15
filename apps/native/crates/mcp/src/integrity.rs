@@ -17,16 +17,20 @@
 //! apart (0.2 µs, from times summed in seconds) let a frame fall between
 //! them, a black frame in the export. A join the edit leaves under a frame
 //! apart but not touching is broken too.
+use pm_model::{Node, NodeKind, canonical::realized_comp_field};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 /// A clip on the programme: a video or audio layer with media, outside any
 /// group, in composition seconds.
-#[derive(Debug, Clone)]
-struct Clip {
-    id: String,
-    kind: String,
-    asset: String,
+#[derive(Debug, PartialEq)]
+struct Clip<'a> {
+    id: Cow<'a, str>,
+    kind: Cow<'a, str>,
+    asset: Cow<'a, str>,
     from: f64,
     end: f64,
     audible: bool,
@@ -36,103 +40,274 @@ struct Clip {
     overlap_out: f64,
 }
 
-fn scalar(v: &Value) -> Option<f64> {
-    v.as_f64().or_else(|| v["v"].as_f64())
+// The public JSON checker and the live snapshot checker use the same field
+// rules. A document string with a lone surrogate reads as U+FFFD in the API.
+trait Field<'a>: Copy {
+    fn field(self, key: &str) -> Self;
+    fn text(self) -> Option<Cow<'a, str>>;
+    fn flag(self) -> Option<bool>;
+    fn number(self) -> Option<f64>;
+    fn scalar(self) -> Option<f64> {
+        self.number().or_else(|| self.field("v").number())
+    }
 }
 
-fn clips(doc: &Value) -> Vec<Clip> {
-    doc["layers"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|l| {
-            let kind = l["type"].as_str()?;
-            if !matches!(kind, "video" | "audio") || l["group"].is_string() {
-                return None;
-            }
-            // A backdrop (a muted copy of a clip playing under it, as the
-            // blurred fill behind a fitted shot: w263) is the clip's, not a
-            // clip of the programme: it follows its clip after the edit.
-            if l["d"]["backdrop"].is_string() {
-                return None;
-            }
-            let asset = l["d"]["asset"].as_str().filter(|a| !a.is_empty())?;
-            let from = l["from"].as_f64()?;
-            let end = from + l["dur"].as_f64()?;
-            let muted = l["d"]["mute"] == true || l["mute"] == true || l["audio"] == false || l["d"]["audioMuted"] == true || l["d"]["muted"] == true;
-            let audible = !muted && (kind == "audio" || l["d"]["embeddedAudio"] == true);
-            let edge = |transition: &str, keys: [&str; 2]| -> f64 {
-                let t = scalar(&l[transition]["dur"]).unwrap_or(0.);
-                keys.iter().filter_map(|k| scalar(&l["d"][*k])).fold(t, f64::max)
-            };
-            Some(Clip {
-                id: l["id"].as_str()?.to_owned(),
-                kind: kind.to_owned(),
-                asset: asset.to_owned(),
-                from,
-                end,
-                audible,
-                overlap_in: edge("transitionIn", ["overlapIn", "audioOverlapIn"]),
-                overlap_out: edge("transitionOut", ["overlapOut", "audioOverlapOut"]),
-            })
-        })
-        .collect()
+impl<'a> Field<'a> for &'a Value {
+    fn field(self, key: &str) -> Self {
+        &self[key]
+    }
+    fn text(self) -> Option<Cow<'a, str>> {
+        self.as_str().map(Cow::Borrowed)
+    }
+    fn flag(self) -> Option<bool> {
+        self.as_bool()
+    }
+    fn number(self) -> Option<f64> {
+        self.as_f64()
+    }
 }
 
-/// What an edit broke, one line each; empty when it kept the timeline
-/// whole. `placed` are the layers the edit set out to place (their joins
-/// and overlaps are the edit's purpose); `fps` sets the tolerance (under
-/// half a frame is the same time).
-/// Times this close (seconds) are one time: float noise in sums of frames.
+impl<'a> Field<'a> for Option<&'a Node> {
+    fn field(self, key: &str) -> Self {
+        self?.get(key)
+    }
+    fn text(self) -> Option<Cow<'a, str>> {
+        let s = self?.as_js_string()?;
+        Some(
+            s.as_str()
+                .map_or_else(|| Cow::Owned(s.to_string_lossy()), Cow::Borrowed),
+        )
+    }
+    fn flag(self) -> Option<bool> {
+        self?.as_bool()
+    }
+    fn number(self) -> Option<f64> {
+        self?.as_f64().filter(|n| n.is_finite())
+    }
+}
+
+fn read_clip<'a>(layer: impl Field<'a>) -> Option<Clip<'a>> {
+    let kind = layer.field("type").text()?;
+    if !matches!(&*kind, "video" | "audio") || layer.field("group").text().is_some() {
+        return None;
+    }
+    // A muted backdrop follows its owner. It is not a programme clip.
+    let data = layer.field("d");
+    if data.field("backdrop").text().is_some() {
+        return None;
+    }
+    let asset = data.field("asset").text().filter(|a| !a.is_empty())?;
+    let from = layer.field("from").number()?;
+    let end = from + layer.field("dur").number()?;
+    let muted = ["mute", "audioMuted", "muted"]
+        .iter()
+        .any(|field| data.field(field).flag() == Some(true))
+        || layer.field("mute").flag() == Some(true)
+        || layer.field("audio").flag() == Some(false);
+    let audible = !muted && (kind == "audio" || data.field("embeddedAudio").flag() == Some(true));
+    let edge = |transition: &str, keys: [&str; 2]| {
+        let duration = layer.field(transition).field("dur").scalar().unwrap_or(0.);
+        keys.iter()
+            .filter_map(|k| data.field(k).scalar())
+            .fold(duration, f64::max)
+    };
+    Some(Clip {
+        id: layer.field("id").text()?,
+        kind,
+        asset,
+        from,
+        end,
+        audible,
+        overlap_in: edge("transitionIn", ["overlapIn", "audioOverlapIn"]),
+        overlap_out: edge("transitionOut", ["overlapOut", "audioOverlapOut"]),
+    })
+}
+
+pub(crate) fn layers(snapshot: &pm_kernel::Snapshot) -> crate::Result<&[Node]> {
+    let root = snapshot
+        .root()
+        .ok_or_else(|| crate::Error::invalid("Missing document"))?;
+    if !matches!(root.kind(), NodeKind::Object(_)) {
+        return Err(crate::Error::invalid("Invalid project"));
+    }
+    Ok(realized_comp_field(root, "layers")
+        .and_then(Node::as_array)
+        .unwrap_or_default())
+}
+
+pub(crate) fn layer_ids(layers: &[Node]) -> impl Iterator<Item = Cow<'_, str>> {
+    layers.iter().filter_map(|l| l.get("id").text())
+}
+
+/// Only programme clips can break a join or double audio. Read them from
+/// the two immutable snapshots and keep the full document for rollback.
+pub(crate) fn check_edit(
+    tool: &str,
+    args: &Value,
+    before: &pm_kernel::Snapshot,
+    after: &pm_kernel::Snapshot,
+) -> crate::Result<Vec<String>> {
+    let old = layers(before)?;
+    let new = layers(after)?;
+    fn clips(layers: &[Node]) -> Vec<Clip<'_>> {
+        layers.iter().filter_map(|l| read_clip(Some(l))).collect()
+    }
+    let was = clips(old);
+    let now = clips(new);
+    if was.is_empty() && now.is_empty() {
+        return Ok(Vec::new());
+    }
+    let fps =
+        |snapshot: &pm_kernel::Snapshot| realized_comp_field(snapshot.root()?, "fps").number();
+    let placed = placed_ids(tool, args, layer_ids(old), layer_ids(new));
+    Ok(broken_clips(
+        &was,
+        &now,
+        &placed,
+        fps(after).or_else(|| fps(before)).unwrap_or(30.),
+    ))
+}
+
+fn json_layers(doc: &Value) -> impl Iterator<Item = &Value> {
+    doc["layers"].as_array().into_iter().flatten()
+}
+
+/// Float noise in sums of frames.
 const SAME_TIME: f64 = 1e-9;
 
+/// Broken joins or newly doubled recordings, in layer order. Intentional
+/// placements are exempt. A join's tolerance is half a frame.
 pub fn broken(before: &Value, after: &Value, placed: &HashSet<String>, fps: f64) -> Vec<String> {
+    let was: Vec<_> = json_layers(before).filter_map(read_clip).collect();
+    let now: Vec<_> = json_layers(after).filter_map(read_clip).collect();
+    broken_clips(&was, &now, placed, fps)
+}
+
+/// Clips sorted by their left edge, with the furthest right edge through
+/// each position. Even long clips that start well before an edit must count
+/// as covering it. Keep the original ordinals for diagnostics and id ties.
+struct ClipIndex<'a> {
+    clips: &'a [Clip<'a>],
+    by_id: HashMap<&'a str, usize>,
+    order: Vec<usize>,
+    furthest: Vec<f64>,
+}
+
+impl<'a> ClipIndex<'a> {
+    fn new(clips: &'a [Clip<'a>]) -> Self {
+        let mut by_id = HashMap::with_capacity(clips.len());
+        for (i, clip) in clips.iter().enumerate() {
+            by_id.entry(clip.id.as_ref()).or_insert(i);
+        }
+        let mut order: Vec<_> = (0..clips.len()).collect();
+        let left = |c: &Clip| c.from.min(c.end);
+        order.sort_unstable_by(|&i, &j| left(&clips[i]).total_cmp(&left(&clips[j])));
+        let mut end = f64::NEG_INFINITY;
+        let furthest = order
+            .iter()
+            .map(|&i| {
+                end = end.max(clips[i].from).max(clips[i].end);
+                end
+            })
+            .collect();
+        Self {
+            clips,
+            by_id,
+            order,
+            furthest,
+        }
+    }
+
+    fn get(&self, id: &str) -> Option<&'a Clip<'a>> {
+        self.by_id.get(id).map(|&i| &self.clips[i])
+    }
+
+    fn near(&self, from: f64, end: f64, tol: f64) -> &[usize] {
+        // The join checks use both a - b <= tol and a - tol <= b. Include
+        // the boundary for either rounding, then check the exact predicate.
+        let lo = self
+            .furthest
+            .partition_point(|&t| t < from - tol && from - t > tol);
+        let hi = self.order.partition_point(|&i| {
+            let c = &self.clips[i];
+            let t = c.from.min(c.end);
+            t - tol <= end || t - end <= tol
+        });
+        &self.order[lo.min(hi)..hi]
+    }
+
+    // Restore layer order for all public diagnostics.
+    fn ordered<'b>(
+        &self,
+        from: f64,
+        end: f64,
+        tol: f64,
+        scratch: &'b mut Vec<usize>,
+    ) -> &'b [usize] {
+        scratch.clear();
+        scratch.extend_from_slice(self.near(from, end, tol));
+        scratch.sort_unstable();
+        scratch
+    }
+
+    fn at(&self, t: f64, tol: f64) -> impl Iterator<Item = &'a Clip<'a>> + '_ {
+        self.near(t, t, tol).iter().map(|&i| &self.clips[i])
+    }
+}
+
+fn broken_clips(was: &[Clip], now: &[Clip], placed: &HashSet<String>, fps: f64) -> Vec<String> {
     let tol = 0.5 / fps.max(1.) + 1e-4;
-    let was = clips(before);
-    let now = clips(after);
-    let find = |list: &[Clip], id: &str| list.iter().position(|c| c.id == id);
+    let old = ClipIndex::new(was);
+    let new = ClipIndex::new(now);
+    let mut candidates = Vec::new();
     let r = |t: f64| (t * 1000.).round() / 1000.;
     let mut out = vec![];
     // A clip's start is met when another clip of its kind ends there (or
     // plays across it), or nothing of its kind comes before it.
-    let start_met = |list: &[Clip], c: &Clip| {
-        list.iter().any(|o| {
+    let start_met = |c: &Clip| {
+        new.at(c.from, tol).any(|o| {
             o.id != c.id
                 && o.kind == c.kind
-                && ((o.end - c.from).abs() <= tol || (o.from < c.from - tol && o.end > c.from + tol))
-        }) || !list.iter().any(|o| o.id != c.id && o.kind == c.kind && o.from < c.from - tol)
+                && ((o.end - c.from).abs() <= tol
+                    || (o.from < c.from - tol && o.end > c.from + tol))
+        }) || !now
+            .iter()
+            .any(|o| o.id != c.id && o.kind == c.kind && o.from < c.from - tol)
     };
-    let end_met = |list: &[Clip], c: &Clip| {
-        list.iter().any(|o| {
+    let end_met = |c: &Clip| {
+        new.at(c.end, tol).any(|o| {
             o.id != c.id
                 && o.kind == c.kind
                 && ((o.from - c.end).abs() <= tol || (o.from < c.end - tol && o.end > c.end + tol))
-        }) || !list.iter().any(|o| o.id != c.id && o.kind == c.kind && o.end > c.end + tol)
+        }) || !now
+            .iter()
+            .any(|o| o.id != c.id && o.kind == c.kind && o.end > c.end + tol)
     };
     // Joins: two clips of one kind where one runs on into the next before
     // the edit, meeting or overlapping it (a frame's overlap left by an
     // earlier edit is still a join).
     let mut reported = HashSet::new();
-    for a in &was {
-        for b in &was {
+    for a in was {
+        for &i in old.ordered(a.end, a.end, tol, &mut candidates) {
+            let b = &was[i];
             let joined = a.from < b.from - tol && a.end >= b.from - tol && a.end < b.end - tol;
             if a.id == b.id || a.kind != b.kind || !joined {
                 continue;
             }
-            if placed.contains(&a.id) || placed.contains(&b.id) {
+            if placed.contains(a.id.as_ref()) || placed.contains(b.id.as_ref()) {
                 continue;
             }
             // The join's sides now: a side the edit took away whole leaves
             // its neighbour to meet whatever closes up onto it.
-            let (na, nb) = (find(&now, &a.id), find(&now, &b.id));
-            if na.is_none() && nb.is_none() {
-                continue;
-            }
-            let gap_after_a = na.is_some_and(|i| !end_met(&now, &now[i]));
-            let gap_before_b = nb.is_some_and(|i| !start_met(&now, &now[i]));
-            if (gap_after_a || gap_before_b) && reported.insert((a.id.clone(), b.id.clone())) {
-                let at = na.map(|i| now[i].end).or(nb.map(|i| now[i].from)).unwrap_or(a.end);
-                let next = nb.map(|i| now[i].from);
+            let (na, nb) = (new.get(&a.id), new.get(&b.id));
+            if (na.is_some_and(|c| !end_met(c)) || nb.is_some_and(|c| !start_met(c)))
+                && reported.insert((&a.id, &b.id))
+            {
+                let at = na
+                    .map(|c| c.end)
+                    .or_else(|| nb.map(|c| c.from))
+                    .unwrap_or(a.end);
+                let next = nb.map(|c| c.from);
                 out.push(match (na, next) {
                     (Some(_), Some(n)) if n > at + tol => format!(
                         "a {} s gap opened between {} and {} at {} s (they met at {} s before the edit)",
@@ -156,22 +331,32 @@ pub fn broken(before: &Value, after: &Value, placed: &HashSet<String>, fps: f64)
     // Sub-frame gaps: two clips of one kind that end and start within half a
     // frame of each other but don't touch, with nothing of their kind
     // playing between, unless the composition had that gap already.
-    let gap_between = |list: &[Clip], a: &Clip, b: &Clip| -> Option<f64> {
+    let gap_between = |list: &ClipIndex, a: &Clip, b: &Clip| -> Option<f64> {
         let gap = b.from - a.end;
-        let covered = list.iter().any(|o| o.id != a.id && o.id != b.id && o.kind == a.kind && o.from <= a.end && o.end >= b.from);
-        (a.kind == b.kind && gap > SAME_TIME && gap <= tol && !covered).then_some(gap)
+        if a.kind != b.kind || !(gap > SAME_TIME && gap <= tol) {
+            return None;
+        }
+        let covered = list.at(a.end, 0.).any(|o| {
+            o.id != a.id && o.id != b.id && o.kind == a.kind && o.from <= a.end && o.end >= b.from
+        });
+        (!covered).then_some(gap)
     };
-    for a in &now {
-        for b in &now {
-            if a.id == b.id || placed.contains(&a.id) || placed.contains(&b.id) {
+    for a in now {
+        for &i in new.ordered(a.end, a.end, tol, &mut candidates) {
+            let b = &now[i];
+            if a.id == b.id || placed.contains(a.id.as_ref()) || placed.contains(b.id.as_ref()) {
                 continue;
             }
-            let Some(gap) = gap_between(&now, a, b) else { continue };
-            let had = match (find(&was, &a.id), find(&was, &b.id)) {
-                (Some(i), Some(j)) => gap_between(&was, &was[i], &was[j]).is_some_and(|g| (g - gap).abs() <= SAME_TIME),
+            let Some(gap) = gap_between(&new, a, b) else {
+                continue;
+            };
+            let had = match (old.get(&a.id), old.get(&b.id)) {
+                (Some(i), Some(j)) => {
+                    gap_between(&old, i, j).is_some_and(|g| (g - gap).abs() <= SAME_TIME)
+                }
                 _ => false,
             };
-            if !had && reported.insert((a.id.clone(), b.id.clone())) {
+            if !had && reported.insert((&a.id, &b.id)) {
                 out.push(format!(
                     "{} ends {} µs before {} starts at {} s: a frame can fall between them (clips that meet start where the other ends, on the frame)",
                     a.id,
@@ -189,9 +374,21 @@ pub fn broken(before: &Value, after: &Value, placed: &HashSet<String>, fps: f64)
     // it) before the edit: an overlap a ripple carries over to the clip that
     // closes up is the composition's own, not the edit's.
     let ran_on = |id: &str, out: bool| -> f64 {
-        let Some(c) = find(&was, id).map(|i| &was[i]) else { return 0. };
-        was.iter()
-            .filter(|o| o.id != c.id && o.kind == c.kind && if out { o.from > c.from } else { o.from < c.from })
+        let Some(c) = old.get(id) else {
+            return 0.;
+        };
+        old.near(c.from, c.end, 0.)
+            .iter()
+            .map(|&i| &was[i])
+            .filter(|o| {
+                o.id != c.id
+                    && o.kind == c.kind
+                    && if out {
+                        o.from > c.from
+                    } else {
+                        o.from < c.from
+                    }
+            })
             .map(|o| overlap(c, o))
             .fold(0., f64::max)
     };
@@ -205,8 +402,15 @@ pub fn broken(before: &Value, after: &Value, placed: &HashSet<String>, fps: f64)
             + tol
     };
     for (i, x) in now.iter().enumerate() {
-        for y in &now[i + 1..] {
-            if x.asset != y.asset || placed.contains(&x.id) || placed.contains(&y.id) {
+        for &j in new.ordered(x.from, x.end, 0., &mut candidates) {
+            if j <= i {
+                continue;
+            }
+            let y = &now[j];
+            if x.asset != y.asset
+                || placed.contains(x.id.as_ref())
+                || placed.contains(y.id.as_ref())
+            {
                 continue;
             }
             let same_kind = x.kind == y.kind;
@@ -215,14 +419,14 @@ pub fn broken(before: &Value, after: &Value, placed: &HashSet<String>, fps: f64)
                 continue;
             }
             let o = overlap(x, y);
-            if o <= allowed(x, y) {
+            if o <= tol {
                 continue;
             }
-            let before = match (find(&was, &x.id), find(&was, &y.id)) {
-                (Some(a), Some(b)) => overlap(&was[a], &was[b]),
+            let before = match (old.get(&x.id), old.get(&y.id)) {
+                (Some(a), Some(b)) => overlap(a, b),
                 _ => 0.,
             };
-            if o <= before + tol {
+            if o <= before + tol || o <= allowed(x, y) {
                 continue;
             }
             let at = x.from.max(y.from);
@@ -253,52 +457,44 @@ pub fn broken(before: &Value, after: &Value, placed: &HashSet<String>, fps: f64)
 /// insert or audio split (with any layer it adds). A cut, restore, split or
 /// slip places nothing: it must close up, pieces it makes included.
 pub fn placed(tool: &str, args: &Value, before: &Value, after: &Value) -> HashSet<String> {
-    let ids: HashSet<String> = before["layers"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|l| l["id"].as_str().map(str::to_owned))
-        .collect();
-    let mut out = HashSet::new();
-    let named = |v: &Value, out: &mut HashSet<String>| {
-        fn walk(v: &Value, ids: &HashSet<String>, out: &mut HashSet<String>) {
-            match v {
-                Value::String(s) if ids.contains(s) => {
-                    out.insert(s.clone());
-                }
-                Value::Array(a) => a.iter().for_each(|x| walk(x, ids, out)),
-                Value::Object(o) => o.values().for_each(|x| walk(x, ids, out)),
-                _ => {}
-            }
-        }
-        walk(v, &ids, out);
-    };
-    let places = match tool {
-        "apply_commands" | "edit_layer_strips" => {
-            named(args, &mut out);
-            true
-        }
-        "edit_video" => {
-            let op = args["operation"].as_str().unwrap_or("");
-            let places = matches!(op, "move" | "trim" | "speed" | "remove" | "separate_audio" | "insert");
-            if places {
-                named(&args["layerId"], &mut out);
-            }
-            places
-        }
-        _ => false,
-    };
-    if places {
-        out.extend(
-            after["layers"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|l| l["id"].as_str())
-                .filter(|id| !ids.contains(*id))
-                .map(str::to_owned),
-        );
+    fn ids(doc: &Value) -> impl Iterator<Item = Cow<'_, str>> {
+        json_layers(doc).filter_map(|l| l["id"].text())
     }
+    placed_ids(tool, args, ids(before), ids(after))
+}
+
+fn placed_ids<'a>(
+    tool: &str,
+    args: &Value,
+    before: impl Iterator<Item = Cow<'a, str>>,
+    after: impl Iterator<Item = Cow<'a, str>>,
+) -> HashSet<String> {
+    let named = match tool {
+        "apply_commands" | "edit_layer_strips" => args,
+        "edit_video"
+            if matches!(
+                args["operation"].as_str(),
+                Some("move" | "trim" | "speed" | "remove" | "separate_audio" | "insert")
+            ) =>
+        {
+            &args["layerId"]
+        }
+        _ => return HashSet::new(),
+    };
+    fn walk(v: &Value, ids: &HashSet<Cow<'_, str>>, out: &mut HashSet<String>) {
+        match v {
+            Value::String(s) if ids.contains(s.as_str()) => {
+                out.insert(s.clone());
+            }
+            Value::Array(a) => a.iter().for_each(|x| walk(x, ids, out)),
+            Value::Object(o) => o.values().for_each(|x| walk(x, ids, out)),
+            _ => {}
+        }
+    }
+    let ids = before.collect();
+    let mut out = HashSet::new();
+    walk(named, &ids, &mut out);
+    out.extend(after.filter(|id| !ids.contains(id)).map(Cow::into_owned));
     out
 }
 
@@ -312,6 +508,72 @@ mod tests {
     }
 
     #[test]
+    fn live_checks_follow_the_targeted_composition_and_match_json() {
+        let snapshot = |start: f64| {
+            let mut audio = clip("voice", start, 2.);
+            audio["type"] = json!("audio");
+            let value = json!({
+                "compId":"open", "layers":[], "fps": 12,
+                "comps":{
+                    "open":{"layers":[]},
+                    "target":{"fps":60, "layers":[
+                        clip("a",0.,2.), clip("b",start,2.), audio,
+                        {"id":"opaque","type":"text","d":{"asset":"unused"}}
+                    ]}
+                }
+            });
+            pm_kernel::Snapshot {
+                doc_id: 7,
+                revision: 0,
+                document: std::sync::Arc::new(pm_model::Document::new(
+                    Some(crate::model(&value)),
+                    0,
+                )),
+                extension_bundle: Default::default(),
+            }
+        };
+        let project =
+            |s: &pm_kernel::Snapshot| crate::automation::composition_snapshot(s, "target").unwrap();
+        let before = snapshot(2.);
+        let after = snapshot(1.98);
+        assert!(
+            check_edit("edit_video", &json!({}), &before, &after)
+                .unwrap()
+                .is_empty()
+        );
+        let (a, b) = (project(&before), project(&after));
+        let from = crate::automation::document_json(&a).unwrap();
+        let to = crate::automation::document_json(&b).unwrap();
+        for (tool, args) in [
+            ("edit_video", json!({"operation":"cut","layerId":"a"})),
+            ("edit_video", json!({"operation":"move","layerId":"a"})),
+            ("apply_commands", json!({"commands":[{"target":"a"}]})),
+        ] {
+            let expected = broken(&from, &to, &placed(tool, &args, &from, &to), 60.);
+            assert_eq!(check_edit(tool, &args, &a, &b).unwrap(), expected);
+            assert_eq!(expected.is_empty(), args["operation"] != "cut");
+        }
+    }
+
+    #[test]
+    fn long_clips_cover_gaps_even_when_layers_are_out_of_time_order() {
+        let a = clip("a", 3., 1.);
+        let mut b = clip("b", 4., 1.);
+        let mut cover = clip("cover", 0., 10.);
+        cover["d"]["asset"] = json!("bg");
+        let before = json!({"layers":[b,cover,a]});
+        b["from"] = json!(4.000002);
+        let after = json!({"layers":[b,cover,a]});
+        assert!(broken(&before, &after, &HashSet::new(), 30.).is_empty());
+        let uncovered = json!({"layers":[b,a]});
+        assert!(
+            broken(&before, &uncovered, &HashSet::new(), 30.)
+                .iter()
+                .any(|s| s.contains("µs"))
+        );
+    }
+
+    #[test]
     fn a_ripple_that_leaves_a_clip_behind_is_a_gap_and_doubled_sound() {
         // The iskander cut: Lb should have closed up onto La.
         // Before Lgb01289's tail cut: it ran a frame into the clip after it.
@@ -321,13 +583,18 @@ mod tests {
         let bad = json!({"layers": [clip("La", 7.16, 4.4), clip("Lb", 12.88, 3.84), clip("Lc", 15.36, 5.)]});
         let found = broken(&before, &bad, &HashSet::new(), 25.);
         assert!(found.iter().any(|f| f.contains("gap")), "{found:?}");
-        assert!(found.iter().any(|f| f.contains("doubled audio")), "{found:?}");
+        assert!(
+            found.iter().any(|f| f.contains("doubled audio")),
+            "{found:?}"
+        );
     }
 
     #[test]
     fn a_placed_clip_may_open_a_gap_and_old_gaps_stay() {
-        let before = json!({"layers": [clip("La", 0., 2.), clip("Lb", 2., 2.), clip("Lc", 5., 2.)]});
-        let moved = json!({"layers": [clip("La", 0., 2.), clip("Lb", 2.5, 2.), clip("Lc", 5., 2.)]});
+        let before =
+            json!({"layers": [clip("La", 0., 2.), clip("Lb", 2., 2.), clip("Lc", 5., 2.)]});
+        let moved =
+            json!({"layers": [clip("La", 0., 2.), clip("Lb", 2.5, 2.), clip("Lc", 5., 2.)]});
         let placed: HashSet<String> = ["Lb".to_owned()].into();
         assert!(broken(&before, &moved, &placed, 30.).is_empty());
         assert!(!broken(&before, &moved, &HashSet::new(), 30.).is_empty());
@@ -339,7 +606,10 @@ mod tests {
         let before = json!({"layers": [clip("La", 0., 26.62662662662663), clip("Lb", 26.62662662662663, 2.)]});
         let drift = json!({"layers": [clip("La", 0., 26.62662662662663), clip("Lb", 26.62662682749416, 2.)]});
         let found = broken(&before, &drift, &HashSet::new(), 29.97);
-        assert!(found.iter().any(|f| f.contains("µs before Lb")), "{found:?}");
+        assert!(
+            found.iter().any(|f| f.contains("µs before Lb")),
+            "{found:?}"
+        );
         assert!(broken(&drift, &drift, &HashSet::new(), 29.97).is_empty());
         // Frames summed in seconds meet within float noise: not a gap.
         let exact = json!({"layers": [clip("La", 0., 1001. / 30000. * 798.), clip("Lb", 798. * 1001. / 30000. + 1e-13, 2.)]});
@@ -360,7 +630,8 @@ mod tests {
 
     #[test]
     fn a_middle_cut_and_a_whole_clip_cut_keep_every_join() {
-        let before = json!({"layers": [clip("La", 0., 4.), clip("Lb", 4., 2.), clip("Lc", 6., 2.)]});
+        let before =
+            json!({"layers": [clip("La", 0., 4.), clip("Lb", 4., 2.), clip("Lc", 6., 2.)]});
         // La cut 1–2 into La and a new piece; Lb taken whole.
         let after = json!({"layers": [clip("La", 0., 1.), clip("Lp", 1., 2.), clip("Lc", 3., 2.)]});
         assert!(broken(&before, &after, &HashSet::new(), 30.).is_empty());

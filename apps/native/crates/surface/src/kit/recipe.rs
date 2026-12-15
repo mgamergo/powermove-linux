@@ -109,7 +109,10 @@ impl Component {
         // no other control kind) is a text field, or a number field with
         // `control: "number"`: drawn and typed into as the kit's own, its
         // `onInput` and `onChange` sent the text.
-        let control = node.props.get("control").and_then(serde_json::Value::as_str);
+        let control = node
+            .props
+            .get("control")
+            .and_then(serde_json::Value::as_str);
         let plain = !node.props.contains_key("binding")
             && !node.props.contains_key("checked")
             && matches!(control, None | Some("text" | "number"));

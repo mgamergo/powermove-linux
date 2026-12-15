@@ -176,25 +176,17 @@ This let the unchanged shared lock run `cd apps/native && cargo test --locked
 needed the existing `v1.3.0` tag fetched for the kernel's library oracle; the
 complete rerun above passed. No private-profile test or real user fixture ran.
 
-Use Rust **1.96.1**, matching `apps/native/rust-toolchain.toml`:
+Run the production package and its integration tests from the repository
+root with Rust 1.96.1. The Linux and macOS builds share the native lockfile.
 
 ```sh
-source /workspace/.tools/activate.sh
-cd /workspace/powermove
-cargo +1.96.1 test --locked --manifest-path apps/native/crates/panel-timeline/isolated/Cargo.toml -p pm-panel-timeline
-cargo +1.96.1 clippy --locked --manifest-path apps/native/crates/panel-timeline/isolated/Cargo.toml -p pm-panel-timeline --all-targets --no-deps -- -D warnings
-cargo +1.96.1 fmt --manifest-path apps/native/crates/panel-timeline/isolated/Cargo.toml -- --check
+cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-panel-timeline
+cargo +1.96.1 clippy --locked --manifest-path apps/native/Cargo.toml -p pm-panel-timeline --all-targets --no-deps -- -D warnings
+cargo +1.96.1 fmt --manifest-path apps/native/Cargo.toml -p pm-panel-timeline --check
 node apps/native/crates/panel-timeline/tests/tag-oracle.mjs
 ```
 
-The shared workspace's existing `crates/*` glob automatically discovers the
-production package. Its owner must add the package to `apps/native/Cargo.lock`
-before `cd apps/native && cargo test --locked -p pm-panel-timeline` can pass.
-The standard command currently refuses the missing lock entry; this lane does
-not edit that unowned file. The isolated manifest tests the exact production
-sources and keeps dependency versions from the existing shared lock.
-
-Remaining cross-lane work: shared-lock integration; kernel captions and
+Remaining cross-lane work: kernel captions and
 text-animator channel bodies; same-turn document guard; legacy ID-less marker
 removal; typed locked-video audio override; automatic clipboard retargeting;
 composition-tab service actions; global extension preference storage;

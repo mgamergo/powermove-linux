@@ -37,6 +37,7 @@ struct State {
     rasters: BTreeMap<(String, u64), (u64, f64, f64)>,
     /// Videos `<video>` elements opened (`video-N`), for their frames.
     videos: BTreeMap<String, crate::video::Video>,
+    frames: crate::video::Frames,
 }
 /// Decoded image memory one realm may hold at once.
 const IMAGE_BUDGET: u64 = 1 << 30;
@@ -1632,11 +1633,18 @@ impl EngineProxy for NativeHost {
             "video.frame" => {
                 let id = input["video"].as_str().unwrap_or_default();
                 let mut state = self.state.lock().unwrap();
-                let video = state
-                    .videos
-                    .get(id)
-                    .ok_or(Error::Invalid("unknown video"))?;
-                let pixels = video.frame(input["time"].as_f64().unwrap_or(0.))?;
+                let State {
+                    videos,
+                    frames,
+                    image_bytes,
+                    ..
+                } = &mut *state;
+                let video = videos.get(id).ok_or(Error::Invalid("unknown video"))?;
+                let cost = crate::image::rgba_bytes(video.width.into(), video.height.into())?;
+                if cost > IMAGE_BUDGET.saturating_sub(*image_bytes) {
+                    return Err(Error::Quota("image memory"));
+                }
+                let pixels = frames.read(video, input["time"].as_f64().unwrap_or(0.))?;
                 let image = crate::image::Encoded::frame(pixels);
                 state.image_bytes = state
                     .image_bytes
@@ -1651,7 +1659,11 @@ impl EngineProxy for NativeHost {
             }
             "video.close" => {
                 let id = input["video"].as_str().unwrap_or_default();
-                self.state.lock().unwrap().videos.remove(id);
+                let mut state = self.state.lock().unwrap();
+                state.videos.remove(id);
+                if state.videos.is_empty() {
+                    state.frames = Default::default();
+                }
                 return Ok(Value::Null);
             }
             "file.release" => {
@@ -1698,7 +1710,7 @@ impl EngineProxy for NativeHost {
                 return Ok(Value::Null);
             }
             "compat.answers" => return self.raster_answers(input),
-            "fonts.families" => return Ok(json!(crate::font_families())),
+            "fonts.families" => return Ok(json!(pm_mcp::fonts::families())),
             "clipboard.text" => {
                 let clipboard = self.clipboard.lock().unwrap().clone().ok_or_else(|| {
                     Error::Host("The clipboard is not available to this extension here".into())

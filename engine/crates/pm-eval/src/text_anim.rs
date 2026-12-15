@@ -20,7 +20,7 @@
 use pm_model::{JsString, Node};
 use pm_text::compat::{GlyphLayout, Unit};
 
-use crate::evaluator::Content;
+use crate::evaluator::{Content, content_get as get};
 use crate::js_sem::{self, JsResult, JsValue};
 use crate::math;
 use crate::node;
@@ -73,12 +73,9 @@ pub fn has_effect_channels(layer: &Node) -> bool {
 
 /// Selection weight of `animator` for `glyph`.
 pub fn animator_weight_for_unit(animator: &AnimatorState, glyph: &Unit) -> f64 {
-    let index = match animator.unit {
-        UnitKind::Lines => Some(glyph.line_unit.unwrap_or(glyph.line)),
-        UnitKind::Words => glyph.word,
-        UnitKind::Characters => Some(glyph.index),
-    };
-    index
+    animator
+        .unit
+        .index_for(glyph)
         .and_then(|i| animator.weights.get(i))
         .copied()
         .unwrap_or(0.0)
@@ -123,6 +120,14 @@ pub enum UnitKind {
 }
 
 impl UnitKind {
+    fn index_for(self, glyph: &Unit) -> Option<usize> {
+        match self {
+            Self::Lines => Some(glyph.line_unit.unwrap_or(glyph.line)),
+            Self::Words => glyph.word,
+            Self::Characters => Some(glyph.index),
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             UnitKind::Characters => "characters",
@@ -221,11 +226,6 @@ fn num_node(value: Option<&Node>, fallback: f64) -> f64 {
 /// `Math.max(0, Math.min(1, value))`.
 pub fn clamp01(v: f64) -> f64 {
     js_max(0.0, js_min(1.0, v))
-}
-
-fn get<'c>(values: &'c Content, key: &str) -> &'c JsValue {
-    static UNDEFINED: JsValue = JsValue::Undefined;
-    values.get(&JsString::from(key)).unwrap_or(&UNDEFINED)
 }
 
 /// A deterministic shuffle so `random` order is stable across frames and
@@ -608,8 +608,7 @@ impl<'d> Scope<'_, 'd> {
         let mut d = self.ev.resolve_content(self.comp, layer, time)?;
         let stored = node::member(Some(layer), "d");
         let value = |scope: &mut Self, d: &Content, key: &str| -> JsResult<f64> {
-            let source = d.get(&JsString::from(key)).cloned().unwrap_or_default();
-            match &source {
+            match get(d, key) {
                 JsValue::Object(v) if !matches!(**v, pm_model::Value::Array(_)) => {
                     let n = scope
                         .channel_p(layer, node::member(stored, key), time, &format!("c.{key}"))?
@@ -621,12 +620,11 @@ impl<'d> Scope<'_, 'd> {
         };
         let box_width = js_max(0.0, value(self, &d, "boxWidth")?);
         let box_height = js_max(0.0, value(self, &d, "boxHeight")?);
-        let keys: Vec<JsString> = d.keys().cloned().collect();
-        for key in keys {
+        for (key, value) in &mut d {
             if !key.as_bytes().starts_with(b"fontAxis.") {
                 continue;
             }
-            let JsValue::Object(v) = &d[&key] else {
+            let JsValue::Object(v) = value else {
                 continue;
             };
             let has_kf = matches!(&**v, pm_model::Value::Object(m) if matches!(m.get_key(&JsString::from("kf")), Some(pm_model::Value::Array(_))));
@@ -637,7 +635,7 @@ impl<'d> Scope<'_, 'd> {
             let n = self
                 .channel_p(layer, node::member(stored, &k), time, &format!("c.{k}"))?
                 .to_number();
-            d.insert(key, JsValue::Number(n));
+            *value = JsValue::Number(n);
         }
         d.insert(JsString::from("boxWidth"), JsValue::Number(box_width));
         d.insert(JsString::from("boxHeight"), JsValue::Number(box_height));
@@ -876,17 +874,9 @@ impl<'d> Scope<'_, 'd> {
                 let mut style = d.clone();
                 let source = JsValue::Number(glyph.source_start as f64);
                 for range in &state.styles {
-                    let start = range
-                        .item
-                        .get(&JsString::from("start"))
-                        .cloned()
-                        .unwrap_or_default();
-                    let end = range
-                        .item
-                        .get(&JsString::from("end"))
-                        .cloned()
-                        .unwrap_or_default();
-                    if js_sem::greater_equal(&source, &start) && js_sem::less_than(&source, &end) {
+                    if js_sem::greater_equal(&source, get(&range.item, "start"))
+                        && js_sem::less_than(&source, get(&range.item, "end"))
+                    {
                         for (k, v) in &range.p {
                             style.insert(k.clone(), v.clone());
                         }
@@ -896,11 +886,7 @@ impl<'d> Scope<'_, 'd> {
                 let (mut opacity, mut blur, mut tracking) = (1.0f64, 0.0f64, 0.0f64);
                 let mut color: Option<JsString> = None;
                 for animator in &state.animators {
-                    let index = match animator.unit {
-                        UnitKind::Lines => Some(glyph.line_unit.unwrap_or(glyph.line)),
-                        UnitKind::Words => glyph.word,
-                        UnitKind::Characters => Some(glyph.index),
-                    };
+                    let index = animator.unit.index_for(glyph);
                     let w = index
                         .and_then(|i| animator.weights.get(i))
                         .copied()
@@ -923,8 +909,8 @@ impl<'d> Scope<'_, 'd> {
                         js_min(80.0, num(get(p, "skew"), 0.0) * w),
                     )));
                     let s = 1.0 + (num(get(p, "scale"), 100.0) / 100.0 - 1.0) * w;
-                    let has_axis_scale = p.contains_key(&JsString::from("scaleX"))
-                        || p.contains_key(&JsString::from("scaleY"));
+                    let has_axis_scale = p.contains_key(b"scaleX".as_slice())
+                        || p.contains_key(b"scaleY".as_slice());
                     let mut local: Mat2d = if has_axis_scale {
                         let sx = s * (1.0 + (num(get(p, "scaleX"), 100.0) / 100.0 - 1.0) * w);
                         let sy = s * (1.0 + (num(get(p, "scaleY"), 100.0) / 100.0 - 1.0) * w);
@@ -999,25 +985,18 @@ impl<'d> Scope<'_, 'd> {
             JsValue::String(s) if s.as_str() == Some("right") => 1.0,
             _ => 0.0,
         };
-        let mut lines: Vec<usize> = Vec::new();
-        for g in &glyphs {
-            if !lines.contains(&g.unit.line) {
-                lines.push(g.unit.line);
-            }
+        let mut lines = std::collections::HashMap::new();
+        for glyph in &mut glyphs {
+            let (shift, last) = lines.entry(glyph.unit.line).or_insert((0.0, 0.0));
+            glyph.tracking_shift = *shift;
+            *shift += glyph.tracking;
+            *last = glyph.tracking;
         }
-        for line in lines {
-            let mut shift = 0.0;
-            let mut last = None;
-            for g in glyphs.iter_mut().filter(|g| g.unit.line == line) {
-                g.tracking_shift = shift;
-                shift += g.tracking;
-                last = Some(g.tracking);
-            }
-            let lead = shift - last.unwrap_or(0.0);
-            for g in glyphs.iter_mut().filter(|g| g.unit.line == line) {
-                g.tracking_shift -= lead * align;
-                g.unit.x += g.tracking_shift;
-            }
+        for glyph in &mut glyphs {
+            let (shift, last) = lines[&glyph.unit.line];
+            // The last character has no following gap.
+            glyph.tracking_shift -= (shift - last) * align;
+            glyph.unit.x += glyph.tracking_shift;
         }
         glyphs
     }
@@ -1058,9 +1037,8 @@ mod tests {
         assert_eq!(parse_effect_channel("opacity"), None);
     }
 
-    #[test]
-    fn posed_glyphs_supports_non_uniform_scale_and_font_axes() {
-        let doc = pm_model::Document::new(
+    fn empty_project() -> pm_model::Document {
+        pm_model::Document::new(
             Some(
                 pm_model::json::parse(
                     r#"{"compId":"root","w":320,"h":180,"fps":30,"dur":2,"layers":[]}"#,
@@ -1068,7 +1046,54 @@ mod tests {
                 .unwrap(),
             ),
             0,
+        )
+    }
+
+    #[test]
+    fn tracking_aligns_each_line_without_a_gap_after_the_last_unit() {
+        let doc = empty_project();
+        let comp = crate::comp::Comp::resolve(&doc, "root").unwrap();
+        let mut ev = crate::evaluator::Evaluator::new();
+        let mut scope = Scope::new(&mut ev, &comp, &comp);
+        let style = Content::from([("align".into(), "center".into())]);
+        let layout = GlyphLayout {
+            characters: [0, 8, 0, 8, 0]
+                .into_iter()
+                .enumerate()
+                .map(|(index, line)| Unit {
+                    index,
+                    line,
+                    line_unit: None,
+                    word: None,
+                    source_start: index,
+                    x: 20.,
+                    y: 0.,
+                    w: 10.,
+                    text: "x".into(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let state = TextAnimation {
+            animators: vec![AnimatorState {
+                id: "track".into(),
+                mode: Mode::Range,
+                unit: UnitKind::Characters,
+                values: Content::from([("tracking".into(), 8.0.into())]),
+                weights: vec![1., 0.5, 0.25, 1., 0.75],
+            }],
+            styles: Vec::new(),
+        };
+        let glyphs = scope.animated_glyphs(&style, &layout, &state);
+        assert_eq!(
+            glyphs.iter().map(|g| g.unit.x).collect::<Vec<_>>(),
+            [15., 18., 23., 22., 25.]
         );
+    }
+
+    #[test]
+    fn posed_glyphs_supports_non_uniform_scale_and_font_axes() {
+        let doc = empty_project();
         let comp = crate::comp::Comp::resolve(&doc, "root").unwrap();
         let mut ev = crate::evaluator::Evaluator::new();
         let mut scope = Scope::new(&mut ev, &comp, &comp);

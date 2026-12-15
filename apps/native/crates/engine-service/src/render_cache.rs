@@ -2219,7 +2219,7 @@ fn fill_request(
 ) -> anyhow::Result<crate::jobs::ExportRequest> {
     use pm_protocol::{
         color::{OutputColor, Precision},
-        common::{FrameRate, SessionId, TickRange},
+        common::{SessionId, TickRange},
         priority::{AlphaOutput, ExportFormat, ExportSettings, JobSpec, QualityTier},
     };
     let first = fill.frames.iter().map(|f| f.ticks).min().unwrap_or(0);
@@ -3548,9 +3548,7 @@ fn fingerprint(
     let fingerprint = *hash.finalize().as_bytes();
     // Which part of a state's identity changed (diagnostics only).
     if std::env::var_os("PM_ENGINE_TRACE").is_some() {
-        let short = |digest: &[u8; 32]| -> String {
-            digest[..6].iter().map(|b| format!("{b:02x}")).collect()
-        };
+        let short = |digest: &[u8; 32]| pm_model::hash::to_hex(&digest[..6]);
         let mut row: serde_json::Map<String, serde_json::Value> = parts
             .iter()
             .map(|(name, part)| ((*name).to_owned(), serde_json::Value::String(short(part))))

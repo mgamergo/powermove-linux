@@ -253,7 +253,7 @@ pub fn add_audio_effect(
         .map(|p| ParamDefinition {
             key: p.k.clone(),
             kind: p.kind.clone().unwrap_or_else(|| "number".into()),
-            default: pm_model::json::parse(&p.def.to_string()).unwrap_or(Value::Null),
+            default: pm_model::json::from_serde(&p.def).unwrap_or(Value::Null),
             min: p.min.as_ref().and_then(serde_json::Number::as_f64),
             max: p.max.as_ref().and_then(serde_json::Number::as_f64),
             reference: p.is_reference(),
@@ -973,7 +973,7 @@ pub fn saved_builtin_definition(
     height: f64,
 ) -> Result<EffectDefinition, CommandError> {
     let version = version
-        .map(|v| serde_json::from_str::<serde_json::Value>(&pm_model::json::to_canonical_string(v)))
+        .map(pm_model::json::to_serde)
         .transpose()
         .map_err(|e| CommandError::Invalid(e.to_string()))?;
     let def = pm_fx_defs::catalog::definition_for_file(

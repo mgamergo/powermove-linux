@@ -382,7 +382,7 @@ fn extension_parameter(
         Some("gradientStops") => {
             let value = value
                 .ok_or_else(|| CommandError::Invalid(format!("{label} needs gradient stops")))?;
-            let raw = serde_json::from_str(&pm_model::json::to_canonical_string(value))
+            let raw = pm_model::json::to_serde(value)
                 .map_err(|_| CommandError::Invalid(format!("{label} needs gradient stops")))?;
             pm_fx_defs::handles::validate_stops(&raw).map_err(CommandError::Invalid)?;
             Ok(value.clone())

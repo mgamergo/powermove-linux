@@ -110,7 +110,7 @@ impl StoreRuntimeHost {
         let source = &kernel.state().extensions[self.session.data_store.extension.as_str()].source;
         source
             .get("storeRuntimeStorageV1")
-            .map(|value| serde_json::from_str(&pm_model::json::to_canonical_string(value)))
+            .map(pm_model::json::to_serde)
             .transpose()
             .map(|value| value.unwrap_or_else(|| json!({})))
             .map_err(|_| Error::Invalid("Store runtime storage"))
@@ -183,9 +183,7 @@ impl StoreRuntimeHost {
                 .get("storePrivateStorageV1")
                 .and_then(pm_model::Value::as_object)
                 .and_then(|values| values.get(key))
-                .map(|value| {
-                    serde_json::from_str::<Value>(&pm_model::json::to_canonical_string(value))
-                })
+                .map(pm_model::json::to_serde)
                 .transpose()
                 .map_err(|_| Error::Invalid("Store storage value"))?;
             return Ok(Some(
@@ -212,10 +210,7 @@ impl StoreRuntimeHost {
                     let value = params
                         .get(1)
                         .ok_or(StorageFailure(Error::Invalid("Store storage value")))?;
-                    values.insert(
-                        key,
-                        pm_model::json::parse(&value.to_string()).map_err(|_| invalid)?,
-                    );
+                    values.insert(key, pm_model::json::from_serde(value).map_err(|_| invalid)?);
                 }
                 "delete" => {
                     values.remove(key);
@@ -262,7 +257,7 @@ impl EngineProxy for StoreRuntimeHost {
                 .map_err(|_| Error::Host("Store entropy unavailable".into()))?;
             bytes[6] = (bytes[6] & 15) | 64;
             bytes[8] = (bytes[8] & 63) | 128;
-            let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+            let hex = pm_model::hash::to_hex(&bytes);
             return Ok(json!(format!(
                 "{}-{}-{}-{}-{}",
                 &hex[..8],
@@ -366,7 +361,7 @@ impl KernelHooks for StoreRuntimeHost {
                 .ok_or(StorageFailure(Error::Invalid("Store source")))?;
             source.insert(
                 "storeRuntimeStorageV1",
-                pm_model::json::parse(&storage.to_string())
+                pm_model::json::from_serde(storage)
                     .map_err(|_| StorageFailure(Error::Invalid("Store storage")))?,
             );
             entry.source = pm_model::Value::Object(source);

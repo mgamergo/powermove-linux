@@ -10,9 +10,10 @@ use pm_kernel::{
     Caller, Command, KernelError, LayerCommand, Published, Reply, Request, SelectionCall,
     TransactionError, media_archive::Archive,
 };
-use pm_model::{Map, Value};
+use pm_model::{Map, Node, Value};
 use serde_json::json;
 use std::{
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -343,7 +344,7 @@ pub struct ImportRequest {
     /// The files the project's items play from now (the app's resolved
     /// originals): an item not here is missing. A file that is one of them
     /// is that item again ([`known`]).
-    pub originals: std::collections::BTreeMap<String, PathBuf>,
+    pub originals: BTreeMap<String, PathBuf>,
     /// How long a placed still lasts (Settings › Media › Still Duration;
     /// `None`: until the composition ends).
     pub still: Option<f64>,
@@ -466,13 +467,29 @@ impl TrackRun {
             .unwrap_or(start)
     }
 }
+fn selected_assets<'a>(root: &Node, ids: &'a [String]) -> HashMap<&'a str, Value> {
+    let assets = root.get("assets");
+    ids.iter()
+        .filter_map(|id| Some((id.as_str(), assets?.get(id)?.to_value())))
+        .collect()
+}
+
+fn asset_items<'a>(
+    records: &'a HashMap<&str, Value>,
+    ids: &'a [String],
+) -> Vec<(&'a str, &'a Value)> {
+    ids.iter()
+        .filter_map(|id| Some((id.as_str(), records.get(id.as_str())?)))
+        .collect()
+}
+
 /// A file about to be imported: what identifies it.
 #[derive(Debug)]
-pub(crate) struct Facts {
-    pub name: String,
-    pub kind: &'static str,
-    pub size: u64,
-    pub fingerprint: String,
+struct Facts {
+    name: String,
+    kind: &'static str,
+    size: u64,
+    fingerprint: String,
 }
 /// `None` for what is not a plain media file (a folder, an unknown kind).
 fn file_facts(path: &Path) -> Option<Facts> {
@@ -489,86 +506,153 @@ fn file_facts(path: &Path) -> Option<Facts> {
 }
 /// What an imported file already is in the project (v1 `findExistingAsset`).
 #[derive(Debug, PartialEq)]
-pub(crate) enum Known {
+enum Known {
     /// An item that plays from the same content: used again, so a file is
     /// one Project item however often it is imported.
     Present(String),
     /// A missing item this file is: relinked to it.
     Missing(String),
 }
-/// The item `file` already is, by content (`fingerprint`), which survives a
-/// rename. An item kept without one is the same when it plays from a file
-/// with the same fingerprint, or, when missing, by v1's rule for such items:
-/// the same name, kind and size. A missing match comes first.
-pub(crate) fn known(
-    assets: &Value,
-    originals: &std::collections::BTreeMap<String, PathBuf>,
-    file: &Facts,
-) -> Option<Known> {
-    let mut present = None;
-    for (id, record) in assets.as_object()?.iter() {
-        let id = id.to_string();
-        if record.get("kind").and_then(Value::as_str) != Some(file.kind)
-            || record.get("imageSequence").is_some()
-        {
-            continue;
-        }
-        let size = record.get("size").and_then(Value::as_f64).map(|s| s as u64);
-        let same = match record.get("fingerprint").and_then(Value::as_str) {
-            Some(fingerprint) => fingerprint == file.fingerprint,
-            None => match originals.get(&id) {
-                Some(path) => {
-                    size.is_none_or(|s| s == file.size)
-                        && std::fs::metadata(path).is_ok_and(|m| m.len() == file.size)
-                        && pm_kernel::media_archive::sampled_fingerprint(path, file.size)
-                            .is_ok_and(|f| f == file.fingerprint)
-                }
-                None => {
-                    size == Some(file.size)
-                        && record
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .is_some_and(|n| n.eq_ignore_ascii_case(&file.name))
-                }
-            },
-        };
-        if !same {
-            continue;
-        }
-        if !originals.contains_key(&id) {
-            return Some(Known::Missing(id));
-        }
-        present.get_or_insert(id);
+/// Index the requested batch, then walk the published assets in document
+/// order once. The first missing match wins over any present match. Legacy
+/// originals without a fingerprint need at most one read per batch.
+fn match_files(
+    assets: Option<&Node>,
+    originals: &BTreeMap<String, PathBuf>,
+    files: &[Option<Facts>],
+) -> Vec<Option<Known>> {
+    let mut matches: Vec<_> = files.iter().map(|_| None).collect();
+    let Some(assets) = assets.and_then(Node::as_object) else {
+        return matches;
+    };
+    let mut by_content = HashMap::new();
+    let mut by_name = HashMap::new();
+    let mut sizes = HashSet::new();
+    for (i, file) in files.iter().enumerate() {
+        let Some(f) = file else { continue };
+        by_content
+            .entry(f.kind)
+            .or_insert_with(HashMap::new)
+            .entry(f.fingerprint.as_str())
+            .or_insert_with(Vec::new)
+            .push(i);
+        by_name
+            .entry((f.kind, f.size, f.name.to_ascii_lowercase()))
+            .or_insert_with(Vec::new)
+            .push(i);
+        sizes.insert((f.kind, f.size));
     }
-    present.map(Known::Present)
+    if by_content.is_empty() {
+        return matches;
+    }
+    for (id, record) in assets {
+        let Some(kind) = record.get("kind").and_then(Node::as_str) else {
+            continue;
+        };
+        if record.get("imageSequence").is_some() {
+            continue;
+        }
+        let Some(hashes) = by_content.get(kind) else {
+            continue;
+        };
+        let (indices, id, present, sampled_size) = if let Some(hash) =
+            record.get("fingerprint").and_then(Node::as_str)
+        {
+            let Some(indices) = hashes.get(hash) else {
+                continue;
+            };
+            let id = id.to_string_lossy();
+            let present = originals.contains_key(&id);
+            (indices, id, present, None)
+        } else {
+            let id = id.to_string_lossy();
+            let size = record.get("size").and_then(Node::as_f64).map(|s| s as u64);
+            if size.is_some_and(|s| !sizes.contains(&(kind, s))) {
+                continue;
+            }
+            if let Some(path) = originals.get(&id) {
+                let Ok(meta) = std::fs::metadata(path) else {
+                    continue;
+                };
+                if size.is_some_and(|s| s != meta.len()) || !sizes.contains(&(kind, meta.len())) {
+                    continue;
+                }
+                let Ok(hash) = pm_kernel::media_archive::sampled_fingerprint(path, meta.len())
+                else {
+                    continue;
+                };
+                let Some(indices) = hashes.get(hash.as_str()) else {
+                    continue;
+                };
+                (indices, id, true, Some(meta.len()))
+            } else {
+                let Some(name) = record.get("name").and_then(Node::as_str) else {
+                    continue;
+                };
+                let Some(indices) =
+                    size.and_then(|len| by_name.get(&(kind, len, name.to_ascii_lowercase())))
+                else {
+                    continue;
+                };
+                (indices, id, false, None)
+            }
+        };
+        for &i in indices {
+            if sampled_size.is_some_and(|size| files[i].as_ref().is_none_or(|f| f.size != size)) {
+                continue;
+            }
+            if !present && !matches!(matches[i], Some(Known::Missing(_))) {
+                matches[i] = Some(Known::Missing(id.clone()));
+            } else if matches[i].is_none() {
+                matches[i] = Some(Known::Present(id.clone()));
+            }
+        }
+    }
+    matches
 }
 /// The project's other missing items whose files are in `folder` (a Locate
 /// just found one there), each with its file: by name first, checked by
 /// content (or v1's size rule for an item kept without a fingerprint), then
 /// any file of its content under another name. Never one file for two items.
 fn siblings(
-    assets: &Value,
-    originals: &std::collections::BTreeMap<String, PathBuf>,
+    assets: Option<&Node>,
+    originals: &BTreeMap<String, PathBuf>,
     located: &str,
     folder: &Path,
 ) -> Vec<(String, PathBuf)> {
-    let Some(records) = assets.as_object() else {
+    let Some(records) = assets.and_then(Node::as_object) else {
         return vec![];
     };
-    let files: Vec<(PathBuf, u64)> = std::fs::read_dir(folder)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let meta = e.metadata().ok().filter(std::fs::Metadata::is_file)?;
-            Some((e.path(), meta.len()))
-        })
-        .collect();
-    let mut taken = std::collections::HashSet::new();
+    struct Candidate {
+        path: PathBuf,
+        size: u64,
+        fingerprint: std::cell::OnceCell<Option<String>>,
+        taken: bool,
+    }
+    let mut files = Vec::new();
+    let mut names = HashMap::new();
+    let mut sizes = HashMap::new();
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let Some(meta) = entry.metadata().ok().filter(std::fs::Metadata::is_file) else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        names.entry(name).or_insert_with(Vec::new).push(files.len());
+        sizes
+            .entry(meta.len())
+            .or_insert_with(Vec::new)
+            .push(files.len());
+        files.push(Candidate {
+            path: entry.path(),
+            size: meta.len(),
+            fingerprint: std::cell::OnceCell::new(),
+            taken: false,
+        });
+    }
     let mut found = vec![];
     for (id, record) in records.iter() {
         let id = id.to_string();
-        let kind = record.get("kind").and_then(Value::as_str);
+        let kind = record.get("kind").and_then(Node::as_str);
         if id == located
             || originals.contains_key(&id)
             || record.get("imageSequence").is_some()
@@ -576,32 +660,38 @@ fn siblings(
         {
             continue;
         }
-        let name = record.get("name").and_then(Value::as_str).unwrap_or("");
-        let fingerprint = record.get("fingerprint").and_then(Value::as_str);
-        let size = record.get("size").and_then(Value::as_f64).map(|s| s as u64);
-        let is = |path: &Path, len: u64| match fingerprint {
-            Some(f) => {
-                pm_kernel::media_archive::sampled_fingerprint(path, len).is_ok_and(|g| g == f)
-            }
-            None => size == Some(len),
+        let name = record.get("name").and_then(Node::as_str).unwrap_or("");
+        let fingerprint = record.get("fingerprint").and_then(Node::as_str);
+        let size = record.get("size").and_then(Node::as_f64).map(|s| s as u64);
+        let matches = |i: usize| {
+            let file = &files[i];
+            !file.taken
+                && match fingerprint {
+                    Some(f) => {
+                        file.fingerprint
+                            .get_or_init(|| {
+                                pm_kernel::media_archive::sampled_fingerprint(&file.path, file.size)
+                                    .ok()
+                            })
+                            .as_deref()
+                            == Some(f)
+                    }
+                    None => size == Some(file.size),
+                }
         };
-        let named = files.iter().find(|(path, len)| {
-            !taken.contains(path)
-                && path
-                    .file_name()
-                    .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name))
-                && self::kind(path) == kind
-                && is(path, *len)
+        let named = names.get(&name.to_ascii_lowercase()).and_then(|indices| {
+            indices
+                .iter()
+                .copied()
+                .find(|&i| self::kind(&files[i].path) == kind && matches(i))
         });
         let renamed = || {
             let wanted: u64 = fingerprint?.split(':').nth(1)?.parse().ok()?;
-            files
-                .iter()
-                .find(|(path, len)| *len == wanted && !taken.contains(path) && is(path, *len))
+            sizes.get(&wanted)?.iter().copied().find(|&i| matches(i))
         };
-        if let Some((path, _)) = named.or_else(renamed) {
-            taken.insert(path.clone());
-            found.push((id, path.clone()));
+        if let Some(i) = named.or_else(renamed) {
+            files[i].taken = true;
+            found.push((id, files[i].path.clone()));
         }
     }
     found
@@ -901,20 +991,21 @@ impl Builtins {
         mut request: ImportRequest,
         cancel: &AtomicBool,
     ) -> Result<Outcome, String> {
-        let assets = || -> Result<Value, String> {
+        let assets = || {
             let published = self
                 .broker
                 .kernel
                 .published(&self.broker.project)
                 .ok_or(SWITCHED)?;
-            Ok(published
-                .snapshot
-                .root()
-                .and_then(|r| r.get("assets"))
-                .map(|a| a.to_value())
-                .unwrap_or(Value::Null))
+            Ok::<_, String>(
+                published
+                    .snapshot
+                    .root()
+                    .and_then(|r| r.get("assets"))
+                    .cloned(),
+            )
         };
-        let originals = request.originals.clone();
+        let originals = std::mem::take(&mut request.originals);
         if let Some(replaced) = request.replace.clone() {
             let chosen = request.paths.first().cloned();
             // A Locate that chose other content than the item had: allowed
@@ -922,10 +1013,10 @@ impl Builtins {
             let differs = request.sequence.is_none()
                 && !originals.contains_key(&replaced)
                 && chosen.as_deref().and_then(file_facts).is_some_and(|facts| {
-                    assets().ok().is_some_and(|a| {
+                    assets().ok().flatten().is_some_and(|a| {
                         a.get(&replaced)
                             .and_then(|r| r.get("fingerprint"))
-                            .and_then(Value::as_str)
+                            .and_then(Node::as_str)
                             .is_some_and(|f| f != facts.fingerprint)
                     })
                 });
@@ -946,7 +1037,7 @@ impl Builtins {
                 return Ok(outcome);
             };
             let mut more = 0;
-            for (id, path) in siblings(&assets()?, &originals, &replaced, folder) {
+            for (id, path) in siblings(assets()?.as_ref(), &originals, &replaced, folder) {
                 if cancel.load(Ordering::Acquire) {
                     break;
                 }
@@ -974,15 +1065,16 @@ impl Builtins {
         }
         let received = request.received.clone();
         let known_now = assets()?;
+        let paths = std::mem::take(&mut request.paths);
+        let facts: Vec<_> = paths.iter().map(|p| file_facts(p)).collect();
+        let known = match_files(known_now.as_ref(), &originals, &facts);
         let (mut relink, mut reuse) = (vec![], vec![]);
         let mut fresh = vec![];
-        for path in std::mem::take(&mut request.paths) {
-            match file_facts(&path)
-                .and_then(|facts| known(&known_now, &originals, &facts).map(|k| (k, facts.name)))
-            {
-                Some((Known::Missing(id), name)) => relink.push((id, path, name)),
-                Some((Known::Present(id), name)) => reuse.push((id, path, name)),
-                None => fresh.push(path),
+        for ((path, facts), matched) in paths.into_iter().zip(facts).zip(known) {
+            match (matched, facts) {
+                (Some(Known::Missing(id)), Some(f)) => relink.push((id, path, f.name)),
+                (Some(Known::Present(id)), Some(f)) => reuse.push((id, path, f.name)),
+                _ => fresh.push(path),
             }
         }
         let (place_at, place_index) = (request.place_at, request.place_index);
@@ -1017,9 +1109,10 @@ impl Builtins {
                 Err(error) => outcome.failed.push((name, error)),
             }
         }
-        let mut svg_sources = std::collections::HashMap::new();
+        let mut svg_sources = HashMap::new();
+        let mut seen: HashSet<_> = outcome.assets.iter().cloned().collect();
         for (id, path, name) in reuse {
-            if !outcome.assets.contains(&id) {
+            if seen.insert(id.clone()) {
                 if is_svg_path(&path) {
                     svg_sources.insert(id.clone(), path);
                 }
@@ -1064,19 +1157,18 @@ impl Builtins {
         let root = published.snapshot.root().ok_or(SWITCHED)?;
         let layers = pm_kernel::model::comp_node(root, published.snapshot.open_comp().as_deref())
             .and_then(|c| c.get("layers"))
-            .map(|l| l.to_value())
-            .unwrap_or(Value::Null);
-        let number = |l: &Value, k: &str| l.get(k).and_then(Value::as_f64).unwrap_or(0.);
+            .and_then(Node::as_array)
+            .unwrap_or_default();
+        let placed: HashSet<_> = assets.iter().map(String::as_str).collect();
+        let number = |l: &Node, k: &str| l.get(k).and_then(Node::as_f64).unwrap_or(0.);
         Ok(layers
-            .as_array()
-            .into_iter()
-            .flatten()
+            .iter()
             .filter(|l| {
                 number(l, "from") >= at - 1e-6
                     && l.get("d")
                         .and_then(|d| d.get("asset").or_else(|| d.get("svgSourceAsset")))
-                        .and_then(Value::as_str)
-                        .is_some_and(|a| assets.iter().any(|x| x == a))
+                        .and_then(Node::as_str)
+                        .is_some_and(|a| placed.contains(a))
             })
             .map(|l| number(l, "from") + number(l, "dur"))
             .fold(at, f64::max))
@@ -1093,39 +1185,29 @@ impl Builtins {
         still: Placing,
         run: Option<&TrackRun>,
         svg: SvgPlacement,
-        svg_sources: &std::collections::HashMap<String, PathBuf>,
+        svg_sources: &HashMap<String, PathBuf>,
     ) -> Result<Vec<ImportedSvg>, String> {
         let project = &self.broker.project;
         let published = self.broker.kernel.published(project).ok_or(SWITCHED)?;
         if published.snapshot.doc_id != document {
             return Err(SWITCHED.into());
         }
-        let mut records = published
-            .snapshot
-            .root()
-            .and_then(|r| r.get("assets"))
-            .map(|a| a.to_value())
-            .unwrap_or(Value::Null);
-        if let Some(records) = records.as_object_mut() {
-            for (id, path) in svg_sources {
-                let Some(record) = records.get_mut(id.as_str()).and_then(Value::as_object_mut)
-                else {
-                    continue;
-                };
-                record.insert("sourcePath", Value::from(path.to_string_lossy().as_ref()));
-                if let Some(file) = path.file_name() {
-                    record.insert("name", Value::from(file.to_string_lossy().as_ref()));
-                }
+        let root = published.snapshot.root().ok_or(SWITCHED)?;
+        let mut records = selected_assets(root, assets);
+        for (id, path) in svg_sources {
+            let Some(record) = records.get_mut(id.as_str()).and_then(Value::as_object_mut) else {
+                continue;
+            };
+            record.insert("sourcePath", Value::from(path.to_string_lossy().as_ref()));
+            if let Some(file) = path.file_name() {
+                record.insert("name", Value::from(file.to_string_lossy().as_ref()));
             }
         }
-        let items: Vec<(&str, &Value)> = assets
-            .iter()
-            .filter_map(|id| Some((id.as_str(), records.get(id)?)))
-            .collect();
+        let items = asset_items(&records, assets);
         let (layers, commands, notices) = placement(
             &published,
             &items,
-            &std::collections::HashMap::new(),
+            &HashMap::new(),
             at,
             index,
             None,
@@ -1198,7 +1280,7 @@ impl Builtins {
                     .snapshot
                     .root()
                     .and_then(|root| root.get("assets")?.get(id))
-                    .map(|record| crate::data::wire(&record.to_value()));
+                    .map(crate::data::wire);
                 timing = asset_timing(record.as_ref());
                 if request.sequence.is_none() {
                     relinked = relinked_sequence(record.as_ref(), &request.paths);
@@ -1225,7 +1307,7 @@ impl Builtins {
             Some(Some(sequence)) => Some(sequence),
             None => None,
         };
-        let (mut folders, mut folder_of) = (vec![], std::collections::HashMap::new());
+        let (mut folders, mut folder_of) = (vec![], HashMap::new());
         let paths = match &sequence {
             Some(sequence) => vec![sequence.path.clone()],
             None if request.keep_folders && request.replace.is_none() => {
@@ -1387,7 +1469,7 @@ impl Builtins {
             return Ok(outcome);
         }
         // A folder whose every file was refused is not made.
-        let mut used: std::collections::HashSet<String> = items
+        let mut used: HashSet<String> = items
             .iter()
             .filter_map(|item| Some(item.metadata.get("folder")?.as_str()?.to_owned()))
             .collect();
@@ -1428,7 +1510,7 @@ impl Builtins {
                 .filter(|_| request.replace.is_none())
             {
                 Some(at) => {
-                    let retained_paths: std::collections::HashMap<&str, PathBuf> = items
+                    let retained_paths: HashMap<&str, PathBuf> = items
                         .iter()
                         .map(|i| (i.id.as_str(), i.original.path()))
                         .collect();
@@ -1577,18 +1659,12 @@ pub fn place_items_in_tracks(
     svg: SvgPlacement,
 ) -> Result<(Vec<String>, Vec<Command>, Vec<ImportedSvg>), String> {
     let root = published.snapshot.root().ok_or("Open a project first")?;
-    let records = root
-        .get("assets")
-        .map(|a| a.to_value())
-        .unwrap_or(Value::Null);
-    let items: Vec<(&str, &Value)> = assets
-        .iter()
-        .filter_map(|id| Some((id.as_str(), records.get(id)?)))
-        .collect();
+    let records = selected_assets(root, assets);
+    let items = asset_items(&records, assets);
     let (mut layers, mut commands, notices) = placement(
         published,
         &items,
-        &std::collections::HashMap::new(),
+        &HashMap::new(),
         at,
         index,
         None,
@@ -1598,20 +1674,17 @@ pub fn place_items_in_tracks(
     )
     .ok_or("Open a project first")?;
     let open = published.snapshot.open_comp();
-    let comps = root
-        .get("comps")
-        .map(|c| c.to_value())
-        .unwrap_or(Value::Null);
+    let comps = root.get("comps");
     let mut comp_at = at;
     for (n, id) in compositions.iter().enumerate() {
         if open.as_deref() == Some(id.as_str()) {
             return Err("A composition can't be placed inside itself".into());
         }
         let comp = comps
-            .get(id)
+            .and_then(|comps| comps.get(id))
             .ok_or("That composition is no longer in the project")?;
         let number =
-            |key: &str, default: f64| comp.get(key).and_then(Value::as_f64).unwrap_or(default);
+            |key: &str, default: f64| comp.get(key).and_then(Node::as_f64).unwrap_or(default);
         let dur = number("dur", 1.);
         let mut content = Map::new();
         content.insert("comp", Value::from(id.as_str()));
@@ -1629,7 +1702,7 @@ pub fn place_items_in_tracks(
                 id: layer,
                 layer_type: "precomp".into(),
                 comp: None,
-                name: comp.get("name").and_then(Value::as_str).map(str::to_owned),
+                name: comp.get("name").and_then(Node::as_str).map(str::to_owned),
                 from,
                 duration: Some(dur),
                 content,
@@ -1698,7 +1771,7 @@ pub fn comp_from_asset(
     let (layers, mut commands, _) = placement(
         published,
         &[(asset, &record)],
-        &std::collections::HashMap::new(),
+        &HashMap::new(),
         0.,
         None,
         None,
@@ -1748,7 +1821,7 @@ fn read_svg_bytes(
     published: &Published,
     id: &str,
     asset: &Value,
-    retained_paths: &std::collections::HashMap<&str, PathBuf>,
+    retained_paths: &HashMap<&str, PathBuf>,
 ) -> Option<Vec<u8>> {
     if let Some(path) = retained_paths.get(id)
         && let Ok(bytes) = std::fs::read(path)
@@ -1892,7 +1965,7 @@ fn svg_shape_content(bytes: &[u8], fit: Option<(f64, f64)>) -> Option<Map> {
 fn placement(
     published: &Published,
     items: &[(&str, &Value)],
-    retained_paths: &std::collections::HashMap<&str, PathBuf>,
+    retained_paths: &HashMap<&str, PathBuf>,
     at: f64,
     index: Option<usize>,
     placed_as: Option<&PlacedAs>,
@@ -1906,7 +1979,7 @@ fn placement(
     let number = |key: &str, default: f64| {
         composition
             .get(key)
-            .and_then(|n| n.to_value().as_f64())
+            .and_then(pm_model::Node::as_f64)
             .unwrap_or(default)
     };
     let (fps, dur, w, h) = (
@@ -1978,7 +2051,7 @@ fn placement(
                 .iter()
                 .any(|(_, a)| a.get("kind").and_then(Value::as_str) == Some("model"))
             {
-                let wire = crate::data::wire(&composition.to_value());
+                let wire = crate::data::wire(composition);
                 let existing = wire["layers"].as_array().cloned().unwrap_or_default();
                 for args in pm_panel_studio3d::view::starter(&existing, &layer) {
                     commands.push(
@@ -2699,6 +2772,59 @@ mod tests {
 
     use super::*;
     use pm_kernel::{KernelActor, KernelConfig, persistence::DiskFormat, session::*};
+
+    #[test]
+    fn batch_matches_keep_order_and_prefer_missing_items_including_legacy_records() {
+        let fixture = fixture();
+        let path = write(&fixture.root, "stored.png", PNG);
+        let size = PNG.len() as u64;
+        let hash = pm_kernel::media_archive::sampled_fingerprint(&path, size).unwrap();
+        let asset = |fields: serde_json::Value| {
+            Node::from_value(pm_model::json::from_serde(&fields).unwrap(), 1)
+        };
+        let records = asset(json!({
+            "a":{"kind":"image", "fingerprint":hash},
+            "b":{"kind":"image", "name":"OLD.PNG", "size":size},
+            "c":{"kind":"image", "fingerprint":hash},
+            "d":{"kind":"video", "fingerprint":hash},
+            "e":{"kind":"image", "imageSequence":true, "fingerprint":"other"}
+        }));
+        let file = |name: &str, fingerprint: &str, size| {
+            Some(Facts {
+                kind: "image",
+                name: name.into(),
+                size,
+                fingerprint: fingerprint.into(),
+            })
+        };
+        let files = [
+            file("old.png", &hash, size),
+            file("renamed.png", &hash, size),
+            file("another.png", "other", size),
+            None,
+            file("old.png", &hash, size),
+        ];
+        let originals = BTreeMap::from([("a".into(), path.clone())]);
+        assert_eq!(
+            match_files(Some(&records), &originals, &files),
+            [
+                Some(Known::Missing("b".into())),
+                Some(Known::Missing("c".into())),
+                None,
+                None,
+                Some(Known::Missing("b".into())),
+            ]
+        );
+        let legacy = asset(json!({"a":{"kind":"image"}}));
+        assert_eq!(
+            match_files(
+                Some(&legacy),
+                &originals,
+                &[file("p.png", &hash, size + 1), file("q.png", &hash, size)]
+            ),
+            [None, Some(Known::Present("a".into()))]
+        );
+    }
 
     /// A real 2×2 PNG, decoded by the same production probes.
     const PNG: &[u8] = &[

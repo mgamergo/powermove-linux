@@ -11,13 +11,13 @@ use pm_captions::{
     CaptionWord,
     generate::{
         ClipTiming, SegmentOptions, capitalize_sentence_starts, map_words_to_composition,
-        replace_words, segment_words,
-        segment_words_at_joins, within,
+        replace_words, segment_words_at_joins, within,
     },
 };
 use pm_kernel::Published;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -53,6 +53,11 @@ fn number(v: &Value, fallback: f64) -> f64 {
 }
 /// The captionable clips among `ids` (audio or video with media).
 pub fn targets(comp: &Value, ids: &[String]) -> Vec<Target> {
+    targets_by_id(comp, ids.iter().map(String::as_str))
+}
+
+pub fn targets_by_id<'a>(comp: &Value, ids: impl IntoIterator<Item = &'a str>) -> Vec<Target> {
+    let ids: std::collections::HashSet<_> = ids.into_iter().collect();
     let aspect =
         comp["w"].as_f64().unwrap_or(16.) / comp["h"].as_f64().filter(|h| *h > 0.).unwrap_or(9.);
     comp["layers"]
@@ -61,7 +66,7 @@ pub fn targets(comp: &Value, ids: &[String]) -> Vec<Target> {
         .flatten()
         .enumerate()
         .filter(|(_, l)| {
-            ids.iter().any(|id| l["id"] == id.as_str())
+            l["id"].as_str().is_some_and(|id| ids.contains(id))
                 && matches!(l["type"].as_str(), Some("audio" | "video"))
                 && l["d"]["asset"].as_str().is_some_and(|a| !a.is_empty())
         })
@@ -99,63 +104,46 @@ pub fn segment_options(aspect: f64) -> SegmentOptions {
         ..SegmentOptions::default()
     }
 }
-/// The open composition as wire JSON and its id.
-pub fn open_comp(published: &Published) -> Option<(String, Value)> {
+fn composition_node<'a>(
+    published: &'a Published,
+    wanted: Option<&str>,
+) -> Option<&'a pm_model::Node> {
     let root = published.snapshot.root()?;
-    let id = published.snapshot.open_comp();
-    let node = pm_kernel::model::comp_node(root, id.as_deref()).unwrap_or(root);
-    let comp: Value =
-        serde_json::from_str(&pm_model::json::to_canonical_string(&node.to_value())).ok()?;
-    Some((published.snapshot.render_comp(), comp))
+    let open = root.get("compId").and_then(pm_model::Node::as_str);
+    let id = wanted.or_else(|| open.filter(|s| !s.is_empty()));
+    pm_kernel::model::comp_node(root, id)
+        .or_else(|| (wanted.is_none() || wanted == open).then_some(root))
 }
-/// The composition an agent names by `compositionId` (the root's id or a
-/// nested one's; without one, the open composition), as the id the
-/// kernel's queries take and its wire JSON.
+
+pub fn open_comp(published: &Published) -> Option<(String, Value)> {
+    composition(published, None)
+}
+
+/// The named composition, or the open one, in wire form.
 pub fn composition(published: &Published, wanted: Option<&str>) -> Option<(String, Value)> {
-    let Some(id) = wanted else {
-        let open = published
-            .snapshot
-            .open_comp()
-            .unwrap_or_else(|| published.snapshot.render_comp());
-        return open_comp(published).map(|(_, comp)| (open, comp));
-    };
-    let root = published.snapshot.root()?;
-    let node = match pm_kernel::model::comp_node(root, Some(id)) {
-        Some(node) => node,
-        None if root.get("compId").and_then(crate::node_string) == Some(id) => root,
-        None => return None,
-    };
-    let comp = serde_json::from_str(&pm_model::json::to_canonical_string(&node.to_value())).ok()?;
-    Some((id.to_owned(), comp))
+    let node = composition_node(published, wanted)?;
+    let id = wanted
+        .map(str::to_owned)
+        .unwrap_or_else(|| published.snapshot.render_comp());
+    Some((id, pm_model::json::to_serde(node).ok()?))
 }
 /// The clip's composition → source map: two samples when constant, else the
 /// kernel's `sourceTime` at 120 per second (today's sampling rate).
 pub fn clip_timing(published: &Published, target: &Target) -> Result<ClipTiming, Failure> {
-    let comp = target
-        .comp
-        .clone()
-        .or_else(|| published.snapshot.open_comp())
-        .unwrap_or_else(|| published.snapshot.render_comp());
     if let Some((trim, speed)) = target.linear {
         return Ok(ClipTiming::linear(target.from, target.dur, trim, speed));
     }
     let steps = ((target.dur * 120.).ceil() as usize).clamp(1, 120 * 60 * 60);
-    let mut mirror = pm_kernel::QueryMirror::new(published);
-    let queries = mirror.queries();
-    let mut samples = Vec::with_capacity(steps + 1);
-    for i in 0..=steps {
-        let t = target.from + target.dur * i as f64 / steps as f64;
-        let request = json!({"op":"sourceTime","comp":comp,"open":comp,"layer":target.index,"t":t,"retiming":"legacy"});
-        let value = pm_model::json::parse(&request.to_string())
-            .ok()
-            .and_then(|r| queries.query(&r).ok())
-            .and_then(|v| v.as_f64())
-            .filter(|v| v.is_finite())
-            .ok_or_else(|| {
-                Failure::Failed(format!("Couldn’t read how “{}” is timed.", target.name))
-            })?;
-        samples.push(value);
-    }
+    let times = (0..=steps).map(|i| target.from + target.dur * i as f64 / steps as f64);
+    let samples = pm_kernel::queries::legacy_source_times(
+        &published.snapshot.document,
+        target.comp.as_deref().unwrap_or_default(),
+        target.index,
+        times,
+    )
+    .ok()
+    .filter(|v| v.iter().all(|s| s.is_finite()))
+    .ok_or_else(|| Failure::Failed(format!("Couldn’t read how “{}” is timed.", target.name)))?;
     Ok(ClipTiming {
         from: target.from,
         dur: target.dur,
@@ -164,29 +152,27 @@ pub fn clip_timing(published: &Published, target: &Target) -> Result<ClipTiming,
 }
 /// A transcript's words; a segment without word times counts as one word.
 fn words(transcript: &transcription::Transcript) -> Vec<CaptionWord> {
-    transcript
-        .segments
-        .iter()
-        .flat_map(|s| {
-            if s.words.is_empty() {
-                vec![CaptionWord {
-                    text: s.text.trim().into(),
-                    start: s.start,
-                    end: s.end,
-                }]
-            } else {
-                s.words
-                    .iter()
-                    .map(|w| CaptionWord {
-                        text: w.text.trim().into(),
-                        start: w.start,
-                        end: w.end,
-                    })
-                    .collect()
+    let mut out = Vec::new();
+    let mut push = |text: &str, start, end| {
+        let text = text.trim();
+        if !text.is_empty() {
+            out.push(CaptionWord {
+                text: text.into(),
+                start,
+                end,
+            });
+        }
+    };
+    for segment in &transcript.segments {
+        if segment.words.is_empty() {
+            push(&segment.text, segment.start, segment.end);
+        } else {
+            for word in &segment.words {
+                push(&word.text, word.start, word.end);
             }
-        })
-        .filter(|w| !w.text.is_empty())
-        .collect()
+        }
+    }
+    out
 }
 /// How the words read: the most a cue shows (0: as many as fit) and the
 /// transcript's mishearings corrected (heard → said), as an agent asks.
@@ -209,9 +195,10 @@ pub enum Outcome {
 }
 /// Media originals by asset id, for the clips' sources.
 #[cfg(target_os = "macos")]
-pub fn originals(
+fn originals<'a>(
     published: &Published,
     profile: &Path,
+    _ids: impl IntoIterator<Item = &'a str>,
 ) -> std::collections::BTreeMap<String, PathBuf> {
     crate::media::for_session(
         &published.snapshot,
@@ -223,188 +210,39 @@ pub fn originals(
     .unwrap_or_default()
 }
 
-/// Linux media originals. Linked files decode in place; embedded and in-memory
-/// bytes are copied once into the profile's media cache under a stable private
-/// name, using the kernel media entry's own verified read capability.
 #[cfg(target_os = "linux")]
-pub fn originals(
+fn originals<'a>(
     published: &Published,
     profile: &Path,
+    ids: impl IntoIterator<Item = &'a str>,
 ) -> std::collections::BTreeMap<String, PathBuf> {
-    use pm_kernel::project_io::MediaSource;
-
-    fn extension(media_type: &str, asset: Option<&pm_model::Node>) -> String {
-        let field = |key| asset?.get(key).and_then(crate::node_string);
-        let name_extension = field("name")
-            .and_then(|name| Path::new(name).extension()?.to_str())
-            .map(str::to_ascii_lowercase);
-        field("format")
-            .map(str::to_ascii_lowercase)
-            .into_iter()
-            .chain(name_extension)
-            .find(|e| {
-                matches!(
-                    e.as_str(),
-                    "mp4"
-                        | "mov"
-                        | "m4v"
-                        | "webm"
-                        | "mkv"
-                        | "wav"
-                        | "mp3"
-                        | "ogg"
-                        | "flac"
-                        | "aac"
-                        | "m4a"
-                )
-            })
-            .unwrap_or_else(|| match media_type {
-                "video/mp4" => "mp4".into(),
-                "video/quicktime" => "mov".into(),
-                "video/webm" => "webm".into(),
-                "video/x-matroska" => "mkv".into(),
-                "audio/wav" | "audio/x-wav" => "wav".into(),
-                "audio/mpeg" => "mp3".into(),
-                "audio/ogg" => "ogg".into(),
-                "audio/flac" => "flac".into(),
-                "audio/aac" => "aac".into(),
-                "audio/mp4" => "m4a".into(),
-                _ => "bin".into(),
-            })
-    }
-
-    let mut out = std::collections::BTreeMap::new();
-    let objects = profile.join("media-cache").join("objects");
-    if std::fs::create_dir_all(&objects).is_err() {
-        return out;
-    }
-    let assets = published
-        .snapshot
-        .root()
-        .and_then(|root| root.get("assets"));
-    for item in published.media.iter() {
-        let id = item.id.to_string();
-        // Proxy bytes never stand in for an original (plan §6), whether the
-        // asset says so or the first launch found the original gone.
-        if pm_builtins::delivery::embedded_proxy(&published.snapshot, &id)
-            || published.media.is_proxy_only(&id)
-        {
-            continue;
-        }
-        if let MediaSource::File { path, length, .. } = &item.source
-            && path
-                .extension()
-                .is_some_and(|extension| extension != "media")
-        {
-            if std::fs::metadata(path).is_ok_and(|metadata| metadata.len() == *length) {
-                out.insert(id, path.clone());
-            }
-            continue;
-        }
-        let asset = assets.and_then(|assets| assets.get(&id));
-        // The macOS media cache's object key: content-addressed when the
-        // digest is known, so both platforms share materialized originals.
-        let key = {
-            use sha2::Digest as _;
-            let hash = match &item.source {
-                MediaSource::Embedded {
-                    sha256: Some(hash), ..
-                }
-                | MediaSource::File {
-                    sha256: Some(hash), ..
-                } => hash.clone(),
-                MediaSource::Embedded { file, offset, .. } => {
-                    format!(
-                        "{:x}",
-                        sha2::Sha256::digest(format!("{}\0{offset}\0{}", file.hash, item.length()))
-                    )
-                }
-                MediaSource::File { path, .. } => format!(
-                    "{:x}",
-                    sha2::Sha256::digest(format!(
-                        "{}\0{}\0{}",
-                        path.display(),
-                        item.revision,
-                        item.length()
-                    ))
-                ),
-                MediaSource::Memory(bytes) => format!("{:x}", sha2::Sha256::digest(bytes)),
-            };
-            hash
-        };
-        let path = objects.join(format!(
-            "{}.{}",
-            key,
-            extension(&item.media_type.to_string(), asset)
-        ));
-        let present =
-            std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() == item.length());
-        let copied = if present {
-            true
-        } else {
-            static STAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            // Unique per copy: concurrent jobs must never unlink each
-            // other's staged bytes before the rename.
-            let staged = path.with_extension(format!(
-                "{}-{}.tmp",
-                std::process::id(),
-                STAGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            ));
-            let copied = item.copy_to(&staged).is_ok() && std::fs::rename(&staged, &path).is_ok();
-            if !copied {
-                let _ = std::fs::remove_file(&staged);
-            }
-            copied
-        };
-        if copied {
-            out.insert(id, path);
-        }
-    }
-    // Linked originals already have public document descriptors. Reopened
-    // projects can record them solely by `sourcePath`/`path` before the media
-    // store verifies them again; resolve those like the macOS catalog does.
-    let owners = published
-        .snapshot
-        .root()
-        .and_then(|root| root.get("nativeMediaVersions"))
-        .and_then(|versions| versions.get("owners"));
-    if let Some(pm_model::NodeKind::Object(assets)) = assets.map(pm_model::Node::kind) {
-        for (id, value) in assets.iter() {
-            let id = id.to_string();
-            // Ownership selects verified bytes; old path metadata is not
-            // authority to substitute a different original on failure.
-            if out.contains_key(&id)
-                || value.get("originalVersion").is_some()
-                || owners.and_then(|m| m.get(&id)).is_some()
-                || pm_builtins::delivery::embedded_proxy(&published.snapshot, &id)
-                || published.media.is_proxy_only(&id)
-            {
-                continue;
-            }
-            if let Some(p) = value
-                .get("sourcePath")
-                .or_else(|| value.get("path"))
-                .and_then(crate::node_string)
-            {
-                let p = Path::new(p);
-                let p = if p.is_absolute() {
-                    p.to_path_buf()
-                } else {
-                    published
-                        .path
-                        .as_deref()
-                        .and_then(Path::parent)
-                        .unwrap_or(Path::new("."))
-                        .join(p)
-                };
-                if p.is_file() {
-                    out.insert(id, p);
-                }
-            }
-        }
-    }
-    out
+    crate::media::speech_originals(
+        &published.snapshot,
+        &published.media,
+        published.path.as_deref(),
+        profile,
+        ids,
+    )
 }
+
+pub fn original(published: &Published, profile: &Path, asset: &str) -> Option<PathBuf> {
+    originals(published, profile, [asset]).remove(asset)
+}
+
+pub fn clip_originals(
+    published: &Published,
+    profile: &Path,
+    comp: &Value,
+) -> std::collections::BTreeMap<String, PathBuf> {
+    let ids = comp["layers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|l| matches!(l["type"].as_str(), Some("video" | "audio")))
+        .filter_map(|l| l["d"]["asset"].as_str());
+    originals(published, profile, ids)
+}
+
 /// Transcribes each target's visible source span and segments the words.
 /// Blocking: run it off main. `progress` gets 0…1 for the whole job.
 pub fn generate(
@@ -415,101 +253,12 @@ pub fn generate(
     progress: Arc<dyn Fn(f64) + Send + Sync>,
     wording: &Wording,
 ) -> Result<Outcome, Failure> {
-    let originals = originals(published, profile);
-    let transcripts = crate::transcripts::shared(profile);
-    let mut heard = vec![];
-    let mut language = None;
-    for (i, target) in targets.iter().enumerate() {
-        if cancel.load(Ordering::Acquire) {
-            return Err(Failure::Cancelled);
-        }
-        let clip = clip_timing(published, target)?;
-        let [start, end] = clip.visible_source_range();
-        let path = originals.get(&target.asset).cloned().ok_or_else(|| {
-            Failure::Failed(format!(
-                "The media of “{}” is offline. Relink it first.",
-                target.name
-            ))
-        })?;
-        // The file's dialogue read, when one is kept: its words are aligned
-        // and on the measured sound, the same edges the cuts were made on,
-        // so captions keep sync across every cut (reading each kept piece
-        // again timed words a little differently at each piece's edges).
-        // A word counts in a piece when most of it plays there.
-        if let Some(reading) = crate::dialogue::kept_reading(&path, profile) {
-            let shown: Vec<CaptionWord> = reading
-                .words
-                .iter()
-                .filter(|w| {
-                    let len = (w.end - w.start).max(1e-6);
-                    w.end.min(end) - w.start.max(start) >= len / 2. && !reading.heard_only(w)
-                })
-                .map(|w| CaptionWord {
-                    text: w.text.trim().into(),
-                    start: w.start,
-                    end: w.end,
-                })
-                .filter(|w| !w.text.is_empty())
-                .collect();
-            heard.extend(map_words_to_composition(&shown, &clip));
-            progress((i as f64 + 1.) / targets.len() as f64);
-            continue;
-        }
-        let total = targets.len() as f64;
-        let report = progress.clone();
-        let transcript = transcripts.transcribe(
-            transcription::Request {
-                path,
-                start: (start > 0.).then_some(start),
-                end: (end > start).then_some(end),
-                language: None,
-                word_timestamps: true,
-                background: None,
-            },
-            cancel.clone(),
-            move |p| report((i as f64 + p.clamp(0., 1.)) / total),
-        )?;
-        if cancel.load(Ordering::Acquire) {
-            return Err(Failure::Cancelled);
-        }
-        language = language.or(transcript.language.clone());
-        heard.extend(map_words_to_composition(&words(&transcript), &clip));
-    }
-    if heard.is_empty() {
-        return Ok(Outcome::Empty);
-    }
-    heard.sort_by(|a, b| a.start.total_cmp(&b.start));
-    let aspect = targets.first().map_or(16. / 9., |t| t.aspect);
-    let mut heard = replace_words(&heard, &wording.replace);
-    // A cut that took a sentence's first words leaves its next word opening
-    // it: on a capital (w238).
-    capitalize_sentence_starts(&mut heard);
-    let options = SegmentOptions {
-        max_words: wording.max_words,
-        ..segment_options(aspect)
+    let source = Source::Selection {
+        cancel,
+        progress,
+        transcripts: crate::transcripts::shared(profile),
     };
-    // Each clip's edges are joins: a cue never reads across a cut.
-    let joins: Vec<f64> = targets
-        .iter()
-        .flat_map(|t| [t.from, t.from + t.dur])
-        .collect();
-    let cues = segment_words_at_joins(&heard, options, &joins, &mut || pm_kernel::new_id("cue"));
-    let end = targets
-        .first()
-        .and_then(|t| composition(published, t.comp.as_deref()))
-        .and_then(|(_, comp)| comp["dur"].as_f64())
-        .unwrap_or(f64::INFINITY);
-    let cues = within(cues, end);
-    let name = match targets {
-        [one] => format!("{} Captions", one.name),
-        _ => "Captions".into(),
-    };
-    Ok(Outcome::Captions {
-        count: cues.len(),
-        cues: serde_json::to_value(&cues).unwrap_or_default(),
-        language,
-        name,
-    })
+    caption(published, targets, profile, wording, source)
 }
 
 /// Captions from the edit as it plays: every audio and video piece of the
@@ -524,46 +273,138 @@ pub fn from_edit(
     profile: &Path,
     wording: &Wording,
 ) -> Result<Outcome, Failure> {
-    let ids: Vec<String> = comp["layers"]
+    let ids = comp["layers"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|l| l["enabled"] != false && l["hidden"] != true)
-        .filter_map(|l| l["id"].as_str().map(str::to_owned))
-        .collect();
-    let mut targets = targets(comp, &ids);
+        .filter_map(|l| l["id"].as_str());
+    let mut targets = targets_by_id(comp, ids);
     for t in &mut targets {
         t.comp = Some(comp_id.to_owned());
     }
-    let originals = originals(published, profile);
-    let mut heard: Vec<CaptionWord> = vec![];
-    for target in &targets {
+    let end = comp["dur"].as_f64().unwrap_or(f64::INFINITY);
+    caption(published, &targets, profile, wording, Source::Edit { end })
+}
+
+enum Source<'a> {
+    Selection {
+        cancel: &'a Arc<AtomicBool>,
+        progress: Arc<dyn Fn(f64) + Send + Sync>,
+        transcripts: Arc<crate::transcripts::Transcripts>,
+    },
+    Edit {
+        end: f64,
+    },
+}
+
+/// Both caption commands share one timed reading per original. A selection
+/// includes a word when at least half plays. Edits use the cut review's
+/// strict midpoint rule and discard short remnants at joins.
+fn visible_words(
+    reading: &crate::dialogue::WordRanges,
+    start: f64,
+    end: f64,
+    edit: bool,
+) -> Vec<CaptionWord> {
+    reading
+        .written(start, end)
+        .filter(|w| {
+            if edit {
+                let mid = (w.start + w.end) / 2.;
+                let sliver =
+                    w.end - w.start < 0.05 && (w.start - start < 0.01 || end - w.end < 0.01);
+                mid > start && mid < end && !sliver
+            } else {
+                w.end.min(end) - w.start.max(start) >= (w.end - w.start).max(1e-6) / 2.
+            }
+        })
+        .filter_map(|w| {
+            let text = w.text.trim();
+            (!text.is_empty()).then(|| CaptionWord {
+                text: text.into(),
+                start: w.start,
+                end: w.end,
+            })
+        })
+        .collect()
+}
+
+fn caption(
+    published: &Published,
+    targets: &[Target],
+    profile: &Path,
+    wording: &Wording,
+    source: Source<'_>,
+) -> Result<Outcome, Failure> {
+    let originals = originals(published, profile, targets.iter().map(|t| t.asset.as_str()));
+    let edit = matches!(source, Source::Edit { .. });
+    let mut readings = HashMap::new();
+    let mut seen = HashMap::new();
+    let mut heard = Vec::new();
+    let mut language = None;
+    let total = targets.len() as f64;
+    for (i, target) in targets.iter().enumerate() {
+        if let Source::Selection { cancel, .. } = &source
+            && cancel.load(Ordering::Acquire)
+        {
+            return Err(Failure::Cancelled);
+        }
         let clip = clip_timing(published, target)?;
         let [start, end] = clip.visible_source_range();
-        let path = originals.get(&target.asset).cloned().ok_or_else(|| {
-            Failure::Failed(format!("The media of “{}” is offline. Relink it first.", target.name))
-        })?;
-        let reading = crate::dialogue::kept_reading(&path, profile).ok_or_else(|| {
+        let path = originals.get(&target.asset).ok_or_else(|| {
             Failure::Failed(format!(
-                "“{}” has no dialogue read yet: read it first (pm.media.understand(asset, {{ dialogue: true }})).",
+                "The media of “{}” is offline. Relink it first.",
                 target.name
             ))
         })?;
-        let shown: Vec<CaptionWord> = reading
-            .words
-            .iter()
-            .filter(|w| {
-                let mid = (w.start + w.end) / 2.;
-                // A sliver under 50 ms at a piece's edge is what a cut left
-                // of a word, not a word that plays (w227: "uh," 0.02 s).
-                let sliver = w.end - w.start < 0.05 && (w.start - start < 0.01 || end - w.end < 0.01);
-                mid > start && mid < end && !sliver && !reading.heard_only(w)
-            })
-            .map(|w| CaptionWord { text: w.text.trim().into(), start: w.start, end: w.end })
-            .filter(|w| !w.text.is_empty())
-            .collect();
+        let reading = readings.entry(path).or_insert_with(|| {
+            crate::dialogue::kept_reading(path, profile).map(crate::dialogue::WordRanges::new)
+        });
+        let shown = if let Some(reading) = reading {
+            let words = visible_words(reading, start, end, edit);
+            if let Source::Selection { progress, .. } = &source {
+                progress((i as f64 + 1.) / total);
+            }
+            words
+        } else if let Source::Selection {
+            cancel,
+            progress,
+            transcripts,
+        } = &source
+        {
+            let report = progress.clone();
+            let transcript = transcripts.transcribe(
+                transcription::Request {
+                    path: path.clone(),
+                    start: (start > 0.).then_some(start),
+                    end: (end > start).then_some(end),
+                    language: None,
+                    word_timestamps: true,
+                    background: None,
+                },
+                Arc::clone(cancel),
+                move |p| report((i as f64 + p.clamp(0., 1.)) / total),
+            )?;
+            if cancel.load(Ordering::Acquire) {
+                return Err(Failure::Cancelled);
+            }
+            language = language.or_else(|| transcript.language.clone());
+            words(&transcript)
+        } else {
+            return Err(Failure::Failed(format!(
+                "“{}” has no dialogue read yet: read it first (pm.media.understand(asset, {{ dialogue: true }})).",
+                target.name
+            )));
+        };
         for w in map_words_to_composition(&shown, &clip) {
-            if !heard.iter().any(|h| h.text == w.text && (h.start - w.start).abs() < 1e-3) {
+            if !edit
+                || crate::intent::record_time(
+                    seen.entry(w.text.clone()).or_default(),
+                    w.start,
+                    1e-3,
+                )
+            {
                 heard.push(w);
             }
         }
@@ -572,29 +413,40 @@ pub fn from_edit(
         return Ok(Outcome::Empty);
     }
     heard.sort_by(|a, b| a.start.total_cmp(&b.start));
-    let aspect = targets.first().map_or(16. / 9., |t| t.aspect);
-    let mut heard = replace_words(&heard, &wording.replace);
+    if !wording.replace.is_empty() {
+        heard = replace_words(&heard, &wording.replace);
+    }
     capitalize_sentence_starts(&mut heard);
     let options = SegmentOptions {
         max_words: wording.max_words,
-        ..segment_options(aspect)
+        ..segment_options(targets.first().map_or(16. / 9., |t| t.aspect))
     };
-    // Each piece's edges are joins: a cue never reads across a cut.
-    let joins: Vec<f64> = targets
+    let joins: Vec<_> = targets
         .iter()
         .flat_map(|t| [t.from, t.from + t.dur])
         .collect();
     let cues = segment_words_at_joins(&heard, options, &joins, &mut || pm_kernel::new_id("cue"));
-    // Never past the composition's end (w227: a reel's last cues ran on).
-    let cues = within(cues, comp["dur"].as_f64().unwrap_or(f64::INFINITY));
-    if cues.is_empty() {
+    let end = match source {
+        Source::Edit { end } => end,
+        Source::Selection { .. } => targets
+            .first()
+            .and_then(|t| composition_node(published, t.comp.as_deref()))
+            .and_then(|comp| pm_model::json::to_serde(comp.get("dur")?).ok()?.as_f64())
+            .unwrap_or(f64::INFINITY),
+    };
+    let cues = within(cues, end);
+    if edit && cues.is_empty() {
         return Ok(Outcome::Empty);
     }
+    let name = match targets {
+        [one] if !edit => format!("{} Captions", one.name),
+        _ => "Captions".into(),
+    };
     Ok(Outcome::Captions {
         count: cues.len(),
         cues: serde_json::to_value(&cues).unwrap_or_default(),
-        language: None,
-        name: "Captions".into(),
+        language,
+        name,
     })
 }
 
@@ -930,6 +782,35 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+    #[test]
+    fn selection_and_edit_keep_their_own_word_boundary_rules() {
+        let word = |text: &str, start, end| pm_transcribe::pipeline::Word {
+            text: text.into(),
+            start,
+            end,
+            confidence: None,
+        };
+        let reading = crate::dialogue::WordRanges::new(Arc::new(crate::dialogue::Reading {
+            words: vec![
+                word("half", 0.75, 1.25),
+                word(" spoken ", 1.3, 1.6),
+                word("inferred", 1.7, 1.9),
+                word("edge", 1.98, 2.),
+            ],
+            recovered: vec![],
+            value: json!({"fillers":[{"start":1.7,"end":1.9,"note":"heard, not written"}]}),
+        }));
+        let texts = |edit| {
+            visible_words(&reading, 1., 2., edit)
+                .into_iter()
+                .map(|w| w.text)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(texts(false), ["half", "spoken", "edge"]);
+        assert_eq!(texts(true), ["spoken"]);
+    }
+
     #[test]
     fn only_selected_clips_with_media_are_captionable() {
         let comp = json!({"layers":[
@@ -967,7 +848,11 @@ mod tests {
         let comp = json!({"w":1080,"h":1920,"layers":[
             {"id":"a","type":"video","name":"Talk","from":0,"dur":10,"d":{"asset":"m1"}}]});
         let found = targets(&comp, &["a".into()]);
-        let cues = segment_words(&words, segment_options(found[0].aspect), &mut || "c".into());
+        let cues = pm_captions::generate::segment_words(
+            &words,
+            segment_options(found[0].aspect),
+            &mut || "c".into(),
+        );
         assert!(cues.len() >= 3, "{cues:?}");
         for cue in &cues {
             assert!(

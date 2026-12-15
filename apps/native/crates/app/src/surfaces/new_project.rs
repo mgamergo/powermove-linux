@@ -98,14 +98,14 @@ pub fn current_format(published: Option<&pm_kernel::Published>) -> Option<Format
     let open = snapshot.open_comp();
     let comp = pm_kernel::model::comp_node(root, open.as_deref()).unwrap_or(root);
     let get = |key: &str| comp.get(key).or_else(|| root.get(key));
-    let number = |key: &str| get(key).and_then(crate::node_number);
+    let number = |key: &str| get(key).and_then(pm_model::Node::as_f64);
     Some(Format {
         width: number("w")? as u32,
         height: number("h")? as u32,
         fps: number("fps")?,
         duration: number("dur")?,
         background: get("bg")
-            .and_then(crate::node_string)
+            .and_then(pm_model::Node::as_str)
             .map_or_else(|| default_format().background, str::to_owned),
     })
 }
@@ -524,8 +524,7 @@ pub(crate) fn project_value(id: &str, values: &NewProject) -> Result<Value, Fail
         f64::from(values.mastering_peak),
     )
     .map_err(|_| Failure::Service(ServiceErrorCode::InvalidInput))?;
-    pm_model::json::parse(&value.to_string())
-        .map_err(|_| Failure::Service(ServiceErrorCode::InvalidData))
+    pm_model::json::from_serde(&value).map_err(|_| Failure::Service(ServiceErrorCode::InvalidData))
 }
 
 fn valid_colour(value: &str) -> bool {

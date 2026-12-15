@@ -101,7 +101,7 @@ impl Clip {
             .get("d")
             .and_then(|d| values::text(d, "asset"))
             .and_then(|id| cx.root().get("assets")?.get(id)?.get("dur"))
-            .and_then(crate::model::number_of)
+            .and_then(pm_model::Node::as_f64)
             .filter(|d| d.is_finite())
             .map_or(0., |d| ((d - self.trim) / self.rate - self.dur).max(0.))
     }
@@ -145,7 +145,7 @@ impl Clip {
                 .get("assets")
                 .and_then(|a| a.get(asset))
                 .and_then(|a| a.get("dur"))
-                .and_then(crate::model::number_of)
+                .and_then(pm_model::Node::as_f64)
                 .filter(|n| n.is_finite());
             if !duration.is_some_and(|d| self.trim + self.dur * self.rate <= d + EPS) {
                 return Err(invalid("The edit exceeds available source handles."));

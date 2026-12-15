@@ -1,8 +1,4 @@
 //! Explicit, measured ownership of reference gaps. This is a ratchet, not a skip.
-//!
-//! Compiled into more than one test binary, each of which uses the part it
-//! needs, so an item unused here is not unused everywhere.
-#![allow(dead_code)]
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};

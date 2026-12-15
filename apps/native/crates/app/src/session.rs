@@ -1,4 +1,5 @@
 use crate::seams::file_drop::FileDrops;
+#[cfg(target_os = "macos")]
 use crate::shader_panel::ShaderPanelController as _;
 use crate::{panels, platform, platform::PlatformIo};
 use gpui::{prelude::*, *};
@@ -10,7 +11,7 @@ use pm_kernel::{
     *,
 };
 use pm_protocol::{
-    clock::{TransportCommand, TransportState},
+    clock::TransportCommand,
     common::{PlaybackRate, TICKS_PER_SECOND, Ticks},
 };
 use pm_shell::{Command as ShellCommand, Host};
@@ -2093,7 +2094,7 @@ impl Controller {
         let Some(published) = self.published.clone() else {
             return;
         };
-        let index = pm_panel_timeline::TimelineIndex::from_snapshot(&published.snapshot);
+        let index = pm_panel_timeline::TimelineIndex::for_snapshot(&published.snapshot);
         let owner = index.locking_layer(layer_id);
         let owner_id = owner
             .map(|l| l.id.clone())
@@ -2126,7 +2127,7 @@ impl Controller {
             self.note(message, cx);
             return;
         };
-        let index = pm_panel_timeline::TimelineIndex::from_snapshot(&published.snapshot);
+        let index = pm_panel_timeline::TimelineIndex::for_snapshot(&published.snapshot);
         let mut owners = Vec::new();
         for id in index.expanded_ids(published.selection.layers()) {
             if let Some(owner) = index.locking_layer(&id)
@@ -3241,7 +3242,7 @@ impl Controller {
             .document
             .root()
             .and_then(|r| r.get("name"))
-            .and_then(crate::node_string)
+            .and_then(pm_model::Node::as_str)
             .unwrap_or("Untitled");
         // Named as its Home card names it: a project still "Untitled" saved
         // as "RC Edit.pmv" reads "RC Edit" in its tab, the window title and
@@ -3464,10 +3465,7 @@ impl Controller {
             )
             && let Some(viewer) = &self.viewer
         {
-            #[cfg(target_os = "macos")]
             viewer.input_event(input);
-            #[cfg(not(target_os = "macos"))]
-            let _ = input;
         }
         let pending = self
             .kernel
@@ -4197,18 +4195,7 @@ impl Controller {
             .borrow_mut()
             .show(&owner, alert, cx)
             .answer;
-        let (tx, rx) = async_channel::bounded(1);
-        cx.spawn(async move |_, _| {
-            let answer = answer
-                .recv()
-                .await
-                .ok()
-                .flatten()
-                .map(|outcome| outcome.action);
-            let _ = tx.try_send(answer);
-        })
-        .detach();
-        rx
+        crate::alert::forward_actions(answer, cx)
     }
 
     #[cfg(target_os = "macos")]
@@ -4926,6 +4913,7 @@ impl Controller {
                 #[cfg(target_os = "linux")]
                 cx.defer(crate::lifecycle::reconcile_quit);
             });
+            drop(operation);
         })
         .detach();
     }
@@ -5183,7 +5171,7 @@ impl Controller {
             .snapshot
             .root()
             .and_then(|r| r.get("name"))
-            .and_then(crate::node_string)
+            .and_then(pm_model::Node::as_str)
             .unwrap_or("Untitled")
             .to_owned();
         self.message = format!("“{name}” stopped after an internal error. Reopen it to recover.");
@@ -5635,7 +5623,7 @@ impl Controller {
         let media = self.media.clone();
         self.background = composition
             .get("bg")
-            .and_then(crate::node_string)
+            .and_then(pm_model::Node::as_str)
             .and_then(panels::parse_background);
         #[cfg(target_os = "linux")]
         let surface = Some(pm_engine_service::runtime::ViewerSurface::engine_handle(
@@ -5963,7 +5951,7 @@ impl Controller {
             .as_ref()
             .and_then(|p| p.snapshot.document.root())
             .and_then(|r| r.get("name"))
-            .and_then(crate::node_string)
+            .and_then(pm_model::Node::as_str)
             .unwrap_or("Untitled")
             .to_owned()
     }
@@ -7028,8 +7016,6 @@ impl Controller {
                 .detach();
             }
             "agent.undoTurn" => self.undo_agent_turn(cx),
-            // Clicking the working agent pill or invoking steer opens the Agent
-            // panel directly instead of popping up the floating steer box.
             "agent.steer" => self.toggle_agent(window, cx),
             "agent.pause" => {
                 let Some(session) = &self.session else {
@@ -7753,7 +7739,7 @@ impl Controller {
                     && self.viewer.as_ref().is_some_and(|v| {
                         v.status()
                             .clock
-                            .is_some_and(|c| c.state == TransportState::Stopped)
+                            .is_some_and(|c| c.state == pm_protocol::clock::TransportState::Stopped)
                     })
                 {
                     self.seek(at);
@@ -7818,12 +7804,12 @@ impl Controller {
                     p.snapshot
                         .root()
                         .and_then(|r| r.get("w"))
-                        .and_then(crate::node_number)
+                        .and_then(pm_model::Node::as_f64)
                         .unwrap_or(1920.),
                     p.snapshot
                         .root()
                         .and_then(|r| r.get("h"))
-                        .and_then(crate::node_number)
+                        .and_then(pm_model::Node::as_f64)
                         .unwrap_or(1080.),
                 );
                 self.message = if p.dirty {
@@ -9034,14 +9020,14 @@ fn composition_frame(composition: &pm_model::Node) -> ([f64; 2], Option<u32>) {
     let number = |key: &str, default| {
         composition
             .get(key)
-            .and_then(crate::node_number)
+            .and_then(pm_model::Node::as_f64)
             .unwrap_or(default)
     };
     (
         composition_size(number("w", 1920.), number("h", 1080.)),
         composition
             .get("bg")
-            .and_then(crate::node_string)
+            .and_then(pm_model::Node::as_str)
             .and_then(panels::parse_background),
     )
 }
@@ -9067,7 +9053,7 @@ pub fn composition_duration(p: &Published) -> f64 {
                 .unwrap_or(root)
                 .get("dur")
         })
-        .and_then(crate::node_number)
+        .and_then(pm_model::Node::as_f64)
         .unwrap_or(1.)
         .max(0.001)
 }
@@ -9078,12 +9064,7 @@ impl Controller {
     }
 }
 fn composition_rate(composition: &pm_model::Node) -> pm_time::Rate {
-    let rational = composition.get("fpsRational").map(|n| n.to_value());
-    pm_model::ingest::IngestRate::from_document(
-        pm_model::ingest::fps_rational_of(rational.as_ref()),
-        composition.get("fps").and_then(crate::node_number),
-    )
-    .map_or(pm_time::Rate::FPS_30, |r| r.rate)
+    pm_model::IngestRate::of_composition(composition).map_or(pm_time::Rate::FPS_30, |r| r.rate)
 }
 
 /// Status note for a save in flight, including saves started by MCP or the
@@ -9817,7 +9798,7 @@ impl Controller {
             .as_ref()
             .map(|s| s.project.clone())
             .ok_or_else(|| "No open project".to_owned())?;
-        let patch_model = pm_model::json::parse(&patch.to_string()).map_err(|e| e.to_string())?;
+        let patch_model = pm_model::json::from_serde(patch).map_err(|e| e.to_string())?;
         let state = self.kernel.state();
         let mut preview_ui = state
             .ui

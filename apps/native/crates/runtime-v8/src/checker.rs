@@ -1,5 +1,5 @@
-//! The agent-script type checker: TypeScript 5.9.3's own checker (vendored
-//! unmodified in `checker/`) in a V8 isolate on its own thread. A script that
+//! The agent-script type checker: TypeScript 5.9.3's own checker (pinned
+//! by the native JS packages) in a V8 isolate on its own thread. A script that
 //! does not type-check against its run's `pm` declarations never runs.
 //!
 //! The isolate stays warm between checks: the es2022 lib and the declarations
@@ -19,8 +19,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const TYPESCRIPT: &str = include_str!("../checker/typescript-5.9.3.js");
-const LIB: &str = include_str!("../checker/lib.es2022.d.ts");
+const TYPESCRIPT: &str = include_str!(concat!(env!("OUT_DIR"), "/typescript.js"));
+const LIB: &str = include_str!(concat!(env!("OUT_DIR"), "/lib.es2022.d.ts"));
 const HOST: &str = include_str!("../checker/host.js");
 const MIB: usize = 1024 * 1024;
 /// TypeScript's own heap while checking: the lib, the declarations and one

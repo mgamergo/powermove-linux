@@ -41,6 +41,9 @@ blake3 = "1.8"
 serde_json.workspace = true
 
 [dev-dependencies]
+# Compile the reference renderers once and run their own tests once per workspace.
+support = { package = "pm-render-test-support", path = "tests/support" }
+pm-memory = { path = "../pm-memory" }
 pm-gpu = { path = "../pm-gpu", features = ["test-admission"] }
 pm-paths = { path = "../pm-paths" }
 # Parallel test fixtures wait for a compiler slot (pm-glsl `test-admission`).
@@ -54,8 +57,6 @@ pm-edit = { path = "../pm-edit" }
 # Proxies of an older project's clips select the frames their originals do.
 pm-proxy = { path = "../pm-proxy" }
 pm-text = { path = "../pm-text", features = ["system", "render"] }
-read-fonts = "0.45"
-png = "0.18"
 resvg = { version = "=0.48.1", default-features = false, features = ["raster-images"] }
 tiny-skia = "=0.12.0"
 usvg = { version = "=0.48.1", default-features = false, features = ["text", "system-fonts"] }

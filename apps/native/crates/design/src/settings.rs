@@ -150,6 +150,23 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// Placeholder inside the Project header's poster frame, in points.
+    pub const POSTER_SYMBOL: f32 = 18.;
+
+    /// Background and ink of a category tile. Panels provide the neutral fallback.
+    pub fn extension_badge_colors(category: &str) -> (u32, u32) {
+        match category {
+            "Effects" => (0x1f92d3, 0xbde3f8),
+            "Tools" => (0x9a7b12, 0xeee0a8),
+            "Built-in Forks" => (0x1c8a60, 0xb6e0c8),
+            "Transitions" => (0x5c8a2a, 0xd0e4a8),
+            "Themes" => (0xb0339d, 0xefc3e6),
+            "Commands" => (0x2f4558, 0xc2d0dc),
+            "Layers" => (0xc23a18, 0xf8c8b8),
+            _ => (0x5b6268, 0xd4d8dc),
+        }
+    }
+
     pub fn of(scheme: Scheme) -> Self {
         let dark = scheme == Scheme::Dark;
         Self {
@@ -338,6 +355,12 @@ pub struct Welcome {
     pub field_radius: f32,
 }
 
+impl Default for Welcome {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Welcome {
     pub const fn new() -> Self {
         Self {
@@ -391,6 +414,12 @@ pub struct TextSize {
     pub x4l: f32,
 }
 
+impl Default for TextSize {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TextSize {
     pub const fn new() -> Self {
         Self {
@@ -418,6 +447,12 @@ pub struct Ink {
     pub edge: f32,
     /// An accent tint behind a mark.
     pub tint: f32,
+}
+
+impl Default for Ink {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Ink {

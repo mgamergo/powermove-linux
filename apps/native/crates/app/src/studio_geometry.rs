@@ -160,8 +160,8 @@ pub(crate) fn flat_view_snapshot(p: &pm_kernel::Published) -> pm_kernel::documen
     let main = comp.is_empty()
         || root
             .get("compId")
-            .map(|n| n.to_value())
-            .is_none_or(|v| v.as_str().is_none_or(|id| id == comp));
+            .and_then(pm_model::Node::as_str)
+            .is_none_or(|id| id == comp);
     let path: Vec<PathPart> = if main {
         vec![PathPart::Key("layers".into())]
     } else {
@@ -171,10 +171,10 @@ pub(crate) fn flat_view_snapshot(p: &pm_kernel::Published) -> pm_kernel::documen
             PathPart::Key("layers".into()),
         ]
     };
-    let Some(layers) = root.lookup(&path).map(|n| n.to_value()) else {
+    let Some(layers) = root.lookup(&path) else {
         return snapshot;
     };
-    let Ok(layers) = pm_scene3d::from_model(&layers) else {
+    let Ok(layers) = pm_scene3d::from_model(layers) else {
         return snapshot;
     };
     let Some(layers) = layers.as_array() else {

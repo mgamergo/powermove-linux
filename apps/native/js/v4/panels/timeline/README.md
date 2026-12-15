@@ -200,8 +200,6 @@ Only the timeline package's dependency entries changed subsequently.
 - `cargo test --locked -p pm-panel-timeline -p pm-kernel`: **404 passed**:
   131 timeline (114 existing + 17 adapter) and 273 kernel. One existing optional
   private-profile kernel test is ignored; no failures.
-- `cargo test --locked --manifest-path crates/panel-timeline/isolated/Cargo.toml -p pm-panel-timeline --target-dir target`:
-  **131 passed**, no failures or ignored tests. Both owned lockfiles are current.
 - `bun test` in `apps/native/js/v4`: **226 passed**, including **54 timeline
   tests**, **18 snapshots**; no failures/skips. All specified states have
   validated tree snapshots; incomplete visuals remain identified above.

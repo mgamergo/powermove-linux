@@ -9,6 +9,7 @@
 //! `add` puts a solid on top; `delete` removes the ones it added.
 use std::time::{Duration, Instant};
 
+use pm_kernel::commands::layers::Restack;
 use pm_kernel::commands::properties::SetProperty;
 use pm_kernel::commands::{KeyframeCommand, PropertyCommand};
 use pm_kernel::project_io::{OpenOptions, SaveOptions, SaveTarget, open_project};
@@ -42,6 +43,15 @@ fn edit(kind: &str, layer: &str, n: usize) -> Command {
             layer_id: layer.into(),
             visible: n % 2 == 1,
         },
+        "restack" => LayerCommand::Restack {
+            layer_ids: vec![layer.into()],
+            to: if n.is_multiple_of(2) {
+                Restack::Front
+            } else {
+                Restack::Back
+            },
+        }
+        .into(),
         "delete" => LayerCommand::Delete {
             layer_ids: vec![format!("{layer}add{n}")],
         }
@@ -119,7 +129,9 @@ fn run(layers: usize) -> bool {
     let ids = pm_kernel::synthetic::main_layer_ids(layers);
     let targets = [ids[ids.len() / 2].clone(), "c7L3".to_owned()];
     let mut ok = true;
-    for kind in ["move", "keyframe", "rename", "toggle", "add", "delete"] {
+    for kind in [
+        "move", "keyframe", "rename", "toggle", "add", "delete", "restack",
+    ] {
         for target in &targets {
             let (mut actor_work, mut round) = (vec![], vec![]);
             for n in 0..RUNS {

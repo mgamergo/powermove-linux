@@ -573,6 +573,17 @@ cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml \
   --exclude pm-native-s3-spike --exclude pm-native-s5-spike
 ```
 
+The kernel’s storage checks run the original v1.2 and v1.3 readers on
+synthetic projects. They load the same commits as the Linux workflow and
+need no local release tags. In a shallow clone, fetch the two revisions
+before running those checks.
+
+```sh
+git fetch --depth=1 --filter=blob:none origin \
+  07ed5fa17ee640659cb075f9cad1af2095011d60 \
+  3a4edb1f912eb2ab05af821406ac1181d35dee1e
+```
+
 The built-in panel crate also builds on Linux. Its build script bundles the
 actual panel sources with Bun and uses `pm-runtime-v8` and its pinned prebuilt
 Linux V8 archive. Install the panel dependencies before building:

@@ -2963,17 +2963,7 @@ pub fn to_rgba8(rgba: &[f32]) -> Vec<u8> {
         rgba.len().is_multiple_of(4),
         "RGBA has four channels per pixel"
     );
-    rgba.chunks_exact(4)
-        .flat_map(|p| {
-            crate::convert::rgba8_pixel(
-                [p[0], p[1], p[2], p[3]],
-                WorkingEncoding::Standard,
-                AlphaOutput::None,
-                crate::settings::ColorTags::SrgbImage,
-                [0.0; 3],
-            )
-        })
-        .collect()
+    crate::raster::encode_rgba8_f32(rgba, pm_protocol::snapshot::SnapshotPixels::Opaque)
 }
 
 /// Encodes an opaque RGBA8 image as baseline JPEG (4:2:0) at `quality` in

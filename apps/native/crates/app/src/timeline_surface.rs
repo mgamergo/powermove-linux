@@ -3355,7 +3355,12 @@ impl TimelineSurface {
             });
         let across = match (&layer, edge) {
             (Some(layer), Some(edge)) if self.model.mode == TimelineMode::Tracks => {
-                crate::transitions::neighbour(&self.model.index, &self.model.reveal, layer, edge)
+                crate::transitions::neighbour(
+                    &self.model.index,
+                    &self.model.track_layout(),
+                    layer,
+                    edge,
+                )
             }
             _ => None,
         };
@@ -4952,7 +4957,7 @@ impl TimelineSurface {
                     .ok()
                     .map(|f| (f.duration, f.offset))
                 } else {
-                    let length = clip.get("dur")?.to_value().as_f64()?;
+                    let length = clip.get("dur")?.as_f64()?;
                     let duration = if drag.part == 0 {
                         drag.duration
                     } else {
@@ -5167,12 +5172,11 @@ impl TimelineSurface {
                         if motion
                             .sample(
                                 f64::from(event.position.x),
+                                None,
                                 f64::from(threshold),
-                                1.,
-                                0.5,
+                                pm_surface::kit::NumberFacts::PROPERTY,
                                 event.modifiers.shift,
                                 event.modifiers.alt,
-                                (-f64::MAX, f64::MAX),
                             )
                             .is_none()
                         {
@@ -5362,27 +5366,19 @@ impl TimelineSurface {
                 }
                 let property_delta = property_motion.as_mut().and_then(|motion| {
                     let threshold = f64::from(self.tokens.metrics.drag_threshold);
-                    if !just_began_property && let Some(dx) = property_infinite.take_delta_x() {
-                        motion.sample_delta(
-                            dx,
-                            threshold,
-                            1.,
-                            0.5,
-                            event.modifiers.shift,
-                            event.modifiers.alt,
-                            (-f64::MAX, f64::MAX),
-                        )
+                    let relative = if just_began_property {
+                        None
                     } else {
-                        motion.sample(
-                            f64::from(event.position.x),
-                            threshold,
-                            1.,
-                            0.5,
-                            event.modifiers.shift,
-                            event.modifiers.alt,
-                            (-f64::MAX, f64::MAX),
-                        )
-                    }
+                        property_infinite.take_delta_x()
+                    };
+                    motion.sample(
+                        f64::from(event.position.x),
+                        relative,
+                        threshold,
+                        pm_surface::kit::NumberFacts::PROPERTY,
+                        event.modifiers.shift,
+                        event.modifiers.alt,
+                    )
                 });
                 let (origin, proedit, keys, work, marker_origin_time, handle, track_drag) = (
                     *origin,
@@ -7822,8 +7818,7 @@ struct Presenter<'a> {
     sources: Sources,
     wanted: RefCell<Vec<crate::waveforms::Key>>,
     published: &'a Published,
-    layers: std::collections::HashMap<String, &'a pm_model::Node>,
-    composition: Option<&'a str>,
+    index: &'a pm_panel_timeline::TimelineIndex,
 }
 impl Presenter<'_> {
     /// A clip's sound as its waveform draws it: the streams its asset plays,
@@ -7840,9 +7835,9 @@ impl Presenter<'_> {
             .snapshot
             .root()
             .and_then(|root| root.get("assets")?.get(asset));
-        let node = self.layers.get(&layer.id)?;
+        let node = self.index.source_layer(&layer.id)?;
         let trim = node.get("d").and_then(|d| d.get("trim"))
-            .and_then(|trim| trim.get("v").unwrap_or(trim).to_value().as_f64())
+            .and_then(|trim| trim.get("v").unwrap_or(trim).as_f64())
             .filter(|trim| trim.is_finite())
             .map_or(layer.trim, |trim| trim.max(0.));
         let key = crate::waveforms::Key::of(path.clone(), record);
@@ -7850,7 +7845,13 @@ impl Presenter<'_> {
             Some(levels) => Some(pm_panel_timeline::render::Waveform {
                 levels,
                 trim,
-                map: time_map(self.published, node, self.composition, layer.from, layer.duration),
+                map: time_map(
+                    self.published,
+                    node,
+                    self.index.comp_id.as_deref(),
+                    layer.from,
+                    layer.duration,
+                ),
             }),
             None => {
                 self.wanted.borrow_mut().push(key);
@@ -7905,15 +7906,14 @@ impl ModelPresenter for Presenter<'_> {
         if layer.kind != "captions" {
             return vec![];
         }
-        let Some(node) = self.layers.get(&layer.id) else {
+        let Some(node) = self.index.source_layer(&layer.id) else {
             return vec![];
         };
         let Some(cues) = node.get("d").and_then(|d| d.get("cues")) else {
             return vec![];
         };
         let cues: Vec<pm_captions::CaptionCue> =
-            serde_json::from_str(&pm_model::json::to_canonical_string(&cues.to_value()))
-                .unwrap_or_default();
+            serde_json::from_str(&pm_model::json::to_canonical_string(cues)).unwrap_or_default();
         cues.into_iter()
             .map(|c| pm_panel_timeline::render::CueMark {
                 id: c.id,
@@ -7931,15 +7931,13 @@ impl ModelPresenter for Presenter<'_> {
         if layer.kind != "text" {
             return vec![];
         }
-        let Some(node) = self.layers.get(&layer.id) else {
+        let Some(node) = self.index.source_layer(&layer.id) else {
             return vec![];
         };
         let Some(animators) = node.get("d").and_then(|d| d.get("animators")) else {
             return vec![];
         };
-        let raw: serde_json::Value =
-            serde_json::from_str(&pm_model::json::to_canonical_string(&animators.to_value()))
-                .unwrap_or_default();
+        let raw: serde_json::Value = pm_model::json::to_serde(animators).unwrap_or_default();
         if !raw.as_array().into_iter().flatten().any(|animator| {
             animator["enabled"] != false
                 && animator["mode"] == "stagger"
@@ -8093,24 +8091,12 @@ fn build_with(
         (disclosure || model.mode != previous_mode)
             && runtime.update_timeline_outline(model.clone(), true)
     });
-    let layers = published
-        .snapshot
-        .root()
-        .and_then(|root| pm_kernel::model::comp_node(root, model.index.comp_id.as_deref()))
-        .into_iter()
-        .flat_map(pm_kernel::model::layers_of)
-        .filter_map(|node| {
-            let id = node.get("id")?.to_value().as_str()?.to_owned();
-            Some((id, node))
-        })
-        .collect();
     let presenter = Presenter {
         offline,
         sources,
         wanted: Default::default(),
         published: &published,
-        layers,
-        composition: model.index.comp_id.as_deref(),
+        index: &model.index,
     };
     let scene = match Scene::from_model_reusing(&model, &presenter, tokens, 0., previous) {
         Ok(scene) => scene,
@@ -11291,8 +11277,17 @@ fn paint_with_controls(
             }
             if op.detail["count"].as_u64().unwrap_or(1) <= 1 {
                 let side = f32::from(area.size.width) * 0.62;
-                let scale = window.scale_factor();
-                if let Some(image) = cut_glyph((side * scale).round() as u32, tint) {
+                let pixels = (side * window.scale_factor()).round();
+                if pixels > 0.
+                    && let Some(image) = pm_shell::symbol::rasterize_turned(
+                        "scissors",
+                        pixels,
+                        pm_shell::symbol::Weight::Regular,
+                        tint,
+                        1.,
+                        90.,
+                    )
+                {
                     let head = area.size.width / 2.;
                     let centre = area.origin + point(head, head);
                     let glyph = Bounds::new(
@@ -11964,26 +11959,6 @@ fn teardrop(mut path: PathBuilder, area: Bounds<Pixels>, inset: f32) -> PathBuil
     path
 }
 
-/// Cut glyphs made so far, by (side, colour).
-type CutGlyphs = std::collections::HashMap<(u32, u32), Option<Arc<RenderImage>>>;
-/// The scissors, turned to cut sideways, tinted `color` at `side` pixels.
-fn cut_glyph(side: u32, color: u32) -> Option<Arc<RenderImage>> {
-    thread_local! {
-        static CUT: RefCell<CutGlyphs> = RefCell::default();
-    }
-    CUT.with(|c| {
-        c.borrow_mut()
-            .entry((side, color))
-            .or_insert_with(|| {
-                let glyph = pm_shell::icons::glyph("scissors")?;
-                let pixels = pm_shell::icons::tinted_bgra(glyph, side, color, 90.)?;
-                let image = image::RgbaImage::from_raw(side, side, pixels)?;
-                Some(Arc::new(RenderImage::new([image::Frame::new(image)])))
-            })
-            .clone()
-    })
-}
-
 fn playhead_pin(area: Bounds<Pixels>) -> PathBuilder {
     let (l, r) = (area.origin.x, area.origin.x + area.size.width);
     let (top, bottom) = (area.origin.y, area.origin.y + area.size.height);
@@ -12145,21 +12120,20 @@ fn time_map(
     const SAMPLES: usize = 256;
     let root = published.snapshot.root()?;
     let d = layer.get("d")?;
-    let remapped = d.get("timeRemap").map(|n| n.to_value()).is_some_and(|v| {
-        v.as_bool() == Some(true) || v.get("v").and_then(pm_model::Value::as_bool) == Some(true)
+    let remapped = d.get("timeRemap").is_some_and(|v| {
+        v.as_bool() == Some(true) || v.get("v").and_then(pm_model::Node::as_bool) == Some(true)
     });
-    let speed = d.get("speed").map(|n| n.to_value());
-    let unit = match &speed {
+    let unit = match d.get("speed") {
         None => true,
         Some(v) => match v.as_f64() {
             Some(s) => s == 1.,
             None => {
-                v.get("v").and_then(pm_model::Value::as_f64) == Some(1.)
+                v.get("v").and_then(pm_model::Node::as_f64) == Some(1.)
                     && v.get("kf")
-                        .and_then(pm_model::Value::as_array)
+                        .and_then(pm_model::Node::as_array)
                         .is_none_or(|k| k.is_empty())
                     && v.get("expr")
-                        .and_then(pm_model::Value::as_str)
+                        .and_then(pm_model::Node::as_str)
                         .is_none_or(str::is_empty)
             }
         },
@@ -12167,8 +12141,7 @@ fn time_map(
     if !remapped && unit || duration <= 0. {
         return None;
     }
-    let root_id = root.get("id").map(pm_model::Node::to_value);
-    let comp_id = composition.or_else(|| root_id.as_ref().and_then(pm_model::Value::as_str))?;
+    let comp_id = composition.or_else(|| root.get("id")?.as_str())?;
     let comp = pm_eval::Comp::in_root(root, comp_id, published.revision()).ok()?;
     let mut ev = pm_eval::Evaluator::new();
     let mut cache = pm_eval::retime::RetimeCache::new();

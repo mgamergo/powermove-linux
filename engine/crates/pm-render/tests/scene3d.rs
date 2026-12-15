@@ -17,7 +17,6 @@
 
 #[path = "shared/scene3d_reference.rs"]
 mod float_reference;
-mod support;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

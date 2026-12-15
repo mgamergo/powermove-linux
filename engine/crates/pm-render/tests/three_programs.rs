@@ -5,8 +5,6 @@
 //! mismatch, the first differing line is reported against the recorded
 //! source when a reference capture is on this machine.
 
-mod support;
-
 use pm_render::three::program::{sources, standard_material};
 use sha2::{Digest, Sha256};
 

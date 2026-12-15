@@ -5,28 +5,20 @@ It uses the kernel actor and the frozen MCP catalog, planners and read digests.
 No Node, Chromium, GPUI, WebKit, installed profile discovery or display server is
 needed for project reads, edits, validation or migration dry-runs.
 
-The existing engine `pm-cli` render/parity/scope binary remains unchanged because
-it still has consumers. This new entrypoint is an isolated nested workspace with
-its own committed lockfile. Putting an independent workspace at
-`apps/native/crates/cli` would conflict with the native workspace's `crates/*`
-membership; joining either parent instead would require changing its lockfile,
-which is outside this lane. Both parent workspaces remain valid. No new
-`apps/native/crates/cli` is created. Integrating the two CLI entrypoints and any
-parent-workspace lock update is later integration work; do not install both
-binaries under the same name.
+The native CLI belongs to the native Cargo workspace and shares the app's
+lockfile and renderer patches. The engine's separate parity and rendering
+commands also build a binary named `pm-cli`. Use separate target directories
+if you need both binaries at once.
 
 ## Build and commands
 
-From the repository root (the session activation script supplies Rust and the
-build target directory):
+From the repository root, run the following with Rust 1.96.1.
 
 ```sh
-source /workspace/.tools/activate.sh
-cd /workspace/powermove/engine
-cargo +1.96.1 build --locked --manifest-path crates/pm-cli/native/Cargo.toml
-cargo +1.96.1 test --locked --manifest-path crates/pm-cli/native/Cargo.toml -p pm-native-cli
-cargo +1.96.1 clippy --locked --manifest-path crates/pm-cli/native/Cargo.toml -p pm-native-cli --all-targets --no-deps -- -D warnings
-cargo +1.96.1 fmt --manifest-path crates/pm-cli/native/Cargo.toml -p pm-native-cli --check
+cargo +1.96.1 build --locked --manifest-path apps/native/Cargo.toml -p pm-native-cli
+cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-native-cli
+cargo +1.96.1 clippy --locked --manifest-path apps/native/Cargo.toml -p pm-native-cli --all-targets --no-deps -- -D warnings
+cargo +1.96.1 fmt --manifest-path apps/native/Cargo.toml -p pm-native-cli --check
 ```
 
 On macOS use the existing `engine/env.sh` toolchain/FFmpeg setup. The CLI forwards
@@ -68,8 +60,9 @@ unchanged, so the hash is an explicit CLI precondition, not an added MCP field.
 Headless playhead is zero with empty ephemeral selection. A command batch may
 select/address new layers through MCP's planner; source workspace/envelope,
 unknown project fields, reachable embedded media and replayable history use the
-existing kernel save format. Named and anonymous root compositions keep their
-existing identities (`compId` and the engine's `@root:<project-id>` view).
+existing kernel save format. Rendering uses the kernel's composition ID. Opening a legacy
+project can assign its first `compId`. If the layers remain at the root,
+the renderer uses the project ID.
 
 ## Output and exit codes
 
@@ -85,8 +78,8 @@ results contain the text summary `{times,width,rendered}` followed by real PNG
 MCP image blocks `{type:"image",mimeType:"image/png",data:"<base64>"}`.
 Export results use `{path,projectId,width,height,fps,missingMedia}`. Native child
 export refuses offline originals before writing, so successful native exports
-have no missing media. Errors use `pm_mcp::failure` and its structured
-`{code,message,backing?}` text. Diagnostics go to stderr. Export-child protocol
+have no missing media. The CLI returns `isError: true` with
+`{code,message,backing?}` encoded in its text block. Diagnostics go to stderr. Export-child protocol
 lines are private inherited pipes, not public CLI stdout.
 
 | Exit | Meaning |

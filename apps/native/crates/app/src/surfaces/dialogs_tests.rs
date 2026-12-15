@@ -331,7 +331,8 @@ fn kernel_velocity_sets_bezier_disables_auto_and_sets_each_side() {
 fn kernel_scale_refuses_overlap_and_layer_end_without_mutation() {
     let (_actor, h, c) = fixture();
     let before = root(&h);
-    for n in [200., 600.] {
+    // Two selected keys coincide, a selected and unselected key coincide, or a key exits the layer.
+    for n in [1., 200., 600.] {
         let d = ScaleDraft {
             time_percent: n,
             ..Default::default()

@@ -6,6 +6,7 @@
 //! stay where AppKit itself draws the glyph inside a control (pop-up chevrons,
 //! switches, menu marks, the window buttons) and for names not mapped here.
 use resvg::{tiny_skia, usvg};
+use std::{cell::RefCell, collections::HashMap};
 
 /// A vendored glyph: its SVG (a 16 px grid; a wider one is fitted by its
 /// longer side), how many quarter turns (clockwise) it is drawn at, whether
@@ -38,38 +39,23 @@ macro_rules! drawn {
 
 /// The vendored glyph that stands for SF Symbol `name`, if one does.
 pub fn glyph(name: &str) -> Option<Glyph> {
-    let g = |svg| {
-        Some(Glyph {
-            svg,
-            turns: 0,
-            mirror: false,
-            size: 1.,
-            color: None,
-            full_color: false,
-        })
+    let g = |svg| Glyph {
+        svg,
+        turns: 0,
+        mirror: false,
+        size: 1.,
+        color: None,
+        full_color: false,
     };
-    let turned = |svg, turns| {
-        Some(Glyph {
-            svg,
-            turns,
-            mirror: false,
-            size: 1.,
-            color: None,
-            full_color: false,
-        })
-    };
-    match name {
+    let turned = |svg, turns| Glyph { turns, ..g(svg) };
+    Some(match name {
         // Home stands among SF Symbols in the toolbar: the filled house at
         // the optical size of the SF `house` it replaced (14 pt ink in a
         // 14 pt square, where the shared fill would make it 12.25 pt).
-        "house" => Some(Glyph {
-            svg: pierre!("HomeFill"),
-            turns: 0,
-            mirror: false,
+        "house" => Glyph {
             size: 16. / 14.,
-            color: None,
-            full_color: false,
-        }),
+            ..g(pierre!("HomeFill"))
+        },
         "align.horizontal.left" => g(pierre!("AlignLeft")),
         "align.horizontal.center" => g(pierre!("AlignCenter")),
         "align.horizontal.right" => g(pierre!("AlignRight")),
@@ -99,34 +85,26 @@ pub fn glyph(name: &str) -> Option<Glyph> {
         // ATTRIBUTION); the Claude logo identifies Claude, Claude Code and
         // Anthropic keys, in its own colour (SVGL's file, unchanged, same
         // ATTRIBUTION); custom endpoints show Pierre's neutral sparkle.
-        "provider.chatgpt" => Some(Glyph {
-            svg: include_str!("../../app/assets/settings-agent-icons/openai-blossom.svg"),
-            turns: 0,
-            mirror: false,
+        "provider.chatgpt" => Glyph {
             // The official file keeps clear space round the mark (about half
             // its square): drawn at the sparkle's size.
             size: 2.,
-            color: None,
-            full_color: false,
-        }),
-        "provider.claude" | "provider.anthropic" => Some(Glyph {
-            svg: include_str!("../../app/assets/settings-agent-icons/claude-ai-icon.svg"),
-            turns: 0,
-            mirror: false,
-            size: 1.,
+            ..g(include_str!(
+                "../../app/assets/settings-agent-icons/openai-blossom.svg"
+            ))
+        },
+        "provider.claude" | "provider.anthropic" => Glyph {
             color: Some(0xD97757),
-            full_color: false,
-        }),
+            ..g(include_str!(
+                "../../app/assets/settings-agent-icons/claude-ai-icon.svg"
+            ))
+        },
         "provider.compatible" => g(pierre!("Sparkle")),
         // Powermove Aerolite: the app's own icon, drawn in full colour.
-        "provider.powermove" => Some(Glyph {
-            svg: drawn!("powermove"),
-            turns: 0,
-            mirror: false,
-            size: 1.,
-            color: None,
+        "provider.powermove" => Glyph {
             full_color: true,
-        }),
+            ..g(drawn!("powermove"))
+        },
         "minus" => g(pierre!("Minus")),
         "xmark" => g(pierre!("X")),
         "ellipsis" => g(pierre!("Ellipsis")),
@@ -144,14 +122,10 @@ pub fn glyph(name: &str) -> Option<Glyph> {
         "icloud.and.arrow.down" => g(pierre!("Download")),
         "exclamationmark.triangle.fill" => g(pierre!("CiWarningFill")),
         "arrow.clockwise" => g(pierre!("Reload")),
-        "arrow.counterclockwise" => Some(Glyph {
-            svg: pierre!("Reload"),
-            turns: 0,
+        "arrow.counterclockwise" => Glyph {
             mirror: true,
-            size: 1.,
-            color: None,
-            full_color: false,
-        }),
+            ..g(pierre!("Reload"))
+        },
         // Pierre's chevron points down; the others are it turned.
         "chevron.down" => g(pierre!("Chevron")),
         "chevron.left" => turned(pierre!("Chevron"), 1),
@@ -227,8 +201,8 @@ pub fn glyph(name: &str) -> Option<Glyph> {
         // Onboarding's community links, monochrome.
         "brand.discord" => g(pierre!("BrandDiscord")),
         "brand.github" => g(pierre!("BrandGithub")),
-        _ => None,
-    }
+        _ => return None,
+    })
 }
 
 /// How much of a symbol's square a vendored glyph fills: the 16 px grid
@@ -239,69 +213,70 @@ pub const FILL: f32 = 14. / 16.;
 /// `glyph`'s coverage (0–255 per pixel) on a `side` × `side` canvas, centred,
 /// its longer side filling `FILL` × `glyph.size` of it.
 pub fn coverage(glyph: Glyph, side: u32) -> Option<Vec<u8>> {
-    turned(glyph, side, 0.)
-}
-
-/// `glyph` rasterised on a `side` × `side` canvas, centred, turned `degrees`
-/// clockwise, as premultiplied RGBA (`tiny_skia` pixel layout).
-pub fn rgba(glyph: Glyph, side: u32, degrees: f32) -> Option<Vec<u8>> {
-    let tree = usvg::Tree::from_str(glyph.svg, &usvg::Options::default()).ok()?;
-    let mut pixmap = tiny_skia::Pixmap::new(side, side)?;
-    let (w, h) = (tree.size().width(), tree.size().height());
-    let scale = side as f32 * FILL * glyph.size / w.max(h);
-    let (cx, cy) = (w / 2., h / 2.);
-    let half = side as f32 / 2.;
-    let mut transform = tiny_skia::Transform::from_translate(half, half)
-        .pre_rotate(degrees)
-        .pre_scale(scale, scale)
-        .pre_rotate(90. * glyph.turns as f32);
-    if glyph.mirror {
-        transform = transform.pre_scale(-1., 1.);
-    }
-    let transform = transform.pre_translate(-cx, -cy);
-    resvg::render(&tree, transform, &mut pixmap.as_mut());
-    Some(pixmap.take())
-}
-
-/// `glyph`'s coverage turned `degrees` clockwise about its centre (a
-/// chevron springing round to point up while its menu is open).
-fn turned(glyph: Glyph, side: u32, degrees: f32) -> Option<Vec<u8>> {
     Some(
-        rgba(glyph, side, degrees)?
+        rgba(glyph, side, 0.)?
             .chunks_exact(4)
             .map(|p| p[3])
             .collect(),
     )
 }
 
+/// `glyph` rasterised on a `side` × `side` canvas, centred, turned `degrees`
+/// clockwise, as premultiplied RGBA (`tiny_skia` pixel layout).
+pub fn rgba(glyph: Glyph, side: u32, degrees: f32) -> Option<Vec<u8>> {
+    // The SVGs are static. A rotation or scale change only needs a new transform.
+    thread_local! {
+        static TREES: RefCell<HashMap<&'static str, Option<usvg::Tree>>> = RefCell::default();
+    }
+    TREES.with_borrow_mut(|trees| {
+        let tree = trees
+            .entry(glyph.svg)
+            .or_insert_with(|| usvg::Tree::from_str(glyph.svg, &usvg::Options::default()).ok())
+            .as_ref()?;
+        let mut pixmap = tiny_skia::Pixmap::new(side, side)?;
+        let (w, h) = (tree.size().width(), tree.size().height());
+        let scale = side as f32 * FILL * glyph.size / w.max(h);
+        let (cx, cy) = (w / 2., h / 2.);
+        let half = side as f32 / 2.;
+        let mut transform = tiny_skia::Transform::from_translate(half, half)
+            .pre_rotate(degrees)
+            .pre_scale(scale, scale)
+            .pre_rotate(90. * glyph.turns as f32);
+        if glyph.mirror {
+            transform = transform.pre_scale(-1., 1.);
+        }
+        let transform = transform.pre_translate(-cx, -cy);
+        resvg::render(tree, transform, &mut pixmap.as_mut());
+        Some(pixmap.take())
+    })
+}
+
 /// `glyph` tinted `color` (0xRRGGBB), or in its own colour, turned
 /// `degrees` clockwise, as straight BGRA, GPUI's sprite format.
 pub fn tinted_bgra(glyph: Glyph, side: u32, color: u32, degrees: f32) -> Option<Vec<u8>> {
+    let mut pixels = rgba(glyph, side, degrees)?;
     if glyph.full_color {
-        let premul = rgba(glyph, side, degrees)?;
-        let mut out = Vec::with_capacity(premul.len());
-        for p in premul.chunks_exact(4) {
-            let a = p[3];
-            if a == 0 {
-                out.extend_from_slice(&[0, 0, 0, 0]);
-            } else if a == 255 {
-                out.extend_from_slice(&[p[2], p[1], p[0], 255]);
-            } else {
-                let un =
-                    |v: u8| ((u16::from(v) * 255 + u16::from(a) / 2) / u16::from(a)).min(255) as u8;
-                out.extend_from_slice(&[un(p[2]), un(p[1]), un(p[0]), a]);
+        straight_bgra(&mut pixels);
+    } else {
+        let [b, g, r, _] = glyph.color.unwrap_or(color).to_le_bytes();
+        for pixel in pixels.chunks_exact_mut(4) {
+            pixel[..3].copy_from_slice(&[b, g, r]);
+        }
+    }
+    Some(pixels)
+}
+
+/// Convert premultiplied RGBA in place for GPUI's straight BGRA sprites.
+pub(crate) fn straight_bgra(pixels: &mut [u8]) {
+    for pixel in pixels.chunks_exact_mut(4) {
+        let a = u16::from(pixel[3]);
+        if a > 0 && a < 255 {
+            for c in &mut pixel[..3] {
+                *c = ((u16::from(*c) * 255 + a / 2) / a).min(255) as u8;
             }
         }
-        return Some(out);
+        pixel.swap(0, 2);
     }
-    let color = glyph.color.unwrap_or(color);
-    let (r, g, b) = ((color >> 16) as u8, (color >> 8) as u8, color as u8);
-    Some(
-        turned(glyph, side, degrees)?
-            .into_iter()
-            .flat_map(|a| [b, g, r, a])
-            .collect(),
-    )
 }
 
 /// The cursor's nib uses the same pen silhouette as the toolbar. Each

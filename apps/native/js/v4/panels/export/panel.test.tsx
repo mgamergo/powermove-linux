@@ -8,7 +8,15 @@ import {
 import { fixture, initial } from "./fixtures";
 import { ExportSheet, workAreaLabel } from "./panel";
 import type { ExportSnapshot } from "./model";
-import { replay } from "./wire";
+import { inspectPanel } from "../../eval/native-wire";
+
+function replay(commits: Commit[], appearance = 0, focus?: number) {
+  return inspectPanel(
+    commits,
+    { appearance, focus },
+    process.env.PM_EXPORT_PANEL_WIRE,
+  );
+}
 
 async function mounted(seed = initial(), queue = false) {
   const f = fixture(seed);
@@ -223,15 +231,17 @@ test("hover/focus use system controls; op tree stays stable, with one selected k
   const order = after.focusOrder.map((id: number) => after.nodes[id].props.id);
   // Focus follows the output form, then advanced controls and the pinned actions.
   expect(
-    order.filter((id: string) =>
-      [
-        "export.format",
-        "export.quality",
-        "export.range",
-        "export.scale",
-        "export.fps",
-        "export.destination.choose",
-      ].includes(id),
+    order.filter(
+      (id) =>
+        typeof id === "string" &&
+        [
+          "export.format",
+          "export.quality",
+          "export.range",
+          "export.scale",
+          "export.fps",
+          "export.destination.choose",
+        ].includes(id),
     ),
   ).toEqual([
     "export.format",

@@ -1,5 +1,4 @@
-#[path = "support/doc.rs"]
-mod doc;
+use support::doc;
 
 use pm_protocol::{color::Precision, common::Size};
 use pm_render::{MapResolver, OutputKind, RenderRequest, Renderer};

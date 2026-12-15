@@ -18,7 +18,7 @@ mod loader;
 mod pack;
 
 #[cfg(feature = "import")]
-pub use pack::{ImportFile, Prepared, prepare_import};
+pub use pack::{ImportFile, Prepared, prepare_import, prepare_studio_import, studio_bump_normals};
 
 /// A parsed OBJ mesh (`ObjMesh`).
 #[derive(Debug, Clone, PartialEq)]
@@ -201,92 +201,105 @@ struct Corner {
     vn: Option<usize>,
 }
 
-/// `parseObj(source)`.
-pub fn parse_obj(source: &str) -> Result<ObjMesh, String> {
+struct Geometry {
+    vertices: Vec<[f64; 3]>,
+    normals: Vec<[f64; 3]>,
+    texcoords: Vec<[f64; 2]>,
+    center: [f64; 3],
+    radius: f64,
+}
+
+// Bundle imports validate the same grammar and limits as mesh layers, but
+// don't need the normalized triangle buffers: OBJLoader emits its own.
+fn read_geometry(source: &str, mut triangle: impl FnMut([Corner; 3])) -> Result<Geometry, String> {
     if source.trim_matches(js_space).is_empty() {
         return Err("OBJ file is empty".into());
     }
     let mut vertices: Vec<[f64; 3]> = Vec::new();
     let mut normals: Vec<[f64; 3]> = Vec::new();
     let mut texcoords: Vec<[f64; 2]> = Vec::new();
-    let mut triangles: Vec<[Corner; 3]> = Vec::new();
-    let text = source.replace("\r\n", "\n").replace('\r', "\n");
+    let mut triangle_count = 0;
+    let normalized;
+    let text = if source.contains('\r') {
+        normalized = source.replace("\r\n", "\n").replace('\r', "\n");
+        normalized.as_str()
+    } else {
+        source
+    };
     for (index, raw) in text.split('\n').enumerate() {
         let line_number = index + 1;
         let line = raw.split('#').next().unwrap_or("").trim_matches(js_space);
-        if line.is_empty() {
-            continue;
-        }
-        let mut fields: Vec<&str> = line.split(js_space).filter(|f| !f.is_empty()).collect();
-        let kind = fields.remove(0);
-        match kind {
-            "v" => {
-                if fields.len() < 3 {
-                    return Err(format!("OBJ line {line_number}: vertex needs x, y, and z"));
-                }
-                vertices.push([
-                    finite(fields[0], line_number)?,
-                    finite(fields[1], line_number)?,
-                    finite(fields[2], line_number)?,
-                ]);
-                if vertices.len() > MAX_SOURCE_VERTICES {
-                    return Err("OBJ has too many vertices".into());
-                }
-            }
-            "vn" => {
-                if fields.len() < 3 {
-                    return Err(format!("OBJ line {line_number}: normal needs x, y, and z"));
-                }
+        let mut fields = line.split(js_space).filter(|f| !f.is_empty());
+        match fields.next() {
+            Some(kind @ ("v" | "vn")) => {
+                let (Some(x), Some(y), Some(z)) = (fields.next(), fields.next(), fields.next())
+                else {
+                    let label = if kind == "v" { "vertex" } else { "normal" };
+                    return Err(format!("OBJ line {line_number}: {label} needs x, y, and z"));
+                };
                 let r = [
-                    finite(fields[0], line_number)?,
-                    finite(fields[1], line_number)?,
-                    finite(fields[2], line_number)?,
+                    finite(x, line_number)?,
+                    finite(y, line_number)?,
+                    finite(z, line_number)?,
                 ];
-                let length = js_hypot(&r);
-                normals.push(if length > 1e-12 {
-                    [r[0] / length, r[1] / length, r[2] / length]
+                if kind == "v" {
+                    vertices.push(r);
+                    if vertices.len() > MAX_SOURCE_VERTICES {
+                        return Err("OBJ has too many vertices".into());
+                    }
                 } else {
-                    [0.0, 1.0, 0.0]
-                });
+                    let length = js_hypot(&r);
+                    normals.push(if length > 1e-12 {
+                        r.map(|v| v / length)
+                    } else {
+                        [0., 1., 0.]
+                    });
+                }
             }
-            "vt" => {
-                if fields.len() < 2 {
+            Some("vt") => {
+                let (Some(u), Some(v)) = (fields.next(), fields.next()) else {
                     return Err(format!(
                         "OBJ line {line_number}: texture coordinate needs u and v"
                     ));
-                }
-                texcoords.push([
-                    finite(fields[0], line_number)?,
-                    finite(fields[1], line_number)?,
-                ]);
+                };
+                texcoords.push([finite(u, line_number)?, finite(v, line_number)?]);
             }
-            "f" => {
-                if fields.len() < 3 {
+            Some("f") => {
+                let (Some(first), Some(second), Some(third)) =
+                    (fields.next(), fields.next(), fields.next())
+                else {
                     return Err(format!(
                         "OBJ line {line_number}: face needs at least three vertices"
                     ));
-                }
-                let mut face = Vec::with_capacity(fields.len());
-                for field in &fields {
+                };
+                let corner = |field: &str| -> Result<Corner, String> {
                     let mut parts = field.split('/');
-                    let (v, vt, vn) = (parts.next(), parts.next(), parts.next());
-                    let v = resolve_index(v, vertices.len(), line_number, "vertex")?;
-                    // `resolveIndex(...)!`: an empty vertex index is `null`
-                    // and fails when used, as a TypeError would.
-                    let Some(v) = v else {
-                        return Err(format!("OBJ line {line_number}: invalid vertex index"));
-                    };
-                    face.push(Corner {
+                    let v = resolve_index(parts.next(), vertices.len(), line_number, "vertex")?
+                        .ok_or_else(|| format!("OBJ line {line_number}: invalid vertex index"))?;
+                    Ok(Corner {
                         v,
-                        vt: resolve_index(vt, texcoords.len(), line_number, "texture coordinate")?,
-                        vn: resolve_index(vn, normals.len(), line_number, "normal")?,
-                    });
-                }
-                for corner in 1..face.len() - 1 {
-                    triangles.push([face[0], face[corner], face[corner + 1]]);
-                    if triangles.len() > MAX_TRIANGLES {
-                        return Err("OBJ has too many triangles".into());
+                        vt: resolve_index(
+                            parts.next(),
+                            texcoords.len(),
+                            line_number,
+                            "texture coordinate",
+                        )?,
+                        vn: resolve_index(parts.next(), normals.len(), line_number, "normal")?,
+                    })
+                };
+                let first = corner(first)?;
+                let mut prev = corner(second)?;
+                for field in std::iter::once(third).chain(fields) {
+                    let next = corner(field)?;
+                    triangle_count += 1;
+                    if triangle_count <= MAX_TRIANGLES {
+                        triangle([first, prev, next]);
                     }
+                    prev = next;
+                }
+                // Finish validating the face before reporting the global limit.
+                if triangle_count > MAX_TRIANGLES {
+                    return Err("OBJ has too many triangles".into());
                 }
             }
             _ => {}
@@ -295,7 +308,7 @@ pub fn parse_obj(source: &str) -> Result<ObjMesh, String> {
     if vertices.is_empty() {
         return Err("OBJ does not contain any vertices".into());
     }
-    if triangles.is_empty() {
+    if triangle_count == 0 {
         return Err("OBJ does not contain any faces".into());
     }
     let mut min = [f64::INFINITY; 3];
@@ -321,6 +334,25 @@ pub fn parse_obj(source: &str) -> Result<ObjMesh, String> {
     if radius.is_nan() || radius <= 1e-12 {
         return Err("OBJ geometry has no measurable size".into());
     }
+    Ok(Geometry {
+        vertices,
+        normals,
+        texcoords,
+        center,
+        radius,
+    })
+}
+
+/// `parseObj(source)`.
+pub fn parse_obj(source: &str) -> Result<ObjMesh, String> {
+    let mut triangles = Vec::new();
+    let Geometry {
+        vertices,
+        normals,
+        texcoords,
+        center,
+        radius,
+    } = read_geometry(source, |t| triangles.push(t))?;
     let mut positions = Vec::with_capacity(triangles.len() * 9);
     let mut out_normals = Vec::with_capacity(triangles.len() * 9);
     let mut out_uvs = Vec::with_capacity(triangles.len() * 6);

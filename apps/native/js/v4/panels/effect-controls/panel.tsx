@@ -5,8 +5,6 @@ import { EffectsController, pointBinding } from "./controller";
 import {
   PANEL_ID,
   PANEL_TITLE,
-  type Projection,
-  type EffectHeader,
   type ParameterRow,
   type SummaryRow,
   type RampRow,
@@ -67,9 +65,6 @@ export function EffectControls(props: PanelProps) {
   const add = () => {
     void c.add().catch((error) => c.platform.report(error));
   };
-  const focused = p.rows.find(
-    (r) => r.kind === "effect" && r.id === p.focus,
-  ) as EffectHeader | undefined;
   const key = (e: SurfaceEvent) => {
     setKeyboard(true);
     // Nested native controls consume their own keys before this list route.

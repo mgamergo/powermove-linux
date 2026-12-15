@@ -241,7 +241,7 @@ impl<'a, 'input> Importer<'a, 'input, '_, '_> {
                     }) && let Some(image) = self.map(profile, Some(normal))?
                     {
                         let image = if normal.has_tag_name("bump") {
-                            super::obj::bump_normals(&image, 1.)
+                            super::obj::studio_bump_normals(&image, 1.)
                         } else {
                             image
                         };

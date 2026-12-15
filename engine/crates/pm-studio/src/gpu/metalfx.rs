@@ -1,7 +1,7 @@
 //! macOS 26's temporal denoised scaler. Wgpu owns all textures; only this
 //! module borrows tracked Metal textures on wgpu's own command queue. Native
 //! texture work stays ordered on that queue; CPU readback still waits.
-use super::{Renderer, rt_source, storage, uniform};
+use super::{Renderer, storage, trace_source, uniform};
 use std::{ffi::c_void, time::Instant};
 unsafe extern "C" {
     fn studio_metalfx_create(
@@ -199,11 +199,7 @@ impl MetalFX {
             entries: &entries,
         });
         let ray_queries = r.uses_hardware_rt();
-        let source = if ray_queries {
-            rt_source()
-        } else {
-            include_str!("../shaders/trace.wgsl").into()
-        };
+        let source = trace_source(ray_queries);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("MetalFX guides"),
             source: wgpu::ShaderSource::Wgsl(

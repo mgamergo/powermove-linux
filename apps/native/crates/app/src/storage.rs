@@ -545,7 +545,9 @@ impl StorageIo {
             .electron
             .as_deref()
             .is_some_and(pm_kernel::locks::older_electron_running);
-        let mut rows = rows(self.generated, running, self.cache_limit);
+        let rows = rows(self.generated, running, self.cache_limit);
+        #[cfg(target_os = "macos")]
+        let mut rows = rows;
         #[cfg(target_os = "macos")]
         if let Some(profile) = &self.preview {
             rows.push(crate::preview::storage_row(profile));

@@ -147,7 +147,7 @@ fn browser_sign_in_exchanges_the_return_link_with_its_verifier_once() {
             max_response_bytes: 4096,
             deadline: std::time::Instant::now() + std::time::Duration::from_secs(10),
         },
-        pm_compat_runner::net::Reach::Origin(s.origin),
+        pm_compat_runner::net::Reach::Origin(s.origin.into()),
     );
     // NSURLSession may refuse the custom-scheme hop; the fixture recorded the
     // challenge either way, and its link is state + browser token.

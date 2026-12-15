@@ -23,10 +23,8 @@ use crate::{
     project_io::{self, MediaEntry, MediaSource, OpenOptions, ProjectFile},
 };
 use pm_model::{Node, NodeKind, Value};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeSet, HashMap},
-    io::{Read, Seek, SeekFrom},
     path::Path,
 };
 
@@ -227,9 +225,7 @@ fn sampled_fingerprint(entry: &MediaEntry) -> Option<String> {
     else {
         return None;
     };
-    let size = *length;
-    let sample = size.min(64 * 1024);
-    let mut input = std::fs::File::open(&file.path).ok()?;
+    let input = std::fs::File::open(&file.path).ok()?;
     // The handle read must be the file as verified, not one put in its place.
     let held = |input: &std::fs::File| {
         input
@@ -239,13 +235,6 @@ fn sampled_fingerprint(entry: &MediaEntry) -> Option<String> {
     if !held(&input) {
         return None;
     }
-    let mut hash = Sha256::new();
-    hash.update(format!("powermove-media-v2\n{size}\n").as_bytes());
-    let mut buffer = vec![0; sample as usize];
-    for at in BTreeSet::from([0, (size - sample) / 2, size - sample]) {
-        input.seek(SeekFrom::Start(offset + at)).ok()?;
-        input.read_exact(&mut buffer).ok()?;
-        hash.update(&buffer);
-    }
-    (held(&input) && file.check(false).is_ok()).then(|| format!("v2:{size}:{:x}", hash.finalize()))
+    let fingerprint = pm_hash::sampled_fingerprint(&input, *offset, *length).ok()?;
+    (held(&input) && file.check(false).is_ok()).then_some(fingerprint)
 }

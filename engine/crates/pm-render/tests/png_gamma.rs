@@ -3,8 +3,6 @@
 //! Level 1 follows Chromium (`compat.rs`) and is checked in tests/stills.rs
 //! and the app harness.
 
-mod support;
-
 use pm_protocol::color::{Precision, Transfer};
 use pm_protocol::common::Size;
 use pm_render::media::probe_interpreted_image;

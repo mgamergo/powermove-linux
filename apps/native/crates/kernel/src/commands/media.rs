@@ -230,20 +230,22 @@ fn set_asset_folder(
 ) -> Result<(), CommandError> {
     let to = folder.filter(|id| {
         cx.lookup(&["assetFolders".into(), (*id).into()])
-            .is_some_and(|f| f.to_value().as_object().is_some())
+            .and_then(pm_model::Node::as_object)
+            .is_some()
     });
     for id in asset_ids {
         let path = vec!["assets".into(), id.as_str().into(), "folder".into()];
-        let Some(asset) = cx.lookup(&path[..2]).map(pm_model::Node::to_value) else {
+        let Some(asset) = cx.lookup(&path[..2]).filter(|n| n.as_object().is_some()) else {
             continue;
         };
-        if asset.as_object().is_none() {
-            continue;
-        }
-        let current = values::text(&asset, "folder").filter(|id| {
-            cx.lookup(&["assetFolders".into(), (*id).into()])
-                .is_some_and(|f| f.to_value().as_object().is_some())
-        });
+        let current = asset
+            .get("folder")
+            .and_then(pm_model::Node::as_str)
+            .filter(|id| {
+                cx.lookup(&["assetFolders".into(), (*id).into()])
+                    .and_then(pm_model::Node::as_object)
+                    .is_some()
+            });
         if current == to {
             continue;
         }

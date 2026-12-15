@@ -143,8 +143,8 @@ fn active_reference_reports_actual_main_failures_and_keeps_compatibility_separat
             "{id}"
         );
     }
-    // The legacy run keeps its size either way; the helper decides whether
-    // A532 joins the pre-existing catalog-contract failure or stands alone.
+    // A532 requires the external compiler. The full callable catalog must
+    // remain available on every platform, including Linux.
     let compat = r.compatibility.as_ref().unwrap();
     let (cpass, cfail, cblocked) = compat.counts();
     assert_eq!(
@@ -152,47 +152,22 @@ fn active_reference_reports_actual_main_failures_and_keeps_compatibility_separat
         (1426, 3178),
         "the legacy run keeps its size"
     );
-    // Linux drops seven IMPLEMENTED tools from the served set, so the frozen
-    // catalog case A494 fails there and passes elsewhere; A532 fails exactly
-    // when the helper is missing.
-    let stationary = usize::from(cfg!(target_os = "linux"));
-    let moving = usize::from(!helper);
-    assert_eq!(
-        (cpass, cfail),
-        (1426 - stationary - moving, stationary + moving),
-        "A532 fails only without the helper; A494 is the Linux catalog failure"
-    );
-    // Name the cell that moves, so a same-count substitution cannot pass.
-    let compiler_failures = compat
+    let failures: Vec<_> = compat
         .cases
         .iter()
-        .filter(|c| c.status == Status::Fail && c.reason.contains("pm-glsl-compiler"))
-        .count();
-    assert_eq!(
-        compiler_failures,
-        if helper { 0 } else { 1 },
-        "exactly one legacy failure names the missing helper"
-    );
-    // The other failing cell is the frozen-catalog case, helper or not, so the
-    // pins above cannot absorb an unrelated one.
-    let other_failures: Vec<&str> = compat
-        .cases
-        .iter()
-        .filter(|c| c.status == Status::Fail && c.id != "A532")
-        .map(|c| c.id.as_str())
+        .filter(|c| c.status == Status::Fail)
         .collect();
-    if cfg!(target_os = "linux") {
-        assert_eq!(
-            other_failures,
-            ["A494"],
-            "the stationary legacy failure is the frozen-catalog case"
-        );
+    if helper {
+        assert!(failures.is_empty(), "{failures:?}");
     } else {
-        assert!(
-            other_failures.is_empty(),
-            "no other legacy case fails off Linux: {other_failures:?}"
-        );
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].id, "A532");
+        assert!(failures[0].reason.contains("pm-glsl-compiler"));
     }
+    assert_eq!(
+        compat.cases.iter().find(|c| c.id == "A494").unwrap().status,
+        Status::Pass
+    );
     for id in ["A506", "W007.mcp-utf16-ingress"] {
         assert!(
             r.compatibility_required_ids
@@ -436,9 +411,17 @@ fn studio_overlays_preserve_all_main_operations_and_unrelated_contracts() {
         "export_video",
         "generate_captions",
         "import_media_to_timeline",
+        "media_waveform",
+        "transcribe_media",
+        "sample_media_frames",
+        "media_contact_sheet",
     ];
-    let speed: serde_json::Value =
-        serde_json::from_str(include_str!("../../mcp/fixtures/mcp-speed-catalog.json")).unwrap();
+    let options: serde_json::Value =
+        serde_json::from_str(include_str!("../../mcp/fixtures/native-options.json")).unwrap();
+    let original_studio: serde_json::Value =
+        serde_json::from_str(include_str!("../data/fixtures/scene3d-source-catalog.json")).unwrap();
+    let original_project: serde_json::Value =
+        serde_json::from_str(include_str!("../data/fixtures/project-native-catalog.json")).unwrap();
     for tool in bare["tools"].as_array().unwrap() {
         let mut actual = expected["tools"]
             .as_array()
@@ -464,7 +447,7 @@ fn studio_overlays_preserve_all_main_operations_and_unrelated_contracts() {
                 "{name}"
             );
         }
-        let overlay = &speed["overlays"][name];
+        let overlay = &options["overlays"][name];
         if let Some(note) = overlay["note"].as_str() {
             let base = actual["description"]
                 .as_str()
@@ -481,18 +464,101 @@ fn studio_overlays_preserve_all_main_operations_and_unrelated_contracts() {
                 .unwrap();
             actual["description"] = serde_json::json!(base);
         }
+        let props = actual["inputSchema"]["properties"].as_object_mut().unwrap();
         if let Some(properties) = overlay["properties"].as_object() {
             for (key, schema) in properties {
-                assert_eq!(
-                    actual["inputSchema"]["properties"]
-                        .as_object_mut()
-                        .unwrap()
-                        .remove(key)
-                        .as_ref(),
-                    Some(schema),
-                    "{name}.{key}"
-                );
+                assert_eq!(&props[key], schema, "{name}.{key}");
+                if name == "render_frames" && key == "width" {
+                    continue; // Verified against the original 1280-wide schema below.
+                }
+                if let Some(base) = tool["inputSchema"]["properties"].get(key) {
+                    let mut restored = props[key].clone();
+                    for choice in base["enum"].as_array().unwrap() {
+                        assert!(restored["enum"].as_array().unwrap().contains(choice));
+                    }
+                    restored["enum"] = base["enum"].clone();
+                    if name == "export_video" && key == "format" {
+                        let note = restored
+                            .as_object_mut()
+                            .unwrap()
+                            .shift_remove("description")
+                            .unwrap();
+                        assert!(note.as_str().unwrap().contains("webm"));
+                    }
+                    assert_eq!(&restored, base, "{name}.{key}");
+                    props[key] = restored;
+                } else {
+                    props.shift_remove(key);
+                }
             }
+        }
+        if name == "generate_captions" {
+            let old = &tool["inputSchema"]["properties"]["style"]["enum"];
+            let presets = props["style"]["enum"].as_array().unwrap();
+            assert!(old.as_array().unwrap().iter().all(|v| presets.contains(v)));
+            assert_eq!(presets.len(), old.as_array().unwrap().len() + 2);
+            props["style"]["enum"] = old.clone();
+        }
+        if matches!(name, "create_project" | "manage_project") {
+            assert!(
+                actual["description"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+            );
+            actual["description"] = tool["description"].clone();
+            for field in ["output", "masteringPeak"] {
+                let added = actual["inputSchema"]["properties"]
+                    .as_object_mut()
+                    .unwrap()
+                    .shift_remove(field);
+                assert!(added.is_some());
+            }
+        }
+        if let Some(original) = original_project["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+        {
+            assert_eq!(&actual, original);
+        }
+        if let Some(original) = original_studio["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == name)
+        {
+            let mut prior = actual.clone();
+            if name == "export_video" {
+                assert!(
+                    actual["description"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with(original["description"].as_str().unwrap())
+                );
+                prior["description"] = original["description"].clone();
+                // Existing Studio format choices and the newer audio and still formats
+                // must all remain available on export.
+                let formats = expected["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|t| t["name"] == name)
+                    .unwrap()["inputSchema"]["properties"]["format"]["enum"]
+                    .as_array()
+                    .unwrap();
+                for choice in original["inputSchema"]["properties"]["format"]["enum"]
+                    .as_array()
+                    .unwrap()
+                {
+                    assert!(formats.contains(choice));
+                }
+                for key in ["format", "quality", "captionsBurn"] {
+                    prior["inputSchema"]["properties"][key] =
+                        original["inputSchema"]["properties"][key].clone();
+                }
+            }
+            assert_eq!(&prior, original);
         }
         let actual = &actual;
         if tool["name"] == "edit_3d" {
@@ -681,14 +747,28 @@ fn studio_overlays_preserve_all_main_operations_and_unrelated_contracts() {
     for field in ["inspection", "instructions", "easePresets"] {
         assert_eq!(bare[field], expected[field]);
     }
-    // The native transition overlay adds exactly the pair and offset fields.
     let mut command_fields = bare["commandFields"].clone();
     command_fields["set_transition"]
         .as_array_mut()
         .unwrap()
         .extend([serde_json::json!("pairedWith"), serde_json::json!("offset")]);
-    if let Some(fields) = speed["commandFields"]["edit_vector"].as_array() {
-        command_fields["edit_vector"] = serde_json::json!(fields);
+    command_fields["set_layer"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!("time"));
+    for name in [
+        "edit_vector",
+        "edit_timing",
+        "set_media_ext",
+        "edit_mask",
+        "add_composition",
+        "duplicate_composition",
+        "rename_composition",
+        "delete_composition",
+    ] {
+        assert!(bare["commandFields"].get(name).is_none(), "{name}");
+        assert_eq!(options["commandFields"][name][0], "type");
+        command_fields[name] = options["commandFields"][name].clone();
     }
     assert_eq!(command_fields, expected["commandFields"]);
     // The app subset adds native panel authoring and portable project export.

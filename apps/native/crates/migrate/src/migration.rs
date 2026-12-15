@@ -13,13 +13,12 @@ use crate::{
 };
 use anyhow::{Context, ensure};
 use fs2::FileExt;
+use pm_hash::sha256_hex as sha256;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
-    io::{Read, Seek, SeekFrom},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
@@ -637,9 +636,6 @@ fn save(state: &mut State, id: &str, pass: &Pass, path: &Path) -> Result<()> {
 fn record_id(r: &Record) -> String {
     format!("{}:{}:{}", r.database, r.store, sha256(r.key.as_bytes()))
 }
-fn sha256(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
-}
 fn select_record<'a>(records: &[&'a Imported], r: &Reference) -> Result<Option<&'a Imported>> {
     let exact: Vec<_> = records
         .iter()
@@ -878,26 +874,14 @@ fn identity_matches(path: &Path, r: &Reference) -> Result<bool> {
 /// Exact shipped `v2` rule: deduplicated 64 KiB start/middle/end samples,
 /// prefixed with `powermove-media-v2\n<size>\n`. Full BLAKE3 is separate.
 pub fn sampled_fingerprint(path: &Path) -> Result<String> {
-    let mut file = open_regular(path)?;
+    let file = open_regular(path)?;
     let size = file.metadata()?.len();
-    let sample = size.min(64 * 1024);
-    let offsets = [0, (size - sample) / 2, size - sample];
-    let mut seen = BTreeSet::new();
-    let mut hash = Sha256::new();
-    hash.update(format!("powermove-media-v2\n{size}\n").as_bytes());
-    let mut buffer = vec![0; sample as usize];
-    for offset in offsets {
-        if seen.insert(offset) {
-            file.seek(SeekFrom::Start(offset))?;
-            file.read_exact(&mut buffer)?;
-            hash.update(&buffer);
-        }
-    }
+    let fingerprint = pm_hash::sampled_fingerprint(&file, 0, size)?;
     ensure!(
         file.metadata()?.len() == size,
         "source changed during sampled fingerprint"
     );
-    Ok(format!("v2:{size}:{}", hex::encode(hash.finalize())))
+    Ok(fingerprint)
 }
 
 /// Finds complete asset-shaped objects in JSON project/history dictionaries,

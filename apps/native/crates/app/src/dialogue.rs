@@ -13,6 +13,7 @@ use pm_transcribe::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, atomic::AtomicBool},
@@ -52,20 +53,86 @@ pub struct Reading {
     pub recovered: Vec<Word>,
     pub value: Value,
 }
-impl Reading {
-    /// Whether a word of this reading is a filler the read heard but no
-    /// transcript wrote (w248, put in as "uh" so cuts can name it): captions
-    /// show what was said in words, not these.
-    pub fn heard_only(&self, w: &Word) -> bool {
-        self.value["fillers"].as_array().is_some_and(|fs| {
-            fs.iter().any(|f| {
-                f["note"].as_str().is_some_and(|n| n.starts_with("heard, not written"))
-                    && f["start"].as_f64().is_some_and(|a| (a - w.start).abs() < 1e-3)
-                    && f["end"].as_f64().is_some_and(|b| (b - w.end).abs() < 1e-3)
+
+/// A transcript shared across every clip, cut and join from one file.
+pub struct WordRanges {
+    reading: Arc<Reading>,
+    ordered: bool,
+    inferred: Vec<(f64, f64)>,
+}
+
+impl WordRanges {
+    pub fn new(reading: Arc<Reading>) -> Self {
+        // Recovered words may overlap, so sorted starts alone are insufficient.
+        let ordered = reading
+            .words
+            .windows(2)
+            .all(|w| w[0].start <= w[1].start && w[0].end <= w[1].end);
+        let mut inferred: Vec<_> = reading.value["fillers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|f| {
+                f["note"]
+                    .as_str()
+                    .is_some_and(|n| n.starts_with("heard, not written"))
             })
+            .filter_map(|f| Some((f["start"].as_f64()?, f["end"].as_f64()?)))
+            .collect();
+        inferred.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        Self {
+            reading,
+            ordered,
+            inferred,
+        }
+    }
+
+    pub fn value(&self) -> &Value {
+        &self.reading.value
+    }
+
+    fn candidates(&self, start: f64, end: f64) -> &[Word] {
+        let words = &self.reading.words;
+        if !self.ordered {
+            return words;
+        }
+        if start.is_nan() {
+            return &[];
+        }
+        let first = words.partition_point(|w| w.end <= start || w.end.is_nan());
+        let rest = &words[first..];
+        &rest[..rest.partition_point(|w| w.start < end)]
+    }
+
+    /// Equal endpoints select words straddling a cut. Keep transcript order
+    /// even for nested or out-of-order words.
+    pub fn overlapping(&self, start: f64, end: f64) -> impl Iterator<Item = &Word> {
+        self.candidates(start, end)
+            .iter()
+            .filter(move |w| w.end > start && w.start < end)
+    }
+
+    /// Caption text excludes fillers inferred from sound alone.
+    pub fn written(&self, start: f64, end: f64) -> impl Iterator<Item = &Word> {
+        self.overlapping(start, end).filter(|w| {
+            let first = self.inferred.partition_point(|&(a, _)| w.start - a >= 1e-3);
+            !self.inferred[first..]
+                .iter()
+                .take_while(|&&(a, _)| (a - w.start).abs() < 1e-3)
+                .any(|&(_, b)| (b - w.end).abs() < 1e-3)
         })
     }
+
+    /// The audio judge needs a contiguous slice.
+    pub fn excerpt(&self, start: f64, end: f64) -> Cow<'_, [Word]> {
+        if self.ordered {
+            Cow::Borrowed(self.candidates(start, end))
+        } else {
+            self.overlapping(start, end).cloned().collect()
+        }
+    }
 }
+
 #[derive(Default)]
 struct Entry {
     sound: Option<Arc<Sound>>,
@@ -97,7 +164,7 @@ fn identity(path: &Path) -> Option<String> {
 }
 fn disk(profile: &Path, id: &str) -> PathBuf {
     let hash = Sha256::digest(id.as_bytes());
-    let name: String = hash[..10].iter().map(|b| format!("{b:02x}")).collect();
+    let name = pm_model::hash::to_hex(&hash[..10]);
     profile
         .join("cache")
         .join("dialogue")
@@ -316,12 +383,11 @@ pub fn reading(
     // like this speaker's own fillers. Its time is its hum's.
     let voice = loc::filler_voice(&words, &pcm, RATE);
     let mut heard_as = vec![];
-    for i in 0..words.len() {
-        if !p::spoken(&words[i]) {
+    for (i, w) in words.iter_mut().enumerate() {
+        if !p::spoken(w) {
             continue;
         }
-        if let Some((hum, like, confidence)) = loc::heard_as_word(&words[i], &pcm, RATE, voice.as_ref()) {
-            let w = &mut words[i];
+        if let Some((hum, like, confidence)) = loc::heard_as_word(w, &pcm, RATE, voice.as_ref()) {
             let was = [w.start, w.end];
             w.start = w.start.max(hum.start - 0.02);
             w.end = w.end.min(hum.end + 0.02);
@@ -817,7 +883,8 @@ mod tests {
                 {"start": 2.5, "end": 2.8, "by": "transcript", "word": 2}
             ]}),
         };
-        assert!(reading.heard_only(&reading.words[1]));
-        assert!(!reading.heard_only(&reading.words[2]) && !reading.heard_only(&reading.words[0]));
+        let indexed = WordRanges::new(Arc::new(reading));
+        let words: Vec<_> = indexed.written(0., 3.).map(|w| w.text.as_str()).collect();
+        assert_eq!(words, ["I", "um"]);
     }
 }

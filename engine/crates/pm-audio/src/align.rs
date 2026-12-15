@@ -53,30 +53,40 @@ fn contour(rms: &[f32], rate: f64, slow: f64) -> Vec<f32> {
 }
 /// Mean of every `n` values.
 fn decimate(v: &[f32], n: usize) -> Vec<f32> {
-    v.chunks(n).map(|c| c.iter().sum::<f32>() / c.len() as f32).collect()
+    v.chunks(n)
+        .map(|c| c.iter().sum::<f32>() / c.len() as f32)
+        .collect()
 }
 
 /// Normalised cross-correlation of `a` and `b` for every lag in
 /// `[lo, hi]` (b index = a index + lag), over their overlap; lags whose
 /// overlap is under `min_overlap` samples read as None.
-fn ncc(a: &[f32], b: &[f32], lo: i64, hi: i64, min_overlap: usize) -> Vec<Option<f64>> {
+fn ncc(
+    planner: &mut RealFftPlanner<f64>,
+    a: &[f32],
+    b: &[f32],
+    lo: i64,
+    hi: i64,
+    min_overlap: usize,
+) -> Vec<Option<f64>> {
     let n = (a.len() + b.len()).next_power_of_two().max(2);
-    let mut planner = RealFftPlanner::<f64>::new();
     let fwd = planner.plan_fft_forward(n);
     let inv = planner.plan_fft_inverse(n);
-    let spectrum = |x: &[f32]| {
-        let mut buf = vec![0f64; n];
-        for (d, s) in buf.iter_mut().zip(x) {
+    let mut corr = vec![0f64; n];
+    let mut spectrum = |x: &[f32]| {
+        corr[x.len()..].fill(0.);
+        for (d, s) in corr.iter_mut().zip(x) {
             *d = f64::from(*s);
         }
         let mut out = fwd.make_output_vec();
-        fwd.process(&mut buf, &mut out).expect("fft");
+        fwd.process(&mut corr, &mut out).expect("fft");
         out
     };
-    let (fa, fb) = (spectrum(a), spectrum(b));
-    let mut prod: Vec<_> = fa.iter().zip(&fb).map(|(x, y)| x.conj() * y).collect();
-    let mut corr = vec![0f64; n];
-    inv.process(&mut prod, &mut corr).expect("ifft");
+    let (mut fa, fb) = (spectrum(a), spectrum(b));
+    for (x, y) in fa.iter_mut().zip(fb) {
+        *x = x.conj() * y;
+    }
+    inv.process(&mut fa, &mut corr).expect("ifft");
     let scale = 1. / n as f64;
     // Energies over each overlap from prefix sums of squares.
     let squares = |x: &[f32]| {
@@ -117,7 +127,11 @@ fn peak(values: &[Option<f64>]) -> Option<(usize, f64, f64)> {
     let refined = match (i.checked_sub(1).and_then(at), at(i + 1)) {
         (Some(l), Some(r)) => {
             let d = l - 2. * v + r;
-            if d.abs() > 1e-12 { i as f64 + (0.5 * (l - r) / d).clamp(-0.5, 0.5) } else { i as f64 }
+            if d.abs() > 1e-12 {
+                i as f64 + (0.5 * (l - r) / d).clamp(-0.5, 0.5)
+            } else {
+                i as f64
+            }
         }
         _ => i as f64,
     };
@@ -130,18 +144,23 @@ fn peak(values: &[Option<f64>]) -> Option<(usize, f64, f64)> {
 pub fn align(a: &[f32], b: &[f32], rate: f64, search: Option<f64>) -> Option<Alignment> {
     const COARSE: f64 = 100.;
     let step = (rate / COARSE).round().max(1.) as usize;
-    let ca = decimate(&contour(a, rate, 1.), step);
-    let cb = decimate(&contour(b, rate, 1.), step);
+    let fa = contour(a, rate, 1.);
+    let fb = contour(b, rate, 1.);
+    let ca = decimate(&fa, step);
+    let cb = decimate(&fb, step);
     let min_len = ca.len().min(cb.len());
     // At least 3 s (or 60% of the shorter, if shorter) must overlap.
-    let min_overlap = ((3. * COARSE) as usize).min((min_len as f64 * 0.6) as usize).max(20);
+    let min_overlap = ((3. * COARSE) as usize)
+        .min((min_len as f64 * 0.6) as usize)
+        .max(20);
     if min_len < 20 {
         return None;
     }
     let reach = search.map_or(i64::MAX, |s| (s * COARSE).ceil() as i64);
     let lo = (-(ca.len() as i64) + 1).max(-reach);
     let hi = (cb.len() as i64 - 1).min(reach);
-    let coarse = ncc(&ca, &cb, lo, hi, min_overlap);
+    let mut planner = RealFftPlanner::new();
+    let coarse = ncc(&mut planner, &ca, &cb, lo, hi, min_overlap);
     let (best, refined, value) = peak(&coarse)?;
     let lag0 = lo as f64 + refined;
     // The next best lag over a second away: how much the peak stands out.
@@ -153,8 +172,6 @@ pub fn align(a: &[f32], b: &[f32], rate: f64, search: Option<f64>) -> Option<Ali
         .max_by(|x, y| x.1.total_cmp(&y.1));
     let runner_up = runner.map(|(i, v)| ((lo + i as i64) as f64 / COARSE, v));
     // Fine: windows across the overlap, each to the sample of `rate`.
-    let fa = contour(a, rate, 1.);
-    let fb = contour(b, rate, 1.);
     let lag = (lag0 * step as f64).round() as i64;
     let a0 = (-lag).max(0) as usize;
     let a1 = (fa.len() as i64).min(fb.len() as i64 - lag).max(a0 as i64) as usize;
@@ -164,17 +181,31 @@ pub fn align(a: &[f32], b: &[f32], rate: f64, search: Option<f64>) -> Option<Ali
     let slack = (0.05 * rate) as i64 + step as i64;
     let mut windows = vec![];
     for k in 0..count {
-        let start = a0 + if count == 1 { 0 } else { k * (span - window) / (count - 1) };
+        let start = a0
+            + if count == 1 {
+                0
+            } else {
+                k * (span - window) / (count - 1)
+            };
         let wa = &fa[start..start + window];
         // b's stretch around where this window should land.
         let b_from = start as i64 + lag - slack;
         let b0 = b_from.max(0) as usize;
-        let b1 = ((start + window) as i64 + lag + slack).min(fb.len() as i64).max(b0 as i64) as usize;
+        let b1 = ((start + window) as i64 + lag + slack)
+            .min(fb.len() as i64)
+            .max(b0 as i64) as usize;
         let wb = &fb[b0..b1];
         // Lags relative to this slice: b index (in wb) = a index (in wa) + l.
         let base = start as i64 + lag - b0 as i64;
         let (llo, lhi) = (base - slack, base + slack);
-        let values = ncc(wa, wb, llo, lhi, (window as f64 * 0.8) as usize);
+        let values = ncc(
+            &mut planner,
+            wa,
+            wb,
+            llo,
+            lhi,
+            (window as f64 * 0.8) as usize,
+        );
         if let Some((_, r, v)) = peak(&values)
             && v >= 0.3
         {
@@ -192,12 +223,23 @@ pub fn align(a: &[f32], b: &[f32], rate: f64, search: Option<f64>) -> Option<Ali
     // Drift: the windows' offsets against their times (least squares).
     let drift_ppm = (windows.len() >= 3).then(|| {
         let n = windows.len() as f64;
-        let (mt, mo) = (windows.iter().map(|w| w.0).sum::<f64>() / n, windows.iter().map(|w| w.1).sum::<f64>() / n);
-        let (num, den) = windows.iter().fold((0., 0.), |(x, y), w| (x + (w.0 - mt) * (w.1 - mo), y + (w.0 - mt).powi(2)));
+        let (mt, mo) = (
+            windows.iter().map(|w| w.0).sum::<f64>() / n,
+            windows.iter().map(|w| w.1).sum::<f64>() / n,
+        );
+        let (num, den) = windows.iter().fold((0., 0.), |(x, y), w| {
+            (x + (w.0 - mt) * (w.1 - mo), y + (w.0 - mt).powi(2))
+        });
         if den > 1e-9 { num / den * 1e6 } else { 0. }
     });
-    let distinct = runner_up.map_or(1., |(_, v)| ((value - v.max(0.)) / value.max(1e-9)).clamp(0., 1.));
-    let fine_value = if windows.is_empty() { value } else { windows.iter().map(|w| w.2).sum::<f64>() / windows.len() as f64 };
+    let distinct = runner_up.map_or(1., |(_, v)| {
+        ((value - v.max(0.)) / value.max(1e-9)).clamp(0., 1.)
+    });
+    let fine_value = if windows.is_empty() {
+        value
+    } else {
+        windows.iter().map(|w| w.2).sum::<f64>() / windows.len() as f64
+    };
     Some(Alignment {
         offset,
         confidence: (fine_value.clamp(0., 1.) * (0.5 + 0.5 * distinct)).clamp(0., 1.),
@@ -232,7 +274,12 @@ mod tests {
                 let x = i as f64 / len as f64;
                 *sample = (level * (std::f64::consts::PI * x).sin()) as f32 + 0.002;
             }
-            t += len + if rnd() < 0.2 { 300 + (rnd() * 700.) as usize } else { 20 + (rnd() * 60.) as usize };
+            t += len
+                + if rnd() < 0.2 {
+                    300 + (rnd() * 700.) as usize
+                } else {
+                    20 + (rnd() * 60.) as usize
+                };
         }
         out
     }
@@ -271,7 +318,11 @@ mod tests {
         let b = noisy(&take[12_000..], 1., 0.005, 5);
         // The true offset (−12 s) is outside a 5 s search.
         let near = align(&take, &b, 1000., Some(5.));
-        assert!(near.as_ref().is_none_or(|f| f.offset.abs() <= 5.01 && f.confidence < 0.5), "{near:?}");
+        assert!(
+            near.as_ref()
+                .is_none_or(|f| f.offset.abs() <= 5.01 && f.confidence < 0.5),
+            "{near:?}"
+        );
         let found = align(&take, &b, 1000., Some(15.)).unwrap();
         assert!((found.offset + 12.).abs() < 0.002, "{found:?}");
         let other = talk(30., 11);

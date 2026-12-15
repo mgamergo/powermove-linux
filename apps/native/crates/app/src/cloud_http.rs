@@ -255,7 +255,7 @@ impl Http {
                 max_response_bytes: 1024 * 1024,
                 deadline: std::time::Instant::now() + deadline,
             },
-            pm_compat_runner::net::Reach::Origin(self.origin),
+            pm_compat_runner::net::Reach::Origin(self.origin.into()),
         )
         .map_err(|_| ServiceError::message(ServiceErrorCode::Offline, "network"))
     }

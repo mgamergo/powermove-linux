@@ -155,7 +155,8 @@ const EMPTY_AFFINE=[1,0,0,1,0,0], EMPTY_MAT3=[1,0,0,0,1,0,0,0,1], EMPTY_MAT4=[1,
       .replace("export function paramAliases(", "function legacyParamAliases(")
       .replace("export function toLegacyFx(", "function legacyToLegacyFx(");
     code =
-      `import effectPreamble from "../../effect-shader-preamble.json";\nimport { gradientDeclarations } from "../../viewer-handles";\n` + code;
+      `import effectPreamble from "../../effect-shader-preamble.json";\nimport { gradientDeclarations } from "../../viewer-handles";\n` +
+      code;
     code += `
 export function paramDeclarations(params) {
   return params.flatMap(p => p.type === "gradientStops" ? [gradientDeclarations(p.k)] : legacyParamDeclarations([p]));

@@ -133,82 +133,25 @@ impl Scene {
 pub fn prepare(s: &Scene) -> Prepared {
     let transforms: Vec<_> = s.instances.iter().map(matrix).collect();
     let local_bounds: Vec<_> = s.objects.iter().map(|o| o.mesh.bounds()).collect();
-    let boxes: Vec<_> = s
-        .instances
-        .iter()
-        .zip(&transforms)
-        .map(|(i, m)| {
-            let (a, b) = transformed_bounds(local_bounds[i.object], *m);
-            [a, b, a]
-        })
-        .collect();
-    let (top, order) = bvh::build(&boxes);
-    let top = bvh::widen(&top);
-    let top_nodes = top.len();
-    let mut metadata = s.clone();
-    metadata.objects.clear();
-    metadata.instances.clear();
-    metadata.terrains.clear();
-    metadata.scatters.clear();
-    metadata.displacements.clear();
-    // The actual world is packed exactly once, after all placements.
-    let world = std::mem::take(&mut metadata.world);
-    let mut out = metadata.prepare();
-    for o in &s.objects {
-        if !o.mesh.colors.is_empty() {
-            out.materials[o.material].policy[1] =
-                (out.materials[o.material].policy[1] as u32 | 16) as f32;
-            for &m in &o.mesh.triangle_materials {
-                out.materials[m].policy[1] = (out.materials[m].policy[1] as u32 | 16) as f32;
-            }
-        }
-    }
-    out.positions.clear();
-    out.tris.clear();
-    out.nodes = top;
-    let mut roots = Vec::new();
-    let mut geometries = Vec::new();
-    for (index, o) in s.objects.iter().enumerate() {
-        let mut one = metadata.clone();
-        one.objects = vec![o.clone()];
-        one.layers = Some(vec![
-            s.layers
-                .as_ref()
-                .and_then(|l| l.get(index).copied())
-                .unwrap_or(index as u32),
-        ]);
-        let p = one.prepare();
-        let tri_offset = out.tris.len() as u32;
-        let root = out.nodes.len() as u32;
-        roots.push(root);
+    let boxes = s.instances.iter().zip(&transforms).map(|(i, m)| {
+        let (a, b) = transformed_bounds(local_bounds[i.object], *m);
+        [a, b, a]
+    });
+    let (top, order) = bvh::build_iter(boxes);
+    let mut out = s.prepare_buffers();
+    out.nodes = bvh::widen(&top);
+    let top_nodes = out.nodes.len();
+    let mut roots = Vec::with_capacity(s.objects.len());
+    let mut geometries = Vec::with_capacity(s.objects.len());
+    for index in 0..s.objects.len() {
+        let first_vertex = out.positions.len() as u32;
+        roots.push(out.nodes.len() as u32);
+        s.append_blas(&mut out, index..index + 1);
         geometries.push(RtGeometry {
-            first_vertex: tri_offset * 3,
-            vertex_count: p.positions.len() as u32,
+            first_vertex,
+            vertex_count: out.positions.len() as u32 - first_vertex,
         });
-        out.positions.extend(p.positions);
-        out.tris.extend(p.tris);
-        for mut n in p.nodes.into_iter().skip(1) {
-            for (child, count) in [(&mut n.left, n.lcount), (&mut n.right, n.rcount)] {
-                if count != u32::MAX {
-                    *child = if count == 0 {
-                        *child - 1 + root
-                    } else {
-                        *child + tri_offset
-                    };
-                }
-            }
-            out.nodes.push(n);
-        }
     }
-    // Restore the sun omitted from the temporary metadata's world.
-    if let Some(sun) = world.sun() {
-        out.lights.push(sun);
-    }
-    out.sdata = out
-        .lights
-        .iter()
-        .flat_map(|l| [l.pos, l.u, l.v, l.radiance])
-        .collect();
     let mut placements = Vec::with_capacity(order.len());
     for i in order.into_iter().map(|i| i as usize) {
         let inst = &s.instances[i];
@@ -238,10 +181,10 @@ pub fn prepare(s: &Scene) -> Prepared {
         placements.push(RtPlacement {
             geometry: inst.object,
             triangle_offset: geometries[inst.object].first_vertex / 3,
-            transform: inst.matrix(),
+            transform: std::array::from_fn(|i| mw[i % 4][i / 4]),
         });
     }
-    out.sdata.extend(world.pack(&out.lights));
+    out.sdata.extend(s.world.pack(&out.lights));
     out.instancing = Some(Instancing {
         geometries,
         placements,
@@ -252,6 +195,33 @@ pub fn prepare(s: &Scene) -> Prepared {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prototypes_keep_their_layers_and_per_face_materials() {
+        let mut s = crate::scene::preset("hero", "blue", 0.).unwrap();
+        s.objects.truncate(2);
+        s.layers = Some(vec![73]);
+        s.objects[0].material = 0;
+        s.objects[1].material = 2;
+        let mesh = &mut s.objects[0].mesh;
+        mesh.colors = vec![v3(1., 0., 0.); mesh.positions.len()];
+        mesh.triangle_materials = vec![1; mesh.indices.len()];
+        let split = mesh.indices.len();
+        s.instances = vec![
+            Instance::default(),
+            Instance {
+                object: 1,
+                ..Default::default()
+            },
+        ];
+        let p = s.prepare();
+        assert!(p.tris[..split].iter().all(|t| t.uv2m[2..] == [1., 73.]));
+        assert!(p.tris[split..].iter().all(|t| t.uv2m[2..] == [2., 1.]));
+        assert_eq!(p.materials[0].policy[1], 23.);
+        assert_eq!(p.materials[1].policy[1], 23.);
+        assert_eq!(p.materials[2].policy[1], 7.);
+    }
+
     #[test]
     fn hundred_thousand_instances_keep_one_mesh() {
         let mut s = crate::scene::preset("hero", "blue", 0.).unwrap();

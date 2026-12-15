@@ -524,8 +524,6 @@ fn a_drag_reuses_every_layer_but_the_dragged_one() {
     assert!(after.reused - before.reused >= 10 * 20, "{after:?}");
 }
 
-mod support;
-
 /// The parity corpus (every capture `support::corpus_dirs` finds): each
 /// project is planned at its sample times with the reuse on and off, then
 /// again after moving one layer at a time; the plans must be identical.

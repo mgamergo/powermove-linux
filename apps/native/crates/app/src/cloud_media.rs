@@ -358,7 +358,9 @@ impl Controller {
 }
 #[cfg(test)]
 mod tests {
-    use super::{Cloud, CloudFiles, Fixture, prompt, target_flags};
+    #[cfg(target_os = "macos")]
+    use super::target_flags;
+    use super::{Cloud, CloudFiles, Fixture, prompt};
     use std::path::PathBuf;
 
     #[cfg(target_os = "macos")]

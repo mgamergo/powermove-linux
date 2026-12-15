@@ -6,8 +6,6 @@
 //! 8-bit values, with the silhouette (pixels whose neighborhood holds both
 //! the background and the model) as the edge class; there is no MSAA.
 
-mod support;
-
 use std::sync::Arc;
 
 use pm_geom3d::obj::parse_obj;

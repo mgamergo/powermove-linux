@@ -103,7 +103,7 @@ impl Controller {
         let number = |key: &str| {
             record
                 .get(key)
-                .and_then(|v| v.to_value().as_f64())
+                .and_then(pm_model::Node::as_f64)
                 .filter(|n| n.is_finite() && *n > 0.)
         };
         let duration = number("dur").or_else(|| number("duration"));
@@ -114,7 +114,8 @@ impl Controller {
         let cancel = Arc::new(AtomicBool::new(false));
         let name = record
             .get("name")
-            .and_then(|v| v.to_value().as_str().map(str::to_owned))
+            .and_then(pm_model::Node::as_str)
+            .map(str::to_owned)
             .unwrap_or_else(|| id.clone());
         self.builtins.project_preview = Some(ProjectPreview {
             owner,

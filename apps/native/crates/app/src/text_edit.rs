@@ -561,7 +561,7 @@ fn model_text(p: &pm_kernel::Published, id: &str) -> String {
             let text = pm_kernel::model::layer_at(root, &at)?
                 .get("d")?
                 .get("text")?;
-            text.to_value().as_str().map(str::to_owned)
+            text.as_str().map(str::to_owned)
         })
         .unwrap_or_default()
 }
@@ -571,7 +571,8 @@ pub fn read_text(p: &pm_kernel::Published, id: &str, time: f64) -> Option<TextPo
         .and_then(|at| pm_kernel::model::layer_at(root, &at))?;
     let name = layer
         .get("name")
-        .and_then(|n| n.to_value().as_str().map(str::to_owned))
+        .and_then(pm_model::Node::as_str)
+        .map(str::to_owned)
         .unwrap_or_default();
     // Fonts come from the registry when the layout needs them; the caret
     // follows typography anchoring as the painted glyphs do.
@@ -601,7 +602,8 @@ pub fn read_text(p: &pm_kernel::Published, id: &str, time: f64) -> Option<TextPo
             layer
                 .get("d")
                 .and_then(|d| d.get("text"))
-                .and_then(|t| t.to_value().as_str().map(str::to_owned))
+                .and_then(pm_model::Node::as_str)
+                .map(str::to_owned)
         })
         .unwrap_or_default();
     let font = value("c.font")
@@ -723,10 +725,6 @@ impl TextSession {
 impl GizmoSurface {
     pub fn text_session(&self) -> Option<&TextSession> {
         self.text.as_ref().filter(|s| s.active())
-    }
-    #[cfg(target_os = "linux")]
-    pub fn text_edit_ticket(&self) -> Option<TextEditTicket> {
-        self.text.as_ref().map(TextSession::ticket)
     }
     #[cfg(all(test, target_os = "linux"))]
     pub fn text_input_value_for_test(&self) -> Option<String> {
@@ -1165,25 +1163,6 @@ impl GizmoSurface {
         true
     }
 
-    /// Detach the keyboard from an edit whose commit is no longer being
-    /// awaited. The session stays until its queued finish reaches the kernel:
-    /// dropping it here would strand the open gesture the finish cancels or
-    /// commits.
-    #[cfg(target_os = "linux")]
-    pub fn abandon_text(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(session) = self.text.as_mut() else {
-            return false;
-        };
-        if let Some(input) = session.input.take() {
-            input.release_focus(cx);
-        }
-        session.finishing = true;
-        session.ticket.request_finish();
-        self.text_pump(cx);
-        self.refresh(cx);
-        cx.notify();
-        true
-    }
     /// A press while editing. `true` when the text took it.
     pub(super) fn text_press(&mut self, event: &MouseDownEvent, at: [f64; 2], scale: f64) -> bool {
         let Some(s) = self.text.as_mut().filter(|s| s.active()) else {

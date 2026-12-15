@@ -44,7 +44,8 @@ fn sample(stage: &str, h: &Headless, audio: Option<&AudioProbe>, start: Instant)
         audio_preparation: audio
             .and_then(|a| a.playback.start_timing())
             .map(|s| serde_json::to_value(s.idle_pool).expect("audio counters")),
-        cpu_time_ms: cpu_time_ms(),
+        cpu_time_ms: pm_memory::ProcessUsage::read()
+            .map_or(0, |usage| usage.cpu.as_millis() as u64),
         allocator: allocator_usage(),
         elapsed_ms: start.elapsed().as_millis() as u64,
     };
@@ -88,16 +89,6 @@ fn allocator_usage() -> Option<serde_json::Value> {
             .filter_map(|key| parsed.get(key).map(|value| (key.into(), value.clone())))
             .collect(),
     ))
-}
-
-fn cpu_time_ms() -> u64 {
-    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
-    if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
-        return 0;
-    }
-    let usage = unsafe { usage.assume_init() };
-    let ms = |t: libc::timeval| t.tv_sec as u64 * 1000 + t.tv_usec as u64 / 1000;
-    ms(usage.ru_utime) + ms(usage.ru_stime)
 }
 
 struct AudioProbe {

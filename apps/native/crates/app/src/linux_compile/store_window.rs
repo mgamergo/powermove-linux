@@ -342,7 +342,7 @@ impl StoreWindow {
             } else {
                 t.colors.text
             }))
-            .hover(move |style| style.bg(rgb(hover)))
+            .hover_style(move |style| style.bg(rgb(hover)))
             .child(label)
     }
 
@@ -560,8 +560,10 @@ impl Render for StoreWindow {
 
 #[cfg(test)]
 mod tests {
-    use ::core::prelude::v1::test;
-    use super::*;
+    use super::{
+        Arc, AtomicBool, Catalog, CatalogQuery, Chunk, Http, Method, Net, NetRequest, Request,
+        ServiceErrorCode, Services, StoreTransport, store_origin,
+    };
     use serde_json::json;
 
     /// Also installed for the controller tests so even a release-mode test

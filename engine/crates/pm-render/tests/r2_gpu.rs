@@ -1,5 +1,4 @@
 //! R2 comparisons of native attachment bytes, including half-float zeros.
-mod support;
 
 use pm_gpu::readback::read_raw;
 use pm_protocol::color::Precision;

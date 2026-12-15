@@ -171,6 +171,51 @@ fn key(token: u64, chord: &str) -> Key {
     }
 }
 #[test]
+fn rebinding_preserves_the_pending_chain_and_updates_queued_keys() {
+    let binding = |name: &str, chord: &str| Binding {
+        id: name.into(),
+        command: name.into(),
+        chord: chord.into(),
+        args: vec![],
+        priority: 100,
+        loose: true,
+        in_fields: false,
+        repeat: false,
+    };
+    let mut r = Resolver::with(vec![
+        binding("first", "ctrl+shift++"),
+        binding("second", "cmd++"),
+    ]);
+    assert!(matches!(&r.submit(key(1, "cmd+alt+shift++"))[..],
+        [Effect::Dispatch { command, .. }] if command == "first"));
+    assert!(r.submit(key(2, "ctrl++")).is_empty());
+    r.set_bindings([binding("new", "ctrl++")]);
+    assert!(matches!(&r.resolve(1, false)[..],
+        [Effect::Dispatch { command, .. }] if command == "second"));
+    assert!(matches!(&r.resolve(1, true)[..],
+        [Effect::Consumed(1), Effect::Dispatch { token: 2, command, .. }] if command == "new"));
+    assert_eq!(r.resolve(2, true), [Effect::Consumed(2)]);
+    assert!(!r.busy());
+}
+
+#[test]
+fn holding_cancel_never_dispatches_the_fallback_twice() {
+    let mut r = Resolver::default();
+    assert!(matches!(&r.submit(key(1, "cmd+."))[..],
+        [Effect::Dispatch { command, .. }] if command == "cancel"));
+    assert_eq!(
+        r.submit(Key {
+            repeat: true,
+            ..key(2, "cmd+.")
+        }),
+        [Effect::Replay(2)]
+    );
+    assert!(r.resolve(2, true).is_empty());
+    assert!(r.replayed(2).is_empty());
+    assert_eq!(r.resolve(1, true), [Effect::Consumed(1)]);
+}
+
+#[test]
 fn declines_replay_in_order_and_bypasses_do_not_wait() {
     let mut r = Resolver::new();
     // The shuttle is offered first; stopped, it declines to the shipped key.
@@ -221,7 +266,7 @@ fn field_priority_repeat_and_extension_decline() {
     let mut extension = shipped()[0].clone();
     extension.command = "extension.test".into();
     extension.priority = -1;
-    r.bindings.push(extension);
+    r.add_binding(extension);
     assert!(
         matches!(&r.submit(key(4,"cmd+k"))[0],Effect::Dispatch{command,..}if command=="extension.test")
     );
@@ -345,7 +390,6 @@ fn escape_in_a_field_waits_behind_the_keys_typed_before_it() {
         effects.iter().any(|e| match e {
             Effect::Replay(t) | Effect::Consumed(t) => *t == token,
             Effect::Dispatch { token: t, .. } => *t == token,
-            _ => false,
         })
     };
     let mut r = Resolver::new();
@@ -432,7 +476,7 @@ fn shifted_physical_keys_and_escape_extension_priority() {
     b.chord = "escape".into();
     b.command = "extension.escape".into();
     b.priority = -10;
-    r.bindings.push(b);
+    r.add_binding(b);
     r.submit(key(1, "j"));
     assert!(
         matches!(&r.submit(key(2,"escape"))[0],Effect::Dispatch{command,..}if command=="extension.escape")
@@ -689,7 +733,6 @@ fn overflowing_side_splitter_tracks_the_drag_and_keeps_fixed_neighbours() {
             .iter()
             .zip(&layout.docks[di].groups)
         {
-            let mut expected = expected.clone();
             if let Some(basis) = layout.flex_bases.get(&expected.tabs[0]).copied() {
                 assert!(
                     (restored.flex_bases[&actual.tabs[0]] - basis).abs() <= 0.05,
@@ -697,7 +740,7 @@ fn overflowing_side_splitter_tracks_the_drag_and_keeps_fixed_neighbours() {
                 );
             }
             assert_eq!(
-                actual, &expected,
+                actual, expected,
                 "workspace keeps fixed heights and fluid sizing"
             );
         }
@@ -728,7 +771,7 @@ fn overflowing_side_splitter_tracks_the_drag_and_keeps_fixed_neighbours() {
 #[test]
 fn agent_prose_selection_cites_without_pausing() {
     let mut resolver = Resolver::new();
-    resolver.bindings.push(Binding {
+    resolver.add_binding(Binding {
         id: "context.agent.cite".into(),
         chord: "cmd+shift+.".into(),
         command: "agent.citeSelection".into(),
@@ -748,7 +791,7 @@ fn agent_prose_selection_cites_without_pausing() {
 #[test]
 fn no_prose_selection_declines_to_global_agent_pause() {
     let mut resolver = Resolver::new();
-    resolver.bindings.push(Binding {
+    resolver.add_binding(Binding {
         id: "context.agent.cite".into(),
         chord: "cmd+shift+.".into(),
         command: "agent.citeSelection".into(),
@@ -868,9 +911,9 @@ fn resetting_a_side_split_updates_fluid_bases_without_moving_its_neighbour() {
     };
     let mut layout = Layout::preset("design");
     let di = layout.docks.iter().position(|d| d.id == "right").unwrap();
-    layout.docks[di].groups = [("a", 400.), ("b", 300.), ("c", 400.)]
+    layout.docks[di].groups = ["a", "b", "c"]
         .into_iter()
-        .map(|(id, basis)| Group {
+        .map(|id| Group {
             tabs: vec![id.into()],
             active: 0,
             size: None,

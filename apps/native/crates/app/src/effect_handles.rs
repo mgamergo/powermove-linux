@@ -152,7 +152,7 @@ impl EffectIndex {
         let mut candidates = std::collections::HashMap::new();
         if let Some(pm_model::NodeKind::Array(layers)) = layers.map(pm_model::Node::kind) {
             for (i, layer) in layers.iter().enumerate() {
-                let kind = layer.get("type").and_then(crate::node_string);
+                let kind = layer.get("type").and_then(pm_model::Node::as_str);
                 let has_effect = matches!(layer.get("fx").map(pm_model::Node::kind),
                 Some(pm_model::NodeKind::Array(fx)) if fx.iter().any(|effect| {
                     !matches!(effect.get("on").map(pm_model::Node::kind),
@@ -165,7 +165,7 @@ impl EffectIndex {
                             .get("d")
                             .and_then(|d| d.get("viewerHandles"))
                             .is_some()))
-                    && let Some(id) = layer.get("id").and_then(crate::node_string)
+                    && let Some(id) = layer.get("id").and_then(pm_model::Node::as_str)
                 {
                     candidates.insert(id.to_owned(), i);
                 }
@@ -209,7 +209,7 @@ impl EffectIndex {
             let Some(layer) = pm_kernel::model::layer_at(root, &loc) else {
                 continue;
             };
-            let string = |key| layer.get(key).and_then(crate::node_string);
+            let string = |key| layer.get(key).and_then(pm_model::Node::as_str);
             let mut declarations = Vec::new();
             if let Some(pm_model::NodeKind::Array(fx)) = layer.get("fx").map(pm_model::Node::kind) {
                 for effect in fx.iter() {
@@ -217,14 +217,14 @@ impl EffectIndex {
                     if matches!(enabled, Some(pm_model::NodeKind::Bool(false))) {
                         continue;
                     }
-                    let Some(eid) = effect.get("id").and_then(crate::node_string) else {
+                    let Some(eid) = effect.get("id").and_then(pm_model::Node::as_str) else {
                         continue;
                     };
                     let open = !matches!(
                         effect.get("open").map(pm_model::Node::kind),
                         Some(pm_model::NodeKind::Bool(false))
                     );
-                    let Some(kind) = effect.get("type").and_then(crate::node_string) else {
+                    let Some(kind) = effect.get("type").and_then(pm_model::Node::as_str) else {
                         continue;
                     };
                     let Some(registration) = state.provider("effects", kind) else {
@@ -238,10 +238,9 @@ impl EffectIndex {
                     // Resolve the saved revision, never bind today's keys to an old implementation.
                     let catalog = pm_fx_defs::catalog::EffectCatalog::new(vec![definition]);
                     let Ok(catalog) = catalog else { continue };
-                    let version = effect.get("version").and_then(|node| {
-                        serde_json::from_str(&pm_model::json::to_canonical_string(&node.to_value()))
-                            .ok()
-                    });
+                    let version = effect
+                        .get("version")
+                        .and_then(|node| pm_model::json::to_serde(node).ok());
                     let Ok(definition) = catalog.instance(kind, version.as_ref()) else {
                         continue;
                     };
@@ -264,7 +263,7 @@ impl EffectIndex {
                 if let Some(registration) = layer
                     .get("d")
                     .and_then(|d| d.get("definition"))
-                    .and_then(crate::node_string)
+                    .and_then(pm_model::Node::as_str)
                     .and_then(|id| state.provider("layerTypes", id))
                 {
                     if let Ok(raw) = serde_json::from_str::<serde_json::Value>(
@@ -287,7 +286,7 @@ impl EffectIndex {
             if string("type") == Some("shader") {
                 if let Some(raw) = layer.get("d").and_then(|d| d.get("viewerHandles")) {
                     if let Ok(handles) = serde_json::from_str::<Vec<Handle>>(
-                        &pm_model::json::to_canonical_string(&raw.to_value()),
+                        &pm_model::json::to_canonical_string(raw),
                     ) {
                         declarations.push(("u.".into(), handles, None));
                     }
@@ -1157,13 +1156,6 @@ impl GizmoSurface {
                 .as_ref()
                 .is_some_and(|drag| drag.color_channel.is_some())
             || self.effect_colour_kernel_open
-    }
-
-    pub fn settle_effect_colour(&mut self, cx: &mut Context<GizmoSurface>) -> bool {
-        if let Some(picker) = self.effect_colour.as_ref().map(|(p, _, _)| p.clone()) {
-            picker.update(cx, |picker, cx| picker.finish(true, cx));
-        }
-        self.effect_colour_lifecycle_open()
     }
 
     pub fn effect_colour_entity(&self) -> Option<Entity<crate::colour_picker::Picker>> {

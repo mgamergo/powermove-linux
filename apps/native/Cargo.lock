@@ -6637,7 +6637,6 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "flate2",
- "futures-lite",
  "libc",
  "pm-agents",
  "pm-audio",
@@ -6655,7 +6654,6 @@ dependencies = [
  "pm-panel-studio3d",
  "pm-panel-timeline",
  "pm-panel-viewerchrome",
- "pm-paths",
  "pm-perf",
  "pm-promedia",
  "pm-protocol",
@@ -6729,14 +6727,15 @@ dependencies = [
  "block2 0.6.2",
  "ed25519-dalek",
  "flate2",
+ "image",
  "libc",
+ "moxcms",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-av-foundation",
  "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-core-media",
- "objc2-core-text",
  "objc2-foundation 0.3.2",
  "objc2-image-io",
  "objc2-web-kit",
@@ -6744,10 +6743,12 @@ dependencies = [
  "pm-ext-history",
  "pm-kernel",
  "pm-mcp",
+ "pm-media",
  "pm-model",
  "pm-protocol",
  "pm-recorder",
  "pm-remote-dom",
+ "pm-render",
  "pm-runtime-v8",
  "pm-scene3d",
  "pm-store-host",
@@ -6760,6 +6761,18 @@ dependencies = [
  "tar",
  "tempfile",
  "url",
+]
+
+[[package]]
+name = "pm-corpus-checks"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "pm-glsl",
+ "pm-kernel",
+ "pm-model",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -6784,7 +6797,6 @@ dependencies = [
 name = "pm-effect-controls-wire"
 version = "0.1.0"
 dependencies = [
- "pm-design",
  "pm-kernel",
  "pm-model",
  "pm-panel-inspector",
@@ -6865,7 +6877,6 @@ dependencies = [
  "block2 0.6.2",
  "image",
  "libc",
- "libm",
  "objc2 0.6.5",
  "objc2-av-foundation",
  "objc2-avf-audio",
@@ -6890,15 +6901,6 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "wgpu",
-]
-
-[[package]]
-name = "pm-export-panel-wire"
-version = "0.1.0"
-dependencies = [
- "pm-design",
- "pm-surface",
- "serde_json",
 ]
 
 [[package]]
@@ -7002,6 +7004,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pm-hash"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+]
+
+[[package]]
 name = "pm-import-fbx"
 version = "0.1.0"
 dependencies = [
@@ -7016,12 +7025,14 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "flate2",
+ "indexmap",
  "libc",
  "pm-captions",
  "pm-edit",
  "pm-eval",
  "pm-expr",
  "pm-fx-defs",
+ "pm-hash",
  "pm-model",
  "pm-paths",
  "pm-perf",
@@ -7102,6 +7113,7 @@ dependencies = [
  "md-5",
  "moxcms",
  "pm-color",
+ "pm-hash",
  "pm-perf",
  "pm-protocol",
  "pm-time",
@@ -7125,8 +7137,10 @@ dependencies = [
 name = "pm-model"
 version = "0.1.0"
 dependencies = [
+ "pm-hash",
  "pm-time",
  "ryu-js",
+ "serde_json",
  "sha2",
 ]
 
@@ -7221,6 +7235,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "pm-native-cli"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "blake3",
+ "fs2",
+ "libc",
+ "pm-engine-service",
+ "pm-export",
+ "pm-first-launch",
+ "pm-kernel",
+ "pm-mcp",
+ "pm-media",
+ "pm-model",
+ "pm-protocol",
+ "pm-render",
+ "pm-text",
+ "pm-time",
+ "png",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "pm-native-migrate"
 version = "0.1.0"
 dependencies = [
@@ -7233,6 +7271,7 @@ dependencies = [
  "hex",
  "libc",
  "pbkdf2",
+ "pm-hash",
  "serde",
  "serde_json",
  "sha1",
@@ -7329,16 +7368,6 @@ dependencies = [
  "pm-model",
  "pm-surface",
  "serde",
- "serde_json",
-]
-
-[[package]]
-name = "pm-panel-effects-conformance"
-version = "0.1.0"
-dependencies = [
- "accesskit",
- "pm-design",
- "pm-surface",
  "serde_json",
 ]
 
@@ -7570,9 +7599,6 @@ dependencies = [
  "fs2",
  "percent-encoding",
  "pm-captions",
- "pm-model",
- "pm-native-migrate",
- "pm-promedia",
  "regex",
  "semver",
  "serde",
@@ -7606,6 +7632,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-quartz-core 0.3.2",
  "pm-design",
+ "pm-surface",
  "pm-telemetry",
  "pm-wave",
  "raw-window-handle",
@@ -7663,7 +7690,6 @@ dependencies = [
  "pm-protocol",
  "pm-render",
  "pm-studio",
- "pollster 0.4.0",
  "serde",
  "serde_json",
  "wgpu",
@@ -7739,6 +7765,7 @@ dependencies = [
  "libc",
  "libloading",
  "matrixmultiply",
+ "pm-memory",
  "realfft",
  "serde",
  "serde_json",
@@ -7752,6 +7779,7 @@ dependencies = [
  "i_overlay",
  "kurbo",
  "libm",
+ "pm-color",
  "pm-model",
  "resvg",
  "ryu-js",

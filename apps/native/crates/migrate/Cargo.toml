@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+pm-hash = { path = "../../../../engine/crates/pm-hash" }
 anyhow = "1"
 blake3 = "1"
 crc32c = "0.6"

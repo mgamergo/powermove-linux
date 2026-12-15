@@ -9,8 +9,11 @@
 //! in `comps/<compId>`; a project with no `compId` keeps its layers at the
 //! top level and is handled as a single anonymous composition.
 
-use pm_model::patch::PathPart;
-use pm_model::{JsString, Node, NodeKind};
+pub(crate) mod animation;
+
+use pm_model::json::write::{JsonTree, View};
+use pm_model::{Document, JsString, Node, NodeKind, Patch, PathPart};
+use std::sync::Arc;
 
 /// Where a layer lives: which composition, and its index there *right now*.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,33 +43,31 @@ pub fn comp_path(comp_id: Option<&str>) -> Vec<PathPart> {
     }
 }
 
-pub(crate) fn string_of(node: &Node) -> Option<&JsString> {
-    match node.kind() {
-        NodeKind::String(s) => Some(s),
-        _ => None,
-    }
-}
-
-pub(crate) fn str_of(node: &Node) -> Option<&str> {
-    string_of(node).and_then(JsString::as_str)
-}
-
 /// Keyframes (members of a `kf` array) under `node` whose id (`i`) is
 /// `wanted`, read on the tree without converting it.
 pub fn count_keys(node: &Node, wanted: &dyn Fn(&str) -> bool) -> usize {
+    let mut count = 0;
+    visit_keys(node, &mut |id| count += usize::from(wanted(id)));
+    count
+}
+
+fn visit_keys(node: &Node, visit: &mut impl FnMut(&str)) {
     match node.kind() {
-        NodeKind::Object(members) => members
-            .iter()
-            .map(|(key, value)| match value.kind() {
-                NodeKind::Array(keys) if key.as_str() == Some("kf") => keys
-                    .iter()
-                    .filter(|k| k.get("i").and_then(str_of).is_some_and(wanted))
-                    .count(),
-                _ => count_keys(value, wanted),
-            })
-            .sum(),
-        NodeKind::Array(items) => items.iter().map(|item| count_keys(item, wanted)).sum(),
-        _ => 0,
+        NodeKind::Object(members) => {
+            for (key, value) in members.iter() {
+                if key.as_str() == Some("kf")
+                    && let Some(keys) = value.as_array()
+                {
+                    for id in keys.iter().filter_map(|k| k.get("i")?.as_str()) {
+                        visit(id);
+                    }
+                } else {
+                    visit_keys(value, visit);
+                }
+            }
+        }
+        NodeKind::Array(items) => items.iter().for_each(|item| visit_keys(item, visit)),
+        _ => {}
     }
 }
 
@@ -98,41 +99,38 @@ pub(crate) fn holds_expression(node: &Node) -> bool {
 /// [`count_keys`] over every composition's layers, the layers split across
 /// the worker threads.
 pub fn count_layer_keys(root: &Node, wanted: &(dyn Fn(&str) -> bool + Sync)) -> usize {
-    let layers: Vec<&Node> = match root.get("comps").map(Node::kind) {
+    let layers = project_layers(root);
+    pm_model::parallel::map(layers.len(), |i| count_keys(layers[i], wanted))
+        .into_iter()
+        .sum()
+}
+
+/// As [`count_layer_keys`], accelerated for repeated lookups of specific ids.
+pub fn count_selected_keys(root: &Node, ids: &std::collections::HashSet<&str>) -> usize {
+    animation::holding_keys(&project_layers(root), ids)
+        .into_iter()
+        .sum()
+}
+
+fn project_layers(root: &Node) -> Vec<&Node> {
+    match root.get("comps").map(Node::kind) {
         Some(NodeKind::Object(comps)) => {
             comps.iter().flat_map(|(_, comp)| layers_of(comp)).collect()
         }
         _ => Vec::new(),
-    };
-    holding_keys(&layers, wanted).into_iter().sum()
-}
-
-/// How many wanted keys each of `layers` holds, in parallel.
-pub(crate) fn holding_keys(layers: &[&Node], wanted: &(dyn Fn(&str) -> bool + Sync)) -> Vec<usize> {
-    pm_model::parallel::map(layers.len(), |i| count_keys(layers[i], wanted))
-}
-
-pub(crate) fn bool_of(node: &Node) -> Option<bool> {
-    match node.kind() {
-        NodeKind::Bool(b) => Some(*b),
-        _ => None,
-    }
-}
-
-pub(crate) fn number_of(node: &Node) -> Option<f64> {
-    match node.kind() {
-        NodeKind::Number(n) => Some(*n),
-        _ => None,
     }
 }
 
 /// The open composition id of a canonical project (a non-empty string
 /// `compId`), or `None` for a project whose layers are at the root.
 pub fn open_comp_id(root: &Node) -> Option<String> {
+    open_comp(root).map(str::to_owned)
+}
+
+fn open_comp(root: &Node) -> Option<&str> {
     root.get("compId")
-        .and_then(str_of)
+        .and_then(Node::as_str)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned)
 }
 
 /// The id the engine addresses the open composition by: `compId`, or the
@@ -140,7 +138,7 @@ pub fn open_comp_id(root: &Node) -> Option<String> {
 pub fn render_comp_id(root: &Node) -> Option<String> {
     open_comp_id(root).or_else(|| {
         root.get("id")
-            .and_then(str_of)
+            .and_then(Node::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
     })
@@ -205,83 +203,133 @@ pub fn comp_node<'a>(root: &'a Node, comp_id: Option<&str>) -> Option<&'a Node> 
 
 /// The layer nodes of a composition, in stored (top-to-bottom) order.
 pub fn layers_of<'a>(comp: &'a Node) -> impl Iterator<Item = &'a Node> + 'a {
-    let items: &[Node] = match comp.get("layers").map(Node::kind) {
-        Some(NodeKind::Array(items)) => items.as_slice(),
-        _ => &[],
-    };
-    items.iter()
+    comp.get("layers")
+        .and_then(Node::as_array)
+        .unwrap_or_default()
+        .iter()
 }
 
-/// Ids of every composition of the project: the open one first.
-fn comp_ids(root: &Node) -> Vec<Option<String>> {
-    let open = open_comp_id(root);
-    let mut out = vec![open.clone()];
-    if open.is_some()
-        && let Some(NodeKind::Object(comps)) = root.get("comps").map(Node::kind)
-    {
-        for (key, _) in comps.iter() {
-            if let Some(k) = key.as_str()
-                && Some(k) != open.as_deref()
-            {
-                out.push(Some(k.to_owned()));
-            }
+/// A layer's current position. Only selected layers need an owned location.
+#[derive(Clone, Copy)]
+pub(crate) struct LayerSlot<'a> {
+    pub comp_id: Option<&'a str>,
+    index: usize,
+}
+
+impl LayerSlot<'_> {
+    pub fn location(self) -> LayerLoc {
+        LayerLoc {
+            comp_id: self.comp_id.map(str::to_owned),
+            index: self.index,
         }
     }
-    out
 }
 
-/// A project-wide index, rebuilt only when an operation can change layer
-/// membership, ordering, or id. Duplicate ids keep the first stored position.
-pub(crate) struct LayerIndex {
-    comps: Vec<(
-        Option<String>,
-        std::collections::HashMap<String, (usize, bool)>,
-    )>,
+/// The open composition first, then precompositions in document order.
+/// A project without a compId edits only its root layers.
+fn comp_ids(root: &Node) -> impl Iterator<Item = Option<&str>> {
+    let open = open_comp(root);
+    let others = open
+        .and_then(|_| root.get("comps")?.as_object())
+        .into_iter()
+        .flat_map(|comps| comps.keys())
+        .filter_map(JsString::as_str)
+        .filter(move |&id| Some(id) != open);
+    std::iter::once(open).chain(others.map(Some))
 }
+
+pub(crate) fn layer_entries(root: &Node) -> impl Iterator<Item = (LayerSlot<'_>, &Node)> {
+    comp_ids(root).flat_map(move |comp_id| {
+        comp_node(root, comp_id)
+            .into_iter()
+            .flat_map(layers_of)
+            .enumerate()
+            .map(move |(index, node)| (LayerSlot { comp_id, index }, node))
+    })
+}
+
+/// Read a run of records with a common shape. Column positions remain
+/// valid only for the same key schema, so keep the source map borrowed.
+pub fn columns<'a, const N: usize>(
+    fields: [&'static str; N],
+) -> impl FnMut(&'a Node) -> [Option<&'a Node>; N] {
+    let mut schema: Option<&'a pm_model::json::ObjectMap<Node>> = None;
+    let mut positions = [None; N];
+    move |row| {
+        let NodeKind::Object(map) = row.kind() else {
+            return [None; N];
+        };
+        if schema.is_none_or(|old| old.schema_id() != map.schema_id()) {
+            positions = fields.map(|field| map.position(field.as_bytes()));
+            schema = Some(map);
+        }
+        positions.map(|pos| map.value_at(pos?))
+    }
+}
+
+struct CompositionIndex {
+    id: Option<String>,
+    positions: std::sync::OnceLock<std::collections::HashMap<String, (usize, bool)>>,
+}
+
+impl CompositionIndex {
+    fn get(&self, root: &Node, id: &str) -> Option<(usize, bool)> {
+        let positions = self.positions.get_or_init(|| {
+            let Some(comp) = comp_node(root, self.id.as_deref()) else {
+                return Default::default();
+            };
+            let locks = GroupLocks::new(layers_of(comp));
+            let mut positions =
+                std::collections::HashMap::with_capacity(layers_of(comp).size_hint().0);
+            let mut read = columns(["id", "lock", "group"]);
+            for (index, layer) in layers_of(comp).enumerate() {
+                let [id, lock, group] = read(layer);
+                if let Some(id) = id.and_then(Node::as_str) {
+                    positions.entry(id.to_owned()).or_insert_with(|| {
+                        let locked = lock.and_then(Node::as_bool) == Some(true)
+                            || locks.inherits_lock(layer, id, group.and_then(Node::as_str));
+                        (index, locked)
+                    });
+                }
+            }
+            positions
+        });
+        positions.get(id).copied()
+    }
+}
+
+/// A command in the open composition rarely needs the layers of every
+/// nested composition. Index each one on demand, in lookup priority order.
+pub(crate) struct LayerIndex(Vec<CompositionIndex>);
 
 impl LayerIndex {
     pub(crate) fn new(root: Option<&Node>) -> Self {
-        let comps = root
-            .into_iter()
-            .flat_map(|root| comp_ids(root).into_iter().map(move |id| (root, id)))
-            .map(|(root, id)| {
-                let positions = comp_node(root, id.as_deref())
-                    .map(|comp| {
-                        let locks = GroupLocks::new(layers_of(comp));
-                        let mut positions = std::collections::HashMap::new();
-                        for (index, layer) in layers_of(comp).enumerate() {
-                            if let Some(id) = layer.get("id").and_then(str_of) {
-                                positions
-                                    .entry(id.to_owned())
-                                    .or_insert_with(|| (index, locks.locked(layer, id)));
-                            }
-                        }
-                        positions
-                    })
-                    .unwrap_or_default();
-                (id, positions)
-            })
-            .collect();
-        Self { comps }
+        Self(
+            root.into_iter()
+                .flat_map(comp_ids)
+                .map(|id| CompositionIndex {
+                    id: id.map(str::to_owned),
+                    positions: Default::default(),
+                })
+                .collect(),
+        )
     }
 
-    pub(crate) fn contains_open(&self, id: &str) -> bool {
-        self.comps
-            .first()
-            .is_some_and(|(_, layers)| layers.contains_key(id))
+    pub(crate) fn contains_open(&self, root: Option<&Node>, id: &str) -> bool {
+        root.zip(self.0.first())
+            .is_some_and(|(root, comp)| comp.get(root, id).is_some())
     }
 
-    pub(crate) fn find(&self, id: &str) -> Option<(LayerLoc, bool)> {
-        self.comps.iter().find_map(|(comp_id, layers)| {
-            layers.get(id).map(|&(index, locked)| {
-                (
-                    LayerLoc {
-                        comp_id: comp_id.clone(),
-                        index,
-                    },
-                    locked,
-                )
-            })
+    pub(crate) fn find(&self, root: &Node, id: &str) -> Option<(LayerLoc, bool)> {
+        self.0.iter().find_map(|comp| {
+            let (index, locked) = comp.get(root, id)?;
+            Some((
+                LayerLoc {
+                    comp_id: comp.id.clone(),
+                    index,
+                },
+                locked,
+            ))
         })
     }
 }
@@ -289,7 +337,7 @@ impl LayerIndex {
 pub(crate) fn layer_positions(comp: &Node) -> std::collections::HashMap<String, usize> {
     let mut positions = std::collections::HashMap::new();
     for (index, layer) in layers_of(comp).enumerate() {
-        if let Some(id) = layer.get("id").and_then(str_of) {
+        if let Some(id) = layer.get("id").and_then(Node::as_str) {
             positions.entry(id.to_owned()).or_insert(index);
         }
     }
@@ -331,17 +379,10 @@ pub(crate) fn changes_layer_index(ops: &[pm_model::Op], include_locks: bool) -> 
 /// Finds a layer by id: the open composition first, then the others (a
 /// precomp's layers are edited without opening it).
 pub fn find_layer(root: &Node, layer_id: &str) -> Option<LayerLoc> {
-    for comp_id in comp_ids(root) {
-        let Some(comp) = comp_node(root, comp_id.as_deref()) else {
-            continue;
-        };
-        for (index, layer) in layers_of(comp).enumerate() {
-            if layer.get("id").and_then(str_of) == Some(layer_id) {
-                return Some(LayerLoc { comp_id, index });
-            }
-        }
-    }
-    None
+    let mut read = columns(["id"]);
+    layer_entries(root)
+        .find(|(_, layer)| read(layer)[0].and_then(Node::as_str) == Some(layer_id))
+        .map(|(slot, _)| slot.location())
 }
 
 /// Resolve a batch in one pass, with the same open-composition priority as
@@ -353,25 +394,14 @@ pub(crate) fn find_layers<'a>(
     let mut remaining: std::collections::HashSet<_> =
         layer_ids.iter().map(String::as_str).collect();
     let mut found = std::collections::HashMap::with_capacity(remaining.len());
-    for comp_id in comp_ids(root) {
-        let Some(comp) = comp_node(root, comp_id.as_deref()) else {
-            continue;
-        };
-        for (index, layer) in layers_of(comp).enumerate() {
-            let Some(id) = layer.get("id").and_then(str_of) else {
-                continue;
-            };
-            if let Some(id) = remaining.take(id) {
-                found.insert(
-                    id,
-                    LayerLoc {
-                        comp_id: comp_id.clone(),
-                        index,
-                    },
-                );
-                if remaining.is_empty() {
-                    return found;
-                }
+    let mut read = columns(["id"]);
+    for (slot, layer) in layer_entries(root) {
+        if let Some(id) = read(layer)[0].and_then(Node::as_str)
+            && let Some(id) = remaining.take(id)
+        {
+            found.insert(id, slot.location());
+            if remaining.is_empty() {
+                break;
             }
         }
     }
@@ -397,37 +427,43 @@ pub fn is_locked(root: &Node, loc: &LayerLoc) -> bool {
     let Some(layer) = layer_at(root, loc) else {
         return false;
     };
-    if layer.get("lock").and_then(bool_of) == Some(true) {
+    if layer.get("lock").and_then(Node::as_bool) == Some(true) {
         return true;
     }
     group_ancestors(comp, layer)
         .iter()
-        .any(|g| g.get("lock").and_then(bool_of) == Some(true))
+        .any(|g| g.get("lock").and_then(Node::as_bool) == Some(true))
 }
 
 /// `groupAncestors(layer, layers)`: the chain of containing group layers.
 pub fn group_ancestors<'a>(comp: &'a Node, layer: &'a Node) -> Vec<&'a Node> {
+    group_chain(layer, |id| {
+        layers_of(comp).find(|l| {
+            l.get("id").and_then(Node::as_str) == Some(id)
+                && l.get("type").and_then(Node::as_str) == Some("group")
+        })
+    })
+}
+
+fn group_chain<'a>(layer: &'a Node, find: impl Fn(&str) -> Option<&'a Node>) -> Vec<&'a Node> {
     let mut out = Vec::new();
-    let mut seen: Vec<&str> = layer.get("id").and_then(str_of).into_iter().collect();
+    let mut seen: Vec<&str> = layer.get("id").and_then(Node::as_str).into_iter().collect();
     let mut next = layer
         .get("group")
-        .and_then(str_of)
+        .and_then(Node::as_str)
         .filter(|s| !s.is_empty());
     while let Some(id) = next {
         if seen.contains(&id) {
             break;
         }
         seen.push(id);
-        let Some(group) = layers_of(comp).find(|l| {
-            l.get("id").and_then(str_of) == Some(id)
-                && l.get("type").and_then(str_of) == Some("group")
-        }) else {
+        let Some(group) = find(id) else {
             break;
         };
         out.push(group);
         next = group
             .get("group")
-            .and_then(str_of)
+            .and_then(Node::as_str)
             .filter(|s| !s.is_empty());
     }
     out
@@ -442,7 +478,7 @@ pub fn keyframe_ids(comp: &Node, out: &mut std::collections::HashSet<String>) {
             NodeKind::Object(map) => {
                 if let Some(NodeKind::Array(keys)) = map.get("kf".as_bytes()).map(Node::kind) {
                     for key in keys.iter() {
-                        if let Some(id) = key.get("i").and_then(str_of) {
+                        if let Some(id) = key.get("i").and_then(Node::as_str) {
                             out.insert(id.to_owned());
                         }
                     }
@@ -512,10 +548,10 @@ pub fn layer_names(root: &Node, comp_id: Option<&str>) -> Vec<(String, String)> 
     };
     layers_of(comp)
         .filter_map(|layer| {
-            let id = layer.get("id").and_then(str_of)?.to_owned();
+            let id = layer.get("id").and_then(Node::as_str)?.to_owned();
             let name = layer
                 .get("name")
-                .and_then(string_of)
+                .and_then(Node::as_js_string)
                 .map(JsString::to_string_lossy)
                 .unwrap_or_default();
             Some((id, name))
@@ -535,8 +571,8 @@ impl<'a> GroupLocks<'a> {
         use std::collections::{HashMap, HashSet};
         let mut groups = HashMap::new();
         for layer in layers {
-            if layer.get("type").and_then(str_of) == Some("group")
-                && let Some(id) = layer.get("id").and_then(str_of)
+            if layer.get("type").and_then(Node::as_str) == Some("group")
+                && let Some(id) = layer.get("id").and_then(Node::as_str)
             {
                 groups.entry(id).or_insert(layer);
             }
@@ -544,7 +580,7 @@ impl<'a> GroupLocks<'a> {
         let mut pending: Vec<_> = groups
             .iter()
             .filter_map(|(&id, group)| {
-                (group.get("lock").and_then(bool_of) == Some(true)).then_some(id)
+                (group.get("lock").and_then(Node::as_bool) == Some(true)).then_some(id)
             })
             .collect();
         if pending.is_empty() {
@@ -557,7 +593,7 @@ impl<'a> GroupLocks<'a> {
         for (&id, &layer) in &groups {
             if let Some(parent) = layer
                 .get("group")
-                .and_then(str_of)
+                .and_then(Node::as_str)
                 .filter(|s| !s.is_empty())
             {
                 children.entry(parent).or_default().push(id);
@@ -575,10 +611,10 @@ impl<'a> GroupLocks<'a> {
     }
 
     pub(crate) fn locked(&self, layer: &Node, id: &str) -> bool {
-        if layer.get("lock").and_then(bool_of) == Some(true) {
+        if layer.get("lock").and_then(Node::as_bool) == Some(true) {
             return true;
         }
-        self.inherits_lock(layer, id, layer.get("group").and_then(str_of))
+        self.inherits_lock(layer, id, layer.get("group").and_then(Node::as_str))
     }
 
     fn inherits_lock(&self, layer: &Node, id: &str, parent: Option<&str>) -> bool {
@@ -609,16 +645,100 @@ impl<'a> GroupLocks<'a> {
             let Some(group) = self.groups.get(parent) else {
                 break;
             };
-            if group.get("lock").and_then(bool_of) == Some(true) {
+            if group.get("lock").and_then(Node::as_bool) == Some(true) {
                 return true;
             }
             next = group
                 .get("group")
-                .and_then(str_of)
+                .and_then(Node::as_str)
                 .filter(|s| !s.is_empty());
         }
         false
     }
+}
+
+/// A selected group is indivisible. Resolve each selection root against the
+/// same stack, ignoring selected descendants even when their root is protected.
+pub(crate) fn deletable_layers<'a>(
+    comp: &'a Node,
+    selected: &std::collections::HashSet<&str>,
+) -> std::collections::HashSet<&'a str> {
+    use std::collections::{HashMap, HashSet};
+    let index = GroupLocks::new(layers_of(comp));
+    let mut first = HashMap::new();
+    let mut children: HashMap<&str, Vec<(&str, &Node)>> = HashMap::new();
+    let mut roots = HashSet::new();
+    for layer in layers_of(comp) {
+        let Some(id) = layer.get("id").and_then(Node::as_str) else {
+            continue;
+        };
+        first.entry(id).or_insert(layer);
+        let parent = layer
+            .get("group")
+            .and_then(Node::as_str)
+            .filter(|s| !s.is_empty());
+        if let Some(parent) = parent {
+            children.entry(parent).or_default().push((id, layer));
+        }
+        if !selected.contains(id) {
+            continue;
+        }
+        let nested = parent.is_some()
+            && group_chain(layer, |id| index.groups.get(id).copied())
+                .iter()
+                .filter_map(|g| g.get("id").and_then(Node::as_str))
+                .any(|id| selected.contains(id));
+        if !nested {
+            roots.insert(id);
+        }
+    }
+
+    let mut result = HashSet::new();
+    let mut subtree = Vec::new();
+    let mut pending = Vec::new();
+    let mut seen = HashSet::new();
+    for root in roots {
+        subtree.clear();
+        subtree.push(root);
+        if index.groups.contains_key(root) {
+            seen.clear();
+            pending.push(root);
+        }
+        while let Some(group) = pending.pop() {
+            if seen.insert(group)
+                && let Some(members) = children.get(group)
+            {
+                for &(id, layer) in members {
+                    subtree.push(id);
+                    // Only the first group with this id propagates membership.
+                    if index
+                        .groups
+                        .get(id)
+                        .is_some_and(|g| std::ptr::eq(*g, layer))
+                    {
+                        pending.push(id);
+                    }
+                }
+            }
+        }
+        if !subtree.iter().any(|id| index.locked(first[id], id)) {
+            result.extend(subtree.iter().copied());
+        }
+    }
+    result
+}
+
+/// Walk editable layers in stack order, resolving group locks once. As in
+/// `find_layer`, the first occurrence of a duplicated id determines its lock.
+pub fn unlocked_layers(comp: &Node) -> impl Iterator<Item = &Node> {
+    let groups = GroupLocks::new(layers_of(comp));
+    let mut locks = std::collections::HashMap::new();
+    layers_of(comp).filter(move |&layer| {
+        let Some(id) = layer.get("id").and_then(Node::as_str) else {
+            return false;
+        };
+        !*locks.entry(id).or_insert_with(|| groups.locked(layer, id))
+    })
 }
 
 /// The layers of the composition `comp_id` (`None`: the open one).
@@ -630,23 +750,12 @@ pub fn list_layers(root: &Node, comp_id: Option<&str>) -> Vec<LayerInfo> {
         return Vec::new();
     };
     let groups = GroupLocks::new(layers_of(comp));
-    // Consecutive layers commonly share a key schema. Resolve the columns
-    // once per schema, then read their positions directly from each row.
-    let mut schema = None;
-    let mut positions = [None; 11];
-    let fields = [
+    let mut read = columns([
         "id", "name", "type", "from", "dur", "on", "lock", "group", "solo", "shy", "parent",
-    ];
+    ]);
     layers_of(comp)
         .enumerate()
         .filter_map(|(index, layer)| {
-            let NodeKind::Object(map) = layer.kind() else {
-                return None;
-            };
-            if schema != Some(map.schema_id()) {
-                schema = Some(map.schema_id());
-                positions = fields.map(|field| map.position(field.as_bytes()));
-            }
             let [
                 id,
                 name,
@@ -659,35 +768,35 @@ pub fn list_layers(root: &Node, comp_id: Option<&str>) -> Vec<LayerInfo> {
                 solo,
                 shy,
                 parent,
-            ] = positions.map(|position| position.and_then(|position| map.value_at(position)));
-            let id = id.and_then(str_of)?;
-            let from = from.and_then(number_of).unwrap_or(0.0);
-            let dur = dur.and_then(number_of).unwrap_or(0.0);
+            ] = read(layer);
+            let id = id.and_then(Node::as_str)?;
+            let from = from.and_then(Node::as_f64).unwrap_or(0.0);
+            let dur = dur.and_then(Node::as_f64).unwrap_or(0.0);
             let visible = match on.map(Node::kind) {
                 Some(NodeKind::Bool(b)) => *b,
                 Some(NodeKind::Object(_)) => on
                     .and_then(|n| n.get("v"))
-                    .and_then(bool_of)
+                    .and_then(Node::as_bool)
                     .unwrap_or(true),
                 _ => true,
             };
-            let locked = lock.and_then(bool_of) == Some(true);
-            let group = group.and_then(str_of);
+            let locked = lock.and_then(Node::as_bool) == Some(true);
+            let group = group.and_then(Node::as_str);
             Some(LayerInfo {
                 name: name
-                    .and_then(string_of)
+                    .and_then(Node::as_js_string)
                     .map(JsString::to_string_lossy)
                     .unwrap_or_default(),
-                kind: kind.and_then(str_of).unwrap_or_default().to_owned(),
-                parent: parent.and_then(str_of).map(str::to_owned),
+                kind: kind.and_then(Node::as_str).unwrap_or_default().to_owned(),
+                parent: parent.and_then(Node::as_str).map(str::to_owned),
                 group: group.map(str::to_owned),
                 in_time: from,
                 out_time: from + dur,
                 locked,
                 effectively_locked: locked || groups.inherits_lock(layer, id, group),
                 visible,
-                solo: solo.and_then(bool_of) == Some(true),
-                shy: shy.and_then(bool_of) == Some(true),
+                solo: solo.and_then(Node::as_bool) == Some(true),
+                shy: shy.and_then(Node::as_bool) == Some(true),
                 index,
                 id: id.to_owned(),
             })
@@ -702,7 +811,7 @@ pub fn layer_ids(root: &Node, comp_id: Option<&str>) -> std::collections::HashSe
     comp_node(root, comp_id.as_deref())
         .map(|comp| {
             layers_of(comp)
-                .filter_map(|l| l.get("id").and_then(str_of).map(str::to_owned))
+                .filter_map(|l| l.get("id").and_then(Node::as_str).map(str::to_owned))
                 .collect()
         })
         .unwrap_or_default()
@@ -785,6 +894,28 @@ fn free_key_id(
     }
 }
 
+fn push_key_field(path: &mut String, name: &JsString) {
+    if !path.is_empty() {
+        path.push('.');
+    }
+    match name.as_str() {
+        Some(text) => path.push_str(text),
+        None => path.push_str(&name.to_string_lossy()),
+    }
+}
+
+// Path components follow a record's id even if its siblings move.
+fn push_key_record(path: &mut String, index: usize, id: Option<&str>) {
+    use std::fmt::Write;
+    if !path.is_empty() {
+        path.push('.');
+    }
+    match id {
+        Some(id) => path.push_str(id),
+        None => write!(path, "{index}").expect("writing to a String"),
+    }
+}
+
 /// Operations naming the keys an Undo or Redo (`ops`) left without an id,
 /// or with a derived id another key of their track already has (history
 /// written before a save names them by older places): each gets a free
@@ -796,7 +927,8 @@ pub(crate) fn naming_ops(root: &Node, ops: Option<&[pm_model::Op]>) -> Vec<pm_mo
     // without operations.
     let mut every = ops.is_none();
     let ops = ops.unwrap_or_default();
-    let mut touched: std::collections::HashSet<(String, usize)> = Default::default();
+    let mut touched: std::collections::HashMap<String, std::collections::BTreeSet<usize>> =
+        Default::default();
     let key_of = |p: &PathPart| p.property_key().to_string_lossy();
     for op in ops {
         let path = op.path();
@@ -807,15 +939,18 @@ pub(crate) fn naming_ops(root: &Node, ops: Option<&[pm_model::Op]>) -> Vec<pm_mo
             Some("layers") => (String::new(), &path[1..]),
             Some("comps") if path.len() < 3 => {
                 every = true;
-                continue;
+                break;
             }
             _ => continue,
         };
         match rest.first() {
             Some(PathPart::Index(i)) => {
-                touched.insert((comp, *i as usize));
+                touched.entry(comp).or_default().insert(*i as usize);
             }
-            _ => every = true,
+            _ => {
+                every = true;
+                break;
+            }
         }
     }
     if !every && touched.is_empty() {
@@ -833,16 +968,15 @@ pub(crate) fn naming_ops(root: &Node, ops: Option<&[pm_model::Op]>) -> Vec<pm_mo
             NodeKind::Object(map) => {
                 if let Some(NodeKind::Array(keys)) = map.get("kf".as_bytes()).map(Node::kind) {
                     let mut taken = std::collections::HashSet::new();
-                    let ids: Vec<Option<&str>> =
-                        keys.iter().map(|k| k.get("i").and_then(str_of)).collect();
-                    // A stored id is kept; a derived one only the first time.
-                    for id in ids.iter().flatten().filter(|i| !is_derived_key_id(i)) {
-                        taken.insert((*id).to_owned());
-                    }
-                    for (index, id) in ids.iter().enumerate() {
-                        let keep =
-                            id.is_some_and(|i| !is_derived_key_id(i) || taken.insert(i.to_owned()));
-                        if keep || !matches!(keys[index].kind(), NodeKind::Object(_)) {
+                    // Only derived names can collide with a generated id.
+                    // Keep the first occurrence in track order.
+                    for (index, key) in keys.iter().enumerate() {
+                        if !matches!(key.kind(), NodeKind::Object(_)) {
+                            continue;
+                        }
+                        if let Some(id) = key.get("i").and_then(Node::as_str)
+                            && (!is_derived_key_id(id) || taken.insert(id.to_owned()))
+                        {
                             continue;
                         }
                         let fresh = free_key_id(&mut taken, comp, layer, name, index, keys.len());
@@ -865,10 +999,7 @@ pub(crate) fn naming_ops(root: &Node, ops: Option<&[pm_model::Op]>) -> Vec<pm_mo
                         continue;
                     }
                     let len = name.len();
-                    if !name.is_empty() {
-                        name.push('.');
-                    }
-                    name.push_str(&k.to_string_lossy());
+                    push_key_field(name, k);
                     at.push(PathPart::Key(k.clone()));
                     walk(child, at, name, comp, layer, out);
                     at.pop();
@@ -881,13 +1012,7 @@ pub(crate) fn naming_ops(root: &Node, ops: Option<&[pm_model::Op]>) -> Vec<pm_mo
                         continue;
                     }
                     let len = name.len();
-                    if !name.is_empty() {
-                        name.push('.');
-                    }
-                    match child.get("id").and_then(str_of) {
-                        Some(id) => name.push_str(id),
-                        None => name.push_str(&i.to_string()),
-                    }
+                    push_key_record(name, i, child.get("id").and_then(Node::as_str));
                     at.push(PathPart::Index(i as f64));
                     walk(child, at, name, comp, layer, out);
                     at.pop();
@@ -897,7 +1022,6 @@ pub(crate) fn naming_ops(root: &Node, ops: Option<&[pm_model::Op]>) -> Vec<pm_mo
             _ => {}
         }
     }
-    let mut out = Vec::new();
     let mut lists: Vec<(String, Vec<PathPart>, &Node)> = Vec::new();
     if let Some(layers) = root.get("layers") {
         lists.push((
@@ -918,25 +1042,50 @@ pub(crate) fn naming_ops(root: &Node, ops: Option<&[pm_model::Op]>) -> Vec<pm_mo
             }
         }
     }
-    for (comp, at, layers) in lists {
-        let NodeKind::Array(items) = layers.kind() else {
+    let mut layers = Vec::new();
+    for (comp, at, list) in &lists {
+        let Some(items) = list.as_array() else {
             continue;
         };
-        for (i, layer) in items.iter().enumerate() {
-            if !every && !touched.contains(&(comp.clone(), i)) {
-                continue;
-            }
-            let id = layer
-                .get("id")
-                .and_then(str_of)
-                .unwrap_or_default()
-                .to_owned();
-            let mut path = at.clone();
-            path.push(PathPart::Index(i as f64));
-            walk(layer, &mut path, &mut String::new(), &comp, &id, &mut out);
+        if every {
+            layers.extend(
+                items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, layer)| (comp, at, i, layer)),
+            );
+        } else if let Some(indices) = touched.get(comp) {
+            layers.extend(
+                indices
+                    .iter()
+                    .filter_map(|&i| Some((comp, at, i, items.get(i)?))),
+            );
         }
     }
-    out
+    // Each track owns its set of names. Keep the original composition and
+    // layer order when merging independent ranges of the stack.
+    let scan = |range: std::ops::Range<usize>| {
+        let mut out = Vec::new();
+        let mut name = String::new();
+        let mut path = Vec::new();
+        for &(comp, at, i, layer) in &layers[range] {
+            let id = layer.get("id").and_then(Node::as_str).unwrap_or_default();
+            path.clone_from(at);
+            path.push(i.into());
+            walk(layer, &mut path, &mut name, comp, id, &mut out);
+        }
+        out
+    };
+    const BLOCK: usize = 32;
+    if layers.len() < 4 * BLOCK {
+        return scan(0..layers.len());
+    }
+    pm_model::parallel::map(layers.len().div_ceil(BLOCK), |i| {
+        scan(i * BLOCK..((i + 1) * BLOCK).min(layers.len()))
+    })
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// The canonical hash of the document a reopen of `document` as written
@@ -974,10 +1123,16 @@ pub fn name_keys_without_ids(project: &mut pm_model::Value) {
     fn walk(v: &mut Value, comp: &str, layer: &str, path: &mut String) {
         match v {
             Value::Object(m) => {
-                if let Some(Value::Array(keys)) = m.get_mut("kf") {
-                    let mut taken: std::collections::HashSet<String> = keys
+                if let Some(Value::Array(keys)) = m.get_mut("kf")
+                    && keys
                         .iter()
-                        .filter_map(|k| k.get("i").and_then(Value::as_str).map(str::to_owned))
+                        .any(|key| matches!(key, Value::Object(k) if !k.contains_key("i")))
+                {
+                    let mut taken = keys
+                        .iter()
+                        .filter_map(|key| key.get("i").and_then(Value::as_str))
+                        .filter(|id| is_derived_key_id(id))
+                        .map(str::to_owned)
                         .collect();
                     let len = keys.len();
                     for (index, key) in keys.iter_mut().enumerate() {
@@ -990,31 +1145,24 @@ pub fn name_keys_without_ids(project: &mut pm_model::Value) {
                     }
                 }
                 for (name, child) in m.iter_mut() {
-                    if name.as_bytes() == b"kf" {
+                    if name.as_bytes() == b"kf"
+                        || !matches!(child, Value::Object(_) | Value::Array(_))
+                    {
                         continue;
                     }
                     let len = path.len();
-                    if !path.is_empty() {
-                        path.push('.');
-                    }
-                    path.push_str(&name.to_string_lossy());
+                    push_key_field(path, name);
                     walk(child, comp, layer, path);
                     path.truncate(len);
                 }
             }
             Value::Array(items) => {
                 for (i, child) in items.iter_mut().enumerate() {
-                    let len = path.len();
-                    // A record is named by its id: the path stays the same
-                    // when a sibling is added or removed before it.
-                    let name = child
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .map_or_else(|| i.to_string(), str::to_owned);
-                    if !path.is_empty() {
-                        path.push('.');
+                    if !matches!(child, Value::Object(_) | Value::Array(_)) {
+                        continue;
                     }
-                    path.push_str(&name);
+                    let len = path.len();
+                    push_key_record(path, i, child.get("id").and_then(Value::as_str));
                     walk(child, comp, layer, path);
                     path.truncate(len);
                 }
@@ -1023,13 +1171,14 @@ pub fn name_keys_without_ids(project: &mut pm_model::Value) {
         }
     }
     fn layers(list: Option<&mut Value>, comp: &str) {
+        let mut path = String::new();
         for layer in list.and_then(Value::as_array_mut).into_iter().flatten() {
             let id = layer
                 .get("id")
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
-            walk(layer, comp, &id, &mut String::new());
+            walk(layer, comp, &id, &mut path);
         }
     }
     let Some(root) = project.as_object_mut() else {
@@ -1084,43 +1233,24 @@ pub fn strip_derived_key_ids(project: &mut pm_model::Value) {
 // (`commands::channels::materialize`, `commands::vector::edit_path`), so its
 // channel is real data and stays; so is an authored animator record.
 
-/// Whether `node` is a marker the legacy-vertex upgrade wrote.
-fn legacy_marker(node: &Node) -> bool {
-    match node.kind() {
-        NodeKind::Bool(marked) => *marked,
-        NodeKind::Number(n) => *n != 0.0 && !n.is_nan(),
-        NodeKind::String(s) => !s.as_bytes().is_empty(),
+/// A marker means the same thing on the parsed value and the revisioned tree.
+fn legacy_marker(value: &impl JsonTree) -> bool {
+    match value.view() {
+        View::Bool(marked) => marked,
+        View::Number(n) => n != 0.0 && !n.is_nan(),
+        View::String(s) => !s.as_bytes().is_empty(),
         _ => false,
     }
 }
 
-fn is_legacy_vertex_channel_node(node: &Node) -> bool {
-    node.get("legacyVertices").is_some_and(legacy_marker)
+fn is_legacy_vertex_channel(value: &impl JsonTree) -> bool {
+    matches!(value.view(), View::Object(map)
+        if map.get(b"legacyVertices".as_slice()).is_some_and(legacy_marker))
 }
 
-fn is_legacy_native_animator_node(node: &Node) -> bool {
-    node.get("legacyNative").is_some_and(legacy_marker)
-}
-
-/// The value twin of [`legacy_marker`], so the two walks agree on a file.
-fn marker_value(value: &pm_model::Value) -> bool {
-    match value {
-        pm_model::Value::Bool(marked) => *marked,
-        pm_model::Value::Number(n) => *n != 0.0 && !n.is_nan(),
-        pm_model::Value::String(s) => !s.as_bytes().is_empty(),
-        _ => false,
-    }
-}
-
-/// Whether `value` is a channel the legacy-vertex upgrade wrote.
-fn is_legacy_vertex_channel(value: &pm_model::Value) -> bool {
-    matches!(value, pm_model::Value::Object(map)
-        if map.get("legacyVertices").is_some_and(marker_value))
-}
-
-fn is_legacy_native_animator(value: &pm_model::Value) -> bool {
-    matches!(value, pm_model::Value::Object(map)
-        if map.get("legacyNative").is_some_and(marker_value))
+fn is_legacy_native_animator(value: &impl JsonTree) -> bool {
+    matches!(value.view(), View::Object(map)
+        if map.get(b"legacyNative".as_slice()).is_some_and(legacy_marker))
 }
 
 /// Takes every member the legacy-vertex upgrade wrote off a project value
@@ -1179,68 +1309,87 @@ pub fn strip_derived_markers(value: &mut pm_model::Value) {
     }
 }
 
-/// The document without its [`is_legacy_vertex_channel`]s, for a save: the
-/// same document when it has none.
-pub fn without_legacy_vertex_channels(
-    document: &std::sync::Arc<pm_model::Document>,
-) -> std::sync::Arc<pm_model::Document> {
-    std::sync::Arc::new(legacy_vertex_channels_stripped(document))
+/// Saving needs both the journal base (legacy channels removed) and
+/// the on-disk form (derived key ids removed too). Collect the two sets
+/// of leaf deletes together. A discarded channel needs no further edits.
+#[derive(Default)]
+struct FileEdits {
+    legacy: Vec<Patch>,
+    ids: Vec<Patch>,
 }
 
-/// [`without_legacy_vertex_channels`] for a document the caller borrows.
-pub fn legacy_vertex_channels_stripped(document: &pm_model::Document) -> pm_model::Document {
-    fn walk(node: &Node, path: &mut Vec<PathPart>, out: &mut Vec<Vec<PathPart>>) {
+#[derive(Clone, Copy, PartialEq)]
+enum Remove {
+    Legacy,
+    KeyIds,
+    Both,
+}
+
+impl FileEdits {
+    fn collect(document: &Document, remove: Remove) -> Self {
+        let mut edits = Self::default();
+        if let Some(root) = document.root() {
+            edits.visit(root, &mut Vec::new(), remove);
+        }
+        edits
+    }
+
+    fn visit(&mut self, node: &Node, path: &mut Vec<PathPart>, remove: Remove) {
         match node.kind() {
             NodeKind::Object(map) => {
                 for (name, child) in map.iter() {
-                    if name.as_bytes() == b"path" && is_legacy_vertex_channel_node(child) {
-                        let mut at = path.clone();
-                        at.push(PathPart::Key(name.clone()));
-                        out.push(at);
+                    if !matches!(child.kind(), NodeKind::Object(_) | NodeKind::Array(_)) {
                         continue;
                     }
-                    if name.as_bytes() == b"shapeAnimators"
-                        && let NodeKind::Array(records) = child.kind()
-                    {
-                        let derived: Vec<usize> = records
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, record)| is_legacy_native_animator_node(record))
-                            .map(|(i, _)| i)
-                            .collect();
-                        // An untouched stack is all the open's: the member
-                        // goes and the next open derives it again. An edited or
-                        // mixed one is the person's: every record stays and
-                        // loses its marker only, because the open derives
-                        // records only when the member is absent.
-                        let untouched = map.get("shapeStackEdited".as_bytes()).is_none()
-                            && derived.len() == records.len();
-                        if untouched {
-                            let mut at = path.clone();
-                            at.push(PathPart::Key(name.clone()));
-                            out.push(at);
-                            continue;
+                    path.push(name.clone().into());
+                    let discard = match (name.as_bytes(), child.kind()) {
+                        (b"path", _) if remove != Remove::KeyIds => is_legacy_vertex_channel(child),
+                        (b"shapeAnimators", NodeKind::Array(records))
+                            if remove != Remove::KeyIds =>
+                        {
+                            // Only an untouched stack can be re-derived on open.
+                            // An edited or mixed stack keeps all cards and loses
+                            // just their derived markers.
+                            let untouched = !map.contains_key(b"shapeStackEdited".as_slice())
+                                && records.iter().all(is_legacy_native_animator);
+                            if !untouched {
+                                for (i, _) in records
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, r)| is_legacy_native_animator(*r))
+                                {
+                                    self.legacy.push(delete_field(path, i, "legacyNative"));
+                                }
+                            }
+                            untouched
                         }
-                        for i in derived {
-                            let mut at = path.clone();
-                            at.push(PathPart::Key(name.clone()));
-                            at.push(PathPart::Index(i as f64));
-                            at.push(PathPart::Key(JsString::from("legacyNative")));
-                            out.push(at);
+                        (b"kf", NodeKind::Array(keys)) if remove != Remove::Legacy => {
+                            for (i, key) in keys.iter().enumerate() {
+                                if key
+                                    .get("i")
+                                    .and_then(Node::as_str)
+                                    .is_some_and(is_derived_key_id)
+                                {
+                                    self.ids.push(delete_field(path, i, "i"));
+                                }
+                            }
+                            false
                         }
+                        _ => false,
+                    };
+                    if discard {
+                        self.legacy.push(Patch::delete(path.clone()));
+                    } else {
+                        self.visit(child, path, remove);
                     }
-                    if matches!(child.kind(), NodeKind::Object(_) | NodeKind::Array(_)) {
-                        path.push(PathPart::Key(name.clone()));
-                        walk(child, path, out);
-                        path.pop();
-                    }
+                    path.pop();
                 }
             }
             NodeKind::Array(items) => {
                 for (i, child) in items.iter().enumerate() {
                     if matches!(child.kind(), NodeKind::Object(_) | NodeKind::Array(_)) {
-                        path.push(PathPart::Index(i as f64));
-                        walk(child, path, out);
+                        path.push(i.into());
+                        self.visit(child, path, remove);
                         path.pop();
                     }
                 }
@@ -1248,131 +1397,149 @@ pub fn legacy_vertex_channels_stripped(document: &pm_model::Document) -> pm_mode
             _ => {}
         }
     }
-    let Some(root) = document.root() else {
-        return document.clone();
-    };
-    let mut deletes = Vec::new();
-    walk(root, &mut Vec::new(), &mut deletes);
-    if deletes.is_empty() {
-        return document.clone();
+}
+
+fn delete_field(path: &[PathPart], index: usize, field: &str) -> Patch {
+    let mut at = Vec::with_capacity(path.len() + 2);
+    at.extend_from_slice(path);
+    at.extend([index.into(), field.into()]);
+    Patch::delete(at)
+}
+
+/// Return no replacement when the original (including its digest) can be shared.
+fn stripped(
+    document: &Document,
+    patches: &[Patch],
+    fallback: fn(&mut pm_model::Value),
+) -> Option<Document> {
+    if patches.is_empty() {
+        return None;
     }
-    let ops: Vec<pm_model::Op> = deletes
-        .into_iter()
-        .map(|path| pm_model::Op::Leaf(pm_model::patch::Patch::delete(path)))
-        .collect();
-    apply_strip(document, root, &ops, strip_legacy_vertex_channels)
+    let root = document.root()?;
+    let mut copy = Document::from_root(Some(root.clone()), document.revision());
+    if copy.apply(patches).is_err() {
+        let mut value = root.to_value();
+        fallback(&mut value);
+        copy = Document::new(Some(value), document.revision());
+    }
+    Some(copy)
 }
 
-/// The document as a save writes it: no [`derived_key_id`]s, and no channels
-/// the open-time legacy-vertex upgrade added.
-pub fn written_form(
-    document: &std::sync::Arc<pm_model::Document>,
-) -> std::sync::Arc<pm_model::Document> {
-    without_legacy_vertex_channels(&without_derived_key_ids(document))
+fn legacy_stripped(document: &Document) -> Option<Document> {
+    let edits = FileEdits::collect(document, Remove::Legacy);
+    stripped(document, &edits.legacy, strip_legacy_vertex_channels)
 }
 
-/// The two identities a journal base is compared by, over one stripped form:
-/// the hash a reopen of the written document reads (keys named by place), and
-/// the document's own hash as written.
-pub(crate) fn identity(document: &std::sync::Arc<pm_model::Document>) -> (Option<String>, String) {
-    let written = without_legacy_vertex_channels(document);
-    let reopened = hash_reopened_stripped(&without_derived_key_ids(&written));
-    let actual = written.canonical_hash().unwrap_or_default();
+/// Leave authored channels and animator records intact.
+pub fn without_legacy_vertex_channels(document: &Arc<Document>) -> Arc<Document> {
+    legacy_stripped(document).map_or_else(|| document.clone(), Arc::new)
+}
+
+/// [`without_legacy_vertex_channels`] for a document the caller borrows.
+pub fn legacy_vertex_channels_stripped(document: &Document) -> Document {
+    legacy_stripped(document).unwrap_or_else(|| document.clone())
+}
+
+/// The document without its [`derived_key_id`]s, for a save.
+pub fn without_derived_key_ids(document: &Arc<Document>) -> Arc<Document> {
+    let edits = FileEdits::collect(document, Remove::KeyIds);
+    stripped(document, &edits.ids, strip_derived_key_ids).map_or_else(|| document.clone(), Arc::new)
+}
+
+/// The journal base and the form saved on disk, from a single walk.
+fn save_forms(document: &Arc<Document>) -> (Arc<Document>, Arc<Document>) {
+    let edits = FileEdits::collect(document, Remove::Both);
+    let base = stripped(document, &edits.legacy, strip_legacy_vertex_channels)
+        .map_or_else(|| document.clone(), Arc::new);
+    let written =
+        stripped(&base, &edits.ids, strip_derived_key_ids).map_or_else(|| base.clone(), Arc::new);
+    (base, written)
+}
+
+/// The document as a save writes it, without derived channels or key ids.
+pub fn written_form(document: &Arc<Document>) -> Arc<Document> {
+    save_forms(document).1
+}
+
+/// The saved document and the two identities checked for recovery. The
+/// reopened hash differs when a derived key has moved since it was named.
+pub(crate) fn save_identity(document: &Arc<Document>) -> (Arc<Document>, Option<String>, String) {
+    let (base, written) = save_forms(document);
+    let reopened = hash_reopened_stripped(&written);
+    let actual = base.canonical_hash().unwrap_or_default();
+    (written, reopened, actual)
+}
+
+pub(crate) fn identity(document: &Arc<Document>) -> (Option<String>, String) {
+    let (_, reopened, actual) = save_identity(document);
     (reopened, actual)
 }
 
-/// The canonical hash of `document` as the file holds it. A base identity
-/// (a journal's base, a save point, the file a reopen reads) is taken from
-/// this: the legacy-vertex channels are not in the file, and one a session
-/// edited a path under is a snapshot from the open, so it must not decide
-/// whether a document is the one a journal was written against.
-pub fn file_hash(document: &pm_model::Document) -> String {
-    legacy_vertex_channels_stripped(document)
+/// Journal bases exclude channels reconstructed from legacy vertices.
+pub fn file_hash(document: &Document) -> String {
+    legacy_stripped(document)
+        .as_ref()
+        .unwrap_or(document)
         .canonical_hash()
         .unwrap_or_default()
 }
 
-/// `document` with the leaf deletes `ops` taken off, or a copy stripped by
-/// `fallback` when a delete does not apply.
-fn apply_strip(
-    document: &pm_model::Document,
-    root: &Node,
-    ops: &[pm_model::Op],
-    fallback: fn(&mut pm_model::Value),
-) -> pm_model::Document {
-    let revision = document.revision();
-    let mut stripped = pm_model::Document::from_root(Some(root.clone()), revision);
-    if stripped.apply_ops_at(ops, revision + 1).is_err() {
-        // Not expected (the paths come from this tree): strip a copy.
-        let mut value = root.to_value();
-        fallback(&mut value);
-        stripped = pm_model::Document::new(Some(value), revision);
-    }
-    stripped
-}
-
-/// The document without its [`derived_key_id`]s, for a save: the same
-/// document when it has none.
-pub fn without_derived_key_ids(
-    document: &std::sync::Arc<pm_model::Document>,
-) -> std::sync::Arc<pm_model::Document> {
-    fn walk(node: &Node, path: &mut Vec<PathPart>, out: &mut Vec<Vec<PathPart>>) {
-        match node.kind() {
-            NodeKind::Object(map) => {
-                if let Some(NodeKind::Array(keys)) = map.get("kf".as_bytes()).map(Node::kind) {
-                    for (index, key) in keys.iter().enumerate() {
-                        if key.get("i").and_then(str_of).is_some_and(is_derived_key_id) {
-                            let mut at = path.clone();
-                            at.extend([
-                                PathPart::Key(JsString::from("kf")),
-                                PathPart::Index(index as f64),
-                                PathPart::Key(JsString::from("i")),
-                            ]);
-                            out.push(at);
-                        }
-                    }
-                }
-                for (name, child) in map.iter() {
-                    if matches!(child.kind(), NodeKind::Object(_) | NodeKind::Array(_)) {
-                        path.push(PathPart::Key(name.clone()));
-                        walk(child, path, out);
-                        path.pop();
-                    }
-                }
-            }
-            NodeKind::Array(items) => {
-                for (i, child) in items.iter().enumerate() {
-                    if matches!(child.kind(), NodeKind::Object(_) | NodeKind::Array(_)) {
-                        path.push(PathPart::Index(i as f64));
-                        walk(child, path, out);
-                        path.pop();
-                    }
-                }
-            }
-            _ => {}
+#[test]
+fn naming_a_full_stack_matches_per_layer_repairs_in_order() {
+    use pm_model::{Op, Value};
+    let rows = |count: usize| {
+        Value::Array(
+            (0..count)
+                .map(|i| {
+                    pm_model::json!({"id": (format!("L{i}")), "effects": [
+                        {"id": "fx", "x":{"kf":[{"i":"~C~L~path~1"},{"i":"~C~L~path~1"},{}]}}
+                    ]})
+                })
+                .collect(),
+        )
+    };
+    let root = Node::from_value(
+        pm_model::json!({"layers": (rows(129)),"comps":{"C":{"layers": (rows(41))}}}),
+        1,
+    );
+    let mut expected = Vec::new();
+    for (base, count) in [
+        (vec!["layers".into()], 129),
+        (vec!["comps".into(), "C".into(), "layers".into()], 41),
+    ] {
+        for index in 0..count {
+            let mut path = base.clone();
+            path.push(PathPart::Index(index as f64));
+            expected.extend(naming_ops(&root, Some(&[Op::Leaf(Patch::delete(path))])));
         }
     }
-    let Some(root) = document.root() else {
-        return document.clone();
-    };
-    let mut deletes = Vec::new();
-    walk(root, &mut Vec::new(), &mut deletes);
-    if deletes.is_empty() {
-        return document.clone();
-    }
-    let ops: Vec<pm_model::Op> = deletes
-        .into_iter()
-        .map(|path| pm_model::Op::Leaf(pm_model::patch::Patch::delete(path)))
+    assert_eq!(expected.len(), 340);
+    assert_eq!(naming_ops(&root, None), expected);
+}
+
+#[test]
+fn batch_lock_filter_matches_individual_lookups_with_cycles_and_repeated_ids() {
+    let root = Node::from_value(
+        pm_model::json::parse(
+            r#"{"layers":[
+        {"id":"child","group":"a"},
+        {"id":"a","type":"group","group":"b"},
+        {"id":"b","type":"group","group":"a","lock":true},
+        {"id":"free","group":"missing"},
+        {"id":"free","lock":true},
+        {"id":"child"}
+    ]}"#,
+        )
+        .unwrap(),
+        0,
+    );
+    let id = |layer: &Node| layer.get("id").unwrap().as_str().unwrap().to_owned();
+    let expected: Vec<_> = layers_of(&root)
+        .filter(|l| !is_locked(&root, &find_layer(&root, &id(l)).unwrap()))
+        .map(id)
         .collect();
-    let revision = document.revision();
-    let mut stripped = pm_model::Document::from_root(Some(root.clone()), revision);
-    if stripped.apply_ops_at(&ops, revision + 1).is_err() {
-        // Not expected (the paths come from this tree): strip a copy.
-        let mut value = root.to_value();
-        strip_derived_key_ids(&mut value);
-        stripped = pm_model::Document::new(Some(value), revision);
-    }
-    std::sync::Arc::new(stripped)
+    assert_eq!(expected, ["free", "free"]);
+    assert_eq!(unlocked_layers(&root).map(id).collect::<Vec<_>>(), expected);
 }
 
 #[cfg(test)]
@@ -1507,9 +1674,21 @@ mod written_form_tests {
     use super::*;
     use pm_model::json::parse;
 
+    #[test]
+    fn unmodified_file_forms_share_the_document_and_its_cached_digest() {
+        let doc = Arc::new(Document::new(
+            Some(parse(r#"{"p":{"kf":[{"i":"authored"}]}}"#).unwrap()),
+            1,
+        ));
+        let (written, reopened, hash) = save_identity(&doc);
+        assert!(Arc::ptr_eq(&doc, &written));
+        assert_eq!(reopened, None);
+        assert_eq!(doc.canonical_hash().as_deref(), Some(hash.as_str()));
+    }
+
     fn written(project: &pm_model::Value) -> pm_model::Value {
-        let document = pm_model::Document::new(Some(project.clone()), 1);
-        without_legacy_vertex_channels(&std::sync::Arc::new(document))
+        let document = Document::new(Some(project.clone()), 1);
+        without_legacy_vertex_channels(&Arc::new(document))
             .to_value()
             .unwrap_or(pm_model::Value::Null)
     }
@@ -1523,7 +1702,7 @@ mod written_form_tests {
             .and_then(|d| d.get("shapeAnimators"))
             .and_then(|a| a.as_array())
             .cloned()
-            .map(|records| pm_model::Value::Array(records))
+            .map(pm_model::Value::Array)
     }
 
     /// The save's own walk over a project carrying both the open's members
@@ -1602,9 +1781,8 @@ mod derived_key_tests {
             "layers":[{"id":"L","d":{"paths":[{"id":"o","vertices":[{"id":"v0","p":{"x":{"v":0,"kf":[{"t":0,"v":0},{"t":1,"v":1},{"t":2,"v":2}]}}},{"p":{"y":{"v":0,"kf":[{"t":0,"v":0,"i":"~C~L~d.paths.o.vertices.1.p.y~0"},{"t":1,"v":1}]}}}]}]}}]}"##,
         )
         .unwrap();
-        let reopen = |v: &pm_model::Value| {
-            std::sync::Arc::new(pm_model::Document::new(Some(to_canonical(v.clone())), 1))
-        };
+        let reopen =
+            |v: &pm_model::Value| Arc::new(Document::new(Some(to_canonical(v.clone())), 1));
         let session = reopen(&stored);
         assert_eq!(
             identity(&session).0,
@@ -1616,7 +1794,7 @@ mod derived_key_tests {
         fn at<'a>(v: &'a mut pm_model::Value, path: &[&str]) -> &'a mut pm_model::Value {
             path.iter().fold(v, |v, step| match step.parse::<usize>() {
                 Ok(i) => &mut v.as_array_mut().unwrap()[i],
-                Err(_) => v.as_object_mut().unwrap().get_mut(*step).unwrap(),
+                Err(_) => v.as_object_mut().unwrap().get_mut(step).unwrap(),
             })
         }
         let kf = at(
@@ -1629,7 +1807,7 @@ mod derived_key_tests {
         .unwrap();
         let first = kf.remove(0);
         kf.push(first);
-        let moved = std::sync::Arc::new(pm_model::Document::new(Some(moved), 2));
+        let moved = Arc::new(Document::new(Some(moved), 2));
         let written = without_derived_key_ids(&moved);
         let read_back = reopen(&written.root().unwrap().to_value());
         assert_eq!(identity(&moved).0, read_back.canonical_hash());
@@ -1650,7 +1828,7 @@ mod new_project_output_tests {
             let mut value = serde_json::json!({"id":"P","w":16,"h":16,"fps":30,"dur":1});
             set_new_project_output(&mut value, output, 2000.).unwrap();
             let root = pm_model::json::parse(&value.to_string()).unwrap();
-            let node = pm_model::Document::new(Some(to_canonical(root)), 1);
+            let node = Document::new(Some(to_canonical(root)), 1);
             assert_eq!(project_output(node.root().unwrap()), output);
             if output.hdr() {
                 assert_eq!(value["color"]["masteringPeak"], 2000.);

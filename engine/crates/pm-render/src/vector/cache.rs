@@ -1695,7 +1695,7 @@ impl VectorCache {
             }
         }
         self.paint_data.extend(gradient_stops);
-        let bytes = crate::composite::gaussian::f32_bytes(&self.paint_data);
+        let bytes = crate::pipelines::f32_bytes(&self.paint_data);
         let Ok(paint_slot) = self.frame_slots.next_paint(device, bytes.len() as u64) else {
             return 0;
         };
@@ -1987,7 +1987,7 @@ impl VectorCache {
             );
         }
         self.paint_data.extend(gradient_stops);
-        let bytes = crate::composite::gaussian::f32_bytes(&self.paint_data);
+        let bytes = crate::pipelines::f32_bytes(&self.paint_data);
         let paint_slot = slots.next_paint(device, bytes.len() as u64)?;
         let paint_buffer = &slots.paints[paint_slot].0;
         queue.write_buffer(paint_buffer, 0, bytes);

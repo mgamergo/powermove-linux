@@ -698,6 +698,16 @@ impl Device {
         unsafe { device.context.device_as_hal::<A>(device) }
     }
 
+    /// Powermove: device-local pipeline cache. The host owns the cache format.
+    /// Its entry must never retain a Device handle, which would form a cycle.
+    #[cfg(all(target_os = "linux", std, wgpu_core))]
+    #[doc(hidden)]
+    pub fn pm_pipeline_cache_slot(
+        &self,
+    ) -> Option<&std::sync::OnceLock<Arc<dyn core::any::Any + Send + Sync>>> {
+        Some(&self.inner.as_core_opt()?.pm_pipeline_cache)
+    }
+
     /// Destroy this device.
     pub fn destroy(&self) {
         self.inner.destroy()

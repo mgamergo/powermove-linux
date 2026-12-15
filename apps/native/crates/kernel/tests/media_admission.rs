@@ -458,3 +458,44 @@ fn ordinary_save_during_retention_does_not_stale_identical_bytes_and_legacy_undo
     reopened.redo().unwrap();
     assert_eq!(read(&reopened, "new-portable"), b"replacement after save");
 }
+
+#[test]
+fn cache_copies_are_exclusive_bounded_and_check_every_supplied_digest() {
+    use sha2::{Digest, Sha256};
+    use std::fs;
+
+    let dir = TempDir::new("cache-copy");
+    let source = dir.path("source");
+    let dest = dir.path("copy");
+    for size in [0, 7, (1 << 20) + 3] {
+        let bytes = vec![42u8; size];
+        fs::write(&source, &bytes).unwrap();
+        let file = |sha256| MediaSource::File {
+            path: source.clone(),
+            length: size as u64,
+            sha256,
+        };
+        let entry = |source| MediaEntry {
+            id: "a".into(),
+            media_type: "audio/wav".into(),
+            revision: "1".into(),
+            source,
+        };
+        for input in [
+            MediaSource::Memory(Arc::from(bytes.as_slice())),
+            file(None),
+            file(Some(format!("{:x}", Sha256::digest(&bytes)))),
+        ] {
+            let item = entry(input);
+            item.copy_to(&dest).unwrap();
+            assert!(item.copy_to(&dest).is_err());
+            assert_eq!(fs::read(&dest).unwrap(), bytes);
+            fs::remove_file(&dest).unwrap();
+        }
+        assert!(entry(file(Some("0".repeat(64)))).copy_to(&dest).is_err());
+        assert!(!dest.exists());
+        fs::write(&source, b"changed length").unwrap();
+        assert!(entry(file(None)).copy_to(&dest).is_err());
+        assert!(!dest.exists());
+    }
+}

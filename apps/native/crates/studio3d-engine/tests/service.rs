@@ -190,18 +190,6 @@ fn provider_ids_layers_progress_and_resource_invalidation() {
         "Fast must not build a tracing BVH"
     );
 }
-trait ErrorText {
-    fn unwrap_err_text(self) -> String;
-}
-impl<T> ErrorText for Result<T, String> {
-    fn unwrap_err_text(self) -> String {
-        match self {
-            Err(e) => e,
-            Ok(_) => panic!("expected an explicit failure"),
-        }
-    }
-}
-
 #[test]
 fn unsupported_or_zero_sample_final_never_claims_success() {
     let mut service = StudioService::default();
@@ -227,7 +215,7 @@ fn unsupported_or_zero_sample_final_never_claims_success() {
 #[cfg(not(feature = "oidn"))]
 #[test]
 fn without_the_denoiser_its_frames_use_the_guided_filter() {
-    assert!(!pm_studio3d_engine::OIDN);
+    const { assert!(!pm_studio3d_engine::OIDN) };
     let mut service = StudioService::default();
     let source = Source::new();
     let tier = |denoise| Tier::Final {
@@ -627,6 +615,16 @@ fn surface_queries_share_rendered_layers_world_geometry_and_refine_accumulation(
         .unwrap()
         .unwrap();
     assert_eq!(left.layer, "left");
+    // The equator lies on a shared edge. Neither adjacent face may drop the ray
+    // when it is just to one side of the edge in floating-point coordinates.
+    for x in [0.709_999_9, 0.71, 0.710_000_1] {
+        let hit = service
+            .pick_surface(&source, req.clone(), tier, x, 0.5)
+            .unwrap()
+            .expect("no hole at the equator");
+        assert_eq!(hit.layer, "right");
+        assert!(hit.point[2] > 0.5);
+    }
     assert!((left.point[0] + 0.8).abs() < 0.2 && left.point[2] > 0.5);
     assert!((left.normal.iter().map(|n| n * n).sum::<f32>() - 1.).abs() < 0.001);
     assert!(left.normal[2] > 0.8);
@@ -995,4 +993,35 @@ fn fast_matches_full_sun_exposure() {
         fast.abs_diff(full) < 26,
         "sunlit display codes: Fast={fast}, Full={full}"
     );
+}
+
+#[test]
+fn a_cancelled_material_edit_cannot_poison_the_previous_frame() {
+    struct Interrupted<'a>(&'a Source);
+    impl SceneSource for Interrupted<'_> {
+        fn scene(&self, request: &SceneRequest) -> Result<SceneInput, String> {
+            self.0.scene(request)
+        }
+        fn refine_progress(
+            &self,
+            _: &SceneRequest,
+            _: pm_studio3d_engine::status::RefineProgress,
+        ) -> bool {
+            false
+        }
+    }
+    let source = Source::new();
+    let mut service = StudioService::default();
+    let tier = Tier::QualityRefine { samples: 2 };
+    let first = service.render(&source, request(), tier).unwrap();
+    let expected = pixels(&service, &first);
+    source.changed.store(1, Ordering::SeqCst);
+    let cancelled = service.render(&Interrupted(&source), request(), tier);
+    assert!(matches!(cancelled, Err(e) if e == "Studio refinement superseded"));
+    source.changed.store(0, Ordering::SeqCst);
+    let restored = service.render(&source, request(), tier).unwrap();
+    assert_eq!(service.geometry_uploads(), 1);
+    assert_eq!(service.scene_updates(), 3);
+    assert_eq!(restored.samples, first.samples);
+    assert!(pixels(&service, &restored) == expected);
 }

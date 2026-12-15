@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import { zValidator } from '@hono/zod-validator';
 import { ApiError, Me, type MeDto } from '@powermove/registry/wire';
-import { and, eq, sql } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import type { Env } from '../env';
 import { user } from '../db/auth-schema';
 import { extensions, installs, publishers, releases, repos, userSettings } from '../db/schema';

@@ -1,12 +1,15 @@
 /** Test-only bridge to the real Rust HostRouter, data service, model and actor. */
-import {
-  HostClient,
-  type HostAck,
-  type HostRequest,
-  type Json,
-} from "../../../src";
+import { HostClient, type HostAck, type HostRequest } from "../../../src";
 import { EffectsController } from "../controller";
-import { platform, buildNative } from "./helpers";
+import { nativeTools } from "../../../../native-tools";
+import { platform } from "./helpers";
+const executable = process.env.PM_EFFECT_WIRE_TARGET
+  ? `${process.env.PM_EFFECT_WIRE_TARGET}/debug/effect-controls-model-wire`
+  : nativeTools(
+      "pm-effect-controls-wire",
+      "bin",
+      "effect-controls-model-wire",
+    )[0];
 export class ModelHost {
   readonly child;
   private reader;
@@ -16,8 +19,7 @@ export class ModelHost {
   readonly client: HostClient;
   readonly controller: EffectsController;
   constructor() {
-    const path = `${buildNative()}/debug/effect-controls-model-wire`;
-    this.child = Bun.spawn([path], {
+    this.child = Bun.spawn([executable], {
       stdin: "pipe",
       stdout: "pipe",
       stderr: "inherit",

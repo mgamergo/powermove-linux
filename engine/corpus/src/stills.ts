@@ -10,15 +10,12 @@
  *
  * PNG and JPEG are encoded here, dependency-free and deterministic. WebP,
  * AVIF, and HEIC are derived from a PNG generated here with the system
- * encoders (`cwebp` from libwebp; `/usr/bin/sips`), which are deterministic
+ * encoders (cwebp and either heif-enc or sips), which are deterministic
  * for a given encoder version; the capture records each file's hash and the
  * Rust parity test reads the captured bytes.
  */
-import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import { deflateSync } from 'node:zlib';
+import { encodeMedia } from './output';
 import { crc32 } from './png';
 
 // ---------------------------------------------------------------------------
@@ -497,21 +494,12 @@ export function encodeTiff(image: Raster): Uint8Array {
 // ---------------------------------------------------------------------------
 // System encoders
 
-function viaTool(source: Uint8Array, extension: string, command: (input: string, output: string) => [string, string[]]): Uint8Array {
-  const dir = mkdtempSync(path.join(os.tmpdir(), 'pm-corpus-still-'));
-  try {
-    const input = path.join(dir, 'source.png'), output = path.join(dir, `out.${extension}`);
-    writeFileSync(input, source);
-    const [binary, args] = command(input, output);
-    try { execFileSync(binary, args, { stdio: ['ignore', 'ignore', 'pipe'] }); } catch (e) {
-      throw new Error(`${binary} failed (${(e as Error).message}); the corpus needs ${binary === 'cwebp' ? 'libwebp (brew install webp)' : 'macOS sips'} to derive ${extension} stills`);
-    }
-    return new Uint8Array(readFileSync(output));
-  } finally { rmSync(dir, { recursive: true, force: true }); }
-}
+const cwebp = (png: Uint8Array, flags: string[]) =>
+  encodeMedia('webp', 'cwebp', (out, input) => ['-quiet', '-metadata', 'none', ...flags, input, '-o', out], png);
 
-const cwebp = (source: Uint8Array, args: string[]) => viaTool(source, 'webp', (i, out) => ['cwebp', ['-quiet', '-metadata', 'none', ...args, i, '-o', out]]);
-const sips = (source: Uint8Array, format: 'heic' | 'avif') => viaTool(source, format, (i, out) => ['/usr/bin/sips', ['-s', 'format', format, i, '--out', out]]);
+const heif = (png: Uint8Array, format: 'heic' | 'avif') => process.platform === 'darwin'
+  ? encodeMedia(format, '/usr/bin/sips', (out, input) => ['-s', 'format', format, input, '--out', out], png)
+  : encodeMedia(format, 'heif-enc', (out, input) => ['-o', out, input], png);
 
 /** Generated stills by file name (see media.ts GENERATED_MEDIA). */
 export const GENERATED_STILLS: Record<string, () => Uint8Array> = {
@@ -532,8 +520,8 @@ export const GENERATED_STILLS: Record<string, () => Uint8Array> = {
   'corpus-photo-lossless.webp': () => cwebp(rgbPng(photoAlpha(250, 150)), ['-lossless', '-exact']),
   'corpus-photo-lossless-opaque.webp': () => cwebp(rgbPng(photo(250, 150)), ['-lossless']),
   'corpus-photo-alpha.webp': () => cwebp(rgbPng(photoAlpha(250, 150)), ['-q', '80', '-exact']),
-  'corpus-photo.avif': () => sips(rgbPng(photo(250, 150)), 'avif'),
-  'corpus-photo.heic': () => sips(rgbPng(photo(250, 150)), 'heic'),
-  'corpus-p3.heic': () => sips(pngP3(), 'heic'),
+  'corpus-photo.avif': () => heif(rgbPng(photo(250, 150)), 'avif'),
+  'corpus-photo.heic': () => heif(rgbPng(photo(250, 150)), 'heic'),
+  'corpus-p3.heic': () => heif(pngP3(), 'heic'),
   'corpus-photo.tiff': () => encodeTiff(photo(250, 150)),
 };

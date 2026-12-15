@@ -23,6 +23,7 @@ pub mod gltf;
 #[cfg(feature = "import")]
 mod js;
 pub mod layering;
+pub mod math;
 pub mod model_import;
 pub mod normals;
 pub mod obj;

@@ -50,7 +50,7 @@ for (const manifest of manifests)
     };
     kernel.panels.get("synthetic-panel").build(target, { spec: {} });
     expect(target.textContent).toBe("mounted");
-    const mount = api.inspector.sections()[0].build(target, { layerIds: [] });
+    api.inspector.sections()[0].build(target, { layerIds: [] });
     expect(target.textContent).toBe("inspector");
     kernel.paletteProviders()[0].provider("probe")[0].run();
     const menu = api.menus.collect("panel:context", { label: "Synthetic" });

@@ -1,4 +1,10 @@
-import { createRoot, type Commit } from "../src";
+import { createRoot, type Commit, type Json } from "../src";
+export function record(value: Json | undefined) {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value
+    : {};
+}
+
 export function recorder() {
   const commits: Commit[] = [];
   const root = createRoot(async (commit) => {

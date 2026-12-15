@@ -150,7 +150,7 @@ pub struct Doc {
     pub project: String,
 }
 fn wire(node: &pm_model::Node) -> Option<Value> {
-    serde_json::from_str(&pm_model::json::to_canonical_string(&node.to_value())).ok()
+    pm_model::json::to_serde(node).ok()
 }
 /// Reads the published open composition (`None` without a document).
 pub fn read(published: &pm_kernel::Published) -> Option<Doc> {
@@ -174,7 +174,7 @@ fn read_composition(
     let mut on = vec![];
     let mut languages = vec![];
     for layer in pm_kernel::model::layers_of(comp) {
-        let string = |key| layer.get(key).and_then(crate::node_string);
+        let string = |key| layer.get(key).and_then(pm_model::Node::as_str);
         if string("type") != Some("captions") {
             continue;
         }
@@ -201,7 +201,7 @@ fn read_composition(
         languages.push(
             content
                 .and_then(|d| d.get("language"))
-                .and_then(crate::node_string)
+                .and_then(pm_model::Node::as_str)
                 .map(str::to_owned),
         );
     }
@@ -222,14 +222,14 @@ fn read_composition(
         work,
         project: root
             .get("name")
-            .and_then(crate::node_string)
+            .and_then(pm_model::Node::as_str)
             .unwrap_or("Captions")
             .to_owned(),
     }
 }
 
 pub(crate) fn model(value: Value) -> pm_model::Value {
-    pm_model::json::parse(&value.to_string()).unwrap_or(pm_model::Value::Null)
+    pm_model::json::from_serde(&value).unwrap_or(pm_model::Value::Null)
 }
 pub(crate) fn edit(layer: &str, edit: CaptionEdit) -> Command {
     CaptionCommand::Edit {
@@ -448,7 +448,9 @@ impl Controller {
         then: impl FnOnce(&mut Controller, &mut Context<Controller>) + 'static,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = &self.session else { return };
+        let Some(_session) = &self.session else {
+            return;
+        };
         let revision = self.published.as_ref().map(|p| p.revision());
         let call = Call::Transact {
             label: Some(label.into()),
@@ -462,7 +464,7 @@ impl Controller {
         }
         #[cfg(target_os = "macos")]
         {
-            let pending = self.kernel.call(&session.project, request);
+            let pending = self.kernel.call(&_session.project, request);
             let label = label.to_owned();
             cx.spawn(async move |this, cx| {
                 let result = pending.await;

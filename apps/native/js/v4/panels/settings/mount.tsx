@@ -13,23 +13,17 @@ export function withGeneralFieldBindings(
   publication: Publication,
   fields: (names: string[]) => Record<string, unknown>,
 ): Publication {
-  const general = generalRows(publication.multiWindow, publication.updates);
-  const leases = fields(
-    general.filter((row) => row.profileKey).map((row) => row.id),
-  );
+  const general = generalRows(publication.multiWindow, publication.updates)
+    .filter((row) => row.profileKey);
+  const leases = fields(general.map((row) => row.id));
   return {
     ...publication,
-    rows: [
-      ...general
-        .filter((row) => row.profileKey)
-        .map((row) => ({ ...row, binding: leases[row.id] })),
-      ...(publication.rows ?? []).map((row) => {
-        const lease = leases[row.id];
-        return row.profileKey && !row.binding && typeof lease === "string"
-          ? { ...row, binding: lease }
-          : row;
-      }),
-    ],
+    rows: [...general, ...(publication.rows ?? [])].map((row) => {
+      const lease = leases[row.id];
+      return row.profileKey && !row.binding && typeof lease === "string"
+        ? { ...row, binding: lease }
+        : row;
+    }),
   };
 }
 

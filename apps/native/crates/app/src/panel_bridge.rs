@@ -81,8 +81,6 @@ static SERVING: AtomicBool = AtomicBool::new(false);
 #[derive(Clone)]
 pub struct Bridge(async_channel::Sender<Call>);
 
-pub type AppPanelBridge = Bridge;
-
 impl Bridge {
     fn forward_controls(
         &self,
@@ -1571,20 +1569,17 @@ impl MenuWatch {
 /// covers the panel, no protected, disabled or link target, and typing or
 /// keys need an editable field.
 fn check_points(
-    c: &Entity<Controller>,
+    _c: &Entity<Controller>,
     view: Option<&Entity<crate::v4_view::SurfaceView>>,
     args: &Value,
     points: &[Point<Pixels>],
     cx: &App,
 ) -> Result<()> {
-    let covered = || {
-        Error::invalid(
-            "The panel is covered by a sheet or menu. Close it, capture the panel again, then retry.",
-        )
-    };
     #[cfg(target_os = "macos")]
-    if c.read(cx).host.borrow().window.attachedSheet().is_some() {
-        return Err(covered());
+    if _c.read(cx).host.borrow().window.attachedSheet().is_some() {
+        return Err(Error::invalid(
+            "The panel is covered by a sheet or menu. Close it, capture the panel again, then retry.",
+        ));
     }
     // Typing needs a field; a key press goes where a person's would (the
     // panel's keys, then the window's keymap).
@@ -1664,14 +1659,14 @@ fn stamp(c: &Entity<Controller>, editor: &Entity<Editor>, panel: &str, cx: &App)
     Stamp { view, rect }
 }
 fn visible_rect(
-    c: &Entity<Controller>,
+    _c: &Entity<Controller>,
     editor: &Entity<Editor>,
     panel: &str,
     cx: &App,
 ) -> Result<layout::Rect> {
     #[cfg(target_os = "macos")]
     if panel == AGENT {
-        return popover_rect(c, cx)
+        return popover_rect(_c, cx)
             .ok_or_else(|| Error::invalid("Open the Agent popover with open_panel first."));
     }
     if !registered(editor, panel, cx) {
@@ -1727,7 +1722,7 @@ fn workspace(
                 .as_ref()
                 .and_then(|p| p.snapshot.document.root())
                 .and_then(|r| r.get("name"))
-                .and_then(crate::node_string)
+                .and_then(pm_model::Node::as_str)
                 .map(str::to_owned);
             Some(json!({"id":id,"name":name,"active":Some(&id) == active.as_ref()}))
         })
@@ -3160,11 +3155,11 @@ fn req_str_any(args: &Value, keys: &[&str]) -> Result<String> {
 }
 
 fn model_to_json(v: &pm_model::Value) -> Value {
-    serde_json::from_str(&pm_model::json::to_canonical_string(v)).unwrap_or(Value::Null)
+    pm_model::json::to_serde(v).unwrap_or(Value::Null)
 }
 
 fn json_to_model(v: &Value) -> Result<pm_model::Value> {
-    pm_model::json::parse(&v.to_string()).map_err(|e| Error::invalid(e.to_string()))
+    pm_model::json::from_serde(v).map_err(|e| Error::invalid(e.to_string()))
 }
 
 fn sync_editor_to_controller(
@@ -3236,7 +3231,7 @@ fn persist_keymap_sync(
     km: &pm_shell::keymap::Keymap,
     cx: &mut App,
 ) {
-    let Ok(value) = pm_model::json::parse(&pm_shell::keymap::to_value(km).to_string()) else {
+    let Ok(value) = pm_model::json::from_serde(&pm_shell::keymap::to_value(km)) else {
         return;
     };
     c.update(cx, |c, cx| {
@@ -3523,8 +3518,8 @@ fn dispatch_control_sync_inner(
         | "keymap.set" => dispatch_keymap_control(c, editor, op, args, cx),
         "viewport.get" | "viewport.set" => dispatch_viewport_control(windows, c, args, cx),
         "timelineUi.get" => Ok(serde_json::to_value(read_timeline_ui(windows, c, cx)).unwrap_or(Value::Null)),
-        "fonts.list" => Ok(json!(list_live_fonts())),
-        "fonts.measure" => measure_live_font(args),
+        "fonts.list" => Ok(json!(pm_mcp::fonts::families())),
+        "fonts.measure" => pm_mcp::fonts::measure(args, 1.15),
         "panels.slots"
         | "panels.listRegistered"
         | "panels.replace"
@@ -5668,128 +5663,6 @@ async fn handle_timeline_ui_set(
     })
 }
 
-fn list_live_fonts() -> Vec<String> {
-    static FONTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    FONTS
-        .get_or_init(|| {
-            #[cfg(target_os = "macos")]
-            let mut names = if let Some(reg) = pm_text::registry::CoreTextRegistry::try_new() {
-                reg.family_names()
-            } else {
-                vec![
-                    "Inter".into(),
-                    "SF Pro Display".into(),
-                    "Helvetica Neue".into(),
-                    "Arial".into(),
-                    "Menlo".into(),
-                ]
-            };
-            #[cfg(not(target_os = "macos"))]
-            let mut names = vec![
-                "Inter".into(),
-                "SF Pro Display".into(),
-                "Helvetica Neue".into(),
-                "Arial".into(),
-                "Menlo".into(),
-            ];
-            names.sort();
-            names.dedup();
-            names
-        })
-        .clone()
-}
-
-fn measure_live_font(args: &Value) -> Result<Value> {
-    let text = args["text"]
-        .as_str()
-        .ok_or_else(|| Error::invalid("fonts.measure requires text"))?;
-    let font = args["font"].as_str().unwrap_or("Inter");
-    let size = args["size"]
-        .as_f64()
-        .filter(|n| n.is_finite() && *n > 0.0)
-        .unwrap_or(16.0);
-    let weight = args["weight"]
-        .as_f64()
-        .filter(|n| n.is_finite() && *n > 0.0);
-    let line_height = args["lineHeight"]
-        .as_f64()
-        .filter(|n| n.is_finite() && *n > 0.0)
-        .unwrap_or(size * 1.15);
-    let max_width = args["maxWidth"]
-        .as_f64()
-        .filter(|n| n.is_finite() && *n > 0.0);
-
-    #[cfg(target_os = "macos")]
-    if let Some(reg) = pm_text::registry::CoreTextRegistry::try_new() {
-        let mut compat = pm_text::compat::Compat::new(reg);
-        let content = pm_text::compat::TextContent {
-            text: text.to_owned(),
-            font: Some(font.to_owned()),
-            weight,
-            size: Some(size),
-            leading: Some(line_height / size),
-            box_width: max_width,
-            paragraph: Some(max_width.is_some()),
-            ..Default::default()
-        };
-        if let Ok(measured) = pm_text::measure::measure_compat(&mut compat, &content) {
-            let width = measured.layout_bounds.width();
-            let height = measured.layout_bounds.height().max(line_height);
-            let lines = measured.lines.len().max(1);
-            let ascent = measured
-                .lines
-                .first()
-                .map(|l| l.baseline)
-                .unwrap_or(size * 0.82);
-            let descent = (line_height - ascent).max(size * 0.18);
-            return Ok(json!({
-                "font": font,
-                "size": size,
-                "width": (width * 100.0).round() / 100.0,
-                "height": (height * 100.0).round() / 100.0,
-                "ascent": (ascent * 100.0).round() / 100.0,
-                "descent": (descent * 100.0).round() / 100.0,
-                "lineHeight": (line_height * 100.0).round() / 100.0,
-                "lines": lines,
-            }));
-        }
-    }
-
-    let avg_char_w = size * 0.54;
-    let raw_lines: Vec<&str> = text.split('\n').collect();
-    let mut width: f64 = 0.0;
-    let mut line_count: usize = 0;
-    for raw in raw_lines {
-        let chars = raw.chars().count() as f64;
-        let line_w = chars * avg_char_w;
-        if let Some(mw) = max_width
-            && line_w > mw
-            && !raw.is_empty()
-        {
-            let wrapped = (line_w / mw).ceil().max(1.0) as usize;
-            line_count += wrapped;
-            width = width.max(mw);
-        } else {
-            line_count += 1;
-            width = width.max(line_w);
-        }
-    }
-    let line_count = line_count.max(1);
-    let height = (line_count as f64) * line_height;
-    let ascent = size * 0.8;
-    let descent = size * 0.2;
-    Ok(json!({
-        "font": font,
-        "size": size,
-        "width": (width * 100.0).round() / 100.0,
-        "height": (height * 100.0).round() / 100.0,
-        "ascent": (ascent * 100.0).round() / 100.0,
-        "descent": (descent * 100.0).round() / 100.0,
-        "lineHeight": (line_height * 100.0).round() / 100.0,
-        "lines": line_count,
-    }))
-}
-
 fn dispatch_panels_control(
     c: &Entity<Controller>,
     editor: &Entity<Editor>,
@@ -5799,11 +5672,10 @@ fn dispatch_panels_control(
 ) -> Result<Value> {
     match op {
         "panels.slots" => {
-            let ctrl = c.read(cx);
             #[cfg(target_os = "linux")]
             let active: Vec<Value> = vec![];
             #[cfg(target_os = "macos")]
-            let active = ctrl.active_slots();
+            let active = c.read(cx).active_slots();
             let mut out: Vec<Value> = pm_builtins::BUILTIN_SLOTS
                 .iter()
                 .map(|&slot| {

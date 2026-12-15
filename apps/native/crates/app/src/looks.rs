@@ -19,7 +19,7 @@ impl Global for Looks {}
 fn setting(kernel: &KernelHandle, key: &str) -> Option<Value> {
     let state = kernel.state();
     let value = state.settings.get(key)?;
-    serde_json::from_str(&pm_model::json::to_canonical_string(value)).ok()
+    pm_model::json::to_serde(value).ok()
 }
 
 /// The selection, read from the settings the first time.
@@ -50,7 +50,7 @@ pub(crate) fn update(
     }
     cx.set_global(Looks(s.clone()));
     let (active, record) = s.to_settings();
-    let value = |v: Option<Value>| v.and_then(|v| pm_model::json::parse(&v.to_string()).ok());
+    let value = |v: Option<Value>| v.and_then(|v| pm_model::json::from_serde(&v).ok());
     drop(kernel.state_transaction(pm_kernel::state::StateTransaction {
         expected_revision: None,
         ops: vec![

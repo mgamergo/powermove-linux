@@ -4,8 +4,6 @@
 //! answer on the quad it describes, pass through to the engine, or hold
 //! the frame until the answer arrives.
 
-mod support;
-
 use std::sync::{Arc, Mutex};
 
 use pm_protocol::color::Precision;

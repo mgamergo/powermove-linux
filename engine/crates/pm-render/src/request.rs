@@ -43,9 +43,8 @@ pub struct RenderRequest {
     /// way the legacy compositor does: `W / max(1, comp.w || W)` and
     /// `H / max(1, comp.h || H)` from the document's composition size.
     pub scale: Option<(f64, f64)>,
-    /// The part of the output to render (region of interest, section 8:
-    /// final output only); `None` renders all of it. The returned texture is
-    /// the region's size.
+    /// The part of the output to render. `None` renders all of it. The
+    /// returned texture is the region's size.
     pub region: Option<PixelRect>,
     /// A viewer supplied today's canvas. Compatibility source clipping uses
     /// that complete canvas (`output_size`), including its pan buffer, while
@@ -242,6 +241,14 @@ impl RenderRequest {
         self.region.map_or((0, 0), |r| (r.x, r.y))
     }
 
+    pub(crate) fn exact_region(&self) -> bool {
+        self.region.is_some()
+            && self.sampling == Sampling::Final
+            && !self.viewer
+            && !self.preview_canvas
+            && self.origin.is_none()
+    }
+
     pub fn validate(&self) -> Result<(), RenderError> {
         let s = self.output_size;
         if s.is_empty() || s.width > MAX_OUTPUT_DIMENSION || s.height > MAX_OUTPUT_DIMENSION {
@@ -289,6 +296,38 @@ impl RenderRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewer_crops_do_not_require_full_size_intermediates() {
+        let mut request = RenderRequest::sized(Size::new(1280, 720), Precision::Float16);
+        request.region = Some(PixelRect {
+            x: 0,
+            y: 4,
+            width: 80,
+            height: 64,
+        });
+        assert!(request.exact_region());
+        for viewport in [
+            RenderRequest {
+                viewer: true,
+                ..request.clone()
+            },
+            RenderRequest {
+                preview_canvas: true,
+                ..request.clone()
+            },
+            RenderRequest {
+                origin: Some((2., 3.)),
+                ..request.clone()
+            },
+            RenderRequest {
+                sampling: Sampling::Playback,
+                ..request
+            },
+        ] {
+            assert!(!viewport.exact_region());
+        }
+    }
 
     #[test]
     fn a_preview_canvas_uses_its_derived_density_without_changing_frame_scale_limits() {

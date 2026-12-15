@@ -574,8 +574,10 @@ tag's Zod 4.6.5, never by native output. The 3D fixtures canonicalize object-key
 ordering before digesting, matching pm-model's documented unordered-object
 semantics; arrays retain their order. No live app/profile/project was captured.
 
-Regenerate those two fixtures with `scripts/scene-fixtures.mjs` and a disposable
-npm prefix containing Zod 4.6.5; set `PM_ORACLE_MODULE_ROOT` to that prefix.
+After `bun install --frozen-lockfile` at the repository root, run
+`node apps/native/crates/mcp/scripts/scene-fixtures.mjs` to regenerate both.
+The generators use the registry workspace's pinned Zod 4.6.5. An optional
+`PM_ORACLE_MODULE_ROOT` selects another npm prefix with the same Zod version.
 Ordinary Rust tests consume the committed fixtures and require only Node with
 `stripTypeScriptTypes`, not npm or Zod. The frozen 67-tool catalog and stored
 installed transport replay remain unchanged.
@@ -607,13 +609,14 @@ arrays/nonobjects still receive the protocol-level invalid-arguments response.
 bridge admission method. Its committed fixture records **209 refusals**, covering
 all 67 tool names across closed/no-session/planning/app access and competing
 argument errors, plus session parser cases and unknown tools. The oracle uses
-Zod **4.6.5** only when regenerating fixtures; ordinary Rust tests do not require
-npm/Zod. Generation refuses unexpected TypeError/ReferenceError failures instead
-of recording broken seams as expected tool errors:
+Zod **4.6.5** and the registry workspace's TypeScript compiler for the session
+constructor's parameter properties. Ordinary Rust tests consume the committed
+cases. The generator rejects unexpected TypeError/ReferenceError failures.
+Run the following from the repository root after installing the workspace
+dependencies. Omit `--write` to check the fixture without changing it.
 
 ```sh
-PM_ORACLE_MODULE_ROOT=/absolute/disposable-npm-prefix \
-  node apps/native/crates/mcp/scripts/error-pairs.mjs --write
+node apps/native/crates/mcp/scripts/error-pairs.mjs --write
 ```
 
 External session admission now precedes ordinary body/schema validation. The
@@ -933,12 +936,12 @@ Commands below run from the repository root after sourcing the activation script
 | `cargo fmt --manifest-path apps/native/crates/mcp/backends/Cargo.toml -- --check` | Clean. |
 | `node apps/native/crates/mcp/scripts/main-oracle.mjs` | 68 current tool names/descriptions/schemas identical. |
 | `node apps/native/crates/mcp/scripts/tag-oracle.mjs` | 67 historical tool names/descriptions/schemas identical. |
-| `PM_ORACLE_MODULE_ROOT=work/oracle node apps/native/crates/mcp/scripts/main-error-pairs.mjs` | 213 current source gate/parser refusals unchanged. |
-| `PM_ORACLE_MODULE_ROOT=work/oracle node apps/native/crates/mcp/scripts/error-pairs.mjs` | 209 historical source gate/parser refusals unchanged. |
+| `node apps/native/crates/mcp/scripts/main-error-pairs.mjs` | 213 current source gate/parser refusals unchanged. |
+| `node apps/native/crates/mcp/scripts/error-pairs.mjs` | 209 historical source gate/parser refusals unchanged. |
 
-The last two optional fixture-regeneration checks require a disposable npm
-prefix with the source's Zod 4.6.5; committed fixtures suffice for normal Rust
-regressions. Node 24's TypeScript stripping runs source oracles in tests only.
+The last two optional fixture checks use the root workspace dependencies.
+Normal Rust regressions run the pinned source probes with Node’s built-in
+TypeScript stripping and use the committed parser fixtures.
 No test invokes a real external-client registration or live provider.
 
 Earlier validation exposed an untouched kernel event-order race in the default

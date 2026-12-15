@@ -444,12 +444,30 @@ fn valid_range(record: Option<&Value>, index_offset: u64) -> Option<(u64, u64, S
     Some((offset as u64, length as u64, sha256))
 }
 
-fn read_pmv4<R: RandomAccess + ?Sized>(
+struct Pmv4Index {
+    index: Value,
+    document: (u64, u64, String),
+    active: usize,
+    media: Vec<MediaRecord>,
+}
+
+/// The ranges eligible for reuse by an incremental save, including archives.
+/// Non-PMV4 files have no reusable ranges. This validates the commit, index
+/// checksum, identities and ranges without reading the document or media.
+pub fn read_pmv4_media_index<R: RandomAccess + ?Sized>(
+    source: &R,
+) -> Result<Option<Vec<MediaRecord>>, ContainerError> {
+    let size = source.size()?;
+    if size < 5 || read_vec(source, 0, 5)? != PMV4_MAGIC {
+        return Ok(None);
+    }
+    Ok(Some(read_pmv4_index(source, size)?.media))
+}
+
+fn read_pmv4_index<R: RandomAccess + ?Sized>(
     source: &R,
     size: u64,
-    options: ReadOptions,
-    extract_history: bool,
-) -> Result<(Container, Option<json::RawHistory>), ContainerError> {
+) -> Result<Pmv4Index, ContainerError> {
     // readProjectFooter
     if size < PMV4_FOOTER_BYTES {
         return Err(BAD_COMMIT);
@@ -494,8 +512,9 @@ fn read_pmv4<R: RandomAccess + ?Sized>(
     if items.len() + archived.len() > MAX_MEDIA_RECORDS {
         return Err(BAD_INDEX);
     }
-    let mut seen = std::collections::BTreeSet::new();
-    let mut media = Vec::with_capacity(items.len());
+    let total = items.len() + archived.len();
+    let mut seen = std::collections::HashSet::with_capacity(total);
+    let mut media = Vec::with_capacity(total);
     for item in items.iter().chain(archived) {
         let (offset, length, sha256) =
             valid_range(Some(item), index_offset).ok_or(BAD_PMV4_MEDIA)?;
@@ -511,14 +530,13 @@ fn read_pmv4<R: RandomAccess + ?Sized>(
         let revision_len = revision.utf16_len();
         if id_len == 0
             || id_len > 1000
-            || seen.contains(id)
+            || !seen.insert(id)
             || revision_len == 0
             || revision_len > 200
             || media_type.utf16_len() > 1000
         {
             return Err(BAD_PMV4_MEDIA);
         }
-        seen.insert(id.clone());
         media.push(MediaRecord {
             id: id.clone(),
             media_type: media_type.clone(),
@@ -537,6 +555,26 @@ fn read_pmv4<R: RandomAccess + ?Sized>(
         return Err(OVERLAP);
     }
 
+    Ok(Pmv4Index {
+        active: items.len(),
+        index,
+        document,
+        media,
+    })
+}
+
+fn read_pmv4<R: RandomAccess + ?Sized>(
+    source: &R,
+    size: u64,
+    options: ReadOptions,
+    extract_history: bool,
+) -> Result<(Container, Option<json::RawHistory>), ContainerError> {
+    let Pmv4Index {
+        index,
+        document,
+        active,
+        mut media,
+    } = read_pmv4_index(source, size)?;
     let bytes = read_vec(source, document.0, document.1)?;
     if crate::hash::sha256_hex(&bytes) != document.2 {
         return Err(BAD_CONTENT_CHECKSUM);
@@ -547,7 +585,7 @@ fn read_pmv4<R: RandomAccess + ?Sized>(
     } else {
         (json::parse_project_file(&bytes)?, None)
     };
-    let archived_media = media.split_off(items.len());
+    let archived_media = media.split_off(active);
     let container = Container {
         format: ContainerFormat::Pmv4,
         document,

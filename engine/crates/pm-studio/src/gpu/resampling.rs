@@ -77,11 +77,6 @@ impl Resampling {
         })
     }
 }
-pub(super) fn source(base: &str) -> String {
-    let base = base.replacen("fn sample_lights(", "fn sample_lights_uniform(", 1);
-    let base=base.replace("  seed = pcg(idx ^ pcg(P.dims.z * 9781u + 1u));", "  seed = pcg(idx ^ pcg(P.dims.z * 9781u + 1u));\n  reservoir_pixel=idx;reservoir_used=false;reservoirs_out[idx]=Reservoir(vec4u(0u),vec4f(0.),vec4f(0.),vec4f(0.));");
-    format!("{base}\n{}", include_str!("../shaders/resampled.wgsl"))
-}
 impl Renderer {
     pub(super) fn reservoir_group(&mut self) -> wgpu::BindGroup {
         let r = self.resampling.as_mut().unwrap();

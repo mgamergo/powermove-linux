@@ -1,6 +1,5 @@
 //! Matrix 10 must survive probing and decode nonlinearly, rather than
 //! treating BT.2020 constant luminance as the matrix-9 NCL transform.
-mod support;
 
 use pm_protocol::color::{MatrixCoefficients, Precision};
 use pm_protocol::common::Size;

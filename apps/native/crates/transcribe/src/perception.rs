@@ -212,7 +212,9 @@ pub fn quiet_steps(levels: &Levels, room: &Room) -> Vec<bool> {
 /// A word that is spoken (not a sound tag like "[laughs]", not empty).
 pub fn spoken(w: &Word) -> bool {
     let t = w.text.trim();
-    w.end > w.start && !(t.starts_with('[') || t.starts_with('(')) && !token(t).is_empty()
+    w.end > w.start
+        && !(t.starts_with('[') || t.starts_with('('))
+        && t.chars().any(char::is_alphanumeric)
 }
 /// A word as compared: lower case, letters and digits only.
 pub fn token(text: &str) -> String {
@@ -2750,7 +2752,7 @@ fn heard(out: &Side, into: &Side, gain_db: [f64; 2]) -> (Value, Vec<String>) {
         // the cut was flagged as split).
         let at_cut = if r.is_empty() { None } else if ahead { Some(r.start) } else { Some(r.end - 1) };
         let mut run: Option<(usize, usize)> = None;
-        let mut close = |run: &mut Option<(usize, usize)>, breaths: &mut Vec<Value>| {
+        let close = |run: &mut Option<(usize, usize)>, breaths: &mut Vec<Value>| {
             if let Some((a, b)) = run.take() {
                 let secs = (b - a) as f64 * s.levels.step / s.rate;
                 if secs >= 0.1 {

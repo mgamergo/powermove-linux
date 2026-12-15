@@ -280,15 +280,8 @@ impl Inspector {
         time: f64,
     ) -> Result<RowWindow, InspectorError> {
         if !self.property_ids.contains_key(layer) {
-            self.layer_node(layer)?;
-            let records = pm_eval::address::all_props(
-                self.layer_node(layer)?,
-                &pm_eval::address::NoDefinitions,
-            )
-            .map_err(eval_error)?;
-            let ids = records
-                .into_iter()
-                .map(|r| PropertyId::new(layer, r.key.to_string_lossy()))
+            let ids = pm_kernel::queries::property_nodes(self.layer_node(layer)?)?
+                .map(|(key, _)| PropertyId::new(layer, key.to_string_lossy()))
                 .collect();
             self.property_ids.insert(layer.to_owned(), ids);
         }
@@ -415,7 +408,7 @@ impl Inspector {
             self.layer_node(&id.layer)?,
             &JsString::from(id.path.as_str()),
         )
-        .map_err(eval_error)?;
+        .map_err(QueryError::from)?;
         Ok(got.node().map(Node::to_value))
     }
     /// Evaluate at this playhead time and return the evaluator's own diagnostic.
@@ -448,7 +441,7 @@ impl Inspector {
             self.layer_node(&id.layer)?,
             &JsString::from(id.path.as_str()),
         )
-        .map_err(eval_error)?;
+        .map_err(QueryError::from)?;
         if let Some(prop) = channel.node() {
             // An animator, paint, stroke or Follow parameter may be stored
             // as a scalar until its first key. evP expects a channel object.
@@ -621,13 +614,6 @@ impl ReadoutClock {
             false
         }
     }
-}
-
-fn eval_error(error: pm_eval::js_sem::JsThrow) -> InspectorError {
-    InspectorError::Query(QueryError::Thrown {
-        kind: error.kind.to_string(),
-        message: error.message,
-    })
 }
 
 // Object.is semantics of the shipped mixed-value check. Structured values from

@@ -1,6 +1,6 @@
 // Pure tagged bodies + synthetic PM services. This does not claim a live
 // Electron editor trace. Native outputs are never used as expected outputs.
-import { tag, evaluate } from './main-oracle.mjs';
+import { tag, evaluate } from './oracle.mjs';
 import fs from 'node:fs';
 const input=JSON.parse(fs.readFileSync(0,'utf8'));
 const PM={proj:input.project,sel:input.selection??{layers:[],keys:[],chan:null},time:input.time??0,CH:{},round:(n,p)=>Math.round(n*10**p)/10**p};

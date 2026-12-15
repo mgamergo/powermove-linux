@@ -26,33 +26,11 @@ use serde_json::json;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-#[repr(C)]
-struct Timeval {
-    sec: i64,
-    usec: i32,
-}
-
-#[repr(C)]
-struct Rusage {
-    utime: Timeval,
-    stime: Timeval,
-    rest: [i64; 14],
-}
-
-unsafe extern "C" {
-    fn getrusage(who: i32, usage: *mut Rusage) -> i32;
-}
-
 fn cpu_seconds() -> f64 {
-    let mut r = Rusage {
-        utime: Timeval { sec: 0, usec: 0 },
-        stime: Timeval { sec: 0, usec: 0 },
-        rest: [0; 14],
-    };
-    // SAFETY: RUSAGE_SELF (0) fills the struct, laid out as Darwin's.
-    unsafe { getrusage(0, &mut r) };
-    let t = |v: &Timeval| v.sec as f64 + f64::from(v.usec) * 1e-6;
-    t(&r.utime) + t(&r.stime)
+    pm_memory::ProcessUsage::read()
+        .expect("read process counters")
+        .cpu
+        .as_secs_f64()
 }
 
 struct Bench {
@@ -91,9 +69,11 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let clip = PathBuf::from(args.next().expect("CLIP"));
     let layers: usize = args.next().map_or(1, |n| n.parse().expect("LAYERS"));
+    assert!(layers > 0, "LAYERS must be positive");
     let src = pm_media::decode::service::MediaSource::open(&clip).unwrap();
     let fps = src.rate().to_f64();
     let duration = src.pts.len() as f64 / fps;
+    let frames = src.pts.len().min((5. * fps).floor() as usize);
     drop(src);
     let dur = duration.max(1.0);
     let mut project = doc::project(
@@ -127,55 +107,35 @@ fn main() {
         );
     }
     let document = doc::load(&project);
-    let bench_of = |paths: &[&std::path::Path]| {
+    // Use distinct paths to keep preparation and warming out of the timed decode.
+    let aliases = tempfile::tempdir().unwrap();
+    let source = clip.canonicalize().unwrap();
+    let bench_of = |name: &str| {
         let mut assets = MapResolver::default();
-        for (i, path) in paths.iter().enumerate() {
-            assets.paths.insert(format!("clip{i}"), path.to_path_buf());
+        for i in 0..layers {
+            let path = if name == "layer" && i == 0 {
+                clip.clone()
+            } else {
+                let link = aliases.path().join(format!("{name}{i}.{ext}"));
+                std::os::unix::fs::symlink(&source, &link).unwrap();
+                link
+            };
+            assets.paths.insert(format!("clip{i}"), path);
         }
         Bench {
             document: document.clone(),
             assets,
         }
     };
-    // A link is another path to the clip: its own source and decoder. Each
-    // layer reads its own path (as layers of different clips do), the warm
-    // and prepared renders their own, so the timed first frame stays cold.
-    struct Alias(PathBuf);
-    impl Drop for Alias {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-    let alias = |name: &str| {
-        let alias = Alias(std::env::temp_dir().join(format!(
-            "pm-video-bench-{}-{name}.{ext}",
-            std::process::id()
-        )));
-        std::os::unix::fs::symlink(std::fs::canonicalize(&clip).unwrap(), &alias.0).unwrap();
-        alias
-    };
-    let links = |name: &str| {
-        (0..layers)
-            .map(|i| alias(&format!("{name}{i}")))
-            .collect::<Vec<_>>()
-    };
-    let (layer_links, warm, prepared) = (links("layer"), links("warm"), links("prepared"));
-    fn paths(links: &[Alias]) -> Vec<&std::path::Path> {
-        links.iter().map(|a| a.0.as_path()).collect()
-    }
-    let mut timed = paths(&layer_links);
-    timed[0] = &clip;
-    let bench = bench_of(&timed);
-    let span = duration.min(5.0);
-    let frames = (span * fps).floor() as usize;
+    let bench = bench_of("layer");
 
     // One renderer, as the app keeps: device, pipelines and the conversion
     // are warmed on the alias.
     let mut renderer = Renderer::headless().unwrap();
-    bench_of(&paths(&warm)).render(&mut renderer, 0.0, false, Sampling::Final);
+    bench_of("warm").render(&mut renderer, 0.0, false, Sampling::Final);
     // The app prepares a project's videos when it opens (background probe,
     // index, decoder and selected frame); the first frame then draws.
-    let prepared = bench_of(&paths(&prepared));
+    let prepared = bench_of("prepared");
     let request = RenderRequest {
         output_kind: OutputKind::Final,
         ..RenderRequest::at_scale(Size::new(1920, 1080), 1.0, Precision::Float16)
@@ -215,8 +175,8 @@ fn main() {
     bench.render(&mut renderer, 0.0, false, Sampling::Playback);
     let (cpu, start) = (cpu_seconds(), Instant::now());
     let mut dropped = 0;
-    for i in 1..=frames {
-        let due = Duration::from_secs_f64(i as f64 / fps);
+    for i in 0..frames {
+        let due = Duration::from_secs_f64((i + 1) as f64 / fps);
         if start.elapsed() > due {
             // A player skips a frame whose time has passed.
             dropped += 1;
@@ -225,6 +185,8 @@ fn main() {
         bench.render(&mut renderer, i as f64 / fps, false, Sampling::Playback);
         if let Some(rest) = due.checked_sub(start.elapsed()) {
             std::thread::sleep(rest);
+        } else {
+            dropped += 1;
         }
     }
     let playback_cpu = cpu_seconds() - cpu;

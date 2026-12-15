@@ -4,6 +4,7 @@
  * extensions receive the same environment plus all 6 capability layers
  * (`powermove/builtin`).
  */
+import type { ComponentChildren } from "preact";
 import type { HostClient } from "./host-api";
 import type { Json, Transport } from "./protocol";
 import type { SurfaceRoot } from "./renderer";
@@ -48,7 +49,8 @@ export interface ApiInfo {
   has(capability: string): boolean;
 }
 
-export interface BuiltinEnv {
+export interface BuiltinEnv
+  extends Partial<Omit<ActivateContext, "host" | "id">> {
   /** The panel id this mount draws (the built-in's id for a fork). */
   panel: string;
   /** Synchronous host operations of this panel's realm. */
@@ -66,93 +68,65 @@ export interface BuiltinEnv {
   fields(names: string[]): any;
   activatePanel(id: string): void;
   report(error: unknown): void;
-  /** Extensions: runtime API version and feature detection. */
-  api?: ApiInfo;
-  /** Extensions: state handed across a reload (see `Hot`). */
-  hot?: Hot;
-  /** Extensions: commands in the palette and keymap (see `Commands`). */
-  commands?: Commands;
-  /** Extensions: themes for the whole window (see `Themes`). */
-  themes?: Themes;
-  /** Register GLSL effects in the native catalog. */
-  effects?: import("./effect-definition").Effects;
-  /** Layer 4: register GLSL transitions in the native catalog. */
-  transitions?: Transitions;
-  /** Layer 4: register custom procedural / shader layer types. */
-  layers?: Layers;
-  /** Extensions: context-menu items (see `Menus`). */
-  menus?: Menus;
-  /** Extensions: drawing over the viewer (see `Overlays`). */
-  overlays?: Overlays;
-  /** Extensions: the timeline's columns, metrics, and clip painters. */
-  timeline?: Timeline;
-  /** Layer 1: contribute items to the native window toolbar. */
-  toolbar?: Toolbar;
-  statusBar?: StatusBar;
-  ui?: Ui;
-  /** Layer 1: contribute action buttons/pills to any panel header. */
-  panelHeader?: PanelHeader;
-  /** Layer 1: contribute items to the macOS menu bar. */
-  menuBar?: MenuBar;
-  /** Layer 2: register interactive viewer tools & custom gizmos. */
-  tools?: Tools;
-  /** Layer 3: contribute live UI slots inside built-in panels without forking. */
-  slots?: Slots;
-  /** Layer 5: subscribe to editor lifecycle events. */
-  events?: Events;
-  /** Layer 5: inspect and control panels, tools, commands, and notifications. */
-  workspace?: Workspace;
-  /** Layer 5: native macOS open/save/confirm/alert dialogs. */
-  dialogs?: Dialogs;
-  /** Layer 6: native filesystem access (including hidden files). */
-  fs?: Fs;
-  /** Layer 6: persistent per-extension JSON key-value storage across restarts. */
-  storage?: Storage;
-  /** Layer 6: native HTTP/HTTPS fetch without browser CORS limits. */
-  net?: Net;
-  /** Layer 6: native system clipboard text access. */
-  clipboard?: Clipboard;
-  /** Layer 6: native project media import helpers. */
-  media?: Media;
-  /** Layer 6: Finder reveal, open files/URLs, and command execution. */
-  shell?: Shell;
-  /** The viewer: skim it to a time, as a timeline's skimmer does. */
-  viewer?: Viewer;
-  /** Messages between extensions (a browser telling a timeline what to edit). */
-  messages?: Messages;
 }
 
 /** Context passed to `export function activate(ctx: ActivateContext)`. */
 export interface ActivateContext {
   host: HostClient;
   id: string;
+  /** Extensions: runtime API version and feature detection. */
   api: ApiInfo;
+  /** Extensions: state handed across a reload (see `Hot`). */
   hot: Hot;
+  /** Extensions: commands in the palette and keymap (see `Commands`). */
   commands: Commands;
+  /** Extensions: themes for the whole window (see `Themes`). */
   themes: Themes;
+  /** Register GLSL effects in the native catalog. */
   effects: import("./effect-definition").Effects;
+  /** Layer 4: register GLSL transitions in the native catalog. */
   transitions: Transitions;
+  /** Layer 4: register custom procedural / shader layer types. */
   layers: Layers;
+  /** Extensions: context-menu items (see `Menus`). */
   menus: Menus;
+  /** Extensions: drawing over the viewer (see `Overlays`). */
   overlays: Overlays;
+  /** Extensions: the timeline's columns, metrics, and clip painters. */
   timeline: Timeline;
+  /** Layer 1: contribute items to the native window toolbar. */
   toolbar: Toolbar;
   statusBar: StatusBar;
   ui: Ui;
+  /** Layer 1: contribute action buttons/pills to any panel header. */
   panelHeader: PanelHeader;
+  /** Layer 1: contribute items to the macOS menu bar. */
   menuBar: MenuBar;
+  /** Layer 2: register interactive viewer tools & custom gizmos. */
   tools: Tools;
+  /** Layer 3: contribute live UI slots inside built-in panels without forking. */
   slots: Slots;
+  /** Layer 5: subscribe to editor lifecycle events. */
   events: Events;
+  /** Layer 5: inspect and control panels, tools, commands, and notifications. */
   workspace: Workspace;
+  /** Layer 5: native macOS open/save/confirm/alert dialogs. */
   dialogs: Dialogs;
+  /** Layer 6: native filesystem access (including hidden files). */
   fs: Fs;
+  /** Layer 6: persistent per-extension JSON key-value storage across restarts. */
   storage: Storage;
+  /** Layer 6: native HTTP/HTTPS fetch without browser CORS limits. */
   net: Net;
+  /** Layer 6: native system clipboard text access. */
   clipboard: Clipboard;
+  /** Layer 6: native project media import helpers. */
   media: Media;
+  /** Layer 6: Finder reveal, open files/URLs, and command execution. */
   shell: Shell;
+  /** The viewer: skim it to a time, as a timeline's skimmer does. */
   viewer: Viewer;
+  /** Messages between extensions (a browser telling a timeline what to edit). */
   messages: Messages;
 }
 
@@ -409,7 +383,7 @@ export interface ToolDefinition {
   cursor?: string;
   showInToolbar?: boolean;
   /** Optional overlay component rendered above the viewer while this tool is active. */
-  overlay?: (props: { frame: Json; active: boolean }) => unknown;
+  overlay?: (props: { frame: Json; active: boolean }) => ComponentChildren;
   onActivate?: () => unknown;
   onDeactivate?: () => unknown;
   onPointerDown?: (event: ToolPointerEvent) => unknown;
@@ -746,17 +720,19 @@ export type SlotName =
 
 export type SlotId = SlotName;
 
+export type SlotComponent = () => ComponentChildren;
+
 export interface Slots {
   /** Render a live native UI component into a built-in panel slot without forking. */
-  contribute(slot: SlotId, component: () => unknown): () => void;
-  inspector(component: () => unknown, position?: "top" | "bottom"): () => void;
+  contribute(slot: SlotId, component: SlotComponent): () => void;
+  inspector(component: SlotComponent, position?: "top" | "bottom"): () => void;
   /** Contribute a non-destructive inline section inside Properties (`inspector.section:<sectionId>`). */
-  inspectorSection(sectionId: string, component: () => unknown): () => void;
-  timelineToolbar(component: () => unknown): () => void;
-  timelineFooter(component: () => unknown): () => void;
-  viewerHud(component: () => unknown): () => void;
-  agentToolbar(component: () => unknown): () => void;
-  assetsToolbar(component: () => unknown): () => void;
+  inspectorSection(sectionId: string, component: SlotComponent): () => void;
+  timelineToolbar(component: SlotComponent): () => void;
+  timelineFooter(component: SlotComponent): () => void;
+  viewerHud(component: SlotComponent): () => void;
+  agentToolbar(component: SlotComponent): () => void;
+  assetsToolbar(component: SlotComponent): () => void;
 }
 
 // ---- Layer 4: Custom Transitions & Layer Types -------------------------------
@@ -1002,7 +978,7 @@ export interface Timeline {
 
 export interface Overlays {
   viewer(
-    component: (props: { frame: Json }) => unknown,
+    component: (props: { frame: Json }) => ComponentChildren,
     options?: { interactive?: boolean },
   ): () => void;
 }

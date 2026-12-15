@@ -827,6 +827,33 @@ fn an_inserted_block_keeps_names_group_local_poses_and_locks_in_one_step() {
 }
 
 #[test]
+fn stack_steps_and_full_moves_keep_relative_order_and_locked_barriers() {
+    for (to, first) in [
+        (Restack::Forward, ["box", "top", "sound", "clip"]),
+        (Restack::Front, ["box", "sound", "top", "clip"]),
+        (Restack::Backward, ["top", "clip", "box", "sound"]),
+        (Restack::Back, ["top", "clip", "box", "sound"]),
+    ] {
+        let mut s = store();
+        let before = s.snapshot().document.canonical_hash();
+        run(
+            &mut s,
+            LayerCommand::Restack {
+                layer_ids: ["sound", "box", "locked", "bottom"]
+                    .map(String::from)
+                    .into(),
+                to,
+            },
+        );
+        let order = ids(&s);
+        assert_eq!(&order[..4], first);
+        assert_eq!(&order[4..], ["locked", "bottom"]);
+        s.undo().unwrap();
+        assert_eq!(s.snapshot().document.canonical_hash(), before);
+    }
+}
+
+#[test]
 fn reorder_and_restack() {
     let mut s = store();
     run(
@@ -1570,6 +1597,46 @@ fn delete_groups_overlaps_different_parents_and_precomp_restore_in_one_undo() {
         s.undo().unwrap();
         assert_eq!(s.root().unwrap().to_value(), before);
     }
+}
+
+#[test]
+fn delete_records_stack_order_and_restores_noncontiguous_and_adjacent_siblings() {
+    let mut s = delete_groups_store();
+    let before = s.root().unwrap().to_value();
+    run(
+        &mut s,
+        LayerCommand::Delete {
+            layer_ids: ["pre", "sibling", "locked", "nested", "sibling", "child"]
+                .map(str::to_owned)
+                .to_vec(),
+        },
+    );
+    assert_eq!(ids(&s), ["g", "other", "locked"]);
+    assert_eq!(s.history().len(), 1);
+    let step = s.history().peek_undo().unwrap();
+    let removed = step
+        .forward
+        .iter()
+        .map(|op| match op {
+            pm_model::Op::Delete { id, .. } => id.to_string_lossy(),
+            other => panic!("unexpected operation {other:?}"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(removed, ["nested", "child", "sibling", "pre"]);
+    let restored = step
+        .inverse
+        .iter()
+        .map(|op| match op {
+            pm_model::Op::Insert { index, .. } => index,
+            other => panic!("unexpected operation {other:?}"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(restored, [3, 2, 1, 1]);
+    let after = s.root().unwrap().to_value();
+    s.undo().unwrap();
+    assert_eq!(s.root().unwrap().to_value(), before);
+    s.redo().unwrap();
+    assert_eq!(s.root().unwrap().to_value(), after);
 }
 
 #[test]

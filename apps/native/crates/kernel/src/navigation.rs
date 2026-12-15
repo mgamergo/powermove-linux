@@ -25,7 +25,7 @@ impl Flowchart {
                 id: id.into(),
                 name: node
                     .get("name")
-                    .and_then(model::str_of)
+                    .and_then(Node::as_str)
                     .unwrap_or("Composition")
                     .into(),
             })
@@ -56,7 +56,7 @@ impl Flowchart {
     }
 }
 fn target(layer: &Node) -> Option<&str> {
-    (layer.get("type").and_then(model::str_of) == Some("precomp"))
-        .then(|| layer.get("d")?.get("comp").and_then(model::str_of))
+    (layer.get("type").and_then(Node::as_str) == Some("precomp"))
+        .then(|| layer.get("d")?.get("comp").and_then(Node::as_str))
         .flatten()
 }

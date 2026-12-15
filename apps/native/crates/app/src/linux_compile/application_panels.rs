@@ -194,7 +194,8 @@ impl Controller {
             .snapshot
             .root()
             .and_then(|root| root.get("name"))
-            .and_then(|name| name.to_value().as_str().map(str::to_owned))
+            .and_then(pm_model::Node::as_str)
+            .map(str::to_owned)
             .unwrap_or_else(|| "Untitled".into());
         json!({
             "path": path,
@@ -217,7 +218,7 @@ impl Controller {
         // the project runtime, this controller drains from its own foreground
         // timer and initial mount tickets are polled on a background executor.
         let carry = self.builtins.agent_carry.take();
-        let mut runtime = match Builtins::application(self.kernel.clone(), || {}, carry) {
+        let runtime = match Builtins::application(self.kernel.clone(), || {}, carry) {
             Ok(runtime) => runtime,
             Err(error) => {
                 self.message = format!("Could not start panels: {error}");

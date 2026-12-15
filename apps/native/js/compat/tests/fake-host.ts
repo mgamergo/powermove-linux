@@ -1,9 +1,8 @@
 /** Linux kernel-channel double. Not shipped or claimed to implement pm-kernel. */
-import { copy, diff, equal, patch } from "../src/mirror";
+import { copy, equal, patch } from "../src/mirror";
 import type {
   Data,
   KernelHost,
-  Patch,
   Publication,
   Reply,
   Request,

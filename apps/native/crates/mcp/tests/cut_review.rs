@@ -661,3 +661,18 @@ fn restoring_between_pieces_with_keyed_gain_heals_and_keeps_the_keys() {
     assert_eq!(&keys[..2], &[(1.9, 0.5), (2.1, 2.)], "{keys:?}");
     assert!(keys.iter().any(|k| k.1 == 1.), "{keys:?}");
 }
+
+#[test]
+fn half_frame_candidates_keep_stack_order_and_ignore_unrelated_media() {
+    let clip = |id: &str, asset: &str, from: f64| json!({"id":id,"type":"video","from":from,"dur":1,"d":{"asset":asset,"trim":3}});
+    let mut holder = clip("holder", "a", 0.);
+    holder["cuts"] = json!([{"id":"cut","edge":"out","source":[1,3]}]);
+    let timeline = json!({"fps":8, "layers":[
+        clip("unrelated", "b", 1.), clip("outside", "a", 0.9374),
+        clip("first", "a", 1.0625), clip("closest", "a", 1.0),
+        clip("last", "a", 0.9375), holder
+    ]});
+    let cuts = pm_mcp::cut_review::list(&timeline);
+    assert_eq!(cuts.len(), 1);
+    assert_eq!(cuts[0]["joins"], json!({"in":"first","out":"holder"}));
+}

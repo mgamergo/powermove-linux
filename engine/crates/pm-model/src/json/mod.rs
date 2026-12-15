@@ -15,6 +15,8 @@
 mod jsnum;
 pub mod object_map;
 mod parse;
+#[cfg(feature = "serde-json")]
+mod serde;
 mod string;
 pub mod write;
 
@@ -29,6 +31,8 @@ pub use parse::{
     parse, parse_bytes, parse_bytes_parallel, parse_bytes_parallel_prebuilt, parse_bytes_with,
     parse_file_text, parse_parallel, parse_project_file, parse_unit_with, parse_with,
 };
+#[cfg(feature = "serde-json")]
+pub use serde::{canonical_from_serde, from_serde, to_serde};
 pub use string::JsString;
 pub use write::{to_canonical_string, write_canonical};
 

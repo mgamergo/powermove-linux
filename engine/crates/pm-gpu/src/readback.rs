@@ -18,18 +18,44 @@ pub enum ReadbackError {
 }
 
 /// IEEE 754 binary16 to f32 (exact).
+#[inline]
 pub fn half_to_f32(h: u16) -> f32 {
     let sign = u32::from(h & 0x8000) << 16;
-    let exp = u32::from((h >> 10) & 0x1f);
-    let frac = u32::from(h & 0x3ff);
-    match exp {
-        0 => {
-            let magnitude = (frac as f32) * f32::from_bits(103 << 23);
-            f32::from_bits(sign | magnitude.to_bits())
+    let magnitude = u32::from(h & 0x7fff);
+    let bits = if magnitude < 0x0400 {
+        // Subnormals are exact multiples of 2^-24.
+        (magnitude as f32 * f32::from_bits(103 << 23)).to_bits()
+    } else {
+        // Shift exponent and mantissa together. The exponent bias changes
+        // by 112 for normal values and by 224 for infinities and NaNs.
+        let bias = if magnitude >= 0x7c00 { 224 } else { 112 };
+        (magnitude << 13) + (bias << 23)
+    };
+    f32::from_bits(sign | bits)
+}
+
+/// Expand tightly packed little-endian binary16 samples, preserving signed
+/// zero and all NaN payloads, including signaling NaNs.
+pub fn decode_half_row(input: &[u8], output: &mut [f32]) {
+    #[inline(always)]
+    fn decode(input: &[u8], output: &mut [f32]) {
+        for (sample, &bytes) in output.iter_mut().zip(input.as_chunks::<2>().0) {
+            *sample = half_to_f32(u16::from_le_bytes(bytes));
         }
-        31 => f32::from_bits(sign | 0x7f80_0000 | (frac << 13)),
-        e => f32::from_bits(sign | ((e + 112) << 23) | (frac << 13)),
     }
+
+    assert_eq!(input.len(), output.len() * 2);
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        #[target_feature(enable = "avx2")]
+        fn vectorized(input: &[u8], output: &mut [f32]) {
+            decode(input, output);
+        }
+        // SAFETY: the feature is checked before entering the vectorized loop.
+        unsafe { vectorized(input, output) };
+        return;
+    }
+    decode(input, output);
 }
 
 /// f32 to binary16, rounding to nearest even (for uploads and tests).
@@ -121,16 +147,23 @@ fn decode_f32(
     mut out: Vec<f32>,
 ) -> Vec<f32> {
     let (channels, bytes_per_channel) = layout(format).expect("checked by the caller");
-    out.clear();
-    out.reserve(row / bytes_per_channel * h);
+    let samples = row / bytes_per_channel;
     debug_assert_eq!(row % (channels * bytes_per_channel), 0);
+    if format == wgpu::TextureFormat::Rgba16Float {
+        out.resize(samples * h, 0.);
+        for y in 0..h {
+            decode_half_row(
+                &data[y * padded..][..row],
+                &mut out[y * samples..][..samples],
+            );
+        }
+        return out;
+    }
+    out.clear();
+    out.reserve(samples * h);
     for y in 0..h {
         let line = &data[y * padded..y * padded + row];
         match (format, bytes_per_channel) {
-            (wgpu::TextureFormat::Rgba16Float, 2) => out.extend(
-                line.chunks_exact(2)
-                    .map(|c| half_to_f32(u16::from_le_bytes([c[0], c[1]]))),
-            ),
             (wgpu::TextureFormat::Rgba16Unorm, 2) => out.extend(
                 line.chunks_exact(2)
                     .map(|c| f32::from(u16::from_le_bytes([c[0], c[1]])) / 65535.0),

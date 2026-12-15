@@ -575,14 +575,10 @@ pub(super) fn float_target(device: &wgpu::Device, w: u32, h: u32) -> wgpu::Textu
         view_formats: &[],
     })
 }
-fn bytes(x: &[f32]) -> &[u8] {
-    // SAFETY: f32 has no padding; the byte view stays within this initialized slice.
-    unsafe { std::slice::from_raw_parts(x.as_ptr().cast::<u8>(), std::mem::size_of_val(x)) }
-}
 pub(super) fn uniform(device: &wgpu::Device, data: &[f32]) -> wgpu::Buffer {
     device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("pm svg float uniform"),
-        contents: bytes(data),
+        contents: crate::pipelines::f32_bytes(data),
         usage: wgpu::BufferUsages::UNIFORM,
     })
 }
@@ -998,7 +994,7 @@ impl SvgPainter {
         }
         let stop_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("pm svg float stops"),
-            contents: bytes(stops.as_flattened()),
+            contents: crate::pipelines::f32_bytes(stops.as_flattened()),
             usage: wgpu::BufferUsages::STORAGE,
         });
         let mut cursor = 0;
@@ -1630,7 +1626,7 @@ impl SvgPainter {
             }
             let stop_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("pm svg tile stops"),
-                contents: bytes(stops.as_flattened()),
+                contents: crate::pipelines::f32_bytes(stops.as_flattened()),
                 usage: wgpu::BufferUsages::STORAGE,
             });
             self.paint_nodes(

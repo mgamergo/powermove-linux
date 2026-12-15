@@ -435,11 +435,6 @@ pub(crate) fn storage(device: &wgpu::Device, label: &str, contents: &[u8]) -> wg
     })
 }
 
-pub(crate) fn f32_bytes(v: &[f32]) -> &[u8] {
-    // SAFETY: f32 has no padding and every byte pattern is a valid u8.
-    unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), size_of_val(v)) }
-}
-
 pub(crate) fn compute(
     device: &wgpu::Device,
     module: &wgpu::ShaderModule,

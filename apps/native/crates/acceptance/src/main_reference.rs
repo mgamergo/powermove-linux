@@ -17,122 +17,92 @@ pub fn snapshot() -> &'static Value {
     static DATA: OnceLock<Value> = OnceLock::new();
     DATA.get_or_init(|| serde_json::from_str(include_str!("../data/catalog-main.json")).unwrap())
 }
-/// Owner-selected Studio contracts extend pinned main. Keep the bare source
-/// snapshot unchanged, and compare every field of each exact overlay as well.
-pub fn expected_catalog() -> Value {
+/// Independently apply the approved additions to the frozen main snapshot.
+/// Shared contract data is pinned so a production fixture edit cannot also
+/// change its expected result without an explicit compatibility review.
+pub fn expected_catalog() -> &'static Value {
+    static EXPECTED: OnceLock<Value> = OnceLock::new();
+    EXPECTED.get_or_init(build_expected_catalog)
+}
+
+fn pinned(bytes: &[u8], digest: &str) -> Value {
+    assert_eq!(pm_model::hash::sha256_hex(bytes), digest);
+    serde_json::from_slice(bytes).unwrap()
+}
+
+fn build_expected_catalog() -> Value {
     let mut catalog = snapshot()["catalog"].clone();
-    let studio: Value =
-        serde_json::from_str(include_str!("../data/fixtures/scene3d-source-catalog.json"))
-            .expect("pinned Studio source contracts");
-    for overlay in studio["tools"].as_array().unwrap() {
-        assert!(
-            ["edit_3d", "get_3d_scene", "export_video"]
-                .contains(&overlay["name"].as_str().unwrap())
-        );
-        let base = catalog["tools"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .find(|tool| tool["name"] == overlay["name"])
-            .expect("existing main tool");
-        *base = overlay.clone();
-    }
-    // The native open_project offers an explicit recovery choice.
-    let projects: Value =
-        serde_json::from_str(include_str!("../data/fixtures/project-native-catalog.json"))
-            .expect("pinned native project contracts");
-    for overlay in projects["tools"].as_array().unwrap() {
-        assert_eq!(overlay["name"], "open_project");
-        let base = catalog["tools"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .find(|tool| tool["name"] == overlay["name"])
-            .expect("existing main tool");
-        *base = overlay.clone();
-    }
-    // The native media importer takes an image sequence (an additive
-    // `sequence {fps}`), as File ▸ Import Image Sequence does.
+    let tools = catalog["tools"].as_array_mut().unwrap();
+    let mut by_name: BTreeMap<_, _> = tools
+        .iter_mut()
+        .map(|t| (t["name"].as_str().unwrap().to_owned(), t))
+        .collect();
+    let studio = pinned(
+        include_bytes!("../../mcp/fixtures/studio3d-native-catalog.json"),
+        "1a20bdaa089610c5d6bcefdfc9e0fdb9d433fa06a01aebf6c603e6a341694f38",
+    );
+    let projects = pinned(
+        include_bytes!("../../mcp/fixtures/project-native-catalog.json"),
+        "ce4a87f320274785e9ce715362f752ca1d449227b47a44f56351ab25c33178c3",
+    );
     let media: Value =
-        serde_json::from_str(include_str!("../data/fixtures/media-native-catalog.json"))
-            .expect("pinned native media contracts");
-    for overlay in media["tools"].as_array().unwrap() {
-        assert!(
-            ["import_media", "import_media_to_timeline", "replace_media"]
-                .contains(&overlay["name"].as_str().unwrap())
-        );
-        let base = catalog["tools"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .find(|tool| tool["name"] == overlay["name"])
-            .expect("existing main tool");
-        *base = overlay.clone();
-    }
-    // Live viewer guidance extends the frozen source by an exact pinned delta.
-    let viewer = include_bytes!("../../mcp/fixtures/viewer-handles-native-catalog.json");
-    assert_eq!(
-        pm_model::hash::sha256_hex(viewer),
-        "8a91a83136fe5583fdc864670e713f0233d1cf9025cc7a50357c0f58b68d6293"
+        serde_json::from_str(include_str!("../data/fixtures/media-native-catalog.json")).unwrap();
+    let viewer = pinned(
+        include_bytes!("../../mcp/fixtures/viewer-handles-native-catalog.json"),
+        "8a91a83136fe5583fdc864670e713f0233d1cf9025cc7a50357c0f58b68d6293",
     );
-    let viewer: Value = serde_json::from_slice(viewer).unwrap();
-    let extensions = include_bytes!("../../mcp/fixtures/extension-session-native-catalog.json");
-    assert_eq!(
-        pm_model::hash::sha256_hex(extensions),
-        "7d2bca96086ef06bc0807fb55e0fddfe79d295e66cd2f6f9772686d4519b1b06"
+    let extensions = pinned(
+        include_bytes!("../../mcp/fixtures/extension-session-native-catalog.json"),
+        "7d2bca96086ef06bc0807fb55e0fddfe79d295e66cd2f6f9772686d4519b1b06",
     );
-    let extensions: Value = serde_json::from_slice(extensions).unwrap();
-    for overlay in viewer["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .chain(extensions["tools"].as_array().unwrap())
-    {
-        let base = catalog["tools"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .find(|tool| tool["name"] == overlay["name"])
-            .expect("existing viewer-guidance tool");
-        *base = overlay.clone();
+    for (group, allowed) in [
+        (studio, &["edit_3d", "get_3d_scene", "export_video"][..]),
+        (
+            projects,
+            &["open_project", "create_project", "manage_project"],
+        ),
+        (
+            media,
+            &["import_media", "import_media_to_timeline", "replace_media"],
+        ),
+        (viewer, &["validate_effect"]),
+        (extensions, &["start_session", "fork_builtin_extension"]),
+    ] {
+        let entries = group["tools"].as_array().unwrap();
+        assert_eq!(entries.len(), allowed.len());
+        for tool in entries {
+            let name = tool["name"].as_str().unwrap();
+            assert!(allowed.contains(&name));
+            **by_name.get_mut(name).expect("existing main tool") = tool.clone();
+        }
     }
-    // Composition tools take an optional `compositionId` (additive: never
-    // required, so a call without it keeps main's meaning).
     let compositions: Value = serde_json::from_str(include_str!(
         "../data/fixtures/composition-native-catalog.json"
     ))
-    .expect("pinned native composition contract");
-    for name in compositions["tools"].as_array().unwrap() {
-        let base = catalog["tools"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .find(|tool| tool["name"] == *name)
-            .expect("existing main tool");
-        let schema = &mut base["inputSchema"];
-        assert!(schema["properties"].get("compositionId").is_none());
-        schema["properties"]["compositionId"] = compositions["property"].clone();
+    .unwrap();
+    for name in compositions["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .chain([
+            "media_waveform",
+            "transcribe_media",
+            "sample_media_frames",
+            "media_contact_sheet",
+        ])
+    {
+        let tool = by_name.get_mut(name).unwrap();
+        let properties = &mut tool["inputSchema"]["properties"];
+        assert!(properties.get("compositionId").is_none());
+        properties["compositionId"] = compositions["property"].clone();
     }
-    // Native transitions retain reciprocal pair and offset intent. Pin the
-    // additive fields here without changing the frozen main snapshot.
-    catalog["commandFields"]["set_transition"]
-        .as_array_mut()
-        .expect("existing transition command fields")
-        .extend([json!("pairedWith"), json!("offset")]);
-    let speed: Value =
-        serde_json::from_str(include_str!("../../mcp/fixtures/mcp-speed-catalog.json"))
-            .expect("pinned native MCP speed contract");
-    // Native vector editing adds its own command fields.
-    if let Some(fields) = speed["commandFields"]["edit_vector"].as_array() {
-        catalog["commandFields"]["edit_vector"] = json!(fields);
-    }
-    for (name, overlay) in speed["overlays"].as_object().unwrap() {
-        let base = catalog["tools"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .find(|tool| tool["name"] == name.as_str())
-            .expect("existing main tool");
+    let options = pinned(
+        include_bytes!("../../mcp/fixtures/native-options.json"),
+        "9946dab265df60dafa0c79cf32aea8f2a2207430a11957752ed61f58efb56ea9",
+    );
+    for (name, overlay) in options["overlays"].as_object().unwrap() {
+        let base = by_name.get_mut(name).expect("existing main tool");
         if let Some(note) = overlay["note"].as_str() {
             base["description"] = json!(format!(
                 "{note}\n\n{}",
@@ -146,20 +116,49 @@ pub fn expected_catalog() -> Value {
         if let Some(properties) = overlay["properties"].as_object() {
             let schema = base["inputSchema"]["properties"].as_object_mut().unwrap();
             for (key, value) in properties {
-                assert!(schema.insert(key.clone(), value.clone()).is_none());
+                if let Some(old) = schema.insert(key.clone(), value.clone()) {
+                    match (name.as_str(), key.as_str()) {
+                        ("render_frames", "width") => assert_eq!(value["maximum"], 8192),
+                        ("export_video", "format")
+                        | ("edit_video", "operation")
+                        | ("computer_use_panel", "action") => {
+                            for choice in old["enum"].as_array().unwrap() {
+                                assert!(
+                                    value["enum"].as_array().unwrap().contains(choice),
+                                    "{name}.{key} lost {choice}"
+                                );
+                            }
+                        }
+                        _ => panic!("unexpected schema replacement: {name}.{key}"),
+                    }
+                }
             }
         }
     }
-    // Native Studio renders up to 8K from render_frames; main capped it at 1280.
-    if let Some(render) = catalog["tools"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|tool| tool["name"] == "render_frames")
-    {
-        render["inputSchema"]["properties"]["width"]["maximum"] = json!(8192);
+    by_name.get_mut("generate_captions").unwrap()["inputSchema"]["properties"]["style"]["enum"] =
+        json!([
+            "classic",
+            "boxed",
+            "whisper",
+            "spotlight",
+            "pop",
+            "cinematic",
+            "documentary",
+            "paper"
+        ]);
+
+    for (name, more) in options["commandFields"].as_object().unwrap() {
+        let fields = &mut catalog["commandFields"][name];
+        if fields.is_null() {
+            *fields = more.clone();
+        } else {
+            assert!(matches!(name.as_str(), "set_layer" | "set_transition"));
+            fields
+                .as_array_mut()
+                .unwrap()
+                .extend(more.as_array().unwrap().iter().cloned());
+        }
     }
-    // Native panel authoring and portable project export extend the app allowlist.
     catalog["app"].as_array_mut().unwrap().extend([
         json!("panel_begin"),
         json!("panel_build"),
@@ -167,6 +166,7 @@ pub fn expected_catalog() -> Value {
     ]);
     catalog
 }
+
 pub fn declarations() -> &'static Value {
     static DATA: OnceLock<Value> = OnceLock::new();
     DATA.get_or_init(|| serde_json::from_str(include_str!("../data/main-e2e-frozen.json")).unwrap())
@@ -280,16 +280,8 @@ fn binding(value: &Value) -> Binding {
 }
 fn key_check(value: &Value, context: &str) -> Result<(), String> {
     let mut b = binding(value);
-    // Native vector editing takes Shift+G for ghosts and moves the pen to P;
-    // the frozen W1 table stays the main baseline.
-    if let Some(command) = match (b.chord.as_str(), b.command.as_str()) {
-        ("shift+g", "toolPen") => Some("vector.ghosts"),
-        ("p", "timeline.revealProperty:p") => Some("toolPen"),
-        _ => None,
-    } {
-        b.command = command.into();
-    }
-    let candidates = crate::keyboard::production::shipped();
+    b.command = crate::keyboard::native_command(&b).to_owned();
+    let candidates = crate::keyboard::production::shipped_bindings();
     let native = candidates
         .iter()
         .find(|c| c.chord == b.chord && c.command == b.command)
@@ -322,7 +314,7 @@ pub fn run_with_desktop(
         return Err("The desktop keyboard driver currently runs on Linux".into());
     }
     let native_cases = match desktop {
-        Some(executable) => crate::desktop::run(executable, &snapshot(), &declarations(), filter)?,
+        Some(executable) => crate::desktop::run(executable, snapshot(), declarations(), filter)?,
         None => Default::default(),
     };
     catalog.validate()?;
@@ -340,7 +332,7 @@ pub fn run_with_desktop(
             }
         }};
     }
-    let expected = &expected_catalog();
+    let expected = expected_catalog();
     for tool in expected["tools"].as_array().unwrap() {
         let name = tool["name"].as_str().unwrap();
         check!(

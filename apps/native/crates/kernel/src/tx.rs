@@ -58,6 +58,7 @@ use pm_model::patch::{Patch, PathPart};
 use pm_model::{Document, JsString, Node, NodeKind, Op, Value};
 
 use crate::commands::Origin;
+pub use crate::document::Direction;
 use crate::document::{Applied, ChangeCause, DocumentStore, Snapshot, Step, WriteBody};
 use crate::error::TransactionError;
 use crate::history::ExternalRef;
@@ -469,12 +470,6 @@ pub struct Continuation {
     pub ticket: u64,
     pub handle: u64,
     pub direction: Direction,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Direction {
-    Undo,
-    Redo,
 }
 
 /// A call's answer, in the form the API returns today.
@@ -2193,50 +2188,23 @@ impl Project {
 
     fn step(&mut self, caller: Caller, txid: Option<TxId>, direction: Direction) -> Handled {
         for _ in 1..self.turn_run(caller.writer, direction) {
-            let earlier = match direction {
-                Direction::Undo => self.store.kernel_undo(),
-                Direction::Redo => self.store.kernel_redo(),
-            };
-            if let (
-                Ok(Step::Document {
-                    ops,
-                    reverse,
-                    label,
-                }),
-                true,
-            ) = (earlier, self.entry.is_some())
+            if let Ok(Step::Document {
+                applied: Some(applied),
+                label,
+            }) = self.store.kernel_step(direction, self.entry.is_some())
             {
-                let applied = Applied {
-                    scopes: ops.iter().map(|o| o.path().to_vec()).collect(),
-                    forward: ops.to_vec(),
-                    inverse: reverse.to_vec(),
-                };
                 self.fold(caller.writer, caller.origin, &label, applied, true);
             }
         }
-        let result = match direction {
-            Direction::Undo => self.store.kernel_undo(),
-            Direction::Redo => self.store.kernel_redo(),
-        };
-        match result {
+        match self.store.kernel_step(direction, self.entry.is_some()) {
             Err(TransactionError::NothingToUndo | TransactionError::NothingToRedo) => {
                 Handled::reply(self.ack(txid, None, None, Reply::Bool(false)))
             }
             Err(e) => Handled::reply(self.ack(txid, None, None, Reply::Throw(e.into()))),
             Ok(Step::Selection) => Handled::reply(self.ack(txid, None, None, Reply::Bool(true))),
-            Ok(Step::Document {
-                ops,
-                reverse,
-                label,
-            }) => {
+            Ok(Step::Document { applied, label }) => {
                 let folded = self.entry.as_ref().map(|e| e.id);
-                if folded.is_some() {
-                    // Today's pending snapshot diff includes the undo.
-                    let applied = Applied {
-                        scopes: ops.iter().map(|o| o.path().to_vec()).collect(),
-                        forward: ops.to_vec(),
-                        inverse: reverse.to_vec(),
-                    };
+                if let Some(applied) = applied {
                     self.fold(caller.writer, caller.origin, &label, applied, true);
                 }
                 Handled::reply(self.ack(txid, folded, None, Reply::Bool(true)))
@@ -3185,13 +3153,10 @@ fn rebase_path(
             (from.map(Node::kind), path_index(part))
         {
             let node = items.get(index);
-            if let Some(id) = node
-                .and_then(|n| n.get("id"))
-                .and_then(crate::model::string_of)
-            {
+            if let Some(id) = node.and_then(|n| n.get("id")).and_then(Node::as_js_string) {
                 if items
                     .iter()
-                    .filter(|n| n.get("id").and_then(crate::model::string_of) == Some(id))
+                    .filter(|n| n.get("id").and_then(Node::as_js_string) == Some(id))
                     .count()
                     != 1
                 {
@@ -3203,7 +3168,7 @@ fn rebase_path(
                 let matches: Vec<_> = next
                     .iter()
                     .enumerate()
-                    .filter(|(_, n)| n.get("id").and_then(crate::model::string_of) == Some(id))
+                    .filter(|(_, n)| n.get("id").and_then(Node::as_js_string) == Some(id))
                     .collect();
                 if matches.len() != 1 {
                     return Err("indexed element no longer has a unique identity".into());
@@ -3294,7 +3259,7 @@ fn element<'a>(root: Option<&'a Node>, array: &[PathPart], id: &JsString) -> Opt
     match root?.lookup(array)?.kind() {
         NodeKind::Array(items) => items
             .iter()
-            .find(|i| i.get("id").and_then(crate::model::string_of) == Some(id)),
+            .find(|i| i.get("id").and_then(Node::as_js_string) == Some(id)),
         _ => None,
     }
 }
@@ -3303,7 +3268,7 @@ fn array_ids(root: Option<&Node>, array: &[PathPart]) -> Vec<JsString> {
     match root.and_then(|r| r.lookup(array)).map(Node::kind) {
         Some(NodeKind::Array(items)) => items
             .iter()
-            .filter_map(|i| i.get("id").and_then(crate::model::string_of).cloned())
+            .filter_map(|i| i.get("id").and_then(Node::as_js_string).cloned())
             .collect(),
         _ => Vec::new(),
     }

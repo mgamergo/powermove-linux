@@ -244,18 +244,22 @@ mod tests {
         _temp: tempfile::TempDir,
     }
 
+    fn fixture_document() -> pm_model::Value {
+        pm_model::json::parse(include_str!(
+            "../../kernel/src/project_io/fixtures/main-document.json"
+        ))
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .remove("proj")
+        .unwrap()
+    }
+
     fn write_fixture_project(
         path: &std::path::Path,
         extensions: Option<(pm_model::Value, pm_model::Value)>,
     ) {
-        let document = pm_model::json::parse(include_str!(
-            "../../kernel/src/project_io/fixtures/main-document.json"
-        ))
-        .unwrap()
-        .get("proj")
-        .unwrap()
-        .clone();
-        save_fixture_document(path, document, extensions);
+        save_fixture_document(path, fixture_document(), extensions);
     }
 
     fn save_fixture_document(
@@ -281,30 +285,23 @@ mod tests {
     }
 
     fn write_fixture_project_with_source_path(path: &std::path::Path, source: &std::path::Path) {
-        use pm_kernel::project_io::{SaveOptions, SaveTarget};
-        let source_json = serde_json::to_string(source.to_str().unwrap()).unwrap();
-        let document = pm_model::json::parse(
-            &include_str!("../../kernel/src/project_io/fixtures/main-document.json").replacen(
-                "\"/synthetic/offline.mov\"",
-                &source_json,
-                1,
-            ),
-        )
-        .unwrap()
-        .get("proj")
-        .unwrap()
-        .clone();
-        let mut store = pm_kernel::DocumentStore::new_untitled(document);
-        let plan = store
-            .prepare_save(
-                SaveTarget::SaveAs {
-                    path: path.to_path_buf(),
-                    replace: true,
-                },
-                SaveOptions::default(),
-            )
+        let mut document = fixture_document();
+        let linked = document
+            .as_object_mut()
+            .unwrap()
+            .get_mut("assets")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .get_mut("linked")
+            .unwrap()
+            .as_object_mut()
             .unwrap();
-        store.finish_save(plan.run().unwrap()).unwrap();
+        linked.insert(
+            "sourcePath",
+            pm_model::Value::from(source.to_str().unwrap()),
+        );
+        save_fixture_document(path, document, None);
     }
 
     /// A library Media Store key whose bytes are the external source path.
@@ -336,6 +333,79 @@ mod tests {
                 .advance_clock(std::time::Duration::from_millis(25));
             cx.run_until_parked();
         }
+    }
+
+    // Worker publications use wall time, while GPUI tasks run on the test clock.
+    #[track_caller]
+    fn wait_for_shell<T>(
+        cx: &mut TestAppContext,
+        what: &str,
+        mut read: impl FnMut(&mut TestAppContext) -> Option<T>,
+    ) -> T {
+        let tick = std::time::Duration::from_millis(20);
+        for _ in 0..250 {
+            if let Some(value) = read(cx) {
+                return value;
+            }
+            std::thread::sleep(tick);
+            cx.executor().advance_clock(tick);
+        }
+        panic!("{what}")
+    }
+
+    fn write_custom_panel(
+        fixture: &RealControllerFixture,
+        cx: &mut TestAppContext,
+        panel: serde_json::Value,
+    ) {
+        let before = wait_for_shell(cx, "the shell never seeded the project workspace", |cx| {
+            cx.run_until_parked();
+            cx.update(|cx| {
+                fixture
+                    .entity
+                    .read(cx)
+                    .workspace_store()
+                    .project
+                    .as_ref()
+                    .filter(|project| pm_shell::workspace::usable(project))
+                    .cloned()
+            })
+        });
+        let mut after = before.clone();
+        after["custom"] = serde_json::Value::Array(vec![panel]);
+        cx.update(|cx| {
+            fixture
+                .entity
+                .read(cx)
+                .write_workspace(pm_shell::workspace::Write::Active { before, after });
+        });
+    }
+
+    #[track_caller]
+    fn wait_for_custom_value(
+        fixture: &RealControllerFixture,
+        cx: &mut TestAppContext,
+        pointer: &str,
+        expected: &str,
+    ) {
+        for _ in 0..250 {
+            settle_kernel_events(fixture, cx);
+            if cx.update(|cx| {
+                fixture
+                    .entity
+                    .read(cx)
+                    .workspace_store()
+                    .project
+                    .as_ref()
+                    .and_then(|project| project.pointer(pointer))
+                    .and_then(serde_json::Value::as_str)
+                    == Some(expected)
+            }) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("the workspace did not publish {pointer} = {expected:?}")
     }
 
     fn real_controller_fixture(cx: &mut TestAppContext) -> RealControllerFixture {
@@ -423,22 +493,7 @@ mod tests {
     #[gpui::test]
     fn the_store_page_browses_and_searches_read_only_metadata(cx: &mut TestAppContext) {
         let fixture = real_controller_fixture(cx);
-        let integration = fixture.integration.clone();
-        let accepted = fixture
-            .window
-            .update(cx, |_, window, cx| {
-                integration.command(
-                    &Command {
-                        name: "store".into(),
-                        args: vec![],
-                        token: None,
-                    },
-                    window,
-                    cx,
-                )
-            })
-            .unwrap();
-        assert!(accepted);
+        assert!(send_integration(&fixture, cx, "store", vec![]));
         cx.run_until_parked();
         cx.update(|cx| {
             let controller = fixture.entity.read(cx);
@@ -460,21 +515,7 @@ mod tests {
             assert_eq!(store.read(cx).names(), ["Glow"]);
             assert!(crate::store_window::READ_ONLY.contains("Installing, running and publishing"));
         });
-        let closed = fixture
-            .window
-            .update(cx, |_, window, cx| {
-                integration.command(
-                    &Command {
-                        name: "store".into(),
-                        args: vec![],
-                        token: None,
-                    },
-                    window,
-                    cx,
-                )
-            })
-            .unwrap();
-        assert!(closed);
+        assert!(send_integration(&fixture, cx, "store", vec![]));
         fixture.window.update(cx, |_, _, cx| cx.notify()).unwrap();
         let mut visual = gpui::VisualTestContext::from_window(fixture.window.into(), cx);
         visual.simulate_frame();
@@ -555,12 +596,14 @@ mod tests {
             assert!(controller.library.is_some());
         });
 
-        let mut row = None;
-        for _ in 0..250 {
-            visual.simulate_frame();
-            cx.run_until_parked();
-            row = cx.update(|cx| {
-                fixture.entity.read(cx).library.clone().and_then(|library| {
+        let row = wait_for_shell(
+            cx,
+            "the library worker never published the fixture row",
+            |cx| {
+                visual.simulate_frame();
+                cx.run_until_parked();
+                cx.update(|cx| {
+                    let library = fixture.entity.read(cx).library.as_ref()?;
                     library
                         .read(cx)
                         .library_controller()
@@ -569,15 +612,8 @@ mod tests {
                         .find(|row| row.id == "compile-shell-library-open" && !row.trashed)
                         .cloned()
                 })
-            });
-            if row.is_some() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            cx.executor()
-                .advance_clock(std::time::Duration::from_millis(20));
-        }
-        let row = row.expect("the library worker never published the fixture row");
+            },
+        );
         let library = cx.update(|cx| fixture.entity.read(cx).library.clone().unwrap());
         library.update(cx, |home, cx| {
             home.library_controller_mut()
@@ -587,26 +623,19 @@ mod tests {
         });
         drop(library);
 
-        let mut opened = false;
-        for _ in 0..250 {
+        wait_for_shell(cx, "opening from Home never reached the controller", |cx| {
             visual.simulate_frame();
             cx.run_until_parked();
-            opened = cx.update(|cx| {
+            cx.update(|cx| {
                 fixture
                     .entity
                     .read(cx)
                     .session
                     .as_ref()
                     .is_some_and(|session| session.project == row.id)
-            });
-            if opened {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            cx.executor()
-                .advance_clock(std::time::Duration::from_millis(20));
-        }
-        assert!(opened, "opening from Home never reached the controller");
+                    .then_some(())
+            })
+        });
         cx.update(|cx| {
             let controller = fixture.entity.read(cx);
             assert!(!controller.home_shown());
@@ -625,39 +654,11 @@ mod tests {
     fn a_generated_panel_mounts_and_follows_workspace_publications(cx: &mut TestAppContext) {
         let fixture = open_transport_fixture(cx, "compile-shell-generated-panel");
         let panel_id = "exposure-controls";
-        let write_custom =
-            |fixture: &RealControllerFixture, cx: &mut TestAppContext, label: &str| {
-                let mut usable = false;
-                for _ in 0..250 {
-                    cx.run_until_parked();
-                    usable = cx.update(|cx| {
-                        fixture
-                            .entity
-                            .read(cx)
-                            .workspace_store()
-                            .project
-                            .as_ref()
-                            .is_some_and(pm_shell::workspace::usable)
-                    });
-                    if usable {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                    cx.executor()
-                        .advance_clock(std::time::Duration::from_millis(20));
-                }
-                assert!(usable, "the shell never seeded the project workspace");
-                let before = cx.update(|cx| {
-                    fixture
-                        .entity
-                        .read(cx)
-                        .workspace_store()
-                        .project
-                        .clone()
-                        .expect("fixture project workspace")
-                });
-                let mut after = before.clone();
-                after["custom"] = serde_json::json!([{
+        let write_custom = |cx: &mut TestAppContext, label: &str| {
+            write_custom_panel(
+                &fixture,
+                cx,
+                serde_json::json!({
                     "id": panel_id,
                     "title": "Exposure",
                     "controls": [{
@@ -668,36 +669,12 @@ mod tests {
                         "min": 0,
                         "max": 1
                     }]
-                }]);
-                cx.update(|cx| {
-                    fixture
-                        .entity
-                        .read(cx)
-                        .write_workspace(pm_shell::workspace::Write::Active { before, after });
-                });
-                let mut written = false;
-                for _ in 0..250 {
-                    settle_kernel_events(fixture, cx);
-                    written = cx.update(|cx| {
-                        fixture
-                            .entity
-                            .read(cx)
-                            .workspace_store()
-                            .project
-                            .as_ref()
-                            .and_then(|project| project.pointer("/custom/0/controls/0/label"))
-                            .and_then(serde_json::Value::as_str)
-                            == Some(label)
-                    });
-                    if written {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                assert!(written, "the workspace write never published");
-            };
+                }),
+            );
+            wait_for_custom_value(&fixture, cx, "/custom/0/controls/0/label", label);
+        };
 
-        write_custom(&fixture, cx, "Exposure");
+        write_custom(cx, "Exposure");
         cx.update(|cx| {
             let controller = fixture.entity.read(cx);
             let project = controller.workspace_store().project.clone().unwrap();
@@ -737,7 +714,7 @@ mod tests {
             );
         });
 
-        write_custom(&fixture, cx, "Exposure amount");
+        write_custom(cx, "Exposure amount");
         cx.update(|cx| {
             let controller = fixture.entity.read(cx);
             let state = controller.panel_builds.get(panel_id).unwrap();
@@ -762,53 +739,21 @@ mod tests {
     fn generated_pick_commands_reach_the_shared_select_picker(cx: &mut TestAppContext) {
         let fixture = open_transport_fixture(cx, "compile-shell-generated-pick");
         let panel_id = "quality-controls";
-        let mut usable = false;
-        for _ in 0..250 {
-            cx.run_until_parked();
-            usable = cx.update(|cx| {
-                fixture
-                    .entity
-                    .read(cx)
-                    .workspace_store()
-                    .project
-                    .as_ref()
-                    .is_some_and(pm_shell::workspace::usable)
-            });
-            if usable {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            cx.executor()
-                .advance_clock(std::time::Duration::from_millis(20));
-        }
-        assert!(usable, "the shell never seeded the project workspace");
-        let before = cx.update(|cx| {
-            fixture
-                .entity
-                .read(cx)
-                .workspace_store()
-                .project
-                .clone()
-                .expect("fixture project workspace")
-        });
-        let mut after = before.clone();
-        after["custom"] = serde_json::json!([{
-            "id": panel_id,
-            "title": "Quality",
-            "controls": [{
-                "type": "select",
-                "label": "Quality",
-                "stateKey": "quality",
-                "def": "draft",
-                "options": ["draft", "final"]
-            }]
-        }]);
-        cx.update(|cx| {
-            fixture
-                .entity
-                .read(cx)
-                .write_workspace(pm_shell::workspace::Write::Active { before, after });
-        });
+        write_custom_panel(
+            &fixture,
+            cx,
+            serde_json::json!({
+                "id": panel_id,
+                "title": "Quality",
+                "controls": [{
+                    "type": "select",
+                    "label": "Quality",
+                    "stateKey": "quality",
+                    "def": "draft",
+                    "options": ["draft", "final"]
+                }]
+            }),
+        );
         settle_kernel_events(&fixture, cx);
 
         assert!(send_integration(
@@ -817,29 +762,7 @@ mod tests {
             "generatedPick:1:0:quality-controls",
             vec![]
         ));
-        let mut picked = false;
-        for _ in 0..250 {
-            settle_kernel_events(&fixture, cx);
-            picked = cx.update(|cx| {
-                fixture
-                    .entity
-                    .read(cx)
-                    .workspace_store()
-                    .project
-                    .as_ref()
-                    .and_then(|project| project.pointer("/custom/0/state/quality"))
-                    .and_then(serde_json::Value::as_str)
-                    == Some("final")
-            });
-            if picked {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        assert!(
-            picked,
-            "the generated select command never wrote its picked option"
-        );
+        wait_for_custom_value(&fixture, cx, "/custom/0/state/quality", "final");
     }
 
     #[gpui::test]
@@ -1014,7 +937,7 @@ mod tests {
             let root = published.snapshot.root().unwrap();
             let comp =
                 pm_kernel::model::comp_node(root, Some(&published.snapshot.render_comp())).unwrap();
-            comp.get("w").and_then(crate::node_number).unwrap()
+            comp.get("w").and_then(pm_model::Node::as_f64).unwrap()
         }
         fn width(controller: &crate::session::Controller) -> f64 {
             published_width(controller.published.as_ref().unwrap())
@@ -1041,22 +964,7 @@ mod tests {
                 "{command} should start disabled"
             );
         }
-        let integration = fixture.integration.clone();
-        let rejected = fixture
-            .window
-            .update(cx, |_, window, cx| {
-                integration.command(
-                    &Command {
-                        name: "undo".into(),
-                        args: vec![],
-                        token: None,
-                    },
-                    window,
-                    cx,
-                )
-            })
-            .unwrap();
-        assert!(!rejected);
+        assert!(!send_integration(&fixture, cx, "undo", vec![]));
 
         let edit = Request::new(
             Caller::native(),
@@ -1085,21 +993,7 @@ mod tests {
         assert!(!unavailable.contains("undo"));
         assert!(unavailable.contains("redo"));
 
-        let accepted = fixture
-            .window
-            .update(cx, |_, window, cx| {
-                integration.command(
-                    &Command {
-                        name: "undo".into(),
-                        args: vec![],
-                        token: None,
-                    },
-                    window,
-                    cx,
-                )
-            })
-            .unwrap();
-        assert!(accepted);
+        assert!(send_integration(&fixture, cx, "undo", vec![]));
         fixture.kernel.sync().wait().unwrap();
         cx.run_until_parked();
 
@@ -1116,21 +1010,7 @@ mod tests {
         assert_eq!(controller_revision, kernel.revision());
         let unavailable = cx.update(|cx| fixture.entity.read(cx).unavailable_commands());
         assert!(!unavailable.contains("redo"));
-        let accepted = fixture
-            .window
-            .update(cx, |_, window, cx| {
-                integration.command(
-                    &Command {
-                        name: "redo".into(),
-                        args: vec![],
-                        token: None,
-                    },
-                    window,
-                    cx,
-                )
-            })
-            .unwrap();
-        assert!(accepted);
+        assert!(send_integration(&fixture, cx, "redo", vec![]));
         fixture.kernel.sync().wait().unwrap();
         cx.run_until_parked();
         let kernel = fixture.kernel.published(&session.project).unwrap();
@@ -1322,7 +1202,7 @@ mod tests {
             .sheet(&window, cx)
         });
         assert!(rx.try_recv().is_err());
-        let owner_id = cx.update(|cx| fixture.entity.entity_id().as_u64());
+        let owner_id = fixture.entity.entity_id().as_u64();
         fixture.entity.update(cx, |controller, cx| {
             let owner = crate::seams::window::WindowRef::new(owner_id);
             assert!(
@@ -1409,7 +1289,7 @@ mod tests {
         }
         assert!(asked, "the recovery question did not reach the controller");
 
-        let owner_id = cx.update(|cx| fixture.entity.entity_id().as_u64());
+        let owner_id = fixture.entity.entity_id().as_u64();
         fixture.entity.update(cx, |controller, cx| {
             let owner = crate::seams::window::WindowRef::new(owner_id);
             assert!(
@@ -1445,7 +1325,7 @@ mod tests {
                     let root = published.snapshot.root()?;
                     pm_kernel::model::comp_node(root, Some(&published.snapshot.render_comp()))
                         .and_then(|comp| comp.get("w"))
-                        .and_then(crate::node_number)
+                        .and_then(pm_model::Node::as_f64)
                 })
         });
         assert_eq!(width, Some(640.));
@@ -1481,7 +1361,7 @@ mod tests {
             let root = published.snapshot.root()?;
             pm_kernel::model::comp_node(root, Some(&published.snapshot.render_comp()))
                 .and_then(|comp| comp.get("w"))
-                .and_then(crate::node_number)
+                .and_then(pm_model::Node::as_f64)
         });
         assert_eq!(width, Some(640.));
     }
@@ -1941,21 +1821,7 @@ mod tests {
                 .expect("the controller starts its panel runtime");
         });
         let before = cx.update(|cx| cx.windows().len());
-        let accepted = fixture
-            .window
-            .update(cx, |_, window, cx| {
-                fixture.integration.command(
-                    &Command {
-                        name: "providerKey.openai".into(),
-                        args: vec![],
-                        token: None,
-                    },
-                    window,
-                    cx,
-                )
-            })
-            .unwrap();
-        assert!(accepted);
+        assert!(send_integration(&fixture, cx, "providerKey.openai", vec![]));
         cx.run_until_parked();
         let (after, prompt_windows) = cx.update(|cx| {
             let windows = cx.windows();
@@ -2054,25 +1920,12 @@ mod tests {
     }
 
     fn write_fixture_project_with_id(path: &std::path::Path, id: &str) {
-        use pm_kernel::project_io::{SaveOptions, SaveTarget};
-        let json = include_str!("../../kernel/src/project_io/fixtures/main-document.json")
-            .replacen("\"id\": \"synthetic\"", &format!("\"id\": \"{id}\""), 1);
-        let document = pm_model::json::parse(&json)
+        let mut document = fixture_document();
+        document
+            .as_object_mut()
             .unwrap()
-            .get("proj")
-            .unwrap()
-            .clone();
-        let mut store = pm_kernel::DocumentStore::new_untitled(document);
-        let plan = store
-            .prepare_save(
-                SaveTarget::SaveAs {
-                    path: path.to_path_buf(),
-                    replace: true,
-                },
-                SaveOptions::default(),
-            )
-            .unwrap();
-        store.finish_save(plan.run().unwrap()).unwrap();
+            .insert("id", pm_model::Value::from(id));
+        save_fixture_document(path, document, None);
     }
 
     #[gpui::test]
@@ -2080,33 +1933,11 @@ mod tests {
         let fixture = open_transport_fixture(cx, "compile-shell-transport");
         assert!(cx.update(|cx| fixture.entity.read(cx).viewer.is_some()));
 
-        fn send(
-            fixture: &RealControllerFixture,
-            cx: &mut TestAppContext,
-            name: &str,
-            args: Vec<serde_json::Value>,
-        ) -> bool {
-            let integration = fixture.integration.clone();
-            fixture
-                .window
-                .update(cx, |_, window, cx| {
-                    integration.command(
-                        &Command {
-                            name: name.into(),
-                            args,
-                            token: None,
-                        },
-                        window,
-                        cx,
-                    )
-                })
-                .unwrap()
-        }
-        assert!(send(&fixture, cx, "play", vec![]));
+        assert!(send_integration(&fixture, cx, "play", vec![]));
         assert!(cx.update(|cx| fixture.entity.read(cx).running()));
         assert!(cx.update(|cx| fixture.entity.read(cx).playing()));
 
-        assert!(send(
+        assert!(send_integration(
             &fixture,
             cx,
             "transport.seek",
@@ -2114,7 +1945,10 @@ mod tests {
         ));
         let (time, rate) = cx.update(|cx| {
             let controller = fixture.entity.read(cx);
-            assert!(controller.running(), "a transport seek should preserve playback");
+            assert!(
+                controller.running(),
+                "a transport seek should preserve playback"
+            );
             (controller.time(), controller.rate)
         });
         let expected = crate::session::frame_start_at(rate, 1.25).unwrap() as f64
@@ -2124,7 +1958,7 @@ mod tests {
             "seek landed at {time}, not frame start {expected}"
         );
 
-        assert!(send(&fixture, cx, "play", vec![]));
+        assert!(send_integration(&fixture, cx, "play", vec![]));
         assert!(!cx.update(|cx| fixture.entity.read(cx).running()));
         let project = cx.update(|cx| fixture.entity.read(cx).session.clone().unwrap().project);
         assert!(fixture.kernel.published(&project).is_some());
@@ -2439,22 +2273,7 @@ mod tests {
     #[gpui::test]
     fn zoom_commands_write_deferred_viewer_placement(cx: &mut TestAppContext) {
         let fixture = open_transport_fixture(cx, "compile-shell-zoom-write");
-        let integration = fixture.integration.clone();
-        let accepted = fixture
-            .window
-            .update(cx, |_, window, cx| {
-                integration.command(
-                    &Command {
-                        name: "zoomIn".into(),
-                        args: vec![],
-                        token: None,
-                    },
-                    window,
-                    cx,
-                )
-            })
-            .unwrap();
-        assert!(accepted);
+        assert!(send_integration(&fixture, cx, "zoomIn", vec![]));
         let project = cx.update(|cx| fixture.entity.read(cx).session.clone().unwrap().project);
         let mut written = None;
         for _ in 0..40 {
@@ -2517,7 +2336,7 @@ mod tests {
     #[gpui::test]
     fn the_entry_registry_finds_controller_windows(cx: &mut TestAppContext) {
         let fixture = real_controller_fixture(cx);
-        let window_id = cx.update(|cx| fixture.window.window_id().as_u64());
+        let window_id = fixture.window.window_id().as_u64();
         let found = cx.update(|cx| crate::entry::editor(window_id, cx));
         assert!(found.is_some_and(|found| found == fixture.entity));
         let editors = cx.update(|cx| crate::entry::editors(cx));
@@ -2540,7 +2359,7 @@ mod tests {
             .update(cx, |_, window, _| window.activate())
             .unwrap();
         cx.run_until_parked();
-        let asking_id = cx.update(|cx| asking.entity.entity_id());
+        let asking_id = asking.entity.entity_id();
         cx.update(|cx| crate::session::tell_front_waiting(asking_id, "Paper", cx));
         cx.run_until_parked();
         let front_message = cx.update(|cx| front.entity.read(cx).message.clone());
@@ -2584,8 +2403,8 @@ mod tests {
     fn closing_one_controller_removes_its_own_window_only(cx: &mut TestAppContext) {
         let first = open_transport_fixture(cx, "compile-shell-close-first");
         let second = open_transport_fixture(cx, "compile-shell-close-second");
-        let first_id = cx.update(|cx| first.window.window_id().as_u64());
-        let second_id = cx.update(|cx| second.window.window_id().as_u64());
+        let first_id = first.window.window_id().as_u64();
+        let second_id = second.window.window_id().as_u64();
         first.entity.update(cx, |controller, cx| {
             controller.request_close(crate::lifecycle::Intent::Window, cx);
         });
@@ -2751,20 +2570,13 @@ mod tests {
     #[gpui::test]
     fn project_open_settles_after_initial_panels_mount(cx: &mut TestAppContext) {
         let fixture = open_transport_fixture(cx, "compile-shell-settles");
-        let mut settled = false;
-        for _ in 0..250 {
-            cx.run_until_parked();
-            settled = cx.update(|cx| fixture.entity.read(cx).settling.is_none());
-            if settled {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            cx.executor()
-                .advance_clock(std::time::Duration::from_millis(20));
-        }
-        assert!(
-            settled,
-            "the project open never settled after its initial panels mounted"
+        wait_for_shell(
+            cx,
+            "the project open never settled after its initial panels mounted",
+            |cx| {
+                cx.run_until_parked();
+                cx.update(|cx| fixture.entity.read(cx).settling.is_none().then_some(()))
+            },
         );
     }
 
@@ -2876,12 +2688,11 @@ mod tests {
 
         let fixture = real_controller_fixture(cx);
         let path = fixture.profile.join("hdr-project.pmv");
-        let mut json: serde_json::Value = serde_json::from_str(include_str!(
-            "../../kernel/src/project_io/fixtures/main-document.json"
-        ))
-        .unwrap();
-        json["proj"]["color"] = serde_json::json!({"mode": "hdr", "hdrTransfer": "pq"});
-        let document = pm_model::json::parse(&json["proj"].to_string()).unwrap();
+        let mut document = fixture_document();
+        document
+            .as_object_mut()
+            .unwrap()
+            .insert("color", pm_model::json!({"mode":"hdr", "hdrTransfer":"pq"}));
         save_fixture_document(&path, document, None);
         fixture.entity.update(cx, |controller, cx| {
             controller
@@ -3264,20 +3075,6 @@ status("done", 1.0, destination)
                 .expect("project publication")
                 .snapshot
                 .layers(None)
-        })
-    }
-
-    fn selected_layers(fixture: &RealControllerFixture, cx: &mut TestAppContext) -> Vec<String> {
-        cx.update(|cx| {
-            fixture
-                .entity
-                .read(cx)
-                .published
-                .as_ref()
-                .expect("project publication")
-                .selection
-                .layers()
-                .to_vec()
         })
     }
 

@@ -4,6 +4,7 @@
 //! evaluator's caches across frames.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 mod chrome;
@@ -312,8 +313,12 @@ fn build_options(
         read_ahead: request.read_ahead && !request.export,
         keep_empty_groups: request.depth_id,
         compat_probe_only: false,
-        focus_group: (!request.export).then(|| request.focus_group.clone()).flatten(),
-        point_edit_layer: (!request.export && request.viewer).then(|| request.point_edit_layer.clone()).flatten(),
+        focus_group: (!request.export)
+            .then(|| request.focus_group.clone())
+            .flatten(),
+        point_edit_layer: (!request.export && request.viewer)
+            .then(|| request.point_edit_layer.clone())
+            .flatten(),
         export: request.export,
     }
 }
@@ -465,6 +470,7 @@ pub struct Renderer {
     /// renderer neither clear nor repeat them.
     svg_warned: std::collections::HashMap<String, Vec<(String, String)>>,
     pipelines: Pipelines,
+    prewarm_workers: crate::prewarm::Workers,
     prewarmed_formats: std::collections::HashSet<(wgpu::TextureFormat, bool, bool)>,
     media: MediaCache,
     pool: TargetPool,
@@ -568,6 +574,7 @@ impl Renderer {
             text: crate::text::TextContext::default(),
             text_gpu,
             pipelines,
+            prewarm_workers: Default::default(),
             prewarmed_formats: Default::default(),
             media,
             pool: TargetPool::new(),
@@ -689,25 +696,29 @@ impl Renderer {
         self.evaluator.channel_memo_stats()
     }
 
-    fn spawn_pipeline_prewarm(&self, format: wgpu::TextureFormat, effects: bool, linear: bool) {
+    fn spawn_pipeline_prewarm(&mut self, format: wgpu::TextureFormat, effects: bool, linear: bool) {
         let warm_pipelines = self.pipelines.prewarm_variants(format);
         let warm_ops = self.pipelines.ops.prewarm_format(format);
         let warm_pixels = self
             .effects
             .prewarm_pixel_passes(&self.device, format, linear);
         let device = self.device.clone();
-        let _ = std::thread::Builder::new()
-            .name("pm-frame-prewarm".into())
-            .spawn(move || {
+        self.prewarm_workers
+            .spawn("pm-frame-prewarm".into(), move |stop| {
                 if cfg!(target_os = "linux") {
-                    warm_ops();
+                    warm_ops(stop);
+                }
+                if stop.load(Ordering::Relaxed) {
+                    return;
                 }
                 pm_gpu::pipeline_cache::save_for_device(&device);
-                warm_pipelines();
-                if effects {
+                warm_pipelines(stop);
+                if effects && !stop.load(Ordering::Relaxed) {
                     warm_pixels();
                 }
-                pm_gpu::pipeline_cache::save_for_device(&device);
+                if !stop.load(Ordering::Relaxed) {
+                    pm_gpu::pipeline_cache::save_for_device(&device);
+                }
             });
     }
 
@@ -2755,6 +2766,7 @@ impl Renderer {
                 export: request.export,
                 final_frame: request.export
                     || matches!(request.output_kind, crate::request::OutputKind::Final),
+                exact_region: request.exact_region(),
                 depth_id: depth_id.is_some(),
                 vector_trim: vector_trim_limits
                     .filter(|_| {
@@ -2778,11 +2790,24 @@ impl Renderer {
                 comps: Vec::new(),
                 groups: prefix.then_some(&mut self.groups),
             };
+            let media = (prefix_key.is_none()
+                && rows == SnapshotRows::TopDown
+                && region.is_none()
+                && depth_id.is_none()
+                && pre_tone.is_none()
+                && request.output_tone.is_none()
+                && color.working == WorkingEncoding::Standard
+                && target.format() == working_format(precision)
+                && target.format() != wgpu::TextureFormat::Rgba8Unorm)
+                .then(|| exec.full_frame_media(&mut encoder, &plan))
+                .flatten();
+            let direct = media.as_ref().is_some_and(|(_, direct)| *direct);
             // Generic renders flip GL rows into the caller's top-down target.
             // Standard snapshots draw directly into their readback target.
-            let pooled_gl_rows = (rows == SnapshotRows::TopDown
-                || target.format() != working_format(precision)
-                || request.output_tone.is_some())
+            let pooled_gl_rows = (!direct
+                && (rows == SnapshotRows::TopDown
+                    || target.format() != working_format(precision)
+                    || request.output_tone.is_some()))
             .then(|| {
                 exec.pool.take(
                     exec.device,
@@ -2795,7 +2820,12 @@ impl Renderer {
             let gl_rows = pooled_gl_rows.as_ref().unwrap_or(target);
             // The viewer's frames draw from the kept bottom of the last one
             // when they start with the same draws (`crate::frame_prefix`).
-            let (resolved, kept_legend) = if let Some(key) = prefix_key {
+            let (resolved, kept_legend) = if let Some((resolved, _)) = media {
+                if !direct {
+                    exec.draw_pass(&mut encoder, &plan, &resolved, None, gl_rows, true);
+                }
+                (resolved, Vec::new())
+            } else if let Some(key) = prefix_key {
                 if crate::composite::has_nodes(&plan) {
                     exec.render_comp_nodes(
                         &mut encoder,
@@ -2853,7 +2883,9 @@ impl Renderer {
                 && exec.effects.fallback.fatal.is_none()
                 && !held
                 && !abandoned;
-            if complete && pooled_gl_rows.is_some() {
+            if complete && direct {
+                exec.draw_pass(&mut encoder, &plan, &resolved, None, target, true);
+            } else if complete && pooled_gl_rows.is_some() {
                 if let Some(pre_tone) = pre_tone {
                     exec.finish_color(
                         &mut encoder,

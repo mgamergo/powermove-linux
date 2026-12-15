@@ -654,6 +654,10 @@ const ROLES: &[(&str, &str)] = &[
     ("metrics.playhead", "Playhead line width"),
     ("metrics.symbol_toolbar", "SF Symbol size in toolbar items"),
     ("metrics.symbol_panel", "SF Symbol size in panel headers"),
+    (
+        "metrics.status_workspace_symbol",
+        "Workspace menu chevron in the status strip",
+    ),
     ("metrics.symbol_inline", "SF Symbol size inside rows"),
     (
         "metrics.symbol_action",

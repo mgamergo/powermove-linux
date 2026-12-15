@@ -505,6 +505,72 @@ fn only_locked_selection_still_refuses_the_drag() {
     );
 }
 #[test]
+fn unscoped_key_jumps_follow_edits_and_undo() {
+    let (_actor, mut c) = client();
+    assert_eq!(c.model.adjacent_key(1, 3., None), Some(5.));
+    assert_eq!(c.model.adjacent_key(-1, 5.000001, None), Some(3.));
+    assert_eq!(c.model.adjacent_key(1, f64::NAN, None), None);
+    edit(
+        &mut c,
+        vec![
+            pm_kernel::LayerCommand::Set {
+                layer_id: "b".into(),
+                patch: pm_kernel::commands::layers::LayerPatch {
+                    from: Some(6.5),
+                    ..Default::default()
+                },
+            }
+            .into(),
+        ],
+    );
+    c.sync().unwrap();
+    assert_eq!(c.model.adjacent_key(1, 3., None), Some(6.5));
+    undo(&mut c);
+    assert_eq!(c.model.adjacent_key(1, 3., None), Some(5.));
+}
+
+#[test]
+fn self_parent_keeps_its_sorting_slot_before_orphans_are_appended() {
+    let m = model(
+        parse(
+            r#"{"id":"P","compId":"C","dur":10,"comps":{},"layers":[
+        {"id":"s","type":"shape","group":"s","track":0,"from":0,"dur":1},
+        {"id":"a","type":"audio","track":1,"from":0,"dur":1},
+        {"id":"v","type":"shape","track":9,"from":2,"dur":1}
+    ]}"#,
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        tracks::relative_lanes(&m.index, &m.reveal),
+        vec![("v".into(), 9), ("a".into(), 1), ("s".into(), 0)]
+    );
+}
+
+#[test]
+fn graph_picks_all_channels_that_share_one_key_id_in_layer_order() {
+    let mut m = model(
+        parse(
+            &FIXTURE
+                .replace(r#""px""#, r#""a0""#)
+                .replace(r#""b0""#, r#""a0""#),
+        )
+        .unwrap(),
+    );
+    m.selection = pm_kernel::Selection::from_parts(vec![], vec!["a0".into()], None);
+    let (series, picked) = m.graph_series();
+    assert!(picked);
+    assert_eq!(
+        series,
+        vec![
+            ("a".into(), "opacity".into()),
+            ("a".into(), "position.x".into()),
+            ("b".into(), "opacity".into()),
+        ]
+    );
+}
+
+#[test]
 fn adjacent_navigation_uses_local_offsets_selected_scope_and_no_wrap() {
     let (_a, mut c) = client();
     select(&mut c, &["a"]);

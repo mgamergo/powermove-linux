@@ -13,7 +13,10 @@ test("compat SelectField toggles, consumes an outside click, and returns focus o
     HTMLOptGroupElement: page.HTMLOptGroupElement,
   };
   const previous = Object.fromEntries(
-    Object.keys(globals).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]),
+    Object.keys(globals).map((key) => [
+      key,
+      Object.getOwnPropertyDescriptor(globalThis, key),
+    ]),
   );
   for (const [key, value] of Object.entries(globals))
     Object.defineProperty(globalThis, key, { configurable: true, value });
@@ -21,7 +24,8 @@ test("compat SelectField toggles, consumes an outside click, and returns focus o
   try {
     const makeSelect = () => {
       const select = page.document.createElement("select");
-      select.innerHTML = '<option value="a">A</option><option value="b">B</option>';
+      select.innerHTML =
+        '<option value="a">A</option><option value="b">B</option>';
       page.document.body.append(select);
       const dispose = enhanceSelect(select as unknown as HTMLSelectElement);
       return { trigger: select.previousElementSibling!, dispose };
@@ -34,11 +38,22 @@ test("compat SelectField toggles, consumes an outside click, and returns focus o
     outside.addEventListener("click", () => clicks++);
     const press = (target: typeof outside | typeof a.trigger, button = 0) =>
       target.dispatchEvent(
-        new page.MouseEvent("pointerdown", { bubbles: true, cancelable: true, button }),
+        new page.MouseEvent("pointerdown", {
+          bubbles: true,
+          cancelable: true,
+          button,
+        }),
       );
     const click = (target: typeof outside | typeof a.trigger) =>
-      target.dispatchEvent(new page.MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 }));
-    const open = (target: typeof a.trigger) => target.getAttribute("aria-expanded") === "true";
+      target.dispatchEvent(
+        new page.MouseEvent("click", {
+          bubbles: true,
+          cancelable: true,
+          detail: 1,
+        }),
+      );
+    const open = (target: typeof a.trigger) =>
+      target.getAttribute("aria-expanded") === "true";
     click(a.trigger);
     expect(open(a.trigger)).toBe(true);
     expect(press(a.trigger)).toBe(false);
@@ -51,13 +66,21 @@ test("compat SelectField toggles, consumes an outside click, and returns focus o
     expect(open(a.trigger)).toBe(false);
     expect(open(b.trigger)).toBe(true);
     page.document.activeElement!.dispatchEvent(
-      new page.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+      new page.KeyboardEvent("keydown", {
+        key: "Escape",
+        bubbles: true,
+        cancelable: true,
+      }),
     );
     expect(page.document.activeElement).toBe(b.trigger);
     for (const key of ["Enter", " "]) {
-      b.trigger.dispatchEvent(new page.KeyboardEvent("keydown", { key, bubbles: true }));
+      b.trigger.dispatchEvent(
+        new page.KeyboardEvent("keydown", { key, bubbles: true }),
+      );
       expect(open(b.trigger)).toBe(true);
-      b.trigger.dispatchEvent(new page.KeyboardEvent("keydown", { key, bubbles: true }));
+      b.trigger.dispatchEvent(
+        new page.KeyboardEvent("keydown", { key, bubbles: true }),
+      );
       expect(open(b.trigger)).toBe(false);
     }
     click(a.trigger);
@@ -70,7 +93,9 @@ test("compat SelectField toggles, consumes an outside click, and returns focus o
     expect(clicks).toBe(1);
 
     const secondary = (type: string, button: number) =>
-      outside.dispatchEvent(new page.MouseEvent(type, { bubbles: true, cancelable: true, button }));
+      outside.dispatchEvent(
+        new page.MouseEvent(type, { bubbles: true, cancelable: true, button }),
+      );
     click(a.trigger);
     expect(press(outside, 2)).toBe(false);
     expect(open(a.trigger)).toBe(false);

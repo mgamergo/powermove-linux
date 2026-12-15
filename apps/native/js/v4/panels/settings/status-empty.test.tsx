@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { createRoot } from "../../src/index";
 import type { Row } from "./catalogue";
+import { record } from "../../test/helpers";
 import { bindings, fixture } from "./fixtures";
 import { SettingsPanel } from "./index";
 
@@ -31,7 +32,7 @@ test("a status row without a value emits no empty trailing node", async () => {
   expect(row).toBeDefined();
   const line = row!.children
     .map((id) => nodes.find((node) => node.id === id)!)
-    .find((node) => node.props.metadata?.settingsLayout === "line");
+    .find((node) => record(node.props.metadata).settingsLayout === "line");
   expect(line).toBeDefined();
   const emptyText = line!.children
     .map((id) => nodes.find((node) => node.id === id)!)

@@ -390,7 +390,7 @@ acknowledged edits and current text through `inspect().nodes`; rejected edits
 retain its observable draft. Other domain/media behavior still uses authored test
 seams. These are not independent production extension ports. The runner reports failures
 and returns nonzero. `--candidate=./module.ts` selects
-a module exporting the same `createRoot` adapter API for reconciler comparisons. `--wire` builds the standalone examples and additionally
+a module exporting the same `createRoot` adapter API for reconciler comparisons. `--wire` builds the workspace examples and additionally
 replays every emitted batch into the real Rust validator and compares final
 native types/children; this is a headless protocol subset, not visual acceptance.
 The webview fixture opts in only in its test process.
@@ -399,11 +399,9 @@ The webview fixture opts in only in its test process.
 source /workspace/.tools/activate.sh
 cd /workspace/powermove/apps/native
 cargo test --locked -p pm-surface
-# Linux harness, same sources/tests:
-cargo test --locked --manifest-path crates/surface/standalone/Cargo.toml -p pm-surface
-cargo clippy --locked --manifest-path crates/surface/standalone/Cargo.toml -p pm-surface --all-targets -- -D warnings
-cargo fmt --manifest-path crates/surface/standalone/Cargo.toml --check
-cargo build --locked --manifest-path crates/surface/standalone/Cargo.toml --examples
+cargo clippy --locked -p pm-surface --all-targets -- -D warnings
+cargo fmt -p pm-surface --check
+cargo build --locked -p pm-surface --examples
 cd js/v4
 bun install --frozen-lockfile
 bun test # preload builds all native examples; no skipped conformance tests
@@ -413,11 +411,11 @@ bun run eval --include-held-out
 bun run eval --include-held-out --wire
 bun run bench
 cd ../..
-cargo run --release --locked --manifest-path crates/surface/standalone/Cargo.toml --example budget
+cargo run --release --locked -p pm-surface --example budget
 ```
 
 The current locked workspace supports `cargo test --locked -p pm-surface`.
-The standalone wire harness still validates identical surface sources. No macOS
+The wire harness builds the same workspace package as the editor. No macOS
 binary or existing app test is claimed verified by these Linux checks.
 
 ## Rule-selected decisions

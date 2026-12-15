@@ -71,7 +71,7 @@ use std::sync::Arc;
 
 use pm_model::container::{
     ContainerFormat, MAX_INDEX_BYTES, MAX_MEDIA_RECORDS, PMV4_END_MAGIC, PMV4_FOOTER_BYTES,
-    PMV4_MAGIC, ReadOptions, read_container,
+    PMV4_MAGIC, ReadOptions, read_container, read_pmv4_media_index,
 };
 use pm_model::json::write::{Sink, push_quoted};
 use pm_model::{Document, JsString, Map, Value};
@@ -181,7 +181,7 @@ pub(crate) enum HistoryToWrite {
 /// [`DocumentStore::finish_save`](crate::DocumentStore::finish_save).
 #[derive(Clone)]
 pub struct SavePlan {
-    pub(crate) container_index: Option<Value>,
+    pub(crate) index_extras: IndexExtras,
     pub(crate) live_media: std::collections::HashSet<String>,
     pub(crate) source_links: std::collections::HashSet<JsString>,
     /// The document revision being written.
@@ -384,94 +384,9 @@ fn read_at(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
     f.read_exact(buf)
 }
 
-/// `readIncrementalIndex` (footer, checksum, `validateProjectIndex`), media
-/// records only.
-fn read_index(file: &File, size: u64) -> Result<Vec<Record>, ProjectIoError> {
-    let invalid = |m: &'static str| {
-        ProjectIoError::Container(pm_model::container::ContainerError::Invalid(m))
-    };
-    if size < 5 + PMV4_FOOTER_BYTES {
-        return Err(invalid("The project commit is truncated."));
-    }
-    let mut footer = [0u8; PMV4_FOOTER_BYTES as usize];
-    read_at(file, size - PMV4_FOOTER_BYTES, &mut footer).map_err(|e| ProjectIoError::Io {
-        path: "previous project".into(),
-        source: e,
-    })?;
-    if footer[..8] != PMV4_END_MAGIC[..] {
-        return Err(invalid("The project commit is truncated or invalid."));
-    }
-    let offset = f64::from_le_bytes(footer[8..16].try_into().expect("8 bytes"));
-    let length = u32::from_le_bytes(footer[16..20].try_into().expect("4 bytes")) as u64;
-    let integral = offset.fract() == 0.0 && (5.0..9_007_199_254_740_992.0).contains(&offset);
-    if !integral
-        || !(2..=MAX_INDEX_BYTES).contains(&length)
-        || offset as u64 + length != size - PMV4_FOOTER_BYTES
-    {
-        return Err(invalid("The project index is invalid."));
-    }
-    let index_offset = offset as u64;
-    let mut bytes = vec![0u8; length as usize];
-    read_at(file, index_offset, &mut bytes).map_err(|e| ProjectIoError::Io {
-        path: "previous project".into(),
-        source: e,
-    })?;
-    if Sha256::digest(&bytes)[..] != footer[32..64] {
-        return Err(invalid("The project index checksum does not match."));
-    }
-    let index = pm_model::json::parse_bytes(&bytes)
-        .map_err(|_| invalid("The project index is invalid."))?;
-    if index.get("version").and_then(Value::as_f64) != Some(4.0) {
-        return Err(invalid("The project index is invalid."));
-    }
-    let media = index
-        .get("media")
-        .and_then(Value::as_array)
-        .ok_or_else(|| invalid("The project index is invalid."))?;
-    let int = |v: Option<&Value>| {
-        v.and_then(Value::as_f64)
-            .filter(|n| n.fract() == 0.0 && *n >= 0.0 && *n < 9_007_199_254_740_992.0)
-            .map(|n| n as u64)
-    };
-    let mut out = Vec::with_capacity(media.len());
-    let archived = index.get("nativeArchivedMedia").and_then(Value::as_array);
-    for item in media.iter().chain(archived.into_iter().flatten()) {
-        let s = |k: &str| item.get(k).and_then(Value::as_js_string).cloned();
-        let (Some(id), Some(revision), Some(media_type), Some(offset), Some(length), Some(sha256)) = (
-            s("id"),
-            s("revision"),
-            s("type"),
-            int(item.get("offset")),
-            int(item.get("length")),
-            item.get("sha256")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-        ) else {
-            return Err(invalid("The project media index is invalid."));
-        };
-        if offset < 5 || offset > index_offset || length > index_offset - offset {
-            return Err(invalid("The project media index is invalid."));
-        }
-        out.push(Record {
-            id,
-            revision,
-            media_type,
-            offset,
-            length,
-            sha256,
-        });
-    }
-    Ok(out)
-}
-
-fn quoted(s: &JsString) -> String {
-    let mut out = String::new();
-    push_quoted(s, &mut out);
-    out
-}
-
 /// `JSON.stringify(index)` with the old writer's key order.
 fn index_text(doc: (u64, u64, &str), records: &[Record]) -> String {
+    use std::fmt::Write as _;
     let mut s = format!(
         "{{\"version\":4,\"document\":{{\"offset\":{},\"length\":{},\"sha256\":\"{}\"}},\"media\":[",
         doc.0, doc.1, doc.2
@@ -480,96 +395,126 @@ fn index_text(doc: (u64, u64, &str), records: &[Record]) -> String {
         if i > 0 {
             s.push(',');
         }
-        s.push_str(&format!(
-            "{{\"id\":{},\"revision\":{},\"type\":{},\"length\":{},\"offset\":{},\"sha256\":\"{}\"}}",
-            quoted(&r.id),
-            quoted(&r.revision),
-            quoted(&r.media_type),
-            r.length,
-            r.offset,
-            r.sha256
-        ));
+        s.push_str("{\"id\":");
+        push_quoted(&r.id, &mut s);
+        s.push_str(",\"revision\":");
+        push_quoted(&r.revision, &mut s);
+        s.push_str(",\"type\":");
+        push_quoted(&r.media_type, &mut s);
+        write!(
+            s,
+            ",\"length\":{},\"offset\":{},\"sha256\":\"{}\"}}",
+            r.length, r.offset, r.sha256
+        )
+        .unwrap();
     }
     s.push_str("]}");
     s
 }
 
-/// Retain future metadata while replacing only the ranges/digests owned by
-/// this writer. Preserve the existing byte layout when there are no extras.
-fn retain_index_metadata(text: String, original: Option<&Value>) -> String {
-    fn extras(target: &mut Value, source: &Value, known: &[&str]) -> bool {
-        let (Some(target), Some(source)) = (target.as_object_mut(), source.as_object()) else {
-            return false;
+/// Retain only fields the writer does not own. A media record keeps its
+/// metadata by ID, including across moves between the live and archive lists.
+#[derive(Clone, Default)]
+pub(crate) struct IndexExtras {
+    index: Map,
+    document: Map,
+    media: HashMap<JsString, Map>,
+}
+
+impl IndexExtras {
+    pub(crate) fn from_index(original: Option<&Value>) -> Self {
+        fn extra(value: &Value, known: &[&str]) -> Map {
+            value
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(key, _)| !key.as_str().is_some_and(|name| known.contains(&name)))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect()
+        }
+        let Some(index) = original else {
+            return Self::default();
         };
-        let mut changed = false;
-        for (key, value) in source {
-            if !key.as_str().is_some_and(|k| known.contains(&k)) {
-                target.insert(key.clone(), value.clone());
-                changed = true;
+        let mut media = HashMap::new();
+        for record in ["media", "nativeArchivedMedia"]
+            .into_iter()
+            .filter_map(|key| index.get(key).and_then(Value::as_array))
+            .flatten()
+        {
+            let fields = extra(
+                record,
+                &["id", "type", "revision", "offset", "length", "sha256"],
+            );
+            if !fields.is_empty()
+                && let Some(Value::String(id)) = record.get("id")
+            {
+                media.insert(id.clone(), fields);
             }
         }
-        changed
-    }
-    let Some(original) = original else {
-        return text;
-    };
-    let mut next = pm_model::json::parse(&text).expect("generated index");
-    let mut changed = extras(
-        &mut next,
-        original,
-        &["version", "document", "media", "nativeArchivedMedia"],
-    );
-    if let (Some(doc), Some(old)) = (
-        next.as_object_mut().unwrap().get_mut("document"),
-        original.get("document"),
-    ) {
-        changed |= extras(doc, old, &["offset", "length", "sha256"]);
-    }
-    let old: Vec<_> = ["media", "nativeArchivedMedia"]
-        .into_iter()
-        .filter_map(|key| original.get(key).and_then(Value::as_array))
-        .flatten()
-        .collect();
-    for field in ["media", "nativeArchivedMedia"] {
-        if let Some(Value::Array(media)) = next.as_object_mut().unwrap().get_mut(field) {
-            for record in media {
-                if let Some(prior) = old.iter().find(|m| m.get("id") == record.get("id")) {
-                    changed |= extras(
-                        record,
-                        prior,
-                        &["id", "type", "revision", "offset", "length", "sha256"],
-                    );
-                }
-            }
+        Self {
+            index: extra(
+                index,
+                &["version", "document", "media", "nativeArchivedMedia"],
+            ),
+            document: index
+                .get("document")
+                .map(|v| extra(v, &["offset", "length", "sha256"]))
+                .unwrap_or_default(),
+            media,
         }
     }
-    if changed {
-        pm_model::json::to_canonical_string(&next)
-    } else {
-        text
+
+    fn text(
+        &self,
+        doc: (u64, u64, &str),
+        records: &[Record],
+        live: &std::collections::HashSet<String>,
+    ) -> String {
+        if self.index.is_empty()
+            && self.document.is_empty()
+            && records
+                .iter()
+                .all(|r| r.live(live) && !self.media.contains_key(&r.id))
+        {
+            return index_text(doc, records);
+        }
+        // A native archive or future field uses canonical order, as before.
+        let mut index = self.index.clone();
+        let mut document = self.document.clone();
+        document.insert("offset", doc.0.into());
+        document.insert("length", doc.1.into());
+        document.insert("sha256", doc.2.into());
+        index.insert("version", 4.into());
+        index.insert("document", document.into());
+        let mut active = Vec::new();
+        let mut archived = Vec::new();
+        for r in records {
+            let mut item = self.media.get(&r.id).cloned().unwrap_or_default();
+            item.insert("id", r.id.clone().into());
+            item.insert("revision", r.revision.clone().into());
+            item.insert("type", r.media_type.clone().into());
+            item.insert("offset", r.offset.into());
+            item.insert("length", r.length.into());
+            item.insert("sha256", r.sha256.as_str().into());
+            let list = if r.live(live) {
+                &mut active
+            } else {
+                &mut archived
+            };
+            list.push(Value::Object(item));
+        }
+        index.insert("media", active.into());
+        if !archived.is_empty() {
+            index.insert("nativeArchivedMedia", archived.into());
+        }
+        pm_model::json::to_canonical_string(&Value::Object(index))
     }
 }
 
-fn index_with_archives(
-    doc: (u64, u64, &str),
-    records: &[Record],
-    live: &std::collections::HashSet<String>,
-) -> String {
-    let (active, archived): (Vec<_>, Vec<_>) = records
-        .iter()
-        .cloned()
-        .partition(|r| r.id.as_str().is_some_and(|id| live.contains(id)));
-    let text = index_text(doc, &active);
-    if archived.is_empty() {
-        return text;
+impl Record {
+    fn live(&self, live: &std::collections::HashSet<String>) -> bool {
+        self.id.as_str().is_some_and(|id| live.contains(id))
     }
-    let mut next = pm_model::json::parse(&text).expect("generated index");
-    let archived = pm_model::json::parse(&index_text(doc, &archived)).expect("generated index");
-    next.as_object_mut().unwrap().insert(
-        "nativeArchivedMedia",
-        archived.get("media").unwrap().clone(),
-    );
-    pm_model::json::to_canonical_string(&next)
 }
 
 fn sha_of_range(file: &File, offset: u64, length: u64, buf: &mut [u8]) -> io::Result<String> {
@@ -807,23 +752,18 @@ impl SavePlan {
 
         // Which records of the previous file can be kept (`ProjectSave.create`).
         let mut source: Option<File> = None;
-        let mut index: Option<Vec<Record>> = None;
+        let mut index = None;
         if let (Some(prev), true) = (previous, self.reuse_previous) {
             let file = File::open(dest).map_err(|e| io_err(dest, e))?;
             let stat = durable::stat_of(&file.metadata().map_err(|e| io_err(dest, e))?);
             if !prev.stat.same_file(&stat) {
                 return Err(ProjectIoError::ChangedOnDisk);
             }
-            let mut magic = [0u8; 5];
-            if prev.stat.size >= 5 && read_at(&file, 0, &mut magic).is_ok() && magic == *PMV4_MAGIC
-            {
-                index = Some(read_index(&file, prev.stat.size)?);
-            }
+            index = read_pmv4_media_index(&file)?;
             source = Some(file);
         }
         lap.mark("prior version checked and index read");
-        let available: HashMap<&JsString, &Record> =
-            index.iter().flatten().map(|r| (&r.id, r)).collect();
+        let available: HashMap<_, _> = index.iter().flatten().map(|r| (&r.id, r)).collect();
         let mut reused: Vec<Record> = Vec::new();
         let mut required: Vec<&MediaEntry> = Vec::new();
         let mut unavailable_links = Vec::new();
@@ -838,11 +778,16 @@ impl SavePlan {
             }
             match available.get(&entry.id) {
                 Some(saved)
-                    if saved.revision == entry.revision && saved.length == entry.length() =>
+                    if saved.revision.as_ref() == Some(&entry.revision)
+                        && saved.length == entry.length() =>
                 {
                     reused.push(Record {
+                        id: entry.id.clone(),
+                        revision: entry.revision.clone(),
                         media_type: entry.media_type.clone(),
-                        ..(*saved).clone()
+                        offset: saved.offset,
+                        length: saved.length,
+                        sha256: saved.sha256.clone().expect("validated PMV4 record"),
                     });
                 }
                 _ => required.push(entry),
@@ -920,12 +865,10 @@ impl SavePlan {
             whole,
             limit,
         };
-        // Records whose bytes this save wrote (verified when `Written`).
-        let mut written_records: Vec<usize> = Vec::new();
         if layout == SaveLayout::Compacted {
             out.write_all(PMV4_MAGIC).map_err(tmp_err)?;
             if let Some(src) = &source {
-                for (i, record) in reused.iter_mut().enumerate() {
+                for record in &mut reused {
                     let new_offset = out.offset;
                     let mut hasher = Sha256::new();
                     let mut done = 0u64;
@@ -944,7 +887,6 @@ impl SavePlan {
                         });
                     }
                     record.offset = new_offset;
-                    written_records.push(i);
                 }
                 let stat = durable::stat_of(&src.metadata().map_err(|e| io_err(dest, e))?);
                 if previous.is_some_and(|p| !p.stat.same_file(&stat)) {
@@ -1050,7 +992,6 @@ impl SavePlan {
         for entry in required {
             let offset = out.offset;
             let (length, sha256) = write_media(entry, &mut out, &mut buf, &temp.path)?;
-            written_records.push(records.len());
             records.push(Record {
                 id: entry.id.clone(),
                 revision: entry.revision.clone(),
@@ -1062,10 +1003,9 @@ impl SavePlan {
         }
 
         // Index and footer.
-        let index_text = retain_index_metadata(
-            index_with_archives((doc_offset, doc_len, &doc_sha), &records, &self.live_media),
-            self.container_index.as_ref(),
-        );
+        let index_text =
+            self.index_extras
+                .text((doc_offset, doc_len, &doc_sha), &records, &self.live_media);
         let index_bytes = index_text.as_bytes();
         if index_bytes.len() as u64 > MAX_INDEX_BYTES {
             return Err(ProjectIoError::Invalid("Invalid project index".into()));
@@ -1094,14 +1034,13 @@ impl SavePlan {
         durable::sync_file(&file).map_err(tmp_err)?;
         lap.mark("synced");
 
-        self.verify(
-            &file,
-            &temp.path,
-            &records,
-            &written_records,
-            &doc_sha,
-            &mut buf,
-        )?;
+        // Only an append leaves the reused prefix of the table unwritten.
+        let kept = if layout == SaveLayout::Appended {
+            reused_count
+        } else {
+            0
+        };
+        self.verify(&file, &temp.path, &records, kept, &doc_sha, &mut buf)?;
         drop(file);
         lap.mark("verified");
         if fault == Some(WriteFault::FailBeforePublish) {
@@ -1216,7 +1155,7 @@ impl SavePlan {
         file: &File,
         path: &Path,
         records: &[Record],
-        written: &[usize],
+        kept: usize,
         document_sha256: &str,
         buf: &mut [u8],
     ) -> Result<(), ProjectIoError> {
@@ -1239,14 +1178,27 @@ impl SavePlan {
         {
             return Err(bad("record count"));
         }
+        if container
+            .index
+            .as_ref()
+            .and_then(|i| i.get("document"))
+            .and_then(|d| d.get("sha256"))
+            .and_then(Value::as_str)
+            != Some(document_sha256)
+        {
+            return Err(bad("document checksum"));
+        }
+        let mut live = container.media.iter();
+        let mut archives = container.archived_media.iter();
         for want in records {
-            let got = container
-                .media
-                .iter()
-                .chain(&container.archived_media)
-                .find(|r| r.id == want.id)
-                .ok_or_else(|| bad("missing media index"))?;
+            let got = if want.live(&self.live_media) {
+                live.next()
+            } else {
+                archives.next()
+            }
+            .ok_or_else(|| bad("missing media index"))?;
             if got.id != want.id
+                || got.media_type != want.media_type
                 || got.offset != want.offset
                 || got.length != want.length
                 || got.revision.as_ref() != Some(&want.revision)
@@ -1257,17 +1209,53 @@ impl SavePlan {
         }
         super::validate_stored_project(pm_model::canonical::project_of(&container.document))
             .map_err(|_| bad("project"))?;
-        let _ = document_sha256;
-        for (i, r) in records.iter().enumerate() {
-            if self.options.verify == VerifyLevel::Full || written.contains(&i) {
-                let sha =
-                    sha_of_range(file, r.offset, r.length, buf).map_err(|e| io_err(path, e))?;
-                if sha != r.sha256 {
-                    return Err(bad("media checksum"));
-                }
+        let start = if self.options.verify == VerifyLevel::Full {
+            0
+        } else {
+            kept
+        };
+        for r in &records[start..] {
+            let sha = sha_of_range(file, r.offset, r.length, buf).map_err(|e| io_err(path, e))?;
+            if sha != r.sha256 {
+                return Err(bad("media checksum"));
             }
         }
         Ok(())
+    }
+}
+
+#[test]
+fn future_index_fields_follow_the_id_between_live_and_archived_media() {
+    use pm_model::json::parse;
+    let old = parse(
+        r#"{
+        "media": [{"id":"a","tag":"old live","length":7}],
+        "nativeArchivedMedia": [{"id":"b","tag":"old archive","revision":"r1"}]
+    }"#,
+    )
+    .unwrap();
+    let records = ["a", "b"].map(|id| Record {
+        id: id.into(),
+        revision: "r2".into(),
+        media_type: "image/png".into(),
+        offset: 15,
+        length: 3,
+        sha256: "0".repeat(64),
+    });
+    let index = IndexExtras::from_index(Some(&old)).text(
+        (5, 10, &"1".repeat(64)),
+        &records,
+        &["b".to_owned()].into(),
+    );
+    let out = parse(&index).unwrap();
+    for (key, tag) in [
+        ("media", "old archive"),
+        ("nativeArchivedMedia", "old live"),
+    ] {
+        let item = &out.get(key).unwrap().as_array().unwrap()[0];
+        assert_eq!(item.get("tag"), Some(&Value::from(tag)));
+        assert_eq!(item.get("revision"), Some(&Value::from("r2")));
+        assert_eq!(item.get("length"), Some(&Value::from(3)));
     }
 }
 

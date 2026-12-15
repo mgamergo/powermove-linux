@@ -866,7 +866,6 @@ fn automation_events_and_unwired_hooks_are_truthful() {
 fn loopback_authentication_catalog_and_descriptor_lifetime() {
     use std::{
         io::{BufRead, BufReader},
-        net::TcpStream,
         os::unix::fs::PermissionsExt,
     };
     let f = Fixture::new();
@@ -887,8 +886,10 @@ fn loopback_authentication_catalog_and_descriptor_lifetime() {
         .unwrap()
     };
     #[cfg(not(target_os = "linux"))]
-    let connect =
-        || TcpStream::connect(("127.0.0.1", descriptor["port"].as_u64().unwrap() as u16)).unwrap();
+    let connect = || {
+        std::net::TcpStream::connect(("127.0.0.1", descriptor["port"].as_u64().unwrap() as u16))
+            .unwrap()
+    };
     let mut bad = connect();
     writeln!(
         bad,

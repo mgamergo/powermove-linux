@@ -141,3 +141,30 @@ fn the_port_hold_proves_itself_on_every_interface() {
         assert_eq!(s.read(&mut b).unwrap_or(0), 0, "a holder answered");
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn only_the_replay_address_listens_while_both_wildcards_are_reserved() {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+    use std::time::Duration;
+
+    let mut hold = PortHold::take().unwrap();
+    let port = hold.port;
+    let listener = hold.listener().unwrap();
+    assert_eq!(
+        listener.local_addr().unwrap(),
+        SocketAddr::from((Ipv4Addr::LOCALHOST, port))
+    );
+    hold.prove().unwrap();
+    for addr in [
+        SocketAddr::from(([127, 0, 0, 2], port)),
+        SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+    ] {
+        assert!(TcpListener::bind(addr).is_err(), "{addr} was not reserved");
+        assert!(TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_err());
+    }
+    drop(listener);
+    hold.prove().unwrap();
+    drop(hold);
+    TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+}

@@ -16,16 +16,19 @@ pub mod gpu;
 pub mod host;
 pub mod served;
 
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use kurbo::{Affine, PathEl};
 use pm_eval::captions::CaptionFrame;
-use pm_eval::text_geom::{TextMeasure, TextRaster, text_content, text_geometry};
+use pm_eval::evaluator::content_get as get;
+use pm_eval::text_anim::{AnimatorState, PosedGlyph, animator_weight_for_unit};
+use pm_eval::text_geom::{TextMeasure, TextRaster, glyph_style, text_content, text_geometry};
 use pm_eval::transform::Mat2d;
 use pm_eval::{Content, JsResult, JsValue, Scope};
 use pm_model::{JsString, Node};
-use pm_text::compat::{GlyphRun, LineRuns, TextContent};
+use pm_text::compat::{GlyphRun, LineRuns, TextContent, Unit};
 use pm_text::font::{FaceId, FaceInfo, FontResolver};
 use pm_text::render::bitmap::Bitmaps;
 use pm_text::render::color::{self, Rgba};
@@ -627,11 +630,6 @@ fn affine_max_scale(m: Affine) -> f64 {
     ((xx + yy + ((xx - yy).powi(2) + 4.0 * xy * xy).sqrt()) * 0.5).sqrt()
 }
 
-fn get<'c>(d: &'c Content, key: &str) -> &'c JsValue {
-    static UNDEFINED: JsValue = JsValue::Undefined;
-    d.get(&JsString::from(key)).unwrap_or(&UNDEFINED)
-}
-
 /// Canvas size for a box at a density: `max(1, ceil(n × density))`.
 fn canvas_px(n: f64, density: f64) -> u32 {
     let v = libm::ceil(n * density);
@@ -831,12 +829,141 @@ pub(crate) fn plain_level1(layer: &Node) -> bool {
         .is_none()
 }
 
+fn paint_animated_glyph(
+    painter: &mut Painter<'_>,
+    fonts: &mut dyn TextFonts,
+    scene: &mut TextScene,
+    matrix: Affine,
+    scale: f64,
+    g: &PosedGlyph,
+    baseline: f64,
+) {
+    let glyph_m = animated_canvas_matrix(matrix, (g.unit.x, baseline), Affine::new(g.matrix));
+    let fill = match &g.color {
+        Some(c) => JsValue::String(c.clone()),
+        None => get(&g.style, "color").clone(),
+    };
+    // Each glyph draws between `save()` and `restore()`: a
+    // rejected color leaves the canvas default, black.
+    let style_color = fill_style(&fill, color::BLACK, &mut painter.unsupported);
+    let blur = if g.blur > 0.01 { g.blur * scale } else { 0.0 };
+    let style = text_content(&g.style);
+    let runs = fonts.text_runs(&style, &g.unit.text, 0.0);
+    let faces = run_faces(fonts, &runs, glyph_m);
+    let refs = run_refs(&runs, &faces);
+    painter.fill_text(
+        &mut scene.items,
+        &refs,
+        (0.0, 0.0),
+        glyph_m,
+        style_color,
+        g.opacity,
+        blur,
+    );
+}
+
+fn paint_level2_draw(
+    painter: &mut Painter<'_>,
+    scene: &mut TextScene,
+    draw: &pm_eval::text_level2::Draw,
+    m: Affine,
+    scale: f64,
+) {
+    let run = &draw.run;
+    let face = pm_text::render::outline::FaceRef {
+        data: draw.data.as_slice(),
+        index: 0,
+        id: draw.data.id(),
+    };
+    let refs = [pm_text::render::scene::Run {
+        face,
+        size: run.size,
+        coords: pm_text::render::outline::Coords::Normalized(&run.coords),
+        synthetic_bold: run.synthetic_bold,
+        synthetic_italic: false,
+        oblique: f64::from(run.skew),
+        glyphs: &run.glyphs,
+        bitmap_size: None,
+    }];
+    let fill = fill_style(&draw.color, color::BLACK, &mut painter.unsupported);
+    painter.fill_text(
+        &mut scene.items,
+        &refs,
+        (0.0, 0.0),
+        m * Affine::new(draw.matrix),
+        fill,
+        draw.opacity,
+        draw.blur * scale,
+    );
+}
+
+// Pick the same precision for the entire layer, including units with
+// zero opacity. The first visible unit supplies each bucket's exact weights.
+fn paint_buckets<'a, G>(
+    target: (u32, u32),
+    animators: &[AnimatorState],
+    glyphs: impl Iterator<Item = (G, Option<&'a Unit>, bool)> + Clone,
+    mut paint: impl FnMut(&mut TextScene, G),
+) -> Vec<(Vec<f64>, TextScene)> {
+    let weights = |unit: Option<&'a Unit>| {
+        animators
+            .iter()
+            .map(move |animator| unit.map_or(0.0, |u| animator_weight_for_unit(animator, u)))
+    };
+    let mut key = Vec::with_capacity(animators.len());
+    let mut indices = HashMap::new();
+    let mut step = 1000.0;
+    let quantize = |key: &mut Vec<i64>, unit, step: f64| {
+        key.clear();
+        key.extend(weights(unit).map(|w| {
+            if w.is_finite() {
+                (w * step).round() as i64
+            } else {
+                0
+            }
+        }));
+    };
+    for (_, unit, _) in glyphs.clone() {
+        quantize(&mut key, unit, step);
+        if !indices.contains_key(&key) {
+            indices.insert(key.clone(), 0);
+            if indices.len() > 48 {
+                step = 32.0;
+                break;
+            }
+        }
+    }
+    indices.clear();
+    let mut buckets = Vec::with_capacity(indices.capacity());
+    for (glyph, unit, visible) in glyphs {
+        if !visible {
+            continue;
+        }
+        quantize(&mut key, unit, step);
+        let index = match indices.get(&key) {
+            Some(&i) => i,
+            None => {
+                let i = buckets.len();
+                indices.insert(key.clone(), i);
+                buckets.push((
+                    weights(unit).collect(),
+                    TextScene {
+                        width: target.0,
+                        height: target.1,
+                        items: Vec::new(),
+                    },
+                ));
+                i
+            }
+        };
+        paint(&mut buckets[index].1, glyph);
+    }
+    buckets
+}
+
 /// A text layer's drawable units when effect control is per-unit: animator
 /// state, and one or more quads with the values that modulate them.
-type TextLayerEffectBuckets = Option<(
-    Vec<pm_eval::text_anim::AnimatorState>,
-    Vec<(Vec<f64>, TextQuad)>,
-)>;
+type TextLayerEffectBuckets = Option<(Vec<AnimatorState>, Vec<(Vec<f64>, TextQuad)>)>;
 
 impl TextContext {
     /// Filled glyph contours in anchored layer pixels, from the same full-face
@@ -1331,7 +1458,8 @@ impl TextContext {
             let fonts = self.fonts.as_deref_mut().expect("checked by the caller");
             let layout = fonts.measure().glyph_layout(&tc);
             let state = scope.text_animation_state(layer, time, &layout)?;
-            let animated = scope.animated_raster_glyphs(&d, &layout, &state, fonts.measure());
+            let animated =
+                scope.animated_raster_glyphs(&glyph_style(&d), &layout, &state, fonts.measure());
             if let Some(a) = animated {
                 let mut scene = TextScene {
                     width: target.0,
@@ -1339,40 +1467,20 @@ impl TextContext {
                     items: Vec::new(),
                 };
                 let (mut painter, fonts, unsupported) = self.painter();
-                for (g, baseline) in a.glyphs.iter().zip(&a.baselines) {
-                    if g.opacity.is_nan() || g.opacity <= 0.0 {
-                        continue;
+                let matrix = m * Affine::translate((-a.x0, -a.y0));
+                let scale = affine_max_scale(m);
+                for (glyph, baseline) in a.glyphs.iter().zip(&a.baselines) {
+                    if glyph.opacity > 0.0 {
+                        paint_animated_glyph(
+                            &mut painter,
+                            fonts,
+                            &mut scene,
+                            matrix,
+                            scale,
+                            glyph,
+                            *baseline,
+                        );
                     }
-                    let glyph_m = animated_canvas_matrix(
-                        m * Affine::translate((-a.x0, -a.y0)),
-                        (g.unit.x, *baseline),
-                        Affine::new(g.matrix),
-                    );
-                    let fill = match &g.color {
-                        Some(c) => JsValue::String(c.clone()),
-                        None => get(&g.style, "color").clone(),
-                    };
-                    // Each glyph draws between `save()` and `restore()`: a
-                    // rejected color leaves the canvas default, black.
-                    let style_color = fill_style(&fill, color::BLACK, &mut painter.unsupported);
-                    let blur = if g.blur > 0.01 {
-                        g.blur * affine_max_scale(m)
-                    } else {
-                        0.0
-                    };
-                    let style = text_content(&g.style);
-                    let runs = fonts.text_runs(&style, &g.unit.text, 0.0);
-                    let faces = run_faces(fonts, &runs, glyph_m);
-                    let refs = run_refs(&runs, &faces);
-                    painter.fill_text(
-                        &mut scene.items,
-                        &refs,
-                        (0.0, 0.0),
-                        glyph_m,
-                        style_color,
-                        g.opacity,
-                        blur,
-                    );
                 }
                 unsupported.append(&mut painter.unsupported);
                 return Ok(scene);
@@ -1463,11 +1571,7 @@ impl TextContext {
             scope.level2_text(layer, time, fonts.measure(), true, true)?
         };
         let m = m * Affine::translate((frame.offset.x, frame.offset.y));
-        let [a, b, c, d, _, _] = m.as_coeffs();
-        let aa = a * a + b * b;
-        let cc = c * c + d * d;
-        let bb = a * c + b * d;
-        let scale = ((aa + cc + ((aa - cc) * (aa - cc) + 4.0 * bb * bb).sqrt()) / 2.0).sqrt();
+        let scale = affine_max_scale(m);
         let mut scene = TextScene {
             width: target.0,
             height: target.1,
@@ -1481,35 +1585,9 @@ impl TextContext {
             smoothing: self.smoothing.level2(),
         };
         for draw in &frame.draws {
-            if !draw.opacity.is_finite() || draw.opacity <= 0.0 {
-                continue;
+            if draw.opacity.is_finite() && draw.opacity > 0.0 {
+                paint_level2_draw(&mut painter, &mut scene, draw, m, scale);
             }
-            let run = &draw.run;
-            let face = pm_text::render::outline::FaceRef {
-                data: draw.data.as_slice(),
-                index: 0,
-                id: draw.data.id(),
-            };
-            let refs = [pm_text::render::scene::Run {
-                face,
-                size: run.size,
-                coords: pm_text::render::outline::Coords::Normalized(&run.coords),
-                synthetic_bold: run.synthetic_bold,
-                synthetic_italic: false,
-                oblique: f64::from(run.skew),
-                glyphs: &run.glyphs,
-                bitmap_size: None,
-            }];
-            let fill = fill_style(&draw.color, color::BLACK, &mut painter.unsupported);
-            painter.fill_text(
-                &mut scene.items,
-                &refs,
-                (0.0, 0.0),
-                m * Affine::new(draw.matrix),
-                fill,
-                draw.opacity,
-                draw.blur * scale,
-            );
         }
         self.unsupported.append(&mut painter.unsupported);
         Ok(self.finish(scene))
@@ -1526,35 +1604,11 @@ impl TextContext {
         scale: f64,
         active_fx: &dyn Fn(&str) -> bool,
     ) -> JsResult<TextLayerEffectBuckets> {
-        use std::collections::{HashMap, HashSet};
-        let filter_animators = |animators: &[pm_eval::text_anim::AnimatorState]| {
-            animators
-                .iter()
-                .filter(|a| {
-                    a.values.keys().any(|k| {
-                        pm_eval::text_anim::parse_effect_channel(&k.to_string_lossy())
-                            .is_some_and(|(fx_id, _)| active_fx(fx_id))
-                    })
-                })
-                .cloned()
-                .collect::<Vec<_>>()
-        };
-        let quantize = |weights: &[f64], step: f64| -> Vec<i64> {
-            weights
-                .iter()
-                .map(|w| {
-                    if w.is_finite() {
-                        (w * step).round() as i64
-                    } else {
-                        0
-                    }
-                })
-                .collect()
-        };
-        let choose_step = |all_weights: &[Vec<f64>]| -> f64 {
-            let unique: HashSet<Vec<i64>> =
-                all_weights.iter().map(|w| quantize(w, 1000.0)).collect();
-            if unique.len() <= 48 { 1000.0 } else { 32.0 }
+        let targets_effect = |a: &AnimatorState| {
+            a.values.keys().any(|k| {
+                pm_eval::text_anim::parse_effect_channel(&k.to_string_lossy())
+                    .is_some_and(|(fx_id, _)| active_fx(fx_id))
+            })
         };
 
         if pm_eval::text_level2::is_level2(layer) {
@@ -1565,7 +1619,7 @@ impl TextContext {
             };
             let controls = scope.text_controls(layer, time)?;
             let state = scope.text_animation_weights(layer, time, controls, &frame.layout.units);
-            let fx_animators = filter_animators(&state.animators);
+            let fx_animators: Vec<_> = state.animators.into_iter().filter(targets_effect).collect();
             if fx_animators.is_empty() {
                 return Ok(None);
             }
@@ -1576,12 +1630,7 @@ impl TextContext {
             let target = (canvas_px(w, density), canvas_px(h, density));
             let m = Affine::scale(density)
                 * Affine::translate((ax + frame.offset.x, ay + frame.offset.y));
-            let [a, b, c, d, _, _] = m.as_coeffs();
-            let aa = a * a + b * b;
-            let cc = c * c + d * d;
-            let bb = a * c + b * d;
-            let m_scale = ((aa + cc + ((aa - cc) * (aa - cc) + 4.0 * bb * bb).sqrt()) / 2.0).sqrt();
-
+            let scale = affine_max_scale(m);
             let units: HashMap<usize, &pm_text::compat::Unit> = frame
                 .layout
                 .units
@@ -1589,74 +1638,19 @@ impl TextContext {
                 .iter()
                 .map(|u| (u.source_start, u))
                 .collect();
-            let draw_weights: Vec<Vec<f64>> = frame
-                .draws
-                .iter()
-                .map(|draw| {
-                    let unit = draw.run.sources.first().and_then(|s| units.get(s).copied());
-                    fx_animators
-                        .iter()
-                        .map(|anim| {
-                            unit.map_or(0.0, |u| {
-                                pm_eval::text_anim::animator_weight_for_unit(anim, u)
-                            })
-                        })
-                        .collect()
-                })
-                .collect();
-            let q_step = choose_step(&draw_weights);
-            let mut bucket_index: HashMap<Vec<i64>, usize> = HashMap::new();
-            let mut buckets: Vec<(Vec<f64>, TextScene)> = Vec::new();
+            let glyphs = frame.draws.iter().map(|draw| {
+                let unit = draw.run.sources.first().and_then(|s| units.get(s).copied());
+                (draw, unit, draw.opacity.is_finite() && draw.opacity > 0.0)
+            });
             let mut painter = Painter {
                 outlines: &mut self.outlines,
                 bitmaps: &mut self.bitmaps,
                 unsupported: Vec::new(),
                 smoothing: self.smoothing.level2(),
             };
-            for (draw, weights) in frame.draws.iter().zip(draw_weights) {
-                if !draw.opacity.is_finite() || draw.opacity <= 0.0 {
-                    continue;
-                }
-                let key = quantize(&weights, q_step);
-                let idx = *bucket_index.entry(key).or_insert_with(|| {
-                    let i = buckets.len();
-                    buckets.push((
-                        weights,
-                        TextScene {
-                            width: target.0,
-                            height: target.1,
-                            items: Vec::new(),
-                        },
-                    ));
-                    i
-                });
-                let run = &draw.run;
-                let face = pm_text::render::outline::FaceRef {
-                    data: draw.data.as_slice(),
-                    index: 0,
-                    id: draw.data.id(),
-                };
-                let refs = [pm_text::render::scene::Run {
-                    face,
-                    size: run.size,
-                    coords: pm_text::render::outline::Coords::Normalized(&run.coords),
-                    synthetic_bold: run.synthetic_bold,
-                    synthetic_italic: false,
-                    oblique: f64::from(run.skew),
-                    glyphs: &run.glyphs,
-                    bitmap_size: None,
-                }];
-                let fill = fill_style(&draw.color, color::BLACK, &mut painter.unsupported);
-                painter.fill_text(
-                    &mut buckets[idx].1.items,
-                    &refs,
-                    (0.0, 0.0),
-                    m * Affine::new(draw.matrix),
-                    fill,
-                    draw.opacity,
-                    draw.blur * m_scale,
-                );
-            }
+            let buckets = paint_buckets(target, &fx_animators, glyphs, |scene, draw| {
+                paint_level2_draw(&mut painter, scene, draw, m, scale);
+            });
             self.unsupported.append(&mut painter.unsupported);
             let quads = buckets
                 .into_iter()
@@ -1679,80 +1673,31 @@ impl TextContext {
             (layout, raster)
         };
         let state = scope.text_animation_state(layer, time, &layout)?;
-        let fx_animators = filter_animators(&state.animators);
-        if fx_animators.is_empty() {
+        if !state.animators.iter().any(&targets_effect) {
             return Ok(None);
         }
         let animated = {
             let fonts = self.fonts.as_deref_mut().expect("checked by the caller");
-            scope.animated_raster_glyphs(&d, &layout, &state, fonts.measure())
+            scope.animated_raster_glyphs(&glyph_style(&d), &layout, &state, fonts.measure())
         };
+        let fx_animators: Vec<_> = state.animators.into_iter().filter(targets_effect).collect();
         let Some(a) = animated else {
             return Ok(Some((fx_animators, Vec::new())));
         };
         let density = js_min(js_min(scale, 8192.0 / raster.w), 8192.0 / raster.h);
         let target = (canvas_px(raster.w, density), canvas_px(raster.h, density));
         let m = Affine::scale(density) * Affine::translate((raster.anchor_x, raster.anchor_y));
-        let glyph_weights: Vec<Vec<f64>> = a
+        let matrix = m * Affine::translate((-a.x0, -a.y0));
+        let scale = affine_max_scale(m);
+        let glyphs = a
             .glyphs
             .iter()
-            .map(|g| {
-                fx_animators
-                    .iter()
-                    .map(|anim| pm_eval::text_anim::animator_weight_for_unit(anim, &g.unit))
-                    .collect()
-            })
-            .collect();
-        let q_step = choose_step(&glyph_weights);
-        let mut bucket_index: HashMap<Vec<i64>, usize> = HashMap::new();
-        let mut buckets: Vec<(Vec<f64>, TextScene)> = Vec::new();
+            .zip(&a.baselines)
+            .map(|(g, baseline)| ((g, *baseline), Some(&g.unit), g.opacity > 0.0));
         let (mut painter, fonts, unsupported) = self.painter();
-        for ((g, baseline), weights) in a.glyphs.iter().zip(&a.baselines).zip(glyph_weights) {
-            if g.opacity.is_nan() || g.opacity <= 0.0 {
-                continue;
-            }
-            let key = quantize(&weights, q_step);
-            let idx = *bucket_index.entry(key).or_insert_with(|| {
-                let i = buckets.len();
-                buckets.push((
-                    weights,
-                    TextScene {
-                        width: target.0,
-                        height: target.1,
-                        items: Vec::new(),
-                    },
-                ));
-                i
-            });
-            let glyph_m = animated_canvas_matrix(
-                m * Affine::translate((-a.x0, -a.y0)),
-                (g.unit.x, *baseline),
-                Affine::new(g.matrix),
-            );
-            let fill = match &g.color {
-                Some(c) => JsValue::String(c.clone()),
-                None => get(&g.style, "color").clone(),
-            };
-            let style_color = fill_style(&fill, color::BLACK, &mut painter.unsupported);
-            let blur = if g.blur > 0.01 {
-                g.blur * affine_max_scale(m)
-            } else {
-                0.0
-            };
-            let style = text_content(&g.style);
-            let runs = fonts.text_runs(&style, &g.unit.text, 0.0);
-            let faces = run_faces(fonts, &runs, glyph_m);
-            let refs = run_refs(&runs, &faces);
-            painter.fill_text(
-                &mut buckets[idx].1.items,
-                &refs,
-                (0.0, 0.0),
-                glyph_m,
-                style_color,
-                g.opacity,
-                blur,
-            );
-        }
+        let buckets = paint_buckets(target, &fx_animators, glyphs, |scene, (glyph, baseline)| {
+            paint_animated_glyph(&mut painter, fonts, scene, matrix, scale, glyph, baseline);
+        });
         unsupported.append(&mut painter.unsupported);
         let quads = buckets
             .into_iter()
@@ -1764,10 +1709,8 @@ impl TextContext {
         Ok(Some((fx_animators, quads)))
     }
 
-    /// A `compat` level 2 captions layer at output resolution: the same
-    /// frame (layout, word states, box) drawn with exact outlines at
-    /// exact positions through `m` (layer pixels to target pixels).
-    pub(crate) fn captions_layer_level2<'d>(
+    /// Both compatibility levels paint the same caption layout in device space.
+    pub(crate) fn captions_device<'d>(
         &mut self,
         scope: &mut Scope<'_, 'd>,
         layer: &'d Node,
@@ -1790,35 +1733,6 @@ impl TextContext {
             items: Vec::new(),
         };
         self.caption_items(&frame, base, &mut scene);
-        Ok(self.finish(scene))
-    }
-
-    pub(crate) fn captions_layer_level1_device<'d>(
-        &mut self,
-        scope: &mut Scope<'_, 'd>,
-        layer: &'d Node,
-        time: f64,
-        world: Affine,
-        target: (u32, u32),
-    ) -> JsResult<Option<TextPlan>> {
-        self.sync_fonts();
-        let frame = {
-            let fonts = self.fonts.as_deref_mut().expect("checked by the caller");
-            scope.caption_frame(layer, time, fonts.measure())?
-        };
-        let Some(frame) = frame else {
-            return Ok(None);
-        };
-        let mut scene = TextScene {
-            width: target.0,
-            height: target.1,
-            items: Vec::new(),
-        };
-        self.caption_items(
-            &frame,
-            world * Affine::translate((frame.block.x0, frame.block.y0)),
-            &mut scene,
-        );
         Ok(self.finish(scene))
     }
 
@@ -1934,13 +1848,17 @@ impl TextContext {
         };
         for line in &layout.lines {
             // The gaps hold while a word is scaled up (w221: "MOSTIMPORTANT").
-            let shifts = pm_eval::captions::word_shifts(line, &f.states, stroke);
+            let shifts = if f.states.is_empty() {
+                Vec::new()
+            } else {
+                pm_eval::captions::word_shifts(line, &f.states, stroke)
+            };
             for (i, word) in line.words.iter().enumerate() {
                 let state = state_of(word.index);
                 if state.alpha <= 0.0 {
                     continue;
                 }
-                let x = pad + word.x + shifts[i];
+                let x = pad + word.x + shifts.get(i).copied().unwrap_or_default();
                 let y = pad + line.y + ascent;
                 let mut m = m0;
                 if state.scale != 1.0 {
@@ -2064,6 +1982,43 @@ fn animated_canvas_matrix(canvas: Affine, origin: (f64, f64), pose: Affine) -> A
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_units_count_toward_precision_but_do_not_supply_the_bucket_weight() {
+        use pm_eval::text_anim::{Mode, UnitKind};
+        let animator = AnimatorState {
+            id: "fx".into(),
+            mode: Mode::Range,
+            unit: UnitKind::Characters,
+            values: Content::new(),
+            weights: (0..49).map(|i| f64::from(i) / 1000.).collect(),
+        };
+        let units: Vec<_> = (0..49)
+            .map(|index| Unit {
+                index,
+                line: 0,
+                line_unit: None,
+                word: None,
+                source_start: index,
+                x: 0.,
+                y: 0.,
+                w: 1.,
+                text: "a".into(),
+            })
+            .collect();
+        let group = |count| {
+            let glyphs = units
+                .iter()
+                .take(count)
+                .map(|u| ((), Some(u), matches!(u.index, 1 | 2 | 40)));
+            paint_buckets((1, 1), std::slice::from_ref(&animator), glyphs, |_, _| {})
+                .into_iter()
+                .map(|(weights, _)| weights[0])
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(group(48), [0.001, 0.002, 0.040]);
+        assert_eq!(group(49), [0.001, 0.040]);
+    }
 
     #[test]
     fn animated_canvas_calls_keep_float_rounding_before_glyph_snapping() {

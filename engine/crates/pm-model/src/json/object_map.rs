@@ -330,6 +330,37 @@ impl<V> ObjectMap<V> {
         self.schema = empty_schema();
     }
 
+    // A key-preserving transform can reuse the schema even for wide objects
+    // that deliberately bypass interning.
+    pub(crate) fn map_values<T>(&self, f: impl FnMut(&V) -> T) -> ObjectMap<T> {
+        ObjectMap {
+            schema: self.schema.clone(),
+            values: self.values.iter().map(f).collect(),
+        }
+    }
+
+    pub(crate) fn into_mapped<T>(self, mut f: impl FnMut(&JsString, V) -> T) -> ObjectMap<T> {
+        let values = self
+            .schema
+            .keys
+            .iter()
+            .zip(self.values)
+            .map(|(k, v)| f(k, v))
+            .collect();
+        ObjectMap {
+            schema: self.schema,
+            values,
+        }
+    }
+
+    pub(crate) fn same_keys<T>(&self, other: &ObjectMap<T>) -> bool {
+        Arc::ptr_eq(&self.schema, &other.schema) || self.schema.keys == other.schema.keys
+    }
+
+    pub(crate) fn into_values(self) -> std::vec::IntoIter<V> {
+        self.values.into_iter()
+    }
+
     pub fn iter(&self) -> Iter<'_, V> {
         self.schema.keys.iter().zip(self.values.iter())
     }

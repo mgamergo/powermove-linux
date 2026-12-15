@@ -1090,7 +1090,6 @@ mod tests {
 pub mod linux_adapter {
     use super::*;
     use crate::{linux_audio, linux_viewer};
-    use anyhow::Context as _;
     use pm_protocol::clock::SeekMode;
     use pm_render::text::host::RenderFonts;
     use std::sync::{
@@ -2964,10 +2963,9 @@ pub mod linux_adapter {
             };
             let preview_frame = match cached {
                 Some((size, pixels)) => {
-                    let frame = preview.cached_frame(
+                    let frame = preview.disk_frame(
                         &pixels,
-                        size.width,
-                        size.height,
+                        size,
                         request.channels,
                         output_mastering,
                         request.presentation_size,

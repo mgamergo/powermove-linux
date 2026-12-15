@@ -1,8 +1,6 @@
 //! Exact comparison with the shipped app's video and 3D depth captures.
 //! Usage: cargo run -p pm-render --example color_depth_media -- /external/capture
 //! The capture directory, including native/diff PNGs, must be outside Git.
-#[path = "../tests/support/mod.rs"]
-mod support;
 
 use pm_protocol::{color::Precision, common::Size};
 use pm_render::{MapResolver, RenderRequest, Renderer};

@@ -8,7 +8,7 @@
 //! fails at once, and the runner stops the host.
 use super::sandbox::Confinement;
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::process::{Child, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -58,7 +58,7 @@ impl From<RpcError> for String {
 pub type OnNote<'a> = &'a mut dyn FnMut(&Value) -> Option<(String, Value)>;
 
 /// One line for the writer thread, and where to report that it was written.
-type Outgoing = (Vec<u8>, Sender<std::io::Result<()>>);
+type Outgoing = (Value, Sender<std::io::Result<()>>);
 
 pub struct McpClient {
     lines: Receiver<Result<String, String>>,
@@ -126,24 +126,27 @@ impl McpClient {
             let mut r = BufReader::new(reader);
             loop {
                 let mut buf = Vec::new();
-                let sent = match r.read_until(b'\n', &mut buf) {
-                    Ok(0) => tx.send(Err("closed".into())),
-                    Ok(_) if buf.len() > MAX_LINE => tx.send(Err("line too long".into())),
-                    Ok(_) => tx.send(
-                        String::from_utf8(buf).map_err(|_| "a line that is not UTF-8".into()),
-                    ),
-                    Err(e) => tx.send(Err(e.to_string())),
+                let line = match (&mut r)
+                    .take(MAX_LINE as u64 + 1)
+                    .read_until(b'\n', &mut buf)
+                {
+                    Ok(0) => Err("closed".into()),
+                    Ok(_) if buf.len() > MAX_LINE => Err("line too long".into()),
+                    Ok(_) => String::from_utf8(buf).map_err(|_| "a line that is not UTF-8".into()),
+                    Err(e) => Err(e.to_string()),
                 };
-                if sent.is_err() {
+                let closed = line.is_err();
+                if tx.send(line).is_err() || closed {
                     return;
                 }
             }
         });
         let (wtx, wrx) = std::sync::mpsc::channel::<Outgoing>();
         std::thread::spawn(move || {
-            let mut writer = writer;
-            for (bytes, done) in wrx {
-                let r = writer.write_all(&bytes).and_then(|()| writer.flush());
+            // Encoding large arguments belongs inside the write deadline too.
+            let mut writer = BufWriter::new(writer);
+            for (message, done) in wrx {
+                let r = writeln!(writer, "{message}").and_then(|()| writer.flush());
                 let failed = r.is_err();
                 let _ = done.send(r);
                 if failed {
@@ -188,7 +191,8 @@ impl McpClient {
         self.next_id += 1;
         self.pending = None;
         self.send(
-            &json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}),
+            json!({"jsonrpc":"2.0","id":id,"method":method}),
+            params,
             end,
         )
         .map_err(|e| e.context(method))?;
@@ -243,19 +247,19 @@ impl McpClient {
                     return Err(RpcError::Closed(format!("{method}: host output closed")));
                 }
             };
-            let Ok(m) = serde_json::from_str::<Value>(&line) else {
+            let Ok(mut m) = serde_json::from_str::<Value>(&line) else {
                 return Err(RpcError::Protocol(format!(
                     "{method}: host wrote a line that is not JSON"
                 )));
             };
-            if m.get("id") == Some(&json!(id)) {
+            if m.get("id").and_then(Value::as_u64) == Some(id) {
                 if let Some(e) = m.get("error") {
                     return Err(RpcError::Remote(
                         e["code"].as_i64().unwrap_or(0),
                         format!("{method}: {}", e["message"].as_str().unwrap_or("error")),
                     ));
                 }
-                return Ok(m.get("result").cloned().unwrap_or(Value::Null));
+                return Ok(m["result"].take());
             }
             if m.get("method").is_some() && m.get("id").is_none() {
                 if let Some((note, params)) = on_note(&m) {
@@ -268,16 +272,15 @@ impl McpClient {
 
     /// Hand one line to the writer thread and wait until it is written, at
     /// most until `end`.
-    fn send(&mut self, v: &Value, end: Instant) -> Result<(), RpcError> {
+    fn send(&mut self, mut message: Value, params: Value, end: Instant) -> Result<(), RpcError> {
         if self.stuck {
             return Err(RpcError::Timeout(
                 "the host stopped reading its input at an earlier deadline".into(),
             ));
         }
-        let mut line = v.to_string().into_bytes();
-        line.push(b'\n');
+        message["params"] = params;
         let (tx, rx) = std::sync::mpsc::channel();
-        if self.writer.send((line, tx)).is_err() {
+        if self.writer.send((message, tx)).is_err() {
             return Err(RpcError::Closed("host closed its input".into()));
         }
         match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
@@ -299,11 +302,8 @@ impl McpClient {
     /// (and the collection budget).
     pub fn notify(&mut self, method: &str, params: Value) -> Result<(), String> {
         let end = self.end_for(self.write_deadline);
-        self.send(
-            &json!({"jsonrpc":"2.0","method":method,"params":params}),
-            end,
-        )
-        .map_err(|e| e.context(method).to_string())
+        self.send(json!({"jsonrpc":"2.0","method":method}), params, end)
+            .map_err(|e| e.context(method).to_string())
     }
 
     pub fn initialize(&mut self, deadline: Duration) -> Result<Value, RpcError> {
@@ -321,9 +321,15 @@ impl McpClient {
 
     /// Call a tool. A host-flagged error comes back as `Err` with its text.
     pub fn call(&mut self, name: &str, args: Value) -> Result<ToolResult, String> {
-        let r = self.request("tools/call", json!({"name":name,"arguments":args}))?;
+        let mut params = json!({"name":name});
+        params["arguments"] = args;
+        let mut r = self.request("tools/call", params)?;
         let result = ToolResult {
-            content: r["content"].as_array().cloned().unwrap_or_default(),
+            content: r
+                .get_mut("content")
+                .and_then(Value::as_array_mut)
+                .map(std::mem::take)
+                .unwrap_or_default(),
             is_error: r["isError"].as_bool().unwrap_or(false),
         };
         if result.is_error {
@@ -439,5 +445,43 @@ impl Host {
     /// Stop the host and everything it started, now.
     pub fn kill(&mut self, grace: Duration) -> super::proc::Stopped {
         super::proc::stop_group(&mut self.child, grace)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calls_and_notifications_write_one_complete_line_each() {
+        use std::io::Seek;
+        let reply =
+            br#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"done"}]}}
+"#;
+        let mut output = tempfile::tempfile().unwrap();
+        let mut client = McpClient::new(reply.as_slice(), output.try_clone().unwrap());
+        let args = json!({"lines":["first\nsecond","x".repeat(32 << 10)]});
+        assert_eq!(client.call("test", args.clone()).unwrap().text(), "done");
+        client.notify("finished", Value::Null).unwrap();
+        output.rewind().unwrap();
+        let sent: Vec<Value> = BufReader::new(output)
+            .lines()
+            .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                json!({"id":1,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":args,"name":"test"}}),
+                json!({"jsonrpc":"2.0","method":"finished","params":null}),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_closed_host_reports_eof_once_and_releases_the_reader() {
+        let client = McpClient::new(std::io::empty(), std::io::sink());
+        let receive = || client.lines.recv_timeout(Duration::from_secs(2));
+        assert_eq!(receive(), Ok(Err("closed".into())));
+        assert_eq!(receive(), Err(RecvTimeoutError::Disconnected));
     }
 }

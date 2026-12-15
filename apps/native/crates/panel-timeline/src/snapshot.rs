@@ -38,10 +38,7 @@ impl Key {
         boolean(self.stored.get("hold")) || self.stored_string("outInterp") == Some("hold")
     }
     pub fn stored_string(&self, field: &str) -> Option<&str> {
-        match self.stored.get(field)?.kind() {
-            NodeKind::String(value) => value.as_str(),
-            _ => None,
-        }
+        self.stored.get(field)?.as_str()
     }
 }
 #[derive(Clone, Debug)]
@@ -150,11 +147,35 @@ pub struct Layer {
     /// The collapsed row's key marks, sorted, none selected: built once per
     /// read of the layer and shared by every scene until the layer changes.
     summary: std::sync::OnceLock<Arc<[crate::render::Key]>>,
+    pub(crate) paint: crate::render::LayerPaint,
 }
 
 impl Layer {
     pub(crate) fn channel(&self, path: &str) -> Option<&Channel> {
         self.channel_at.get(path).map(|i| &self.channels[*i])
+    }
+
+    pub(crate) fn track_axes(&self, path: &str) -> &'static [&'static str] {
+        let axes = match path {
+            "position" => &["position.x", "position.y", "position.z"],
+            "scale" => &["scale.x", "scale.y", "scale.z"],
+            "anchor" => &["anchor.x", "anchor.y", "anchor.z"],
+            "orientation" if self.three_d => &["orientation.x", "orientation.y", "orientation.z"],
+            _ => return &[],
+        };
+        &axes[..if self.three_d { 3 } else { 2 }]
+    }
+
+    pub(crate) fn key_times(&self, track: Option<&str>) -> impl Iterator<Item = f64> {
+        let axes = track.map_or(&[][..], |path| self.track_axes(path));
+        self.channels
+            .iter()
+            .filter(move |channel| {
+                track.is_none_or(|path| {
+                    channel.path == path || axes.contains(&channel.path.as_str())
+                })
+            })
+            .flat_map(|channel| channel.keys.iter().map(|key| self.from + key.time))
     }
 
     pub fn can_be_3d(&self) -> bool {
@@ -233,7 +254,9 @@ pub struct TimelineIndex {
     /// Key ids by layer position, [`KEY_BLOCK`] layers a block. A block whose
     /// layers are all reused is reused, so an edit re-indexes one block.
     key_blocks: Vec<Arc<KeyBlock>>,
-    split_targets: Arc<OnceLock<Vec<(f64, usize)>>>,
+    split_targets: Arc<OnceLock<crate::snap::SnapTimes>>,
+    scrub_targets: Arc<OnceLock<crate::snap::SnapTimes>>,
+    key_times: Arc<OnceLock<Vec<f64>>>,
 }
 
 #[derive(Debug, Default)]
@@ -318,6 +341,8 @@ impl Default for TimelineIndex {
             layer_time_bounds: (0., 0.),
             key_blocks: Vec::new(),
             split_targets: Default::default(),
+            scrub_targets: Default::default(),
+            key_times: Default::default(),
         }
     }
 }
@@ -327,9 +352,13 @@ impl TimelineIndex {
         self.source.as_ref()?.root()
     }
 
-    /// The native painter and panel outline read the same immutable index.
+    /// Reuse the timeline's index when a command reads the same publication.
     /// Weak entries never keep a closed document or an old edit alive.
-    pub(crate) fn shared(snapshot: &Snapshot, previous: &Self) -> Arc<Self> {
+    pub fn for_snapshot(snapshot: &Snapshot) -> Arc<Self> {
+        Self::shared(snapshot, None)
+    }
+
+    pub(crate) fn shared(snapshot: &Snapshot, previous: Option<&Self>) -> Arc<Self> {
         type Key = (u64, u64, u64);
         static INDEXES: OnceLock<Mutex<HashMap<Key, Weak<TimelineIndex>>>> = OnceLock::new();
         let mut indexes = INDEXES.get_or_init(Default::default).lock().unwrap();
@@ -344,7 +373,10 @@ impl TimelineIndex {
         if let Some(index) = indexes.get(&key).and_then(Weak::upgrade) {
             return index;
         }
-        let index = Arc::new(previous.updated(snapshot));
+        let index = Arc::new(previous.map_or_else(
+            || Self::from_snapshot(snapshot),
+            |old| old.updated(snapshot),
+        ));
         indexes.insert(key, Arc::downgrade(&index));
         index
     }
@@ -416,12 +448,17 @@ impl TimelineIndex {
         } else {
             let mut by_id = HashMap::with_capacity(layers.len());
             let mut ordinals = Vec::with_capacity(layers.len());
-            result.layers.reserve(layers.len());
+            let mut inputs = Vec::with_capacity(layers.len());
             for (ordinal, layer) in layers.iter().enumerate() {
-                let Some(id) = string(layer.get("id")).filter(|id| !id.is_empty()) else {
+                let Some(raw_id) = layer
+                    .get("id")
+                    .and_then(Node::as_js_string)
+                    .filter(|id| !id.as_bytes().is_empty())
+                else {
                     eprintln!("Timeline skipped layer {} with no usable id", ordinal + 1);
                     continue;
                 };
+                let id = raw_id.to_string_lossy();
                 if by_id.contains_key(&id) {
                     eprintln!("Timeline skipped duplicate layer id at row {}", ordinal + 1);
                     continue;
@@ -434,20 +471,30 @@ impl TimelineIndex {
                     .then(|| self.layer_ordinal(&id))
                     .flatten()
                     .map(|i| (&self.layers[i], &old_layers[self.source_ordinals[i]]));
-                let indexed = match previous {
+                by_id.insert(id, inputs.len());
+                ordinals.push(ordinal);
+                inputs.push((layer, raw_id, from, duration, previous));
+            }
+            // Validate ids and timing in stack order before dispatch. A cold
+            // index reads every channel, while reorders mostly share layers.
+            let read = |i: usize| {
+                let (layer, id, from, duration, previous) = &inputs[i];
+                match *previous {
                     Some((indexed, old)) if same_node(old, layer) => indexed.clone(),
                     _ => Arc::new(Self::read_layer(
                         layer,
-                        id.clone(),
-                        from,
-                        duration,
+                        id.to_string_lossy(),
+                        *from,
+                        *duration,
                         previous.map(|(index, node)| (index.as_ref(), node)),
                     )),
-                };
-                by_id.insert(id, result.layers.len());
-                ordinals.push(ordinal);
-                result.layers.push(indexed);
-            }
+                }
+            };
+            result.layers = if !same && inputs.len() >= 128 {
+                pm_model::parallel::map(inputs.len(), read)
+            } else {
+                (0..inputs.len()).map(read).collect()
+            };
             result.by_id = Arc::new(by_id);
             result.source_ordinals = Arc::new(ordinals);
             result.index_hierarchy();
@@ -495,9 +542,9 @@ impl TimelineIndex {
                 layers.push(indexed.clone());
                 continue;
             }
-            if node.get("id").and_then(as_str) != Some(indexed.id.as_str())
-                || node.get("group").and_then(as_str) != indexed.group.as_deref()
-                || node.get("type").and_then(as_str).unwrap_or_default() != indexed.kind
+            if node.get("id").and_then(Node::as_str) != Some(indexed.id.as_str())
+                || node.get("group").and_then(Node::as_str) != indexed.group.as_deref()
+                || node.get("type").and_then(Node::as_str).unwrap_or_default() != indexed.kind
             {
                 return None;
             }
@@ -651,11 +698,15 @@ impl TimelineIndex {
         duration: f64,
         previous: Option<(&Layer, &Node)>,
     ) -> Layer {
+        let kind = string(layer.get("type")).unwrap_or_default();
+        let content = layer.get("d");
+        let data_field = |key: &str| content.and_then(|d| d.get(key));
+        let definition = string(data_field("definition"));
         let mut channels = Vec::new();
         let mut path_groups = HashMap::new();
         let mut mask_path_ids = HashMap::new();
         collect_channels(layer.get("p"), "", &mut channels);
-        collect_direct(layer.get("d"), "c", &mut channels);
+        collect_direct(content, "c", &mut channels);
         if let Some(NodeKind::Array(effects)) = layer.get("fx").map(Node::kind) {
             for effect in effects.iter() {
                 if let Some(id) = string(effect.get("id")) {
@@ -692,7 +743,6 @@ impl TimelineIndex {
         ] {
             collect_channels(layer.get(field), path, &mut channels);
         }
-        let content = layer.get("d");
         collect_vector_style(content, "c", &mut channels);
         if let Some(binding) = layer.get("followPath") {
             for (name, label) in [
@@ -709,11 +759,11 @@ impl TimelineIndex {
                 }
             }
         }
-        if string(layer.get("type")).as_deref() == Some("shader") {
-            collect_direct(content.and_then(|d| d.get("uniforms")), "u", &mut channels);
+        if kind == "shader" {
+            collect_direct(data_field("uniforms"), "u", &mut channels);
         }
-        if string(layer.get("type")).as_deref() == Some("extension") {
-            collect_direct(content.and_then(|d| d.get("params")), "x", &mut channels);
+        if kind == "extension" {
+            collect_direct(data_field("params"), "x", &mut channels);
         }
         for field in ["transitionIn", "transitionOut"] {
             collect_direct(
@@ -722,7 +772,7 @@ impl TimelineIndex {
                 &mut channels,
             );
         }
-        if let Some(paths) = content.and_then(|d| d.get("paths")) {
+        if let Some(paths) = data_field("paths") {
             if let Some((indexed, _)) = previous.filter(|(_, old)| {
                 old.get("d")
                     .and_then(|d| d.get("paths"))
@@ -750,7 +800,7 @@ impl TimelineIndex {
                 }
             }
         }
-        for animator in array(content.and_then(|d| d.get("shapeAnimators"))) {
+        for animator in array(data_field("shapeAnimators")) {
             let (Some(id), Some(kind)) = (string(animator.get("id")), string(animator.get("kind")))
             else {
                 continue;
@@ -833,7 +883,7 @@ impl TimelineIndex {
         }
         // Extrusion (`d.extrusion`) and 3D modeling (`d.modeling`) channels
         // match `pm_eval::address::layer3d_properties`.
-        if let Some(extrusion) = content.and_then(|d| d.get("extrusion")) {
+        if let Some(extrusion) = data_field("extrusion") {
             collect_direct(extrusion.get("p"), "geo", &mut channels);
             if let Some(surfaces) = extrusion.get("surfaces") {
                 for surface in ["front", "bevel", "side", "back"] {
@@ -845,10 +895,10 @@ impl TimelineIndex {
                 }
             }
         }
-        if let Some(modeling) = content.and_then(|d| d.get("modeling")) {
+        if let Some(modeling) = data_field("modeling") {
             collect_direct(modeling.get("p"), "model", &mut channels);
         }
-        let data = content.and_then(|d| d.get("data"));
+        let data = data_field("data");
         let scene = data.and_then(|d| d.get("scene"));
         for (field, prefix) in [("objects", "o"), ("lights", "light")] {
             for item in array(scene.and_then(|s| s.get(field))) {
@@ -969,12 +1019,12 @@ impl TimelineIndex {
             .filter(|fx| boolean(fx.get("missing")))
             .filter_map(|fx| string(fx.get("name")).or_else(|| string(fx.get("type"))))
             .collect();
-        let asset = layer.get("d").and_then(|d| string(d.get("asset")));
-        let audio = string(layer.get("type")).as_deref() == Some("audio");
+        let asset = string(data_field("asset"));
+        let audio = kind == "audio";
         let transitions =
             [("transitionIn", "fadeIn"), ("transitionOut", "fadeOut")].map(|(field, fade)| {
                 if audio {
-                    return number(layer.get("d").and_then(|d| d.get(fade)))
+                    return number(data_field(fade))
                         .filter(|d| d.is_finite() && *d > 0.)
                         .map(|duration| Transition {
                             kind: "fade".into(),
@@ -1002,30 +1052,30 @@ impl TimelineIndex {
             .iter()
             .filter_map(|m| string(m.get("id")))
             .collect();
-        let field = |key: &str| content.and_then(|d| d.get(key));
-        let base = |key| field(key).map(|n| n.get("v").unwrap_or(n));
+        let base = |key| data_field(key).map(|n| n.get("v").unwrap_or(n));
         let gain_key = if audio { "gain" } else { "audioGain" };
         let animated = |g: &Node| {
-            !array(g.get("kf")).is_empty()
-                || string(g.get("expr")).is_some_and(|e| !e.is_empty())
+            !array(g.get("kf")).is_empty() || string(g.get("expr")).is_some_and(|e| !e.is_empty())
         };
         let seconds = |key| number(base(key)).unwrap_or(0.).max(0.);
         let remap = base("timeRemap");
         let mut read = Layer {
-            gain: number(base(gain_key))
-                .filter(|g| *g >= 0.)
-                .unwrap_or(1.),
-            gain_animated: field(gain_key).is_some_and(animated),
+            gain: number(base(gain_key)).filter(|g| *g >= 0.).unwrap_or(1.),
+            gain_animated: data_field(gain_key).is_some_and(animated),
             has_audio_processing: !array(layer.get("audioFx")).is_empty()
                 || seconds(if audio { "overlapIn" } else { "audioOverlapIn" }) > 0.
-                || seconds(if audio { "overlapOut" } else { "audioOverlapOut" }) > 0.,
+                || seconds(if audio {
+                    "overlapOut"
+                } else {
+                    "audioOverlapOut"
+                }) > 0.,
             has_extension_data: matches!(
                 layer.get("ext").map(Node::kind),
                 Some(NodeKind::Object(fields)) if !fields.is_empty()
             ),
             fade_in: seconds(if audio { "fadeIn" } else { "audioFadeIn" }),
             fade_out: seconds(if audio { "fadeOut" } else { "audioFadeOut" }),
-            pitch_follows_speed: base("pitch").and_then(as_str) == Some("follow"),
+            pitch_follows_speed: base("pitch").and_then(Node::as_str) == Some("follow"),
             trim: number(base("trim")).unwrap_or(0.).max(0.),
             speed: number(base("speed")).unwrap_or(1.),
             complex_timing: [
@@ -1039,7 +1089,7 @@ impl TimelineIndex {
                 if audio { "fadeOut" } else { "audioFadeOut" },
             ]
             .into_iter()
-            .filter_map(field)
+            .filter_map(data_field)
             .any(animated)
                 || number(remap).unwrap_or(0.) != 0.
                 || boolean(remap),
@@ -1053,8 +1103,8 @@ impl TimelineIndex {
                 .expect("row identifiers contain only strings"),
             id,
             name: js_string(layer.get("name")).unwrap_or_default(),
-            kind: string(layer.get("type")).unwrap_or_default(),
-            label_color: string(layer.get("labelColor")).filter(|s| pm_kernel::commands::layers::valid_label_color(s)),
+            label_color: string(layer.get("labelColor"))
+                .filter(|s| pm_kernel::commands::layers::valid_label_color(s)),
             group: string(layer.get("group")),
             parent: string(layer.get("parent")),
             from,
@@ -1072,17 +1122,18 @@ impl TimelineIndex {
             solo: boolean(layer.get("solo")),
             shy: boolean(layer.get("shy")),
             three_d: boolean(layer.get("threeD"))
-                || string(layer.get("type")).as_deref() == Some("camera")
-                || string(content.and_then(|d| d.get("definition")))
+                || kind == "camera"
+                || definition
+                    .as_deref()
                     .is_some_and(|def| def.starts_with("scene3d.")),
             motion_blur: boolean(layer.get("mblur")),
             blend_mode: string(layer.get("blend"))
                 .or_else(|| string(layer.get("blend").and_then(|n| n.get("v"))))
                 .unwrap_or_else(|| "normal".to_owned()),
             audio_muted: boolean(base("audioMuted")),
-            embedded_audio: boolean(content.and_then(|d| d.get("embeddedAudio"))),
-            detached_audio: string(content.and_then(|d| d.get("detachedAudio"))),
-            collapsed: string(layer.get("type")).as_deref() == Some("group")
+            embedded_audio: boolean(data_field("embeddedAudio")),
+            detached_audio: string(data_field("detachedAudio")),
+            collapsed: kind == "group"
                 || !matches!(
                     layer.get("collapsed").map(Node::kind),
                     Some(NodeKind::Bool(false))
@@ -1107,14 +1158,16 @@ impl TimelineIndex {
             effects,
             masks,
             mask_path_ids,
-            comp: string(content.and_then(|d| d.get("comp"))),
-            definition: string(content.and_then(|d| d.get("definition"))),
+            comp: string(data_field("comp")),
+            definition,
+            kind,
             preferred_track: number(layer.get("track")).unwrap_or(0.).max(0.).floor() as usize,
+            channel_at: HashMap::with_capacity(channels.len()),
             channels,
             path_groups,
-            channel_at: HashMap::new(),
             key_at: HashMap::new(),
             summary: Default::default(),
+            paint: Default::default(),
         };
         for (c, channel) in read.channels.iter().enumerate() {
             read.channel_at.insert(channel.path.clone(), c);
@@ -1130,6 +1183,11 @@ impl TimelineIndex {
     }
     pub fn layer(&self, id: &str) -> Option<&Layer> {
         self.by_id.get(id).map(|i| &*self.layers[*i])
+    }
+    /// The layer as stored, including media details that the timeline does
+    /// not index. A skipped or duplicate layer can change its source ordinal.
+    pub fn source_layer(&self, id: &str) -> Option<&Node> {
+        self.source_layers().get(self.source_ordinal(id)?)
     }
     pub fn has_locked_descendant(&self, group: &str) -> bool {
         self.layer_ordinal(group)
@@ -1194,29 +1252,50 @@ impl TimelineIndex {
         let (c, k) = layer.key_at.get(id)?;
         Some((layer, &layer.channels[*c], &layer.channels[*c].keys[*k]))
     }
+    pub(crate) fn scrub_targets(&self) -> &crate::snap::SnapTimes {
+        self.scrub_targets
+            .get_or_init(|| crate::snap::SnapTimes::from_sorted(crate::playhead_targets(self)))
+    }
+
+    /// Looking up each selected key probes every block. For bulk moves a
+    /// single pass through all channels is cheaper.
+    pub(crate) fn key_owner_subset(&self, keys: &HashSet<&String>) -> Option<HashSet<&String>> {
+        (keys.len() <= KEY_BLOCK).then(|| {
+            self.key_blocks
+                .iter()
+                .flat_map(|block| keys.iter().flat_map(|id| block.holders(id)))
+                .map(|layer| &layer.id)
+                .collect()
+        })
+    }
+
     /// The nearest razor target can be found with a binary search. Equal
     /// distances prefer the playhead, then markers, then the original stack.
-    pub(crate) fn split_targets(&self) -> &[(f64, usize)] {
+    pub(crate) fn split_targets(&self) -> &crate::snap::SnapTimes {
         self.split_targets.get_or_init(|| {
             let markers = self.markers.iter().map(|marker| marker.time);
             let layers = self.layers.iter().flat_map(|layer| {
-                let keys = layer
-                    .channels
-                    .iter()
-                    .flat_map(|c| c.keys.iter().map(|k| layer.from + k.time));
                 [layer.from, layer.from + layer.duration]
                     .into_iter()
-                    .chain(keys)
+                    .chain(layer.key_times(None))
             });
-            let mut targets: Vec<_> = markers
-                .chain(layers)
-                .enumerate()
-                .filter(|(_, time)| time.is_finite())
-                .map(|(i, time)| (time, i + 1))
+            crate::snap::SnapTimes::new(markers.chain(layers))
+        })
+    }
+
+    /// Shared across navigation commands on this snapshot only. Row-scoped
+    /// jumps can read the much smaller channel directly.
+    pub(crate) fn key_times(&self) -> &[f64] {
+        self.key_times.get_or_init(|| {
+            let mut times: Vec<_> = self
+                .layers
+                .iter()
+                .flat_map(|layer| layer.key_times(None))
+                .filter(|t| t.is_finite() && *t >= 0. && *t <= self.duration)
                 .collect();
-            targets.sort_by(|(a, _), (b, _)| a.partial_cmp(b).expect("finite time"));
-            targets.dedup_by(|(a, _), (b, _)| *a == *b);
-            targets
+            times.sort_unstable_by(f64::total_cmp);
+            times.dedup();
+            times
         })
     }
 
@@ -1249,6 +1328,15 @@ impl TimelineIndex {
         &self.hierarchy.roots
     }
 
+    pub(crate) fn siblings(&self, parent: Option<&str>) -> &[usize] {
+        match parent {
+            Some(id) => self
+                .layer_ordinal(id)
+                .map_or(&[], |i| self.child_ordinals(i)),
+            None => self.root_ordinals(),
+        }
+    }
+
     pub(crate) fn source_layers(&self) -> &[Node] {
         let comp = self
             .root()
@@ -1260,40 +1348,10 @@ impl TimelineIndex {
         self.layer_ordinal(id).map(|i| self.source_ordinals[i])
     }
 
-    pub fn children(&self) -> HashMap<Option<String>, Vec<usize>> {
-        let mut children: HashMap<Option<String>, Vec<usize>> = HashMap::new();
-        for (i, l) in self.layers.iter().enumerate() {
-            let group = l
-                .group
-                .as_ref()
-                .filter(|id| id.as_str() != l.id && self.by_id.contains_key(*id))
-                .cloned();
-            children.entry(group).or_default().push(i);
-        }
-        children
+    pub(crate) fn parent_ordinal(&self, ordinal: usize) -> Option<usize> {
+        self.hierarchy.parent[ordinal]
     }
-    pub fn roots(&self, children: &HashMap<Option<String>, Vec<usize>>) -> Vec<usize> {
-        let mut roots = children.get(&None).cloned().unwrap_or_default();
-        let mut seen = HashSet::new();
-        let mut root_set: HashSet<_> = roots.iter().copied().collect();
-        for candidate in roots.clone().into_iter().chain(0..self.layers.len()) {
-            if seen.contains(&candidate) {
-                continue;
-            }
-            if root_set.insert(candidate) {
-                roots.push(candidate);
-            }
-            let mut todo = vec![candidate];
-            while let Some(i) = todo.pop() {
-                if seen.insert(i)
-                    && let Some(kids) = children.get(&Some(self.layers[i].id.clone()))
-                {
-                    todo.extend(kids);
-                }
-            }
-        }
-        roots
-    }
+
     /// Accumulate descendants once, from leaves to parents. On malformed
     /// cycles, each participant can reach the same remaining subtree.
     fn group_extents(&self) -> Vec<Option<(f64, f64)>> {
@@ -1390,9 +1448,9 @@ fn collect_channels(node: Option<&Node>, prefix: &str, out: &mut Vec<Channel>) {
     };
     let mut todo = vec![(node, prefix.to_owned())];
     while let Some((node, path)) = todo.pop() {
-        if node.get("kf").is_some() && node.get("v").is_some() {
-            let keys = match node.get("kf").map(Node::kind) {
-                Some(NodeKind::Array(keys)) => keys
+        if let (Some(keys), Some(value)) = (node.get("kf"), node.get("v")) {
+            let keys = match keys.kind() {
+                NodeKind::Array(keys) => keys
                     .iter()
                     .filter_map(|key| {
                         Some(Key {
@@ -1407,7 +1465,7 @@ fn collect_channels(node: Option<&Node>, prefix: &str, out: &mut Vec<Channel>) {
             };
             out.push(Channel {
                 path,
-                value: node.get("v").unwrap().to_value(),
+                value: value.to_value(),
                 expression: js_string(node.get("expr")),
                 keys,
                 path_group: None,
@@ -1427,35 +1485,20 @@ fn collect_channels(node: Option<&Node>, prefix: &str, out: &mut Vec<Channel>) {
     }
 }
 pub(crate) fn number(n: Option<&Node>) -> Option<f64> {
-    match n?.kind() {
-        NodeKind::Number(n) if n.is_finite() => Some(*n),
-        _ => None,
-    }
+    n?.as_f64().filter(|n| n.is_finite())
 }
 pub(crate) fn boolean(n: Option<&Node>) -> bool {
-    matches!(n.map(Node::kind), Some(NodeKind::Bool(true)))
+    n.and_then(Node::as_bool) == Some(true)
 }
 pub(crate) fn js_string(n: Option<&Node>) -> Option<JsString> {
-    match n?.kind() {
-        NodeKind::String(s) => Some(s.clone()),
-        _ => None,
-    }
-}
-pub(crate) fn as_str(n: &Node) -> Option<&str> {
-    match n.kind() {
-        NodeKind::String(s) => s.as_str(),
-        _ => None,
-    }
+    n?.as_js_string().cloned()
 }
 pub(crate) fn string(n: Option<&Node>) -> Option<String> {
-    js_string(n).map(|s| s.to_string_lossy())
+    n?.as_js_string().map(JsString::to_string_lossy)
 }
 
 fn array(node: Option<&Node>) -> &[Node] {
-    match node.map(Node::kind) {
-        Some(NodeKind::Array(a)) => a,
-        _ => &[],
-    }
+    node.and_then(Node::as_array).unwrap_or_default()
 }
 fn collect_direct(node: Option<&Node>, prefix: &str, out: &mut Vec<Channel>) {
     if let Some(NodeKind::Object(fields)) = node.map(Node::kind) {
@@ -1644,6 +1687,33 @@ fn part_channel_label(field: &str) -> String {
         "visible" => "Visible".into(),
         other => pm_surface::humanize(other),
     }
+}
+
+#[test]
+fn commands_reuse_the_live_index_only_for_the_same_document_edition() {
+    let make = |id: &str| {
+        let doc = pm_model::json::parse(&format!(r#"{{"layers":[{{}},{{"id":"{id}","dur":1}}]}}"#))
+            .unwrap();
+        pm_kernel::Snapshot {
+            doc_id: 42,
+            revision: 1,
+            document: Arc::new(pm_model::Document::new(Some(doc), 1)),
+            extension_bundle: Default::default(),
+        }
+    };
+    let a = make("a");
+    let live = TimelineIndex::shared(&a, Some(&TimelineIndex::default()));
+    assert!(Arc::ptr_eq(&live, &TimelineIndex::for_snapshot(&a.clone())));
+    let b = TimelineIndex::for_snapshot(&make("b"));
+    assert!(!Arc::ptr_eq(&live, &b));
+    assert_eq!(
+        b.source_layer("b")
+            .unwrap()
+            .get("id")
+            .and_then(Node::as_str),
+        Some("b")
+    );
+    assert!(b.source_layer("a").is_none());
 }
 
 #[cfg(test)]

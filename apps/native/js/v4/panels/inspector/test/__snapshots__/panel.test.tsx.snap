@@ -5603,7 +5603,6 @@ exports[`spec §3: drop six-op tree, native validator and AX snapshot 1`] = `
 {"op":"insertBefore","parent":6,"id":24,"before":null}
 {"op":"insertBefore","parent":1,"id":6,"before":null}
 {"op":"insertBefore","parent":0,"id":1,"before":null}
-{"op":"setProps","id":5,"patch":{"metadata":{"symbol":"wand.and.rays"}}}
 {"op":"setProps","id":5,"patch":{"preventDefault":{"keydown":["Enter"," "]}}}
 {"op":"setListeners","id":5,"flags":{"click":{"capture":false,"bubble":true,"preventDefault":false,"keys":[]},"keydown":{"capture":false,"bubble":true,"preventDefault":true,"keys":["Enter"," "]}}}
 {"op":"setProps","id":6,"patch":{"state":{"drop":true}}}
@@ -5612,31 +5611,22 @@ exports[`spec §3: drop six-op tree, native validator and AX snapshot 1`] = `
 {"op":"setListeners","id":6,"flags":{"dragover":{"capture":false,"bubble":true,"preventDefault":true,"keys":[]},"dragleave":{"capture":false,"bubble":true,"preventDefault":false,"keys":[]},"drop":{"capture":false,"bubble":true,"preventDefault":true,"keys":[]}}}
 {"op":"setProps","id":12,"patch":{"preventDefault":{"keydown":["ArrowLeft","ArrowRight"]}}}
 {"op":"setListeners","id":12,"flags":{"keydown":{"capture":false,"bubble":true,"preventDefault":true,"keys":["ArrowLeft","ArrowRight"]}}}
-{"op":"setProps","id":14,"patch":{"metadata":{"symbol":"align.horizontal.left"}}}
 {"op":"setProps","id":14,"patch":{"preventDefault":{"keydown":["Enter"," "]}}}
 {"op":"setListeners","id":14,"flags":{"click":{"capture":false,"bubble":true,"preventDefault":false,"keys":[]},"keydown":{"capture":false,"bubble":true,"preventDefault":true,"keys":["Enter"," "]}}}
-{"op":"setProps","id":15,"patch":{"metadata":{"symbol":"align.horizontal.center"}}}
 {"op":"setProps","id":15,"patch":{"preventDefault":{"keydown":["Enter"," "]}}}
 {"op":"setListeners","id":15,"flags":{"click":{"capture":false,"bubble":true,"preventDefault":false,"keys":[]},"keydown":{"capture":false,"bubble":true,"preventDefault":true,"keys":["Enter"," "]}}}
-{"op":"setProps","id":16,"patch":{"metadata":{"symbol":"align.horizontal.right"}}}
 {"op":"setProps","id":16,"patch":{"preventDefault":{"keydown":["Enter"," "]}}}
 {"op":"setListeners","id":16,"flags":{"click":{"capture":false,"bubble":true,"preventDefault":false,"keys":[]},"keydown":{"capture":false,"bubble":true,"preventDefault":true,"keys":["Enter"," "]}}}
-{"op":"setProps","id":18,"patch":{"metadata":{"symbol":"align.vertical.top"}}}
 {"op":"setProps","id":18,"patch":{"preventDefault":{"keydown":["Enter"," "]}}}
 {"op":"setListeners","id":18,"flags":{"click":{"capture":false,"bubble":true,"preventDefault":false,"keys":[]},"keydown":{"capture":false,"bubble":true,"preventDefault":true,"keys":["Enter"," "]}}}
-{"op":"setProps","id":19,"patch":{"metadata":{"symbol":"align.vertical.center"}}}
 {"op":"setProps","id":19,"patch":{"preventDefault":{"keydown":["Enter"," "]}}}
 {"op":"setListeners","id":19,"flags":{"click":{"capture":false,"bubble":true,"preventDefault":false,"keys":[]},"keydown":{"capture":false,"bubble":true,"preventDefault":true,"keys":["Enter"," "]}}}
-{"op":"setProps","id":20,"patch":{"metadata":{"symbol":"align.vertical.bottom"}}}
 {"op":"setProps","id":20,"patch":{"preventDefault":{"keydown":["Enter"," "]}}}
 {"op":"setListeners","id":20,"flags":{"click":{"capture":false,"bubble":true,"preventDefault":false,"keys":[]},"keydown":{"capture":false,"bubble":true,"preventDefault":true,"keys":["Enter"," "]}}}
-{"op":"setProps","id":22,"patch":{"metadata":{"symbol":"distribute.horizontal.center"}}}
 {"op":"setProps","id":22,"patch":{"preventDefault":{"keydown":["Enter"," "]}}}
 {"op":"setListeners","id":22,"flags":{"click":{"capture":false,"bubble":true,"preventDefault":false,"keys":[]},"keydown":{"capture":false,"bubble":true,"preventDefault":true,"keys":["Enter"," "]}}}
-{"op":"setProps","id":23,"patch":{"metadata":{"symbol":"distribute.vertical.center"}}}
 {"op":"setProps","id":23,"patch":{"preventDefault":{"keydown":["Enter"," "]}}}
 {"op":"setListeners","id":23,"flags":{"click":{"capture":false,"bubble":true,"preventDefault":false,"keys":[]},"keydown":{"capture":false,"bubble":true,"preventDefault":true,"keys":["Enter"," "]}}}
-{"op":"setProps","id":31,"patch":{"metadata":{"symbol":"diamond"}}}
 {"op":"setProps","id":31,"patch":{"preventDefault":{"keydown":["Enter"," "]}}}
 {"op":"setListeners","id":31,"flags":{"click":{"capture":false,"bubble":true,"preventDefault":false,"keys":[]},"keydown":{"capture":false,"bubble":true,"preventDefault":true,"keys":["Enter"," "]}}}
 tree

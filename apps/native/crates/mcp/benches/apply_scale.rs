@@ -112,6 +112,7 @@ fn run(layers: usize) -> bool {
             if med < FRAME { "" } else { "  OVER A FRAME" }
         );
     }
+    drop(session);
     let _ = std::fs::remove_dir_all(&dir);
     ok
 }

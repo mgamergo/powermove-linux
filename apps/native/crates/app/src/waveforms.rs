@@ -265,7 +265,7 @@ pub fn layer_timing(root: &pm_model::Node, id: &str) -> Option<(f64, f64)> {
         layer
             .get("d")
             .and_then(|d| d.get(key))
-            .and_then(|n| n.get("v").unwrap_or(n).to_value().as_f64())
+            .and_then(|n| n.get("v").unwrap_or(n).as_f64())
             .filter(|v| v.is_finite())
             .unwrap_or(default)
     };

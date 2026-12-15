@@ -10,8 +10,6 @@
 //! projected edges); and the content is never drawn flat, ignoring the
 //! plane.
 
-mod support;
-
 use pm_protocol::color::Precision;
 use pm_protocol::common::Size;
 use pm_render::{RenderRequest, Renderer};

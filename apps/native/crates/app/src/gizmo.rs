@@ -26,6 +26,7 @@ mod effect_handles;
 mod marquee;
 #[path = "pen_tool.rs"]
 pub mod pen;
+#[cfg(target_os = "macos")]
 pub(crate) use pen::PointKey;
 
 #[path = "fly.rs"]
@@ -766,7 +767,7 @@ fn comp_focal_length(
     let comp = pm_kernel::model::comp_node(root, None).unwrap_or(root);
     let w = comp
         .get("w")
-        .and_then(|v| v.to_value().as_f64())
+        .and_then(pm_model::Node::as_f64)
         .unwrap_or(1920.0);
     let mut owner = id.to_owned();
     let mut cur = list
@@ -782,7 +783,7 @@ fn comp_focal_length(
         let is_g3d = pm_kernel::model::find_layer(root, g)
             .and_then(|at| pm_kernel::model::layer_at(root, &at))
             .and_then(|n| n.get("threeD"))
-            .and_then(|v| v.to_value().as_bool())
+            .and_then(pm_model::Node::as_bool)
             == Some(true);
         if is_g3d {
             owner = g.to_owned();
@@ -1064,7 +1065,7 @@ fn read_poses(
         let parametric = kind == "shape"
             && data
                 .and_then(|d| d.get("paths"))
-                .is_none_or(|paths| paths.to_value().as_array().is_none_or(|p| p.is_empty()));
+                .is_none_or(|paths| paths.as_array().is_none_or(|p| p.is_empty()));
         // Static content reads as stored; animated content is evaluated.
         let stored = |key: &str| {
             let v = data?.get(key)?.to_value();
@@ -1098,7 +1099,7 @@ fn read_poses(
         let rotation = number("rotation").unwrap_or(0.);
         let own_3d = layer
             .and_then(|l| l.get("threeD"))
-            .and_then(|v| v.to_value().as_bool())
+            .and_then(pm_model::Node::as_bool)
             == Some(true);
         let position_z = if own_3d {
             number("position.z").unwrap_or(0.)
@@ -1174,7 +1175,7 @@ fn read_poses(
                 let child_has_depth = descendants.iter().any(|child| {
                     layer_node(child)
                         .and_then(|layer| layer.get("threeD"))
-                        .and_then(|value| value.to_value().as_bool())
+                        .and_then(pm_model::Node::as_bool)
                         == Some(true)
                         && mirror.queries().active(None, child, time).unwrap_or(false)
                         && [
@@ -4249,7 +4250,7 @@ fn outline(p: &pm_kernel::Published, id: &str, time: f64) -> Option<[[f64; 2]; 4
     if !mirror.queries().active(None, id, time).unwrap_or(false) {
         return None;
     }
-    if layer.get("type").and_then(crate::node_string) == Some("group") {
+    if layer.get("type").and_then(pm_model::Node::as_str) == Some("group") {
         let list = pm_kernel::model::list_layers(root, None);
         let descendants = group_descendants(&list, id);
         let mut any_3d_child = false;
@@ -4322,8 +4323,8 @@ pub(crate) fn focused_group(p: &pm_kernel::Published) -> Option<String> {
     let comp = pm_kernel::model::comp_node(root, comp.as_deref())?;
     pm_kernel::model::layers_of(comp)
         .any(|layer| {
-            layer.get("id").and_then(crate::node_string) == Some(id)
-                && layer.get("type").and_then(crate::node_string) == Some("group")
+            layer.get("id").and_then(pm_model::Node::as_str) == Some(id)
+                && layer.get("type").and_then(pm_model::Node::as_str) == Some("group")
         })
         .then(|| id.to_owned())
 }
@@ -4393,7 +4394,7 @@ fn double_click_action(p: &pm_kernel::Published, press: Press) -> Option<DoubleC
     if info.kind == "precomp" {
         let loc = pm_kernel::model::find_layer(root, &hit)?;
         let layer = pm_kernel::model::layer_at(root, &loc)?;
-        let comp = layer.get("d")?.get("comp")?.to_value().as_str()?.to_owned();
+        let comp = layer.get("d")?.get("comp")?.as_str()?.to_owned();
         return Some(DoubleClick::Open(comp));
     }
     None
@@ -4424,8 +4425,8 @@ fn pick_target(p: &pm_kernel::Published, press: Press) -> Option<Option<String>>
     let parents: std::collections::HashMap<_, _> = pm_kernel::model::layers_of(comp)
         .filter_map(|layer| {
             Some((
-                layer.get("id").and_then(crate::node_string)?,
-                layer.get("group").and_then(crate::node_string)?,
+                layer.get("id").and_then(pm_model::Node::as_str)?,
+                layer.get("group").and_then(pm_model::Node::as_str)?,
             ))
         })
         .collect();
@@ -4973,21 +4974,23 @@ pub(crate) fn is_studio(p: &pm_kernel::Published, id: &str) -> bool {
         };
         if l.get("d")
             .and_then(|d| d.get("definition"))
-            .and_then(|d| d.to_value().as_str().map(str::to_owned))
+            .and_then(pm_model::Node::as_str)
+            .map(str::to_owned)
             .is_some_and(|d| d.starts_with("powermove.3d."))
         {
             return true;
         }
         if l.get("type")
-            .and_then(|v| v.to_value().as_str().map(str::to_owned))
+            .and_then(pm_model::Node::as_str)
+            .map(str::to_owned)
             .as_deref()
             == Some("null")
-            && l.get("threeD").and_then(|v| v.to_value().as_bool()) == Some(true)
+            && l.get("threeD").and_then(pm_model::Node::as_bool) == Some(true)
         {
             return l
                 .get("d")
                 .and_then(|d| d.get("studio3d"))
-                .and_then(|v| v.to_value().as_bool())
+                .and_then(pm_model::Node::as_bool)
                 == Some(true);
         }
         false

@@ -8,6 +8,13 @@ struct Resampling { dims: vec4u, prev_pos: vec4f, prev_fwd: vec4f, prev_right: v
 @group(2) @binding(2) var<storage, read_write> reservoirs_out: array<Reservoir>;
 var<private> reservoir_pixel: u32;
 var<private> reservoir_used: bool;
+
+fn begin_sampling(idx: u32) {
+  reservoir_pixel = idx;
+  reservoir_used = false;
+  reservoirs_out[idx] = Reservoir(vec4u(0u), vec4f(0.), vec4f(0.), vec4f(0.));
+}
+
 struct DirectCandidate { sample: LightSample, f: vec3f, importance: f32 }
 fn direct_candidate(li: u32, sample_seed: u32, p: vec3f, n: vec3f, v: vec3f, m: Material, w: Lobes, floor_hit: bool) -> DirectCandidate {
   let saved_seed = seed; seed = sample_seed;

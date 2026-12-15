@@ -1,5 +1,5 @@
 export { jsx, jsxs, Fragment } from "preact/jsx-runtime";
-import type { ComponentChildren, VNode, JSX as PreactJSX } from "preact";
+import type { ComponentChildren, JSX as PreactJSX } from "preact";
 import type { Primitive, Json, SurfaceEvent } from "./protocol";
 export interface SurfaceProps {
   children?: ComponentChildren;
@@ -91,6 +91,7 @@ export interface SurfaceProps {
 }
 export namespace JSX {
   export type Element = PreactJSX.Element;
+  export type IntrinsicAttributes = PreactJSX.IntrinsicAttributes;
   export type ElementType = Primitive | Exclude<PreactJSX.ElementType, string>;
   export type ElementChildrenAttribute = { children: unknown };
   export type IntrinsicElements = {

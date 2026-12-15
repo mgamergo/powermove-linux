@@ -45,6 +45,10 @@ pub(crate) fn rgba_bytes(width: u64, height: u64) -> Result<u64> {
         .ok_or_else(|| Error::Host("The image is too large to draw.".into()))
 }
 
+fn invalid() -> Error {
+    Error::Host("The source image cannot be decoded.".into())
+}
+
 impl Encoded {
     /// A decoded picture with no encoded form (a video's frame).
     pub fn frame(pixels: ImageData) -> Self {
@@ -60,7 +64,6 @@ impl Encoded {
     /// Decodes `bytes`. `admit` sees what the image will hold before anything
     /// large is allocated, and may refuse it.
     pub fn load(bytes: &[u8], mime: &str, admit: impl FnOnce(u64) -> Result<()>) -> Result<Self> {
-        let invalid = || Error::Host("The source image cannot be decoded.".into());
         if bytes.is_empty() {
             return Err(invalid());
         }
@@ -86,11 +89,11 @@ impl Encoded {
                 kind: Kind::Svg(Box::new(tree)),
             });
         }
-        let (width, height) = raster_size(bytes).ok_or_else(invalid)?;
-        let decoded = rgba_bytes(width, height)?;
-        let cost = decoded + encoded;
-        admit(cost)?;
-        let pixels = decode_raster(bytes, width, height).ok_or_else(invalid)?;
+        let mut cost = encoded;
+        let pixels = raster(bytes, |width, height| {
+            cost += rgba_bytes(width, height)?;
+            admit(cost)
+        })?;
         Ok(Self {
             bytes: bytes.into(),
             mime: sniff(bytes).unwrap_or(mime).into(),
@@ -208,7 +211,31 @@ pub(crate) fn jpeg(pixels: &ImageData, quality: f64) -> Result<Vec<u8>> {
     let data: &CFData = &data;
     Ok(data.to_vec())
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub(crate) fn jpeg(pixels: &ImageData, quality: f64) -> Result<Vec<u8>> {
+    // Composite straight alpha over black while packing the JPEG's RGB rows.
+    let rgb: Vec<_> = pixels
+        .bytes()
+        .chunks_exact(4)
+        .flat_map(|px| {
+            let alpha = u32::from(px[3]);
+            [0, 1, 2].map(|i| ((u32::from(px[i]) * alpha + 127) / 255) as u8)
+        })
+        .collect();
+    let mut bytes = Vec::new();
+    let quality = (quality.clamp(0.01, 1.0) * 100.).round() as u8;
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, quality)
+        .encode(
+            &rgb,
+            pixels.width(),
+            pixels.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .map_err(|_| Error::Host("The snapshot could not be encoded".into()))?;
+    Ok(bytes)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub(crate) fn jpeg(_: &ImageData, _: f64) -> Result<Vec<u8>> {
     Err(Error::Host("JPEG snapshots need ImageIO".into()))
 }
@@ -236,7 +263,7 @@ fn sniff(bytes: &[u8]) -> Option<&'static str> {
     })
 }
 
-fn demultiply(bytes: &mut [u8]) {
+pub(crate) fn demultiply(bytes: &mut [u8]) {
     for px in bytes.chunks_exact_mut(4) {
         let a = u32::from(px[3]);
         if a != 0 && a != 255 {
@@ -303,9 +330,12 @@ fn raster_size(bytes: &[u8]) -> Option<(u64, u64)> {
         (w, h)
     })
 }
-#[cfg(not(target_os = "macos"))]
-fn raster_size(_: &[u8]) -> Option<(u64, u64)> {
-    None
+
+#[cfg(target_os = "macos")]
+fn raster(bytes: &[u8], admit: impl FnOnce(u64, u64) -> Result<()>) -> Result<ImageData> {
+    let (width, height) = raster_size(bytes).ok_or_else(invalid)?;
+    admit(width, height)?;
+    decode_raster(bytes, width, height).ok_or_else(invalid)
 }
 
 #[cfg(target_os = "macos")]
@@ -382,7 +412,116 @@ pub(crate) fn rgba_of(image: &objc2_core_graphics::CGImage) -> Option<ImageData>
     ImageData::from_rgba(width as u32, height as u32, pixels).ok()
 }
 
-#[cfg(not(target_os = "macos"))]
-fn decode_raster(_: &[u8], _: u64, _: u64) -> Option<ImageData> {
-    None
+#[cfg(target_os = "linux")]
+fn raster(bytes: &[u8], admit: impl FnOnce(u64, u64) -> Result<()>) -> Result<ImageData> {
+    use image::{DynamicImage, ImageDecoder, ImageReader, metadata::Cicp};
+    use moxcms::{ColorProfile, DataColorSpace, Layout};
+
+    let reader = ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| invalid())?;
+    let mut decoder = reader.into_decoder().map_err(|_| invalid())?;
+    let (width, height) = decoder.dimensions();
+    admit(width.into(), height.into())?;
+    let orientation = decoder.orientation().map_err(|_| invalid())?;
+    let profile = decoder.icc_profile().map_err(|_| invalid())?;
+    let mut image = DynamicImage::from_decoder(decoder).map_err(|_| invalid())?;
+    image.apply_orientation(orientation);
+    let (width, height) = (image.width(), image.height());
+    let pixels = if let Some(icc) = profile {
+        let source = ColorProfile::new_from_slice(&icc).map_err(|_| invalid())?;
+        let target = ColorProfile::new_srgb();
+        match source.color_space {
+            DataColorSpace::Rgb => {
+                let mut pixels = image.into_rgba8().into_raw();
+                source
+                    .create_in_place_transform_8bit(Layout::Rgba, &target, Default::default())
+                    .and_then(|transform| transform.transform(&mut pixels))
+                    .map_err(|_| invalid())?;
+                pixels
+            }
+            DataColorSpace::Gray => {
+                let gray = image.into_luma_alpha8();
+                let mut pixels = vec![0; gray.len() * 2];
+                source
+                    .create_transform_8bit(
+                        Layout::GrayAlpha,
+                        &target,
+                        Layout::Rgba,
+                        Default::default(),
+                    )
+                    .and_then(|transform| transform.transform(&gray, &mut pixels))
+                    .map_err(|_| invalid())?;
+                pixels
+            }
+            _ => return Err(invalid()),
+        }
+    } else {
+        image
+            .apply_color_space(Cicp::SRGB, Default::default())
+            .map_err(|_| invalid())?;
+        image.into_rgba8().into_raw()
+    };
+    ImageData::from_rgba(width, height, pixels).map_err(|_| invalid())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn raster(_: &[u8], _: impl FnOnce(u64, u64) -> Result<()>) -> Result<ImageData> {
+    Err(invalid())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+    use moxcms::ColorProfile;
+
+    #[test]
+    fn approves_the_full_cost_before_decoding_and_honors_orientation_and_alpha() {
+        let mut bytes = Vec::new();
+        let mut png = PngEncoder::new(&mut bytes);
+        // Little-endian TIFF with one orientation entry (rotate 90 degrees clockwise).
+        png.set_exif_metadata(
+            b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0".to_vec(),
+        )
+        .unwrap();
+        png.set_icc_profile(ColorProfile::new_srgb().encode().unwrap())
+            .unwrap();
+        png.write_image(
+            &[255, 0, 0, 127, 0, 255, 0, 255],
+            2,
+            1,
+            ExtendedColorType::Rgba8,
+        )
+        .unwrap();
+
+        let denied = Encoded::load(&bytes, "", |cost| {
+            assert_eq!(cost, bytes.len() as u64 + 8);
+            Err(Error::Quota("image memory"))
+        });
+        assert!(matches!(denied, Err(Error::Quota("image memory"))));
+        let image = Encoded::load(&bytes, "", |_| Ok(())).unwrap();
+        assert_eq!((image.width, image.height), (1, 2));
+        let pixels = image.pixels(None).unwrap();
+        assert_eq!(pixels.bytes()[3], 127);
+        assert_eq!(pixels.bytes()[7], 255);
+        assert!(pixels.bytes()[0] >= 253 && pixels.bytes()[5] >= 253);
+    }
+
+    #[test]
+    fn gray_profile_preserves_alpha_and_jpeg_flattens_against_black() {
+        let mut bytes = Vec::new();
+        let mut png = PngEncoder::new(&mut bytes);
+        png.set_icc_profile(ColorProfile::new_gray_with_gamma(2.2).encode().unwrap())
+            .unwrap();
+        png.write_image(&[255, 64], 1, 1, ExtendedColorType::La8)
+            .unwrap();
+        let image = raster(&bytes, |_, _| Ok(())).unwrap();
+        assert_eq!(image.bytes()[3], 64);
+        assert!(image.bytes()[..3].iter().all(|&v| v >= 253));
+        let jpeg = jpeg(&image, 1.).unwrap();
+        let flattened = raster(&jpeg, |_, _| Ok(())).unwrap();
+        assert_eq!(flattened.bytes()[3], 255);
+        assert!(flattened.bytes()[..3].iter().all(|&v| v.abs_diff(64) <= 2));
+    }
 }

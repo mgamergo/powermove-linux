@@ -40,6 +40,7 @@ pub mod media_jobs;
 pub mod save;
 mod transaction;
 
+use indexmap::IndexMap;
 use std::collections::HashSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -129,27 +130,35 @@ impl MediaEntry {
     /// file sat on Opening for minutes). An item's own digest proves its bytes.
     pub fn copy_to(&self, destination: &Path) -> Result<(), ProjectIoError> {
         use std::io::{Read, Seek, SeekFrom, Write};
-        let mut input: Box<dyn Read> = match &self.source {
-            MediaSource::Memory(bytes) => Box::new(std::io::Cursor::new(bytes.clone())),
-            MediaSource::File { path, length, .. } => {
+        enum Input<'a> {
+            Bytes(&'a [u8]),
+            File(std::io::Take<File>, Option<&'a str>),
+        }
+        let input = match &self.source {
+            MediaSource::Memory(bytes) => Input::Bytes(bytes),
+            MediaSource::File {
+                path,
+                length,
+                sha256,
+            } => {
                 let file = File::open(path).map_err(|e| io_err(path, e))?;
                 if file.metadata().map_err(|e| io_err(path, e))?.len() != *length {
                     return Err(ProjectIoError::Invalid("Media source changed".into()));
                 }
-                Box::new(file.take(*length))
+                Input::File(file.take(*length), sha256.as_deref())
             }
             MediaSource::Embedded {
                 file,
                 offset,
                 length,
-                ..
+                sha256,
             } => {
                 file.check(false)?;
                 let mut input = File::open(&file.path).map_err(|e| io_err(&file.path, e))?;
                 input
                     .seek(SeekFrom::Start(*offset))
                     .map_err(|e| io_err(&file.path, e))?;
-                Box::new(input.take(*length))
+                Input::File(input.take(*length), sha256.as_deref())
             }
         };
         let mut options = std::fs::OpenOptions::new();
@@ -163,31 +172,32 @@ impl MediaEntry {
             .open(destination)
             .map_err(|e| io_err(destination, e))?;
         let result = (|| {
-            let mut total = 0;
-            let mut digest = Sha256::new();
-            let mut buffer = vec![0; 1 << 20];
-            loop {
-                let n = input
-                    .read(&mut buffer)
-                    .map_err(|e| io_err(destination, e))?;
-                if n == 0 {
-                    break;
+            let dest_err = |e| io_err(destination, e);
+            let valid = match input {
+                Input::Bytes(bytes) => {
+                    output.write_all(bytes).map_err(dest_err)?;
+                    true
                 }
-                output
-                    .write_all(&buffer[..n])
-                    .map_err(|e| io_err(destination, e))?;
-                digest.update(&buffer[..n]);
-                total += n as u64;
-            }
-            let hash = match &self.source {
-                MediaSource::Embedded { sha256, .. } | MediaSource::File { sha256, .. } => {
-                    sha256.as_deref()
+                // PMV3 and some imports have no digest. Keep the range limit
+                // and exact length check while allowing direct file copies.
+                Input::File(mut reader, None) => {
+                    std::io::copy(&mut reader, &mut output).map_err(dest_err)? == self.length()
                 }
-                _ => None,
+                Input::File(mut reader, Some(expected)) => {
+                    let mut digest = Sha256::new();
+                    let mut buffer = vec![0; reader.limit().min(1 << 20) as usize];
+                    while reader.limit() != 0 {
+                        let n = reader.read(&mut buffer).map_err(dest_err)?;
+                        if n == 0 {
+                            break;
+                        }
+                        output.write_all(&buffer[..n]).map_err(dest_err)?;
+                        digest.update(&buffer[..n]);
+                    }
+                    reader.limit() == 0 && expected == durable::hex(&digest.finalize())
+                }
             };
-            if total != self.length()
-                || hash.is_some_and(|hash| hash != durable::hex(&digest.finalize()))
-            {
+            if !valid {
                 return Err(ProjectIoError::Invalid(
                     "Media source length or checksum changed".into(),
                 ));
@@ -210,16 +220,19 @@ impl MediaEntry {
     }
 }
 
-/// Embedded media by asset id, in file order.
+/// Provenance is independent of whether the bytes are in a file or memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Provenance {
+    Owned,
+    Linked,
+    ProxyOnly,
+}
+
+/// Media by asset id, in file order. The entry and its provenance change
+/// together, including when an edit replaces the bytes of an existing id.
 #[derive(Clone, Debug, Default)]
 pub struct MediaTable {
-    entries: Arc<Vec<MediaEntry>>,
-    /// Explicit provenance, independent of File vs Memory. Generated/imported
-    /// owned files must never be mistaken for source links.
-    linked: Arc<HashSet<JsString>>,
-    /// Bytes known to be a playback proxy whatever the asset record says
-    /// (the first launch found the original gone). Never an export's original.
-    proxy_only: Arc<HashSet<JsString>>,
+    entries: Arc<IndexMap<JsString, (MediaEntry, Provenance)>>,
 }
 
 impl MediaTable {
@@ -229,7 +242,7 @@ impl MediaTable {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &MediaEntry> {
-        self.entries.iter()
+        self.entries.values().map(|(entry, _)| entry)
     }
 
     pub fn len(&self) -> usize {
@@ -241,18 +254,16 @@ impl MediaTable {
     }
 
     pub fn get(&self, id: &str) -> Option<&MediaEntry> {
-        self.entries.iter().find(|e| e.id == *id)
+        self.entries.get(id.as_bytes()).map(|(entry, _)| entry)
     }
 
     /// Adds or replaces an entry by id; an existing id keeps its position.
     pub fn insert(&mut self, entry: MediaEntry) {
-        Arc::make_mut(&mut self.linked).remove(&entry.id);
-        Arc::make_mut(&mut self.proxy_only).remove(&entry.id);
-        let entries = Arc::make_mut(&mut self.entries);
-        match entries.iter_mut().find(|e| e.id == entry.id) {
-            Some(slot) => *slot = entry,
-            None => entries.push(entry),
-        }
+        self.store(entry, Provenance::Owned);
+    }
+
+    fn store(&mut self, entry: MediaEntry, provenance: Provenance) {
+        Arc::make_mut(&mut self.entries).insert(entry.id.clone(), (entry, provenance));
     }
 
     /// Register a source link after admission has verified its complete digest.
@@ -266,33 +277,31 @@ impl MediaTable {
                 "A source link needs a verified SHA-256.".into(),
             ));
         }
-        let id = entry.id.clone();
-        self.insert(entry);
-        Arc::make_mut(&mut self.linked).insert(id);
+        self.store(entry, Provenance::Linked);
         Ok(())
     }
 
     pub fn is_linked(&self, id: &JsString) -> bool {
-        self.linked.contains(id)
+        matches!(self.entries.get(id), Some((_, Provenance::Linked)))
     }
 
     /// Adds bytes that are a playback proxy of an original that is gone.
     pub fn insert_proxy_only(&mut self, entry: MediaEntry) {
-        let id = entry.id.clone();
-        self.insert(entry);
-        Arc::make_mut(&mut self.proxy_only).insert(id);
+        self.store(entry, Provenance::ProxyOnly);
     }
 
     /// Whether `id`'s bytes are a proxy whose original is gone.
     pub fn is_proxy_only(&self, id: &str) -> bool {
-        self.proxy_only.iter().any(|p| *p == *id)
+        matches!(
+            self.entries.get(id.as_bytes()),
+            Some((_, Provenance::ProxyOnly))
+        )
     }
 
     pub fn remove(&mut self, id: &str) -> Option<MediaEntry> {
-        let pos = self.entries.iter().position(|e| e.id == *id)?;
-        let entry = Arc::make_mut(&mut self.entries).remove(pos);
-        Arc::make_mut(&mut self.linked).remove(&entry.id);
-        Arc::make_mut(&mut self.proxy_only).remove(&entry.id);
+        // A miss must not copy a published snapshot or change its identity.
+        let index = self.entries.get_index_of(id.as_bytes())?;
+        let (_, (entry, _)) = Arc::make_mut(&mut self.entries).shift_remove_index(index)?;
         Some(entry)
     }
 }

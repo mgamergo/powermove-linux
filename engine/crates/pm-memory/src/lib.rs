@@ -9,6 +9,11 @@ use std::{
     },
 };
 
+#[cfg(unix)]
+mod process;
+#[cfg(unix)]
+pub use process::ProcessUsage;
+
 const MIB: u64 = 1 << 20;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pressure {

@@ -4,9 +4,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicBool, Ordering},
-    mpsc,
 };
 
 use pm_glsl::{Failure, Key};
@@ -16,6 +15,7 @@ use pm_protocol::definitions::DefinitionKind;
 use super::fallback::{FallbackPixels, FallbackRequest, FallbackStore};
 use super::plan::{ProgramRef, ShaderSource};
 use crate::effects::program::{Call, GpuProgram};
+use crate::prewarm::{Compiler, JobQueue};
 
 pub(crate) const OUTPUT_CACHE_CAP: u64 = 32 << 20;
 const OUTPUT_CACHE_ENTRIES: usize = 256;
@@ -267,87 +267,38 @@ struct BuiltShader {
 /// layers ahead of their first visible frame (matching `effects::prewarm`).
 #[derive(Default)]
 struct ShaderPrewarm {
-    worker: Option<(
-        crate::effects::prewarm::JobQueue<PrewarmJob>,
-        Mutex<mpsc::Receiver<BuiltShader>>,
-    )>,
+    worker: Option<Compiler<PrewarmJob, BuiltShader>>,
     in_flight: HashSet<Key>,
 }
 
-impl Drop for ShaderPrewarm {
-    fn drop(&mut self) {
-        if let Some((jobs, _)) = &self.worker {
-            jobs.clear();
-        }
-    }
-}
-
 impl ShaderPrewarm {
-    fn worker(&mut self) -> Option<&crate::effects::prewarm::JobQueue<PrewarmJob>> {
+    fn worker(&mut self) -> Option<&JobQueue<PrewarmJob>> {
         if self.worker.is_none() {
-            let (jobs, rx, pending) = crate::effects::prewarm::JobQueue::<PrewarmJob>::new();
-            let (tx, done) = mpsc::channel::<BuiltShader>();
-            // While one job compiles its Metal pipeline, another can use
-            // the reserved background compiler permit.
-            let rx = Arc::new(Mutex::new(rx));
-            let mut workers = 0;
-            for index in 0..2 {
-                let (rx, pending, tx) = (rx.clone(), pending.clone(), tx.clone());
-                let spawned = std::thread::Builder::new()
-                    .name(format!("pm-shader-prewarm-{index}"))
-                    .spawn(move || {
-                        pm_glsl::compiler::background_worker();
-                        loop {
-                            let job = {
-                                let rx = rx.lock().unwrap_or_else(|e| e.into_inner());
-                                if rx.recv().is_err() {
-                                    break;
-                                }
-                                pending
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .pop_front()
-                            };
-                            let Some(job) = job else { continue };
-                            let result =
-                                match super::translate::verdict(&job.source, job.line_offset).1 {
-                                    super::translate::Verdict::Ready(prepared) => Some(
-                                        prepared
-                                            .as_ref()
-                                            .as_ref()
-                                            .map_err(|f| f.clone())
-                                            .and_then(|p| p.finish())
-                                            .and_then(|p| {
-                                                GpuProgram::new(&job.device, p, "pm shader layer")
-                                            })
-                                            .and_then(|mut program| {
-                                                program.pipeline(&job.device, job.format)?;
-                                                Ok(program)
-                                            }),
-                                    ),
-                                    super::translate::Verdict::Refused(_) => None,
-                                    super::translate::Verdict::NeedsFallback(f) => {
-                                        f.stage.retryable().then_some(Err(f))
-                                    }
-                                };
-                            if tx
-                                .send(BuiltShader {
-                                    key: job.key,
-                                    result,
-                                })
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                    })
-                    .is_ok();
-                workers += usize::from(spawned);
-            }
-            if workers == 0 {
-                return None;
-            }
-            self.worker = Some((jobs, Mutex::new(done)));
+            // One build can use the compiler permit while another is in the GPU driver.
+            self.worker = JobQueue::start("pm-shader-prewarm", 2, |job: PrewarmJob| {
+                let result = match super::translate::verdict(&job.source, job.line_offset).1 {
+                    super::translate::Verdict::Ready(prepared) => Some(
+                        prepared
+                            .as_ref()
+                            .as_ref()
+                            .map_err(|f| f.clone())
+                            .and_then(|p| p.finish())
+                            .and_then(|p| GpuProgram::new(&job.device, p, "pm shader layer"))
+                            .and_then(|mut program| {
+                                program.pipeline(&job.device, job.format)?;
+                                Ok(program)
+                            }),
+                    ),
+                    super::translate::Verdict::Refused(_) => None,
+                    super::translate::Verdict::NeedsFallback(f) => {
+                        f.stage.retryable().then_some(Err(f))
+                    }
+                };
+                BuiltShader {
+                    key: job.key,
+                    result,
+                }
+            });
         }
         self.worker.as_ref().map(|(jobs, _)| jobs)
     }

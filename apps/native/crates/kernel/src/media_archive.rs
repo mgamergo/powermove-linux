@@ -5,6 +5,7 @@ use crate::{
     error::io_err,
     project_io::{MediaEntry, MediaSource},
 };
+use pm_hash::hex;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
@@ -17,26 +18,7 @@ use std::{
 /// renames and moves, from its size and three 64 KiB samples (start, middle,
 /// end), so it never reads a whole file. `v2:<size>:<sha256 hex>`.
 pub fn sampled_fingerprint(path: &Path, size: u64) -> std::io::Result<String> {
-    use std::io::{Seek, SeekFrom};
-    const SAMPLE: u64 = 64 << 10;
-    let sample = SAMPLE.min(size);
-    let mut digest = Sha256::new();
-    digest.update(format!("powermove-media-v2\n{size}\n"));
-    let mut file = File::open(path)?;
-    let mut offsets = vec![0, (size - sample) / 2, size - sample];
-    offsets.dedup();
-    let mut buffer = vec![0; sample as usize];
-    for offset in offsets {
-        file.seek(SeekFrom::Start(offset))?;
-        file.read_exact(&mut buffer)?;
-        digest.update(&buffer);
-    }
-    let hex = digest
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    Ok(format!("v2:{size}:{hex}"))
+    pm_hash::sampled_fingerprint(&File::open(path)?, 0, size)
 }
 
 #[derive(Clone, Debug)]
@@ -320,9 +302,6 @@ pub(crate) fn valid_hash(hash: &str) -> bool {
         && hash
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 fn digest_file(path: &Path) -> Result<(String, u64), ProjectIoError> {
     let mut options = OpenOptions::new();

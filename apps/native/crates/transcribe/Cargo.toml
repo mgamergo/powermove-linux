@@ -16,3 +16,6 @@ sha2 = "0.10"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 matrixmultiply = "0.3"
+
+[dev-dependencies]
+pm-memory = { path = "../../../../engine/crates/pm-memory" }

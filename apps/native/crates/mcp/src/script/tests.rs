@@ -1,7 +1,7 @@
 use super::*;
 use pm_kernel::state::{Registration, StateOp, StateTransaction};
 
-fn builtin() -> Registry {
+fn builtin() -> Arc<Registry> {
     registry(&StateSnapshot::seeded(), None)
 }
 
@@ -29,6 +29,27 @@ fn with_extension(project: &str) -> StateSnapshot {
         })
         .unwrap()
         .0
+}
+
+#[test]
+fn a_new_parameter_step_invalidates_the_library_even_with_identical_types() {
+    let mut state = with_extension("p1");
+    let before = registry(&state, Some("p1"));
+    let old = library(&before);
+    let registrations = Arc::make_mut(&mut state.registries);
+    let entry = registrations
+        .get_mut("effects")
+        .unwrap()
+        .iter_mut()
+        .find(|e| e.id == "filmHalation")
+        .unwrap();
+    let mut definition = crate::json_value(&entry.definition);
+    definition["params"][0]["step"] = json!(0.125);
+    entry.definition = crate::model(&definition);
+    let after = registry(&state, Some("p1"));
+    assert_eq!(before.full_declarations(), after.full_declarations());
+    assert_ne!(old, library(&after));
+    assert_eq!(old, library(&before));
 }
 
 #[test]
@@ -186,7 +207,7 @@ fn every_catalog_capability_is_reachable_from_pm_or_listed() {
             "{name} is neither in pm nor listed for agents"
         );
     }
-    for name in &reachable {
+    for name in reachable {
         assert!(catalog::spec(name).is_some(), "{name}");
     }
     // Seeing tools whose data a script can use are in both.

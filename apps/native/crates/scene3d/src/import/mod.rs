@@ -7,7 +7,6 @@ mod format_tests;
 mod mesh;
 #[cfg(target_os = "macos")]
 mod modelio;
-mod obj;
 mod off;
 pub mod path;
 mod ply;
@@ -20,9 +19,16 @@ mod three_mf;
 mod usd_mtlx;
 mod xml;
 use crate::{Error, Result, fail};
-pub use obj::ImportFile;
-use pm_geom3d::{gltf, model_import::glb::GlbWriter};
+pub use pm_geom3d::obj::ImportFile;
+use pm_geom3d::{gltf, model_import::glb::GlbWriter, obj};
 use serde_json::json;
+
+impl From<pm_geom3d::model_import::Error> for Error {
+    fn from(error: pm_geom3d::model_import::Error) -> Self {
+        Self(error.0)
+    }
+}
+
 type ResolveCompanion<'a> = dyn FnMut(&str) -> Result<Option<Vec<u8>>> + Send + 'a;
 
 pub const MAX_BYTES: usize = 512 * 1024 * 1024;
@@ -180,7 +186,7 @@ fn prepare_model(
         load("converted.glb", &converted)?;
         (replace_ext(&f.name, "glb"), converted)
     } else if e == "obj" && files.len() > 1 {
-        match obj::prepare_import(&files).map_err(|e| Error(e.to_string()))? {
+        match obj::prepare_studio_import(files)? {
             obj::Prepared::Glb { name, bytes } => {
                 load(&name, &bytes)?;
                 (name, bytes)

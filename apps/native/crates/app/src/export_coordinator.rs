@@ -249,15 +249,29 @@ impl AgentExport {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 impl Controller {
     pub fn choose_builtin_export_destination(&mut self, options: Value, cx: &mut Context<Self>) {
-        let Some(runtime) = self.builtins.runtime.clone() else { return; };
-        let Some(p) = self.published.clone() else { return; };
+        let Some(runtime) = self.builtins.runtime.clone() else {
+            return;
+        };
+        let Some(p) = self.published.clone() else {
+            return;
+        };
         let typed = match pm_builtins::delivery::options(&options) {
             Ok(options) if self.builtins.export_job.is_none() => options,
-            _ => { let _ = runtime.observe_export_destination(Value::Null); return; }
+            _ => {
+                let _ = runtime.observe_export_destination(Value::Null);
+                return;
+            }
         };
         let document = p.snapshot.doc_id;
-        let filename = format!("{}.{}", p.snapshot.root().and_then(|r| r.get("name"))
-            .and_then(crate::node_string).unwrap_or("Untitled"), typed.format.extension());
+        let filename = format!(
+            "{}.{}",
+            p.snapshot
+                .root()
+                .and_then(|r| r.get("name"))
+                .and_then(pm_model::Node::as_str)
+                .unwrap_or("Untitled"),
+            typed.format.extension()
+        );
         let profile = self.profile.clone();
         let project_path = self.path.clone();
         let project = p.project.clone();
@@ -375,7 +389,7 @@ impl Controller {
             p.snapshot
                 .root()
                 .and_then(|r| r.get("name"))
-                .and_then(crate::node_string)
+                .and_then(pm_model::Node::as_str)
                 .unwrap_or("Untitled"),
             typed.format.extension()
         );
@@ -835,7 +849,7 @@ async fn observe_polled(
     runtime: &pm_builtins::Builtins,
     run: Value,
 ) {
-    if let Ok(mut ticket) = runtime.observe_export(run) {
+    if let Ok(ticket) = runtime.observe_export(run) {
         loop {
             if ticket.try_take().is_some() {
                 break;
@@ -933,7 +947,7 @@ async fn execute(
                 .snapshot
                 .root()
                 .and_then(|r| r.get("name"))
-                .and_then(crate::node_string)
+                .and_then(pm_model::Node::as_str)
                 .unwrap_or("Untitled");
             let queued = {
                 let mut tasks = tasks.lock().unwrap();
@@ -1370,7 +1384,8 @@ async fn execute_inner(
     let mut pace = Pace::default();
     let mut shown = Preview::default();
     let mut cancellation_sent = false;
-    let mut queue_foreground: Option<bool> = None;
+    #[cfg(target_os = "macos")]
+    let mut queue_foreground = None;
     loop {
         #[cfg(target_os = "macos")]
         if frozen.queue.is_some() {
@@ -1866,9 +1881,18 @@ pub(crate) fn migrate_linux_queue_record(record: &Value) -> Result<Value, String
 
 impl Frozen {
     fn record(&self) -> Result<Value, String> {
-        let root = self.publication.snapshot.root().ok_or("Missing queued composition")?;
-        let comp = pm_kernel::model::comp_node(root, self.publication.snapshot.open_comp().as_deref());
-        let name = comp.and_then(|c| c.get("name")).or_else(|| root.get("name")).and_then(crate::node_string).unwrap_or("Untitled");
+        let root = self
+            .publication
+            .snapshot
+            .root()
+            .ok_or("Missing queued composition")?;
+        let comp =
+            pm_kernel::model::comp_node(root, self.publication.snapshot.open_comp().as_deref());
+        let name = comp
+            .and_then(|c| c.get("name"))
+            .or_else(|| root.get("name"))
+            .and_then(pm_model::Node::as_str)
+            .unwrap_or("Untitled");
         Ok(json!({"name":name,
             "project": self.publication.project, "document": pm_model::json::to_canonical_string(root),
             "options": self.options, "originals": frozen_record_paths(&self.media.originals), "proxies":frozen_record_paths(&self.media.proxies),

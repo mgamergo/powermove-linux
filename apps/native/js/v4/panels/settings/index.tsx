@@ -1,7 +1,7 @@
 import { useLayoutEffect, useState } from "preact/hooks";
 import type { ComponentChildren } from "preact";
 import * as UI from "../../src/components";
-import type { Json, SurfaceEvent } from "../../src/protocol";
+import type { SurfaceEvent } from "../../src/protocol";
 import {
   type ExtensionType,
   sectionCopy,

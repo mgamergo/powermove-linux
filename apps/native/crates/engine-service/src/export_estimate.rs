@@ -438,18 +438,10 @@ impl Calibration {
         )?;
         let render_target = Size::new(dimensions.width, dimensions.height);
         let small = calibration_size(render_target);
-        let value = scene
-            .doc
-            .to_value()
-            .ok_or("empty export estimate document")?;
-        let canonical: serde_json::Value =
-            serde_json::from_str(&pm_model::json::to_canonical_string(&value))
-                .map_err(|e| e.to_string())?;
-        let fps = pm_model::ingest::IngestRate::of_composition(&pm_scene3d::to_model(
-            &canonical["comps"][&scene.comp],
-        ))
-        .map_err(|e| e.to_string())?
-        .fps;
+        let comp = pm_eval::Comp::resolve(&scene.doc, &scene.comp).map_err(|e| e.to_string())?;
+        let fps = pm_model::IngestRate::of_composition(comp.node())
+            .map_err(|e| e.to_string())?
+            .fps;
         let frame_time = |frame: u64| -> Result<i64, String> {
             let offset =
                 pm_time::ticks_from_seconds(frame as f64 / fps).map_err(|e| e.to_string())?;

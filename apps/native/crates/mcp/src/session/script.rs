@@ -298,71 +298,6 @@ fn validate_script_args(args: &Value) -> Result<()> {
     Ok(())
 }
 
-struct CachedScriptBundle {
-    key: (usize, usize, Option<String>),
-    registries:
-        Arc<std::collections::BTreeMap<String, Vec<pm_kernel::state::Registration>>>,
-    extensions: Arc<std::collections::BTreeMap<String, pm_kernel::state::ExtensionEntry>>,
-    registry: script::Registry,
-    declarations: String,
-    library: String,
-}
-
-fn script_bundle(
-    state: &pm_kernel::state::StateSnapshot,
-    project: Option<&str>,
-) -> Arc<CachedScriptBundle> {
-    static CACHE: std::sync::OnceLock<Mutex<Vec<Arc<CachedScriptBundle>>>> =
-        std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
-    let reg_ptr = Arc::as_ptr(&state.registries) as usize;
-    let ext_ptr = Arc::as_ptr(&state.extensions) as usize;
-    if let Ok(guard) = cache.lock()
-        && let Some(hit) = guard.iter().find(|entry| {
-            entry.key.0 == reg_ptr
-                && entry.key.1 == ext_ptr
-                && entry.key.2.as_deref() == project
-                && Arc::ptr_eq(&entry.registries, &state.registries)
-                && Arc::ptr_eq(&entry.extensions, &state.extensions)
-        })
-    {
-        return Arc::clone(hit);
-    }
-    let registry = script::registry(state, project);
-    let declarations = script::declarations(&registry);
-    let library = script::library(&registry);
-    let bundle = Arc::new(CachedScriptBundle {
-        key: (reg_ptr, ext_ptr, project.map(str::to_owned)),
-        registries: Arc::clone(&state.registries),
-        extensions: Arc::clone(&state.extensions),
-        registry,
-        declarations,
-        library,
-    });
-    if let Ok(mut guard) = cache.lock() {
-        if guard.len() >= 16 {
-            guard.remove(0);
-        }
-        guard.push(Arc::clone(&bundle));
-    }
-    bundle
-}
-
-fn cached_script_tools(allowed: &dyn Fn(&str) -> bool) -> Vec<String> {
-    static API_TOOLS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    let base = API_TOOLS.get_or_init(script::api_tools);
-    let mut tools: Vec<String> = base.iter().filter(|t| allowed(t)).cloned().collect();
-    tools.push(SHOW.to_owned());
-    tools.push(STATE.to_owned());
-    tools.push(RESULT.to_owned());
-    tools.push(UI.to_owned());
-    tools.push(crate::control_plane::CONTROL.to_owned());
-    tools.push(SKILLS.to_owned());
-    tools.push(PROGRESS.to_owned());
-    tools.push(CARD.to_owned());
-    tools
-}
-
 impl McpSession {
     /// The tool as a direct MCP call.
     pub(super) fn call_script(&mut self, args: &Value) -> Value {
@@ -402,9 +337,10 @@ impl McpSession {
         // is part of a transcription's answer (w262: a kept read went on
         // naming the old speakers after every correction).
         let assigned = if name == "transcribe_media" {
-            asset_node
-                .get("speakers")
-                .map_or_else(|| Value::Null.to_string(), |n| crate::json_value(&n.to_value()).to_string())
+            asset_node.get("speakers").map_or_else(
+                || Value::Null.to_string(),
+                |n| crate::json_value(n).to_string(),
+            )
         } else {
             String::new()
         };
@@ -1023,10 +959,10 @@ impl McpSession {
 
     /// The registry this session's scripts are typed against: its project's
     /// (installed extension effects included).
-    pub(crate) fn script_registry(&self) -> script::Registry {
-        let project = self.active.as_ref().and_then(|s| s.project.clone());
+    pub(crate) fn script_registry(&self) -> Arc<script::Registry> {
+        let project = self.active.as_ref().and_then(|s| s.project.as_deref());
         match self.host.lock() {
-            Ok(host) => host.script_registry(project.as_deref()),
+            Ok(host) => host.script_registry(project),
             Err(_) => script::registry(&pm_kernel::state::StateSnapshot::seeded(), None),
         }
     }
@@ -1049,16 +985,12 @@ impl McpSession {
             if args.get("script").is_some() {
                 return Err(Error::invalid("Pass script or types, not both."));
             }
-            let project = self.active.as_ref().and_then(|s| s.project.as_deref());
-            let bundle = match self.host.lock() {
-                Ok(host) => script_bundle(&host.state(), project),
-                Err(_) => script_bundle(&pm_kernel::state::StateSnapshot::seeded(), None),
-            };
+            let registry = self.script_registry();
             // Every topic found is answered; one not found says so beside
             // the others (w261: one unknown name failed the whole read).
             let (mut out, mut missing) = (vec![], vec![]);
             for name in types.iter().filter_map(Value::as_str) {
-                match script::topic(&bundle.registry, name) {
+                match script::topic(&registry, name) {
                     Ok(text) => out.push(text),
                     Err(why) => missing.push(why),
                 }
@@ -1087,13 +1019,13 @@ impl McpSession {
         let deadline = Instant::now() + wall;
         // Build the Stop predicate BEFORE type-checking so Stop and
         // `timeoutSeconds` cancel the checker in flight (Sol #1).
-        let (bundle, grants) = match self.host.lock() {
+        let (registry, grants) = match self.host.lock() {
             Ok(host) => (
-                script_bundle(&host.state(), project.as_deref()),
+                host.script_registry(project.as_deref()),
                 host.agent_grants.clone(),
             ),
             Err(_) => (
-                script_bundle(&pm_kernel::state::StateSnapshot::seeded(), None),
+                script::registry(&pm_kernel::state::StateSnapshot::seeded(), None),
                 None,
             ),
         };
@@ -1111,7 +1043,7 @@ impl McpSession {
         let wrapped = format!("async function __main() {{{source}\n}}");
         let started = Instant::now();
         let found = pm_runtime_v8::type_check_with(
-            &bundle.declarations,
+            registry.full_declarations(),
             &wrapped,
             wall,
             Some(stop_check.clone()),
@@ -1175,8 +1107,8 @@ impl McpSession {
         Ok(Plan::Run(Box::new(Script {
             source,
             api: ScriptApi {
-                library: bundle.library.clone(),
-                tools: cached_script_tools(allowed),
+                library: script::library(&registry),
+                tools: script::script_tools(allowed),
             },
             checked_ms,
             label,

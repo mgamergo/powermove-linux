@@ -50,11 +50,8 @@
 //!
 //! Runs without the harness (the CoreText registry needs the main thread).
 
-#[path = "support/pending.rs"]
-mod pending;
-#[path = "support/quality.rs"]
-mod quality;
-mod support;
+#[cfg(target_os = "macos")]
+use support::{pending, quality};
 
 #[cfg(target_os = "macos")]
 fn stats_json(s: &pm_reference::compare::Stats) -> serde_json::Value {

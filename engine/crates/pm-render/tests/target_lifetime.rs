@@ -7,8 +7,6 @@
 //! (`Renderer::set_early_target_release(false)`), in a preview, a final
 //! frame, a crop, and with the depth and id surface.
 
-mod support;
-
 use pm_protocol::color::Precision;
 use pm_protocol::common::{PixelRect, Size};
 use pm_protocol::definitions::DefinitionSnapshot;

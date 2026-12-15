@@ -672,6 +672,98 @@ pub fn queue_composer_send(state: &AgentState, thread: &str) -> Result<bool, Str
                     || state.tasks.owns_live_run(&run.id))
         }))
 }
+#[derive(Clone, Copy)]
+pub(crate) enum ProjectPrompt<'a> {
+    Workspace,
+    Panel,
+    Onboarding {
+        provider: Provider,
+        model: &'a str,
+        effort: &'a str,
+    },
+}
+
+impl ProjectPrompt<'_> {
+    fn provider(
+        self,
+        panel: &mut Panel,
+        link: &AgentLink,
+        thread: &str,
+    ) -> Result<Provider, Error> {
+        let Self::Onboarding {
+            provider,
+            model,
+            effort,
+        } = self
+        else {
+            return Ok(panel.session(thread)?.settings.provider);
+        };
+        // An unavailable model or effort leaves the provider's default in place.
+        let catalog = link.catalog(provider);
+        if panel
+            .set_provider(thread, provider, model.to_owned(), catalog.clone())
+            .is_err()
+        {
+            let _ = panel.set_provider(thread, provider, String::new(), catalog);
+        }
+        if !effort.is_empty() {
+            let selected = panel.session(thread)?.settings.model.clone();
+            let _ = panel.set_model(thread, selected, effort.to_owned());
+        }
+        Ok(provider)
+    }
+
+    pub fn prepare(
+        self,
+        state: &mut AgentState,
+        link: &AgentLink,
+        thread: &str,
+        prompt: &str,
+        now: u64,
+    ) -> Result<Option<Effect>, String> {
+        let failed = |error: Error| format!("{error:?}");
+        let provider = self
+            .provider(&mut state.panel, link, thread)
+            .map_err(failed)?;
+        if link.available(provider) {
+            match admit_send(state, thread) {
+                Ok(()) => {
+                    return state
+                        .panel
+                        .send_message(
+                            thread,
+                            prompt,
+                            &[],
+                            &pm_kernel::new_id("run"),
+                            &pm_kernel::new_id("request"),
+                            now,
+                        )
+                        .map(Some)
+                        .map_err(failed);
+                }
+                // Settings reports an admission failure to the user. Ordinary
+                // requests stay editable in the composer when a run is busy.
+                Err(error) if matches!(self, Self::Workspace) => return Err(error),
+                Err(_) => {}
+            }
+        }
+        if matches!(self, Self::Workspace) {
+            state
+                .panel
+                .draft_mut(thread)
+                .map_err(failed)?
+                .set_text(prompt, now)
+                .map_err(failed)?;
+        } else {
+            state
+                .panel
+                .set_draft_text(thread, prompt, now)
+                .map_err(failed)?;
+        }
+        Ok(None)
+    }
+}
+
 /// Refuse a send the panel could not hand to a provider, before it is consumed.
 pub fn admit_send(state: &AgentState, thread: &str) -> Result<(), String> {
     let session = state.panel.session(thread).map_err(|e| format!("{e:?}"))?;

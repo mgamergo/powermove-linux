@@ -83,7 +83,7 @@ fn corpus(manifest: PathBuf, fonts: RenderFonts) -> Result<()> {
             let comp = p.snapshot.open_comp().context("No open composition")?;
             let root = p.snapshot.document.root().context("No document")?;
             let c = pm_kernel::model::comp_node(root, Some(&comp)).context("No composition")?;
-            let duration = c.get("dur").and_then(crate::node_number).unwrap_or(1.);
+            let duration = c.get("dur").and_then(pm_model::Node::as_f64).unwrap_or(1.);
             let mut media = crate::media::for_session(
                 &p.snapshot,
                 &p.media,

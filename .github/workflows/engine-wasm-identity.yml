@@ -11,6 +11,7 @@ on:
       - 'engine/rust-toolchain.toml'
       - 'engine/crates/pm-eval/**'
       - 'engine/crates/pm-expr/**'
+      - 'engine/crates/pm-hash/**'
       - 'engine/crates/pm-model/**'
       - 'engine/crates/pm-text/**'
       - 'engine/crates/pm-time/**'

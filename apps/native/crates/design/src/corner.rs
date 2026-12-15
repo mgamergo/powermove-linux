@@ -12,15 +12,13 @@ pub fn fit(radius: f64, width: f64, height: f64) -> f64 {
         .max(0.)
 }
 
+type Point = (f64, f64);
+type Cubic = [Point; 3];
+
 /// The corner at `corner` of radius `radius`, from `corner + a·reach` to `corner + b·reach` (`a`, `b`
 /// unit vectors along its two sides, pointing away from it): its start point and three cubic
 /// segments, each `[control 1, control 2, end]`.
-pub fn continuous_corner(
-    corner: (f64, f64),
-    a: (f64, f64),
-    b: (f64, f64),
-    radius: f64,
-) -> ((f64, f64), [[(f64, f64); 3]; 3]) {
+pub fn continuous_corner(corner: Point, a: Point, b: Point, radius: f64) -> (Point, [Cubic; 3]) {
     let at = |u: f64, v: f64| {
         (
             corner.0 + (a.0 * u + b.0 * v) * radius,

@@ -31,6 +31,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub(crate) use pm_hash::hex;
 use sha2::{Digest, Sha256};
 
 use super::transaction::{self, Route, Transaction};
@@ -720,16 +721,6 @@ pub(crate) fn read_retry<T>(mut read: impl FnMut() -> std::io::Result<T>) -> std
             other => return other,
         }
     }
-}
-
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        s.push(DIGITS[(b >> 4) as usize] as char);
-        s.push(DIGITS[(b & 15) as usize] as char);
-    }
-    s
 }
 
 /// 16 random bytes from the system generator, formatted as a UUID v4 (the old
@@ -3723,6 +3714,7 @@ mod held {
             copied
         }
 
+        #[cfg(target_os = "macos")]
         fn sync_new(&self, name: &OsStr) -> io::Result<()> {
             let synced = self
                 .open_file(name, libc::O_RDONLY, 0)

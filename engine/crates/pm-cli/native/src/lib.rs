@@ -5,7 +5,7 @@ pub mod migration;
 pub mod options;
 pub mod project;
 
-pub use pm_mcp::{Error, Result};
+pub use pm_mcp::{Error, Result, json_value as to_json};
 use serde_json::{Value, json};
 
 pub fn error(code: &str, message: impl Into<String>) -> Error {
@@ -23,9 +23,6 @@ pub fn exit_code(e: &Error) -> u8 {
         "io_error" => 5,
         _ => 1,
     }
-}
-pub fn to_json(value: &pm_model::Value) -> Value {
-    serde_json::from_str(&pm_model::json::to_canonical_string(value)).expect("model JSON")
 }
 pub fn execute(options: options::Options) -> Result<(Value, u8)> {
     execute_with_backend_factory(options, backend::backend)
@@ -71,10 +68,8 @@ pub fn execute_with_backend_factory(
         "render-frames" | "export" => {
             let mut backend = factory(&options.backend)?;
             if options.command == "render-frames" {
-                pm_mcp::catalog::validate("render_frames", args)?;
                 return backend::render_frames(&project, args, backend.as_mut()).map(|v| (v, 0));
             }
-            pm_mcp::catalog::validate("export_video", args)?;
             backend::export(
                 &project,
                 args,

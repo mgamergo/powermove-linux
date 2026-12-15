@@ -1,5 +1,5 @@
-import { beforeAll, expect } from "bun:test";
-import { fileURLToPath } from "node:url";
+import { inspectPanel } from "../../../eval/native-wire";
+import { expect } from "bun:test";
 import {
   HostClient,
   createRoot,
@@ -92,63 +92,12 @@ export async function event(
   );
   await root.flush();
 }
-let target: string | undefined;
-export function buildNative() {
-  if (target) return target;
-  if (process.env.PM_EFFECT_WIRE_TARGET)
-    return process.env.PM_EFFECT_WIRE_TARGET;
-  const manifest = fileURLToPath(
-    new URL("../native/Cargo.toml", import.meta.url),
-  );
-  const build = Bun.spawnSync(
-    [
-      "cargo",
-      "build",
-      "--locked",
-      "--manifest-path",
-      manifest,
-      "-p",
-      "pm-effect-controls-wire",
-      "--bins",
-    ],
-    { stdout: "pipe", stderr: "pipe" },
-  );
-  if (build.exitCode !== 0) throw new Error(build.stderr.toString());
-  const metadata = Bun.spawnSync(
-    [
-      "cargo",
-      "metadata",
-      "--locked",
-      "--no-deps",
-      "--format-version",
-      "1",
-      "--manifest-path",
-      manifest,
-    ],
-    { stdout: "pipe", stderr: "pipe" },
-  );
-  if (metadata.exitCode !== 0) throw new Error(metadata.stderr.toString());
-  target = JSON.parse(metadata.stdout.toString()).target_directory as string;
-  return target;
-}
-// Native compilation is setup, outside the UI interaction timeout.
-beforeAll(() => {
-  buildNative();
-}, 120_000);
 export function wire(commits: Commit[]) {
-  const exe = `${buildNative()}/debug/effect-controls-wire`;
-  const output = Bun.spawnSync([exe], {
-    stdin: Buffer.from(commits.map((c) => JSON.stringify(c)).join("\n") + "\n"),
-  });
-  expect(output.exitCode).toBe(0);
-  const results = output.stdout
-    .toString()
-    .trim()
-    .split("\n")
-    .map((l) => JSON.parse(l));
-  for (const result of results) {
-    expect(result.accepted).toBe(true);
-    expect(result.wireDiagnostics).toEqual([]);
-  }
-  return results.at(-1);
+  const results = inspectPanel(commits);
+  for (const result of results) expect(result.wireDiagnostics).toEqual([]);
+  const { ax, ...row } = results.at(-1)!;
+  return {
+    ...row,
+    accessibility: ax.map(({ actions, help, rowCount, ...node }) => node),
+  };
 }

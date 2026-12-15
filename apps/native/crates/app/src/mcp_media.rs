@@ -162,7 +162,7 @@ impl EngineHook for EngineJobs {
                 .root()
                 .ok_or_else(|| Error::invalid("No open project"))?;
             let comp = pm_kernel::model::comp_node(root, Some(composition_id)).unwrap_or(root);
-            let number = |key| comp.get(key).and_then(|value| value.to_value().as_f64());
+            let number = |key| comp.get(key).and_then(pm_model::Node::as_f64);
             let duration = number("dur").unwrap_or(10.);
             if *time >= duration {
                 return Err(Error::invalid(

@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use pm_model::container::{
     Container, ContainerError, ContainerFormat, ReadOptions, read_container, read_container_bytes,
+    read_pmv4_media_index,
 };
 use pm_model::hash::{canonical_hash, sha256_hex};
 use pm_model::json::{Value, parse};
@@ -130,11 +131,35 @@ fn files_read_through_random_access_match_memory() {
         let from_file = read_container(&file, ReadOptions::default());
         let from_memory = read_container_bytes(&bytes, ReadOptions::default());
         assert_eq!(from_file, from_memory, "{name}");
+        if let Ok(container) = from_file {
+            let reusable = (container.format == ContainerFormat::Pmv4).then(|| {
+                container
+                    .media
+                    .into_iter()
+                    .chain(container.archived_media)
+                    .collect()
+            });
+            assert_eq!(read_pmv4_media_index(&file).unwrap(), reusable, "{name}");
+        }
     }
 }
 
 #[test]
 fn media_checksums_can_be_deferred() {
+    // The incremental reader must reject the same damaged indexes, even
+    // though it does not load document bytes when checking for reusable ranges.
+    for name in [
+        "pmv4-bad-index-checksum.pmv",
+        "pmv4-duplicate-media.pmv",
+        "pmv4-overlap.pmv",
+    ] {
+        let bytes = std::fs::read(fixture(name)).unwrap();
+        assert_eq!(
+            read_pmv4_media_index(&bytes).unwrap_err(),
+            read_container_bytes(&bytes, ReadOptions::default()).unwrap_err(),
+            "{name}"
+        );
+    }
     // Without verify_media the corrupt media still opens; verifying it fails.
     let bytes = std::fs::read(fixture("pmv4-media-corrupt.pmv")).unwrap();
     assert_eq!(

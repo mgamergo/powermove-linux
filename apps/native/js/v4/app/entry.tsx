@@ -21,6 +21,7 @@ import {
 } from "../src/host-api";
 import { type Json, type NativeEvent, type Transport } from "../src/protocol";
 import type {
+  ActivateContext,
   ApiInfo,
   BuiltinEnv,
   Capability,
@@ -46,6 +47,7 @@ import type {
   Viewer,
   Messages,
   SlotId,
+  SlotComponent,
   Slots,
   StatusBar,
   StatusBarItem,
@@ -591,12 +593,14 @@ const menuBarApi: MenuBar = {
 
 // ---- Layer 2: Viewer Overlays & Interactive Tools ----------------------------
 
-let overlay: { root: any; component: any; interactive: boolean } | null = null;
+type Root = renderer.SurfaceRoot;
+type ViewerOverlay = Parameters<Overlays["viewer"]>[0];
+let overlay: { root: Root; component: ViewerOverlay } | null = null;
 let viewerFrame: Json = { x: 0, y: 0, width: 0, height: 0, scale: 1 };
 let activeToolId: string | null = null;
 const registeredTools = new Map<string, ToolDefinition>();
-let toolOverlay: { root: any; toolId: string } | null = null;
-let envRootOptions: any = { generation: 1 };
+let toolOverlay: { root: Root; toolId: string } | null = null;
+let envRootOptions: BuiltinEnv["rootOptions"];
 
 async function renderOverlay() {
   if (overlay) {
@@ -614,7 +618,7 @@ async function renderOverlay() {
   }
 }
 
-function overlaysFor(env: { rootOptions: any }): Overlays {
+function overlaysFor(env: BuiltinEnv): Overlays {
   return {
     viewer(component, options) {
       if (typeof component !== "function")
@@ -626,16 +630,11 @@ function overlaysFor(env: { rootOptions: any }): Overlays {
         native("overlay.clear", null);
       }
       const interactive = !!options?.interactive;
-      const entry: { root: any; component: any; interactive: boolean } = {
-        root: null,
-        component,
-        interactive,
-      };
       const transport: Transport = async (commit) =>
         overlay === entry
           ? native("overlay.commit", { ...commit, interactive })
           : { accepted: false, revision: -1, error: "overlay replaced" };
-      entry.root = createRoot(transport, report, env.rootOptions);
+      const entry = { root: createRoot(transport, report, env.rootOptions), component };
       overlay = entry;
       void renderOverlay().catch(report);
       return () => {
@@ -672,19 +671,18 @@ function syncToolOverlay() {
     const tool = registeredTools.get(activeToolId);
     if (tool?.overlay) {
       const id = activeToolId;
-      const entry: { root: any; toolId: string } = { root: null, toolId: id };
       const transport: Transport = async (commit) =>
         toolOverlay === entry
           ? native("overlay.commit", { ...commit, interactive: false })
           : { accepted: false, revision: -1, error: "tool overlay replaced" };
-      entry.root = createRoot(transport, report, envRootOptions);
+      const entry = { root: createRoot(transport, report, envRootOptions), toolId: id };
       toolOverlay = entry;
       void renderOverlay().catch(report);
     }
   }
 }
 
-const toolsApi: Tools = {
+const toolsApi: Pick<Tools, "register" | "activate"> = {
   register(tool) {
     if (!tool || typeof tool.id !== "string" || !tool.id || typeof tool.title !== "string")
       throw new Error("A tool needs an id and a title");
@@ -708,44 +706,35 @@ const toolsApi: Tools = {
 
 // ---- Layer 3: Composable Built-in Panel Slots --------------------------------
 
-const slotRoots = new Map<SlotId, { root: any; component: () => unknown }>();
-function slotsFor(env: { rootOptions: any }): Slots {
-  const contribute = (slot: SlotId, component: () => unknown) => {
-    if (typeof slot !== "string" || !slot || typeof component !== "function")
+const slotRoots = new Map<SlotId, Root>();
+function slotsFor(env: BuiltinEnv): Slots {
+  const contribute = (slot: SlotId, Component: SlotComponent) => {
+    if (typeof slot !== "string" || !slot || typeof Component !== "function")
       throw new Error("slots.contribute needs a slot id and a component");
     native("slot.validate", { slot });
-    const prev = slotRoots.get(slot);
-    if (prev) {
+    const clear = (root: Root) => {
+      if (slotRoots.get(slot) !== root) return;
       slotRoots.delete(slot);
-      void prev.root.dispose().catch(() => {});
+      void root.dispose().catch(() => {});
       native("slot.clear", { slot });
-    }
-    const entry: { root: any; component: () => unknown } = {
-      root: null,
-      component,
     };
+    const prev = slotRoots.get(slot);
+    if (prev) clear(prev);
     const transport: Transport = async (commit) =>
-      slotRoots.get(slot) === entry
+      slotRoots.get(slot) === root
         ? native("slot.commit", { slot, commit })
         : { accepted: false, revision: -1, error: "slot replaced" };
-    entry.root = createRoot(transport, report, env.rootOptions);
-    slotRoots.set(slot, entry);
-    const Comp = component;
-    void entry.root
-      .render(<Comp />)
-      .then(() => entry.root.flush())
-      .catch(report);
-    return () => {
-      if (slotRoots.get(slot) !== entry) return;
-      slotRoots.delete(slot);
-      void entry.root.dispose().catch(() => {});
-      native("slot.clear", { slot });
-    };
+    const root = createRoot(transport, report, env.rootOptions);
+    slotRoots.set(slot, root);
+    void root.render(<Component />).then(() => root.flush()).catch(report);
+    return () => clear(root);
   };
   return {
     contribute,
     inspector: (c, position = "bottom") =>
       contribute(position === "top" ? "inspector.top" : "inspector.bottom", c),
+    inspectorSection: (section, c) =>
+      contribute(builtin.normalizeInspectorSectionSlot(section), c),
     timelineToolbar: (c) => contribute("timeline.toolbar", c),
     timelineFooter: (c) => contribute("timeline.footer", c),
     viewerHud: (c) => contribute("viewer.hud", c),
@@ -920,8 +909,7 @@ async function mountExtension(
   envRootOptions = baseEnv.rootOptions;
   const overlays = overlaysFor(baseEnv);
   const slots = slotsFor(baseEnv);
-  const env: BuiltinEnv = {
-    ...baseEnv,
+  const extensions = {
     api: apiInfo,
     hot: api,
     commands: commandApi,
@@ -937,7 +925,7 @@ async function mountExtension(
     ui: uiApi,
     panelHeader: panelHeaderApi,
     menuBar: menuBarApi,
-    tools: toolsApi,
+    tools: { ...toolsApi, ...builtin.createToolClient(baseEnv.host) },
     slots,
     events: eventsApi,
     workspace: workspaceApi,
@@ -950,7 +938,7 @@ async function mountExtension(
     shell: shellApi,
     viewer: viewerApi,
     messages: messagesApi,
-  };
+  } satisfies Omit<ActivateContext, "host" | "id">;
   (globalThis as any).__powermove_runtime = RUNTIME;
   const graph = JSON.parse(text);
   const url = (name: string) =>
@@ -986,7 +974,7 @@ async function mountExtension(
   );
   await done;
   if (typeof namespace.mount === "function") {
-    mounted = await namespace.mount(env);
+    mounted = await namespace.mount({ ...baseEnv, ...extensions });
     if (replaces === "toolbar") native("toolbar.requireDeclaration");
     return true;
   }
@@ -996,39 +984,8 @@ async function mountExtension(
   ) {
     throw new Error("A v4 extension exports view(), mount(env), or activate(ctx)");
   }
-  const root = env.root();
-  await namespace.activate?.({
-    host,
-    id,
-    api: apiInfo,
-    hot: api,
-    commands: commandApi,
-    themes: themeApi,
-    effects: effectApi,
-    transitions: transitionApi,
-    layers: layerApi,
-    menus: menuApi,
-    overlays,
-    timeline: timelineApi,
-    toolbar: toolbarApi,
-    statusBar: statusBarApi,
-    ui: uiApi,
-    panelHeader: panelHeaderApi,
-    menuBar: menuBarApi,
-    tools: toolsApi,
-    slots,
-    events: eventsApi,
-    workspace: workspaceApi,
-    dialogs: dialogsApi,
-    fs: fsApi,
-    storage: storageApi,
-    net: netApi,
-    clipboard: clipboardApi,
-    media: mediaApi,
-    shell: shellApi,
-    viewer: viewerApi,
-    messages: messagesApi,
-  });
+  const root = baseEnv.root();
+  await namespace.activate?.({ host, id, ...extensions });
   if (typeof namespace.view === "function") {
     const View = namespace.view;
     await root.render(<View />);
@@ -1087,8 +1044,8 @@ async function mountExtension(
   async slotEvent(slot: SlotId, event: NativeEvent) {
     const entry = slotRoots.get(slot);
     if (entry) {
-      await entry.root.dispatchNative(event);
-      await entry.root.flush();
+      await entry.dispatchNative(event);
+      await entry.flush();
     }
     return true;
   },
@@ -1233,7 +1190,7 @@ async function mountExtension(
   },
   async dispose() {
     for (const entry of slotRoots.values()) {
-      await entry.root.dispose().catch(() => {});
+      await entry.dispose().catch(() => {});
     }
     slotRoots.clear();
     await mounted?.dispose();
@@ -1246,7 +1203,7 @@ async function settle() {
   await mounted?.settle?.();
   await mounted?.root.flush();
   for (const entry of slotRoots.values()) {
-    await entry.root.flush();
+    await entry.flush();
   }
   if (overlay) await overlay.root.flush();
   if (toolOverlay) await toolOverlay.root.flush();

@@ -5,8 +5,6 @@
 //! Pixel parity with today's compositor is `effects_webgl.rs` (shader
 //! level) and `corpus.rs` (the `render/fx-*` and `render/tr-*` captures).
 
-mod support;
-
 use std::time::Duration;
 
 use pm_protocol::color::Precision;

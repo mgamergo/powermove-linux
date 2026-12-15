@@ -247,6 +247,11 @@ pub trait EffectPasses: Send + Sync {
     fn preserves_zero(&self) -> bool {
         false
     }
+    /// Whether a cropped pass can shift an intermediate texture grid even
+    /// after adding the declared sample footprint.
+    fn uses_intermediate_grid(&self) -> bool {
+        false
+    }
 
     /// Identifies the chain and every input that changes its pixels (for
     /// plan equality and render cache keys).

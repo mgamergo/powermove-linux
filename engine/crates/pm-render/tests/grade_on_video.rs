@@ -2,7 +2,6 @@
 //! lands on them), Color Curves and Apply Color LUT change a video clip's
 //! picture as they change a still's, and the graded video frame equals the
 //! same grade on a still of that frame; a camera log reading changes it too.
-mod support;
 use pm_protocol::{color::Precision, common::Size};
 use pm_render::{MapResolver, RenderRequest, Renderer};
 use serde_json::{Map, Value, json};

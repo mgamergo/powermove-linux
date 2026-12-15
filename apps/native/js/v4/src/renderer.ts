@@ -1,5 +1,5 @@
 import { render, options, type ComponentChild, type VNode } from "preact";
-import { Host, EMPTY_STRING } from "./host";
+import { Host, TreeNode, EMPTY_STRING, FALSE_ATTRIBUTE } from "./host";
 import {
   json,
   validateJson,
@@ -21,7 +21,9 @@ options.vnode = (vnode: VNode) => {
   previousVNode?.(vnode);
   if (typeof vnode.type !== "string") return;
   const props: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(vnode.props)) {
+  const source: Record<string, unknown> = vnode.props;
+  for (const key of Object.keys(source)) {
+    const value = source[key];
     if (key === "children" || key === "ref" || key === "key") {
       props[key] = value;
       continue;
@@ -34,9 +36,14 @@ options.vnode = (vnode: VNode) => {
       if (key === "dangerouslySetInnerHTML")
         throw new TypeError("Native surfaces do not accept HTML");
       if (value !== undefined) validateJson(value);
-      // Prevent Preact's DOM property names/style/false-attribute rules from changing native data.
-      const name = key === "value" || key.startsWith("pm:") ? key : `pm:${key}`;
-      props[name] = value === "" ? EMPTY_STRING : value;
+      if (key === "value") {
+        props.value = value === "" ? EMPTY_STRING : value;
+      } else {
+        // Send structured props through the attribute API, bypassing DOM
+        // properties such as style, checked and the element's own methods.
+        const name = key.startsWith("pm:") ? key : `pm:${key}`;
+        props[name] = value === false ? FALSE_ATTRIBUTE : value;
+      }
     }
   }
   vnode.props = props as typeof vnode.props;
@@ -105,12 +112,36 @@ const keyboard = new Set([
   "compositionupdate",
   "compositionend",
 ]);
+class AcceptedNode extends TreeNode {
+  props: SnapshotNode["props"] = {};
+  text = "";
+  changedAt = 0;
+  constructor(
+    readonly id: number,
+    readonly type: string,
+  ) {
+    super();
+  }
+
+  snapshot(): SnapshotNode {
+    const children: number[] = [];
+    for (let child = this.firstChild; child; child = child.nextSibling)
+      children.push(child.id);
+    return {
+      id: this.id,
+      type: this.type,
+      children,
+      props: cloneJson(this.props),
+      text: this.text,
+    };
+  }
+}
+
 export class SurfaceRoot {
   readonly host = new Host();
   private revision = 0;
   private chain: Promise<unknown> = Promise.resolve();
-  private snapshotNodes = new Map<number, SnapshotNode>();
-  private snapshotParents = new Map<number, number>();
+  private snapshotNodes = new Map<number, AcceptedNode>();
   private inputs = new Map<number, InputObservation>();
   private captures = new Map<number, number>();
   private observationSequence = 0;
@@ -184,21 +215,14 @@ export class SurfaceRoot {
   }
   /** Accepted props are immutable; nodes projects the latest native input value. */
   inspect() {
-    const acceptedNodes = [...this.snapshotNodes.values()]
-      .sort((a, b) => a.id - b.id)
-      .map((n) => ({
-        id: n.id,
-        type: n.type,
-        children: [...n.children],
-        props: cloneJson(n.props),
-        text: n.text,
-      }));
+    // IDs are allocated monotonically and acknowledged in creation order.
+    const acceptedNodes = Array.from(this.snapshotNodes.values(), (n) =>
+      n.snapshot(),
+    );
     const nodes = acceptedNodes.map((n) => ({
-      id: n.id,
-      type: n.type,
+      ...n,
       children: [...n.children],
       props: cloneJson(n.props),
-      text: n.text,
     }));
     for (const node of nodes) {
       const input = this.inputs.get(node.id);
@@ -282,14 +306,14 @@ export class SurfaceRoot {
         ? target
         : (this.captures.get(detail.pointerId) ?? target);
     const path: number[] = [];
-    let current: number | undefined = this.snapshotNodes.has(target)
-      ? target
-      : undefined;
-    if (current === undefined) throw new Error("Missing surface drive target");
-    while (current !== undefined) {
-      path.push(current);
-      current = this.snapshotParents.get(current);
-    }
+    const node = this.snapshotNodes.get(target);
+    if (!node) throw new Error("Missing surface drive target");
+    for (
+      let current: AcceptedNode | null = node;
+      current;
+      current = current.parent
+    )
+      path.push(current.id);
     const deliveries: EventPlan["deliveries"] = [];
     let preventDefault = false;
     for (const capture of [true, false])
@@ -404,76 +428,57 @@ export class SurfaceRoot {
     number,
     Record<string, import("./protocol").ListenerFlags>
   >();
-  /** The accepted revision that last changed each node or its children. */
-  private changedAt = new Map<number, number>();
   private unchangedSince(id: number, revision: number) {
-    const pending = [id];
+    const node = this.snapshotNodes.get(id);
+    if (!node) return false;
+    const pending = [node];
     while (pending.length) {
       const next = pending.pop()!;
-      const node = this.snapshotNodes.get(next);
-      if (!node || (this.changedAt.get(next) ?? 0) > revision) return false;
-      pending.push(...node.children);
+      if (next.changedAt > revision) return false;
+      for (let child = next.firstChild; child; child = child.nextSibling)
+        pending.push(child);
     }
     return true;
   }
   private accept(ops: import("./protocol").Op[]) {
     const nodes = this.snapshotNodes;
-    const parents = this.snapshotParents;
-    const touch = (id: number | undefined) => {
-      if (id !== undefined) this.changedAt.set(id, this.revision);
-    };
-    if (!nodes.has(0))
-      nodes.set(0, { id: 0, type: "root", children: [], props: {}, text: "" });
+    if (!nodes.has(0)) nodes.set(0, new AcceptedNode(0, "root"));
     for (const op of ops) {
-      if (op.op === "insertBefore") {
-        touch(parents.get(op.id));
-        touch(op.parent);
-      }
-      if (op.op === "remove") touch(parents.get(op.id));
-      else touch(op.id);
       if (op.op === "create")
-        nodes.set(op.id, {
-          id: op.id,
-          type: op.type,
-          children: [],
-          props: {},
-          text: "",
-        });
-      else if (op.op === "insertBefore") {
-        const oldParent = parents.get(op.id);
-        if (oldParent !== undefined) {
-          const parent = nodes.get(oldParent)!;
-          parent.children.splice(parent.children.indexOf(op.id), 1);
-        }
-        parents.set(op.id, op.parent);
-        const children = nodes.get(op.parent)!.children;
-        children.splice(
-          op.before === null ? children.length : children.indexOf(op.before),
-          0,
-          op.id,
+        nodes.set(op.id, new AcceptedNode(op.id, op.type));
+      const node = nodes.get(op.id)!;
+      node.changedAt = this.revision;
+      if (op.op === "create") continue;
+      if (op.op === "insertBefore" || op.op === "remove") {
+        if (node.parent) node.parent.changedAt = this.revision;
+      }
+      if (op.op === "insertBefore") {
+        const parent = nodes.get(op.parent)!;
+        parent.changedAt = this.revision;
+        node.attachBefore(
+          parent,
+          op.before === null ? null : nodes.get(op.before)!,
         );
       } else if (op.op === "remove") {
-        const remove = (id: number) => {
-          for (const child of nodes.get(id)?.children ?? []) remove(child);
-          nodes.delete(id);
-          parents.delete(id);
-          this.changedAt.delete(id);
-          this.inputs.delete(id);
-          this.acceptedListeners.delete(id);
-          for (const [pointer, target] of this.captures)
-            if (target === id) this.captures.delete(pointer);
-        };
-        const parent = nodes.get(parents.get(op.id)!);
-        if (parent) parent.children.splice(parent.children.indexOf(op.id), 1);
-        remove(op.id);
-      } else if (op.op === "setText") nodes.get(op.id)!.text = op.text;
+        node.detach();
+        const pending = [node];
+        while (pending.length) {
+          const next = pending.pop()!;
+          for (let child = next.firstChild; child; child = child.nextSibling)
+            pending.push(child);
+          nodes.delete(next.id);
+          this.inputs.delete(next.id);
+          this.acceptedListeners.delete(next.id);
+        }
+        for (const [pointer, target] of this.captures)
+          if (!nodes.has(target)) this.captures.delete(pointer);
+      } else if (op.op === "setText") node.text = op.text;
       else if (op.op === "setListeners") {
         const copied: Record<string, import("./protocol").ListenerFlags> = {};
         for (const [k, v] of Object.entries(op.flags))
           copied[k] = { ...v, keys: [...v.keys] };
         this.acceptedListeners.set(op.id, copied);
       } else {
-        const node = nodes.get(op.id)!;
         for (const [key, value] of Object.entries(op.patch)) {
           if (value === null) delete node.props[key];
           else node.props[key] = cloneJson(value);
@@ -509,7 +514,7 @@ export class SurfaceRoot {
           for (const node of this.host.nodes.values()) node.handlers.clear();
           this.host.nodes.clear();
           this.host.nodes.set(0, this.host.root);
-          this.host.root.children = [];
+          while (this.host.root.firstChild) this.host.root.firstChild.detach();
           this.host.root.props = {};
           this.inputs.clear();
           this.captures.clear();

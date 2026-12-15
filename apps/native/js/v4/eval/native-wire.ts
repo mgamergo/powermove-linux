@@ -1,40 +1,72 @@
-import { fileURLToPath } from "node:url";
-import { join, resolve } from "node:path";
+import type { Commit, SnapshotNode } from "../src/protocol";
+import { nativeTools } from "../../native-tools";
 
-let built = false;
-/** Development/test utility only. Both examples use the real Rust validators. */
+/** Development/test utility only. The examples use the real Rust validators. */
 export function nativeWire() {
-  const manifest = fileURLToPath(
-    new URL("../../../crates/surface/standalone/Cargo.toml", import.meta.url),
+  const [surface, kit, host] = nativeTools(
+    "pm-surface",
+    "example",
+    "surface_wire",
+    "ui_kit_wire",
+    "host_wire",
   );
-  const target = resolve(
-    process.env.CARGO_TARGET_DIR ??
-      fileURLToPath(
-        new URL("../../../crates/surface/standalone/target", import.meta.url),
-      ),
-  );
-  if (!built) {
-    const result = Bun.spawnSync(
-      [
-        "cargo",
-        "build",
-        "--locked",
-        "--manifest-path",
-        manifest,
-        "--target-dir",
-        target,
-        "--examples",
-      ],
-      { stderr: "pipe", stdout: "pipe" },
-    );
-    if (result.exitCode !== 0)
-      throw new Error(new TextDecoder().decode(result.stderr));
-    built = true;
-  }
-  const base = join(target, "debug/examples");
-  return {
-    surface: join(base, "wire"),
-    kit: join(base, "ui_kit_wire"),
-    host: join(base, "host_wire"),
-  };
+  return { surface, kit, host };
+}
+
+interface AXNode {
+  id: number;
+  role: string;
+  label: string | null;
+  value: string | null;
+  help: string | null;
+  selected: boolean | null;
+  disabled: boolean;
+  rowCount: number | null;
+  children: number[];
+  actions: string[];
+  numericValue: number | null;
+  toggled: string;
+  expanded: boolean | null;
+}
+
+interface Inspection {
+  accepted: true;
+  nodes: Record<number, SnapshotNode>;
+  diagnostics: unknown[];
+  wireDiagnostics: unknown[];
+  focusOrder: number[];
+  ax: AXNode[];
+  accessibilityNodes: number;
+}
+
+export function inspectPanel(
+  commits: readonly Commit[],
+  display?: { appearance: number; focus?: number },
+  executable?: string,
+): Inspection[] {
+  if (!commits.length) return [];
+  const command = executable
+    ? [executable]
+    : [process.env.PM_UI_KIT_WIRE ?? nativeWire().kit, "--inspect"];
+  const result = Bun.spawnSync(command, {
+    stdin: Buffer.from(
+      commits
+        .map((commit) => JSON.stringify({ commit, ...display }))
+        .join("\n") + "\n",
+    ),
+  });
+  if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+  const rows: Inspection[] = result.stdout
+    .toString()
+    .trim()
+    .split("\n")
+    .map((line) => {
+      const row = JSON.parse(line);
+      if (row?.accepted !== true || !Array.isArray(row.ax))
+        throw new Error(`Invalid panel commit: ${line}`);
+      return row;
+    });
+  if (rows.length !== commits.length)
+    throw new Error("Incomplete panel replay");
+  return rows;
 }

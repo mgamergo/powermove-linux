@@ -1,5 +1,4 @@
 //! Offscreen Metal pixels through saved main definitions and real resources.
-mod support;
 use pm_protocol::{
     color::Precision,
     common::{Size, Ticks},

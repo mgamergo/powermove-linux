@@ -1,7 +1,6 @@
 //! Diagnostics travel with the scene that supplied the frame, including
 //! cached draws and recoveries. The renderer does not re-evaluate a scene
 //! merely to obtain its UI metadata.
-mod support;
 
 use pm_protocol::{color::Precision, common::Size};
 use pm_render::{Frame, MapResolver, RenderRequest, Renderer};

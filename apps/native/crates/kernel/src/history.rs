@@ -27,7 +27,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use pm_model::canonical::canonicalize_patches;
 use pm_model::json::JsonSlice;
 use pm_model::ops::{Op, ops_to_value};
-use pm_model::patch::{Patch, PathPart};
+use pm_model::patch::{Patch, PathPart, patches_to_value};
 use pm_model::{JsString, Map, Value};
 
 use crate::commands::Origin;
@@ -176,7 +176,10 @@ fn needs_exact(value: &Value) -> bool {
 
 /// Operations whose decoded lifetime is scoped to an undo, redo or scan.
 #[derive(Clone, Debug)]
-pub struct StoredOps(CompactJson);
+pub struct StoredOps {
+    lists: Arc<[CompactJson]>,
+    count: usize,
+}
 impl PartialEq for StoredOps {
     fn eq(&self, other: &Self) -> bool {
         self.to_vec() == other.to_vec()
@@ -184,32 +187,79 @@ impl PartialEq for StoredOps {
 }
 impl From<Vec<Op>> for StoredOps {
     fn from(ops: Vec<Op>) -> Self {
-        Self(CompactJson::new(&ops_to_value(&ops)))
+        // Large structural edits can carry a full layer in each insert.
+        // Keep independent compressed lists so Undo can decode in parallel.
+        let count = ops.len();
+        if count >= 128 && ops.iter().any(|op| matches!(op, Op::Insert { .. })) {
+            let groups = pm_model::parallel::workers().min(count / 32);
+            let lists = pm_model::parallel::map(groups, |i| {
+                let range = i * count / groups..(i + 1) * count / groups;
+                CompactJson::new(&ops_to_value(&ops[range]))
+            });
+            // An exact value preserves the ordering of the whole unnormalized
+            // list, including the objects that can otherwise be canonicalized.
+            if lists.iter().all(|list| list.exact.is_none()) {
+                return Self {
+                    lists: lists.into(),
+                    count,
+                };
+            }
+        }
+        Self::single(CompactJson::new(&ops_to_value(&ops)), count)
     }
 }
+
 impl StoredOps {
+    fn single(list: CompactJson, count: usize) -> Self {
+        Self {
+            lists: Arc::new([list]),
+            count,
+        }
+    }
+
+    fn canonical_len(&self) -> usize {
+        // Each join replaces the adjacent '][' with a single comma.
+        self.lists.iter().map(|list| list.len).sum::<usize>() - (self.lists.len() - 1)
+    }
+
     pub(crate) fn may_have_old_3d(&self) -> bool {
-        self.0.old_3d
+        self.lists.iter().any(|list| list.old_3d)
     }
     /// Whether these operations may hold a media record: false only when
     /// their text names neither `storageKey` nor `fingerprint`.
     pub(crate) fn may_name_media(&self) -> bool {
-        self.0.media
+        self.lists.iter().any(|list| list.media)
     }
+
+    fn decode<T: Send>(&self, read: impl Fn(Value) -> Vec<T> + Sync) -> Vec<T> {
+        if let [list] = &*self.lists {
+            return read(list.value());
+        }
+        pm_model::parallel::map(self.lists.len(), |i| read(self.lists[i].value()))
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
     pub fn to_vec(&self) -> Vec<Op> {
-        pm_model::ops::ops_from_value(&self.value()).expect("validated history operations")
+        self.decode(|value| {
+            pm_model::ops::ops_from_value(&value).expect("validated history operations")
+        })
     }
     fn value(&self) -> Value {
-        self.0.value()
+        Value::Array(self.decode(|value| match value {
+            Value::Array(ops) => ops,
+            _ => unreachable!("history stores lists of operations"),
+        }))
     }
     pub fn iter(&self) -> std::vec::IntoIter<Op> {
         self.to_vec().into_iter()
     }
     pub fn len(&self) -> usize {
-        self.iter().count()
+        self.count
     }
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.count == 0
     }
 }
 
@@ -571,15 +621,6 @@ fn packed_form(forward: &Value, backward: &Value) -> PackedText {
     }
 }
 
-pub(crate) fn ops_bytes(ops: &[Op]) -> usize {
-    pm_model::json::to_canonical_string(&ops_to_value(ops)).len()
-}
-
-fn patches_bytes(patches: &[Patch]) -> usize {
-    let value = Value::Array(patches.iter().map(Patch::to_value).collect());
-    pm_model::json::to_canonical_string(&value).len()
-}
-
 /// Process-unique ids for records and document states.
 pub(crate) fn next_token() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -829,25 +870,27 @@ impl History {
         revision: u64,
     ) -> u64 {
         self.discard_redo();
-        let bytes = match &saved {
-            Some((f, b)) => {
-                patches_bytes(f) + patches_bytes(b) + ops_bytes(&forward) + ops_bytes(&inverse)
-            }
-            None => ops_bytes(&forward) + ops_bytes(&inverse),
-        };
+        let forward = StoredOps::from(forward);
+        let inverse = StoredOps::from(inverse);
+        let saved = saved.map(|(f, b)| {
+            CompactJson::new(&Value::Array(vec![
+                patches_to_value(&f),
+                patches_to_value(&b),
+            ]))
+        });
+        // The budget counts each uncompressed list separately. The saved
+        // pair also stores the two brackets and comma joining its lists.
+        let bytes = forward.canonical_len()
+            + inverse.canonical_len()
+            + saved.as_ref().map_or(0, |pair| pair.len - 3);
         let id = next_token();
         self.entries.push(HistoryRecord {
             id,
             label,
             origin,
-            forward: forward.into(),
-            inverse: inverse.into(),
-            saved: saved.map(|(f, b)| {
-                CompactJson::new(&Value::Array(vec![
-                    Value::Array(f.iter().map(Patch::to_value).collect()),
-                    Value::Array(b.iter().map(Patch::to_value).collect()),
-                ]))
-            }),
+            forward,
+            inverse,
+            saved,
             revision,
             bytes,
             external: None,
@@ -1613,7 +1656,7 @@ fn restored_assets(path: &[PathPart], value: &Value) -> Option<Value> {
 
 /// The canonical text `History::import` stores for one side of a saved
 /// entry with composition paths (no exact numbers to keep).
-fn entry_operations_text(e: &Map, side: &str) -> Result<String, String> {
+fn entry_operations_text(e: &Map, side: &str) -> Result<(String, usize), String> {
     let items = e
         .get(side)
         .and_then(Value::as_array)
@@ -1665,7 +1708,7 @@ fn entry_operations_text(e: &Map, side: &str) -> Result<String, String> {
         text.push('}');
     }
     text.push(']');
-    Ok(text)
+    Ok((text, items.len()))
 }
 
 /// The byte size `History::import` measures for a saved entry, without
@@ -1680,7 +1723,10 @@ fn import_entry_bytes(entry: &Value, open_comp: Option<&str>) -> Result<usize, S
     if needs_exact(entry) {
         return import_entry(entry, false, open_comp).map(|(_, _, _, bytes)| bytes);
     }
-    Ok(entry_operations_text(e, "forward")?.len() + entry_operations_text(e, "backward")?.len())
+    Ok(
+        entry_operations_text(e, "forward")?.0.len()
+            + entry_operations_text(e, "backward")?.0.len(),
+    )
 }
 
 fn import_entry(
@@ -1698,12 +1744,11 @@ fn import_entry(
         .to_owned();
     if !root_relative && !needs_exact(entry) {
         let operations = |side: &str| -> Result<StoredOps, String> {
-            Ok(StoredOps(CompactJson::text(entry_operations_text(
-                e, side,
-            )?)))
+            let (text, count) = entry_operations_text(e, side)?;
+            Ok(StoredOps::single(CompactJson::text(text), count))
         };
         let (forward, backward) = (operations("forward")?, operations("backward")?);
-        let bytes = forward.0.len + backward.0.len;
+        let bytes = forward.canonical_len() + backward.canonical_len();
         return Ok((label, forward, backward, bytes));
     }
     let operations = |side: &str| -> Result<Vec<Op>, String> {
@@ -1745,7 +1790,7 @@ fn import_entry(
     }
     let forward = StoredOps::from(forward);
     let backward = StoredOps::from(backward);
-    let bytes = forward.0.len + backward.0.len;
+    let bytes = forward.canonical_len() + backward.canonical_len();
     Ok((label, forward, backward, bytes))
 }
 
@@ -2162,6 +2207,90 @@ mod tests {
             "the text a save streams carries no marker"
         );
         assert!(!step.digest().is_empty(), "a step keeps its digest");
+    }
+
+    #[test]
+    fn grouped_history_keeps_bytes_order_content_flags_and_exact_values() {
+        let mut ops = (0..259)
+            .map(|index| Op::Insert {
+                path: vec!["layers".into()],
+                index,
+                value: pm_model::json!({"id": (index.to_string()),"n": (index as f64)}),
+            })
+            .collect::<Vec<_>>();
+        let check = |ops: &[Op]| {
+            let reference = CompactJson::new(&ops_to_value(ops));
+            let stored = StoredOps::from(ops.to_vec());
+            assert_eq!(stored.len(), ops.len());
+            assert_eq!(stored.to_vec(), ops);
+            assert_eq!(stored.canonical_len(), reference.len);
+            assert_eq!(stored.value(), reference.value());
+            assert_eq!(stored.may_have_old_3d(), reference.old_3d);
+            assert_eq!(stored.may_name_media(), reference.media);
+            stored
+        };
+        check(&ops);
+        ops.push(Op::Leaf(Patch::set(
+            vec!["storageKey".into()],
+            Value::from("powermove.3d.scene"),
+        )));
+        check(&ops);
+        ops.push(Op::Leaf(Patch::set(vec!["x".into()], Value::Number(-0.0))));
+        let value = check(&ops).value();
+        assert!(
+            value
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()
+                .get("value")
+                .unwrap()
+                .as_f64()
+                .unwrap()
+                .is_sign_negative()
+        );
+    }
+
+    #[test]
+    fn history_budget_counts_individual_canonical_lists_before_compression() {
+        let path = vec![PathPart::Key("layers".into())];
+        let row = pm_model::json!({"id":"α", "name": ("線".repeat(1000))});
+        let forward = vec![Op::Delete {
+            path: path.clone(),
+            id: "α".into(),
+        }];
+        let inverse = vec![Op::Insert {
+            path: path.clone(),
+            index: 0,
+            value: row.clone(),
+        }];
+        let f = vec![Patch::set(path.clone(), Value::Array(vec![]))];
+        let b = vec![Patch::set(path, Value::Array(vec![row]))];
+        let bytes = [
+            ops_to_value(&forward),
+            ops_to_value(&inverse),
+            patches_to_value(&f),
+            patches_to_value(&b),
+        ]
+        .iter()
+        .map(|v| pm_model::json::to_canonical_string(v).len())
+        .sum::<usize>();
+        let mut history = History::with_limits(10, bytes * 2);
+        for revision in 1..=2 {
+            history.push(
+                "Delete".into(),
+                Origin::Interface,
+                forward.clone(),
+                inverse.clone(),
+                Some((f.clone(), b.clone())),
+                revision,
+            );
+            assert_eq!(history.peek_undo().unwrap().bytes, bytes);
+        }
+        assert_eq!(history.len(), 2);
+        history.set_max_bytes(bytes * 2 - 1);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history.peek_undo().unwrap().revision, 2);
     }
 
     #[test]

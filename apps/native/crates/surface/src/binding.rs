@@ -112,6 +112,16 @@ pub struct Scrub {
     pub alt: bool,
     pub bounds: (f64, f64),
 }
+pub(crate) fn gain(shift: bool, alt: bool) -> f64 {
+    if shift {
+        10.
+    } else if alt {
+        0.1
+    } else {
+        1.
+    }
+}
+
 pub fn scrub(sample: Scrub) -> Result<f64, String> {
     let Scrub {
         start,
@@ -129,16 +139,9 @@ pub fn scrub(sample: Scrub) -> Result<f64, String> {
     {
         return Err("invalid numeric binding".into());
     }
-    let multiplier = if shift {
-        10.
-    } else if alt {
-        0.1
-    } else {
-        1.
-    };
     // v1.2.0 NumField.svelte: both axes contribute, including diagonal cancellation.
     let delta = dx - dy;
-    let value = start + delta * step * speed * multiplier;
+    let value = start + delta * step * speed * gain(shift, alt);
     if !value.is_finite() {
         return Err("non-finite scrub".into());
     }

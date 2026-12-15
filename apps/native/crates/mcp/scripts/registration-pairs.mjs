@@ -1,4 +1,4 @@
-import{tag,evaluate}from './main-oracle.mjs';
+import { tag, evaluate } from './oracle.mjs';
 import fs from'node:fs';
 import path from'node:path';
 import{randomUUID}from'node:crypto';

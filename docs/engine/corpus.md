@@ -19,6 +19,17 @@ The capture refuses to write inside the repository. Existing macOS captures are 
 
 ## Commands
 
+For Linux generation and tests, point `PM_V1_REF` at a desktop source tree
+with its dependencies installed. Use a revision that preserves text-layer
+`compat`, such as `5b55118f9514683cec1b0b9b0dee1b0db45f5ba3`. The original
+v1.2.0 sanitizer strips this field from 14 projects. Install the corpus
+dependencies with `(cd engine/corpus && bun install --frozen-lockfile)`.
+
+The Linux media generators use `cwebp`, `heif-enc` with AV1 and HEVC encoders,
+and FFmpeg with libx264. On Ubuntu these tools come from `webp`,
+`libheif-examples` and `ffmpeg`. Set `PM_CORPUS_FFMPEG` to override the
+executable on `PATH`. Encoder versions can affect captured file hashes.
+
 Run from the repository root after `bun install` (bun 1.3.14). Node 24 must be on `PATH`
 (the Playwright Electron driver runs under Node; see "Electron bridge" below).
 

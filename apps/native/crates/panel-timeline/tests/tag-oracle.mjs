@@ -1,15 +1,17 @@
 // Test-only Node. Execute immutable tag sources; expected results never use Rust.
-import {execFileSync} from 'node:child_process';
+import { legacy, sourceAt } from '../../../scripts/reference-source.mjs';
 import {stripTypeScriptTypes} from 'node:module';
 import {writeFileSync} from 'node:fs';
-const tag='v1.2.0',base='apps/desktop/src/extensions/timeline/';
+const { name: tag, commit: revision } = legacy;
+const read = sourceAt(revision);
+const base='apps/desktop/src/extensions/timeline/';
 async function load(name) {
-  const source=execFileSync('git',['show',`${tag}:${base}${name}.ts`],{encoding:'utf8'});
+  const source = read(base + name + '.ts');
   return import(`data:text/javascript;base64,${Buffer.from(stripTypeScriptTypes(source)).toString('base64')}`);
 }
 const {layoutTracks,planTrackMove}=await load('track-layout');
 const {createDirectionalSnapper}=await load('directional-snap');
-const timeline=execFileSync('git',['show',`${tag}:${base}timeline.ts`],{encoding:'utf8'});
+const timeline = read(base + 'timeline.ts');
 const helpers=timeline.slice(timeline.indexOf('export function resolveKeyframeGroupSnap('),timeline.indexOf('export interface EdgeSnapProbe'));
 const {resolveKeyframeGroupSnap,playheadSnapTargets}=await import(`data:text/javascript;base64,${Buffer.from(stripTypeScriptTypes(helpers)).toString('base64')}`);
 let seed=20261101;const random=()=>{seed=(Math.imul(seed,1664525)+1013904223)>>>0;return seed/2**32;};
@@ -40,7 +42,6 @@ for(let n=0;n<20;n++) {
 }
 const playhead=[];
 for(let n=0;n<20;n++) {const input={fps:n%2?30:24,dur:10,work:[1,8],markers:[{t:2.01}],layers:[{from:-.125,dur:2.3,keys:[.125,.3]},{from:4.001,dur:1.53,keys:[.125,1.5]}]};playhead.push({input,expected:playheadSnapTargets(input)});}
-const revision=execFileSync('git',['rev-parse',`${tag}^{commit}`],{encoding:'utf8'}).trim();
 const output={tag,revision,source:base,tracks,snapping,groupSnapping,playhead};
 writeFileSync(new URL('./fixtures/tag-oracle.json',import.meta.url),JSON.stringify(output,null,0)+'\n');
 console.log(`Tagged oracle: ${tracks.length} track cases, ${snapping.reduce((n,c)=>n+c.steps.length,0)} snap samples, 600 key-snap samples, 20 playhead cases; ${revision}`);

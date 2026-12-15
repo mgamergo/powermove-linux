@@ -177,7 +177,16 @@ impl Input {
     }
 
     pub fn codec_name(&self, i: usize) -> String {
-        unsafe { cstr(ff::avcodec_get_name(self.codec_id(i))).unwrap_or_default() }
+        let par = unsafe { &*self.par(i) };
+        // Older system FFmpeg builds keep the MOV tag but assign no codec ID
+        // for spatial audio. Match the newer probe name without claiming a decoder.
+        if par.codec_id == ff::AV_CODEC_ID_NONE
+            && par.codec_type == ff::AVMEDIA_TYPE_AUDIO
+            && par.codec_tag == u32::from_le_bytes(*b"apac")
+        {
+            return "apple_apac".into();
+        }
+        unsafe { cstr(ff::avcodec_get_name(par.codec_id)).unwrap_or_default() }
     }
 
     /// The container's id for the stream (MP4 track_ID, Matroska

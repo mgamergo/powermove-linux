@@ -1,5 +1,4 @@
 //! Optional external, headless comparison captures; never writes into the repository.
-mod support;
 use pm_protocol::{color::Precision, common::Size};
 use pm_render::{MapResolver, RenderRequest, Renderer};
 use serde_json::Value;

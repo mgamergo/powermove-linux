@@ -9,11 +9,10 @@
 //   E-encoded Rec.709 source is the identity: code values pass through.
 //   HDR sources (transfer 5 PQ, 6 HLG) are decoded per BT.2100 to linear
 //   light with SDR white at 1.0: kept whole in HDR projects (`hdr.w`), tone
-//   mapped with the BT.2390 EETF otherwise (pm_color::tonemap's WGSL is
-//   prepended too). The primaries columns then convert the source's
-//   primaries to Rec.709. Transfer 7 is a pure power with the exponent in
-//   `hdr.z` (PNG gAMA). Transfers 10 to 14 are camera log curves
-//   (pm_color::camera_log's WGSL is prepended).
+//   mapped according to the interpretation otherwise. The primaries
+//   columns convert the source's primaries to Rec.709. Transfer 7 is a pure
+//   power with the exponent in `hdr.z` (PNG gAMA). Transfers 10 to 14 are
+//   camera log curves (pm_color::camera_log's WGSL is prepended).
 // - Alpha by pm_color::alpha's plan.
 //
 // `PM_COLOR` (pm_color::wgsl::COLOR) is prepended; `OUT_FORMAT` is replaced
@@ -253,15 +252,6 @@ fn to_working(input: vec3<f32>) -> vec3<f32> {
     return l;
 }
 
-fn transform_premultiplied(c: vec4<f32>) -> vec4<f32> {
-    if (!pm_may_unpremultiply(c.a)) {
-        // Below the floor (and additive pixels): kept as they are.
-        return c;
-    }
-    let s = c.rgb / c.a;
-    return vec4<f32>(to_working(s) * c.a, c.a);
-}
-
 // BT.2020 constant luminance, H.273 matrix 10 (BT.2020-2, table 4).
 // Recover G in linear light, then return R'G'B' to the source transfer
 // reading. The piecewise chroma scale cannot be expressed by P.m0..m2.
@@ -311,25 +301,24 @@ fn decoded(p: vec2<u32>) -> vec4<f32> {
 // One source sample as premultiplied working colour (the transfer, primaries,
 // alpha and matte interpretation of the reading).
 fn working(stored: vec4<f32>) -> vec4<f32> {
-    switch P.a.w {
-        case 0u: {
-            return vec4<f32>(to_working(stored.rgb), 1.0);
+    // Keep one call to the full transfer function. Drivers that inline it
+    // otherwise compile the HDR and log curves once for every alpha mode.
+    let plan = P.a.w;
+    if (plan == 2u) { return stored; }
+    let alpha = select(stored.a, 1.0, plan == 0u);
+    var rgb = stored.rgb;
+    if (plan >= 3u) {
+        if (plan == 4u) {
+            rgb -= (1.0 - alpha) * P.matte.rgb;
+            if (P.a.y == 0u && P.a.z == 0u && P.c.w == 0u) {
+                return vec4f(rgb, alpha);
+            }
         }
-        case 1u: {
-            return vec4<f32>(to_working(stored.rgb) * stored.a, stored.a);
-        }
-        case 2u: {
-            return stored;
-        }
-        case 3u: {
-            return transform_premultiplied(stored);
-        }
-        default: {
-            let removed = vec4<f32>(stored.rgb - (1.0 - stored.a) * P.matte.rgb, stored.a);
-            let identity = P.a.y == 0u && P.a.z == 0u && P.c.w == 0u;
-            return select(transform_premultiplied(removed), removed, identity);
-        }
+        // Keep additive pixels and values below the unpremultiply floor.
+        if (!pm_may_unpremultiply(alpha)) { return vec4f(rgb, alpha); }
+        rgb /= alpha;
     }
+    return vec4f(to_working(rgb) * alpha, alpha);
 }
 
 // The two luma phases of a 4:2:0 pair, averaged on the chroma grid.
@@ -444,41 +433,33 @@ fn storage_boundary(rgb: vec3<f32>) -> bool {
     return any(abs(codes - vec3<f32>(0.5)) <= vec3<f32>(255.0 * epsilon));
 }
 
-@compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
-    let dims = textureDimensions(out);
-    if (id.x >= dims.x || id.y >= dims.y) {
-        return;
-    }
-    let xy = vec2<i32>(id.xy);
-    let input_dims = textureDimensions(luma);
-    var w: vec4<f32>;
-    if (all(input_dims == dims)) {
-        // The exact path: the source pixel itself.
-        w = working(decoded(id.xy));
-    } else if (fast_420() && (all(input_dims == dims * 2u) || all(input_dims == dims * 4u))) {
-        w = dyadic_yuv(id.xy, input_dims.x / dims.x);
-        if (storage_boundary(w.rgb)) {
-            w = area_average(id.xy, input_dims, dims);
-        }
-    } else if (all(input_dims >= dims)) {
-        w = area_average(id.xy, input_dims, dims);
-    } else {
-        // A side larger than the source (preview sizing never upscales):
-        // bilinear at the destination's pixel centres.
-        let source = (vec2<f32>(id.xy) + vec2<f32>(0.5)) * vec2<f32>(input_dims) / vec2<f32>(dims) - vec2<f32>(0.5);
-        let hi = vec2<i32>(input_dims) - vec2<i32>(1);
-        let base = vec2<i32>(floor(source));
-        let a = vec2<u32>(clamp(base, vec2<i32>(0), hi));
-        let b = vec2<u32>(clamp(base + vec2<i32>(1, 0), vec2<i32>(0), hi));
-        let c = vec2<u32>(clamp(base + vec2<i32>(0, 1), vec2<i32>(0), hi));
-        let d = vec2<u32>(clamp(base + vec2<i32>(1), vec2<i32>(0), hi));
-        let t = fract(source);
-        w = mix(mix(working(decoded(a)), working(decoded(b)), t.x),
-                mix(working(decoded(c)), working(decoded(d)), t.x), t.y);
-    }
+fn store(p: vec2<u32>, input: vec4f) {
+    var w = input;
     if ((P.c.z & 1u) != 0u) {
         w = vec4<f32>(quantizeToF16(w.r), quantizeToF16(w.g), quantizeToF16(w.b), quantizeToF16(w.a));
     }
-    textureStore(out, xy, w);
+    textureStore(out, vec2<i32>(p), w);
+}
+
+// Separate entry points keep resampling out of an exact frame's pipeline.
+@compute @workgroup_size(8, 8)
+fn exact(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (all(id.xy < textureDimensions(out))) {
+        store(id.xy, working(decoded(id.xy)));
+    }
+}
+
+@compute @workgroup_size(8, 8)
+fn downscale(@builtin(global_invocation_id) id: vec3<u32>) {
+    let dims = textureDimensions(out);
+    if (any(id.xy >= dims)) { return; }
+    let input_dims = textureDimensions(luma);
+    if (fast_420() && (all(input_dims == dims * 2u) || all(input_dims == dims * 4u))) {
+        let w = dyadic_yuv(id.xy, input_dims.x / dims.x);
+        if (!storage_boundary(w.rgb)) {
+            store(id.xy, w);
+            return;
+        }
+    }
+    store(id.xy, area_average(id.xy, input_dims, dims));
 }

@@ -13,6 +13,7 @@ mod agent_tasks;
 mod chrome;
 mod cut_review;
 pub use agent_host::AgentCarry;
+use agent_host::ProjectPrompt;
 pub use models::APPLICATION_AGENT_STORE;
 pub use pm_panel_inspector::EffectClipboard;
 pub use properties::STARTING_EXPRESSION;
@@ -597,12 +598,7 @@ impl Builtins {
         };
         let missing = || "This thread does not exist in the current project.".to_owned();
         let failed = |e: pm_panel_agentpanel::Error| format!("{e:?}");
-        let (agent, link) = {
-            let backend = self.backend("agent").map_err(|_| closed())?;
-            let backend = backend.shared();
-            let agent = backend.native.agent.clone().ok_or_else(closed)?;
-            (agent, backend.native.agent_link.clone())
-        };
+        let (agent, link) = self.agent_state().map_err(|_| closed())?;
         // An unknown caller gets the narrowest access: planning.
         let caller = match args["callerAccess"].as_str() {
             Some("project") => "project",
@@ -886,89 +882,15 @@ impl Builtins {
     /// where the panel shows how to connect. Answers whether it was sent.
     /// Call it off the main thread.
     pub fn bring_workspace(&self) -> std::result::Result<bool, String> {
-        let closed = || "Open the Agent panel to bring your workspace.".to_owned();
-        let failed = |e: pm_panel_agentpanel::Error| format!("{e:?}");
-        let (agent, link) = {
-            let backend = self.backend("agent").map_err(|_| closed())?;
-            let backend = backend.shared();
-            let agent = backend.native.agent.clone().ok_or_else(closed)?;
-            (agent, backend.native.agent_link.clone())
-        };
-        let run_effect = |effect: &pm_panel_agentpanel::model::Effect| {
-            agent_host::run_effect(
-                &agent,
-                &link,
-                &self.broker.kernel,
-                self.broker.application,
-                effect,
-            )
-        };
-        let now = agent_host::now_ms();
-        let label = agent_host::WORKSPACE_IMPORT_LABEL;
-        let thread = {
-            let mut state = agent.shared();
-            state
-                .panel
-                .new_thread(&pm_kernel::new_id("agent-thread"), now)
-                .map_err(failed)?
-        };
-        let access = agent
-            .shared()
-            .panel
-            .set_access(&thread, "project")
-            .map_err(failed)?;
-        if let Some(effect) = access {
-            run_effect(&effect)?;
-        }
-        let effect = {
-            let mut state = agent.shared();
-            let provider = state
-                .panel
-                .session(&thread)
-                .map_err(failed)?
-                .settings
-                .provider;
-            let effect = if link.available(provider) {
-                agent_host::admit_send(&state, &thread)?;
-                Some(
-                    state
-                        .panel
-                        .send_message(
-                            &thread,
-                            label,
-                            &[],
-                            &pm_kernel::new_id("run"),
-                            &pm_kernel::new_id("request"),
-                            now,
-                        )
-                        .map_err(failed)?,
-                )
-            } else {
-                state
-                    .panel
-                    .draft_mut(&thread)
-                    .map_err(failed)?
-                    .set_text(label, now)
-                    .map_err(failed)?;
-                None
-            };
-            state
-                .panel
-                .save(
-                    &mut models::KernelStore::new(
-                        self.broker.kernel.clone(),
-                        self.broker.application,
-                    ),
-                    now,
-                )
-                .map_err(failed)?;
-            effect
-        };
-        if let Some(effect) = &effect {
-            run_effect(effect)?;
-        }
-        link.touch();
-        Ok(effect.is_some())
+        let (agent, link) = self
+            .agent_state()
+            .map_err(|_| "Open the Agent panel to bring your workspace.")?;
+        self.start_project_thread(
+            agent,
+            link,
+            agent_host::WORKSPACE_IMPORT_LABEL,
+            ProjectPrompt::Workspace,
+        )
     }
     /// Onboarding's editor mash (`firstRunInterfaceMash`): a new thread in
     /// this window's Agent panel, with Project access, on `provider` and
@@ -985,8 +907,6 @@ impl Builtins {
         effort: &str,
     ) -> std::result::Result<bool, String> {
         use pm_agents::Provider;
-        let closed = || "Open the Agent panel to send the request.".to_owned();
-        let failed = |e: pm_panel_agentpanel::Error| format!("{e:?}");
         let provider = match provider {
             "chatgpt" => Provider::Chatgpt,
             "claude" => Provider::Claude,
@@ -997,14 +917,11 @@ impl Builtins {
         // a second thread after a partial failure.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let (agent, link) = loop {
-            if let Ok(backend) = self.backend("agent") {
-                let backend = backend.shared();
-                if let Some(agent) = backend.native.agent.clone() {
-                    break (agent, backend.native.agent_link.clone());
-                }
+            if let Ok(state) = self.agent_state() {
+                break state;
             }
             if std::time::Instant::now() >= deadline {
-                return Err(closed());
+                return Err("Open the Agent panel to send the request.".to_owned());
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         };
@@ -1014,98 +931,19 @@ impl Builtins {
         // (Before the accounts load, it reads as signed out too: only a
         // connection ends the wait early.)
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
-        while !link.available(provider) && std::time::Instant::now() < deadline
-        {
+        while !link.available(provider) && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(150));
         }
-        let run_effect = |effect: &pm_panel_agentpanel::model::Effect| {
-            agent_host::run_effect(
-                &agent,
-                &link,
-                &self.broker.kernel,
-                self.broker.application,
-                effect,
-            )
-        };
-        let now = agent_host::now_ms();
-        let thread = {
-            let mut state = agent.shared();
-            state
-                .panel
-                .new_thread(&pm_kernel::new_id("agent-thread"), now)
-                .map_err(failed)?
-        };
-        let access = agent
-            .shared()
-            .panel
-            .set_access(&thread, "project")
-            .map_err(failed)?;
-        if let Some(effect) = access {
-            run_effect(&effect)?;
-        }
-        let effect = {
-            let mut state = agent.shared();
-            let catalog = link.catalog(provider);
-            // The model asked for, else the provider's own default.
-            if state
-                .panel
-                .set_provider(&thread, provider, model.to_owned(), catalog.clone())
-                .is_err()
-            {
-                let _ = state
-                    .panel
-                    .set_provider(&thread, provider, String::new(), catalog);
-            }
-            // The reasoning level picked in onboarding's composer, when
-            // the model takes it (else the model's own default stays).
-            if !effort.is_empty() {
-                let model = state.panel.session(&thread).ok().map(|s| s.settings.model.clone());
-                if let Some(model) = model {
-                    let _ = state.panel.set_model(&thread, model, effort.to_owned());
-                }
-            }
-            let effect = if link.available(provider)
-                && agent_host::admit_send(&state, &thread).is_ok()
-            {
-                Some(
-                    state
-                        .panel
-                        .send_message(
-                            &thread,
-                            prompt,
-                            &[],
-                            &pm_kernel::new_id("run"),
-                            &pm_kernel::new_id("request"),
-                            now,
-                        )
-                        .map_err(failed)?,
-                )
-            } else {
-                state
-                    .panel
-                    .set_draft_text(&thread, prompt, now)
-                    .map_err(failed)?;
-                None
-            };
-            state
-                .panel
-                .save(
-                    &mut models::KernelStore::new(
-                        self.broker.kernel.clone(),
-                        self.broker.application,
-                    ),
-                    now,
-                )
-                .map_err(failed)?;
-            effect
-        };
-        if let Some(effect) = &effect {
-            run_effect(effect)?;
-        }
-        link.touch();
-        // Onboarding watches this thread work while its steps go on.
-        *INTERFACE_FEED.lock().unwrap_or_else(|p| p.into_inner()) = Some((agent.clone(), thread.clone()));
-        Ok(effect.is_some())
+        self.start_project_thread(
+            agent,
+            link,
+            prompt,
+            ProjectPrompt::Onboarding {
+                provider,
+                model,
+                effort,
+            },
+        )
     }
     /// A panel's button asks the Agent (`agent.ask`): a new thread in this
     /// window's Agent panel, with Project access, on the model the panel
@@ -1113,14 +951,20 @@ impl Builtins {
     /// leaving it in the composer otherwise. Answers whether it was sent.
     /// Call it off the main thread.
     pub fn ask_agent(&self, prompt: &str) -> std::result::Result<bool, String> {
-        let closed = || "Open the Agent panel to ask it.".to_owned();
+        let (agent, link) = self
+            .agent_state()
+            .map_err(|_| "Open the Agent panel to ask it.")?;
+        self.start_project_thread(agent, link, prompt, ProjectPrompt::Panel)
+    }
+
+    fn start_project_thread(
+        &self,
+        agent: agent_host::SharedAgent,
+        link: Arc<agent_host::AgentLink>,
+        prompt: &str,
+        origin: ProjectPrompt<'_>,
+    ) -> std::result::Result<bool, String> {
         let failed = |e: pm_panel_agentpanel::Error| format!("{e:?}");
-        let (agent, link) = {
-            let backend = self.backend("agent").map_err(|_| closed())?;
-            let backend = backend.shared();
-            let agent = backend.native.agent.clone().ok_or_else(closed)?;
-            (agent, backend.native.agent_link.clone())
-        };
         let run_effect = |effect: &pm_panel_agentpanel::model::Effect| {
             agent_host::run_effect(
                 &agent,
@@ -1131,47 +975,22 @@ impl Builtins {
             )
         };
         let now = agent_host::now_ms();
-        let thread = {
+        let (thread, access) = {
             let mut state = agent.shared();
-            state
+            let thread = state
                 .panel
                 .new_thread(&pm_kernel::new_id("agent-thread"), now)
-                .map_err(failed)?
+                .map_err(failed)?;
+            let access = state.panel.set_access(&thread, "project").map_err(failed)?;
+            (thread, access)
         };
-        let access = agent
-            .shared()
-            .panel
-            .set_access(&thread, "project")
-            .map_err(failed)?;
+        // Effects may acquire the state lock themselves.
         if let Some(effect) = access {
             run_effect(&effect)?;
         }
         let effect = {
             let mut state = agent.shared();
-            let provider = state.panel.session(&thread).ok().map(|s| s.settings.provider);
-            let effect = if provider.is_some_and(|p| link.available(p))
-                && agent_host::admit_send(&state, &thread).is_ok()
-            {
-                Some(
-                    state
-                        .panel
-                        .send_message(
-                            &thread,
-                            prompt,
-                            &[],
-                            &pm_kernel::new_id("run"),
-                            &pm_kernel::new_id("request"),
-                            now,
-                        )
-                        .map_err(failed)?,
-                )
-            } else {
-                state
-                    .panel
-                    .set_draft_text(&thread, prompt, now)
-                    .map_err(failed)?;
-                None
-            };
+            let effect = origin.prepare(&mut state, &link, &thread, prompt, now)?;
             state
                 .panel
                 .save(
@@ -1188,20 +1007,19 @@ impl Builtins {
             run_effect(effect)?;
         }
         link.touch();
+        if matches!(origin, ProjectPrompt::Onboarding { .. }) {
+            *INTERFACE_FEED.lock().unwrap_or_else(|p| p.into_inner()) = Some((agent, thread));
+        }
         Ok(effect.is_some())
     }
     /// Opens a fresh Agent thread with `prompt` pre-filled in the composer
     /// (without sending), so the user can pick model, reasoning effort, and
     /// access before sending. Call it off the main thread.
     pub fn draft_agent_prompt(&self, prompt: &str) -> std::result::Result<(), String> {
-        let closed = || "Open the Agent panel first.".to_owned();
         let failed = |e: pm_panel_agentpanel::Error| format!("{e:?}");
-        let (agent, link) = {
-            let backend = self.backend("agent").map_err(|_| closed())?;
-            let backend = backend.shared();
-            let agent = backend.native.agent.clone().ok_or_else(closed)?;
-            (agent, backend.native.agent_link.clone())
-        };
+        let (agent, link) = self
+            .agent_state()
+            .map_err(|_| "Open the Agent panel first.")?;
         let now = agent_host::now_ms();
         {
             let mut state = agent.shared();
@@ -1232,14 +1050,10 @@ impl Builtins {
     /// typed there, without sending (the Transcript panel's "Change this
     /// passage"). Call it off the main thread.
     pub fn draft_agent_context(&self, text: &str) -> std::result::Result<(), String> {
-        let closed = || "Open the Agent panel first.".to_owned();
         let failed = |e: pm_panel_agentpanel::Error| format!("{e:?}");
-        let (agent, link) = {
-            let backend = self.backend("agent").map_err(|_| closed())?;
-            let backend = backend.shared();
-            let agent = backend.native.agent.clone().ok_or_else(closed)?;
-            (agent, backend.native.agent_link.clone())
-        };
+        let (agent, link) = self
+            .agent_state()
+            .map_err(|_| "Open the Agent panel first.")?;
         let now = agent_host::now_ms();
         {
             let mut state = agent.shared();
@@ -1296,12 +1110,7 @@ impl Builtins {
     /// normalized as main does, saved on the run's thread before it answers.
     pub fn agent_visual_reply(&self, args: &Value) -> std::result::Result<Value, String> {
         const GONE: &str = "The visualization’s agent run is no longer active.";
-        let (agent, link) = {
-            let backend = self.backend("agent").map_err(|_| GONE.to_owned())?;
-            let backend = backend.shared();
-            let agent = backend.native.agent.clone().ok_or(GONE)?;
-            (agent, backend.native.agent_link.clone())
-        };
+        let (agent, link) = self.agent_state().map_err(|_| GONE)?;
         let run = args["agentRunId"].as_str().ok_or(GONE)?;
         let mut input = args.clone();
         if let Some(object) = input.as_object_mut() {
@@ -1362,20 +1171,7 @@ impl Builtins {
         records: Vec<Value>,
         target: Option<(&str, &str)>,
     ) -> std::result::Result<(), String> {
-        let (agent, link) = {
-            let backend = self
-                .backend("agent")
-                .map_err(|_| "The Agent panel closed.")?;
-            let backend = backend.shared();
-            (
-                backend
-                    .native
-                    .agent
-                    .clone()
-                    .ok_or("The Agent panel closed.")?,
-                backend.native.agent_link.clone(),
-            )
-        };
+        let (agent, link) = self.agent_state()?;
         {
             let mut state = agent.shared();
             let thread = match target {

@@ -10,8 +10,7 @@
 //! linear, centered). The engine must be the closest, overall, on natural
 //! and graphic content, and at chroma edges.
 
-#[path = "support/doc.rs"]
-mod doc;
+use support::doc;
 
 use pm_media::decode::service::{DecodeService, MediaSource, ServiceConfig};
 use pm_media::frame::{DecodedFrame, Layout};

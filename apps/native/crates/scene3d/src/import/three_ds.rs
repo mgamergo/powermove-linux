@@ -130,7 +130,7 @@ pub fn convert(bytes: &[u8], resolve: &mut ResolveCompanion<'_>) -> Result<Vec<u
                         }
                         if let Some(image) = map_image(bump, resolve)? {
                             pbr.normal_map = Some(scene.texture(
-                                super::obj::bump_normals(&image, 1.),
+                                super::obj::studio_bump_normals(&image, 1.),
                                 false,
                                 Sampler::default(),
                             )?);

@@ -656,6 +656,7 @@ pub struct SurfaceView {
     pointer_move: Option<Task<()>>,
     /// Last label of each `role="status"` node; `None` until the first frame,
     /// so a panel's opening state is not read out.
+    #[cfg(target_os = "macos")]
     statuses: Option<HashMap<Id, String>>,
     /// Publications received, and the newest one compiled and shown.
     latest: u64,
@@ -748,14 +749,14 @@ fn scroll_edges(scroll: ScrollHandle, ground: u32, t: &pm_design::Tokens) -> Any
             };
             if offset > px(1.) {
                 let band = Bounds::new(view.origin, size(view.size.width, depth));
-                window.paint_quad(gpui::fill(band, fade(true)));
+                window.paint_quad(PaintQuad::new(band).background(fade(true)));
             }
             if offset < max - px(1.) {
                 let band = Bounds::new(
                     point(view.origin.x, view.bottom() - depth),
                     size(view.size.width, depth),
                 );
-                window.paint_quad(gpui::fill(band, fade(false)));
+                window.paint_quad(PaintQuad::new(band).background(fade(false)));
             }
         },
     )
@@ -913,6 +914,7 @@ impl SurfaceView {
             grade_reverted: None,
             ease: Default::default(),
             pointer_move: None,
+            #[cfg(target_os = "macos")]
             statuses: None,
             latest: 0,
             shown: 0,
@@ -1640,6 +1642,7 @@ impl SurfaceView {
         });
     }
     fn reconcile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
         self.announce_statuses(window);
         self.refresh_hidden();
         let prepared = self.prepared.clone();
@@ -1963,6 +1966,7 @@ impl SurfaceView {
     }
     /// `role="status"` is a live region: a status that appears or changes is
     /// posted as an NSAccessibility announcement (VoiceOver reads it).
+    #[cfg(target_os = "macos")]
     fn announce_statuses(&mut self, window: &Window) {
         let surface = self.publication.surface.clone();
         let current = self.prepared.nodes.keys().filter_map(|id| {
@@ -1976,21 +1980,18 @@ impl SurfaceView {
         if messages.is_empty() || !self.appkit {
             return;
         }
-        #[cfg(target_os = "macos")]
-        {
-            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-            let Ok(handle) = HasWindowHandle::window_handle(window) else {
-                return;
-            };
-            let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-                return;
-            };
-            let view: objc2::rc::Retained<objc2_app_kit::NSView> =
-                unsafe { objc2::rc::Retained::retain(handle.ns_view.as_ptr().cast()).unwrap() };
-            if let Some(ns_window) = view.window() {
-                for message in messages {
-                    crate::v4_native::announce(&ns_window, &message);
-                }
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let Ok(handle) = HasWindowHandle::window_handle(window) else {
+            return;
+        };
+        let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+            return;
+        };
+        let view: objc2::rc::Retained<objc2_app_kit::NSView> =
+            unsafe { objc2::rc::Retained::retain(handle.ns_view.as_ptr().cast()).unwrap() };
+        if let Some(ns_window) = view.window() {
+            for message in messages {
+                crate::v4_native::announce(&ns_window, &message);
             }
         }
     }
@@ -4242,27 +4243,14 @@ impl SurfaceView {
             return;
         };
         let n = drag.number;
-        let sampled = if let Some(dx) = drag.infinite.take_delta_x() {
-            drag.motion.sample_delta(
-                dx,
-                threshold as f64,
-                n.step,
-                n.speed,
-                modifiers.shift,
-                modifiers.alt,
-                (n.min, n.max),
-            )
-        } else {
-            drag.motion.sample(
-                f64::from(x),
-                threshold as f64,
-                n.step,
-                n.speed,
-                modifiers.shift,
-                modifiers.alt,
-                (n.min, n.max),
-            )
-        };
+        let sampled = drag.motion.sample(
+            f64::from(x),
+            drag.infinite.take_delta_x(),
+            threshold.into(),
+            n,
+            modifiers.shift,
+            modifiers.alt,
+        );
         let Some(value) = sampled else {
             return;
         };
@@ -8359,6 +8347,7 @@ impl Render for Tooltip {
 }
 /// What to announce: statuses that appeared or changed since the last frame,
 /// with non-empty text. The first frame only records them.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn status_announcements(
     seen: &mut Option<HashMap<Id, String>>,
     current: impl IntoIterator<Item = (Id, String)>,

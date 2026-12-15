@@ -550,3 +550,50 @@ fn every_new_value_and_change_takes_a_new_edition() {
     let _ = (d.root(), d.to_value(), d.canonical_hash());
     assert_eq!(d.edition(), e);
 }
+
+#[test]
+fn wide_objects_share_keys_when_converted_and_detach_on_edit() {
+    let fields = (0..64)
+        .map(|i| (format!("field{i}").into(), Value::Number(i as f64)))
+        .collect();
+    let original = Value::Object(fields);
+    let node = Node::from_value(original.clone(), 1);
+    let NodeKind::Object(map) = node.kind() else {
+        unreachable!()
+    };
+    let mut copy = node.to_value();
+    let changed = copy.as_object_mut().unwrap();
+    assert_eq!(changed.as_members().schema_id(), map.schema_id());
+    changed.remove("field2");
+    changed.insert("field29-new", Value::Bool(true));
+    assert_ne!(changed.as_members().schema_id(), map.schema_id());
+    assert_eq!(node.to_value(), original);
+    let mut base = Document::new(Some(original), 1);
+    let old_digest = base.canonical_digest();
+    let parsed = Document::reconciled_node(&base, Some(Node::from_value(copy.clone(), 2)), 2);
+    assert!(base.resync(Some(copy.clone()), 2).changed);
+    assert_eq!(base.root(), parsed.root());
+    assert_eq!(base.to_value(), Some(copy));
+    let root = base.root().unwrap();
+    assert_eq!(root.get("field29").unwrap().rev(), 1);
+    assert_eq!(root.get("field29-new").unwrap().rev(), 2);
+    assert_ne!(base.canonical_digest(), old_digest);
+    assert_eq!(base.canonical_digest(), parsed.canonical_digest());
+}
+
+#[test]
+fn appended_and_truncated_duplicates_keep_positional_revisions() {
+    let mut d = doc(r#"[{"id":"x","v":0},7,{"id":"x","v":1}]"#);
+    let longer = v(r#"[{"id":"x","v":-0},7,{"id":"x","v":1},{"id":"x","v":2}]"#);
+    assert!(d.resync_node(Some(Node::from_value(longer, 2)), 2).changed);
+    let rows = d.root().unwrap().as_array().unwrap();
+    assert_eq!(rows.iter().map(Node::rev).collect::<Vec<_>>(), [2, 1, 1, 2]);
+    let short = v(r#"[{"id":"x","v":-0},7]"#);
+    assert!(d.resync(Some(short.clone()), 3).changed);
+    let hash = d.canonical_hash();
+    assert!(!d.resync(Some(short), 4).changed);
+    assert_eq!(d.canonical_hash(), hash);
+    assert_eq!(d.root().unwrap().rev(), 3);
+    assert_eq!(d.root().unwrap().at(0).unwrap().rev(), 2);
+    assert_eq!(d.root().unwrap().at(1).unwrap().rev(), 1);
+}

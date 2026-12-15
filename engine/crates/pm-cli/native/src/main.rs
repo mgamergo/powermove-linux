@@ -42,7 +42,11 @@ fn write_result(result: pm_native_cli::Result<(serde_json::Value, u8)>) -> std::
         Ok(result) => result,
         Err(error) => {
             let code = pm_native_cli::exit_code(&error);
-            (pm_mcp::failure(error), code)
+            // CLI clients parse an error code from the text. MCP expects the message alone.
+            let text = serde_json::to_string(&error).expect("serializable CLI diagnostic");
+            let result =
+                serde_json::json!({"content":[{"type":"text", "text":text}], "isError":true});
+            (result, code)
         }
     };
     let mut stdout = io::stdout().lock();

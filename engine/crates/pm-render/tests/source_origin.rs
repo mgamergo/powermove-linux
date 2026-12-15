@@ -13,8 +13,6 @@
 //! the source time, the first frame held before its own time, and a sample
 //! straddling a head-trimming edit left out.
 
-mod support;
-
 use pm_protocol::color::Precision;
 use pm_protocol::common::Size;
 use pm_render::{MapResolver, OutputKind, RenderRequest, Renderer};
@@ -22,58 +20,12 @@ use serde_json::json;
 use support::doc::*;
 use support::ticks;
 
-const FRAMES: usize = 20;
-const SIDE: u32 = 64;
+use support::steps::{self, FRAMES, SIDE, h264_codec, level};
+
 const FPS: u32 = 25;
 
-struct Clean(std::path::PathBuf);
-
-impl Drop for Clean {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// Source frame `i` is the grey level `20 + 10 i`.
-fn level(i: usize) -> f64 {
-    20.0 + 10.0 * i as f64
-}
-
-fn ffmpeg() -> std::path::PathBuf {
-    pm_paths::ffmpeg_binary()
-}
-
-/// A 20-frame 64 × 64 clip, frame `i` at [`level`], muxed as `path`'s
-/// extension says with `mux` options.
-fn h264_codec() -> &'static [&'static str] {
-    #[cfg(target_os = "macos")]
-    return &["-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "8M"];
-    #[cfg(not(target_os = "macos"))]
-    &["-c:v", "libx264", "-b:v", "8M"]
-}
-
 fn steps_clip(path: &std::path::Path, codec: &[&str], mux: &[&str]) {
-    use std::io::Write;
-    let frame = (SIDE * SIDE * 3) as usize;
-    let mut raw = Vec::with_capacity(FRAMES * frame);
-    for i in 0..FRAMES {
-        raw.extend(std::iter::repeat_n(level(i) as u8, frame));
-    }
-    let mut child = std::process::Command::new(ffmpeg())
-        .args(["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24"])
-        .args(["-s", &format!("{SIDE}x{SIDE}"), "-r", &FPS.to_string()])
-        .args(["-i", "pipe:0"])
-        .args(codec)
-        .args(["-pix_fmt", "yuv420p"])
-        .args(["-color_primaries", "bt709", "-color_trc", "bt709"])
-        .args(["-colorspace", "bt709"])
-        .args(mux)
-        .arg(path)
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .expect("ffmpeg (PM_FFMPEG_DIR)");
-    child.stdin.take().unwrap().write_all(&raw).unwrap();
-    assert!(child.wait().unwrap().success());
+    steps::write(path, FPS, codec, mux);
 }
 
 /// The layer outlasts the source so the final frame must hold. `timing` is
@@ -142,9 +94,7 @@ fn shown(
 
 #[test]
 fn a_late_first_timestamp_is_clip_time_zero_on_every_surface() {
-    let dir =
-        Clean(std::env::temp_dir().join(format!("pm-render-source-origin-{}", std::process::id())));
-    std::fs::create_dir_all(&dir.0).unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let h264 = h264_codec();
     let mpeg4: &[&str] = &["-c:v", "mpeg4", "-q:v", "2", "-g", "6", "-bf", "2"];
     let mpeg2: &[&str] = &["-c:v", "mpeg2video", "-q:v", "2", "-g", "6", "-bf", "2"];
@@ -174,7 +124,7 @@ fn a_late_first_timestamp_is_clip_time_zero_on_every_surface() {
     let mut preview = Renderer::headless().unwrap();
     let mut export = Renderer::headless().unwrap();
     for (name, codec, mux) in cases {
-        let path = dir.0.join(name);
+        let path = dir.path().join(name);
         steps_clip(&path, codec, mux);
         let source = pm_media::decode::service::MediaSource::open(&path)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -216,9 +166,7 @@ fn a_late_first_timestamp_is_clip_time_zero_on_every_surface() {
 /// its frame at time 0 and holds it.
 #[test]
 fn a_one_frame_movie_shows_its_frame() {
-    let dir =
-        Clean(std::env::temp_dir().join(format!("pm-render-one-frame-{}", std::process::id())));
-    std::fs::create_dir_all(&dir.0).unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let h264 = h264_codec();
     let mut preview = Renderer::headless().unwrap();
     let mut export = Renderer::headless().unwrap();
@@ -227,7 +175,7 @@ fn a_one_frame_movie_shows_its_frame() {
         ("one.mov", &["-frames:v", "1"]),
         ("one.ts", &["-frames:v", "1"]),
     ] {
-        let path = dir.0.join(name);
+        let path = dir.path().join(name);
         steps_clip(&path, h264, mux);
         let source = pm_media::decode::service::MediaSource::open(&path)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -367,41 +315,44 @@ fn retime_track(
 /// picture away from timestamp zero.
 #[test]
 fn an_older_project_shows_the_frames_its_edits_selected() {
-    let dir =
-        Clean(std::env::temp_dir().join(format!("pm-render-legacy-timing-{}", std::process::id())));
-    std::fs::create_dir_all(&dir.0).unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let h264 = h264_codec();
     let plain: &[&str] = &["-c:v", "mpeg4", "-q:v", "2", "-g", "6", "-bf", "0"];
     let reordered: &[&str] = &["-c:v", "mpeg4", "-q:v", "2", "-g", "6", "-bf", "2"];
     let vp9: &[&str] = &["-c:v", "libvpx-vp9", "-crf", "12", "-b:v", "0", "-g", "6"];
     let frame = 1.0 / f64::from(FPS);
     // 12800 units a second, 512 a frame.
-    let base = dir.0.join("zero.mp4");
+    let base = dir.path().join("zero.mp4");
     steps_clip(&base, plain, &[]);
-    steps_clip(&dir.0.join("camera.ts"), h264, &[]);
+    steps_clip(&dir.path().join("camera.ts"), h264, &[]);
     steps_clip(
-        &dir.0.join("fragmented.mp4"),
+        &dir.path().join("fragmented.mp4"),
         reordered,
         &["-movflags", "frag_keyframe+empty_moov+default_base_moof"],
     );
     // A converted camera file: the picture one frame after the file's start.
     steps_clip(
-        &dir.0.join("converted.webm"),
+        &dir.path().join("converted.webm"),
         vp9,
         &["-output_ts_offset", "0.04"],
     );
     retime_track(
         &base,
-        &dir.0.join("empty-edit.mp4"),
+        &dir.path().join("empty-edit.mp4"),
         &[(-1, 400, 1), (0, 800, 1)],
         0,
     );
-    retime_track(&base, &dir.0.join("negative.mp4"), &[], -256);
+    retime_track(&base, &dir.path().join("negative.mp4"), &[], -256);
     // The edit starts half way through frame 2.
-    retime_track(&base, &dir.0.join("straddle.mp4"), &[(1280, 700, 1)], 0);
     retime_track(
         &base,
-        &dir.0.join("empty-then-straddle.mp4"),
+        &dir.path().join("straddle.mp4"),
+        &[(1280, 700, 1)],
+        0,
+    );
+    retime_track(
+        &base,
+        &dir.path().join("empty-then-straddle.mp4"),
         &[(-1, 400, 1), (1280, 700, 1)],
         0,
     );
@@ -420,7 +371,7 @@ fn an_older_project_shows_the_frames_its_edits_selected() {
     let mut preview = Renderer::headless().unwrap();
     let mut export = Renderer::headless().unwrap();
     for (name, head, start) in cases {
-        let path = dir.0.join(name);
+        let path = dir.path().join(name);
         let source = pm_media::decode::service::MediaSource::open(&path)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         let start = start.unwrap_or_else(|| {
@@ -481,9 +432,7 @@ fn an_older_project_shows_the_frames_its_edits_selected() {
 /// within a frame of the sound opens the clip.
 #[test]
 fn a_clip_starts_where_its_presentation_starts() {
-    let dir =
-        Clean(std::env::temp_dir().join(format!("pm-render-presentation-{}", std::process::id())));
-    std::fs::create_dir_all(&dir.0).unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let mut preview = Renderer::headless().unwrap();
     let mut export = Renderer::headless().unwrap();
     // Silence and picture both from zero; an empty edit then delays the
@@ -506,7 +455,7 @@ fn a_clip_starts_where_its_presentation_starts() {
         "-c:a",
         "aac",
     ];
-    let base = dir.0.join("together.mp4");
+    let base = dir.path().join("together.mp4");
     steps_clip(&base, with_sound, &[]);
     // (file, milliseconds the picture starts after the sound, blank frames)
     for (name, late, blank) in [
@@ -514,7 +463,7 @@ fn a_clip_starts_where_its_presentation_starts() {
         ("twelve-ms-late.mp4", 12, 0),
         ("one-frame-late.mp4", 40, 0),
     ] {
-        let path = dir.0.join(name);
+        let path = dir.path().join(name);
         retime_track(&base, &path, &[(-1, late, 1), (0, 800, 1)], 0);
         let source = pm_media::decode::service::MediaSource::open(&path).unwrap();
         let tb = source.index.timebase;
@@ -546,23 +495,26 @@ fn a_clip_starts_where_its_presentation_starts() {
 /// last frame a layer of that length reaches agree.
 #[test]
 fn a_clip_is_as_long_as_its_presentation() {
-    let dir =
-        Clean(std::env::temp_dir().join(format!("pm-render-clip-length-{}", std::process::id())));
-    std::fs::create_dir_all(&dir.0).unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let plain: &[&str] = &["-c:v", "mpeg4", "-q:v", "2", "-g", "6", "-bf", "0"];
-    let base = dir.0.join("zero.mp4");
+    let base = dir.path().join("zero.mp4");
     steps_clip(&base, plain, &[]);
     // Frames 0..9, then frame 10 held for two seconds.
     retime_track(
         &base,
-        &dir.0.join("dwell.mp4"),
+        &dir.path().join("dwell.mp4"),
         &[(0, 400, 1), (5120, 2000, 0)],
         0,
     );
     // The edit ends half way through frame 12.
-    retime_track(&base, &dir.0.join("clipped.mp4"), &[(0, 500, 1)], 0);
+    retime_track(&base, &dir.path().join("clipped.mp4"), &[(0, 500, 1)], 0);
     // The edit starts half way through frame 2, which shows for 20 ms.
-    retime_track(&base, &dir.0.join("straddle.mp4"), &[(1280, 700, 1)], 0);
+    retime_track(
+        &base,
+        &dir.path().join("straddle.mp4"),
+        &[(1280, 700, 1)],
+        0,
+    );
     let mut renderer = Renderer::headless().unwrap();
     // (file, seconds, frames shown at composition frames 0, 1 and the last)
     for (name, seconds, first, second, last) in [
@@ -571,7 +523,7 @@ fn a_clip_is_as_long_as_its_presentation() {
         ("clipped.mp4", 0.5, 0, 1, 12),
         ("straddle.mp4", 0.7, 2, 3, 19),
     ] {
-        let path = dir.0.join(name);
+        let path = dir.path().join(name);
         let facts = pm_media::facts::media_facts(&path, None).unwrap();
         let length = facts.duration.unwrap();
         assert!(
@@ -661,16 +613,14 @@ fn nearest_frame(code: f64) -> usize {
 /// preview reader alike.
 #[test]
 fn source_views_show_the_frame_the_timeline_shows() {
-    let dir =
-        Clean(std::env::temp_dir().join(format!("pm-render-source-views-{}", std::process::id())));
-    std::fs::create_dir_all(&dir.0).unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let plain: &[&str] = &["-c:v", "mpeg4", "-q:v", "2", "-g", "6", "-bf", "0"];
-    let base = dir.0.join("zero.mp4");
+    let base = dir.path().join("zero.mp4");
     steps_clip(&base, plain, &[]);
     // A picture that starts 0.4 s into the file, with no sound.
     retime_track(
         &base,
-        &dir.0.join("empty-edit.mp4"),
+        &dir.path().join("empty-edit.mp4"),
         &[(-1, 400, 1), (0, 800, 1)],
         0,
     );
@@ -688,18 +638,18 @@ fn source_views_show_the_frame_the_timeline_shows() {
     .into_iter()
     .chain(plain.iter().copied())
     .collect();
-    let together = dir.0.join("together.mp4");
+    let together = dir.path().join("together.mp4");
     steps_clip(&together, &with_sound, &[]);
     retime_track(
         &together,
-        &dir.0.join("late-picture.mp4"),
+        &dir.path().join("late-picture.mp4"),
         &[(-1, 200, 1), (0, 800, 1)],
         0,
     );
     let mut timeline = Renderer::headless().unwrap();
     let mut monitor = Renderer::headless().unwrap();
     for name in ["empty-edit.mp4", "late-picture.mp4"] {
-        let path = dir.0.join(name);
+        let path = dir.path().join(name);
         for timing in [None, VERSIONED] {
             let clip = pm_media::clip::ClipTiming::of_asset(timing.map(|t| t as f64));
             let doc = load(&document(0.0, 1.0, timing));
@@ -747,21 +697,19 @@ fn source_views_show_the_frame_the_timeline_shows() {
 /// clip reaches its last frame.
 #[test]
 fn a_clip_is_as_long_as_its_asset_reads_it() {
-    let dir =
-        Clean(std::env::temp_dir().join(format!("pm-render-legacy-length-{}", std::process::id())));
-    std::fs::create_dir_all(&dir.0).unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let plain: &[&str] = &["-c:v", "mpeg4", "-q:v", "2", "-g", "6", "-bf", "0"];
-    let base = dir.0.join("zero.mp4");
+    let base = dir.path().join("zero.mp4");
     steps_clip(&base, plain, &[]);
     retime_track(
         &base,
-        &dir.0.join("empty-edit.mp4"),
+        &dir.path().join("empty-edit.mp4"),
         &[(-1, 400, 1), (0, 800, 1)],
         0,
     );
     let mut renderer = Renderer::headless().unwrap();
     for (name, older, versioned) in [("zero.mp4", 0.8, 0.8), ("empty-edit.mp4", 1.2, 0.8)] {
-        let path = dir.0.join(name);
+        let path = dir.path().join(name);
         let source = pm_media::decode::service::MediaSource::open(&path).unwrap();
         for (timing, seconds) in [(None, older), (VERSIONED, versioned)] {
             let clip = pm_media::clip::ClipTiming::of_asset(timing.map(|t| t as f64));
@@ -810,28 +758,31 @@ fn a_proxy_shows_the_frames_its_original_shows() {
     use pm_protocol::priority::{ProxyFormat, ProxySize};
     use std::sync::atomic::AtomicBool;
 
-    let dir =
-        Clean(std::env::temp_dir().join(format!("pm-render-proxy-timing-{}", std::process::id())));
-    std::fs::create_dir_all(&dir.0).unwrap();
+    let dir = tempfile::tempdir().unwrap();
     // H.264 states its pictures progressive, as a proxy must keep them.
     let h264 = [h264_codec(), &["-g", "6", "-bf", "0"]].concat();
-    let base = dir.0.join("zero.mp4");
+    let base = dir.path().join("zero.mp4");
     steps_clip(&base, &h264, &[]);
     retime_track(
         &base,
-        &dir.0.join("empty-edit.mp4"),
+        &dir.path().join("empty-edit.mp4"),
         &[(-1, 400, 1), (0, 800, 1)],
         0,
     );
-    retime_track(&base, &dir.0.join("straddle.mp4"), &[(1280, 700, 1)], 0);
     retime_track(
         &base,
-        &dir.0.join("empty-then-straddle.mp4"),
+        &dir.path().join("straddle.mp4"),
+        &[(1280, 700, 1)],
+        0,
+    );
+    retime_track(
+        &base,
+        &dir.path().join("empty-then-straddle.mp4"),
         &[(-1, 400, 1), (1280, 700, 1)],
         0,
     );
-    let codecs = ffmpeg().parent().unwrap().to_path_buf();
-    let store = pm_proxy::ProxyStore::open(dir.0.join("store")).unwrap();
+    let codecs = pm_paths::ffmpeg_binary().parent().unwrap().to_path_buf();
+    let store = pm_proxy::ProxyStore::open(dir.path().join("store")).unwrap();
     let cancel = AtomicBool::new(false);
     let quota = |_: &std::path::Path| -> pm_proxy::Result<(u64, u64)> { Ok((40 << 30, 100 << 30)) };
     let mut preview = Renderer::headless().unwrap();
@@ -842,7 +793,7 @@ fn a_proxy_shows_the_frames_its_original_shows() {
         "straddle.mp4",
         "empty-then-straddle.mp4",
     ] {
-        let original = dir.0.join(name);
+        let original = dir.path().join(name);
         let hash = blake3::hash(&std::fs::read(&original).unwrap())
             .to_hex()
             .to_string();

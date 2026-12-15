@@ -754,9 +754,7 @@ impl SaveJob {
         // Found once and kept where the save looks for it.
         (self.warm)();
         let proof = self.snapshot.map(|(document, history)| {
-            let stripped = crate::model::written_form(&document);
-            let reopened = crate::model::hash_reopened_stripped(&stripped);
-            let actual = crate::model::file_hash(&document);
+            let (stripped, reopened, actual) = crate::model::save_identity(&document);
             SaveRecoveryProof {
                 edition: document.edition(),
                 history_steps: history.saved_steps(),
@@ -2127,7 +2125,7 @@ impl Kernel {
                     Some(saved) => crate::History::import(
                         saved,
                         document.root().and_then(|root| root.get("compId"))
-                            .and_then(crate::model::str_of),
+                            .and_then(pm_model::Node::as_str),
                     )
                     .ok(),
                 };

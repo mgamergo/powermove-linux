@@ -54,10 +54,7 @@ pub(crate) fn program_id_of(vertex: &str, fragment: &str) -> String {
     h.update(vertex.as_bytes());
     h.update([0]);
     h.update(fragment.as_bytes());
-    h.finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>()
+    pm_model::hash::to_hex(&h.finalize())
 }
 
 /// Requests whose textures are kept for the runner at once (the oldest

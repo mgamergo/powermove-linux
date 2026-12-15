@@ -44,6 +44,7 @@ pub mod offline_card;
 pub mod parity;
 mod pipelines;
 pub mod plan;
+mod prewarm;
 mod raster_roi;
 mod renderer;
 mod request;

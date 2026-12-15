@@ -8,8 +8,9 @@
 //! All native output remains provisional until Opus review.
 
 use crate::surfaces::dialog_model::{
-    Button, DialogId, Field, FieldGroup, NativePiece, Surface, WindowId, number_text,
+    DialogId, Field, FieldGroup, NativePiece, Surface, WindowId, number_text,
 };
+#[cfg(target_os = "macos")]
 pub use crate::surfaces::sheet_layout;
 
 #[cfg(target_os = "macos")]

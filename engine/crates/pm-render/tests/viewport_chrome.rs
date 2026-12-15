@@ -1,6 +1,5 @@
 //! Exercises the production native chrome passes, including a selected mesh
 //! behind an occluder. Transport values must survive half-float readback.
-mod support;
 use pm_gpu::Target;
 use pm_protocol::color::Precision;
 use pm_protocol::common::Size;

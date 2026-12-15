@@ -24,11 +24,8 @@ impl TimeBase {
             comp.and_then(|c| c.get(key))
                 .or(root.and_then(|r| r.get(key)))
         };
-        let number = |key: &str| field(key).and_then(|n| n.to_value().as_f64());
-        let work = field("work").map(|w| w.to_value()).and_then(|w| {
-            let w = w.as_array()?;
-            Some((w.first()?.as_f64()?, w.get(1)?.as_f64()?))
-        });
+        let number = |key: &str| field(key).and_then(pm_model::Node::as_f64);
+        let work = field("work").and_then(|w| Some((w.at(0)?.as_f64()?, w.at(1)?.as_f64()?)));
         Self {
             fps: number("fps")
                 .filter(|v| v.is_finite() && *v > 0.)

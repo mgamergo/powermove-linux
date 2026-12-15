@@ -128,13 +128,15 @@ impl Contributions {
     }
 }
 
-fn overlay<'a>(workspace: &pm_model::Value, shown: impl Iterator<Item = (&'a str, &'a Value)>) -> pm_model::Value {
-    let mut w = serde_json::from_str::<Value>(&pm_model::json::to_canonical_string(workspace))
-        .unwrap_or(Value::Null);
+fn overlay<'a>(
+    workspace: &pm_model::Value,
+    shown: impl Iterator<Item = (&'a str, &'a Value)>,
+) -> pm_model::Value {
+    let mut w = pm_model::json::to_serde(workspace).unwrap_or(Value::Null);
     for (field, value) in shown {
         write(&mut w, field, value.clone());
     }
-    pm_model::json::parse(&w.to_string()).unwrap_or_else(|_| workspace.clone())
+    pm_model::json::from_serde(&w).unwrap_or_else(|_| workspace.clone())
 }
 
 /// Sets `field` (`timeline.<key>` or a `chrome` sibling) in `workspace`.

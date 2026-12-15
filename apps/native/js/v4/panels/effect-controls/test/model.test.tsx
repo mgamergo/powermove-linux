@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { createRoot, type Json } from "../../../src";
+import { createRoot } from "../../../src";
 import { EffectControls } from "../panel";
 import { ModelHost } from "./model-host";
 import { event, find } from "./helpers";

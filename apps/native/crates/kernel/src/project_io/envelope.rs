@@ -14,7 +14,7 @@
 use crate::asset_order;
 use pm_model::canonical::COMPOSITION_FIELDS as COMP_FIELDS;
 use pm_model::json::ObjectMap;
-use pm_model::json::write::{Sink, push_quoted, write_canonical};
+use pm_model::json::write::{Sink, push_quoted, write_canonical, write_canonical_parallel};
 use pm_model::{JsString, Map, Node, NodeKind, Value};
 
 /// The envelope members around the project.
@@ -27,9 +27,7 @@ pub(crate) struct DocumentParts<'a> {
 }
 
 fn key(sink: &mut impl Sink, k: &str) {
-    let mut s = String::new();
-    push_quoted(&JsString::from(k), &mut s);
-    sink.push_str(&s);
+    js_key(sink, &JsString::from(k));
 }
 
 fn js_key(sink: &mut impl Sink, k: &JsString) {
@@ -87,13 +85,13 @@ pub(crate) fn stored_comp_fields(root: &Node) -> &Node {
 
 fn write_project(root: &Node, had_comps: bool, sink: &mut impl Sink) {
     let Some(project) = object_of(root) else {
-        write_canonical(root, sink);
+        write_canonical_parallel(root, sink);
         return;
     };
     let ordered = project.contains_key(asset_order::FIELD.as_bytes());
     let realized = realizable(root);
     if realized.is_none() && !ordered {
-        write_canonical(root, sink);
+        write_canonical_parallel(root, sink);
         return;
     }
     let mut out: Vec<(JsString, Member)> = Vec::with_capacity(project.len() + 12);
@@ -143,7 +141,7 @@ fn write_project(root: &Node, had_comps: bool, sink: &mut impl Sink) {
         js_key(sink, k);
         sink.push_str(":");
         match member {
-            Member::Node(node) => write_canonical(*node, sink),
+            Member::Node(node) => write_canonical_parallel(*node, sink),
             Member::Comps(comps, open) => {
                 let mut entries: Vec<(&JsString, &Node)> =
                     comps.iter().filter(|(cid, _)| *cid != *open).collect();
@@ -155,7 +153,7 @@ fn write_project(root: &Node, had_comps: bool, sink: &mut impl Sink) {
                     }
                     js_key(sink, cid);
                     sink.push_str(":");
-                    write_canonical(*c, sink);
+                    write_canonical_parallel(*c, sink);
                 }
                 sink.push_str("}");
             }

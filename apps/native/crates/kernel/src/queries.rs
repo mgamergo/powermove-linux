@@ -94,6 +94,27 @@ impl std::fmt::Display for QueryError {
 
 impl std::error::Error for QueryError {}
 
+impl From<pm_eval::js_sem::JsThrow> for QueryError {
+    fn from(error: pm_eval::js_sem::JsThrow) -> Self {
+        Self::Thrown {
+            kind: error.kind.into(),
+            message: error.message,
+        }
+    }
+}
+
+/// The evaluator's property order and addresses, with borrowed storage.
+/// Computed primitives have an address but no backing document node.
+pub fn property_nodes(
+    layer: &Node,
+) -> Result<impl Iterator<Item = (pm_model::JsString, Option<&Node>)>, QueryError> {
+    Ok(
+        pm_eval::address::all_props(layer, &pm_eval::address::NoDefinitions)?
+            .into_iter()
+            .map(|entry| (entry.key, entry.prop.node())),
+    )
+}
+
 /// Layer bounds (pm-eval `Bounds`) in the layer's **own plane**, before its
 /// transform: map corners with [`QueryContext::world_matrix`] to get
 /// composition pixels (the old viewer did the same with `GL.bounds`).
@@ -129,6 +150,46 @@ pub struct PickHit {
     pub revision: u64,
 }
 
+/// Sample one layer using the caption tools' legacy "sourceTime" semantics.
+/// The named composition is also the open one for this query. Its frame rate
+/// sets the midpoint step, and every sample shares the same speed integral.
+pub fn legacy_source_times(
+    document: &Document,
+    comp_id: &str,
+    layer_index: usize,
+    times: impl IntoIterator<Item = f64>,
+) -> Result<Vec<f64>, QueryError> {
+    use pm_eval::retime::{RetimeCache, Retiming};
+    let fallback;
+    let id = if comp_id.is_empty() {
+        fallback = document
+            .root()
+            .and_then(model::render_comp_id)
+            .unwrap_or_default();
+        &fallback
+    } else {
+        comp_id
+    };
+    let comp = pm_eval::Comp::resolve(document, id)
+        .map_err(|_| QueryError::CompNotFound(id.to_owned()))?;
+    let layer = comp
+        .layers()
+        .get(layer_index)
+        .ok_or_else(|| QueryError::LayerNotFound(layer_index.to_string()))?;
+    let mut ev = pm_eval::Evaluator::new()
+        .with_expressions(std::sync::Arc::new(pm_wasm::expr::PmExpressions));
+    let mut scope = pm_eval::Scope::open(&mut ev, &comp);
+    let mut cache = RetimeCache::new();
+    times
+        .into_iter()
+        .map(|t| {
+            scope
+                .source_time_with(layer, t, Retiming::Legacy, Some(&mut cache))
+                .map_err(QueryError::from)
+        })
+        .collect()
+}
+
 /// Evaluates one viewport frame against a single composition and layer index.
 /// The scope shares transform and expression work between all of its items.
 pub struct ViewportQueries<'a, 'd> {
@@ -159,7 +220,7 @@ impl<'a, 'd> ViewportQueries<'a, 'd> {
         scope.memoize_transforms();
         let mut indices = HashMap::with_capacity(comp.layers().len());
         for (index, layer) in comp.layers().iter().enumerate() {
-            if let Some(id) = layer.get("id").and_then(model::str_of) {
+            if let Some(id) = layer.get("id").and_then(Node::as_str) {
                 indices.entry(id).or_insert(index);
             }
         }
@@ -233,7 +294,7 @@ impl<'a, 'd> ViewportQueries<'a, 'd> {
     /// Default bounds for the standalone viewport. Queries requiring the
     /// font registry or extension geometry retain the engine's host path.
     pub fn bounds(&mut self, index: usize, layer: &'d Node) -> Option<Bounds> {
-        let kind = layer.get("type").and_then(model::str_of);
+        let kind = layer.get("type").and_then(Node::as_str);
         if matches!(kind, Some("text" | "captions" | "extension" | "group"))
             || pm_scene3d::layer_role(layer).is_some()
         {
@@ -278,7 +339,7 @@ fn viewport_locks(layers: &[Node]) -> HashSet<&str> {
     layers
         .iter()
         .filter_map(|layer| {
-            let id = layer.get("id").and_then(model::str_of)?;
+            let id = layer.get("id").and_then(Node::as_str)?;
             groups.locked(layer, id).then_some(id)
         })
         .collect()
@@ -308,12 +369,8 @@ impl QueryContext {
     /// Follows a committed transaction. `base` must be the revision this
     /// context is at; on any mismatch the mirror is replaced from `current`
     /// (a resync, never a silent divergence).
-    pub(crate) fn apply(&mut self, ops: &[Op], base: u64, revision: u64, current: &Document) {
-        let ok = self.engine.revision() == base
-            && pm_model::binary::encode(ops)
-                .ok()
-                .is_some_and(|body| self.engine.apply(&body, base, revision).is_ok());
-        if ok {
+    pub(crate) fn apply(&mut self, ops: &[Op], base: u64, current: &Document) {
+        if self.engine.adopt_commit(base, current, ops).is_ok() {
             if model::changes_layer_index(ops, false) {
                 self.layer_indices.clear();
             }
@@ -324,6 +381,7 @@ impl QueryContext {
 
     pub(crate) fn resync(&mut self, document: &Document) {
         self.layer_indices.clear();
+        self.marked_3d = None;
         self.engine
             .adopt_document(document.clone(), ConsistencyHash::default());
     }
@@ -772,7 +830,7 @@ impl QueryContext {
             };
             model::layer_at(root, &loc)?
                 .get("id")
-                .and_then(model::str_of)
+                .and_then(Node::as_str)
                 .map(str::to_owned)
         });
         Ok(PickHit { layer_id, revision })
@@ -875,6 +933,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn property_nodes_follow_all_props_order_and_errors() {
+        let root = json::parse(
+            r#"{"id":"project","layers":[
+                {"id":"shader","type":"shader","p":{"x":{"v":1,"kf":[]},"y":2},
+                 "d":{"uniforms":{"gain":{"v":3,"kf":[{"t":0,"v":3}]}}}},
+                {"id":"broken","fx":[null]}
+            ]}"#,
+        )
+        .unwrap();
+        let document = Document::new(Some(root), 1);
+        let mut queries = QueryContext::new(&document);
+        let layers = document.root().unwrap().get("layers").unwrap();
+        let stored: Vec<_> = property_nodes(layers.at(0).unwrap()).unwrap().collect();
+        let list = json::parse(r#"{"op":"allProps","comp":"project","layer":0,"t":0}"#).unwrap();
+        let reply = queries.query(&list).unwrap();
+        assert!(
+            stored.iter().map(|(key, _)| key).eq(reply
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry.get("key").unwrap().as_js_string().unwrap()))
+        );
+        let (key, gain) = stored.last().unwrap();
+        assert_eq!(key, "u.gain");
+        assert_eq!(
+            gain.unwrap().get("kf").unwrap().as_array().unwrap().len(),
+            1
+        );
+
+        let invalid = json::parse(r#"{"op":"allProps","comp":"project","layer":1,"t":0}"#).unwrap();
+        assert_eq!(
+            property_nodes(layers.at(1).unwrap()).err().unwrap(),
+            queries.query(&invalid).unwrap_err()
+        );
+    }
+
+    #[test]
     fn indexed_queries_follow_layer_reorders_and_resyncs() {
         let root = json::parse(
             r#"{"id":"project","layers":[
@@ -897,13 +992,24 @@ mod tests {
         };
         let ops = [order];
         current.apply_ops_at(&ops, 2).unwrap();
-        queries.apply(&ops, 1, 2, &current);
+        queries.apply(&ops, 1, &current);
+        let containers = |doc: &Document| {
+            let pm_model::NodeKind::Object(map) = doc.root().unwrap().kind() else {
+                unreachable!();
+            };
+            map.clone()
+        };
+        assert!(std::sync::Arc::ptr_eq(
+            &containers(queries.document()),
+            &containers(&current)
+        ));
         assert_eq!(position(&mut queries), Some(12.));
         let replacement = json::parse(
             r#"{"id":"project","layers":[{"id":"first","p":{"position.x":{"v":56,"kf":[]}}}]}"#,
         )
         .unwrap();
-        queries.resync(&Document::new(Some(replacement), 3));
+        // A missed revision must replace the mirror and invalidate the old index.
+        queries.apply(&[], 3, &Document::new(Some(replacement), 4));
         assert_eq!(position(&mut queries), Some(56.));
     }
 }

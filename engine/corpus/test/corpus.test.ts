@@ -10,6 +10,7 @@ import { LEGACY_GLOBAL, RETIMING_MODULE, TEXT_ANIMATION_MODULE, legacyScript } f
 import { FIXTURE_FILES, GENERATED_MEDIA, mediaRefs, MISSING_MEDIA, resolveMedia } from '../src/media';
 import { readFloat, straightTopDown, writeFile, writeFloat, writePng } from '../src/output';
 import { decodePng, encodePng } from '../src/png';
+import { displayP3Icc } from '../src/stills';
 import { hasLevel2Text, legacyCaptureProjects } from '../src/legacy-capture';
 import { allProjects, textLevel2Projects } from '../src/projects';
 import { textOnlyProjects } from '../src/text-only';
@@ -189,8 +190,18 @@ describe('generation', () => {
   test('is deterministic byte for byte', () => {
     const a = temp('a'), b = temp('b');
     try {
-      generateCorpus(a, projects);
+      const generated = generateCorpus(a, projects);
       generateCorpus(b, allProjects());
+      for (const item of generated.projects) {
+        const data = readFileSync(path.join(a, 'projects', item.id, 'document.json'));
+        expect(new Bun.CryptoHasher('sha256').update(data).digest('hex')).toBe(item.documentSha256);
+      }
+      if (process.platform === 'linux') {
+        const still = (name: string) => readFileSync(path.join(a, 'media', name));
+        expect(still('corpus-photo.avif').toString('ascii', 4, 12)).toBe('ftypavif');
+        expect(still('corpus-photo.heic').toString('ascii', 4, 12)).toBe('ftypheic');
+        expect(still('corpus-p3.heic').includes(displayP3Icc())).toBe(true);
+      }
       const files = (root: string): string[] => readdirSync(root, { recursive: true }).map(String).filter(file => statSync(path.join(root, file)).isFile()).sort();
       expect(files(a)).toEqual(files(b));
       for (const file of files(a)) expect(readFileSync(path.join(b, file)).equals(readFileSync(path.join(a, file)))).toBe(true);

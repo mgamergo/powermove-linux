@@ -68,7 +68,7 @@ fn saturate_script_queue(realm: &Realm) -> Ticket<Evaluation> {
 #[test]
 fn queue_busy_builtin_publication_arrives_without_another_change() {
     let actor = actor();
-    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     finish(panels.mount("layer-effects").unwrap());
     panels.take_publications();
     let realm = panels.realm_of("layer-effects").unwrap();
@@ -239,7 +239,7 @@ fn queue_busy_final_range_arrives_with_no_new_observation() {
 #[test]
 fn a_panic_holding_a_panel_lock_never_stops_the_v8_owner_thread() {
     let actor = actor();
-    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     finish(panels.mount("layer-effects").unwrap());
     panels.take_publications();
     // A host thread panics while it holds the panel's backend.
@@ -285,7 +285,7 @@ fn a_panic_holding_a_panel_lock_never_stops_the_v8_owner_thread() {
 #[test]
 fn authored_effect_controls_mount_and_follow_kernel_selection() {
     let actor = actor();
-    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     finish(panels.mount("layer-effects").unwrap());
     let first = panels.take_publications().pop().unwrap();
     assert!(
@@ -336,7 +336,7 @@ fn authored_effect_controls_mount_and_follow_kernel_selection() {
 #[test]
 fn effects_mounts_in_a_separate_v4_isolate() {
     let actor = actor();
-    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     finish(panels.mount("layer-effects").unwrap());
     finish(panels.mount("fxbrowser").unwrap());
     let publications = panels.take_publications();
@@ -347,7 +347,7 @@ fn effects_mounts_in_a_separate_v4_isolate() {
 #[test]
 fn status_bar_shell_facts_and_generation_health() {
     let actor = actor();
-    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     panels.update_status_bar(json!({
         "state": "Shell state", "dimensions": "640×360", "offline": "2 files offline",
         "workspace": "Editing", "visible": true,
@@ -423,7 +423,7 @@ fn status_bar_shell_facts_and_generation_health() {
 #[test]
 fn every_authored_entry_mounts_and_publishes_an_accessible_native_tree() {
     let actor = actor();
-    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     for panel in BUILTIN_PANELS.iter() {
         let id = &panel.id;
         let ticket = panels.mount(id).unwrap();
@@ -472,7 +472,7 @@ fn properties_native_binding_writes_kernel_and_retired_selection_rejects_lease()
         .wait()
         .unwrap()
         .unwrap();
-    let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     finish(panels.mount("inspector").unwrap());
     let publication = panels.take_publications().pop().unwrap();
     let field = publication
@@ -546,7 +546,7 @@ fn properties_native_binding_writes_kernel_and_retired_selection_rejects_lease()
 #[test]
 fn a_finder_drop_on_the_project_panel_imports_into_that_target_without_a_layer() {
     let actor = actor();
-    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     #[derive(Debug)]
     struct CopyLease;
     impl crate::media_import::ReceivedMedia for CopyLease {
@@ -631,7 +631,7 @@ fn a_finder_drop_on_the_project_panel_imports_into_that_target_without_a_layer()
 #[test]
 fn application_agent_and_settings_mount_without_creating_a_project() {
     let actor = KernelActor::spawn(KernelConfig::default());
-    let mut panels = Builtins::application(actor.handle(), || {}, None).unwrap();
+    let panels = Builtins::application(actor.handle(), || {}, None).unwrap();
     assert!(panels.mount("inspector").is_err());
     for id in ["agent", "settings"] {
         finish(panels.mount(id).unwrap());
@@ -655,7 +655,7 @@ fn application_agent_and_settings_mount_without_creating_a_project() {
 #[test]
 fn application_extension_hosting_refusal_reaches_the_settings_backend() {
     let actor = KernelActor::spawn(KernelConfig::default());
-    let mut panels = Builtins::application(actor.handle(), || {}, None).unwrap();
+    let panels = Builtins::application(actor.handle(), || {}, None).unwrap();
     panels.refuse_extension_hosting("test hosting unavailable");
     finish(panels.mount("settings").unwrap());
     let backend = panels.backend("settings").unwrap();
@@ -668,9 +668,51 @@ fn application_extension_hosting_refusal_reaches_the_settings_backend() {
 }
 
 #[test]
+fn offline_panel_and_onboarding_prompts_remain_in_the_selected_composer() {
+    let actor = KernelActor::spawn(KernelConfig::default());
+    let panels = Builtins::application(actor.handle(), || {}, None).unwrap();
+    assert_eq!(
+        panels.ask_agent("Ask"),
+        Err("Open the Agent panel to ask it.".to_owned())
+    );
+    finish(panels.mount("agent").unwrap());
+    finish(panels.show("agent").unwrap());
+    assert_eq!(panels.ask_agent("Ask"), Ok(false));
+    let (agent, link) = panels.agent_state().unwrap();
+    {
+        let mut state = agent.shared();
+        let thread = state.panel.active_id().to_owned();
+        let session = state.panel.session(&thread).unwrap();
+        assert_eq!(session.settings.access, pm_agents::Access::Project);
+        assert_eq!(session.draft.text(), "Ask");
+        assert!(session.run.is_none());
+        let epoch = session.composer_epoch();
+
+        let request = ProjectPrompt::Onboarding {
+            provider: pm_agents::Provider::Chatgpt,
+            model: "unknown-model",
+            effort: "unknown-effort",
+        };
+        let effect = request
+            .prepare(&mut state, &link, &thread, "Edit", agent_host::now_ms())
+            .unwrap();
+        assert!(effect.is_none());
+        let session = state.panel.session(&thread).unwrap();
+        assert_eq!(session.settings.provider, pm_agents::Provider::Chatgpt);
+        assert!(session.settings.model.is_empty());
+        assert!(session.settings.effort.is_empty());
+        assert_eq!(session.draft.text(), "Edit");
+        assert!(session.composer_epoch() > epoch);
+        assert!(session.run.is_none());
+    }
+    panels.close();
+    actor.shutdown();
+}
+
+#[test]
 fn bring_my_workspace_opens_a_thread_with_the_request_and_sends_the_agent_its_steps() {
     let actor = KernelActor::spawn(KernelConfig::default());
-    let mut panels = Builtins::application(actor.handle(), || {}, None).unwrap();
+    let panels = Builtins::application(actor.handle(), || {}, None).unwrap();
     // The Agent panel is what carries it: closed, there is nowhere to ask.
     assert!(panels.bring_workspace().is_err());
     finish(panels.mount("agent").unwrap());
@@ -1352,7 +1394,7 @@ fn running_export_refuses_replacement_or_reset_without_mutating_its_run() {
 #[test]
 fn an_export_waiting_to_start_is_cancelled_from_its_panel() {
     let actor = actor();
-    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     finish(panels.mount("export").unwrap());
     finish(panels.show("export").unwrap());
     let shown = std::cell::RefCell::new(None::<Publication>);
@@ -1485,7 +1527,7 @@ fn an_export_waiting_to_start_is_cancelled_from_its_panel() {
 #[test]
 fn a_finished_export_reopens_as_a_fresh_sheet() {
     let actor = actor();
-    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     finish(panels.mount("export").unwrap());
     finish(panels.show("export").unwrap());
     panels.take_publications();
@@ -1777,7 +1819,7 @@ fn properties_header_add_effect_uses_native_menu_then_real_actor_transaction() {
     let kernel = actor.handle();
     register_synthetic_effect(&kernel);
     select_layer(&kernel, "a");
-    let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     finish(panels.mount("inspector").unwrap());
     let publication = panels.take_publications().pop().unwrap();
     let button = publication
@@ -1869,7 +1911,7 @@ fn effect_controls_native_binding_and_diamond_use_published_playhead() {
         .add_effect_at(Caller::native(), "a", "synthetic.glow", 0.)
         .unwrap();
     kernel.call("synthetic", request).wait().unwrap().unwrap();
-    let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     panels.update_facts(json!({"time":2.25,"playing":false,"stage":[640.,360.]}));
     finish(panels.mount("layer-effects").unwrap());
     let projection = panels
@@ -2488,7 +2530,7 @@ fn effect_controls_edits_every_supported_scalar_type_through_registered_native_f
         .add_effect_at(Caller::native(), "a", "synthetic.glow", 0.)
         .unwrap();
     kernel.call("synthetic", request).wait().unwrap().unwrap();
-    let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     finish(panels.mount("layer-effects").unwrap());
     for (label, value) in [
         ("Amount", json!(8.25)),
@@ -2555,7 +2597,7 @@ fn collapsed_properties_dispose_native_binding_capabilities() {
     let actor = actor();
     let kernel = actor.handle();
     select_layer(&kernel, "a");
-    let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     finish(panels.mount("inspector").unwrap());
     let publication = panels.take_publications().pop().unwrap();
     let handle = publication
@@ -2668,7 +2710,7 @@ fn memory_settings_follow_durable_metadata_without_history_or_edited_changes() {
             .get("memoryEnabled")
             .is_none()
     );
-    let mut panels = Builtins::new(kernel.clone(), "P", || {}).unwrap();
+    let panels = Builtins::new(kernel.clone(), "P", || {}).unwrap();
     finish(panels.mount("settings").unwrap());
     finish(panels.show("settings").unwrap());
     // Settings' AppKit sidebar selects the page through the panel model.
@@ -2871,7 +2913,7 @@ fn a_reloaded_extension_gets_its_hot_data_and_a_fork_takes_a_built_in_panel_and_
 fn mounted_native_worker_cannot_adopt_a_reopened_document_reusing_project_and_layer_ids() {
     let actor = actor();
     let handle = actor.handle();
-    let mut old = Builtins::new(handle.clone(), "synthetic", || {}).unwrap();
+    let old = Builtins::new(handle.clone(), "synthetic", || {}).unwrap();
     finish(old.mount("timeline").unwrap());
     let before = handle.published("synthetic").unwrap();
     let source = before.snapshot.document.to_value().unwrap();
@@ -2907,7 +2949,7 @@ fn mounted_native_worker_cannot_adopt_a_reopened_document_reusing_project_and_la
     );
     assert_eq!(after.history.entries, reopened.history.entries);
     assert_eq!(after.dirty, reopened.dirty);
-    let mut current = Builtins::new(handle.clone(), "synthetic", || {}).unwrap();
+    let current = Builtins::new(handle.clone(), "synthetic", || {}).unwrap();
     finish(current.mount("timeline").unwrap());
     finish(current.timeline_action(intent).unwrap());
     let changed = handle.published("synthetic").unwrap();
@@ -2948,7 +2990,7 @@ fn project_rows_follow_a_media_observation_that_lands_without_an_edit() {
         .wait()
         .unwrap()
         .unwrap();
-    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     finish(panels.mount("assets").unwrap());
     let shows = |panels: &Builtins, text: &str| {
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -3057,7 +3099,7 @@ fn timeline_expanded_properties_use_a_scroll_window() {
 #[test]
 fn builtin_panels_restart_publishes_a_new_timeline_generation() {
     let actor = actor();
-    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     let first = finish(panels.mount("timeline").unwrap()).generation.number;
     panels.take_publications();
     let old_realm = panels.realm_of("timeline").unwrap();
@@ -3723,7 +3765,7 @@ fn an_extension_paints_on_a_thousand_timeline_clips() {
 #[test]
 fn a_closed_panel_parks_its_isolate_and_starts_again_when_opened() {
     let actor = actor();
-    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     finish(panels.mount("fxbrowser").unwrap());
     assert!(!panels.is_parked("fxbrowser"));
     // The viewer and timeline never park; a panel that isn't running can't.
@@ -4429,7 +4471,7 @@ fn a_contributed_layer_types_parameters_are_properties_rows() {
         .unwrap();
     assert_eq!(x("size"), Some(2.), "undo restores the authored size");
     // The mounted Properties panel draws the row, and its field writes the layer.
-    let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     finish(panels.mount("inspector").unwrap());
     let publication = panels.take_publications().pop().unwrap();
     let ids: Vec<String> = publication
@@ -6255,7 +6297,7 @@ fn the_color_panel_lists_the_grade_and_writes_through_its_controls() {
             .unwrap();
         kernel.call("synthetic", request).wait().unwrap().unwrap();
     }
-    let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     panels.update_facts(json!({"time":0,"playing":false,"stage":[640.,360.]}));
     finish(panels.mount("color").unwrap());
     let backend = panels
@@ -6386,7 +6428,7 @@ fn a_color_wheel_drag_writes_red_green_and_blue_as_one_undo_step() {
         .add_effect_at(Caller::native(), "a", "colorWheels", 0.)
         .unwrap();
     kernel.call("synthetic", request).wait().unwrap().unwrap();
-    let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     panels.update_facts(json!({"time":0,"playing":false,"stage":[640.,360.]}));
     finish(panels.mount("color").unwrap());
     // The Lift wheel the panel draws, and the binding it drags through.
@@ -6520,7 +6562,7 @@ fn every_color_wheels_on_the_layer_has_its_controls_in_the_color_panel() {
             .unwrap();
         kernel.call("synthetic", request).wait().unwrap().unwrap();
     }
-    let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     panels.update_facts(json!({"time":0,"playing":false,"stage":[640.,360.]}));
     finish(panels.mount("color").unwrap());
     let backend = panels
@@ -6641,7 +6683,7 @@ fn a_curve_is_added_on_its_channel_in_one_undo_step() {
     let actor = actor();
     let kernel = actor.handle();
     select_layer(&kernel, "a");
-    let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     panels.update_facts(json!({"time":0,"playing":false,"stage":[640.,360.]}));
     finish(panels.mount("color").unwrap());
     let backend = panels
@@ -7175,7 +7217,7 @@ fn properties_follow_the_playhead_while_playing() {
         .unwrap()
         .unwrap();
     select_layer(&kernel, "a");
-    let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     panels.update_facts(json!({"time":0,"playing":false,"stage":[640.,360.]}));
     finish(panels.mount("inspector").unwrap());
     let opacity = |panels: &Builtins| {
@@ -7217,7 +7259,7 @@ fn timeline_expanded_properties_follow_the_playhead_during_scrub() {
         .wait()
         .unwrap()
         .unwrap();
-    let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     panels.update_facts(json!({"time":0,"playing":false,"stage":[640.,360.]}));
     finish(panels.mount("timeline").unwrap());
     let read_opacity = |panels: &Builtins| -> std::result::Result<(String, String), String> {
@@ -7603,7 +7645,7 @@ fn the_easing_panel_eases_the_selected_keyframes_in_one_undo_step() {
     }
     // Mounted as the app mounts it: the drawn curve, a thumbnail per preset
     // and the actions, each named for VoiceOver.
-    let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     panels.update_facts(json!({"time":0,"playing":false,"stage":[640.,360.]}));
     finish(panels.mount("easing").unwrap());
     let publication = panels.take_publications().pop().unwrap();
@@ -7935,7 +7977,7 @@ fn confirmed_project_delete_returns_the_undo_message_with_its_acknowledgement() 
         .wait()
         .unwrap()
         .unwrap();
-    let mut panels = Builtins::new(kernel.clone(), "confirm-delete", || {}).unwrap();
+    let panels = Builtins::new(kernel.clone(), "confirm-delete", || {}).unwrap();
     finish(panels.mount(PROJECT_PANEL).unwrap());
     panels.take_publications();
     let published = kernel.published("confirm-delete").unwrap();
@@ -8167,7 +8209,7 @@ fn newly_added_effect_ack_publishes_controls_without_another_document_change() {
             let kernel = actor.handle();
             register_synthetic_effect(&kernel);
             select_layer(&kernel, "a");
-            let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
+            let panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
             finish(panels.mount(panel).unwrap());
             let backend = panels
                 .broker
@@ -8244,7 +8286,7 @@ fn properties_effects_stack_add_edit_and_multiselection_undo() {
         .wait()
         .unwrap()
         .unwrap();
-    let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     finish(panels.mount("inspector").unwrap());
     let backend = panels
         .broker
@@ -8870,7 +8912,7 @@ fn properties_keyframing_3d_transform_rows_keys_all_three_axes() {
 #[test]
 fn a_finished_export_check_is_taken_while_the_worker_is_busy() {
     let actor = actor();
-    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     finish(panels.mount("export").unwrap());
     panels.take_publications();
     let entry = panels.broker.entry("export").unwrap();
@@ -8962,7 +9004,7 @@ fn a_gain_drag_starts_without_waiting_on_a_busy_inspector() {
         .wait()
         .unwrap()
         .unwrap();
-    let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     finish(panels.mount("inspector").unwrap());
     let publication = panels.take_publications().pop().unwrap();
     let entry = panels.broker.entry("inspector").unwrap();
@@ -9011,7 +9053,7 @@ fn a_gain_drag_starts_without_waiting_on_a_busy_inspector() {
 fn composition_background_lives_in_properties_and_not_project_settings() {
     let actor = actor();
     let kernel = actor.handle();
-    let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     finish(panels.mount("inspector").unwrap());
     let proj = {
         let backend = panels
@@ -9226,7 +9268,7 @@ fn parenting_studio_3d_layer_to_null_promotes_it_to_3d_null_at_origin() {
 fn semantic_activate_retargets_after_node_id_republish() {
     let actor = actor();
     let kernel = actor.handle();
-    let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
     finish(panels.mount("inspector").unwrap());
     let publication = panels.take_publications().pop().unwrap();
     let entry_arc = panels.broker.entry("inspector").unwrap();
@@ -9537,7 +9579,7 @@ fn v4_chrome_sdk_routes_actions_and_disposes_registrations() {
     let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     let graph = graph_of(
         r#"
-        export function activate({ api, toolbar, statusBar, panelHeader, menuBar, tools, ui, slots, menus, commands, workspace }) {
+        export async function activate({ api, toolbar, statusBar, panelHeader, menuBar, tools, ui, slots, menus, commands, workspace }) {
             const expectRejection = (action) => {
                 try { action(); } catch (error) {
                     if (String(error).includes('Settings')) return;
@@ -9554,6 +9596,12 @@ fn v4_chrome_sdk_routes_actions_and_disposes_registrations() {
                 if (!api.has(name)) throw Error('Missing capability ' + name);
             }
 
+            const initial = await tools.getState();
+            const updated = await tools.setDefaults('pen', { strokeWidth: 10, closed: true });
+            if (updated.defaults.pen.strokeWidth !== 10 || !updated.defaults.pen.closed)
+                throw Error('Tool defaults were not updated');
+            if ((await tools.getState()).tool !== initial.tool)
+                throw Error('Editing defaults changed the active tool');
             const clicks = [];
             const note = (name) => () => clicks.push(name);
             const disposers = [
@@ -9574,6 +9622,7 @@ fn v4_chrome_sdk_routes_actions_and_disposes_registrations() {
                 menuBar.contribute('Custom', [{label: 'Action', run: note('menuBar')}]),
                 tools.register({id: 'brush', title: 'Brush', showInToolbar: true}),
                 slots.contribute('panel:viewer.top', () => jsx('text', {children: 'Generic slot'})),
+                slots.inspectorSection('tool-defaults', () => jsx('text', {children: 'Inline slot'})),
                 menus.contribute('statusBar:context', () => [{label: 'Status actions'}]),
             ];
             slots.contribute('panel:viewer.bottom', () => jsx('text', {children: 'Remove on unload'}));
@@ -9642,10 +9691,10 @@ fn v4_chrome_sdk_routes_actions_and_disposes_registrations() {
     panels.platform_reply(request.id, Ok(Value::Null));
     finish(layout);
 
-    // Both slots have already reached the renderer before it gets the clears.
+    // All slots have already reached the renderer before it gets the clears.
     let mut published = std::collections::BTreeSet::new();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while published.len() < 2 {
+    while published.len() < 3 {
         assert!(
             Instant::now() < deadline,
             "missing slot publications: {published:?}"
@@ -9662,6 +9711,7 @@ fn v4_chrome_sdk_routes_actions_and_disposes_registrations() {
     assert_eq!(
         published,
         [
+            "chrome-sdk@slot:inspector.section:tool-defaults".into(),
             "chrome-sdk@slot:panel:viewer.bottom".into(),
             "chrome-sdk@slot:panel:viewer.top".into()
         ]
@@ -9688,7 +9738,10 @@ fn v4_chrome_sdk_routes_actions_and_disposes_registrations() {
     assert!(panels.panel_header_mods_since(0).unwrap().1.is_empty());
     assert_eq!(
         panels.take_cleared_slots(),
-        ["chrome-sdk@slot:panel:viewer.top"]
+        [
+            "chrome-sdk@slot:panel:viewer.top",
+            "chrome-sdk@slot:inspector.section:tool-defaults"
+        ]
     );
     panels.unmount_extension("chrome-sdk");
     assert_eq!(
@@ -9754,7 +9807,7 @@ fn main_thread_drain_helpers_never_block_on_busy_panel_locks() {
         }
     };
     let actor = actor();
-    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     let settings_eval = wait(panels.mount("settings").unwrap()).unwrap();
     let agent_eval = wait(panels.mount("agent").unwrap()).unwrap();
     let settings_gen = settings_eval.generation.number;
@@ -9831,7 +9884,7 @@ fn main_thread_drain_helpers_never_block_on_busy_panel_locks() {
 
     // Application-mode `carry_agent` must never block when the Agent panel's
     // Entry, Backend, or AgentState mutex is held by a busy worker.
-    let mut app_panels = Builtins::application(actor.handle(), || {}, None).unwrap();
+    let app_panels = Builtins::application(actor.handle(), || {}, None).unwrap();
     let _ = wait(app_panels.mount("agent").unwrap()).unwrap();
     let app_agent_entry = app_panels.broker.entry("agent").unwrap();
     let app_agent_guard = app_agent_entry.lock().unwrap();
@@ -9857,7 +9910,7 @@ fn main_thread_drain_helpers_never_block_on_busy_panel_locks() {
 #[test]
 fn toolbar_source_declares_native_defaults_and_a_replacement_can_reorder_remove_add() {
     let actor = actor();
-    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     finish(panels.mount("toolbar").unwrap());
     let (rev, list) = panels.toolbar_declaration_since(u64::MAX).unwrap();
     let defaults = list[0]["items"].as_array().unwrap();
@@ -9891,7 +9944,7 @@ fn toolbar_source_declares_native_defaults_and_a_replacement_can_reorder_remove_
 #[test]
 fn toolbar_source_invalid_or_crashing_fork_clears_owned_declaration() {
     let actor = actor();
-    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     finish(panels.mount("toolbar").unwrap());
     let bad = graph_of(r#"export function activate(ctx) {
         ctx.toolbar.declare([{kind:"button",id:"x",label:"X",command:"timeline.toggleSnapping"}]);
@@ -9926,7 +9979,7 @@ fn toolbar_source_wait_error(ticket: Ticket<Evaluation>) -> String {
 #[test]
 fn panel_header_regions_are_keyed_and_generation_scoped() {
     let actor = actor();
-    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
     let one = json!({"key":"one","kind":"docked","tabs":[{"id":"assets","title":"Project"},{"id":"fxbrowser","title":"Effects"}]});
     let two = json!({"key":"two","kind":"floating","tabs":[{"id":"color","title":"Color"}]});
     let protected = json!({"key":"protected","tabs":[{"id":"settings","title":"Settings"}]});

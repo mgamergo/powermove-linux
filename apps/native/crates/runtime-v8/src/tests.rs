@@ -1081,7 +1081,7 @@ fn a_stuck_account_refuses_after_its_patience_and_closing_stops_a_wait() {
     close(&stuck);
     // A realm closed while it waits stops waiting (and holds no place).
     let left = f.pool.realm(RealmKind::Compiler).unwrap();
-    let _ = left.eval("1").unwrap();
+    drop(left.eval("1").unwrap());
     close(&left);
     assert_eq!(f.admission.waiting(), 0);
     assert_eq!(f.admission.isolates(), 1);
@@ -1418,21 +1418,30 @@ fn large_allocation_child() {
     eval(&quiet, "storage.n=3");
     eval(&big, "storage.n=5");
     let rest = at_rest(&f);
-    let source = match case.as_str() {
-        // 128 MiB in one array, far past a 16 MiB heap.
-        "one" => "globalThis.a=new Array(32*1024*1024).fill(123);a.length",
-        // Two of them retained.
-        "two" => {
-            "globalThis.a=new Array(32*1024*1024).fill(123);globalThis.b=new Array(32*1024*1024).fill(7);a.length+b.length"
-        }
-        // 32 MiB under a 64 MiB ceiling: past what a full account holds,
-        // or within one with room.
-        _ => "globalThis.a=new Array(8*1024*1024).fill(123);a.length",
+    // The sandboxed archive enables V8 pointer compression. An integer
+    // array in upstream Linux V8 uses a full machine word per element.
+    let slot = if cfg!(feature = "macos-sandbox") {
+        4
+    } else {
+        size_of::<usize>()
+    };
+    let mib = if matches!(case.as_str(), "one" | "two") {
+        128
+    } else {
+        32
+    };
+    let count = mib * 1024 * 1024 / slot;
+    let source = if case == "two" {
+        format!(
+            "globalThis.a=new Array({count}).fill(123);globalThis.b=new Array({count}).fill(7);a.length+b.length"
+        )
+    } else {
+        format!("globalThis.a=new Array({count}).fill(123);a.length")
     };
     let result = wait(big.eval(source).unwrap());
     if case == "fits" {
         // Room in its ceiling and the account: it grows to hold the array.
-        assert_eq!(result.unwrap().value, "8388608");
+        assert_eq!(result.unwrap().value, count.to_string());
         let m = &wait(big.measure().unwrap()).unwrap()[0].memory;
         assert!(m.used_heap_bytes >= 32 * 1024 * 1024);
         assert!(m.reserved_heap_bytes >= m.used_heap_bytes, "{m:?}");

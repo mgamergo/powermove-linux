@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { record } from "../../../test/helpers";
 import { TimelinePanel } from "../panel";
 import { checkFrame } from "../model";
 import type { Intent, PropertyRow } from "../model";
@@ -301,7 +302,7 @@ test("a layer row's switches keep fixed columns at its trailing edge; the name g
   expect(switches.children[at + 1].props.metadata).toEqual({ hoverHide: true });
   for (const slot of switches.children)
     if (slot !== lock && slot !== switches.children[at + 1])
-      expect(slot.props.metadata?.hoverOnly).toBeUndefined();
+      expect(record(slot.props.metadata).hoverOnly).toBeUndefined();
   // The row is the hover group, with its hovered fill.
   expect(row.props.metadata).toMatchObject({
     hoverGroup: true,
@@ -326,7 +327,7 @@ test("a layer row's switches keep fixed columns at its trailing edge; the name g
   for (const name of ["parent", "threeD", "lock", "visibility"])
     expect(byId(root, `timeline:${name}:layer:headline`)).toBeDefined();
   expect(
-    byId(root, "timeline:lock:layer:headline").props.metadata?.hoverOnly,
+    record(byId(root, "timeline:lock:layer:headline").props.metadata).hoverOnly,
   ).toBeUndefined();
   await root.dispose();
 });
@@ -877,7 +878,7 @@ test("a row's lock keeps its native button through a lock toggle", async () => {
   await root.render(<TimelinePanel frame={row(true)} send={send} />);
   const locked = byId(root, "timeline:lock:layer:headline");
   expect(locked.id).toBe(id);
-  expect(locked.props.metadata?.hoverOnly).toBeUndefined();
+  expect(record(locked.props.metadata).hoverOnly).toBeUndefined();
   await root.render(<TimelinePanel frame={row(false)} send={send} />);
   expect(byId(root, "timeline:lock:layer:headline").id).toBe(id);
   // A click on the button as first painted still reaches its layer.

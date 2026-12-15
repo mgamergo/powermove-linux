@@ -44,13 +44,16 @@ impl Toy {
     }
 
     fn tool(&self, name: &str, args: &Value) -> String {
-        match name {
+        let mut result = match name {
             "project" => json!({"revision": 7, "layers": ["Take 1", "Take 2", "Take 3"],
-                "file": format!("{}/work/interview.pmv", self.folder)})
-            .to_string(),
-            "edit" => json!({"revision": 8, "removed": args["layer"], "check": "ok"}).to_string(),
-            _ => json!({"error": format!("unknown tool {name}")}).to_string(),
-        }
+                "file": format!("{}/work/interview.pmv", self.folder)}),
+            "edit" => json!({"revision": 8, "removed": args["layer"], "check": "ok"}),
+            _ => json!({"error": format!("unknown tool {name}")}),
+        };
+        // The recording compares this embedded JSON as text. Another workspace
+        // crate can enable serde_json's preserve_order feature for the test.
+        result.sort_all_objects();
+        result.to_string()
     }
 
     pub fn run(&self, origin: &str) -> ToyOutcome {

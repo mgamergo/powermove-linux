@@ -215,7 +215,7 @@ fn reset(
         };
         let value =
             pm_fx_defs::builtins().reset_default(values::text(&layer, "type")?, &key, context)?;
-        pm_model::json::parse(&value.to_string()).ok()
+        pm_model::json::from_serde(&value).ok()
     });
     keyframes::KeyframeCommand::Replace(Box::new(keyframes::ReplaceKeyframes {
         layer_id: layer_id.into(),
@@ -485,7 +485,7 @@ fn gradient_stops_at(
             .and_then(|key| key.get("v"))
     }
     .ok_or_else(|| CommandError::Invalid("Gradient stops were not found".into()))?;
-    let raw = serde_json::from_str(&pm_model::json::to_canonical_string(value))
+    let raw = pm_model::json::to_serde(value)
         .map_err(|_| CommandError::Invalid("Gradient stops were not found".into()))?;
     pm_fx_defs::handles::validate_stops(&raw).map_err(CommandError::Invalid)
 }

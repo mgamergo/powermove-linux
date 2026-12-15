@@ -200,15 +200,6 @@ pub struct State {
     pub status: String,
 }
 
-impl State {
-    #[cfg(test)]
-    pub(crate) fn seed_draft_for_test(&mut self, p: &pm_kernel::Published, text: &str) {
-        let session = session(p);
-        self.notes.attach(session.clone(), published_notes(p));
-        self.notes.input(&session, text.into(), 0).unwrap();
-    }
-}
-
 /// The `notes` the published project holds.
 pub fn published_notes(p: &pm_kernel::Published) -> String {
     p.snapshot

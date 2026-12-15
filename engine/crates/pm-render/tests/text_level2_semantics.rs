@@ -2,7 +2,6 @@
 //! The production served-font provider, actual renderer, bounds, picks,
 //! anchor edits, 2.5D planes and the compatibility raster, with independent
 //! f64 outline coverage of every posed frame.
-mod support;
 
 #[cfg(target_os = "macos")]
 use pm_eval::text_geom::Selection;

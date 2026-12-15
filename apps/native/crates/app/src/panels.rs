@@ -1,6 +1,9 @@
 //! Shared native geometry and library navigation, retained by the v4 host.
+#[cfg(not(target_os = "linux"))]
 use crate::session::Controller;
+#[cfg(not(target_os = "linux"))]
 use gpui::{prelude::*, *};
+#[cfg(not(target_os = "linux"))]
 use pm_shell::layout::Rect;
 
 #[cfg(not(target_os = "linux"))]

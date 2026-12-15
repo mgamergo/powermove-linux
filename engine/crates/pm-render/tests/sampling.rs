@@ -12,9 +12,7 @@
 //!   continuous rasterization of level 2 precomps,
 //!   regions and determinism.
 
-mod support;
-
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use pm_protocol::color::Precision;
 use pm_protocol::common::{PixelRect, Size};
@@ -24,27 +22,6 @@ use serde_json::{Value, json};
 use support::doc::*;
 use support::sampling_reference::lanczos3;
 use support::ticks;
-
-/// A temporary directory outside the repository for one test's sources.
-struct Scratch(PathBuf);
-impl std::ops::Deref for Scratch {
-    type Target = Path;
-    fn deref(&self) -> &Path {
-        &self.0
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn scratch(test: &str) -> Scratch {
-    let dir =
-        std::env::temp_dir().join(format!("pm-render-sampling-{}-{test}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    Scratch(dir)
-}
 
 /// Writes an 8-bit RGB PNG.
 fn write_rgb(path: &Path, width: u32, height: u32, value: impl Fn(u32, u32) -> f64) {
@@ -113,6 +90,46 @@ fn render(
         .unwrap();
     assert!(f.failures.is_empty(), "{:?}", f.failures);
     renderer.read_rgba(&f).unwrap()
+}
+
+#[test]
+fn native_media_matches_composited_rows_without_an_intermediate_target() {
+    let (w, h) = (31, 17);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rows.png");
+    write_rgb(&path, w, h, |x, y| f64::from(x + w * y) / f64::from(w * h));
+    let mut image = layer(
+        "img",
+        "image",
+        json!({ "asset": "src", "fit": "stretch", "w": w, "h": h }),
+        f64::from(w) / 2.0,
+        f64::from(h) / 2.0,
+        4.0,
+    );
+    image["compat"] = json!(2);
+    set(&mut image, "opacity", json!(63));
+    let mut doc = project(w, h, 4.0, solid_fill("#204060"), vec![image]);
+    asset(&mut doc, "src", "image", "png", w, h, 0.0);
+    let doc = load(&doc);
+    let mut resolver = MapResolver::default();
+    resolver.paths.insert("src".into(), path);
+    let mut renderer = Renderer::headless().unwrap();
+    let mut request = RenderRequest::sized(Size::new(w, h), Precision::Float16);
+    let before = renderer.target_pool_created();
+    let pixels = render(&mut renderer, &doc, &resolver, &request);
+    assert_eq!(renderer.target_pool_created(), before);
+    assert!(pixels[0] < pixels[((h - 1) * w * 4) as usize]);
+
+    // A depth surface forces the ordinary bottom-up composition and flip.
+    request.depth_id = true;
+    let reference = render(&mut renderer, &doc, &resolver, &request);
+    assert!(renderer.target_pool_created() > before);
+    assert!(
+        pixels
+            .into_iter()
+            .map(f32::to_bits)
+            .eq(reference.into_iter().map(f32::to_bits))
+    );
 }
 
 /// The reference frame under the final path's declared kernels: the
@@ -447,8 +464,8 @@ fn star_texel(x: u32, y: u32) -> f64 {
 
 /// Section 2's antialiasing bar for one pattern.
 fn antialiasing_bar(name: &str, texel: &dyn Fn(u32, u32) -> f64, continuous: fn(f64, f64) -> f64) {
-    let dir = scratch(&format!("antialiasing_bar_{name}"));
-    let path = dir.join("source.png");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("source.png");
     write_rgb(&path, SOURCE, SOURCE, texel);
     let mut renderer = Renderer::headless().unwrap();
     // Scale 1.0 → 0.25 with a quarter turn, in 16 frames.
@@ -462,6 +479,19 @@ fn antialiasing_bar(name: &str, texel: &dyn Fn(u32, u32) -> f64, continuous: fn(
     let texels: Vec<f64> = (0..SOURCE * SOURCE)
         .map(|i| (texel(i % SOURCE, i / SOURCE).clamp(0.0, 1.0) * 255.0).round() / 255.0)
         .collect();
+    // Magnification uses six separable weights per axis. Check both an
+    // image with visible edges and a crop with exact texel centers.
+    for scale in [1.375, 3.0] {
+        let (doc, resolver) = image_doc(&path, 2, scale, 0.0);
+        let mut request = RenderRequest::sized(Size::new(COMP, COMP), Precision::Float32);
+        request.background = false;
+        request.sampling = Sampling::Final;
+        let actual = render(&mut renderer, &doc, &resolver, &request);
+        let region = quad_bounds(scale, 0.0);
+        let expected = declared_reference(scale, 0.0, region, &texels);
+        let score = measure(&[actual], &[expected], &[region]).psnr_min;
+        assert!(score >= 40.0, "{name} at {scale}×: PSNR {score:.2} dB");
+    }
     let lanczos: Vec<Vec<f64>> = frames
         .iter()
         .zip(&bounds)
@@ -582,8 +612,8 @@ fn pixel_coverage(poly: &[[f64; 2]], px: f64, py: f64) -> f64 {
 
 #[test]
 fn raster_edges_are_the_exact_pixel_coverage_at_every_level() {
-    let dir = scratch("level2_edges_are_the_exact_pixel_coverage");
-    let path = dir.join("white.png");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("white.png");
     write_rgb(&path, 64, 64, |_, _| 1.0);
     let mut renderer = Renderer::headless().unwrap();
     for (compat, rotation, scale) in [
@@ -657,8 +687,8 @@ fn near_plane_raster_coverage_survives_sampling_and_mattes() {
 
     const W: u32 = 240;
     const H: u32 = 160;
-    let dir = scratch("near_plane_raster_coverage");
-    let path = dir.join("white.png");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("white.png");
     write_rgb(&path, 8, 8, |_, _| 1.0);
     let mut resolver = MapResolver::default();
     resolver.paths.insert("src".into(), path);
@@ -769,7 +799,7 @@ fn near_plane_raster_coverage_survives_sampling_and_mattes() {
 fn minified_stills_sample_their_own_mip_chains() {
     use pm_perf::Counter;
 
-    let dir = scratch("still_mip_chains");
+    let dir = tempfile::tempdir().unwrap();
     let mut resolver = MapResolver::default();
     let mut layers = Vec::new();
     for (name, x, value, start) in [
@@ -778,7 +808,7 @@ fn minified_stills_sample_their_own_mip_chains() {
         ("next-left", 64.0, 0.4, 1.0),
         ("next-right", 192.0, 0.6, 1.0),
     ] {
-        let path = dir.join(format!("{name}.png"));
+        let path = dir.path().join(format!("{name}.png"));
         write_rgb(&path, 129, 65, |_, _| value);
         resolver.paths.insert(name.into(), path);
         let mut image = layer(
@@ -845,51 +875,40 @@ fn minified_stills_sample_their_own_mip_chains() {
 
 #[test]
 fn level2_regions_and_determinism() {
-    let dir = scratch("level2_regions_and_determinism");
-    let path = dir.join("zone2.png");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("zone2.png");
     write_rgb(&path, SOURCE, SOURCE, |x, y| {
         zone(f64::from(x) + 0.5, f64::from(y) + 0.5)
     });
     let mut renderer = Renderer::headless().unwrap();
-    let (doc, resolver) = image_doc(&path, 2, 0.71, 23.0);
-    for sampling in [Sampling::Final, Sampling::Playback] {
-        let mut request = RenderRequest::sized(Size::new(COMP, COMP), Precision::Float16);
-        request.sampling = sampling;
-        let full = render(&mut renderer, &doc, &resolver, &request);
-        assert_eq!(
-            full,
-            render(&mut renderer, &doc, &resolver, &request),
-            "determinism"
-        );
-        let region = PixelRect {
-            x: 61,
-            y: 90,
-            width: 200,
-            height: 150,
-        };
-        request.region = Some(region);
-        let crop = render(&mut renderer, &doc, &resolver, &request);
-        if std::env::var("PM_DEBUG_REGION").is_ok() {
-            for (dx, dy) in [(0i64, 0i64), (1, 0), (-1, 0), (0, 1), (0, -1)] {
-                let mut diff = 0.0f32;
-                for y in 2..148i64 {
-                    for x in 2..198i64 {
-                        let i = (((y + 90 + dy) * COMP as i64 + x + 61 + dx) * 4) as usize;
-                        let j = ((y * 200 + x) * 4) as usize;
-                        diff = diff.max((crop[j] - full[i]).abs());
-                    }
-                }
-                eprintln!("{sampling:?} shift {dx},{dy}: max {diff}");
-            }
-            continue;
-        }
-        for y in 0..150usize {
-            for x in 0..200usize {
-                let i = ((y + 90) * COMP as usize + x + 61) * 4;
+    let size = Size::new(COMP, COMP);
+    let region = PixelRect {
+        x: 61,
+        y: 90,
+        width: 200,
+        height: 150,
+    };
+    for (scale, angle) in [(1.0, 0.0), (1.375, 0.0), (3.0, 0.0), (0.71, 23.0)] {
+        let (doc, resolver) = image_doc(&path, 2, scale, angle);
+        for sampling in [Sampling::Final, Sampling::Playback] {
+            let mut request = RenderRequest::sized(size, Precision::Float16);
+            request.sampling = sampling;
+            let full = render(&mut renderer, &doc, &resolver, &request);
+            assert_eq!(
+                full,
+                render(&mut renderer, &doc, &resolver, &request),
+                "determinism"
+            );
+            request.region = Some(region);
+            let crop = render(&mut renderer, &doc, &resolver, &request);
+            let stride = region.width as usize * 4;
+            assert_eq!(crop.len(), stride * region.height as usize);
+            for (row, pixels) in crop.chunks_exact(stride).enumerate() {
+                let start = ((row + region.y as usize) * COMP as usize + region.x as usize) * 4;
                 assert_eq!(
-                    &crop[(y * 200 + x) * 4..(y * 200 + x) * 4 + 4],
-                    &full[i..i + 4],
-                    "{sampling:?} region pixel {x},{y}"
+                    pixels,
+                    &full[start..start + stride],
+                    "{sampling:?} row {row} at {scale}×"
                 );
             }
         }

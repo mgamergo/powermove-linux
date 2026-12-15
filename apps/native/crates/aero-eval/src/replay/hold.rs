@@ -1,8 +1,9 @@
-//! The replay's network boundary on this Mac (no VM): the replay server's
-//! port is held on every interface for as long as the run goes, so the one
-//! TCP port a confined run may reach (Seatbelt's `localhost` matches loopback
-//! and this Mac's own addresses alike) leads only to the replay server.
+//! Keep the replay port reserved on every interface for the whole run.
+//! Only the IPv4 loopback listener serves replay requests. Linux can
+//! reserve both wildcard addresses without accepting any connections on
+//! them, including when interfaces appear or disappear.
 //!
+//! On macOS, Seatbelt's `localhost` includes the Mac's own addresses.
 //! On BSD sockets a port held on the wildcard address alone can still be
 //! taken on a specific address by a socket with `SO_REUSEADDR` or
 //! `SO_REUSEPORT` (measured on this Mac), so the hold binds the loopback
@@ -93,10 +94,42 @@ fn wildcards(port: u16) -> [SocketAddr; 2] {
     ]
 }
 
+type Holders = Vec<(SocketAddr, Socket)>;
+
+fn tcp(domain: Domain) -> std::io::Result<Socket> {
+    Socket::new(domain, Type::STREAM, Some(Protocol::TCP))
+}
+
+fn linux_reservation() -> std::io::Result<(TcpListener, Holders)> {
+    let v4 = tcp(Domain::IPV4)?;
+    v4.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)).into())?;
+    let port = v4
+        .local_addr()?
+        .as_socket()
+        .ok_or_else(|| std::io::Error::other("no IPv4 port"))?
+        .port();
+    let [any4, any6] = wildcards(port);
+    let v6 = tcp(Domain::IPV6)?;
+    v6.set_only_v6(true)?;
+    v6.bind(&any6.into())?;
+
+    // Linux refuses a wildcard bind once a specific address is listening.
+    // Permit overlap only while installing the loopback listener. Leave
+    // neither wildcard listening and no socket reusable during the replay.
+    let lo = tcp(Domain::IPV4)?;
+    lo.set_reuse_address(true)?;
+    v4.set_reuse_address(true)?;
+    lo.bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)).into())?;
+    lo.listen(64)?;
+    v4.set_reuse_address(false)?;
+    lo.set_reuse_address(false)?;
+    Ok((lo.into(), vec![(any4, v4), (any6, v6)]))
+}
+
 /// A listening holder: `SO_REUSEADDR` (so specific addresses bind beside the
 /// wildcard), never `SO_REUSEPORT`, IPv6 sockets IPv6-only.
 fn holder(addr: SocketAddr) -> std::io::Result<Socket> {
-    let s = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    let s = tcp(Domain::for_address(addr))?;
     if addr.is_ipv6() {
         s.set_only_v6(true)?;
     }
@@ -114,7 +147,7 @@ fn unusable(e: &std::io::Error) -> bool {
 struct Shared {
     stop: AtomicBool,
     broken: Mutex<Option<String>>,
-    holders: Mutex<Vec<(SocketAddr, Socket)>>,
+    holders: Mutex<Holders>,
 }
 
 /// One TCP port held on every interface; the replay serves on its loopback
@@ -140,20 +173,16 @@ impl PortHold {
         Err(format!("could not hold a port on every interface: {last}"))
     }
 
-    fn try_take() -> Result<Self, String> {
-        let lo = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))
+    fn bind_interfaces() -> Result<(TcpListener, Holders), String> {
+        let lo = tcp(Domain::IPV4)
             .and_then(|s| {
                 s.bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into())?;
                 s.listen(64)?;
                 Ok(s)
             })
             .map_err(|e| e.to_string())?;
-        let port = lo
-            .local_addr()
-            .ok()
-            .and_then(|a| a.as_socket())
-            .map(|a| a.port())
-            .ok_or("no port")?;
+        let lo = TcpListener::from(lo);
+        let port = lo.local_addr().map_err(|e| e.to_string())?.port();
         let mut holders = Vec::new();
         let mut want: Vec<SocketAddr> = wildcards(port).to_vec();
         want.extend(
@@ -169,18 +198,31 @@ impl PortHold {
                 Err(e) => return Err(format!("{a}: {e}")),
             }
         }
+        Ok((lo, holders))
+    }
+
+    fn try_take() -> Result<Self, String> {
+        let watch_interfaces = !cfg!(target_os = "linux");
+        let (listener, holders) = if watch_interfaces {
+            Self::bind_interfaces()?
+        } else {
+            linux_reservation().map_err(|e| e.to_string())?
+        };
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
             broken: Mutex::new(None),
             holders: Mutex::new(holders),
         });
-        let s = shared.clone();
-        let thread = std::thread::spawn(move || watchdog(&s, port));
+        let thread = watch_interfaces.then(|| {
+            let s = shared.clone();
+            std::thread::spawn(move || watchdog(&s, port))
+        });
         Ok(Self {
             port,
-            listener: Some(lo.into()),
+            listener: Some(listener),
             shared,
-            thread: Some(thread),
+            thread,
         })
     }
 
@@ -254,7 +296,7 @@ fn try_bind(
     reuse_addr: bool,
     reuse_port: bool,
 ) -> std::io::Result<()> {
-    let s = Socket::new(Domain::for_address(a), Type::STREAM, Some(Protocol::TCP))?;
+    let s = tcp(Domain::for_address(a))?;
     if a.is_ipv6() {
         s.set_only_v6(v6only)?;
     }

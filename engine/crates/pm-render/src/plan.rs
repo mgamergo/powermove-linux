@@ -1620,7 +1620,8 @@ fn draw_layer<'d>(
     let wrap = |scope: &mut Scope<'_, 'd>,
                 b: &mut Build<'_>,
                 content: Vec<Draw>,
-                composite_alpha: f64|
+                composite_alpha: f64,
+                effects: Option<composite::PreparedEffects>|
      -> JsResult<Option<Vec<Draw>>> {
         let masks = layer_masks(
             scope,
@@ -1642,7 +1643,7 @@ fn draw_layer<'d>(
                 layer: id.clone(),
                 content,
                 masks,
-                effects: effects.clone(),
+                effects,
                 matte,
                 blend,
                 alpha: composite_alpha,
@@ -1718,7 +1719,7 @@ fn draw_layer<'d>(
                 },
             }];
         }
-        return wrap(scope, b, draws, 1.);
+        return wrap(scope, b, draws, 1., effects);
     }
     if ty == "group" {
         if b.forced_on.is_some_and(|p| std::ptr::eq(p, layer)) {
@@ -1744,7 +1745,7 @@ fn draw_layer<'d>(
             let draw = crate::motion::plan::blur_group(
                 scope, b, layer, time, width, height, scale, 1.0, blur,
             );
-            return wrap(scope, b, vec![draw], alpha);
+            return wrap(scope, b, vec![draw], alpha, effects);
         }
         // A boundary group: its members composite into their own target,
         // drawn with the group's opacity.
@@ -1802,14 +1803,14 @@ fn draw_layer<'d>(
         if !slow {
             return Ok(Some(vec![draw(alpha)]));
         }
-        return wrap(scope, b, vec![draw(1.0)], alpha);
+        return wrap(scope, b, vec![draw(1.0)], alpha, effects);
     }
     if let Some(blur) = blur {
         let draw = crate::motion::plan::blur_layer(
             scope, b, layer, time, width, height, scale, alpha, blur,
         )?;
         return match draw {
-            Some(d) if slow => wrap(scope, b, vec![d], 1.0),
+            Some(d) if slow => wrap(scope, b, vec![d], 1.0, effects),
             Some(d) => Ok(Some(vec![d])),
             None => Ok(None),
         };
@@ -1860,68 +1861,12 @@ fn draw_layer<'d>(
                 None
             };
             let camera_preview = b.camera_preview() && scope.view_camera.is_some();
-            if buckets.len() == 1 {
-                let (weights, quad) = buckets.into_iter().next().unwrap();
-                let pairs: Vec<_> = fx_animators.iter().zip(weights.iter().copied()).collect();
-                let bucket_effects = layer_effects
-                    .passes
-                    .with_text_animator_overrides(&pairs)
-                    .map(|(passes, pad)| composite::PreparedEffects {
-                        padding: pad,
-                        backdrop: layer_effects.backdrop,
-                        passes,
-                    })
-                    .unwrap_or_else(|| layer_effects.clone());
-                let Some(draw) = place_layer_quad(
-                    scope,
-                    b,
-                    layer,
-                    &ty,
-                    time,
-                    (width, height),
-                    scale,
-                    1.0,
-                    bucket_effects.padding,
-                    text_texture(quad),
-                    world,
-                    plane_matrix,
-                    camera_preview,
-                )?
-                else {
-                    return Ok(None);
-                };
-                let masks = layer_masks(
-                    scope,
-                    b,
-                    layer,
-                    time,
-                    scale,
-                    width,
-                    height,
-                    has_masks && !source_owner,
-                )?;
-                let matte = if matted {
-                    layer_matte(scope, b, layer, time, width, height, scale)?
-                } else {
-                    None
-                };
-                return Ok(Some(vec![node(composite::Node::Layer(
-                    composite::LayerNode {
-                        layer: id.clone(),
-                        content: vec![draw],
-                        masks,
-                        effects: Some(bucket_effects),
-                        matte,
-                        blend,
-                        alpha,
-                        transition: transition.clone(),
-                        dof,
-                    },
-                ))]));
-            }
-            let mut bucket_draws = Vec::with_capacity(buckets.len());
+            let single = buckets.len() == 1;
+            let mut bucket_draws = Vec::new();
+            let mut pairs = Vec::with_capacity(fx_animators.len());
             for (weights, quad) in buckets {
-                let pairs: Vec<_> = fx_animators.iter().zip(weights.iter().copied()).collect();
+                pairs.clear();
+                pairs.extend(fx_animators.iter().zip(weights));
                 let bucket_effects = layer_effects
                     .passes
                     .with_text_animator_overrides(&pairs)
@@ -1949,6 +1894,11 @@ fn draw_layer<'d>(
                 else {
                     continue;
                 };
+                // A single bucket can apply the effects on the layer itself.
+                // Several must blend together before the layer mask and matte.
+                if single {
+                    return wrap(scope, b, vec![draw], alpha, Some(bucket_effects));
+                }
                 bucket_draws.push(node(composite::Node::Layer(composite::LayerNode {
                     layer: id.clone(),
                     content: vec![draw],
@@ -1981,34 +1931,7 @@ fn draw_layer<'d>(
                     alpha: 1.0,
                 },
             };
-            let masks = layer_masks(
-                scope,
-                b,
-                layer,
-                time,
-                scale,
-                width,
-                height,
-                has_masks && !source_owner,
-            )?;
-            let matte = if matted {
-                layer_matte(scope, b, layer, time, width, height, scale)?
-            } else {
-                None
-            };
-            return Ok(Some(vec![node(composite::Node::Layer(
-                composite::LayerNode {
-                    layer: id.clone(),
-                    content: vec![combined],
-                    masks,
-                    effects: None,
-                    matte,
-                    blend,
-                    alpha,
-                    transition: transition.clone(),
-                    dof,
-                },
-            ))]));
+            return wrap(scope, b, vec![combined], alpha, None);
         }
     }
     let draw = if let Some(run) = text_run {
@@ -2066,7 +1989,7 @@ fn draw_layer<'d>(
         return Ok(None);
     };
     if slow {
-        return wrap(scope, b, vec![draw], 1.0);
+        return wrap(scope, b, vec![draw], 1.0, effects);
     }
     Ok(Some(vec![draw]))
 }
@@ -4257,7 +4180,7 @@ fn text_quad<'d>(
         let plan = if ty == "text" {
             text.text_layer_level2(scope, layer, time, m, target)?
         } else {
-            text.captions_layer_level2(scope, layer, time, m, target)?
+            text.captions_device(scope, layer, time, m, target)?
         };
         for what in text.take_unsupported() {
             b.unsupported
@@ -4299,7 +4222,7 @@ fn text_quad<'d>(
             let paint = deferred.map(|defer| (defer.paint, defer.slot));
             text.level1_device(scope, layer, time, m, target, measured, paint)?
         } else {
-            text.captions_layer_level1_device(scope, layer, time, m, target)?
+            text.captions_device(scope, layer, time, m, target)?
         };
         for what in text.take_unsupported() {
             b.unsupported
@@ -4434,9 +4357,8 @@ fn local_text<'d>(
     let mut lay =
         |scope: &mut Scope<'_, 'd>, m: kurbo::Affine, target: (u32, u32)| match (ty, level2) {
             ("text", true) => text.text_layer_level2(scope, layer, time, m, target),
-            ("captions", true) => text.captions_layer_level2(scope, layer, time, m, target),
+            ("captions", _) => text.captions_device(scope, layer, time, m, target),
             ("text", false) => text.text_layer_level1_device(scope, layer, time, m, target),
-            ("captions", false) => text.captions_layer_level1_device(scope, layer, time, m, target),
             _ => unreachable!("text and captions only"),
         };
     let side = (2.0 * MARGIN) as u32;

@@ -1661,20 +1661,6 @@ fn flexible_space(mtm: objc2::MainThreadMarker) -> Retained<NSView> {
     space
 }
 
-fn extension_badge_colors(category: &str) -> (u32, u32) {
-    match category {
-        "Effects" => (0x1f92d3, 0xbde3f8),
-        "Panels" => (0x5b6268, 0xd4d8dc),
-        "Tools" => (0x9a7b12, 0xeee0a8),
-        "Built-in Forks" => (0x1c8a60, 0xb6e0c8),
-        "Transitions" => (0x5c8a2a, 0xd0e4a8),
-        "Themes" => (0xb0339d, 0xefc3e6),
-        "Commands" => (0x2f4558, 0xc2d0dc),
-        "Layers" => (0xc23a18, 0xf8c8b8),
-        _ => (0x5b6268, 0xd4d8dc),
-    }
-}
-
 fn ns_rgb(hex: u32) -> Retained<NSColor> {
     let r = ((hex >> 16) & 0xff) as f64 / 255.;
     let g = ((hex >> 8) & 0xff) as f64 / 255.;
@@ -1690,7 +1676,7 @@ fn extension_badge_container(
     body: &NSView,
     inset: f64,
 ) -> Retained<NSView> {
-    let (bg, fg) = extension_badge_colors(category);
+    let (bg, fg) = pm_design::Settings::extension_badge_colors(category);
     let side = if hero { 32. } else { agent_app_icons::size() };
     let radius = if hero {
         pm_shell::scale()
@@ -3381,7 +3367,7 @@ impl Render<'_, '_> {
             ) {
                 let cfg = unsafe {
                     NSImageSymbolConfiguration::configurationWithPointSize_weight_scale(
-                        11.,
+                        text_size().xs as f64,
                         NSFontWeightSemibold,
                         NSImageSymbolScale::Small,
                     )
@@ -3640,7 +3626,7 @@ fn settings_image(
     let configured = image.and_then(|img| {
         let cfg = unsafe {
             NSImageSymbolConfiguration::configurationWithPointSize_weight_scale(
-                18.,
+                pm_design::Settings::POSTER_SYMBOL as f64,
                 NSFontWeightRegular,
                 NSImageSymbolScale::Medium,
             )

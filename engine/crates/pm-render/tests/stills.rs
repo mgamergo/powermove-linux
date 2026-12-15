@@ -5,8 +5,6 @@
 //! samples exactly. Pixels against the f64 reference are gate G-I1
 //! (`tests/stills2.rs`).
 
-mod support;
-
 use std::path::{Path, PathBuf};
 use std::process::Command;
 

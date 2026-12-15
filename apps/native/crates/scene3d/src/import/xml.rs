@@ -26,7 +26,7 @@ pub fn child<'a, 'input>(node: Node<'a, 'input>, tag: &str) -> Result<Node<'a, '
         .ok_or_else(|| Error(format!("Model XML has no {tag} element")))
 }
 
-pub fn reference<'a>(uri: Option<&'a str>) -> Result<&'a str> {
+pub fn reference(uri: Option<&str>) -> Result<&str> {
     uri.and_then(|uri| uri.strip_prefix('#'))
         .filter(|id| !id.is_empty())
         .ok_or_else(|| Error("Model XML reference must refer to a local ID".into()))

@@ -911,3 +911,40 @@ fn coedit_segmented_squash_preserves_interleaved_user_steps_and_redo() {
     assert_eq!(opacity_of(&s, "s1"), Some(50.));
     assert_eq!(name(&s, "s1"), "Mine");
 }
+
+#[test]
+fn caption_speed_integrals_match_individual_queries_at_every_sample() {
+    let store = DocumentStore::new_untitled(parse(r#"{
+        "id":"P","name":"Timing","w":200,"h":100,"fps":24,"dur":3,"layers":[],
+        "comps":{"C":{"id":"C","name":"Inner","w":200,"h":100,"fps":60,"dur":2,
+        "layers":[
+            {"id":"speed","type":"video","from":0.25,"dur":2,"p":{},"d":{"trim":2,"speed":{"v":2,"kf":[{"t":0,"v":2,"i":"a"},{"t":2,"v":0.5,"i":"b"}]}}},
+            {"id":"expr","type":"audio","from":0.25,"dur":2,"p":{},"d":{"speed":{"v":1,"kf":[],"expr":"1 + time * time"}}},
+            {"id":"loop","type":"video","from":0.25,"dur":2,"p":{},"d":{"timeRemap":true,"sourceTime":{"v":1,"kf":[{"t":0,"v":3,"i":"a"},{"t":1,"v":1,"i":"b"}]}}}
+        ]}}
+    }"#).unwrap());
+    let snapshot = store.snapshot();
+    let mut q = pm_kernel::QueryContext::new(&snapshot.document);
+    let times: Vec<_> = (0..=40)
+        .map(|i| i as f64 / 31.)
+        .chain([0.31, 0.5, 0.])
+        .collect();
+    for layer in 0..3 {
+        let got = pm_kernel::queries::legacy_source_times(
+            &snapshot.document,
+            "C",
+            layer,
+            times.iter().copied(),
+        )
+        .unwrap();
+        for (&t, value) in times.iter().zip(got) {
+            let request = pm_model::json::from_serde(&serde_json::json!({
+                "op":"sourceTime","comp":"C","open":"C","layer":layer,"t":t,"retiming":"legacy"
+            }))
+            .unwrap();
+            let expected = q.query(&request).unwrap().as_f64().unwrap();
+            assert_eq!(value.to_bits(), expected.to_bits(), "layer {layer} at {t}");
+        }
+    }
+    assert!(pm_kernel::queries::legacy_source_times(&snapshot.document, "C", 7, [0.]).is_err());
+}

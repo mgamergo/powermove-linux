@@ -328,7 +328,7 @@ pub fn geometry_key(g: &Geometry) -> String {
             bytes[used..used + 4].copy_from_slice(&value.to_le_bytes());
             used += 4;
             if used == bytes.len() {
-                h.update(&bytes);
+                h.update(bytes.as_slice());
                 used = 0;
             }
         }

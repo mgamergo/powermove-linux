@@ -6,7 +6,7 @@ import { EffectsHost, type EffectsHostAdapter } from "./host";
 import { createEffectsExtension, EffectsMountError } from "./index";
 import { EffectsModel, workerSearch } from "./model";
 import { OwnerHost } from "../../eval/host-fixture";
-import { deferred, fixture, items } from "./fixtures";
+import { deferred, items } from "./fixtures";
 
 // Build the native host in setup, outside the five-second interaction test.
 beforeAll(() => { nativeWire(); }, 120_000);

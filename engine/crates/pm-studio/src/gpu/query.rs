@@ -1,5 +1,5 @@
 //! First-hit queries share the same ray traversal and shading as rendering.
-use super::{Renderer, rt_source, storage, trace_source, uniform};
+use super::{Renderer, storage, uniform};
 
 pub struct SurfacePick {
     pub layer: u32,
@@ -27,17 +27,6 @@ impl Query {
             label: Some("Studio pick"),
             entries: &[storage(0, false), uniform(1)],
         });
-        let source = if ray_queries {
-            rt_source()
-        } else {
-            trace_source()
-        };
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Studio pick"),
-            source: wgpu::ShaderSource::Wgsl(
-                format!("{source}\n{}", include_str!("../shaders/query.wgsl")).into(),
-            ),
-        });
         let ray = if ray_queries {
             &r.rt.as_ref().unwrap().layout
         } else {
@@ -52,7 +41,7 @@ impl Query {
                     immediate_size: 0,
                 }),
             ),
-            module: &module,
+            module: r.tracer().main.module(),
             entry_point: Some("pick_surface"),
             compilation_options: Default::default(),
             cache: None,

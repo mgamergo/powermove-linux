@@ -16,7 +16,7 @@ pub struct World {
     pub volumes: Vec<Volume>,
     pub adaptive: AdaptiveSampling,
 }
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Sky {
     pub elevation: f32,
@@ -346,39 +346,48 @@ impl EnvironmentMap {
     /// CDF is accumulated in f64; a small uniform mixture preserves support in
     /// very dark texels. Sampling is uniform in solid angle within each texel.
     pub fn distribution(&self) -> Vec<[f32; 4]> {
-        let raw: Vec<f64> = self
-            .pixels
-            .iter()
-            .enumerate()
-            .map(|(i, p)| p.dot(v3(0.2126, 0.7152, 0.0722)) as f64 * self.solid_angle(i))
-            .collect();
-        let energy = raw.iter().sum::<f64>();
-        let weights: Vec<f64> = raw
-            .iter()
-            .enumerate()
-            .map(|(i, w)| {
-                if energy > 0. {
-                    0.99 * w / energy + 0.01 * self.solid_angle(i) / (4. * std::f64::consts::PI)
-                } else {
-                    self.solid_angle(i) / (4. * std::f64::consts::PI)
+        let mut data = Vec::with_capacity(self.pixels.len());
+        self.append_distribution(&mut data);
+        data
+    }
+
+    fn append_distribution(&self, data: &mut Vec<[f32; 4]>) {
+        if self.pixels.is_empty() {
+            return;
+        }
+        // Equirectangular texels on one latitude span the same solid angle.
+        let width = self.width as usize;
+        let mut weights = Vec::with_capacity(self.pixels.len());
+        let mut angles = Vec::with_capacity(self.pixels.len().div_ceil(width));
+        for row in self.pixels.chunks(width) {
+            let angle = self.solid_angle(weights.len());
+            angles.push(angle);
+            weights.extend(
+                row.iter()
+                    .map(|p| p.dot(v3(0.2126, 0.7152, 0.0722)) as f64 * angle),
+            );
+        }
+        let energy = weights.iter().sum::<f64>();
+        let sphere = 4. * std::f64::consts::PI;
+        for (row, &angle) in weights.chunks_mut(width).zip(&angles) {
+            if energy > 0. {
+                for w in row {
+                    *w = 0.99 * *w / energy + 0.01 * angle / sphere;
                 }
-            })
-            .collect();
+            } else {
+                row.fill(angle / sphere);
+            }
+        }
         let total = weights.iter().sum::<f64>().max(1e-30);
         let mut cdf = 0.;
-        weights
-            .iter()
-            .enumerate()
-            .map(|(i, w)| {
-                cdf += w / total;
-                [
-                    (if i + 1 == weights.len() { 1. } else { cdf }) as f32,
-                    (w / total / self.solid_angle(i)) as f32,
-                    0.,
-                    0.,
-                ]
-            })
-            .collect()
+        for (row, angle) in weights.chunks(width).zip(angles) {
+            for w in row {
+                let probability = w / total;
+                cdf += probability;
+                data.push([cdf as f32, (probability / angle) as f32, 0., 0.]);
+            }
+        }
+        data.last_mut().unwrap()[0] = 1.;
     }
 }
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -512,61 +521,54 @@ impl World {
     }
     /// Trailer version 1. Offsets are relative to the trailer, measured in vec4s.
     /// Header: magic/version/mapW/mapH; map rotation/intensity/visible/mapOffset;
-    /// fog color/density; g/base/falloff/distance; volumesOffset/count/lightCDF/0;
+    /// fog color/density; g/base/falloff/distance; volumesOffset/count/lightCDF/lightTree;
     /// adaptive enabled/min/relative/absolute. Then pixels, CDF, volumes, lights.
     pub fn pack(&self, lights: &[GpuLight]) -> Vec<[f32; 4]> {
-        let baked = self.sky.map(|s| s.bake(128, 64));
+        let mut data = self.pack_map(lights.len());
+        self.write_settings(&mut data);
+        append_lights(&mut data, lights);
+        data
+    }
+
+    fn pack_map(&self, light_count: usize) -> Vec<[f32; 4]> {
+        let baked = self
+            .sky
+            .filter(|_| self.hdri.is_none())
+            .map(|s| s.bake(128, 64));
         let map = self.hdri.as_ref().or(baked.as_ref());
-        let a = self.atmosphere;
-        let mut data = vec![[0.; 4]; 6];
+        let mut data = Vec::with_capacity(
+            6 + 2 * map.map_or(0, |m| m.pixels.len())
+                + 3 * self.volumes.len()
+                + light_rows(light_count),
+        );
+        data.resize(6, [0.; 4]);
         data[0] = [
             735_031.,
             1.,
             map.map_or(0., |m| m.width as f32),
             map.map_or(0., |m| m.height as f32),
         ];
-        data[1] = [
-            map.map_or(0., |m| m.rotation.to_radians()),
-            map.map_or(1., |m| m.intensity),
-            map.map_or(0., |m| u32::from(m.visible) as f32),
-            6.,
-        ];
-        data[2] = a.color.to4(a.density);
-        data[3] = [a.anisotropy, a.base_height, a.height_falloff, a.distance];
+        data[1] = [0., 1., f32::from(map.is_some_and(|m| m.visible)), 6.];
         if let Some(m) = map {
             data.extend(m.pixels.iter().map(|p| p.to4(0.)));
-            data.extend(m.distribution());
+            m.append_distribution(&mut data);
         }
-        data[4] = [data.len() as f32, self.volumes.len() as f32, 0., 0.];
-        for v in &self.volumes {
-            data.extend([
-                v.center.to4(match v.shape {
-                    VolumeShape::Box => 0.,
-                    VolumeShape::Sphere => 1.,
-                }),
-                v.size.to4(v.density),
-                v.color.to4(v.anisotropy),
-            ]);
+        data[4][0] = data.len() as f32;
+        data
+    }
+
+    fn write_settings(&self, data: &mut Vec<[f32; 4]>) -> usize {
+        if let Some(map) = &self.hdri {
+            data[1] = [
+                map.rotation.to_radians(),
+                map.intensity,
+                f32::from(map.visible),
+                6.,
+            ];
         }
-        data[4][2] = data.len() as f32;
-        let weights: Vec<f64> = lights.iter().map(|l| light_power(l).max(1e-12)).collect();
-        let sum = weights.iter().sum::<f64>().max(1e-30);
-        let mut cdf = 0.;
-        for (i, w) in weights.iter().enumerate() {
-            cdf += w / sum;
-            data.push([
-                if i + 1 == weights.len() {
-                    1.
-                } else {
-                    cdf as f32
-                },
-                (w / sum) as f32,
-                0.,
-                0.,
-            ]);
-        }
-        let cdf = data[4][2] as usize;
-        append_light_tree(&mut data, lights, cdf);
+        let a = self.atmosphere;
+        data[2] = a.color.to4(a.density);
+        data[3] = [a.anisotropy, a.base_height, a.height_falloff, a.distance];
         let s = self.adaptive;
         data[5] = [
             u32::from(s.enabled) as f32,
@@ -574,8 +576,87 @@ impl World {
             s.relative_error,
             s.absolute_error,
         ];
-        data
+        let start = data[4][0] as usize;
+        data[4][1] = self.volumes.len() as f32;
+        let end = start + self.volumes.len() * 3;
+        if data.len() < end {
+            data.resize(end, [0.; 4]);
+        }
+        for (rows, v) in data[start..end].chunks_exact_mut(3).zip(&self.volumes) {
+            rows[0] = v.center.to4(match v.shape {
+                VolumeShape::Box => 0.,
+                VolumeShape::Sphere => 1.,
+            });
+            rows[1] = v.size.to4(v.density);
+            rows[2] = v.color.to4(v.anisotropy);
+        }
+        end
     }
+}
+
+/// Retain the map between native frames. Intensity, orientation, fog, lights
+/// and camera changes do not alter the per-pixel sampling distribution.
+#[derive(Default)]
+pub struct WorldCache {
+    sky: Option<Sky>,
+    hdri: Option<EnvironmentMap>,
+    lights: Vec<GpuLight>,
+    data: Vec<[f32; 4]>,
+}
+
+impl WorldCache {
+    pub fn pack(&mut self, world: &World, lights: &[GpuLight]) -> &[[f32; 4]] {
+        let same_map = match (&self.hdri, &world.hdri) {
+            (Some(a), Some(b)) => {
+                a.width == b.width
+                    && a.height == b.height
+                    && bytemuck::cast_slice::<_, u8>(&a.pixels)
+                        == bytemuck::cast_slice::<_, u8>(&b.pixels)
+            }
+            (None, None) => self.sky == world.sky,
+            _ => false,
+        };
+        if !same_map || self.data.is_empty() {
+            self.data = world.pack_map(lights.len());
+            self.sky = world.sky;
+            self.hdri.clone_from(&world.hdri);
+        }
+        // Volume edits can move the light table even when the lights match.
+        let light_start = world.write_settings(&mut self.data);
+        if self.data[4][2] as usize != light_start
+            || bytemuck::cast_slice::<_, u8>(&self.lights) != bytemuck::cast_slice::<_, u8>(lights)
+        {
+            self.data.truncate(light_start);
+            append_lights(&mut self.data, lights);
+            lights.clone_into(&mut self.lights);
+        }
+        &self.data
+    }
+}
+
+fn light_rows(count: usize) -> usize {
+    count + if count > 8 { 3 * (2 * count - 1) } else { 0 }
+}
+
+fn append_lights(data: &mut Vec<[f32; 4]>, lights: &[GpuLight]) {
+    data.reserve_exact(light_rows(lights.len()));
+    let cdf_start = data.len();
+    data[4][2] = cdf_start as f32;
+    data[4][3] = 0.;
+    let weights = lights.iter().map(|l| light_power(l).max(1e-12));
+    let sum = weights.clone().sum::<f64>().max(1e-30);
+    let mut cdf = 0.;
+    for (i, w) in weights.enumerate() {
+        let probability = w / sum;
+        cdf += probability;
+        let end = if i + 1 == lights.len() {
+            1.
+        } else {
+            cdf as f32
+        };
+        data.push([end, probability as f32, 0., 0.]);
+    }
+    append_light_tree(data, lights, cdf_start);
 }
 fn color_valid(p: Vec3) -> bool {
     p.to_array()
@@ -970,6 +1051,51 @@ mod tests {
             assert!((mean - g).abs() < 0.001);
         }
     }
+    #[test]
+    fn animated_world_matches_a_fresh_pack_through_map_and_light_changes() {
+        let mut cache = WorldCache::default();
+        let mut compare = |world: &World, lights: &[GpuLight]| {
+            let rows = cache.pack(world, lights);
+            assert_eq!(rows, world.pack(lights));
+            validate_packed(rows, lights.len()).unwrap();
+        };
+        let mut world = World::default();
+        let mut lights = [GpuLight::sphere(Vec3::ZERO, 1., Vec3::splat(1.)); 9];
+        compare(&world, &[]);
+        world.sky = Some(Sky::default());
+        compare(&world, &lights);
+        lights[0].radiance[1] = 4.;
+        compare(&world, &lights);
+        world.volumes.push(Volume {
+            shape: VolumeShape::Sphere,
+            center: Vec3::ZERO,
+            size: Vec3::splat(2.),
+            density: 0.2,
+            color: Vec3::splat(0.5),
+            anisotropy: 0.,
+        });
+        compare(&world, &lights);
+        world.volumes.clear();
+        world.atmosphere.density = 0.25;
+        compare(&world, &lights);
+        world.sky.as_mut().unwrap().azimuth = 30.;
+        compare(&world, &lights);
+        world.sky = None;
+        world.hdri = Some(EnvironmentMap {
+            width: 2,
+            height: 1,
+            pixels: vec![Vec3::ZERO; 2],
+            ..Default::default()
+        });
+        compare(&world, &lights);
+        world.hdri.as_mut().unwrap().rotation = 60.;
+        compare(&world, &lights[..8]);
+        world.hdri.as_mut().unwrap().pixels[0].x = 5.;
+        compare(&world, &lights[..8]);
+        world.hdri = None;
+        compare(&world, &[]);
+    }
+
     #[test]
     fn light_distribution_preserves_power_ratios() {
         let a = GpuLight::sphere(Vec3::ZERO, 1., Vec3::splat(1.));

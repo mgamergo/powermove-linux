@@ -228,7 +228,7 @@ export function installModelFactories(PM: Data): void {
       L.p["anchor.x"].v = 0;
       L.p["anchor.y"].v = 0;
     },
-    shape: (L: any, c: any) => {
+    shape: (L: any) => {
       L.d = {
         shape: "rect",
         color: "#E8E2CF",
@@ -240,7 +240,7 @@ export function installModelFactories(PM: Data): void {
         points: 5,
       };
     },
-    text: (L: any, c: any) => {
+    text: (L: any) => {
       L.d = {
         text: "Powermove",
         boxWidth: P(0),

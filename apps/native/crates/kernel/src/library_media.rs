@@ -225,10 +225,7 @@ pub(crate) fn is_stored(entry: &MediaEntry, store: &Path) -> bool {
 }
 
 fn text(node: Option<&Node>) -> Option<&str> {
-    match node?.kind() {
-        NodeKind::String(s) => s.as_str(),
-        _ => None,
-    }
+    node?.as_str()
 }
 
 /// Whether the store holds bytes for the asset (as [`hydrate`] would find them).

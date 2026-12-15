@@ -2063,6 +2063,7 @@ dependencies = [
  "pm-eval",
  "pm-fx-defs",
  "pm-media",
+ "pm-memory",
  "pm-model",
  "pm-paths",
  "pm-protocol",
@@ -2109,7 +2110,6 @@ dependencies = [
  "png",
  "serde",
  "serde_json",
- "sha2",
 ]
 
 [[package]]
@@ -2159,7 +2159,6 @@ dependencies = [
  "block2",
  "image",
  "libc",
- "libm",
  "objc2",
  "objc2-av-foundation",
  "objc2-avf-audio",
@@ -2177,10 +2176,10 @@ dependencies = [
  "pm-glsl",
  "pm-gpu",
  "pm-media",
+ "pm-memory",
  "pm-model",
  "pm-perf",
  "pm-protocol",
- "pm-reference",
  "pm-render",
  "pm-time",
  "png",
@@ -2266,6 +2265,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pm-hash"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+]
+
+[[package]]
 name = "pm-import-fbx"
 version = "0.1.0"
 dependencies = [
@@ -2287,6 +2293,7 @@ dependencies = [
  "md-5",
  "moxcms",
  "pm-color",
+ "pm-hash",
  "pm-paths",
  "pm-perf",
  "pm-protocol",
@@ -2312,9 +2319,11 @@ dependencies = [
 name = "pm-model"
 version = "0.1.0"
 dependencies = [
+ "pm-hash",
  "pm-time",
  "proptest",
  "ryu-js",
+ "serde_json",
  "sha2",
 ]
 
@@ -2383,12 +2392,14 @@ dependencies = [
  "pm-glsl",
  "pm-gpu",
  "pm-media",
+ "pm-memory",
  "pm-model",
  "pm-paths",
  "pm-perf",
  "pm-protocol",
  "pm-proxy",
  "pm-reference",
+ "pm-render-test-support",
  "pm-studio",
  "pm-text",
  "pm-time",
@@ -2396,7 +2407,6 @@ dependencies = [
  "pm-wasm",
  "png",
  "pollster",
- "read-fonts 0.45.0",
  "regex",
  "resvg",
  "serde",
@@ -2407,6 +2417,33 @@ dependencies = [
  "tiny-skia",
  "usvg",
  "wgpu",
+]
+
+[[package]]
+name = "pm-render-test-support"
+version = "0.1.0"
+dependencies = [
+ "kurbo",
+ "pm-color",
+ "pm-eval",
+ "pm-media",
+ "pm-model",
+ "pm-paths",
+ "pm-protocol",
+ "pm-reference",
+ "pm-render",
+ "pm-text",
+ "pm-time",
+ "pm-vector",
+ "png",
+ "read-fonts 0.45.0",
+ "resvg",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tiny-skia",
+ "usvg",
 ]
 
 [[package]]
@@ -2478,8 +2515,8 @@ dependencies = [
  "i_overlay",
  "kurbo",
  "libm",
+ "pm-color",
  "pm-model",
- "png",
  "resvg",
  "ryu-js",
  "serde_json",

@@ -239,19 +239,17 @@ pub(crate) fn plan(
             .get("assets")
             .and_then(|a| a.get(&binding.asset))
             .ok_or("The imported asset is missing")?;
-        if after.get("playbackProxy").and_then(crate::model::bool_of) == Some(true)
+        if after.get("playbackProxy").and_then(Node::as_bool) == Some(true)
             || after
                 .get("playbackProxyVersion")
-                .and_then(crate::model::number_of)
+                .and_then(Node::as_f64)
                 .is_some_and(|n| n != 0.)
         {
             return Err(invalid(
                 "An original receipt cannot be admitted as a proxy fallback",
             ));
         }
-        if after.get("originalVersion").and_then(crate::model::str_of)
-            != Some(binding.original.version())
-        {
+        if after.get("originalVersion").and_then(Node::as_str) != Some(binding.original.version()) {
             return Err(invalid(
                 "The imported asset does not select its retained original",
             ));
@@ -343,7 +341,7 @@ pub(crate) fn plan(
             .get("assets")
             .and_then(|a| a.get(&binding.asset))
             .and_then(|a| a.get("originalVersion"))
-            .and_then(crate::model::str_of)
+            .and_then(Node::as_str)
             .or_else(|| binding.previous.as_ref().map(Original::version));
         for version in std::iter::once(binding.original.version()).chain(previous) {
             if !versions.iter().any(|v| v.as_str() == Some(version)) {
@@ -391,7 +389,7 @@ pub(crate) fn retarget(root: &Node, media: &mut MediaTable) {
         let asset = root.get("assets").and_then(|a| a.get(&id));
         let selected = asset
             .and_then(|a| a.get("originalVersion"))
-            .and_then(crate::model::str_of)
+            .and_then(Node::as_str)
             .map(str::to_owned)
             .or_else(|| {
                 let asset = asset?.to_value();
@@ -474,8 +472,7 @@ pub(crate) fn hydrate_embedded(root: &Node, media: &mut MediaTable) {
             .flat_map(|m| m.iter())
             .find_map(|(asset, value)| {
                 let asset = asset.as_str()?;
-                let selected = value.get("originalVersion").and_then(crate::model::str_of)
-                    == Some(id)
+                let selected = value.get("originalVersion").and_then(Node::as_str) == Some(id)
                     || manifest
                         .get("baselines")
                         .and_then(|b| b.get(asset))
@@ -564,7 +561,7 @@ pub(crate) fn redundant_active_original(
         .into_iter()
         .flat_map(|m| m.iter())
         .any(|(asset, value)| {
-            (value.get("originalVersion").and_then(crate::model::str_of) == entry.id.as_str()
+            (value.get("originalVersion").and_then(Node::as_str) == entry.id.as_str()
                 || asset
                     .as_str()
                     .and_then(|id| manifest.get("baselines").and_then(|b| b.get(id)))

@@ -12361,13 +12361,8 @@ impl Host {
         self.rebuild_bindings(crate::keymap::current());
     }
     fn rebuild_bindings(&mut self, base: Vec<crate::keyboard::Binding>) {
-        self.resolver.bindings = base;
         self.resolver
-            .bindings
-            .extend(self.contributed.iter().cloned());
-        self.resolver
-            .bindings
-            .sort_by_key(|b| std::cmp::Reverse(b.priority));
+            .set_bindings(base.into_iter().chain(self.contributed.iter().cloned()));
     }
     /// A new keymap: keys resolve against `table` (with the extensions'
     /// rows), and the menu bar and palette show its keys.

@@ -48,6 +48,8 @@ const req: Record<string, unknown> = {
   'Store.Extensions': { ...e, query: { category: 'effects', sort: 'new', limit: '50' } }, 'Store.Detail': { ...e, params: coordinate }, 'Store.Release': { ...e, params: releaseCoordinate }, 'Store.Tree': { ...e, params: releaseCoordinate }, 'Store.Tar': { ...e, params: releaseCoordinate }, 'Store.File': { ...e, params: { ...releaseCoordinate, path: 'index.ts' } }, 'Store.ReleaseById': { ...e, params: { releaseId: id } }, 'Store.TreeById': { ...e, params: { releaseId: id } }, 'Store.TarById': { ...e, params: { releaseId: id } }, 'Store.Compare': { ...e, query: { base: id, head: id } }, 'Store.Versions': { ...e, body: { items: [{ repoId: id, releaseId: id }] } }, 'Store.Icon': { ...e, params: { key: 'icon' } }, 'Store.Report': { ...e, params: coordinate, body: { reason: 'Reason' } },
   'Installs.Add': { ...e, body: { repoId: id, releaseId: id } }, 'Installs.Delete': { ...e, params: { repoId: id } },
   'Publish.PutRelease': { ...e, params: coordinate, body: { version: '1.0.0', commitSha: sha, listing: { name: 'Name', tagline: 'Tag', category: 'effects' }, waivers: [] } }, 'Publish.Yank': { ...e, params: releaseCoordinate }, 'Publish.PatchRepo': { ...e, params: coordinate, body: { visibility: 'public' } }, 'Publish.DeleteRepo': { ...e, params: coordinate },
+  'Admin.User': { ...e, params: { userId: 'user-1' } },
+  'Admin.AeroUnblock': { ...e, params: { userId: 'user-1' } },
   'Admin.Moderate': { ...e, params: { repoId: id }, body: { action: 'hide', reason: 'Reason' } },
   'Admin.SeedPublisher': { ...e, body: { handle: 'powermove', userId: 'user-1' } },
   'Auth.WebStart': { ...e, query: { provider: 'google', state: 'a'.repeat(16), challenge: 'abc_-123' } }, 'Auth.WebDone': { ...e, query: { state: 'abc' } }, 'Auth.WebExchange': { ...e, body: { state: 'abc', token: 'tok', verifier: 'ver' } },
@@ -58,7 +60,31 @@ const adminUser = { id: 'user-1', email: 'a@example.com', name: null };
 const adminPublisher = { publisher: owner, user: adminUser, claimedAt: date, verifiedAt: null, tombstonedAt: null, extensionCount: 1 };
 const adminExtension = { repoId: id, owner, slug: 'my-extension', name: 'Name', tagline: 'Tag', visibility: 'public', moderation: 'hidden', tombstoned: false, latestVersion: '1.0.0', installCount: 0, updatedAt: date };
 const grant = { user: adminUser, grantedAt: date, grantedBy: null };
+const account = {
+  ...adminUser, emailVerified: true, createdAt: date, updatedAt: date,
+  publisher: owner, adminGrantedAt: date, extensionCount: 1, installCount: 0,
+  activeSessions: 0, lastSessionAt: null,
+};
+const usage = {
+  costUsd: 0, credits: 0, calls: 0, estimatedCalls: 0, estimatedUsd: 0,
+  inputTokens: 0, cachedTokens: 0, cacheWriteTokens: 0, outputTokens: 0, cacheHitRatio: 0,
+};
 const res: Record<string, unknown> = {
+  'Admin.Users': {
+    items: [account], total: 1, offset: 0, limit: 50,
+    counts: { users: 1, admins: 1, publishers: 1, verified: 0 },
+  },
+  'Admin.User': {
+    ...account, providers: ['google'], publisherDetails: adminPublisher,
+    extensions: [adminExtension], sessions: [], library: [],
+  },
+  'Admin.AeroOverview': {
+    generatedAt: date, today: usage, last30: usage, models: [], daily: [],
+    subscriptions: { active: 0, mrrCents: 0, new30: 0, cancelling: 0, pastDue: 0 },
+    topAccounts: [], estimated: [], blocked: [], reversals: [],
+    ceiling: { todayUsd: 0, ceilingUsd: 100 },
+  } satisfies W.AeroOverview,
+  'Admin.AeroUnblock': undefined,
   'Auth.DesktopStart': '<html></html>', 'Auth.DesktopDone': '<html></html>', 'Auth.DesktopExchange': session, 'Auth.EmailSend': { ok: true }, 'Auth.EmailVerify': session, 'Auth.SignOut': { ok: true },
   'Me.Get': me, 'Me.SetHandle': { publisher: owner }, 'Me.Settings': { settings: { rememberInstalls: false } }, 'Me.Delete': undefined, 'Me.Repos': { items: [listing] }, 'Objects.Missing': { missing: [sha] }, 'Objects.Upload': { stored: [sha], present: [], rejected: [] },
   'Store.Browse': { sections: [{ id: 'featured', title: 'Featured', items: [listing] }] }, 'Store.Extensions': { items: [listing], nextCursor: null }, 'Store.Detail': { ...listing, about: null, releases: [release], moderation: 'none' }, 'Store.Release': release, 'Store.Tree': tree, 'Store.Tar': new Uint8Array(), 'Store.File': 'source', 'Store.ReleaseById': { ...release, handle: 'my-handle', slug: 'my-extension' }, 'Store.TreeById': tree, 'Store.TarById': new Uint8Array(), 'Store.Compare': compare,
@@ -75,19 +101,21 @@ for (const [groupName, group] of Object.entries({ Auth: W.Auth, Me: W.Me, Object
     const pair = schemas as { Req: z.ZodType; Res: z.ZodType };
     expect(pair.Req.safeParse(req[name] ?? e).success).toBe(true);
     expect(pair.Req.safeParse(null).success).toBe(false);
+    expect(Object.hasOwn(res, name)).toBe(true);
     expect(pair.Res.safeParse(res[name]).success).toBe(true);
     expect(pair.Res.safeParse(null).success).toBe(false);
   });
 }
 test('every API error variant parses with its required fields', () => {
   const fields: Partial<Record<W.ApiErrorCode, object>> = {
+    human_verification_required: { ticket: 'test', scope: 'publish' },
     head_moved: { head: sha }, object_conflict: { sha }, gone: { reason: 'yanked' },
     too_large: { limit: 'envelope' }, object_missing: { shas: [sha] },
     scan_blocked: { findings: [{ path: 'index.ts', line: 1, kind: 'github_token' }] },
     permission_undeclared: { findings: [{ path: 'index.ts', line: 2, capability: 'network' }] },
     limit_exceeded: { code: 'file_too_large' }, client_too_old: { minimum: '1.2.0' }
   };
-  for (const error of [...W.API_ERROR_CODES]) {
+  for (const error of W.API_ERROR_CODES) {
     expect(W.ApiErrorBody.safeParse({ error, ...fields[error] }).success).toBe(true);
   }
 });

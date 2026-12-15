@@ -19,10 +19,11 @@ use pm_vector::render::scene::{CoverageItem, FillRule, ItemStyle, PixelRect};
 use pm_vector::{MaskMode, PathMasks};
 
 use super::gaussian::{
-    Kernel, Params, Passes, Separable, bind, compute, f32_bytes, groups, inflate, rect4, render,
-    scratch, sizes, storage,
+    Kernel, Params, Passes, Separable, bind, compute, groups, inflate, rect4, render, scratch,
+    sizes, storage,
 };
 use crate::coverage::{AreaCoverage, Batch, Item, bounds};
+use crate::pipelines::f32_bytes;
 use crate::pipelines::{LazyComputePipeline, LazyRenderPipeline};
 
 /// A layer's masks on the path route, ready for the GPU.

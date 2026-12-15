@@ -3,8 +3,6 @@
 //! color-management globals and output image descriptions, and disconnects.
 use anyhow::{Context as _, Result};
 
-pub(crate) const TF_GAMMA22: u32 = 2;
-pub(crate) const TF_EXT_LINEAR: u32 = 5;
 pub(crate) const TF_ST2084_PQ: u32 = 11;
 pub(crate) const TF_HLG: u32 = 13;
 pub(crate) const PRIMARIES_BT2020: u32 = 6;

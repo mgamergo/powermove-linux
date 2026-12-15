@@ -6,8 +6,6 @@
 //! Gaussian blur of a white line conserving energy, needs the blur effect;
 //! see docs/engine/composite.md.)
 
-mod support;
-
 use pm_color::transfer::unit_to_code;
 use pm_protocol::color::Precision;
 use pm_protocol::common::Size;
