@@ -1424,11 +1424,11 @@ impl Scene {
                     let Some(transition) = layer.get(field) else {
                         continue;
                     };
-                    let Some(kind) = transition.get("type").and_then(crate::snapshot::as_str)
+                    let Some(kind) = transition.get("type").and_then(pm_model::Node::as_str)
                     else {
                         continue;
                     };
-                    let peer = transition.get("paired").and_then(crate::snapshot::as_str);
+                    let peer = transition.get("paired").and_then(pm_model::Node::as_str);
                     let paired = peer.is_some();
                     if paired && edge == "out" {
                         continue;

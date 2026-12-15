@@ -8,6 +8,36 @@ use pm_kernel::*;
 use pm_panel_timeline::{TimelineIndex, TimelineModel};
 
 #[test]
+fn large_indexes_keep_the_first_valid_layer_and_its_source_position() {
+    let mut project = synthetic::project(400);
+    let layers = project
+        .as_object_mut()
+        .unwrap()
+        .get_mut("layers")
+        .unwrap()
+        .as_array_mut()
+        .unwrap();
+    layers.insert(0, pm_model::json::parse(r#"{"id":"L3","dur":-1}"#).unwrap());
+    layers.push(pm_model::json::parse(r#"{"id":"L3","name":"later duplicate","dur":4}"#).unwrap());
+
+    let store = DocumentStore::new_untitled(project);
+    let index = TimelineIndex::from_snapshot(&store.snapshot());
+    let expected = synthetic::main_layer_ids(400);
+    assert!(index.layers.iter().map(|layer| &layer.id).eq(&expected));
+    for id in expected {
+        let source = index.source_layer(&id).unwrap();
+        assert_eq!(source.get("id").unwrap().as_str(), Some(id.as_str()));
+        let layer = index.layer(&id).unwrap();
+        assert_eq!(source.get("dur").unwrap().as_f64(), Some(layer.duration));
+        assert_eq!(
+            source.get("name").unwrap().as_js_string(),
+            Some(&layer.name)
+        );
+    }
+    assert_ne!(index.layer("L3").unwrap().name, "later duplicate");
+}
+
+#[test]
 fn stored_key_payloads_share_the_document_until_an_edit_needs_a_value() {
     let actor = KernelActor::spawn(KernelConfig::default());
     let kernel = actor.handle();
