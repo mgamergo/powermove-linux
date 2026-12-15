@@ -1971,7 +1971,9 @@ impl DocumentStore {
         }
         let ticket = Arc::new(());
         Ok(SavePlan {
-            container_index: self.file.envelope.container_index.clone(),
+            index_extras: crate::project_io::save::IndexExtras::from_index(
+                self.file.envelope.container_index.as_ref(),
+            ),
             revision: self.revision(),
             doc_id: self.doc_id,
             state_token: self.state_token,
