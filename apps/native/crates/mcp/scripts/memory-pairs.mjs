@@ -1,4 +1,4 @@
-import{tag,evaluate}from './main-oracle.mjs';
+import { tag, evaluate } from './oracle.mjs';
 import fs from'node:fs';
 const input=JSON.parse(fs.readFileSync(0,'utf8'));
 const types=tag('apps/desktop/src/renderer/src/core/types/project.ts');
