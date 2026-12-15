@@ -27,7 +27,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use pm_model::canonical::canonicalize_patches;
 use pm_model::json::JsonSlice;
 use pm_model::ops::{Op, ops_to_value};
-use pm_model::patch::{Patch, PathPart};
+use pm_model::patch::{Patch, PathPart, patches_to_value};
 use pm_model::{JsString, Map, Value};
 
 use crate::commands::Origin;
@@ -571,15 +571,6 @@ fn packed_form(forward: &Value, backward: &Value) -> PackedText {
     }
 }
 
-pub(crate) fn ops_bytes(ops: &[Op]) -> usize {
-    pm_model::json::to_canonical_string(&ops_to_value(ops)).len()
-}
-
-fn patches_bytes(patches: &[Patch]) -> usize {
-    let value = Value::Array(patches.iter().map(Patch::to_value).collect());
-    pm_model::json::to_canonical_string(&value).len()
-}
-
 /// Process-unique ids for records and document states.
 pub(crate) fn next_token() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -829,25 +820,25 @@ impl History {
         revision: u64,
     ) -> u64 {
         self.discard_redo();
-        let bytes = match &saved {
-            Some((f, b)) => {
-                patches_bytes(f) + patches_bytes(b) + ops_bytes(&forward) + ops_bytes(&inverse)
-            }
-            None => ops_bytes(&forward) + ops_bytes(&inverse),
-        };
+        let forward = StoredOps::from(forward);
+        let inverse = StoredOps::from(inverse);
+        let saved = saved.map(|(f, b)| {
+            CompactJson::new(&Value::Array(vec![
+                patches_to_value(&f),
+                patches_to_value(&b),
+            ]))
+        });
+        // The budget counts each uncompressed list separately. The saved
+        // pair also stores the two brackets and comma joining its lists.
+        let bytes = forward.0.len + inverse.0.len + saved.as_ref().map_or(0, |pair| pair.len - 3);
         let id = next_token();
         self.entries.push(HistoryRecord {
             id,
             label,
             origin,
-            forward: forward.into(),
-            inverse: inverse.into(),
-            saved: saved.map(|(f, b)| {
-                CompactJson::new(&Value::Array(vec![
-                    Value::Array(f.iter().map(Patch::to_value).collect()),
-                    Value::Array(b.iter().map(Patch::to_value).collect()),
-                ]))
-            }),
+            forward,
+            inverse,
+            saved,
             revision,
             bytes,
             external: None,
@@ -2162,6 +2153,48 @@ mod tests {
             "the text a save streams carries no marker"
         );
         assert!(!step.digest().is_empty(), "a step keeps its digest");
+    }
+
+    #[test]
+    fn history_budget_counts_individual_canonical_lists_before_compression() {
+        let path = vec![PathPart::Key("layers".into())];
+        let row = pm_model::json!({"id":"α", "name": ("線".repeat(1000))});
+        let forward = vec![Op::Delete {
+            path: path.clone(),
+            id: "α".into(),
+        }];
+        let inverse = vec![Op::Insert {
+            path: path.clone(),
+            index: 0,
+            value: row.clone(),
+        }];
+        let f = vec![Patch::set(path.clone(), Value::Array(vec![]))];
+        let b = vec![Patch::set(path, Value::Array(vec![row]))];
+        let bytes = [
+            ops_to_value(&forward),
+            ops_to_value(&inverse),
+            patches_to_value(&f),
+            patches_to_value(&b),
+        ]
+        .iter()
+        .map(|v| pm_model::json::to_canonical_string(v).len())
+        .sum::<usize>();
+        let mut history = History::with_limits(10, bytes * 2);
+        for revision in 1..=2 {
+            history.push(
+                "Delete".into(),
+                Origin::Interface,
+                forward.clone(),
+                inverse.clone(),
+                Some((f.clone(), b.clone())),
+                revision,
+            );
+            assert_eq!(history.peek_undo().unwrap().bytes, bytes);
+        }
+        assert_eq!(history.len(), 2);
+        history.set_max_bytes(bytes * 2 - 1);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history.peek_undo().unwrap().revision, 2);
     }
 
     #[test]
