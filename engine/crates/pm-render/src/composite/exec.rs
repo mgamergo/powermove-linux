@@ -769,7 +769,7 @@ impl Exec<'_> {
                         depth,
                         alpha: n.alpha,
                         solid: None,
-                        from_fbo: true,
+                        flip_v: true,
                         encoded: false,
                         scene: None,
                         uv: [0.0, 0.0, 1.0, 1.0],

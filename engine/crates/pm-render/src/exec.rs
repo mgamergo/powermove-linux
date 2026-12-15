@@ -27,8 +27,8 @@ pub(crate) struct Resolved {
     pub alpha: f64,
     /// Solid premultiplied color.
     pub solid: Option<[f64; 4]>,
-    /// The texture is a target in GL row order (`u_fromFbo`).
-    pub from_fbo: bool,
+    /// Flip the V axis when the source and target use the same row order.
+    pub flip_v: bool,
     /// The texture holds premultiplied E values whatever the working
     /// encoding (the 3D pass output, section 9 "3D layers").
     pub encoded: bool,
@@ -89,7 +89,7 @@ impl Resolved {
             && h > 0.0
             && x.fract() == 0.0
             && y.fract() == 0.0
-            && (self.from_fbo
+            && (self.flip_v
                 || self.view.as_ref().is_some_and(|view| {
                     let texture = view.texture();
                     w == f64::from(texture.width()) && h == f64::from(texture.height())
@@ -510,7 +510,7 @@ impl Exec<'_> {
                 depth: None,
                 alpha: 1.0,
                 solid: None,
-                from_fbo: false,
+                flip_v: false,
                 encoded: false,
                 scene: None,
                 uv: [0.0, 0.0, 1.0, 1.0],
@@ -596,7 +596,7 @@ impl Exec<'_> {
                         {
                             r.view = Some(target.view.clone());
                             self.prepare_level2(encoder, r, &target.texture, Some(revision));
-                            r.from_fbo = true;
+                            r.flip_v = true;
                             place_group_region(r, child_region);
                             return;
                         }
@@ -612,7 +612,7 @@ impl Exec<'_> {
                             r.view = Some(kept.view.clone());
                             r.transient_source = self.pool.playback_retention();
                             self.prepare_level2(encoder, r, &texture, Some(revision));
-                            r.from_fbo = true;
+                            r.flip_v = true;
                             return;
                         }
                         let (w, h) = match child_region {
@@ -658,7 +658,7 @@ impl Exec<'_> {
                         r.view = Some(target.view.clone());
                         r.transient_source = self.pool.playback_retention();
                         self.prepare_level2(encoder, r, &target.texture, Some(revision));
-                        r.from_fbo = true;
+                        r.flip_v = true;
                         // The depth and id surface sees 3D inside the
                         // composition: its own surface's depth (GL row
                         // order, like the color) stands in for a 3D
@@ -798,10 +798,7 @@ impl Exec<'_> {
                                         .map(|size| (size, (f64::from(sw), f64::from(sh))))
                                 });
                                 match other {
-                                    None => {
-                                        r.view = Some(t.view.clone());
-                                        self.prepare_level2(encoder, r, &t.texture, Some(0));
-                                    }
+                                    None => self.prepare_media(encoder, r, t, Some(0)),
                                     Some(_) if *card_when_unreadable => {
                                         self.media.unreadable_found();
                                     }
@@ -873,9 +870,8 @@ impl Exec<'_> {
                             *sequence,
                         ) {
                             Ok(Some(t)) => {
-                                r.view = Some(t.view.clone());
                                 let revision = self.media.texture_revision(&t.texture);
-                                self.prepare_level2(encoder, r, &t.texture, revision);
+                                self.prepare_media(encoder, r, t, revision);
                             }
                             Ok(None) => {}
                             Err(e) => self.fail(plan, draw, e),
@@ -943,7 +939,7 @@ impl Exec<'_> {
                                 r.view = Some(target.view.clone());
                                 r.encoded = true;
                             }
-                            r.from_fbo = true;
+                            r.flip_v = true;
                             // Cached and fallback targets have their own owners.
                             if pooled {
                                 static EARLY: std::sync::OnceLock<bool> =
@@ -1047,7 +1043,7 @@ impl Exec<'_> {
                                         }
                                     }
                                 }
-                                r.from_fbo = true;
+                                r.flip_v = true;
                                 r.depth = out.depth.as_ref().map(|d| d.view.clone());
                                 self.taken.push(out.color);
                                 if let Some(d) = out.depth {
@@ -1064,6 +1060,63 @@ impl Exec<'_> {
                     }
                 }
             }
+        }
+    }
+
+    /// Resolve one untransformed source ahead of allocating the composition
+    /// target. A proxy can still require resampling after the image is loaded.
+    pub(crate) fn full_frame_media(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        plan: &CompPlan,
+    ) -> Option<(Vec<Resolved>, bool)> {
+        let [draw] = plan.draws.as_slice() else {
+            return None;
+        };
+        let content = match &draw.content {
+            Content::Placed(p) if p.plane.is_none() => &p.content,
+            other => other,
+        };
+        if !matches!(
+            content,
+            Content::Texture {
+                source: Source::Video { .. } | Source::Image { .. },
+                uv: [0., 0., 1., 1.],
+                ..
+            }
+        ) || draw.matrix != [plan.width as f64, 0., 0., plan.height as f64, 0., 0.]
+            || matches!(plan.background, Background::Gradient(_))
+        {
+            return None;
+        }
+        let mut resolved = self.resolve_draws_inner(encoder, plan, &plan.draws, None);
+        let direct = if let [source] = resolved.as_mut_slice()
+            && source.raster_grid()
+        {
+            // Both textures are top-down. Preserve the draw's alpha blending
+            // and rounding, changing only the vertical sampling direction.
+            source.flip_v = true;
+            true
+        } else {
+            false
+        };
+        Some((resolved, direct))
+    }
+
+    fn prepare_media(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        r: &mut Resolved,
+        target: Target,
+        revision: Option<u64>,
+    ) {
+        r.view = Some(target.view);
+        // A pixel-aligned, one-to-one image has full pixel coverage. Both
+        // sampling paths use textureLoad here, with the same alpha and blend.
+        if r.raster_grid() {
+            r.level2 = None;
+        } else {
+            self.prepare_level2(encoder, r, &target.texture, revision);
         }
     }
 
@@ -1264,7 +1317,7 @@ impl Exec<'_> {
                 let u = placement.uniform(
                     r.uv,
                     r.alpha,
-                    r.from_fbo,
+                    r.flip_v,
                     sampling,
                     origin,
                     target.height(),
@@ -1299,7 +1352,7 @@ impl Exec<'_> {
             let decode = r.encoded && self.working == WorkingEncoding::LinearLight;
             let color = r.solid.unwrap_or([
                 r.alpha,
-                if r.from_fbo { 1.0 } else { 0.0 },
+                if r.flip_v { 1.0 } else { 0.0 },
                 if decode { 1.0 } else { 0.0 },
                 0.0,
             ]);
@@ -1529,7 +1582,7 @@ impl Exec<'_> {
                     alpha as f32,
                     (id & 0x7ff) as f32,
                     (id >> 11) as f32,
-                    if r.from_fbo { 1.0 } else { 0.0 },
+                    if r.flip_v { 1.0 } else { 0.0 },
                 ],
                 scene: [0.0; 4],
             };

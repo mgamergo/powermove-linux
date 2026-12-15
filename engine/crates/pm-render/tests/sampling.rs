@@ -92,6 +92,46 @@ fn render(
     renderer.read_rgba(&f).unwrap()
 }
 
+#[test]
+fn native_media_matches_composited_rows_without_an_intermediate_target() {
+    let (w, h) = (31, 17);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rows.png");
+    write_rgb(&path, w, h, |x, y| f64::from(x + w * y) / f64::from(w * h));
+    let mut image = layer(
+        "img",
+        "image",
+        json!({ "asset": "src", "fit": "stretch", "w": w, "h": h }),
+        f64::from(w) / 2.0,
+        f64::from(h) / 2.0,
+        4.0,
+    );
+    image["compat"] = json!(2);
+    set(&mut image, "opacity", json!(63));
+    let mut doc = project(w, h, 4.0, solid_fill("#204060"), vec![image]);
+    asset(&mut doc, "src", "image", "png", w, h, 0.0);
+    let doc = load(&doc);
+    let mut resolver = MapResolver::default();
+    resolver.paths.insert("src".into(), path);
+    let mut renderer = Renderer::headless().unwrap();
+    let mut request = RenderRequest::sized(Size::new(w, h), Precision::Float16);
+    let before = renderer.target_pool_created();
+    let pixels = render(&mut renderer, &doc, &resolver, &request);
+    assert_eq!(renderer.target_pool_created(), before);
+    assert!(pixels[0] < pixels[((h - 1) * w * 4) as usize]);
+
+    // A depth surface forces the ordinary bottom-up composition and flip.
+    request.depth_id = true;
+    let reference = render(&mut renderer, &doc, &resolver, &request);
+    assert!(renderer.target_pool_created() > before);
+    assert!(
+        pixels
+            .into_iter()
+            .map(f32::to_bits)
+            .eq(reference.into_iter().map(f32::to_bits))
+    );
+}
+
 /// The reference frame under the final path's declared kernels: the
 /// analytic source (extended past its edges as the clamped texel fetch
 /// extends it) supersampled 16× per axis in output pixels and filtered by
