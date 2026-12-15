@@ -45,7 +45,7 @@ pub trait SceneSource: Send + Sync {
 /// Non-surface timeline layers still need a compositor answer. World owns the
 /// visible environment; a surface may instead own the studio backdrop. At most
 /// one output owns the void. Fog affects transport without drawing a proxy.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AuxiliaryLayer {
     pub id: String,
     pub include_void: bool,
@@ -216,7 +216,7 @@ impl PartialEq for TextureMaps {
 impl Eq for TextureMaps {}
 
 /// Evaluated view values the original Rust prototype did not carry.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct View {
     /// Forward, right, up in world space, preserving authored camera roll.
     pub basis: Option<[Vec3; 3]>,

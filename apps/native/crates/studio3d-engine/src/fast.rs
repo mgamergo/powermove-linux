@@ -376,7 +376,7 @@ impl Raster {
                 .map_or(&[255; 4][..], |m| m.layers[layer as usize].as_slice());
             self.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
-                    texture: &texture,
+                    texture,
                     mip_level: 0,
                     origin: wgpu::Origin3d {
                         x: 0,

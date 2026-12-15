@@ -264,6 +264,43 @@ type SharedGuideDenoise<'a> =
 /// A denoiser called once per noisy layer: color, albedo, normal.
 type PerLayerDenoise<'a> = &'a dyn Fn(&mut [f32], &[f32], &[f32]) -> Result<(), String>;
 
+fn can_focus(prepared: &Prepared) -> bool {
+    // Glass and polished metals can concentrate light into caustics.
+    prepared
+        .materials
+        .iter()
+        .any(|m| m.spec[3] * (1. - m.base[3]) > 0.5 || (m.base[3] > 0.5 && m.spec[0] < 0.25))
+}
+
+/// Coalesce changed 64 KiB blocks. A moving light or camera need not upload
+/// the megabytes of unmodified environment pixels between two small tables.
+fn changed_rows(
+    old: &[[f32; 4]],
+    rows: &[[f32; 4]],
+    adaptive_row: usize,
+    mut emit: impl FnMut(usize, &[[f32; 4]]),
+) {
+    const BLOCK: usize = 4096;
+    if old.len() != rows.len() {
+        emit(0, rows);
+        return;
+    }
+    let mut start = None;
+    for (i, (a, b)) in old.chunks(BLOCK).zip(rows.chunks(BLOCK)).enumerate() {
+        let at = i * BLOCK;
+        if i == adaptive_row / BLOCK
+            || bytemuck::cast_slice::<_, u8>(a) != bytemuck::cast_slice::<_, u8>(b)
+        {
+            start.get_or_insert(at);
+        } else if let Some(first) = start.take() {
+            emit(first, &rows[first..at]);
+        }
+    }
+    if let Some(first) = start {
+        emit(first, &rows[first..]);
+    }
+}
+
 impl Renderer {
     #[cfg(not(all(feature = "metalfx", target_os = "macos")))]
     pub fn allocated_gpu_bytes(&self) -> Option<u64> {
@@ -694,6 +731,34 @@ impl Renderer {
 
     /// Upload a scene (geometry, materials, lights, camera). Resets accumulation.
     pub fn set_scene(&mut self, scene: &Scene, prepared: &Prepared) {
+        self.sync_scene(scene, prepared, None);
+    }
+
+    /// Supply previous rows only when the same geometry is still resident and
+    /// all scene buffers retain their sizes. Otherwise upload a complete scene.
+    pub fn sync_scene(
+        &mut self,
+        scene: &Scene,
+        prepared: &Prepared,
+        previous: Option<&[[f32; 4]]>,
+    ) {
+        if let Some(i) = &prepared.instancing {
+            self.sync_instances(
+                scene,
+                prepared,
+                &i.geometries,
+                &i.placements,
+                i.top_nodes,
+                previous,
+            );
+        } else {
+            self.init_scene(scene, prepared);
+            self.instance_count = 1;
+            self.build_rt(prepared.positions.len() as u32);
+        }
+    }
+
+    fn init_scene(&mut self, scene: &Scene, prepared: &Prepared) {
         self.photons_emitted = 0.;
         let extra = if self.rt.is_some() {
             wgpu::BufferUsages::BLAS_INPUT
@@ -714,10 +779,6 @@ impl Renderer {
                 })
         };
         self.history_valid = false;
-        self.instance_count = prepared
-            .instancing
-            .as_ref()
-            .map_or(1, |i| i.placements.len() as u32);
         self.scene_buffers = vec![
             init("tris", bytemuck::cast_slice(&prepared.tris)),
             init("nodes", bytemuck::cast_slice(&prepared.nodes)),
@@ -727,16 +788,7 @@ impl Renderer {
         ];
         self.light_count = prepared.lights.len() as u32;
         self.trace_group = None;
-        if let Some(i) = &prepared.instancing {
-            self.build_instanced_rt(&i.geometries, &i.placements, true);
-        } else {
-            self.build_rt(prepared.positions.len() as u32);
-        }
-        // Caustics only where something can focus light: glass or polished metal.
-        self.caustics = prepared
-            .materials
-            .iter()
-            .any(|m| m.spec[3] * (1.0 - m.base[3]) > 0.5 || (m.base[3] > 0.5 && m.spec[0] < 0.25));
+        self.caustics = can_focus(prepared);
         // Node zero already covers every placement, including the identity
         // instance used for a flat mesh. Its bounds are in world space.
         let (lo, hi) = if let Some(root) = prepared.nodes.first()
@@ -777,10 +829,28 @@ impl Renderer {
         top_nodes: usize,
         geometry_changed: bool,
     ) {
-        self.photons_emitted = 0.;
-        if geometry_changed || self.scene_buffers.is_empty() {
-            self.set_scene(scene, prepared);
-        } else {
+        self.sync_instances(
+            scene,
+            prepared,
+            geometries,
+            placements,
+            top_nodes,
+            (!geometry_changed).then_some(&[]),
+        );
+    }
+
+    fn sync_instances(
+        &mut self,
+        scene: &Scene,
+        prepared: &Prepared,
+        geometries: &[RtGeometry],
+        placements: &[RtPlacement],
+        top_nodes: usize,
+        previous: Option<&[[f32; 4]]>,
+    ) {
+        let previous = previous.filter(|_| !self.scene_buffers.is_empty());
+        if let Some(old) = previous {
+            self.photons_emitted = 0.;
             self.queue.write_buffer(
                 &self.scene_buffers[1],
                 0,
@@ -791,20 +861,24 @@ impl Renderer {
                 0,
                 bytemuck::cast_slice(&prepared.materials),
             );
-            self.queue.write_buffer(
-                &self.scene_buffers[3],
-                0,
-                bytemuck::cast_slice(&prepared.sdata),
-            );
+            // Quality overrides can have modified the old adaptive row in place.
+            // Restore it even if a changed layout puts it inside a different table.
+            let adaptive_row = self.adaptive_row();
+            changed_rows(old, &prepared.sdata, adaptive_row, |start, rows| {
+                self.queue.write_buffer(
+                    &self.scene_buffers[3],
+                    (start * std::mem::size_of::<[f32; 4]>()) as u64,
+                    bytemuck::cast_slice(rows),
+                );
+            });
             self.light_count = prepared.lights.len() as u32;
+            self.caustics = can_focus(prepared);
             self.set_camera(scene);
+        } else {
+            self.init_scene(scene, prepared);
         }
         self.instance_count = placements.len() as u32;
-        self.caustics = prepared
-            .materials
-            .iter()
-            .any(|m| m.spec[3] * (1. - m.base[3]) > 0.5 || (m.base[3] > 0.5 && m.spec[0] < 0.25));
-        self.build_instanced_rt(geometries, placements, geometry_changed);
+        self.build_instanced_rt(geometries, placements, previous.is_none());
     }
 
     fn build_instanced_rt(
@@ -1135,6 +1209,10 @@ impl Renderer {
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
     }
 
+    fn adaptive_row(&self) -> usize {
+        4 * self.light_count as usize + 9 * self.instance_count as usize + 5
+    }
+
     /// Override the packed world's adaptive policy for a quality request. This
     /// also covers the Electron binary upload path, which bypasses Scene.world.
     pub fn set_adaptive_sampling(&mut self, settings: crate::environment::AdaptiveSampling) {
@@ -1147,7 +1225,7 @@ impl Renderer {
         explicit_floor: bool,
     ) {
         self.adaptive_enabled = settings.enabled;
-        let row = 4 * self.light_count as u64 + 9 * self.instance_count as u64 + 5;
+        let row = self.adaptive_row() as u64;
         if self.scene_buffers[3].size() >= (row + 1) * 16 {
             let values = [
                 if settings.enabled {
@@ -2448,4 +2526,35 @@ pub fn write_png(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) -> std::io
         .write_image_data(rgba)
         .map_err(std::io::Error::other)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod uploads {
+    use super::changed_rows;
+
+    #[test]
+    fn patches_cover_adjacent_blocks_and_a_partial_tail_exactly() {
+        let mut old = vec![[0.; 4]; 16_400];
+        let mut rows = old.clone();
+        rows[2][0] = -0.;
+        rows[6200][1] = 1.;
+        rows[16_399][0] = 2.;
+        let mut patches = Vec::new();
+        changed_rows(&old, &rows, usize::MAX, |start, slice| {
+            patches.push((start, slice.len()))
+        });
+        assert_eq!(patches, [(0, 8192), (16384, 16)]);
+        for (start, n) in patches {
+            old[start..start + n].copy_from_slice(&rows[start..start + n]);
+        }
+        changed_rows(&old, &rows, usize::MAX, |_, _| panic!("identical buffers"));
+        patches = Vec::new();
+        changed_rows(&old, &rows, 6200, |start, slice| {
+            patches.push((start, slice.len()))
+        });
+        assert_eq!(patches, [(4096, 4096)]);
+        changed_rows(&[], &rows, 0, |start, slice| {
+            assert_eq!((start, slice.len()), (0, rows.len()))
+        });
+    }
 }
