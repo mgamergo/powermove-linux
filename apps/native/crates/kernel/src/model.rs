@@ -939,7 +939,7 @@ pub(crate) fn naming_ops(root: &Node, ops: Option<&[pm_model::Op]>) -> Vec<pm_mo
             Some("layers") => (String::new(), &path[1..]),
             Some("comps") if path.len() < 3 => {
                 every = true;
-                continue;
+                break;
             }
             _ => continue,
         };
@@ -947,7 +947,10 @@ pub(crate) fn naming_ops(root: &Node, ops: Option<&[pm_model::Op]>) -> Vec<pm_mo
             Some(PathPart::Index(i)) => {
                 touched.entry(comp).or_default().insert(*i as usize);
             }
-            _ => every = true,
+            _ => {
+                every = true;
+                break;
+            }
         }
     }
     if !every && touched.is_empty() {
@@ -1019,7 +1022,6 @@ pub(crate) fn naming_ops(root: &Node, ops: Option<&[pm_model::Op]>) -> Vec<pm_mo
             _ => {}
         }
     }
-    let mut out = Vec::new();
     let mut lists: Vec<(String, Vec<PathPart>, &Node)> = Vec::new();
     if let Some(layers) = root.get("layers") {
         lists.push((
@@ -1040,31 +1042,50 @@ pub(crate) fn naming_ops(root: &Node, ops: Option<&[pm_model::Op]>) -> Vec<pm_mo
             }
         }
     }
-    for (comp, at, layers) in lists {
-        let NodeKind::Array(items) = layers.kind() else {
+    let mut layers = Vec::new();
+    for (comp, at, list) in &lists {
+        let Some(items) = list.as_array() else {
             continue;
         };
-        let mut path = at;
-        let mut name = String::new();
-        let mut visit = |i: usize, layer: &Node| {
-            let id = layer.get("id").and_then(Node::as_str).unwrap_or_default();
-            path.push(i.into());
-            walk(layer, &mut path, &mut name, &comp, id, &mut out);
-            path.pop();
-        };
         if every {
-            for (i, layer) in items.iter().enumerate() {
-                visit(i, layer);
-            }
-        } else if let Some(indices) = touched.get(&comp) {
-            for &i in indices {
-                if let Some(layer) = items.get(i) {
-                    visit(i, layer);
-                }
-            }
+            layers.extend(
+                items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, layer)| (comp, at, i, layer)),
+            );
+        } else if let Some(indices) = touched.get(comp) {
+            layers.extend(
+                indices
+                    .iter()
+                    .filter_map(|&i| Some((comp, at, i, items.get(i)?))),
+            );
         }
     }
-    out
+    // Each track owns its set of names. Keep the original composition and
+    // layer order when merging independent ranges of the stack.
+    let scan = |range: std::ops::Range<usize>| {
+        let mut out = Vec::new();
+        let mut name = String::new();
+        let mut path = Vec::new();
+        for &(comp, at, i, layer) in &layers[range] {
+            let id = layer.get("id").and_then(Node::as_str).unwrap_or_default();
+            path.clone_from(at);
+            path.push(i.into());
+            walk(layer, &mut path, &mut name, comp, id, &mut out);
+        }
+        out
+    };
+    const BLOCK: usize = 32;
+    if layers.len() < 4 * BLOCK {
+        return scan(0..layers.len());
+    }
+    pm_model::parallel::map(layers.len().div_ceil(BLOCK), |i| {
+        scan(i * BLOCK..((i + 1) * BLOCK).min(layers.len()))
+    })
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// The canonical hash of the document a reopen of `document` as written
@@ -1461,6 +1482,39 @@ pub fn file_hash(document: &Document) -> String {
         .unwrap_or(document)
         .canonical_hash()
         .unwrap_or_default()
+}
+
+#[test]
+fn naming_a_full_stack_matches_per_layer_repairs_in_order() {
+    use pm_model::{Op, Value};
+    let rows = |count: usize| {
+        Value::Array(
+            (0..count)
+                .map(|i| {
+                    pm_model::json!({"id": (format!("L{i}")), "effects": [
+                        {"id": "fx", "x":{"kf":[{"i":"~C~L~path~1"},{"i":"~C~L~path~1"},{}]}}
+                    ]})
+                })
+                .collect(),
+        )
+    };
+    let root = Node::from_value(
+        pm_model::json!({"layers": (rows(129)),"comps":{"C":{"layers": (rows(41))}}}),
+        1,
+    );
+    let mut expected = Vec::new();
+    for (base, count) in [
+        (vec!["layers".into()], 129),
+        (vec!["comps".into(), "C".into(), "layers".into()], 41),
+    ] {
+        for index in 0..count {
+            let mut path = base.clone();
+            path.push(PathPart::Index(index as f64));
+            expected.extend(naming_ops(&root, Some(&[Op::Leaf(Patch::delete(path))])));
+        }
+    }
+    assert_eq!(expected.len(), 340);
+    assert_eq!(naming_ops(&root, None), expected);
 }
 
 #[test]
