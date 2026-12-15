@@ -231,14 +231,14 @@ impl OpPipelines {
     pub(crate) fn prewarm_format(
         &self,
         format: wgpu::TextureFormat,
-    ) -> impl FnOnce() + Send + use<> {
+    ) -> impl FnOnce(&std::sync::atomic::AtomicBool) + Send + use<> {
         let pipelines: Vec<_> = self
             .pipelines
             .iter()
             .filter(|(_, f, _)| *f == format)
             .map(|(_, _, pipeline)| pipeline.clone())
             .collect();
-        move || crate::pipelines::warm_parallel(&pipelines)
+        move |stop| crate::pipelines::warm_parallel(&pipelines, stop)
     }
 
     pub fn get(&self, op: Op, format: wgpu::TextureFormat) -> &wgpu::RenderPipeline {

@@ -4,6 +4,7 @@
 //! evaluator's caches across frames.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 mod chrome;
@@ -312,8 +313,12 @@ fn build_options(
         read_ahead: request.read_ahead && !request.export,
         keep_empty_groups: request.depth_id,
         compat_probe_only: false,
-        focus_group: (!request.export).then(|| request.focus_group.clone()).flatten(),
-        point_edit_layer: (!request.export && request.viewer).then(|| request.point_edit_layer.clone()).flatten(),
+        focus_group: (!request.export)
+            .then(|| request.focus_group.clone())
+            .flatten(),
+        point_edit_layer: (!request.export && request.viewer)
+            .then(|| request.point_edit_layer.clone())
+            .flatten(),
         export: request.export,
     }
 }
@@ -465,6 +470,7 @@ pub struct Renderer {
     /// renderer neither clear nor repeat them.
     svg_warned: std::collections::HashMap<String, Vec<(String, String)>>,
     pipelines: Pipelines,
+    prewarm_workers: crate::prewarm::Workers,
     prewarmed_formats: std::collections::HashSet<(wgpu::TextureFormat, bool, bool)>,
     media: MediaCache,
     pool: TargetPool,
@@ -568,6 +574,7 @@ impl Renderer {
             text: crate::text::TextContext::default(),
             text_gpu,
             pipelines,
+            prewarm_workers: Default::default(),
             prewarmed_formats: Default::default(),
             media,
             pool: TargetPool::new(),
@@ -689,25 +696,29 @@ impl Renderer {
         self.evaluator.channel_memo_stats()
     }
 
-    fn spawn_pipeline_prewarm(&self, format: wgpu::TextureFormat, effects: bool, linear: bool) {
+    fn spawn_pipeline_prewarm(&mut self, format: wgpu::TextureFormat, effects: bool, linear: bool) {
         let warm_pipelines = self.pipelines.prewarm_variants(format);
         let warm_ops = self.pipelines.ops.prewarm_format(format);
         let warm_pixels = self
             .effects
             .prewarm_pixel_passes(&self.device, format, linear);
         let device = self.device.clone();
-        let _ = std::thread::Builder::new()
-            .name("pm-frame-prewarm".into())
-            .spawn(move || {
+        self.prewarm_workers
+            .spawn("pm-frame-prewarm".into(), move |stop| {
                 if cfg!(target_os = "linux") {
-                    warm_ops();
+                    warm_ops(stop);
+                }
+                if stop.load(Ordering::Relaxed) {
+                    return;
                 }
                 pm_gpu::pipeline_cache::save_for_device(&device);
-                warm_pipelines();
-                if effects {
+                warm_pipelines(stop);
+                if effects && !stop.load(Ordering::Relaxed) {
                     warm_pixels();
                 }
-                pm_gpu::pipeline_cache::save_for_device(&device);
+                if !stop.load(Ordering::Relaxed) {
+                    pm_gpu::pipeline_cache::save_for_device(&device);
+                }
             });
     }
 

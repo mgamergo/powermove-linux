@@ -1,5 +1,6 @@
 //! Compiled pipelines and the uniform layouts they read.
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// A pipeline compiled on first use. The factory owns only handles from its
@@ -255,23 +256,26 @@ fn format_index(format: wgpu::TextureFormat) -> usize {
         .expect("a 2D target format")
 }
 
-pub(crate) fn warm_parallel<P: Send + Sync>(pipelines: &[Arc<LazyPipeline<P>>]) {
+pub(crate) fn warm_parallel<P: Send + Sync>(pipelines: &[Arc<LazyPipeline<P>>], stop: &AtomicBool) {
     if !cfg!(target_os = "linux") {
         for pipeline in pipelines {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
             pipeline.get();
         }
         return;
     }
     let workers = pipelines.len().min(4);
-    if workers == 0 {
+    if workers == 0 || stop.load(Ordering::Relaxed) {
         return;
     }
-    let next = std::sync::atomic::AtomicUsize::new(0);
+    let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
-                loop {
-                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                while !stop.load(Ordering::Relaxed) {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
                     let Some(pipeline) = pipelines.get(index) else {
                         break;
                     };
@@ -805,7 +809,7 @@ impl Pipelines {
     pub(crate) fn prewarm_variants(
         &self,
         format: wgpu::TextureFormat,
-    ) -> impl FnOnce() + Send + use<> {
+    ) -> impl FnOnce(&AtomicBool) + Send + use<> {
         let i = format_index(format);
         let pipelines = [
             &self.draw[i],
@@ -826,9 +830,9 @@ impl Pipelines {
             .iter()
             .flat_map(|s| [s.exact.clone(), s.downscale.clone()])
             .collect();
-        move || {
-            warm_parallel(&pipelines);
-            warm_parallel(&source);
+        move |stop| {
+            warm_parallel(&pipelines, stop);
+            warm_parallel(&source, stop);
         }
     }
 

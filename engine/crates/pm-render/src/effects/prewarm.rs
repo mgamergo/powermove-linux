@@ -20,8 +20,8 @@
 //! own shader cache keeps compiled functions per app bundle (wgpu exposes no
 //! binary archive on Metal).
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex, mpsc};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Instant;
 
 use pm_glsl::{Failure, Prepared};
@@ -29,55 +29,7 @@ use pm_protocol::common::DefinitionId;
 use pm_protocol::definitions::DefinitionKind;
 
 use super::program::GpuProgram;
-
-/// A worker queue whose pending jobs can move to the front without running
-/// duplicate jobs. The channel wakes the worker once per submitted job.
-pub(crate) struct JobQueue<T> {
-    ready: mpsc::Sender<()>,
-    jobs: Arc<Mutex<VecDeque<T>>>,
-}
-
-impl<T> JobQueue<T> {
-    pub fn new() -> (Self, mpsc::Receiver<()>, Arc<Mutex<VecDeque<T>>>) {
-        let (ready, wake) = mpsc::channel();
-        let jobs = Arc::new(Mutex::new(VecDeque::new()));
-        (
-            Self {
-                ready,
-                jobs: jobs.clone(),
-            },
-            wake,
-            jobs,
-        )
-    }
-
-    pub fn send(&self, job: T) -> bool {
-        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        if self.ready.send(()).is_err() {
-            return false;
-        }
-        jobs.push_back(job);
-        true
-    }
-
-    pub fn remove(&self, matches: impl Fn(&T) -> bool) -> Option<T> {
-        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        let index = jobs.iter().position(matches)?;
-        jobs.remove(index)
-    }
-
-    pub fn clear(&self) {
-        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    }
-
-    pub fn promote(&self, matches: impl Fn(&T) -> bool) {
-        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(index) = jobs.iter().position(matches) {
-            let job = jobs.remove(index).expect("pending job");
-            jobs.push_front(job);
-        }
-    }
-}
+use crate::prewarm::{Compiler, JobQueue};
 
 pub(crate) type Key = (DefinitionKind, DefinitionId);
 
@@ -103,7 +55,7 @@ pub(crate) struct Built {
 /// The worker and the builds in flight.
 #[derive(Default)]
 pub(crate) struct Prewarm {
-    worker: Option<(JobQueue<Job>, std::sync::Mutex<mpsc::Receiver<Built>>)>,
+    worker: Option<Compiler<Job, Built>>,
     in_flight: HashMap<Key, pm_glsl::Key>,
     /// Builds finished off the frame thread, and their time (µs).
     pub built: u64,
@@ -111,16 +63,6 @@ pub(crate) struct Prewarm {
     /// Frames that waited for a build in flight, and how long (µs).
     pub waited: u64,
     pub waited_us: u64,
-}
-
-impl Drop for Prewarm {
-    fn drop(&mut self) {
-        // The worker can finish its current build, but queued work must not
-        // keep a retiring device alive.
-        if let Some((jobs, _)) = &self.worker {
-            jobs.clear();
-        }
-    }
 }
 
 impl std::fmt::Debug for Prewarm {
@@ -150,35 +92,16 @@ pub(crate) fn build(
 impl Prewarm {
     fn worker(&mut self) -> Option<&JobQueue<Job>> {
         if self.worker.is_none() {
-            let (jobs, rx, pending) = JobQueue::<Job>::new();
-            let (tx, done) = mpsc::channel::<Built>();
-            std::thread::Builder::new()
-                .name("pm-program-prewarm".into())
-                .spawn(move || {
-                    pm_glsl::compiler::background_worker();
-                    // Ends when the renderer drops its sender.
-                    while rx.recv().is_ok() {
-                        let job = pending
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .pop_front();
-                        let Some(job) = job else { continue };
-                        let started = Instant::now();
-                        let result =
-                            build(&job.device, &job.prepared, job.key.1.as_str(), job.format);
-                        let built = Built {
-                            key: job.key,
-                            source: job.source,
-                            result,
-                            us: started.elapsed().as_micros() as u64,
-                        };
-                        if tx.send(built).is_err() {
-                            break;
-                        }
-                    }
-                })
-                .ok()?;
-            self.worker = Some((jobs, std::sync::Mutex::new(done)));
+            self.worker = JobQueue::start("pm-program-prewarm", 1, |job: Job| {
+                let started = Instant::now();
+                let result = build(&job.device, &job.prepared, job.key.1.as_str(), job.format);
+                Built {
+                    key: job.key,
+                    source: job.source,
+                    result,
+                    us: started.elapsed().as_micros() as u64,
+                }
+            });
         }
         self.worker.as_ref().map(|(jobs, _)| jobs)
     }
@@ -377,28 +300,5 @@ fn push_program(out: &mut Vec<Key>, kind: DefinitionKind, id: &str) {
     let key = (kind, DefinitionId::from(id));
     if !id.is_empty() && !out.contains(&key) {
         out.push(key);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::JobQueue;
-
-    #[test]
-    fn a_pending_cut_can_promote_and_reclaim_its_job() {
-        let (queue, ready, pending) = JobQueue::new();
-        for job in 0..4 {
-            assert!(queue.send(job));
-        }
-        queue.promote(|job| *job == 3);
-        queue.promote(|job| *job == 3);
-        assert_eq!(queue.remove(|job| *job == 2), Some(2));
-        for _ in 0..4 {
-            ready.recv().unwrap();
-        }
-        assert_eq!(
-            pending.lock().unwrap().drain(..).collect::<Vec<_>>(),
-            [3, 0, 1]
-        );
     }
 }
