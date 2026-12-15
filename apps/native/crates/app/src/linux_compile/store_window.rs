@@ -342,7 +342,7 @@ impl StoreWindow {
             } else {
                 t.colors.text
             }))
-            .hover(move |style| style.bg(rgb(hover)))
+            .hover_style(move |style| style.bg(rgb(hover)))
             .child(label)
     }
 

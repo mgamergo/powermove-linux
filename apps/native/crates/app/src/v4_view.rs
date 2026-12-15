@@ -749,14 +749,14 @@ fn scroll_edges(scroll: ScrollHandle, ground: u32, t: &pm_design::Tokens) -> Any
             };
             if offset > px(1.) {
                 let band = Bounds::new(view.origin, size(view.size.width, depth));
-                window.paint_quad(gpui::fill(band, fade(true)));
+                window.paint_quad(PaintQuad::new(band).background(fade(true)));
             }
             if offset < max - px(1.) {
                 let band = Bounds::new(
                     point(view.origin.x, view.bottom() - depth),
                     size(view.size.width, depth),
                 );
-                window.paint_quad(gpui::fill(band, fade(false)));
+                window.paint_quad(PaintQuad::new(band).background(fade(false)));
             }
         },
     )

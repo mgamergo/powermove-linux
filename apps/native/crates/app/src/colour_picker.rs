@@ -285,6 +285,26 @@ struct Drag {
     was_active: bool,
 }
 
+fn paint_checkerboard(window: &mut Window, bounds: Bounds<Pixels>, tokens: &pm_design::Tokens) {
+    let cell = tokens.space.xs.max(1.);
+    let width = f32::from(bounds.size.width);
+    let height = f32::from(bounds.size.height);
+    let colors = [rgb(tokens.colors.field), rgb(tokens.colors.muted)];
+    let columns = (width / cell).ceil() as usize;
+    for y in 0..(height / cell).ceil() as usize {
+        let top = y as f32 * cell;
+        let h = px(cell.min(height - top));
+        for x in 0..columns {
+            let left = x as f32 * cell;
+            let rect = Bounds::new(
+                bounds.origin + point(px(left), px(top)),
+                size(px(cell.min(width - left)), h),
+            );
+            window.paint_quad(PaintQuad::new(rect).background(colors[(x + y) % 2]));
+        }
+    }
+}
+
 pub struct Picker {
     /// Full precision picker state. Read this on `Edit::Value` when a caller
     /// stores normalized RGBA rather than the document hex representation.
@@ -1418,69 +1438,34 @@ impl Picker {
                         };
                         match kind {
                             Track::Plane => {
-                                window.paint_quad(fill(
-                                    bounds,
-                                    gradient(
-                                        90.,
-                                        rgb(0xffffff),
-                                        opaque(Color::from_hsv(hue, 1., 1., 1.)),
-                                    ),
-                                ));
-                                window.paint_quad(fill(bounds, gradient(180., rgba(0), rgb(0))));
+                                let tint = opaque(Color::from_hsv(hue, 1., 1., 1.));
+                                let horizontal = gradient(90., rgb(0xffffff), tint);
+                                let vertical = gradient(180., rgba(0), rgb(0));
+                                window.paint_quad(PaintQuad::new(bounds).background(horizontal));
+                                window.paint_quad(PaintQuad::new(bounds).background(vertical));
                             }
                             Track::Hue => {
+                                let stop = |i| opaque(Color::from_hsv(i as f32 * 60., 1., 1., 1.));
+                                let mut from = stop(0);
                                 for i in 0..6 {
                                     let b = Bounds::new(
                                         bounds.origin
                                             + point(px(0.), bounds.size.height * i as f32 / 6.),
                                         size(bounds.size.width, bounds.size.height / 6. + px(0.5)),
                                     );
-                                    window.paint_quad(fill(
-                                        b,
-                                        gradient(
-                                            180.,
-                                            opaque(Color::from_hsv(i as f32 * 60., 1., 1., 1.)),
-                                            opaque(Color::from_hsv(
-                                                (i + 1) as f32 * 60.,
-                                                1.,
-                                                1.,
-                                                1.,
-                                            )),
-                                        ),
-                                    ));
+                                    let to = stop(i + 1);
+                                    let band = gradient(180., from, to);
+                                    window.paint_quad(PaintQuad::new(b).background(band));
+                                    from = to;
                                 }
                             }
                             Track::Alpha => {
-                                let cell = t.space.xs.max(1.);
-                                for y in 0..(f32::from(bounds.size.height) / cell).ceil() as u32 {
-                                    for x in 0..(f32::from(bounds.size.width) / cell).ceil() as u32
-                                    {
-                                        let b = Bounds::new(
-                                            bounds.origin
-                                                + point(px(x as f32 * cell), px(y as f32 * cell)),
-                                            size(
-                                                px(cell.min(
-                                                    f32::from(bounds.size.width) - x as f32 * cell,
-                                                )),
-                                                px(cell.min(
-                                                    f32::from(bounds.size.height) - y as f32 * cell,
-                                                )),
-                                            ),
-                                        );
-                                        window.paint_quad(fill(
-                                            b,
-                                            rgb(if (x + y) % 2 == 0 {
-                                                t.colors.field
-                                            } else {
-                                                t.colors.muted
-                                            }),
-                                        ));
-                                    }
-                                }
+                                paint_checkerboard(window, bounds, &t);
                                 let c = opaque(color);
                                 let mut transparent = c;
                                 transparent.alpha = 0.;
-                                window.paint_quad(fill(bounds, gradient(180., c, transparent)));
+                                let fade = gradient(180., c, transparent);
+                                window.paint_quad(PaintQuad::new(bounds).background(fade));
                             }
                         }
                         let [_, s, v] = color.hsv();
@@ -1507,7 +1492,9 @@ impl Picker {
                             size(px(w), px(h)),
                         );
                         window.paint_quad(
-                            outline(b, rgb(t.graph_handle_selected()), BorderStyle::Solid)
+                            PaintQuad::new(b)
+                                .border_color(rgb(t.graph_handle_selected()))
+                                .border_style(BorderStyle::Solid)
                                 .border_widths(px(t.metrics.border))
                                 .corner_radii(Corners::all(px(if matches!(kind, Track::Plane) {
                                     w / 2.
@@ -1648,28 +1635,8 @@ impl Render for Picker {
                     canvas(
                         |_, _, _| {},
                         move |b, _, w, _| {
-                            let cell = t.space.xs.max(1.);
-                            for y in 0..(f32::from(b.size.height) / cell).ceil() as u32 {
-                                for x in 0..(f32::from(b.size.width) / cell).ceil() as u32 {
-                                    let b2 = Bounds::new(
-                                        b.origin + point(px(x as f32 * cell), px(y as f32 * cell)),
-                                        size(
-                                            px(cell.min(f32::from(b.size.width) - x as f32 * cell)),
-                                            px(cell
-                                                .min(f32::from(b.size.height) - y as f32 * cell)),
-                                        ),
-                                    );
-                                    w.paint_quad(fill(
-                                        b2,
-                                        rgb(if (x + y) % 2 == 0 {
-                                            t.colors.field
-                                        } else {
-                                            t.colors.muted
-                                        }),
-                                    ));
-                                }
-                            }
-                            w.paint_quad(fill(b, ink));
+                            paint_checkerboard(w, b, &t);
+                            w.paint_quad(PaintQuad::new(b).background(ink));
                         },
                     )
                     .size_full(),

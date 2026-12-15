@@ -212,16 +212,14 @@ impl Element for Selectable {
                 let right = next
                     .filter(|p| p.y == start.y)
                     .map_or(bounds.right(), |p| p.x);
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(start.x.min(right), start.y),
-                        size(
-                            (right - start.x).abs().max(px(1.)),
-                            self.block.layout.line_height(),
-                        ),
+                let selection = Bounds::new(
+                    point(start.x.min(right), start.y),
+                    size(
+                        (right - start.x).abs().max(px(1.)),
+                        self.block.layout.line_height(),
                     ),
-                    self.color,
-                ));
+                );
+                window.paint_quad(PaintQuad::new(selection).background(self.color));
             }
         }
         drop(selected);
