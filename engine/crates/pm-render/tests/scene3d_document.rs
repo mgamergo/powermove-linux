@@ -4,8 +4,6 @@
 //! view override (editor looks and camera), and 3D output with linear
 //! blending on.
 
-mod support;
-
 use pm_protocol::color::Precision;
 use pm_protocol::common::Size;
 use pm_protocol::frame::{EditorCamera, Projection, Shading3d, ViewOverride};

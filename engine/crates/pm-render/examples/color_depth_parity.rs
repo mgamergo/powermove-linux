@@ -3,8 +3,6 @@
 //! against independent f64 coverage of its outlines and paint; capture pixels
 //! remain the witness of today's rendering. Evidence stays in the supplied
 //! external directory.
-#[path = "../tests/support/mod.rs"]
-mod support;
 
 use pm_protocol::{color::Precision, common::Size};
 use pm_render::{MapResolver, RenderRequest, Renderer};

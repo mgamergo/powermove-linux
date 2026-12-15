@@ -1,7 +1,6 @@
 //! The Media Offline card (docs/native/design/media-offline.md): frames that
 //! isolate failing layers draw it in the layer's box; any other render keeps
 //! reporting the offline media as a layer failure.
-mod support;
 
 use pm_protocol::color::Precision;
 use pm_protocol::common::Size;

@@ -9,8 +9,6 @@
 //!
 //! Runs without the harness (the CoreText registry needs the main thread).
 
-mod support;
-
 #[cfg(target_os = "macos")]
 fn legacy_text_uses_close_camera_density(fonts: Box<dyn pm_render::text::TextFonts>) {
     use pm_protocol::{

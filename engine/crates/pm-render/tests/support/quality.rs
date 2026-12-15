@@ -1,7 +1,3 @@
-//! Compiled into more than one test binary, each of which uses the part it
-//! needs, so an item unused here is not unused everywhere.
-#![allow(dead_code)]
-
 use pm_reference::compare::{Bounds, Class};
 
 /// Each interior pixel keeps the original legacy bound or proves corrected

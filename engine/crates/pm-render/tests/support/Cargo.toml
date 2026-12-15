@@ -1,0 +1,36 @@
+[package]
+name = "pm-render-test-support"
+description = "Shared fixtures and reference comparisons for renderer tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+path = "mod.rs"
+
+[dependencies]
+pm-protocol = { path = "../../../pm-protocol" }
+pm-model = { path = "../../../pm-model" }
+pm-media = { path = "../../../pm-media" }
+pm-time = { path = "../../../pm-time" }
+pm-eval = { path = "../../../pm-eval" }
+pm-color = { path = "../../../pm-color" }
+pm-vector = { path = "../../../pm-vector", features = ["render"] }
+pm-text = { path = "../../../pm-text", features = ["system", "render"] }
+pm-paths = { path = "../../../pm-paths" }
+pm-reference = { path = "../../../pm-reference" }
+pm-render = { path = "../.." }
+kurbo = "0.13.1"
+read-fonts = "0.45"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = { workspace = true, features = ["std"] }
+png = "0.18"
+resvg = { version = "=0.48.1", default-features = false, features = ["raster-images"] }
+usvg = { version = "=0.48.1", default-features = false, features = ["text", "system-fonts"] }
+tiny-skia = "=0.12.0"
+
+[dev-dependencies]
+tempfile = "3"

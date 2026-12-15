@@ -10,7 +10,6 @@
 //! format. `upload-failed` rows are the deep and arithmetic JPEGs whose
 //! upload fails `INVALID_VALUE` and leaves the storage zeroed; `rejected`
 //! rows fail import (no map).
-mod support;
 
 use pm_render::scene3d::textures::{MapError, Textures};
 use std::path::Path;

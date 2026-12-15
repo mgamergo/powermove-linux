@@ -10,7 +10,6 @@
 //! the bytes it hashes (`e2e/…` rows are `engine/fixtures`, the old e2e fixtures).
 //! `incomplete-texture` rows are the deep and arithmetic JPEGs whose RGBA8
 //! upload fails: today draws an opaque black sampler.
-mod support;
 use pm_protocol::color::Precision;
 use pm_protocol::common::Size;
 use pm_reference::compare::{Bounds, Class, compare};

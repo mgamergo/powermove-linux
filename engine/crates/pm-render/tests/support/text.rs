@@ -1,7 +1,5 @@
 //! Text class scoring (plan section 25): SSIM over ink windows.
 
-#![allow(dead_code)]
-
 /// Select a coverage implementation for whole-corpus comparisons. This is
 /// test configuration; production always uses the renderer's default.
 pub fn configure_coverage(renderer: &mut pm_render::Renderer) {

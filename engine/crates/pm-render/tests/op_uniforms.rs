@@ -1,7 +1,6 @@
 //! Compositing ops (blend modes, masks) take their uniforms from the frame's
 //! uniform pool: a steady frame allocates no GPU buffer per op, however many
 //! ops it runs.
-mod support;
 use pm_protocol::color::Precision;
 use pm_protocol::common::Size;
 use pm_render::{MapResolver, RenderRequest, Renderer};

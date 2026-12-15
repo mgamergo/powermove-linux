@@ -30,12 +30,7 @@
 //! `PM_RENDER_ONLY` limits to project names with a prefix;
 //! `PM_RENDER_DIFFS=<dir>` writes engine and today's PNGs of failures there.
 
-#[path = "support/pending.rs"]
-mod pending;
-#[path = "support/quality.rs"]
-mod quality;
-use quality::reference_problems;
-mod support;
+use support::{pending, quality::reference_problems};
 
 use pm_protocol::color::Precision;
 use pm_protocol::common::Size;
@@ -94,25 +89,6 @@ const STILL_CLASSES: &[(&str, bool)] = &[
 /// to the class. The engine's own filter is proven against 4:4:4 truth by
 /// tests/chroma_truth.rs.
 const MINIFIED_VIDEO: &[&str] = &["space25d/precomps"];
-
-/// A scratch directory removed when dropped.
-struct TempDir(std::path::PathBuf);
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn tempdir_guard(name: &str) -> TempDir {
-    let dir = std::env::temp_dir().join(format!(
-        "pm-render-corpus-{}-{}",
-        std::process::id(),
-        name.replace('/', "_")
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    TempDir(dir)
-}
 
 /// Optional anonymous per-frame evidence for paired branch attribution.
 fn record_frame_result(file: &mut Option<std::fs::File>, id: &str, failed: bool, pixels: &[u8]) {
@@ -1204,7 +1180,7 @@ fn corpus_render_parity() {
             ));
             continue;
         }
-        let renditions = tempdir_guard(&p.name);
+        let renditions = tempfile::tempdir().unwrap();
         let mut resolver = pm_render::MapResolver {
             paths: p.resolver.paths.clone(),
             ..Default::default()
@@ -1217,7 +1193,7 @@ fn corpus_render_parity() {
                     let Ok(read) = renderer.video_color(path) else {
                         continue;
                     };
-                    let rendition = support::todays_chroma_rendition(path, &renditions.0);
+                    let rendition = support::todays_chroma_rendition(path, renditions.path());
                     let mut c = renderer.video_color(&rendition).unwrap();
                     (c.primaries, c.matrix, c.range) = (read.primaries, read.matrix, read.range);
                     renderer.interpret(&rendition, Some(c));
@@ -1897,7 +1873,7 @@ mod pending_tests {
 
 #[test]
 fn text_context_pending_requires_independent_local_proof() {
-    use quality::text_context_is_owned_gap as eligible;
+    use support::quality::text_context_is_owned_gap as eligible;
     assert!(eligible(false, true, 100, 100));
     assert!(eligible(false, false, 100, 0));
     assert!(!eligible(false, false, 100, 1));

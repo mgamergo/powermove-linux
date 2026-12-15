@@ -21,8 +21,6 @@
 //! the platform media-corpus cache); without it those tests
 //! report and pass vacuously.
 
-mod support;
-
 use pm_color::transfer::unit_to_code;
 use pm_export::convert::{ConvertParams, EncoderInput, WorkingFrame, convert, ycbcr_to_rgb};
 use pm_export::settings::{AlphaOutput, ColorTags, InputFormat, WorkingEncoding};

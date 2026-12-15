@@ -10,8 +10,6 @@
 //! 18 % grey, right half 0.8 of SDR white in the base and 3.0 in the HDR
 //! picture).
 
-mod support;
-
 use std::path::{Path, PathBuf};
 
 use pm_color::tonemap::{HdrSignal, to_sdr, to_working_light};

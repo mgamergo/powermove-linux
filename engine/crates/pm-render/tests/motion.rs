@@ -16,8 +16,6 @@
 //! `PM_RENDER_ONLY` limits to projects with a name prefix;
 //! `PM_RENDER_DIFFS=<dir>` writes engine and reference PNGs of failures.
 
-mod support;
-
 use pm_protocol::color::Precision;
 use pm_protocol::common::Size;
 use pm_protocol::frame::MotionBlurKind;

@@ -14,8 +14,6 @@
 //!
 //! Runs without the harness (the CoreText registry needs the main thread).
 
-mod support;
-
 #[cfg(target_os = "macos")]
 fn main() {
     use pm_protocol::color::Precision;

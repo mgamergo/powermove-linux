@@ -12,8 +12,6 @@
 //! `corpus.rs` hold to WebGL. A control frame (a 50% composite) proves the
 //! renderer is blending in linear light at the same time.
 
-mod support;
-
 use pm_protocol::color::Precision;
 use pm_protocol::common::Size;
 use pm_protocol::definitions::DefinitionSnapshot;

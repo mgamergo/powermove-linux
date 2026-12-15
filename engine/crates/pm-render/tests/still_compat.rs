@@ -1,4 +1,3 @@
-mod support;
 use pm_protocol::color::Precision;
 use pm_protocol::common::Size;
 use pm_render::{RenderRequest, Renderer};
@@ -103,16 +102,8 @@ fn compatibility_still_corpus() {
 fn deep_png_keeps_its_depth_at_every_level() {
     use serde_json::json;
     use support::doc::*;
-    let dir = std::env::temp_dir().join(format!("pm-still-depth-{}", std::process::id()));
-    std::fs::create_dir(&dir).unwrap();
-    struct Scratch(std::path::PathBuf);
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let _cleanup = Scratch(dir.clone());
-    let path = dir.join("deep.png");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("deep.png");
     let mut encoder = png::Encoder::new(std::fs::File::create(&path).unwrap(), 8, 8);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Sixteen);

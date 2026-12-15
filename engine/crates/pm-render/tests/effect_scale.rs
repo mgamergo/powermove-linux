@@ -32,8 +32,6 @@
 //! the composition (0.25) is printed, not judged: a one-pixel kernel cannot
 //! be drawn at a quarter pixel.
 
-mod support;
-
 use std::collections::HashMap;
 use std::path::PathBuf;
 

@@ -11,8 +11,6 @@
 //! nothing and never end a depth set, and the engine sorts them at depth 0
 //! where today sorts them by their world position (docs/engine/scene3d.md).
 
-mod support;
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use pm_protocol::color::Precision;

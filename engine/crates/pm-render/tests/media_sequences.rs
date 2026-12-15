@@ -1,7 +1,5 @@
 //! Persisted WebM sequence compatibility, timing and named media errors.
 
-mod support;
-
 use pm_protocol::color::Precision;
 use pm_protocol::common::Size;
 use pm_render::{Feature, MapResolver, RenderRequest, Renderer};

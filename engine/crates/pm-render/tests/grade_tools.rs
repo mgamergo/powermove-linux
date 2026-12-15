@@ -4,7 +4,6 @@
 //! saturation), white balance and exposure as gains on linear light, and
 //! monotone cubic curves (Fritsch-Carlson). A 32-bit project, a field that
 //! includes light above white and colours outside Rec.709.
-mod support;
 
 use pm_protocol::{
     color::Precision,

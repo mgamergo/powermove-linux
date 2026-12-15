@@ -1,8 +1,6 @@
 //! G-T1: captured text rasters against independent f64 outline coverage.
 //! The captures witness today's output; exact layout is guarded separately.
 
-mod support;
-
 /// Reference for the SDR sRGB8 presentation of an extended premultiplied
 /// Standard-domain float pixel. CSS Color 4 maps the straight color before
 /// alpha is applied; RGBA8 quantization then occurs on the premultiplied

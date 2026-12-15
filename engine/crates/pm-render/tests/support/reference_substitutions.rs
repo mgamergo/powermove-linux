@@ -172,37 +172,9 @@ pub fn opaque_reference(
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    /// Own every fixture path from creation onward, including on panics.
-    /// No additional dev dependency or corpus files are needed.
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new() -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let path = std::env::temp_dir().join(format!(
-                "pm-reference-substitution-{}-{stamp}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed),
-            ));
-            std::fs::create_dir(&path).unwrap();
-            Self(path)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 
     struct Fixture {
-        _root: TempDir,
+        root: tempfile::TempDir,
         capture: PathBuf,
         metadata: serde_json::Value,
     }
@@ -213,8 +185,8 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            let root = TempDir::new();
-            let capture = root.0.join("capture");
+            let root = tempfile::tempdir().unwrap();
+            let capture = root.path().join("capture");
             std::fs::create_dir_all(capture.join("frames")).unwrap();
             let original = capture.join("frames/original.png");
             let corrected = capture.join("frames/corrected.png");
@@ -230,7 +202,7 @@ mod tests {
                 "evidence": [evidence],
             });
             Self {
-                _root: root,
+                root,
                 capture,
                 metadata,
             }
@@ -349,7 +321,7 @@ mod tests {
     fn substitution_rejects_relative_absolute_and_symlink_path_escapes() {
         let mut fixture = Fixture::new();
         let bytes = std::fs::read(fixture.capture.join("frames/corrected.png")).unwrap();
-        let outside = fixture._root.0.join("outside.png");
+        let outside = fixture.root.path().join("outside.png");
         std::fs::write(&outside, &bytes).unwrap();
         fixture.metadata["corrected"] = record("../outside.png", &bytes);
         fixture.rejects();
@@ -367,7 +339,7 @@ mod tests {
     #[test]
     fn substitution_rejects_missing_relative_outside_and_repository_evidence() {
         let mut fixture = Fixture::new();
-        let outside = fixture._root.0.join("comparison.json");
+        let outside = fixture.root.path().join("comparison.json");
         std::fs::write(&outside, b"{}").unwrap();
         for evidence in [
             json!(fixture.capture.join("missing.json")),

@@ -14,8 +14,6 @@
 //! Snapshots and exports never set an origin (`None`), so they render as
 //! before.
 
-mod support;
-
 use pm_protocol::color::Precision;
 use pm_protocol::common::Size;
 use pm_render::{MapResolver, RenderRequest, Renderer, builtin_definitions};

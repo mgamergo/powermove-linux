@@ -6,8 +6,6 @@
 //! follows the file version; meshes and maps no recent 3D frame drew are
 //! released.
 
-mod support;
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 

@@ -9,8 +9,6 @@
 //! project color settings. Parity against the legacy renderer itself is in
 //! `tests/corpus.rs` (the `composite/*` corpus cases).
 
-mod support;
-
 use std::sync::Arc;
 
 use pm_color::linear::{

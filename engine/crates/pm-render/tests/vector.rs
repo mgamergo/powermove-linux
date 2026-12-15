@@ -5,8 +5,6 @@
 //! References are computed here, not captured: each pixel's exact coverage
 //! of the transformed geometry, estimated with 16 × 16 samples.
 
-mod support;
-
 use pm_protocol::color::Precision;
 use pm_protocol::common::Size;
 use pm_render::{MapResolver, RenderRequest, Renderer, unsupported_with_media};

@@ -1,6 +1,5 @@
 //! Applies the production 3D comparison bar to an independently captured
 //! Chromium/native pair. The private images are supplied by the caller.
-mod support;
 
 #[test]
 #[ignore = "requires PM_SCENE3D_CAPTURE_PAIR from the paired app capture"]

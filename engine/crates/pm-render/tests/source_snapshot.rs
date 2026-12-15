@@ -1,8 +1,6 @@
 //! Source frames through the same decoder and source pass as layers.
 #![cfg(target_os = "macos")]
 
-mod support;
-
 use pm_protocol::color::Precision;
 use pm_protocol::common::{Size, Ticks};
 use pm_protocol::snapshot::SourceFit;

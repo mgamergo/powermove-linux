@@ -18,8 +18,7 @@
 //! least as close as today on average. The filter itself is proven against
 //! 4:4:4 truth in tests/chroma_truth.rs.
 
-#[path = "support/doc.rs"]
-mod doc;
+use support::doc;
 
 use pm_media::decode::service::{DecodeService, MediaSource, ServiceConfig};
 use pm_media::frame::{DecodedFrame, Layout};

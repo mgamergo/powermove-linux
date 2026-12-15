@@ -4,8 +4,6 @@
 //! surface reports layers and 3D depth (contract 2), and the capability
 //! check lists what the renderer cannot draw (section 21 routing).
 
-mod support;
-
 use pm_protocol::color::Precision;
 use pm_protocol::common::{PixelRect, Size};
 use pm_render::{Feature, MapResolver, RenderRequest, Renderer, SnapshotRows, unsupported};

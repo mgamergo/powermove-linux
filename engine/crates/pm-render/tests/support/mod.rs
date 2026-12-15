@@ -1,13 +1,14 @@
 //! Shared test support: the parity corpus, PNG reading, comparisons.
 
-#![allow(dead_code)]
-
 pub mod colr_reference;
 pub mod doc;
 pub mod mask_reference;
+pub mod pending;
+pub mod quality;
 pub mod reference;
 pub mod reference_substitutions;
 pub mod sampling_reference;
+pub mod steps;
 pub mod still_reference;
 mod svg_f64;
 pub mod text;
@@ -24,7 +25,7 @@ use sha2::{Digest, Sha256};
 /// The repository root (for fixture media).
 pub fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../..")
+        .join("../../../../..")
         .canonicalize()
         .unwrap()
 }

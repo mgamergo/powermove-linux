@@ -18,8 +18,6 @@
 //! pixel within today's error + 1 CV for 99.9% and + 4 CV for any pixel;
 //! the engine's alpha area and centroid equal the reference's within 1e-3.
 
-mod support;
-
 use pm_protocol::color::Precision;
 use pm_reference::compare::{Bounds, Class, Stats, classify, compare, geometry, same_geometry};
 use pm_render::Renderer;

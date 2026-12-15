@@ -22,8 +22,6 @@
 //!   every probe document's interior colours against the required Chromium
 //!   `svg-gate-*` capture (as `corpus.rs` finds captures).
 
-mod support;
-
 use pm_protocol::color::Precision;
 use pm_protocol::common::Size;
 use pm_reference::compare::{Bounds, Class, classify, compare, geometry, identical};
@@ -46,26 +44,6 @@ const H: u32 = 144;
 /// The comparison includes an RGBA8 Chromium capture, so its storage
 /// uncertainty is half a code value. The engine frame stays RGBA32F.
 const SVG_BOUNDS: Bounds = Bounds::EIGHT_BIT;
-
-/// A temporary directory, removed when dropped.
-struct Dir(std::path::PathBuf);
-
-impl Dir {
-    fn new(tag: &str) -> Dir {
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let d =
-            std::env::temp_dir().join(format!("pm-render-svg-{tag}-{}-{n}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
-        Dir(d)
-    }
-}
-
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 /// A placement of an SVG image layer: the box, `fit`, scale (percent) and
 /// rotation (degrees) about the frame's center.
@@ -472,8 +450,12 @@ fn cases() -> Vec<Case> {
     ]
 }
 
-fn project_for(case: &Case, place: &Place, dir: &Dir) -> (pm_model::Document, MapResolver) {
-    let path = dir.0.join(format!("{}.svg", case.name));
+fn project_for(
+    case: &Case,
+    place: &Place,
+    dir: &std::path::Path,
+) -> (pm_model::Document, MapResolver) {
+    let path = dir.join(format!("{}.svg", case.name));
     std::fs::write(&path, case.svg).unwrap();
     let mut l = layer(
         "svg",
@@ -758,8 +740,8 @@ fn judge(
     place: Place,
     failures: &mut Vec<String>,
 ) -> Measured {
-    let dir = Dir::new(case.name);
-    let (doc, resolver) = project_for(case, &place, &dir);
+    let dir = tempfile::tempdir().unwrap();
+    let (doc, resolver) = project_for(case, &place, dir.path());
     let preview = engine(renderer, &doc, &resolver, false);
     let export = engine(renderer, &doc, &resolver, true);
     let at = format!(
@@ -950,8 +932,8 @@ fn art_wave_and_clip_crossings_match_the_f64_reference() {
             scale,
             rotation: 7.0,
         };
-        let dir = Dir::new("art-crossing");
-        let (doc, resolver) = project_for(&case, &place, &dir);
+        let dir = tempfile::tempdir().unwrap();
+        let (doc, resolver) = project_for(&case, &place, dir.path());
         let actual = engine(&mut renderer, &doc, &resolver, true);
         let expected = reference(&case, &place);
         let offset = ((y * W + x) * 4) as usize;
@@ -970,13 +952,13 @@ fn art_wave_and_clip_crossings_match_the_f64_reference() {
 /// (other batches, other layouts) draws the frame exactly as a cold export.
 #[test]
 fn svg_frames_draw_the_same_whatever_the_cache_holds() {
-    let dir = Dir::new("batch");
+    let dir = tempfile::tempdir().unwrap();
     let mut layers = Vec::new();
     let mut resolver = MapResolver::default();
     let mut doc: Value = project(W, H, 2.0, no_fill(), vec![]);
     doc["colorDepth"] = json!(32);
     for (i, case) in cases().iter().enumerate() {
-        let path = dir.0.join(format!("{}.svg", case.name));
+        let path = dir.path().join(format!("{}.svg", case.name));
         std::fs::write(&path, case.svg).unwrap();
         let id = format!("a{i}");
         asset(
@@ -1028,9 +1010,9 @@ fn svg_frames_draw_the_same_whatever_the_cache_holds() {
 /// The V-A2 triage's decisions, per document class.
 #[test]
 fn svg_semantics_follow_the_triage() {
-    let dir = Dir::new("semantics");
+    let dir = tempfile::tempdir().unwrap();
     let doc = |name: &str, svg: &str| {
-        let p = dir.0.join(name);
+        let p = dir.path().join(name);
         std::fs::write(&p, svg).unwrap();
         document(&p).unwrap().0
     };
@@ -1089,7 +1071,7 @@ fn svg_semantics_follow_the_triage() {
     let height = rows.last().unwrap() - rows.first().unwrap() + 1;
     assert!((10..=12).contains(&height), "the H is {height} px tall");
     // Unreadable but not broken (no root): a named failure, not a draw.
-    let bad = dir.0.join("bad.svg");
+    let bad = dir.path().join("bad.svg");
     std::fs::write(&bad, b"<svg xmlns=\"http://www.w3.org/2000/svg\"><rect").unwrap();
     assert!(document(&bad).is_err());
 }
@@ -1112,12 +1094,12 @@ fn svg_probe_documents_against_chromium() {
         "gate-size-w-only-no-vb",
         "gate-shape-rect-radii",
     ];
-    let dir = Dir::new("probes");
+    let dir = tempfile::tempdir().unwrap();
     let mut failures = Vec::new();
     let mut compared = 0;
     for d in fixture["docs"].as_array().unwrap() {
         let name = d["name"].as_str().unwrap();
-        let path = dir.0.join(format!("{name}.svg"));
+        let path = dir.path().join(format!("{name}.svg"));
         std::fs::write(&path, d["svg"].as_str().unwrap()).unwrap();
         let Ok((doc, _)) = document(&path) else {
             failures.push(format!("{name}: does not parse"));

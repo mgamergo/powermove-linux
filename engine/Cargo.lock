@@ -2399,6 +2399,7 @@ dependencies = [
  "pm-protocol",
  "pm-proxy",
  "pm-reference",
+ "pm-render-test-support",
  "pm-studio",
  "pm-text",
  "pm-time",
@@ -2406,7 +2407,6 @@ dependencies = [
  "pm-wasm",
  "png",
  "pollster",
- "read-fonts 0.45.0",
  "regex",
  "resvg",
  "serde",
@@ -2417,6 +2417,33 @@ dependencies = [
  "tiny-skia",
  "usvg",
  "wgpu",
+]
+
+[[package]]
+name = "pm-render-test-support"
+version = "0.1.0"
+dependencies = [
+ "kurbo",
+ "pm-color",
+ "pm-eval",
+ "pm-media",
+ "pm-model",
+ "pm-paths",
+ "pm-protocol",
+ "pm-reference",
+ "pm-render",
+ "pm-text",
+ "pm-time",
+ "pm-vector",
+ "png",
+ "read-fonts 0.45.0",
+ "resvg",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tiny-skia",
+ "usvg",
 ]
 
 [[package]]

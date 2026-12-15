@@ -12,8 +12,6 @@
 //! target to the end of the frame), and the batched frame records fewer
 //! render passes.
 
-mod support;
-
 use pm_perf::{Counter, Scope};
 use pm_protocol::color::Precision;
 use pm_protocol::common::{PixelRect, Size};

@@ -1,5 +1,4 @@
 //! Reference extension on real text, through the native compositor.
-mod support;
 #[cfg(target_os = "macos")]
 fn main() {
     use pm_protocol::{color::Precision, common::Size};

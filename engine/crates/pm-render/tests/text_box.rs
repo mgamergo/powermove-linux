@@ -6,8 +6,6 @@
 //!
 //! Runs without the harness (the CoreText registry needs the main thread).
 
-mod support;
-
 /// The layer's box (`bounds`) as the app's kernel answers it, in the
 /// layer's own pixels about its anchor point: `[x0, y0, x1, y1]`.
 #[cfg(target_os = "macos")]

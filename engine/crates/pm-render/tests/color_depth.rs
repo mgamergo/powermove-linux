@@ -1,6 +1,5 @@
 //! Project depth controls float precision. Eight-bit delivery retains extended
 //! color in float until its final CSS gamut mapping and byte quantization.
-mod support;
 
 use pm_gpu::Target;
 use pm_protocol::{color::Precision, common::Size};

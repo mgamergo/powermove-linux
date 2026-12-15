@@ -3,8 +3,6 @@
 //! export. Distinct grey frames prove selection at matching and mixed
 //! source/composition rates, in direct layers and nested compositions.
 
-mod support;
-
 use pm_protocol::color::Precision;
 use pm_protocol::common::Size;
 use pm_protocol::frame::FramePurpose;
@@ -13,54 +11,7 @@ use serde_json::json;
 use support::doc::*;
 use support::ticks;
 
-const FRAMES: usize = 20;
-const SIDE: u32 = 64;
-
-struct Clean(std::path::PathBuf);
-
-impl Drop for Clean {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// Source frame `i` is the grey level `20 + 10 i` (the spec's levels).
-fn level(i: usize) -> f64 {
-    20.0 + 10.0 * i as f64
-}
-
-fn ffmpeg() -> std::path::PathBuf {
-    pm_paths::ffmpeg_binary()
-}
-
-/// A 20-frame 64 × 64 H.264 clip at `fps`, frame `i` at [`level`].
-fn steps_clip(path: &std::path::Path, fps: u32) {
-    use std::io::Write;
-    let frame = (SIDE * SIDE * 3) as usize;
-    let mut raw = Vec::with_capacity(FRAMES * frame);
-    for i in 0..FRAMES {
-        raw.extend(std::iter::repeat_n(level(i) as u8, frame));
-    }
-    let mut command = std::process::Command::new(ffmpeg());
-    command
-        .args(["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24"])
-        .args(["-s", &format!("{SIDE}x{SIDE}"), "-r", &fps.to_string()])
-        .args(["-i", "pipe:0"]);
-    #[cfg(target_os = "macos")]
-    command.args(["-c:v", "h264_videotoolbox", "-allow_sw", "1"]);
-    #[cfg(not(target_os = "macos"))]
-    command.args(["-c:v", "libx264"]);
-    let mut child = command
-        .args(["-b:v", "8M", "-pix_fmt", "yuv420p"])
-        .args(["-color_primaries", "bt709", "-color_trc", "bt709"])
-        .args(["-colorspace", "bt709"])
-        .arg(path)
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .expect("ffmpeg (PM_FFMPEG_DIR)");
-    child.stdin.take().unwrap().write_all(&raw).unwrap();
-    assert!(child.wait().unwrap().success());
-}
+use support::steps::{FRAMES, SIDE, h264_codec, level, write};
 
 /// The layer outlasts the source so the final frame must hold.
 fn document(source_fps: u32, comp_fps: u32, nested: bool) -> serde_json::Value {
@@ -156,16 +107,14 @@ fn today(fps: u32, padding: f64) -> Vec<usize> {
 
 #[test]
 fn every_surface_keeps_last_frames_at_matching_and_mixed_rates() {
-    let dir =
-        Clean(std::env::temp_dir().join(format!("pm-render-video-end-{}", std::process::id())));
-    std::fs::create_dir_all(&dir.0).unwrap();
+    let dir = tempfile::tempdir().unwrap();
     // Separate surfaces cannot answer from each other's converted-frame cache.
     let mut preview = Renderer::headless().unwrap();
     let mut export = Renderer::headless().unwrap();
     let expected: Vec<usize> = (0..FRAMES + 2).map(|n| n.min(FRAMES - 1)).collect();
     for source_fps in [10, 24, 25, 30, 60, 120] {
-        let path = dir.0.join(format!("steps-{source_fps}.mp4"));
-        steps_clip(&path, source_fps);
+        let path = dir.path().join(format!("steps-{source_fps}.mp4"));
+        write(&path, source_fps, h264_codec(), &[]);
         let mut rates = vec![source_fps, 10, 120];
         rates.sort_unstable();
         rates.dedup();
@@ -244,11 +193,9 @@ fn every_surface_keeps_last_frames_at_matching_and_mixed_rates() {
 #[test]
 fn minified_video_reuses_only_the_same_source_revision() {
     use pm_perf::Counter;
-    let dir =
-        Clean(std::env::temp_dir().join(format!("pm-render-video-mips-{}", std::process::id())));
-    std::fs::create_dir_all(&dir.0).unwrap();
-    let path = dir.0.join("steps.mp4");
-    steps_clip(&path, 24);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("steps.mp4");
+    write(&path, 24, h264_codec(), &[]);
     let doc = load(&document(24, 24, false));
     let mut assets = MapResolver::default();
     assets.paths.insert("clip".into(), path);

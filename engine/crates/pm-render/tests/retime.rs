@@ -4,8 +4,6 @@
 //! frame selection of retimed video against today's is in `motion.rs`
 //! (`retime/speed`).
 
-mod support;
-
 use pm_protocol::color::Precision;
 use pm_protocol::common::Size;
 use pm_render::{MapResolver, RenderRequest, Renderer};

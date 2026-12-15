@@ -3,8 +3,6 @@
 //! decodes, the render says so, and the frame drawn once the exact video
 //! landed equals an exact render. Exports never draw stand-ins.
 
-mod support;
-
 use pm_media::decode::service::MediaLease;
 use pm_protocol::color::Precision;
 use pm_protocol::common::Size;

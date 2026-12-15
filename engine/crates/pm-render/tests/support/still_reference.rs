@@ -22,8 +22,6 @@
 //! from CMYK and other models, device CMYK, table-based or gray profiles)
 //! are NaN: unreferenced.
 
-#![allow(dead_code)]
-
 use pm_media::frame::{DecodedFrame, Layout, PlaneFormat};
 use pm_media::image::icc::IccClass;
 use pm_media::image::{ImageFormat, StillImage};
