@@ -1600,6 +1600,46 @@ fn delete_groups_overlaps_different_parents_and_precomp_restore_in_one_undo() {
 }
 
 #[test]
+fn delete_records_stack_order_and_restores_noncontiguous_and_adjacent_siblings() {
+    let mut s = delete_groups_store();
+    let before = s.root().unwrap().to_value();
+    run(
+        &mut s,
+        LayerCommand::Delete {
+            layer_ids: ["pre", "sibling", "locked", "nested", "sibling", "child"]
+                .map(str::to_owned)
+                .to_vec(),
+        },
+    );
+    assert_eq!(ids(&s), ["g", "other", "locked"]);
+    assert_eq!(s.history().len(), 1);
+    let step = s.history().peek_undo().unwrap();
+    let removed = step
+        .forward
+        .iter()
+        .map(|op| match op {
+            pm_model::Op::Delete { id, .. } => id.to_string_lossy(),
+            other => panic!("unexpected operation {other:?}"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(removed, ["nested", "child", "sibling", "pre"]);
+    let restored = step
+        .inverse
+        .iter()
+        .map(|op| match op {
+            pm_model::Op::Insert { index, .. } => index,
+            other => panic!("unexpected operation {other:?}"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(restored, [3, 2, 1, 1]);
+    let after = s.root().unwrap().to_value();
+    s.undo().unwrap();
+    assert_eq!(s.root().unwrap().to_value(), before);
+    s.redo().unwrap();
+    assert_eq!(s.root().unwrap().to_value(), after);
+}
+
+#[test]
 fn delete_groups_skips_locked_instead_of_rejecting_the_selection() {
     let mut s = delete_groups_store();
     let before = s.root().unwrap().to_value();

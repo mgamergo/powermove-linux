@@ -1366,9 +1366,7 @@ impl DocumentStore {
         let revision = self.revision() + 1;
         let mut root = start.cloned();
         let mut forward = Vec::new();
-        let mut inverse = Vec::new();
-        let mut scopes = Vec::new();
-        let mut changed = false;
+        let mut captured = Captured::default();
         let mut presets = crate::commands::properties::Presets::default();
         // Flush before any other command can read or override the animation,
         // and once more at the end, matching runCommands/finishPresets.
@@ -1382,7 +1380,7 @@ impl DocumentStore {
                 Some(Command::Property(crate::PropertyCommand::Set(c))) => Some(c),
                 _ => None,
             };
-            let mut ops = if property.is_none() {
+            let ops = if property.is_none() {
                 presets.finish(tree, origin, layer_index)?
             } else {
                 Vec::new()
@@ -1392,15 +1390,8 @@ impl DocumentStore {
             if model::changes_layer_index(&ops, true) {
                 layer_index = None;
             }
-            for op in ops.drain(..) {
-                let (inv, scope) = capture_inverse(root.as_ref(), &op);
-                let (next, did) = apply_one(root, &op, revision)?;
-                root = next;
-                changed |= did;
-                inverse.push(inv);
-                scopes.push(scope);
-                forward.push(op);
-            }
+            root = captured.apply(root, &ops, revision)?;
+            forward.extend(ops);
             let tree = root.as_ref().ok_or(TransactionError::NoDocument)?;
             let ops = match (command, property) {
                 (_, Some(c)) => crate::commands::properties::plan_set(
@@ -1426,25 +1417,17 @@ impl DocumentStore {
             if model::changes_layer_index(&ops, true) {
                 layer_index = None;
             }
-            for op in ops {
-                let (inv, scope) = capture_inverse(root.as_ref(), &op);
-                let (next, did) = apply_one(root, &op, revision)?;
-                root = next;
-                changed |= did;
-                inverse.push(inv);
-                scopes.push(scope);
-                forward.push(op);
-            }
+            root = captured.apply(root, &ops, revision)?;
+            forward.extend(ops);
         }
-        for op in crate::asset_order::reconcile(start, root.as_ref(), &forward) {
-            let (inv, scope) = capture_inverse(root.as_ref(), &op);
-            let (next, did) = apply_one(root, &op, revision)?;
-            root = next;
-            changed |= did;
-            inverse.push(inv);
-            scopes.push(scope);
-            forward.push(op);
-        }
+        let order = crate::asset_order::reconcile(start, root.as_ref(), &forward);
+        root = captured.apply(root, &order, revision)?;
+        forward.extend(order);
+        let Captured {
+            mut inverse,
+            scopes,
+            changed,
+        } = captured;
         inverse.reverse();
         let document = Document::from_root(root, revision);
         validate(&document, &forward)?;
@@ -1643,48 +1626,37 @@ impl DocumentStore {
         let revision = self.revision() + 1;
         let start = root.clone();
         let mut root = root;
-        let mut inverse = Vec::new();
-        let mut scopes = Vec::new();
-        let mut changed = false;
+        let mut captured = Captured::default();
         if capture {
-            for op in &forward {
-                let (inv, scope) = capture_inverse(root.as_ref(), op);
-                let (next, did) = apply_one(root, op, revision)?;
-                root = next;
-                changed |= did;
-                inverse.push(inv);
-                scopes.push(scope);
-            }
+            root = captured.apply(root, &forward, revision)?;
             let order = crate::asset_order::reconcile(start.as_ref(), root.as_ref(), &forward);
-            for op in order {
-                let (inv, scope) = capture_inverse(root.as_ref(), &op);
-                let (next, did) = apply_one(root, &op, revision)?;
-                root = next;
-                changed |= did;
-                inverse.push(inv);
-                scopes.push(scope);
-                forward.push(op);
-            }
-            inverse.reverse();
+            root = captured.apply(root, &order, revision)?;
+            forward.extend(order);
+            captured.inverse.reverse();
             // An entry holds what the edit changed, not the values it replaced:
             // a member written whole for one new layer costs that layer.
             if forward.iter().any(writes_large_value) {
                 forward = diff_node_ops(start.as_ref(), root.as_ref());
-                inverse = diff_node_ops(root.as_ref(), start.as_ref());
-                scopes = forward
+                captured.inverse = diff_node_ops(root.as_ref(), start.as_ref());
+                captured.scopes = forward
                     .iter()
-                    .chain(&inverse)
+                    .chain(&captured.inverse)
                     .map(|op| op.path().to_vec())
                     .collect();
             }
         } else {
             let mut scratch = Document::from_root(root, revision - 1);
-            changed = scratch
+            captured.changed = scratch
                 .apply_ops_at(&forward, revision)
                 .map_err(|e| TransactionError::Patch(e.to_string()))?
                 .changed;
             root = scratch.root().cloned();
         }
+        let Captured {
+            inverse,
+            scopes,
+            changed,
+        } = captured;
         let document = Document::from_root(root, revision);
         validate(&document, &forward)?;
         Ok(Staged {
@@ -2770,6 +2742,79 @@ pub(crate) fn apply_one(
         .apply_ops_at(std::slice::from_ref(op), revision)
         .map_err(|e| TransactionError::Patch(e.to_string()))?;
     Ok((step.root().cloned(), outcome.changed))
+}
+
+#[derive(Default)]
+struct Captured {
+    inverse: Vec<Op>,
+    scopes: Vec<Vec<PathPart>>,
+    changed: bool,
+}
+
+impl Captured {
+    /// A delete command emits its operations in stack order. Save the
+    /// original rows before splicing them out together, but retain the same
+    /// per-operation history and indices that sequential edits would write.
+    fn apply(
+        &mut self,
+        mut root: Option<Node>,
+        ops: &[Op],
+        revision: u64,
+    ) -> Result<Option<Node>, TransactionError> {
+        for run in ops.chunk_by(|a, b| {
+            matches!((a, b),
+                (Op::Delete {path: x, ..}, Op::Delete {path: y, ..}) if x == y
+            )
+        }) {
+            if run.len() > 1
+                && let Some(undo) = deleted_rows(root.as_ref(), run)
+            {
+                let mut step = Document::from_root(root, revision - 1);
+                step.apply_ops_at(run, revision).map_err(|mut error| {
+                    error.index = 0;
+                    TransactionError::Patch(error.to_string())
+                })?;
+                root = step.root().cloned();
+                self.changed = true;
+                self.scopes.extend(run.iter().map(|op| op.path().to_vec()));
+                self.inverse.extend(undo);
+            } else {
+                for op in run {
+                    let (inv, scope) = capture_inverse(root.as_ref(), op);
+                    let (next, did) = apply_one(root, op, revision)?;
+                    root = next;
+                    self.changed |= did;
+                    self.inverse.push(inv);
+                    self.scopes.push(scope);
+                }
+            }
+        }
+        Ok(root)
+    }
+}
+
+fn deleted_rows(root: Option<&Node>, deletes: &[Op]) -> Option<Vec<Op>> {
+    let mut rows = root?
+        .lookup(deletes.first()?.path())?
+        .as_array()?
+        .iter()
+        .enumerate();
+    deletes
+        .iter()
+        .enumerate()
+        .map(|(removed, op)| {
+            let Op::Delete { path, id } = op else {
+                return None;
+            };
+            let (i, row) =
+                rows.find(|(_, item)| item.get("id").and_then(Node::as_js_string) == Some(id))?;
+            Some(Op::Insert {
+                path: path.clone(),
+                index: (i - removed) as u32,
+                value: row.to_value(),
+            })
+        })
+        .collect()
 }
 
 fn value_at(root: Option<&Node>, path: &[PathPart]) -> Patch {

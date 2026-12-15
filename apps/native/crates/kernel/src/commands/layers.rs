@@ -1696,43 +1696,30 @@ fn content_audio(layer: &mut Value) -> Result<(), CommandError> {
 /// Resolve IDs per composition, expand groups once, then skip locked items.
 /// Unlike Electron's group-wide rejection, editable targets still delete.
 fn delete_layers(cx: &mut Cx<'_>, layer_ids: &[String], time: f64) -> Result<(), CommandError> {
+    use crate::model;
     let time = values::finite(time, "time")?;
-    let mut by_comp: Vec<(Option<String>, Vec<String>)> = Vec::new();
+    let mut by_comp: Vec<(Option<String>, HashSet<&str>)> = Vec::new();
+    let locations = (layer_ids.len() > 1 && cx.layer_index.is_none())
+        .then(|| model::find_layers(cx.root(), layer_ids));
     for id in layer_ids {
-        let Ok(loc) = cx.find(id) else { continue };
+        let loc = match &locations {
+            Some(found) => found.get(id.as_str()).cloned(),
+            None => cx.find(id).ok(),
+        };
+        let Some(loc) = loc else { continue };
         match by_comp.iter_mut().find(|(c, _)| *c == loc.comp_id) {
-            Some((_, list)) => list.push(id.clone()),
-            None => by_comp.push((loc.comp_id, vec![id.clone()])),
+            Some((_, list)) => {
+                list.insert(id);
+            }
+            None => by_comp.push((loc.comp_id, HashSet::from([id.as_str()]))),
         }
     }
     if by_comp.is_empty() {
         return Err(CommandError::Invalid("No layers to delete".into()));
     }
     for (comp, ids) in by_comp {
-        let layers = cx.layer_stack(comp.as_deref());
-        let base: HashSet<&str> = ids.iter().map(String::as_str).collect();
-        // Normalize overlapping selections first. A protected selected group
-        // protects its entire subtree, including separately selected children.
-        let roots = layers.iter().filter(|l| {
-            values::text(l, "id").is_some_and(|id| base.contains(id))
-                && !ancestors(&layers, l)
-                    .iter()
-                    .any(|g| values::text(g, "id").is_some_and(|id| base.contains(id)))
-        });
-        let mut gone = HashSet::new();
-        for root in roots {
-            let id = values::text(root, "id").unwrap();
-            let subtree = expand_groups(&layers, &HashSet::from([id]));
-            let protected = subtree.iter().any(|id| {
-                layers
-                    .iter()
-                    .find(|l| values::text(l, "id") == Some(id.as_str()))
-                    .is_some_and(|l| is_locked_in(&layers, l))
-            });
-            if !protected {
-                gone.extend(subtree);
-            }
-        }
+        let stack = cx.comp_node(comp.as_deref())?.clone();
+        let gone = model::deletable_layers(&stack, &ids);
         if gone.is_empty() {
             continue;
         }
@@ -1740,20 +1727,16 @@ fn delete_layers(cx: &mut Cx<'_>, layer_ids: &[String], time: f64) -> Result<(),
         // world pose preserved at `time` (their indexes still hold), then each
         // deleted layer goes by id.
         let path = cx.layers_path(comp.as_deref());
-        for (index, l) in layers.iter().enumerate() {
-            let id = values::text(l, "id");
+        for (index, l) in model::layers_of(&stack).enumerate() {
+            let id = l.get("id").and_then(Node::as_str);
             if !id.is_some_and(|i| gone.contains(i))
-                && values::text(l, "parent").is_some_and(|p| gone.contains(p))
+                && l.get("parent")
+                    .and_then(Node::as_str)
+                    .is_some_and(|p| gone.contains(p))
             {
-                let has_pose = transformable(values::text(l, "type").unwrap_or_default())
-                    && cx
-                        .layer_node(&crate::model::LayerLoc {
-                            comp_id: comp.clone(),
-                            index,
-                        })
-                        .ok()
-                        .and_then(|node| node.get("p"))
-                        .is_some_and(|p| {
+                let has_pose =
+                    transformable(l.get("type").and_then(Node::as_str).unwrap_or_default())
+                        && l.get("p").is_some_and(|p| {
                             ["position.x", "position.y", "scale.x", "scale.y", "rotation"]
                                 .iter()
                                 .all(|k| p.get(k).is_some())
@@ -1768,14 +1751,15 @@ fn delete_layers(cx: &mut Cx<'_>, layer_ids: &[String], time: f64) -> Result<(),
                 cx.set(at, Value::Null)?;
             }
         }
-        for l in &layers {
-            if let Some(id) = values::text(l, "id").filter(|i| gone.contains(*i)) {
-                cx.write(Op::Delete {
-                    path: path.clone(),
-                    id: id.into(),
-                })?;
-            }
-        }
+        let deletes = model::layers_of(&stack)
+            .filter_map(|l| l.get("id").and_then(Node::as_str))
+            .filter(|id| gone.contains(id))
+            .map(|id| Op::Delete {
+                path: path.clone(),
+                id: id.into(),
+            })
+            .collect();
+        cx.write_batch(deletes)?;
     }
     Ok(())
 }

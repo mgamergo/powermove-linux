@@ -437,6 +437,15 @@ pub fn is_locked(root: &Node, loc: &LayerLoc) -> bool {
 
 /// `groupAncestors(layer, layers)`: the chain of containing group layers.
 pub fn group_ancestors<'a>(comp: &'a Node, layer: &'a Node) -> Vec<&'a Node> {
+    group_chain(layer, |id| {
+        layers_of(comp).find(|l| {
+            l.get("id").and_then(Node::as_str) == Some(id)
+                && l.get("type").and_then(Node::as_str) == Some("group")
+        })
+    })
+}
+
+fn group_chain<'a>(layer: &'a Node, find: impl Fn(&str) -> Option<&'a Node>) -> Vec<&'a Node> {
     let mut out = Vec::new();
     let mut seen: Vec<&str> = layer.get("id").and_then(Node::as_str).into_iter().collect();
     let mut next = layer
@@ -448,10 +457,7 @@ pub fn group_ancestors<'a>(comp: &'a Node, layer: &'a Node) -> Vec<&'a Node> {
             break;
         }
         seen.push(id);
-        let Some(group) = layers_of(comp).find(|l| {
-            l.get("id").and_then(Node::as_str) == Some(id)
-                && l.get("type").and_then(Node::as_str) == Some("group")
-        }) else {
+        let Some(group) = find(id) else {
             break;
         };
         out.push(group);
@@ -649,6 +655,77 @@ impl<'a> GroupLocks<'a> {
         }
         false
     }
+}
+
+/// A selected group is indivisible. Resolve each selection root against the
+/// same stack, ignoring selected descendants even when their root is protected.
+pub(crate) fn deletable_layers<'a>(
+    comp: &'a Node,
+    selected: &std::collections::HashSet<&str>,
+) -> std::collections::HashSet<&'a str> {
+    use std::collections::{HashMap, HashSet};
+    let index = GroupLocks::new(layers_of(comp));
+    let mut first = HashMap::new();
+    let mut children: HashMap<&str, Vec<(&str, &Node)>> = HashMap::new();
+    let mut roots = HashSet::new();
+    for layer in layers_of(comp) {
+        let Some(id) = layer.get("id").and_then(Node::as_str) else {
+            continue;
+        };
+        first.entry(id).or_insert(layer);
+        let parent = layer
+            .get("group")
+            .and_then(Node::as_str)
+            .filter(|s| !s.is_empty());
+        if let Some(parent) = parent {
+            children.entry(parent).or_default().push((id, layer));
+        }
+        if !selected.contains(id) {
+            continue;
+        }
+        let nested = parent.is_some()
+            && group_chain(layer, |id| index.groups.get(id).copied())
+                .iter()
+                .filter_map(|g| g.get("id").and_then(Node::as_str))
+                .any(|id| selected.contains(id));
+        if !nested {
+            roots.insert(id);
+        }
+    }
+
+    let mut result = HashSet::new();
+    let mut subtree = Vec::new();
+    let mut pending = Vec::new();
+    let mut seen = HashSet::new();
+    for root in roots {
+        subtree.clear();
+        subtree.push(root);
+        if index.groups.contains_key(root) {
+            seen.clear();
+            pending.push(root);
+        }
+        while let Some(group) = pending.pop() {
+            if seen.insert(group)
+                && let Some(members) = children.get(group)
+            {
+                for &(id, layer) in members {
+                    subtree.push(id);
+                    // Only the first group with this id propagates membership.
+                    if index
+                        .groups
+                        .get(id)
+                        .is_some_and(|g| std::ptr::eq(*g, layer))
+                    {
+                        pending.push(id);
+                    }
+                }
+            }
+        }
+        if !subtree.iter().any(|id| index.locked(first[id], id)) {
+            result.extend(subtree.iter().copied());
+        }
+    }
+    result
 }
 
 /// Walk editable layers in stack order, resolving group locks once. As in

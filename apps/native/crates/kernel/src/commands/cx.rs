@@ -118,17 +118,34 @@ impl<'a> Cx<'a> {
 
     // ── writes ─────────────────────────────────────────────────────────────
 
-    /// Applies one operation to the scratch tree and records it.
-    pub fn write(&mut self, op: Op) -> Result<(), CommandError> {
-        if self.layer_index.is_some() && model::changes_layer_index(std::slice::from_ref(&op), true)
-        {
+    fn apply(&mut self, ops: &[Op]) -> Result<(), CommandError> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        if self.layer_index.is_some() && model::changes_layer_index(ops, true) {
             self.layer_index = None;
         }
-        self.revision += 1;
+        self.revision += ops.len() as u64;
         self.doc
-            .apply_ops_at(std::slice::from_ref(&op), self.revision)
-            .map_err(|e| CommandError::Malformed(e.to_string()))?;
+            .apply_ops_at(ops, self.revision)
+            .map_err(|mut error| {
+                // Commands report each write relative to its own patch.
+                error.index = 0;
+                CommandError::Malformed(error.to_string())
+            })?;
+        Ok(())
+    }
+
+    /// Applies one operation to the scratch tree and records it.
+    pub fn write(&mut self, op: Op) -> Result<(), CommandError> {
+        self.apply(std::slice::from_ref(&op))?;
         self.ops.push(op);
+        Ok(())
+    }
+
+    pub(super) fn write_batch(&mut self, ops: Vec<Op>) -> Result<(), CommandError> {
+        self.apply(&ops)?;
+        self.ops.extend(ops);
         Ok(())
     }
 
