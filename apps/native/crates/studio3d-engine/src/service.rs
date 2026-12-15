@@ -1,54 +1,10 @@
 //! Worker-owned rendering facade. The core lane supplies evaluated scenes by
 //! stable ID; a compositor consumes per-layer textures from the shared trace.
-use crate::extract::{Extracted, Extractor, SceneInput, SceneRequest, SceneSource};
+use crate::extract::{
+    Extracted, Extractor, SceneInput, SceneRequest, SceneSource, UploadedGeometry,
+};
 use crate::gpu::{PresentTarget, Renderer};
 
-#[derive(Clone)]
-struct GeometryIdentity {
-    shape: [usize; 3],
-    // Strong references make pointer identity safe across immutable snapshots:
-    // neither address reuse nor Arc::make_mut can hide a geometry edit.
-    instances: Vec<crate::extract::MeshInstance>,
-}
-impl GeometryIdentity {
-    fn shape(e: &Extracted) -> [usize; 3] {
-        [
-            e.tlas_capacity,
-            e.prepared.sdata.len(),
-            e.prepared.materials.len(),
-        ]
-    }
-    fn matches(&self, input: &SceneInput, e: &Extracted) -> bool {
-        use std::sync::Arc;
-        self.shape == Self::shape(e)
-            && self.instances.len() == input.instances.len()
-            && self.instances.iter().zip(&input.instances).all(|(a, b)| {
-                Arc::ptr_eq(&a.mesh, &b.mesh)
-                    && match (&a.attributes, &b.attributes) {
-                        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                        (None, None) => true,
-                        _ => false,
-                    }
-                    && a.material == b.material
-                    && a.material_palette == b.material_palette
-            })
-    }
-}
-fn geometry_content(e: &Extracted) -> Vec<u8> {
-    let mut key = Vec::new();
-    for size in GeometryIdentity::shape(e) {
-        key.extend_from_slice(&(size as u64).to_le_bytes());
-    }
-    for data in [
-        bytemuck::cast_slice(&e.prepared.positions),
-        bytemuck::cast_slice(&e.prepared.tris),
-        bytemuck::cast_slice(&e.prepared.nodes[e.tlas_capacity..]),
-    ] {
-        key.extend_from_slice(&(data.len() as u64).to_le_bytes());
-        key.extend_from_slice(data);
-    }
-    key
-}
 pub mod calibration;
 #[cfg(feature = "oidn")]
 thread_local! { static DENOISER: std::cell::RefCell<Option<crate::oidn::Denoiser>> = const { std::cell::RefCell::new(None) }; }
@@ -142,8 +98,7 @@ pub struct StudioService {
     fast: Option<Box<dyn FastRenderer>>,
     previous: Option<(SceneRequest, Vec<u8>)>,
     previous_tier: Option<Tier>,
-    geometry_key: Vec<u8>,
-    geometry_identity: Option<GeometryIdentity>,
+    geometry: Option<UploadedGeometry>,
     resource_start: usize,
     geometry_uploads: u64,
     scene_updates: u64,
@@ -340,7 +295,9 @@ impl StudioService {
         let compile_start = std::time::Instant::now();
         let failures = source.layer_failures(&request)?;
         let auxiliary = source.auxiliary_layers(&request)?;
-        let extracted = self.extractor.extract(&input)?;
+        let (mut extracted, geometry_changed) = self
+            .extractor
+            .extract_for_upload(&input, &mut self.geometry)?;
         validate(&input, &extracted)?;
         let compile_ms = compile_start.elapsed().as_secs_f64() * 1000.;
         let upload_start = std::time::Instant::now();
@@ -357,19 +314,6 @@ impl StudioService {
                 .materials
                 .iter()
                 .any(|m| m.policy[3] == 1. && (m.policy[1] as u32 & 16) != 0);
-        // Camera/instance motion retains immutable geometry. On a new identity,
-        // compare all geometry bytes once, preserving reuse even for a caller
-        // that replaces an Arc with byte-identical data. Dynamic resources are
-        // still compared exactly every frame, independently of revision IDs.
-        let identical_geometry = self
-            .geometry_identity
-            .as_ref()
-            .is_some_and(|identity| identity.matches(&input, &extracted));
-        let geometry_key = (!identical_geometry).then(|| geometry_content(&extracted));
-        let geometry_changed = self.geometry_uploads == 0
-            || geometry_key
-                .as_ref()
-                .is_some_and(|key| *key != self.geometry_key);
         let epoch = self.geometry_uploads + u64::from(geometry_changed);
         let textures_changed = self.texture_uploads == 0 || self.uploaded_maps != input.maps;
         let texture_epoch = self.texture_uploads + u64::from(textures_changed);
@@ -443,15 +387,6 @@ impl StudioService {
             );
             self.geometry_uploads += u64::from(geometry_changed);
             self.scene_updates += 1;
-            if let Some(key) = geometry_key {
-                self.geometry_key = key;
-            }
-        }
-        if !identical_geometry {
-            self.geometry_identity = Some(GeometryIdentity {
-                shape: GeometryIdentity::shape(&extracted),
-                instances: input.instances.clone(),
-            });
         }
         let texture_start = std::time::Instant::now();
         if textures_changed {
@@ -537,6 +472,10 @@ impl StudioService {
                 r.set_clip_planes(Some(near), Some(far));
             }
         }
+        self.geometry = Some(UploadedGeometry::take(
+            input.instances,
+            &mut extracted.prepared,
+        ));
         Ok(PreparedScene {
             quality,
             denoise,

@@ -284,6 +284,64 @@ pub struct Extracted {
     pub bounds: (Vec3, Vec3),
 }
 
+/// Retain the actual upload buffers instead of a second serialization of them.
+/// Strong references keep pointer identity valid across immutable snapshots.
+pub(crate) struct UploadedGeometry {
+    instances: Vec<MeshInstance>,
+    material_count: usize,
+    scene_rows: usize,
+    positions: Vec<[f32; 4]>,
+    tris: Vec<GpuTri>,
+    nodes: Vec<WideNode>,
+}
+
+impl UploadedGeometry {
+    pub(crate) fn take(instances: Vec<MeshInstance>, p: &mut Prepared) -> Self {
+        Self {
+            instances,
+            material_count: p.materials.len(),
+            scene_rows: p.sdata.len(),
+            positions: std::mem::take(&mut p.positions),
+            tris: std::mem::take(&mut p.tris),
+            nodes: std::mem::take(&mut p.nodes),
+        }
+    }
+
+    fn matches(&self, input: &SceneInput, material_count: usize) -> bool {
+        self.material_count == material_count
+            && self.instances.len() == input.instances.len()
+            && self.instances.iter().zip(&input.instances).all(|(a, b)| {
+                Arc::ptr_eq(&a.mesh, &b.mesh)
+                    && match (&a.attributes, &b.attributes) {
+                        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                        (None, None) => true,
+                        _ => false,
+                    }
+                    && a.material == b.material
+                    && a.material_palette == b.material_palette
+            })
+    }
+
+    // Replacement Arcs can still have byte-identical contents. Only the
+    // top-level nodes change when instances move.
+    fn same_buffers(&self, frame: &Extracted) -> bool {
+        let p = &frame.prepared;
+        self.instances.len() * 2 + 1 == frame.tlas_capacity
+            && self.material_count == p.materials.len()
+            && self.scene_rows == p.sdata.len()
+            && same_bytes(&self.positions, &p.positions)
+            && same_bytes(&self.tris, &p.tris)
+            && same_bytes(
+                &self.nodes[frame.tlas_capacity..],
+                &p.nodes[frame.tlas_capacity..],
+            )
+    }
+}
+
+pub(crate) fn same_bytes<T: bytemuck::Pod>(a: &[T], b: &[T]) -> bool {
+    bytemuck::cast_slice::<_, u8>(a) == bytemuck::cast_slice::<_, u8>(b)
+}
+
 pub fn validate_mesh(mesh: &Mesh, extra: Option<&VertexAttributes>) -> Result<(), String> {
     if extra.is_some_and(|a| {
         (!a.colors.is_empty() && a.colors.len() != mesh.positions.len())
@@ -401,6 +459,15 @@ fn build(mesh: Arc<Mesh>, attributes: Option<Arc<VertexAttributes>>) -> Result<B
 
 impl Extractor {
     pub fn extract(&mut self, input: &SceneInput) -> Result<Extracted, String> {
+        self.extract_for_upload(input, &mut None)
+            .map(|(frame, _)| frame)
+    }
+
+    pub(crate) fn extract_for_upload(
+        &mut self,
+        input: &SceneInput,
+        previous: &mut Option<UploadedGeometry>,
+    ) -> Result<(Extracted, bool), String> {
         let count = input.instances.len();
         let mut layers = Vec::new();
         let mut ids = HashMap::new();
@@ -411,8 +478,6 @@ impl Extractor {
             .materials
             .clone()
             .unwrap_or_else(|| input.scene.gpu_materials());
-        let mut positions = Vec::new();
-        let mut tris = Vec::new();
         let mut roots = Vec::with_capacity(count);
         let mut uploaded = HashMap::new();
         let mut geometries = Vec::new();
@@ -420,7 +485,14 @@ impl Extractor {
         let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
         // TLAS capacity is independent of the SAH tree's shape.
         let capacity = count * 2 + 1;
-        let mut nodes = vec![WideNode::default(); capacity];
+        let reuse = previous.take_if(|g| g.matches(input, materials.len()));
+        let previous_rows = reuse.as_ref().map(|g| g.scene_rows);
+        let (mut positions, mut tris, mut nodes) = match reuse {
+            Some(g) => (g.positions, g.tris, g.nodes),
+            None => (Vec::new(), Vec::new(), vec![WideNode::default(); capacity]),
+        };
+        let mut next_triangle = 0;
+        let mut next_node = capacity;
         for instance in &input.instances {
             if instance.mesh.indices.is_empty() {
                 continue;
@@ -483,8 +555,10 @@ impl Extractor {
                 continue;
             }
             used.insert(key);
-            let tri_offset = tris.len() as u32;
-            let node_offset = nodes.len() as u32;
+            let tri_offset = next_triangle as u32;
+            let node_offset = next_node as u32;
+            next_triangle += b.tris.len();
+            next_node += b.nodes.len();
             roots.push(node_offset);
             let geometry_index = geometries.len();
             geometries.push(crate::gpu::RtGeometry {
@@ -493,7 +567,6 @@ impl Extractor {
             });
             placement_inputs.push((geometry_index, tri_offset, instance.world));
             uploaded.insert(binding, (node_offset, geometry_index, tri_offset));
-            positions.extend_from_slice(&b.positions);
             let has_colors = !instance.mesh.colors.is_empty()
                 || instance
                     .attributes
@@ -509,6 +582,15 @@ impl Extractor {
                 }
                 Ok(slot as f32)
             };
+            if previous_rows.is_some() {
+                if has_colors {
+                    for tri in &tris[tri_offset as usize..next_triangle] {
+                        bind(tri.uv2m[2] as usize)?;
+                    }
+                }
+                continue;
+            }
+            positions.extend_from_slice(&b.positions);
             if instance.mesh.triangle_materials.is_empty() {
                 let slot = bind(instance.material)?;
                 tris.extend(b.tris.iter().copied().map(|mut tri| {
@@ -544,6 +626,9 @@ impl Extractor {
         let (top, order) = bvh::build(&boxes);
         let wide = bvh::widen(&top);
         nodes[..wide.len()].copy_from_slice(&wide);
+        if previous_rows.is_some() {
+            nodes[wide.len()..capacity].fill(WideNode::default());
+        }
         // Reuse exactly the source's softbox/light encoding.
         let lights = input.scene.gpu_lights();
         let trailer = self.world_cache.pack(&input.scene.world, &lights);
@@ -569,7 +654,7 @@ impl Extractor {
             lo = Vec3::ZERO;
             hi = Vec3::ZERO;
         }
-        Ok(Extracted {
+        let extracted = Extracted {
             tlas_capacity: capacity,
             prepared: Prepared {
                 instancing: Some(pm_studio::geometry::Instancing {
@@ -586,6 +671,84 @@ impl Extractor {
             },
             layers,
             bounds: (lo, hi),
-        })
+        };
+        let changed = match previous_rows {
+            Some(rows) => rows != extracted.prepared.sdata.len(),
+            None => previous
+                .as_ref()
+                .is_none_or(|g| !g.same_buffers(&extracted)),
+        };
+        Ok((extracted, changed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scene::Material;
+
+    #[test]
+    fn retained_buffers_track_motion_colors_replacements_and_new_bindings() {
+        let mut mesh = crate::mesh::sphere(Vec3::ZERO, 1., 8, 16);
+        mesh.colors = vec![Vec3::splat(0.3); mesh.positions.len()];
+        mesh.triangle_materials = vec![0; mesh.indices.len()];
+        let instance = MeshInstance {
+            layer: "test".into(),
+            mesh: Arc::new(mesh),
+            attributes: None,
+            material: 0,
+            material_palette: Some(Arc::new(vec![0])),
+            primary_visible: true,
+            world: Transform::default(),
+        };
+        let material = Material::dielectric(Vec3::splat(0.5), 0.5);
+        let mut input = SceneInput {
+            scene: crate::swatch::scene(material),
+            instances: vec![instance; 8],
+            materials: None,
+            maps: None,
+            view: View::default(),
+        };
+        input.scene.materials = vec![material; 2];
+        let mut extractor = Extractor::default();
+        let mut saved = None;
+        let mut check = |input: &SceneInput, expect_upload| {
+            let (mut frame, changed) = extractor.extract_for_upload(input, &mut saved).unwrap();
+            assert_eq!(changed, expect_upload);
+            let p = &mut frame.prepared;
+            let fresh = Extractor::default().extract(input).unwrap().prepared;
+            assert!(same_bytes(&fresh.nodes, &p.nodes));
+            assert!(same_bytes(&fresh.tris, &p.tris));
+            assert!(same_bytes(&fresh.positions, &p.positions));
+            assert!(same_bytes(&fresh.materials, &p.materials));
+            assert!(same_bytes(&fresh.sdata, &p.sdata));
+            let ptr = p.tris.as_ptr();
+            saved = Some(UploadedGeometry::take(input.instances.clone(), p));
+            ptr
+        };
+        let first = check(&input, true);
+        input.instances[0].world.0[12] = 5.;
+        input.scene.materials[0].metallic = 0.8;
+        assert_eq!(check(&input, false), first);
+        let mesh = Arc::new((*input.instances[0].mesh).clone());
+        for instance in &mut input.instances {
+            instance.mesh = mesh.clone();
+        }
+        check(&input, false);
+        input.instances[1].material_palette = Some(Arc::new(vec![1]));
+        check(&input, true);
+        input.instances[0].world.0[12] = 0.;
+        check(&input, false);
+        Arc::make_mut(&mut input.instances[1].mesh).positions[0].x += 1.;
+        check(&input, true);
+        input
+            .scene
+            .extra_lights
+            .push(crate::scene::GpuLight::sphere(
+                Vec3::ZERO,
+                1.,
+                Vec3::splat(1.),
+            ));
+        check(&input, true);
     }
 }
