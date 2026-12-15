@@ -2637,7 +2637,7 @@ impl McpSession {
             && view.is_some()
             && let Some(id) = session.project.as_deref()
         {
-            let input = crate::memory::agent_snapshot_model(&host.read_document_model(id)?);
+            let input = crate::memory::into_agent_snapshot(host.read_document_model(id)?);
             result["project"] = json_value(&input);
         }
         result["instructions"] = json!(pm_agents::AGENT_INSTRUCTIONS);
@@ -2748,7 +2748,7 @@ impl McpSession {
             access != "editor" || context == "app" || granted.is_some() || include_extension_staging;
         let has_workspace = has_workspace && self.aero_project.is_none();
         let input = if (has_workspace || full) && let Some(id) = &project {
-            crate::memory::agent_snapshot_model(&host.read_document_model(id)?)
+            crate::memory::into_agent_snapshot(host.read_document_model(id)?)
         } else {
             pm_model::Value::Object(pm_model::Map::new())
         };

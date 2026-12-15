@@ -207,12 +207,16 @@ fn missing(args: &Value) -> Error {
 /// Generated agent inputs obey the same disabled-note policy as tool reads.
 /// This never mutates the kernel document, PMV, or an authored source file.
 pub fn agent_snapshot(project: &Value) -> Value {
-    crate::json_value(&agent_snapshot_model(&crate::model(project)))
+    crate::json_value(&into_agent_snapshot(crate::model(project)))
 }
 
 /// Redact before a Unicode JSON projection. Authored UTF-16 is retained in
 /// generated JSON files, while disabled and retired notes stay in the project.
 pub fn agent_snapshot_model(project: &pm_model::Value) -> pm_model::Value {
+    into_agent_snapshot(project.clone())
+}
+
+pub(crate) fn into_agent_snapshot(mut snapshot: pm_model::Value) -> pm_model::Value {
     fn redact(comp: &mut pm_model::Value, hidden: bool) {
         let hidden = hidden || comp.get("memoryEnabled") == Some(&pm_model::Value::Bool(false));
         let Some(object) = comp.as_object_mut() else {
@@ -255,7 +259,6 @@ pub fn agent_snapshot_model(project: &pm_model::Value) -> pm_model::Value {
             _ => {}
         }
     }
-    let mut snapshot = project.clone();
     redact(&mut snapshot, false);
     strip_retired_captions(&mut snapshot);
     snapshot
