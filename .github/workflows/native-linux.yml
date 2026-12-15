@@ -8,12 +8,14 @@ on:
   pull_request:
     paths:
       - 'apps/native/**'
+      - 'tools/extcheck/references.*'
       - 'engine/**'
       - '.github/workflows/native-linux.yml'
   push:
     branches: [main]
     paths:
       - 'apps/native/**'
+      - 'tools/extcheck/references.*'
       - 'engine/**'
       - '.github/workflows/native-linux.yml'
 permissions:
@@ -63,46 +65,19 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      # The tagged-reader parity targets run the shipped app's own readers with
-      # `git show v1.2.0:<path>` and `git show v1.3.0:<path>`. No remote carries
-      # either tag, so `actions/checkout`'s depth-1 clone has neither the names
-      # nor the commits behind them. They are restored here from the two commits
-      # the crate documents as its audited release sources (`file_guard.rs`),
-      # fetched by id with a blob filter: the filter is a cost choice, not a
-      # gate — GitHub serves any reachable commit — because it keeps the
-      # download to trees and lets each blob a reader loads arrive on demand,
-      # about a second apiece. That fetch also marks the remote a promisor, so
-      # the raw commits `pro_main_reference.mjs` and `main_current/main-ref.mjs`
-      # read by id arrive the same way. v1.3.1 and v1.3.2 are not tagged: the
-      # parity target that would read the v1.3.2 sources is `#[ignore]`d behind
-      # PM_V1_SRC, and the main pin uses a sha. The step fails if origin ever
-      # publishes either tag rather than shadowing it, and pins each tag by the
-      # content its readers load.
-      - name: Release tags the tagged-reader parity targets read
+      # The shallow checkout lacks the original desktop readers. Load their
+      # exact revisions and verify the entry points by blob ID. The blob filter
+      # also lets Git retrieve the other pinned test sources on demand.
+      - name: Fetch audited desktop reader revisions
         shell: bash
         run: |
           set -euo pipefail
-          for tag in v1.2.0 v1.3.0; do
-            published=$(git ls-remote --tags origin "refs/tags/$tag") || {
-              echo "cannot list origin's tags" >&2
-              exit 1
-            }
-            if [ -n "$published" ]; then
-              echo "origin publishes $tag now; read it and delete this step" >&2
-              exit 1
-            fi
-          done
-          git fetch --depth=1 --filter=blob:none origin \
-            07ed5fa17ee640659cb075f9cad1af2095011d60 \
-            3a4edb1f912eb2ab05af821406ac1181d35dee1e
-          git tag --force v1.2.0 07ed5fa17ee640659cb075f9cad1af2095011d60
-          git tag --force v1.3.0 3a4edb1f912eb2ab05af821406ac1181d35dee1e
-          # Pin each tag by the content its readers load, not by the name alone:
-          # storage-codec.ts does not exist at v1.2.0, so a swapped pair fails
-          # here rather than inside cargo test.
-          test "$(git rev-parse v1.2.0:apps/desktop/src/renderer/src/legacy/core/projects.ts)" \
+          v12=07ed5fa17ee640659cb075f9cad1af2095011d60
+          v13=3a4edb1f912eb2ab05af821406ac1181d35dee1e
+          git fetch --depth=1 --filter=blob:none origin "$v12" "$v13"
+          test "$(git rev-parse "$v12:apps/desktop/src/renderer/src/legacy/core/projects.ts")" \
             = 210ab04352befb49bcc5e0d0831b3f00a3567cc4
-          test "$(git rev-parse v1.3.0:apps/desktop/src/main/storage-codec.ts)" \
+          test "$(git rev-parse "$v13:apps/desktop/src/main/storage-codec.ts")" \
             = 0c097493ec2dce4ab88a937a78f5fa38975cfb1e
       - name: System libraries and software Vulkan
         shell: bash

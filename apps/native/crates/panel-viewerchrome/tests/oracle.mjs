@@ -1,8 +1,8 @@
 // Read-only v1.2.0 source oracle. Node is fixture-generation-only, not runtime.
-import {execFileSync} from 'node:child_process';
+import { desktopAt } from '../../../scripts/reference-source.mjs';
 import {stripTypeScriptTypes} from 'node:module';
 import {writeFileSync} from 'node:fs';
-const source=execFileSync('git',['show','v1.2.0:apps/desktop/src/extensions/viewer/viewer.ts'],{encoding:'utf8'});
+const source = desktopAt('v1.2.0')('extensions/viewer/viewer.ts');
 function tagged(name) {
   const match=source.match(new RegExp(`export function ${name}\\([\\s\\S]*?^}`,'m'));
   if(!match) throw new Error(`missing tagged function ${name}`);

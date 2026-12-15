@@ -1,20 +1,21 @@
 // Execute the actual tagged atomic writer body and gzip decoder. No Electron,
 // profile, network or copied production content. Run only over synthetic temp data.
-import {execFileSync} from 'node:child_process';
+import { desktopAt } from '../../../scripts/reference-source.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 import * as nodeModule from 'node:module';
 const stripTypeScriptTypes = nodeModule.stripTypeScriptTypes ?? (source => new Bun.Transpiler({loader:'ts', target:'node'}).transformSync(source));
 const dir=process.argv[2];
-const tag=(rev,p)=>execFileSync('git',['show',`${rev}:apps/desktop/src/${p}`],{encoding:'utf8'});
-const registry=tag('v1.2.0','shared/store-keys.ts');
+const v12 = desktopAt('v1.2.0');
+const v13 = desktopAt('v1.3.0');
+const registry=v12('shared/store-keys.ts');
 const expected=JSON.parse(await fs.readFile(path.join(dir,'keys.json'),'utf8'));
 for(const [index,name] of ['STATIC_KEYS','DYNAMIC_PREFIXES'].entries()){
  const source=registry.split(`export const ${name} = [`)[1].split('] as const')[0].replace(/\/\/[^\n]*/g,'');
  assert.deepEqual([...source.matchAll(/'([^']+)'/g)].map(m=>m[1]),expected[index]);
 }
-const storage=tag('v1.2.0','main/storage.ts');
+const storage=v12('main/storage.ts');
 assert.match(storage,/const WRITE_DELAY_MS = 150/);
 assert.match(storage,/const value: unknown = JSON.parse\(serialized\)/);
 const marker='  private async persist(key: string, operation: PendingOperation): Promise<void> {';
@@ -28,7 +29,7 @@ await persist.call(context,'theme',{kind:'set',serialized:plain});
 assert.deepEqual(calls,['write','open','sync','close','rename']);
 assert.equal(await fs.readFile(path.join(dir,'electron-theme.json'),'utf8'),plain);
 // Node strips only types; the shipped decoder implementation runs unchanged.
-const codec=stripTypeScriptTypes(tag('v1.3.0','main/storage-codec.ts'));
+const codec=stripTypeScriptTypes(v13('main/storage-codec.ts'));
 const module=await import(`data:text/javascript;base64,${Buffer.from(codec).toString('base64')}`);
 const compressed=await fs.readFile(path.join(dir,'compressed.json'),'utf8');
 assert.equal(module.decodeStorageJSON(compressed,1<<20).value,JSON.parse(plain));
@@ -36,11 +37,11 @@ assert.equal(module.decodeStorageJSON(compressed,1<<20).compressed,true);
 assert.equal(JSON.parse(plain),module.decodeStorageJSON(plain,1<<20).value);
 // The v1.2 reader cannot decode gzip: explicit format selection is required.
 assert.equal(JSON.parse(compressed).__powermoveDiskValue,1);
-const projects=tag('v1.2.0','renderer/src/legacy/core/projects.ts');
+const projects=v12('renderer/src/legacy/core/projects.ts');
 assert.match(projects,/PM\.store\.set\(R\.SLOT \+ proj\.id, \{ v: PM\.version \|\| '1\.0\.0', proj \}\)/);
 assert.match(projects,/projectHistory\.\$\{id\}/);assert.match(projects,/projectMeta\.\$\{id\}/);
 // Run the tag's real slot/session readers and history dictionary decoder.
-const historySource=stripTypeScriptTypes(tag('v1.2.0','shared/history-memory.ts'));
+const historySource=stripTypeScriptTypes(v12('shared/history-memory.ts'));
 const history=await import(`data:text/javascript;base64,${Buffer.from(historySource).toString('base64')}`);
 const slice=(start,end)=>projects.slice(projects.indexOf(start),projects.indexOf(end,projects.indexOf(start)));
 const cloneBody=projects.split("\n").find(line=>line.startsWith("const clone ="));
@@ -60,7 +61,7 @@ const project=await reader.getAsync('P');
 assert.equal(project.id,'P');assert.equal(project.name,'Fixture');assert.equal(project.layers[0].p.opacity.v,45);assert.equal(project.future.kept,true);
 const session=await reader.getStateAsync('P');
 assert.equal(session.history.version,1);assert.equal(session.history.entries.length,1);assert.equal(session.history.index,0);
-const compsSource=tag('v1.2.0','renderer/src/legacy/core/compositions.ts');
+const compsSource=v12('renderer/src/legacy/core/compositions.ts');
 const compsModule=stripTypeScriptTypes(compsSource.slice(compsSource.indexOf('export const COMP_FIELDS'),compsSource.indexOf('export function install(')));
 const comps=await import(`data:text/javascript;base64,${Buffer.from(compsModule).toString('base64')}`);
 let rollbackProject=structuredClone(project);

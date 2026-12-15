@@ -1,17 +1,10 @@
 // Keep simple source probes independent of the full catalog and npm packages.
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
-import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
-
-export const root = path.resolve(import.meta.dirname, '../../../../..');
-export const sourceAt = commit => file => execFileSync('git', ['show', `${commit}:${file}`], {
-  cwd: root, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024,
-});
-export const legacy = { name: 'v1.2.0', commit: '07ed5fa17ee640659cb075f9cad1af2095011d60' };
-export const main = { name: 'main', commit: 'c7f46a05641b23944d3692c9d80f9677c7e1ef1d' };
+import { main, sourceAt } from '../../../scripts/reference-source.mjs';
+export { legacy, main, root, sourceAt } from '../../../scripts/reference-source.mjs';
 export const tag = sourceAt(main.commit);
 export const scene3d = 'b81b94c66';
 

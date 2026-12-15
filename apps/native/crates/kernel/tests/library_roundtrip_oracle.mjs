@@ -1,12 +1,12 @@
 // Execute tagged readers on generated data; never part of the native app.
-import {execFileSync} from 'node:child_process';
+import { desktopAt } from '../../../scripts/reference-source.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 import * as nodeModule from 'node:module';
 const strip=nodeModule.stripTypeScriptTypes ?? (source => new Bun.Transpiler({loader:'ts', target:'node'}).transformSync(source));
 const [dir,tag]=process.argv.slice(2);
-const source=p=>execFileSync('git',['show',`${tag}:apps/desktop/src/${p}`],{encoding:'utf8'});
+const source = desktopAt(tag);
 const load=async text=>import(`data:text/javascript;base64,${Buffer.from(strip(text)).toString('base64')}`);
 const history=await load(source('shared/history-memory.ts'));
 const codec=tag==='v1.3.0' ? await load(source('main/storage-codec.ts')) : null;

@@ -1,12 +1,11 @@
 // Test-only execution of the owner's exact main reference. No app/JS runtime
 // dependency; synthetic PM seams supply only document access and property data.
-import {execFileSync} from 'node:child_process';
+import { legacy, main, sourceAt } from '../../../scripts/reference-source.mjs';
 import {stripTypeScriptTypes} from 'node:module';
-const MAIN='c7f46a05641b23944d3692c9d80f9677c7e1ef1d';
+const source = sourceAt(main.commit);
 const path='apps/desktop/src/renderer/src/legacy/assistant/video-editing.ts';
-const source=(rev,path)=>execFileSync('git',['show',`${rev}:${path}`],{encoding:'utf8'});
-const video=source(MAIN,path);
-const content=source(MAIN,'apps/desktop/src/renderer/src/legacy/core/content-properties.ts');
+const video=source(path);
+const content=source('apps/desktop/src/renderer/src/legacy/core/content-properties.ts');
 const plain=src=>stripTypeScriptTypes(src.replace(/^import[^\n]*\n/gm,''),{mode:'strip'}).replace(/^export /gm,'');
 const editVideo=new Function(`${plain(content)}\n${plain(video)}\nreturn editVideo;`)();
 const fixtures=[];
@@ -29,4 +28,4 @@ for(const rate of [.5,1,2]) for(const operation of ['move','trim-in','trim-out',
   editVideo(PM,args,{label:'Synthetic pair'});
   fixtures.push({operation,rate,before,after,delta});
 }
-process.stdout.write(JSON.stringify({reference:MAIN,legacyBodyUnchanged:video===source('v1.2.0',path),fixtures}));
+process.stdout.write(JSON.stringify({reference:main.commit,legacyBodyUnchanged:video===sourceAt(legacy.commit)(path),fixtures}));
