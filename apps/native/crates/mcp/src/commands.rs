@@ -320,14 +320,16 @@ impl Doc {
             .flat_map(pm_kernel::model::layers_of)
     }
     fn layer_node(&self, id: &str) -> Option<&pm_model::Node> {
-        self.layers().find(|l| text_of(l.get("id")) == Some(id))
+        let mut read = pm_kernel::model::columns(["id"]);
+        self.layers().find(|l| text_of(read(l)[0]) == Some(id))
     }
     /// One layer of the open composition as JSON.
     fn layer(&self, id: &str) -> Option<Value> {
         self.layer_node(id).map(json_value)
     }
     fn layer_ids(&self) -> std::collections::HashSet<&str> {
-        self.layers().filter_map(|l| text_of(l.get("id"))).collect()
+        let mut read = pm_kernel::model::columns(["id"]);
+        self.layers().filter_map(|l| text_of(read(l)[0])).collect()
     }
     fn comp_field(&self, key: &str) -> Value {
         self.comp()
@@ -2326,12 +2328,13 @@ fn track_keys(project: &Doc, only: Option<&HashSet<&str>>) -> Result<Vec<(String
     else {
         return Ok(out);
     };
+    let mut read = pm_kernel::model::columns(["id"]);
     for (comp, value) in comps.iter() {
         if comp.as_str().is_none() {
             continue;
         }
         for layer in pm_kernel::model::layers_of(value) {
-            let id = layer.get("id").and_then(Node::as_js_string);
+            let id = read(layer)[0].and_then(Node::as_js_string);
             if let Some(only) = only
                 && !id
                     .and_then(|id| id.as_str())

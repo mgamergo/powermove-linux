@@ -948,6 +948,46 @@ fn simplify_drops_only_constant_interior_keys() {
 }
 
 #[test]
+fn simplification_resolves_properties_once_but_layers_in_every_composition() {
+    use pm_kernel::commands::keyframes::SimplifyScope;
+    let layer = r#"{"id":"a","type":"shape","from":0,"dur":4,
+        "p":{"opacity":{"v":5,"kf":[{"t":0,"v":5},{"t":1,"v":5},{"t":2,"v":5}]}}}"#;
+    let input = parse(&format!(
+        r#"{{"id":"P","compId":"open","comps":{{
+          "other":{{"fps":30,"dur":4,"layers":[{layer}]}},
+          "open":{{"fps":24,"dur":4,"layers":[{layer}]}}
+        }}}}"#
+    ))
+    .unwrap();
+    let mut store = DocumentStore::new_untitled(input);
+    let counts = |s: &DocumentStore| {
+        let root = s.root().unwrap().to_value();
+        ["open", "other"].map(|id| {
+            at(&root, &["comps", id, "layers", "0", "p", "opacity", "kf"])
+                .as_array()
+                .unwrap()
+                .len()
+        })
+    };
+    let simplify = |scope| kc(KeyframeCommand::Simplify { scope });
+    run(
+        &mut store,
+        simplify(SimplifyScope::Properties(vec![(
+            "a".into(),
+            "opacity".into(),
+        )])),
+    );
+    assert_eq!(counts(&store), [2, 3]);
+    store.undo().unwrap();
+    assert_eq!(counts(&store), [3, 3]);
+    run(
+        &mut store,
+        simplify(SimplifyScope::Layers(vec!["a".into()])),
+    );
+    assert_eq!(counts(&store), [2, 2]);
+}
+
+#[test]
 fn key_drags_use_open_composition_order_even_when_ids_repeat() {
     let input = parse(
         r#"{"id":"P","compId":"open","comps":{

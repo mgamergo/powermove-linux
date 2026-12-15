@@ -209,27 +209,10 @@ impl<'a> Cx<'a> {
     }
 
     /// Every layer of every composition, with the open one first.
-    pub fn layer_entries(&self) -> impl Iterator<Item = (LayerLoc, &Node)> {
-        let root = self.root();
-        model::comp_ids(root).into_iter().flat_map(move |comp_id| {
-            model::comp_node(root, comp_id.as_deref())
-                .into_iter()
-                .flat_map(model::layers_of)
-                .enumerate()
-                .map(move |(index, node)| {
-                    (
-                        LayerLoc {
-                            comp_id: comp_id.clone(),
-                            index,
-                        },
-                        node,
-                    )
-                })
-        })
-    }
-
     pub fn all_layers(&self) -> Vec<LayerLoc> {
-        self.layer_entries().map(|(loc, _)| loc).collect()
+        model::layer_entries(self.root())
+            .map(|(slot, _)| slot.location())
+            .collect()
     }
 
     /// A measure for an edit kernel. Text that needs real fonts is refused

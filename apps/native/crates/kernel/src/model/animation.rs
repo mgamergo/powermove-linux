@@ -41,44 +41,52 @@ impl Summary {
 }
 
 thread_local! {
-    static LAST: RefCell<HashMap<*const ObjectMap<Node>, Summary>> = RefCell::default();
+    static LAST: RefCell<Vec<Summary>> = const { RefCell::new(Vec::new()) };
+}
+
+fn identity(layer: &Node) -> Option<*const ObjectMap<Node>> {
+    match layer.kind() {
+        NodeKind::Object(fields) => Some(Arc::as_ptr(fields)),
+        _ => None,
+    }
 }
 
 fn search<T>(layers: &[&Node], inspect: impl Fn(&Summary) -> T) -> Vec<T> {
     LAST.with_borrow_mut(|last| {
+        // Most edits leave every other layer in place. Only displaced rows
+        // need a lookup table, including rows moved across compositions.
+        let mut moved = HashMap::new();
         let mut missing = Vec::new();
-        let mut summaries: Vec<_> = layers
-            .iter()
-            .enumerate()
-            .map(|(i, layer)| {
-                if let NodeKind::Object(fields) = layer.kind()
-                    && let Some(hit) = last.remove(&Arc::as_ptr(fields))
-                {
-                    return hit;
+        for (i, old) in last.iter_mut().enumerate() {
+            if let Some(layer) = layers.get(i) {
+                if identity(layer) == Some(old.owner.as_ptr()) {
+                    continue;
                 }
                 missing.push(i);
-                Summary::default()
-            })
-            .collect();
+            }
+            if old.owner.strong_count() != 0 {
+                moved.insert(old.owner.as_ptr(), std::mem::take(old));
+            }
+        }
+        missing.extend(last.len()..layers.len());
+        last.resize_with(layers.len(), Summary::default);
+        if last.capacity() > layers.len().saturating_mul(4) {
+            last.shrink_to_fit();
+        }
+        if !moved.is_empty() {
+            missing.retain(|&i| {
+                if let Some(hit) = identity(layers[i]).and_then(|id| moved.remove(&id)) {
+                    last[i] = hit;
+                    return false;
+                }
+                true
+            });
+        }
         let fresh = pm_model::parallel::map(missing.len(), |i| Summary::read(layers[missing[i]]));
         for (i, summary) in missing.into_iter().zip(fresh) {
-            summaries[i] = summary;
+            last[i] = summary;
         }
-        last.clear();
-        if last.capacity() > layers.len().saturating_mul(4) {
-            last.shrink_to(layers.len());
-        }
-        last.reserve(layers.len());
-        summaries
-            .into_iter()
-            .map(|summary| {
-                let result = inspect(&summary);
-                if summary.owner.strong_count() != 0 {
-                    last.insert(summary.owner.as_ptr(), summary);
-                }
-                result
-            })
-            .collect()
+        last.iter().map(inspect).collect()
     })
 }
 

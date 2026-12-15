@@ -23,7 +23,7 @@ use pm_model::{Map, Value};
 use super::channels::{self, Step};
 use super::{Cx, new_id, properties, track, values};
 use crate::error::CommandError;
-use crate::model::LayerLoc;
+use crate::model::{LayerLoc, layer_entries};
 
 /// Where each numeric key's direction handles sit, as `[in, out]` points in
 /// layer-local seconds and value units: the points `SetHandle` takes back.
@@ -499,12 +499,13 @@ impl<'a> KeySelection<'a> {
                 layers: Vec::new(),
             };
         }
-        let (locations, nodes): (Vec<_>, Vec<_>) = cx.layer_entries().unzip();
+        let (locations, nodes): (Vec<_>, Vec<_>) = layer_entries(cx.root()).unzip();
         let held = crate::model::animation::holding_keys(&nodes, ids);
         let layers = locations
             .into_iter()
             .zip(held)
-            .filter_map(|(loc, count)| (count > 0).then_some(loc))
+            .filter(|(_, count)| *count > 0)
+            .map(|(slot, _)| slot.location())
             .collect();
         Self { ids, layers }
     }
@@ -1227,9 +1228,9 @@ fn edit_key(
     let mut found = false;
     let mut info = HashMap::new();
     if time.is_some() {
-        for (loc, node) in cx.layer_entries() {
+        for (slot, node) in layer_entries(cx.root()) {
             if let Some(id) = node.get("id").and_then(pm_model::Node::as_str) {
-                let comp = loc.comp_id.as_deref();
+                let comp = slot.comp_id;
                 info.insert(
                     id.to_owned(),
                     (track::safe_fps(cx.fps(comp)), cx.duration(comp)),
@@ -2049,74 +2050,59 @@ fn simplify_track(source: &[Value], o: &SimplifyOptions) -> Option<Vec<Value>> {
 /// rules (an expression anywhere, nested or time-mapped layers, rigs) read
 /// the tree; only the layers in scope are converted.
 fn simplify(cx: &mut Cx<'_>, scope: &SimplifyScope) -> Result<(), CommandError> {
-    use crate::model::truthy;
-    let (locs, nodes): (Vec<_>, Vec<_>) = cx.layer_entries().unzip();
-    let ids = || {
-        nodes
-            .iter()
-            .enumerate()
-            .filter_map(|(i, layer)| Some((i, layer.get("id")?.as_str()?)))
+    use crate::model::{columns, truthy};
+    let mut targets: HashMap<&str, Option<usize>> = match scope {
+        SimplifyScope::All => HashMap::new(),
+        SimplifyScope::Layers(ids) => ids.iter().map(|id| (id.as_str(), None)).collect(),
+        SimplifyScope::Properties(list) => list.iter().map(|(id, _)| (id.as_str(), None)).collect(),
     };
-    let mut first = HashMap::new();
-    let in_scope: Vec<usize> = match scope {
-        SimplifyScope::All => (0..nodes.len()).collect(),
-        SimplifyScope::Layers(wanted) => {
-            let mut targets: HashMap<_, _> = wanted.iter().map(|id| (id.as_str(), false)).collect();
-            let mut at = Vec::new();
-            for (i, id) in ids() {
-                if let Some(found) = targets.get_mut(id) {
-                    *found = true;
-                    at.push(i);
+    let mut nodes = Vec::new();
+    let mut layers = Vec::new();
+    {
+        let mut read = columns(["id"]);
+        for (slot, node) in layer_entries(cx.root()) {
+            nodes.push(node);
+            if !matches!(scope, SimplifyScope::All) {
+                let Some(index) = read(node)[0]
+                    .and_then(pm_model::Node::as_str)
+                    .and_then(|id| targets.get_mut(id))
+                else {
+                    continue;
+                };
+                // Explicit properties resolve to the first layer with this id.
+                // A layer selection includes every occurrence in stack order.
+                if index.is_some() && matches!(scope, SimplifyScope::Properties(_)) {
+                    continue;
                 }
+                *index = Some(layers.len());
             }
-            if targets.values().any(|&found| !found) {
-                return Err(CommandError::Invalid(
-                    "Simplification layer not found".into(),
-                ));
-            }
-            at
+            layers.push((slot.location(), node.to_value()));
         }
-        SimplifyScope::Properties(list) => {
-            for (i, id) in ids() {
-                first.entry(id).or_insert(i);
-            }
-            let mut at: Vec<usize> = list
-                .iter()
-                .filter_map(|(id, _)| first.get(id.as_str()).copied())
-                .collect();
-            at.sort_unstable();
-            at.dedup();
-            at
-        }
-    };
-    let mut layers: Vec<Option<Value>> = vec![None; nodes.len()];
-    for &i in &in_scope {
-        layers[i] = Some(nodes[i].to_value());
     }
-    let layer = |i: usize| layers[i].as_ref().expect("in scope");
-    let mut refs: Vec<(usize, String)> = Vec::new();
-    match scope {
-        SimplifyScope::All | SimplifyScope::Layers(_) => {
-            for &i in &in_scope {
-                for (key, _) in channels::all(layer(i)) {
-                    refs.push((i, key));
-                }
-            }
+
+    let mut refs = Vec::new();
+    if let SimplifyScope::Properties(list) = scope {
+        for (id, path) in list {
+            let key = values::channel_key(path);
+            let i = targets[id.as_str()]
+                .filter(|&i| channels::find(&layers[i].1, key).is_some())
+                .ok_or_else(|| CommandError::Invalid("Simplification property not found".into()))?;
+            refs.push((i, key.to_owned()));
         }
-        SimplifyScope::Properties(list) => {
-            for (id, path) in list {
-                let i = first
-                    .get(id.as_str())
-                    .copied()
-                    .filter(|&i| channels::find(layer(i), values::channel_key(path)).is_some())
-                    .ok_or_else(|| {
-                        CommandError::Invalid("Simplification property not found".into())
-                    })?;
-                refs.push((i, values::channel_key(path).to_owned()));
-            }
+    } else {
+        if targets.values().any(Option::is_none) {
+            return Err(CommandError::Invalid(
+                "Simplification layer not found".into(),
+            ));
+        }
+        for (i, (_, layer)) in layers.iter().enumerate() {
+            refs.extend(channels::all(layer).into_iter().map(|(key, _)| (i, key)));
         }
     }
     refs.dedup();
+    if refs.is_empty() {
+        return Ok(());
+    }
     // Any expression in the project stops it. Only layers whose tree holds
     // a truthy `expr` are converted to check their properties exactly.
     let maybe = crate::model::animation::expressions(&nodes);
@@ -2150,19 +2136,21 @@ fn simplify(cx: &mut Cx<'_>, scope: &SimplifyScope) -> Result<(), CommandError> 
     // A layer others parent to, group under or matte from (its composition).
     let mut rigs = HashSet::new();
     if !nested_or_mapped {
-        for (node, loc) in nodes.iter().zip(&locs) {
-            for field in ["parent", "group", "matteSource"] {
-                if let Some(id) = node.get(field).and_then(pm_model::Node::as_str) {
-                    rigs.insert((loc.comp_id.as_deref(), id));
-                }
-            }
+        // Trimming is enabled only when there is one composition.
+        let mut links = columns(["parent", "group", "matteSource"]);
+        for node in &nodes {
+            rigs.extend(
+                links(node)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(pm_model::Node::as_str),
+            );
         }
     }
     let mut touched = Vec::new();
     let mut edited = vec![false; layers.len()];
     for (i, path) in refs {
-        let loc = &locs[i];
-        let layer = layers[i].as_mut().expect("in scope");
+        let (loc, layer) = &mut layers[i];
         let id = values::text(layer, "id").unwrap_or_default().to_owned();
         if cx.check_lock(loc, &id).is_err() {
             continue;
@@ -2190,7 +2178,7 @@ fn simplify(cx: &mut Cx<'_>, scope: &SimplifyScope) -> Result<(), CommandError> 
         if !supported || prop.get("expr").is_some_and(Value::is_truthy) {
             continue;
         }
-        let parent_rig = t == "group" || rigs.contains(&(loc.comp_id.as_deref(), id.as_str()));
+        let parent_rig = t == "group" || rigs.contains(id.as_str());
         let comp = cx.comp_node(loc.comp_id.as_deref())?;
         let comp_num = |k: &str| comp.get(k).and_then(pm_model::Node::as_f64);
         let options = SimplifyOptions {
@@ -2217,7 +2205,8 @@ fn simplify(cx: &mut Cx<'_>, scope: &SimplifyScope) -> Result<(), CommandError> 
     }
     drop(nodes);
     for i in touched {
-        cx.put_layer(&locs[i], layers[i].take().expect("edited"))?;
+        let (loc, layer) = &mut layers[i];
+        cx.put_layer(loc, std::mem::take(layer))?;
     }
     Ok(())
 }

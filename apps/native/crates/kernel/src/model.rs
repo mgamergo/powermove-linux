@@ -124,10 +124,13 @@ fn project_layers(root: &Node) -> Vec<&Node> {
 /// The open composition id of a canonical project (a non-empty string
 /// `compId`), or `None` for a project whose layers are at the root.
 pub fn open_comp_id(root: &Node) -> Option<String> {
+    open_comp(root).map(str::to_owned)
+}
+
+fn open_comp(root: &Node) -> Option<&str> {
     root.get("compId")
         .and_then(Node::as_str)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned)
 }
 
 /// The id the engine addresses the open composition by: `compId`, or the
@@ -206,27 +209,48 @@ pub fn layers_of<'a>(comp: &'a Node) -> impl Iterator<Item = &'a Node> + 'a {
         .iter()
 }
 
-/// Ids of every composition of the project: the open one first.
-pub(crate) fn comp_ids(root: &Node) -> Vec<Option<String>> {
-    let open = open_comp_id(root);
-    let mut out = vec![open.clone()];
-    if open.is_some()
-        && let Some(NodeKind::Object(comps)) = root.get("comps").map(Node::kind)
-    {
-        for (key, _) in comps.iter() {
-            if let Some(k) = key.as_str()
-                && Some(k) != open.as_deref()
-            {
-                out.push(Some(k.to_owned()));
-            }
+/// A layer's current position. Only selected layers need an owned location.
+#[derive(Clone, Copy)]
+pub(crate) struct LayerSlot<'a> {
+    pub comp_id: Option<&'a str>,
+    index: usize,
+}
+
+impl LayerSlot<'_> {
+    pub fn location(self) -> LayerLoc {
+        LayerLoc {
+            comp_id: self.comp_id.map(str::to_owned),
+            index: self.index,
         }
     }
-    out
+}
+
+/// The open composition first, then precompositions in document order.
+/// A project without a compId edits only its root layers.
+fn comp_ids(root: &Node) -> impl Iterator<Item = Option<&str>> {
+    let open = open_comp(root);
+    let others = open
+        .and_then(|_| root.get("comps")?.as_object())
+        .into_iter()
+        .flat_map(|comps| comps.keys())
+        .filter_map(JsString::as_str)
+        .filter(move |&id| Some(id) != open);
+    std::iter::once(open).chain(others.map(Some))
+}
+
+pub(crate) fn layer_entries(root: &Node) -> impl Iterator<Item = (LayerSlot<'_>, &Node)> {
+    comp_ids(root).flat_map(move |comp_id| {
+        comp_node(root, comp_id)
+            .into_iter()
+            .flat_map(layers_of)
+            .enumerate()
+            .map(move |(index, node)| (LayerSlot { comp_id, index }, node))
+    })
 }
 
 /// Read a run of records with a common shape. Column positions remain
 /// valid only for the same key schema, so keep the source map borrowed.
-pub(crate) fn columns<'a, const N: usize>(
+pub fn columns<'a, const N: usize>(
     fields: [&'static str; N],
 ) -> impl FnMut(&'a Node) -> [Option<&'a Node>; N] {
     let mut schema: Option<&'a pm_model::json::ObjectMap<Node>> = None;
@@ -284,7 +308,7 @@ impl LayerIndex {
             root.into_iter()
                 .flat_map(comp_ids)
                 .map(|id| CompositionIndex {
-                    id,
+                    id: id.map(str::to_owned),
                     positions: Default::default(),
                 })
                 .collect(),
@@ -355,17 +379,10 @@ pub(crate) fn changes_layer_index(ops: &[pm_model::Op], include_locks: bool) -> 
 /// Finds a layer by id: the open composition first, then the others (a
 /// precomp's layers are edited without opening it).
 pub fn find_layer(root: &Node, layer_id: &str) -> Option<LayerLoc> {
-    for comp_id in comp_ids(root) {
-        let Some(comp) = comp_node(root, comp_id.as_deref()) else {
-            continue;
-        };
-        for (index, layer) in layers_of(comp).enumerate() {
-            if layer.get("id").and_then(Node::as_str) == Some(layer_id) {
-                return Some(LayerLoc { comp_id, index });
-            }
-        }
-    }
-    None
+    let mut read = columns(["id"]);
+    layer_entries(root)
+        .find(|(_, layer)| read(layer)[0].and_then(Node::as_str) == Some(layer_id))
+        .map(|(slot, _)| slot.location())
 }
 
 /// Resolve a batch in one pass, with the same open-composition priority as
@@ -377,25 +394,14 @@ pub(crate) fn find_layers<'a>(
     let mut remaining: std::collections::HashSet<_> =
         layer_ids.iter().map(String::as_str).collect();
     let mut found = std::collections::HashMap::with_capacity(remaining.len());
-    for comp_id in comp_ids(root) {
-        let Some(comp) = comp_node(root, comp_id.as_deref()) else {
-            continue;
-        };
-        for (index, layer) in layers_of(comp).enumerate() {
-            let Some(id) = layer.get("id").and_then(Node::as_str) else {
-                continue;
-            };
-            if let Some(id) = remaining.take(id) {
-                found.insert(
-                    id,
-                    LayerLoc {
-                        comp_id: comp_id.clone(),
-                        index,
-                    },
-                );
-                if remaining.is_empty() {
-                    return found;
-                }
+    let mut read = columns(["id"]);
+    for (slot, layer) in layer_entries(root) {
+        if let Some(id) = read(layer)[0].and_then(Node::as_str)
+            && let Some(id) = remaining.take(id)
+        {
+            found.insert(id, slot.location());
+            if remaining.is_empty() {
+                break;
             }
         }
     }
