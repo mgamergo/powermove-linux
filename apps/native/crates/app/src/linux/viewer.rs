@@ -213,11 +213,6 @@ impl ViewerSurfaceFanout {
     pub(crate) fn set_popout(&self, surface: Option<LinuxViewerSurface>) {
         *self.state.popout.lock().unwrap() = surface;
     }
-
-    #[cfg(test)]
-    pub(super) fn popout(&self) -> Option<LinuxViewerSurface> {
-        self.state.popout.lock().unwrap().clone()
-    }
 }
 
 impl ViewerFrameSink for ViewerSurfaceFanout {

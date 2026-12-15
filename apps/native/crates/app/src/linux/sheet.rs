@@ -546,8 +546,6 @@ pub struct SheetPresenter {
     active_sheet: Option<SheetId>,
     popup: Option<String>,
     colour: Option<(String, ColourSlot)>,
-    #[cfg(test)]
-    pub probes: Rc<RefCell<Vec<(String, Bounds<Pixels>)>>>,
 }
 
 impl SheetPresenter {
@@ -565,8 +563,6 @@ impl SheetPresenter {
             active_sheet: None,
             popup: None,
             colour: None,
-            #[cfg(test)]
-            probes: Rc::default(),
         }
     }
 
@@ -1195,20 +1191,6 @@ impl SheetPresenter {
                         cx.notify();
                     }))
             })
-    }
-
-    #[cfg(test)]
-    fn probe(&self, id: &str) -> impl IntoElement {
-        let probes = self.probes.clone();
-        let id = id.to_owned();
-        canvas(
-            move |_, _, _| (),
-            move |bounds, _, _, _| {
-                probes.borrow_mut().push((id.clone(), bounds));
-            },
-        )
-        .absolute()
-        .inset_0()
     }
 
     fn render_rows(
