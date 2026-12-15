@@ -24,33 +24,6 @@ impl Inspector {
             .filter(|id| self.layer(id).is_ok_and(|l| text(&l, "type") != "audio"))
             .collect())
     }
-    #[allow(dead_code)]
-    fn relation_query(
-        &mut self,
-        op: &str,
-        layer: &str,
-        key: &str,
-        value: Value,
-    ) -> Result<bool, InspectorError> {
-        let root = self
-            .published
-            .snapshot
-            .root()
-            .ok_or(InspectorError::InvalidInput)?;
-        let loc = pm_kernel::model::find_layer(root, layer)
-            .ok_or_else(|| InspectorError::MissingLayer(layer.into()))?;
-        let mut request = object([
-            ("op", op.into()),
-            ("layer", (loc.index as f64).into()),
-            ("comp", loc.comp_id.unwrap_or_default().into()),
-        ]);
-        request.as_object_mut().expect("object").insert(key, value);
-        self.mirror
-            .queries()
-            .query(&request)?
-            .as_bool()
-            .ok_or(InspectorError::InvalidInput)
-    }
     /// The layers `layer` (with the selection it belongs to) can be parented
     /// to: no audio, none of the children, no cycle. Read from the layer list
     /// itself; no layer is copied to read its type.

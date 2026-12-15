@@ -29,7 +29,7 @@ use pm_shell::{
     layout::PANELS,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 /// Pseudo-tool routed directly to `SessionControlPlane` inside `run_script`.
@@ -2141,9 +2141,6 @@ fn is_mutating_control_op(op: &str) -> bool {
                 | "theme.schema"
         )
 }
-
-#[allow(dead_code)]
-fn _keep_map_import(_: Map<String, Value>) {}
 
 /// Mutating ops that change what the person sees in the window (layout,
 /// chrome, controls, theme, workspaces, panel replacement, timeline UI).
