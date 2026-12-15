@@ -479,6 +479,19 @@ fn antialiasing_bar(name: &str, texel: &dyn Fn(u32, u32) -> f64, continuous: fn(
     let texels: Vec<f64> = (0..SOURCE * SOURCE)
         .map(|i| (texel(i % SOURCE, i / SOURCE).clamp(0.0, 1.0) * 255.0).round() / 255.0)
         .collect();
+    // Magnification uses six separable weights per axis. Check both an
+    // image with visible edges and a crop with exact texel centers.
+    for scale in [1.375, 3.0] {
+        let (doc, resolver) = image_doc(&path, 2, scale, 0.0);
+        let mut request = RenderRequest::sized(Size::new(COMP, COMP), Precision::Float32);
+        request.background = false;
+        request.sampling = Sampling::Final;
+        let actual = render(&mut renderer, &doc, &resolver, &request);
+        let region = quad_bounds(scale, 0.0);
+        let expected = declared_reference(scale, 0.0, region, &texels);
+        let score = measure(&[actual], &[expected], &[region]).psnr_min;
+        assert!(score >= 40.0, "{name} at {scale}×: PSNR {score:.2} dB");
+    }
     let lanczos: Vec<Vec<f64>> = frames
         .iter()
         .zip(&bounds)
@@ -875,7 +888,7 @@ fn level2_regions_and_determinism() {
         width: 200,
         height: 150,
     };
-    for (scale, angle) in [(1.0, 0.0), (0.71, 23.0)] {
+    for (scale, angle) in [(1.0, 0.0), (1.375, 0.0), (3.0, 0.0), (0.71, 23.0)] {
         let (doc, resolver) = image_doc(&path, 2, scale, angle);
         for sampling in [Sampling::Final, Sampling::Playback] {
             let mut request = RenderRequest::sized(size, Precision::Float16);
