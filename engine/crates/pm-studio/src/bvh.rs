@@ -54,26 +54,28 @@ impl Aabb {
 
 /// Builds the tree over `tris` (three corners each). Returns the nodes and the
 /// triangle order the leaves refer to.
-#[allow(clippy::needless_range_loop)] // axis indexes Vec3 components
 pub fn build(tris: &[[Vec3; 3]]) -> (Vec<Node>, Vec<u32>) {
-    if tris.is_empty() {
-        return (Vec::new(), Vec::new());
-    }
+    build_iter(tris.iter().copied())
+}
+
+#[allow(clippy::needless_range_loop)] // axis indexes Vec3 components
+pub(crate) fn build_iter(tris: impl Iterator<Item = [Vec3; 3]>) -> (Vec<Node>, Vec<u32>) {
     let bounds: Vec<Aabb> = tris
-        .iter()
         .map(|t| {
             let mut b = Aabb::EMPTY;
             t.iter().for_each(|&p| b.grow(p));
             b
         })
         .collect();
+    if bounds.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
     let centroids: Vec<Vec3> = bounds.iter().map(|b| (b.lo + b.hi) * 0.5).collect();
-    let mut order: Vec<u32> = (0..tris.len() as u32).collect();
-    let mut nodes = vec![Node::default(); 1];
-    nodes.reserve(tris.len() * 2);
-    let mut stack = vec![(0usize, 0usize, tris.len(), 0usize)];
+    let mut order: Vec<u32> = (0..bounds.len() as u32).collect();
+    let mut nodes = Vec::with_capacity(bounds.len() * 2);
+    let mut stack = vec![(0usize, 0usize, bounds.len(), 0usize)];
     // Reserve slot 1 so children always come in pairs at even offsets.
-    nodes.push(Node::default());
+    nodes.resize(2, Node::default());
     while let Some((index, first, count, depth)) = stack.pop() {
         let mut b = Aabb::EMPTY;
         let mut cb = Aabb::EMPTY;
@@ -186,67 +188,63 @@ pub struct WideNode {
 }
 
 pub fn widen(nodes: &[Node]) -> Vec<WideNode> {
-    if nodes.is_empty() {
-        return vec![WideNode {
+    let mut out = Vec::new();
+    append_wide(&mut out, nodes, 0);
+    out
+}
+
+/// Append directly to the scene. Branches address the shared node buffer,
+/// while leaves address the triangles of this mesh in traversal order.
+pub(crate) fn append_wide(out: &mut Vec<WideNode>, nodes: &[Node], first_triangle: u32) {
+    let Some(root) = nodes.first() else {
+        out.push(WideNode {
             lcount: u32::MAX,
             rcount: u32::MAX,
             ..Default::default()
-        }];
-    }
-    let root = nodes[0];
-    let empty = ([f32::MAX; 3], [f32::MIN; 3]);
+        });
+        return;
+    };
     if root.count > 0 {
-        return vec![WideNode {
+        out.push(WideNode {
             lmin: root.min,
-            left: root.left_first,
+            left: first_triangle + root.left_first,
             lmax: root.max,
             lcount: root.count,
-            rmin: empty.0,
+            rmin: [f32::MAX; 3],
             right: 0,
-            rmax: empty.1,
+            rmax: [f32::MIN; 3],
             rcount: u32::MAX,
-        }];
+        });
+        return;
     }
-    let mut out: Vec<WideNode> = Vec::with_capacity(nodes.len() / 2);
-    // Map interior node index → wide index, breadth-first so parents come first.
+    out.reserve(nodes.len() / 2);
     let mut queue = std::collections::VecDeque::from([0usize]);
-    let mut index = std::collections::HashMap::new();
-    index.insert(0usize, 0u32);
-    out.push(WideNode::default());
     while let Some(i) = queue.pop_front() {
-        let n = nodes[i];
-        let child = |c: usize,
-                     out: &mut Vec<WideNode>,
-                     queue: &mut std::collections::VecDeque<usize>,
-                     index: &mut std::collections::HashMap<usize, u32>|
-         -> (u32, u32) {
-            let cn = nodes[c];
-            if cn.count > 0 {
-                (cn.left_first, cn.count)
+        let mut child = |index: usize| {
+            let n = nodes[index];
+            if n.count > 0 {
+                (first_triangle + n.left_first, n.count)
             } else {
-                let w = out.len() as u32;
-                out.push(WideNode::default());
-                index.insert(c, w);
-                queue.push_back(c);
-                (w, 0)
+                // Each queued branch occupies one slot after the current node.
+                queue.push_back(index);
+                ((out.len() + queue.len()) as u32, 0)
             }
         };
-        let (l, r) = (n.left_first as usize, n.left_first as usize + 1);
-        let (li, lc) = child(l, &mut out, &mut queue, &mut index);
-        let (ri, rc) = child(r, &mut out, &mut queue, &mut index);
-        let me = index[&i] as usize;
-        out[me] = WideNode {
+        let l = nodes[i].left_first as usize;
+        let r = l + 1;
+        let (left, lcount) = child(l);
+        let (right, rcount) = child(r);
+        out.push(WideNode {
             lmin: nodes[l].min,
-            left: li,
+            left,
             lmax: nodes[l].max,
-            lcount: lc,
+            lcount,
             rmin: nodes[r].min,
-            right: ri,
+            right,
             rmax: nodes[r].max,
-            rcount: rc,
-        };
+            rcount,
+        });
     }
-    out
 }
 
 #[cfg(test)]
@@ -306,23 +304,31 @@ mod tests {
     }
 
     #[test]
-    fn wide_nodes_cover_the_same_leaves() {
+    fn appended_wide_nodes_cover_each_relocated_triangle_once() {
         let tris = soup(3000);
         let (nodes, _) = build(&tris);
-        let wide = widen(&nodes);
-        let mut leaf_tris = 0u32;
-        let mut stack = vec![0usize];
+        let mut wide = vec![WideNode::default(); 5];
+        let mut stack = vec![wide.len()];
+        append_wide(&mut wide, &nodes, 17);
+        let mut seen = vec![0; tris.len()];
         while let Some(i) = stack.pop() {
             let n = wide[i];
             for (child, count) in [(n.left, n.lcount), (n.right, n.rcount)] {
                 match count {
                     u32::MAX => {}
-                    0 => stack.push(child as usize),
-                    c => leaf_tris += c,
+                    0 => {
+                        assert!(child as usize > i);
+                        stack.push(child as usize);
+                    }
+                    c => {
+                        for t in child..child + c {
+                            seen[(t - 17) as usize] += 1;
+                        }
+                    }
                 }
             }
         }
-        assert_eq!(leaf_tris as usize, tris.len());
+        assert!(seen.iter().all(|&n| n == 1));
     }
 
     #[test]

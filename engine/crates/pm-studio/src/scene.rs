@@ -395,93 +395,45 @@ impl Scene {
         if !self.instances.is_empty() {
             return crate::geometry::prepare(self);
         }
-        let mut corners = Vec::new();
-        let mut raw = Vec::new();
-        let mut positions_raw = Vec::new();
-        for (object, o) in self.objects.iter().enumerate() {
-            let m = &o.mesh;
-            let layer = self
-                .layers
-                .as_ref()
-                .and_then(|l| l.get(object).copied())
-                .unwrap_or(object as u32);
-            for (face, t) in m.indices.iter().enumerate() {
-                let [a, b, c] = t.map(|i| i as usize);
-                corners.push([m.positions[a], m.positions[b], m.positions[c]]);
-                positions_raw.push([
-                    m.positions[a].to4(0.0),
-                    m.positions[b].to4(0.0),
-                    m.positions[c].to4(0.0),
-                ]);
-                raw.push(GpuTri {
-                    n: [a, b, c].map(|i| {
-                        m.normals[i].to4(m.colors.get(i).map_or(f32::from_bits(0xffffffff), |c| {
-                            let b = c
-                                .to_array()
-                                .map(|v| (v.clamp(0., 1.) * 255.).round() as u32);
-                            f32::from_bits(b[0] | b[1] << 8 | b[2] << 16 | 255 << 24)
-                        }))
-                    }),
-                    uv01: [m.uvs[a][0], m.uvs[a][1], m.uvs[b][0], m.uvs[b][1]],
-                    uv2m: [
-                        m.uvs[c][0],
-                        m.uvs[c][1],
-                        m.triangle_materials
-                            .get(face)
-                            .copied()
-                            .unwrap_or(o.material) as f32,
-                        layer as f32,
-                    ],
-                    tangent: tangent(
-                        [m.positions[a], m.positions[b], m.positions[c]],
-                        [m.uvs[a], m.uvs[b], m.uvs[c]],
-                    ),
-                    uv01_secondary: [m.uvs[a][0], m.uvs[a][1], m.uvs[b][0], m.uvs[b][1]],
-                    uv2_secondary: [m.uvs[c][0], m.uvs[c][1], 0., 0.],
-                    tangent_secondary: tangent(
-                        [m.positions[a], m.positions[b], m.positions[c]],
-                        [m.uvs[a], m.uvs[b], m.uvs[c]],
-                    ),
-                });
-            }
-        }
-        let (nodes, order) = bvh::build(&corners);
-        let tris: Vec<GpuTri> = order.iter().map(|&i| raw[i as usize]).collect();
-        let positions = order
-            .iter()
-            .flat_map(|&i| positions_raw[i as usize])
-            .collect();
-        // Two levels, as the app builds them: a top-level node (0) over one
-        // identity instance whose own BVH starts at node 1.
-        let blas = bvh::widen(&nodes);
-        let (lo, hi) = corners.iter().flatten().fold(
-            (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)),
-            |(a, b), &p| (a.min(p), b.max(p)),
-        );
-        let mut nodes = vec![bvh::WideNode {
-            lmin: [lo.x, lo.y, lo.z],
+        let mut out = self.prepare_buffers();
+        // One identity instance with its top-level node at 0 and its BLAS at 1.
+        out.nodes.push(bvh::WideNode::default());
+        let (lo, hi) = self.append_blas(&mut out, 0..self.objects.len());
+        out.nodes[0] = bvh::WideNode {
+            lmin: lo,
             left: 0,
-            lmax: [hi.x, hi.y, hi.z],
+            lmax: hi,
             lcount: 1,
             rmin: [f32::MAX; 3],
             right: 0,
             rmax: [f32::MIN; 3],
             rcount: u32::MAX,
-        }];
-        nodes.extend(blas.into_iter().map(|mut n| {
-            if n.lcount == 0 {
-                n.left += 1;
-            }
-            if n.rcount == 0 {
-                n.right += 1;
-            }
-            n
-        }));
-        let materials = self
+        };
+        // The identity instance: world→object, normal matrix (n0.w: BVH root 1), object→world.
+        out.sdata.extend([
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ]);
+        out.sdata.extend([
+            [1.0, 0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ]);
+        out.sdata.extend([
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ]);
+        out.sdata.extend(self.world.pack(&out.lights));
+        out
+    }
+
+    pub(crate) fn prepare_buffers(&self) -> Prepared {
+        let mut materials: Vec<_> = self
             .materials
             .iter()
-            .enumerate()
-            .map(|(index, m)| GpuMaterial {
+            .map(|m| GpuMaterial {
                 base: m.base.to4(m.metallic),
                 spec: [
                     m.roughness.max(0.002),
@@ -494,24 +446,23 @@ impl Scene {
                 // The display's composition is texture layer 0.
                 maps: [-1.0, if m.screen { 0.0 } else { -1.0 }, -1.0, -1.0],
                 layers: [m.sheen, m.film_nm, m.dispersion, m.droplets],
-                policy: [
-                    1.0,
-                    if self.objects.iter().any(|o| {
-                        !o.mesh.colors.is_empty()
-                            && (o.material == index || o.mesh.triangle_materials.contains(&index))
-                    }) {
-                        23.0
-                    } else {
-                        7.0
-                    },
-                    0.0,
-                    m.procedural as f32,
-                ],
+                policy: [1.0, 7.0, 0.0, m.procedural as f32],
                 maps2: [-1.0, -1.0, -1.0, 1.0],
                 imported: [[0.; 4]; 6],
                 physical_maps: [GpuTextureMap::default(); 18],
             })
             .collect();
+        for object in &self.objects {
+            if object.mesh.colors.is_empty() {
+                continue;
+            }
+            for &index in std::iter::once(&object.material).chain(&object.mesh.triangle_materials) {
+                if let Some(material) = materials.get_mut(index) {
+                    // Bit 4 tells the shader to unpack the vertex colors.
+                    material.policy[1] = (material.policy[1] as u32 | 16) as f32;
+                }
+            }
+        }
         let lights: Vec<GpuLight> = self
             .lights
             .iter()
@@ -524,36 +475,76 @@ impl Scene {
             .chain(self.extra_lights.iter().copied())
             .chain(self.world.sun())
             .collect();
-        let mut sdata: Vec<[f32; 4]> = lights
-            .iter()
-            .flat_map(|l: &GpuLight| [l.pos, l.u, l.v, l.radiance])
-            .collect();
-        // The identity instance: world→object, normal matrix (n0.w: BVH root 1), object→world.
-        sdata.extend([
-            [1.0, 0.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 0.0],
-        ]);
-        sdata.extend([
-            [1.0, 0.0, 0.0, 1.0],
-            [0.0, 1.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 0.0],
-        ]);
-        sdata.extend([
-            [1.0, 0.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 0.0],
-        ]);
-        sdata.extend(self.world.pack(&lights));
+        let mut sdata = Vec::with_capacity(4 * lights.len() + 9 * self.instances.len().max(1));
+        sdata.extend(lights.iter().flat_map(|l| [l.pos, l.u, l.v, l.radiance]));
+        let triangles = self.triangle_count();
         Prepared {
             instancing: None,
-            positions,
-            tris,
-            nodes,
+            positions: Vec::with_capacity(3 * triangles),
+            tris: Vec::with_capacity(triangles),
+            nodes: Vec::new(),
             materials,
             lights,
             sdata,
         }
+    }
+
+    /// Sort face references first so each expanded triangle is written once.
+    pub(crate) fn append_blas(
+        &self,
+        out: &mut Prepared,
+        objects: std::ops::Range<usize>,
+    ) -> ([f32; 3], [f32; 3]) {
+        let mut faces = Vec::new();
+        for object in objects {
+            faces.extend((0..self.objects[object].mesh.indices.len()).map(|face| (object, face)));
+        }
+        let (nodes, order) = bvh::build_iter(faces.iter().map(|&(object, face)| {
+            let mesh = &self.objects[object].mesh;
+            mesh.indices[face].map(|i| mesh.positions[i as usize])
+        }));
+        bvh::append_wide(&mut out.nodes, &nodes, out.tris.len() as u32);
+        for index in order {
+            let (object, face) = faces[index as usize];
+            let o = &self.objects[object];
+            let m = &o.mesh;
+            let layer = self
+                .layers
+                .as_ref()
+                .and_then(|l| l.get(object))
+                .copied()
+                .unwrap_or(object as u32);
+            let [a, b, c] = m.indices[face].map(|i| i as usize);
+            let corners = [a, b, c].map(|i| m.positions[i]);
+            out.positions.extend(corners.map(|v| v.to4(0.)));
+            let uv01 = [m.uvs[a][0], m.uvs[a][1], m.uvs[b][0], m.uvs[b][1]];
+            let [u, v] = m.uvs[c];
+            let material = m
+                .triangle_materials
+                .get(face)
+                .copied()
+                .unwrap_or(o.material);
+            let tangent = tangent(corners, [m.uvs[a], m.uvs[b], m.uvs[c]]);
+            out.tris.push(GpuTri {
+                n: [a, b, c].map(|i| {
+                    m.normals[i].to4(m.colors.get(i).map_or(f32::from_bits(0xffffffff), |c| {
+                        let b = c
+                            .to_array()
+                            .map(|v| (v.clamp(0., 1.) * 255.).round() as u32);
+                        f32::from_bits(b[0] | b[1] << 8 | b[2] << 16 | 255 << 24)
+                    }))
+                }),
+                uv01,
+                uv2m: [u, v, material as f32, layer as f32],
+                tangent,
+                uv01_secondary: uv01,
+                uv2_secondary: [u, v, 0., 0.],
+                tangent_secondary: tangent,
+            });
+        }
+        nodes
+            .first()
+            .map_or(([f32::MAX; 3], [f32::MIN; 3]), |n| (n.min, n.max))
     }
 
     pub fn triangle_count(&self) -> usize {

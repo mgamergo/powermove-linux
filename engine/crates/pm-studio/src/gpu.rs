@@ -701,15 +701,15 @@ impl Renderer {
             wgpu::BufferUsages::empty()
         };
         let init = |label: &str, data: &[u8]| {
-            let data: Vec<u8> = if data.is_empty() {
-                vec![0u8; std::mem::size_of::<crate::scene::GpuMaterial>()]
+            let data = if data.is_empty() {
+                &[0; std::mem::size_of::<crate::scene::GpuMaterial>()]
             } else {
-                data.to_vec()
+                data
             };
             self.device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some(label),
-                    contents: &data,
+                    contents: data,
                     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | extra,
                 })
         };
@@ -737,30 +737,22 @@ impl Renderer {
             .materials
             .iter()
             .any(|m| m.spec[3] * (1.0 - m.base[3]) > 0.5 || (m.base[3] > 0.5 && m.spec[0] < 0.25));
-        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
-        for p in &prepared.positions {
-            for k in 0..3 {
-                lo[k] = lo[k].min(p[k]);
-                hi[k] = hi[k].max(p[k]);
+        // Node zero already covers every placement, including the identity
+        // instance used for a flat mesh. Its bounds are in world space.
+        let (lo, hi) = if let Some(root) = prepared.nodes.first()
+            && !prepared.positions.is_empty()
+        {
+            match (root.lcount, root.rcount) {
+                (_, u32::MAX) => (root.lmin, root.lmax),
+                (u32::MAX, _) => (root.rmin, root.rmax),
+                _ => (
+                    std::array::from_fn(|k| root.lmin[k].min(root.rmin[k])),
+                    std::array::from_fn(|k| root.lmax[k].max(root.rmax[k])),
+                ),
             }
-        }
-        if prepared.instancing.is_some() {
-            lo = [f32::MAX; 3];
-            hi = [f32::MIN; 3];
-            let n = prepared.nodes[0];
-            for (a, b, count) in [(n.lmin, n.lmax, n.lcount), (n.rmin, n.rmax, n.rcount)] {
-                if count != u32::MAX {
-                    for k in 0..3 {
-                        lo[k] = lo[k].min(a[k]);
-                        hi[k] = hi[k].max(b[k]);
-                    }
-                }
-            }
-        }
-        if prepared.positions.is_empty() {
-            lo = [-1.; 3];
-            hi = [1.; 3];
-        }
+        } else {
+            ([-1.; 3], [1.; 3])
+        };
         let centre = [
             (lo[0] + hi[0]) * 0.5,
             (lo[1] + hi[1]) * 0.5,
