@@ -1097,11 +1097,11 @@ pub fn word_shifts(line: &LaidLine, states: &[WordState], stroke: f64) -> Vec<f6
     };
     // Accumulate each side once. Neither side includes the word itself.
     let mut left = 0.0;
-    let mut shifts = Vec::with_capacity(line.words.len());
-    for word in &line.words {
-        shifts.push(left);
+    let mut shifts = Vec::from_iter(line.words.iter().map(|word| {
+        let shift = left;
         left += growth(word);
-    }
+        shift
+    }));
     let mut right = 0.0;
     for (shift, word) in shifts.iter_mut().zip(&line.words).rev() {
         *shift -= right;
