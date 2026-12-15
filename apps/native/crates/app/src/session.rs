@@ -4195,18 +4195,7 @@ impl Controller {
             .borrow_mut()
             .show(&owner, alert, cx)
             .answer;
-        let (tx, rx) = async_channel::bounded(1);
-        cx.spawn(async move |_, _| {
-            let answer = answer
-                .recv()
-                .await
-                .ok()
-                .flatten()
-                .map(|outcome| outcome.action);
-            let _ = tx.try_send(answer);
-        })
-        .detach();
-        rx
+        crate::alert::forward_actions(answer, cx)
     }
 
     #[cfg(target_os = "macos")]

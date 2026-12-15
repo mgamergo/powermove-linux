@@ -43,7 +43,7 @@ fn unanswered<A>() -> async_channel::Receiver<Option<A>> {
     rx
 }
 
-fn forward_actions<A: Clone + 'static>(
+pub(crate) fn forward_actions<A: Clone + 'static>(
     answer: async_channel::Receiver<Option<AlertOutcome<A>>>,
     cx: &gpui::App,
 ) -> async_channel::Receiver<Option<A>> {
@@ -70,33 +70,5 @@ impl<A: Clone + 'static> Alert<A> {
         };
         let answer = host.borrow_mut().show(&owner, self.clone(), cx).answer;
         forward_actions(answer, cx)
-    }
-
-    /// Background questions wait for their owning window through the real
-    /// alert host. The one-task deferral gives this legacy-shaped method a
-    /// mutable application context without blocking the caller.
-    pub fn background_sheet(
-        self,
-        window: &Option<gpui::AnyWindowHandle>,
-        cx: &gpui::App,
-    ) -> async_channel::Receiver<Option<A>> {
-        let window = window.clone();
-        let (tx, rx) = async_channel::bounded(1);
-        cx.spawn(async move |cx| {
-            let answer = cx.update(|cx| {
-                let Some((owner, host)) = host_for(&window) else {
-                    return None;
-                };
-                Some(host.borrow_mut().show_when_front(&owner, self, cx).answer)
-            });
-            let Some(answer) = answer else {
-                let _ = tx.try_send(None);
-                return;
-            };
-            let answer = answer.recv().await.ok().flatten().map(|outcome| outcome.action);
-            let _ = tx.try_send(answer);
-        })
-        .detach();
-        rx
     }
 }

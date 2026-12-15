@@ -13,24 +13,10 @@ use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 const TRANSCRIPTION_SETUP: &str = "Open Settings › Transcription to check the local runtime and download a speech model. Setup won’t download any models.";
 pub(crate) const IMPORT_UNAVAILABLE: &str =
     "After Effects workspace import is not available in this Linux build yet.";
-
-static WORKSPACE_REQUEST: AtomicBool = AtomicBool::new(false);
-static ONBOARDED_THIS_LAUNCH: AtomicBool = AtomicBool::new(false);
-
-/// Whether this launch completed onboarding.
-pub fn onboarded_this_launch() -> bool {
-    ONBOARDED_THIS_LAUNCH.load(Ordering::Acquire)
-}
-
-/// Takes the one-shot request to bring a workspace into the first project.
-pub fn take_workspace_request() -> bool {
-    WORKSPACE_REQUEST.swap(false, Ordering::AcqRel)
-}
 
 /// The Linux first-run flow. It owns no worker or window; `open`
 /// presents it and actions drive the shared onboarding machine.
@@ -43,7 +29,6 @@ pub struct Flow {
     sign_in: bool,
     cloud_available: bool,
     agent: Option<Agent>,
-    import_after_effects: bool,
     notice: Option<&'static str>,
     error: Option<String>,
     completion: Option<Completion>,
@@ -70,7 +55,6 @@ impl Flow {
             sign_in: false,
             cloud_available: false,
             agent: None,
-            import_after_effects: false,
             notice: None,
             error: None,
             completion: None,
@@ -121,14 +105,8 @@ impl Flow {
                 };
                 self.agent = model.map(|model| Agent { provider: id.into(), model: model.into() });
             }
-            Step::Workspace => {
-                if id == "after-effects" {
-                    // The row is a truthful unavailable answer, not a choice
-                    // that later fails or silently records an import it cannot run.
-                    self.notice = Some(IMPORT_UNAVAILABLE);
-                } else {
-                    self.import_after_effects = false;
-                }
+            Step::Workspace if id == "after-effects" => {
+                self.notice = Some(IMPORT_UNAVAILABLE);
             }
             _ => {}
         }
@@ -252,11 +230,7 @@ impl Flow {
                 Timeline::Tracks => "tracks",
             },
             "agent": agent,
-            "workspaceImport": if self.import_after_effects {
-                Value::from("after-effects")
-            } else {
-                Value::Null
-            },
+            "workspaceImport": null,
             "speechModels": self.speech.as_slice(),
             "speechSource": self.speech.as_ref().map(|_| "local"),
             "interface": {"purposes":self.mash.purposes,"editors":self.mash.editors,"level":self.mash.level,"control":self.mash.control},
@@ -292,10 +266,6 @@ impl Flow {
             result => result,
         };
         let completion = self.onboarding.settle(begin, result)?;
-        if self.import_after_effects {
-            WORKSPACE_REQUEST.store(true, Ordering::Release);
-        }
-        ONBOARDED_THIS_LAUNCH.store(true, Ordering::Release);
         self.completion = Some(completion);
         Ok(())
     }
@@ -515,14 +485,7 @@ impl Flow {
                         ..Default::default()
                     },
                 ];
-                frame.chosen = Some(
-                    if self.import_after_effects {
-                        "after-effects"
-                    } else {
-                        "skip"
-                    }
-                    .into(),
-                );
+                frame.chosen = Some("skip".into());
                 frame.buttons = vec![Button::new("continue", "Finish setup")];
                 frame.default = Some("continue".into());
             }
@@ -554,11 +517,7 @@ fn save(
     profile: PathBuf,
     kernel: Option<pm_kernel::KernelHandle>,
 ) -> pm_services::Result<Completion> {
-    let mut host = LinuxHost {
-        profile,
-        kernel,
-        import_after_effects: begin.choice.import_after_effects,
-    };
+    let mut host = LinuxHost { profile, kernel };
     let mut completion = execute(&mut host, begin)?;
     if completion.marker_written
         && let Some(model) = begin.choice.raw["speechModels"][0].as_str()
@@ -572,7 +531,6 @@ fn save(
 struct LinuxHost {
     profile: PathBuf,
     kernel: Option<pm_kernel::KernelHandle>,
-    import_after_effects: bool,
 }
 
 impl OnboardingHost for LinuxHost {
@@ -587,13 +545,10 @@ impl OnboardingHost for LinuxHost {
         Ok(())
     }
     fn import_workspace(&mut self) -> pm_services::Result<()> {
-        if self.import_after_effects {
-            return Err(ServiceError::message(
-                ServiceErrorCode::Unavailable,
-                IMPORT_UNAVAILABLE,
-            ));
-        }
-        Ok(())
+        Err(ServiceError::message(
+            ServiceErrorCode::Unavailable,
+            IMPORT_UNAVAILABLE,
+        ))
     }
     fn completed(&mut self, record: &Value) -> pm_services::Result<()> {
         if let Some(kernel) = &self.kernel
@@ -841,7 +796,8 @@ mod tests {
         }
         assert_eq!(flow.onboarding.step, Step::Workspace);
         assert!(matches!(flow.action("choose:after-effects"), Ok(true)));
-        assert!(!flow.import_after_effects);
+        assert_eq!(flow.frame().chosen.as_deref(), Some("skip"));
+        assert!(!flow.choice().unwrap().import_after_effects);
         assert!(flow.frame().note.as_deref().is_some_and(|note| {
             note.contains("After Effects workspace import is not available")
         }));
