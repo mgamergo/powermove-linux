@@ -94,6 +94,27 @@ impl std::fmt::Display for QueryError {
 
 impl std::error::Error for QueryError {}
 
+impl From<pm_eval::js_sem::JsThrow> for QueryError {
+    fn from(error: pm_eval::js_sem::JsThrow) -> Self {
+        Self::Thrown {
+            kind: error.kind.into(),
+            message: error.message,
+        }
+    }
+}
+
+/// The evaluator's property order and addresses, with borrowed storage.
+/// Computed primitives have an address but no backing document node.
+pub fn property_nodes(
+    layer: &Node,
+) -> Result<impl Iterator<Item = (pm_model::JsString, Option<&Node>)>, QueryError> {
+    Ok(
+        pm_eval::address::all_props(layer, &pm_eval::address::NoDefinitions)?
+            .into_iter()
+            .map(|entry| (entry.key, entry.prop.node())),
+    )
+}
+
 /// Layer bounds (pm-eval `Bounds`) in the layer's **own plane**, before its
 /// transform: map corners with [`QueryContext::world_matrix`] to get
 /// composition pixels (the old viewer did the same with `GL.bounds`).
@@ -164,10 +185,7 @@ pub fn legacy_source_times(
         .map(|t| {
             scope
                 .source_time_with(layer, t, Retiming::Legacy, Some(&mut cache))
-                .map_err(|e| QueryError::Thrown {
-                    kind: e.kind.into(),
-                    message: e.message,
-                })
+                .map_err(QueryError::from)
         })
         .collect()
 }
@@ -913,6 +931,43 @@ fn bounds_of(v: Value) -> Result<Option<Bounds>, QueryError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn property_nodes_follow_all_props_order_and_errors() {
+        let root = json::parse(
+            r#"{"id":"project","layers":[
+                {"id":"shader","type":"shader","p":{"x":{"v":1,"kf":[]},"y":2},
+                 "d":{"uniforms":{"gain":{"v":3,"kf":[{"t":0,"v":3}]}}}},
+                {"id":"broken","fx":[null]}
+            ]}"#,
+        )
+        .unwrap();
+        let document = Document::new(Some(root), 1);
+        let mut queries = QueryContext::new(&document);
+        let layers = document.root().unwrap().get("layers").unwrap();
+        let stored: Vec<_> = property_nodes(layers.at(0).unwrap()).unwrap().collect();
+        let list = json::parse(r#"{"op":"allProps","comp":"project","layer":0,"t":0}"#).unwrap();
+        let reply = queries.query(&list).unwrap();
+        assert!(
+            stored.iter().map(|(key, _)| key).eq(reply
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry.get("key").unwrap().as_js_string().unwrap()))
+        );
+        let (key, gain) = stored.last().unwrap();
+        assert_eq!(key, "u.gain");
+        assert_eq!(
+            gain.unwrap().get("kf").unwrap().as_array().unwrap().len(),
+            1
+        );
+
+        let invalid = json::parse(r#"{"op":"allProps","comp":"project","layer":1,"t":0}"#).unwrap();
+        assert_eq!(
+            property_nodes(layers.at(1).unwrap()).err().unwrap(),
+            queries.query(&invalid).unwrap_err()
+        );
+    }
 
     #[test]
     fn indexed_queries_follow_layer_reorders_and_resyncs() {

@@ -1624,49 +1624,47 @@ pub(crate) fn plan_edits_on_store(
             };
             data = json!({"keyframes":count,"curve":curve});
         }
-        if kind == "simplify_keyframes" {
-            // The layers in scope only: none, for a whole-project simplify.
-            let scope: Option<HashSet<String>> = match c["scope"].as_str() {
-                Some("layers") => Some(
-                    targets(&c, &p, &batch.selection)
-                        .unwrap_or_default()
+        if let Command::Keyframe(KeyframeCommand::Simplify { scope }) = &cmd {
+            let mut requested = None;
+            let only = match scope {
+                SimplifyScope::All => None,
+                SimplifyScope::Layers(ids) => Some(ids.iter().map(String::as_str).collect()),
+                SimplifyScope::Properties(_) => {
+                    // Report the property names the caller supplied, in wire format.
+                    let paths: HashSet<_> = c["properties"]
+                        .as_array()
                         .into_iter()
-                        .collect(),
-                ),
-                Some("properties") => Some(
-                    c["properties"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .filter_map(|r| r["layerId"].as_str().map(str::to_owned))
-                        .collect(),
-                ),
-                _ => None,
-            };
-            let before = tracks(&p, scope.as_ref())?;
-            let after_props = tracks(&after, scope.as_ref())?;
-            let mut after_tracks = HashMap::with_capacity(after_props.len());
-            for (id, path, prop) in &after_props {
-                after_tracks.entry((id, path)).or_insert(prop);
-            }
-            let wanted = |id: &str, path: &str| -> bool {
-                match c["scope"].as_str() {
-                    Some("properties") => c["properties"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|r| r["layerId"] == id && r["path"] == path),
-                    _ => scope.as_ref().is_none_or(|s| s.contains(id)),
+                        .flatten()
+                        .filter_map(|r| Some((r["layerId"].as_str()?, r["path"].as_str()?)))
+                        .collect();
+                    let ids = paths.iter().map(|&(id, _)| id).collect();
+                    requested = Some(paths);
+                    Some(ids)
                 }
             };
+            let before = track_keys(&p, only.as_ref())?;
+            let updated = (p.0.document.edition() != after.0.document.edition())
+                .then(|| track_keys(&after, only.as_ref()))
+                .transpose()?;
+            let current = updated.as_ref().unwrap_or(&before);
+            let mut after_tracks = HashMap::with_capacity(current.len());
+            for (id, path, keys) in current {
+                after_tracks.entry((id, path)).or_insert(keys);
+            }
             let (mut keys_before, mut keys_after, mut changed, mut skipped) = (0, 0, 0, 0);
-            for (id, path, prop) in before.iter().filter(|(id, path, _)| wanted(id, path)) {
-                let n = prop["kf"].as_array().map_or(0, Vec::len);
-                let next = after_tracks.get(&(id, path)).copied().unwrap_or(prop);
-                let m = next["kf"].as_array().map_or(0, Vec::len);
+            for (id, path, keys) in &before {
+                if requested
+                    .as_ref()
+                    .is_some_and(|paths| !paths.contains(&(id.as_str(), path.as_str())))
+                {
+                    continue;
+                }
+                let next = after_tracks.get(&(id, path)).copied().unwrap_or(keys);
+                let n = keys.as_array().map_or(0, Vec::len);
+                let m = next.as_array().map_or(0, Vec::len);
                 keys_before += n;
                 keys_after += m;
-                if prop["kf"] != next["kf"] {
+                if keys != next {
                     changed += 1;
                 } else if n > 2 {
                     skipped += 1;
@@ -2321,53 +2319,32 @@ fn effect_parameter(
     Some((definition, key.to_owned()))
 }
 
-/// Each animatable property of the layers (those in `only`, or all) as
-/// `(layer id, property key, property)`. Only those layers are converted.
-fn tracks(project: &Doc, only: Option<&HashSet<String>>) -> Result<Vec<(String, String, Value)>> {
-    let mut queries = pm_kernel::QueryContext::new(&project.0.document);
+/// Read just the key lists needed for the simplification counts.
+fn track_keys(project: &Doc, only: Option<&HashSet<&str>>) -> Result<Vec<(String, String, Value)>> {
     let mut out = vec![];
     let Some(NodeKind::Object(comps)) = project.root().and_then(|r| r.get("comps")).map(Node::kind)
     else {
         return Ok(out);
     };
     for (comp, value) in comps.iter() {
-        let Some(comp) = comp.as_str() else { continue };
-        for (index, node) in pm_kernel::model::layers_of(value).enumerate() {
-            let id = node.get("id").and_then(Node::as_str);
-            if only.is_some_and(|only| !id.is_some_and(|id| only.contains(id))) {
+        if comp.as_str().is_none() {
+            continue;
+        }
+        for layer in pm_kernel::model::layers_of(value) {
+            let id = layer.get("id").and_then(Node::as_js_string);
+            if let Some(only) = only
+                && !id
+                    .and_then(|id| id.as_str())
+                    .is_some_and(|id| only.contains(id))
+            {
                 continue;
             }
-            let entries = json_value(
-                &queries
-                    .query(&model(
-                        &json!({"op":"allProps","comp":comp,"layer":index,"t":0}),
-                    ))
-                    .map_err(Error::kernel)?,
-            );
-            for entry in entries.as_array().into_iter().flatten() {
-                let path = &entry["path"];
-                let prop = if let Some(value) = path.get("value") {
-                    value.clone()
-                } else {
-                    let Some(prop) = path.as_array().into_iter().flatten().try_fold(
-                        node,
-                        |prop, part| match part.as_str() {
-                            Some(k) => prop.get(k),
-                            None => prop.at(part.as_u64().unwrap_or(0) as usize),
-                        },
-                    ) else {
-                        continue;
-                    };
-                    json_value(prop)
-                };
-                out.push((
-                    node.get("id")
-                        .and_then(Node::as_js_string)
-                        .map(|s| s.to_string_lossy())
-                        .unwrap_or_default(),
-                    entry["key"].as_str().unwrap_or("").into(),
-                    prop,
-                ));
+            let id = id.map(|id| id.to_string_lossy()).unwrap_or_default();
+            for (key, prop) in pm_kernel::queries::property_nodes(layer).map_err(Error::kernel)? {
+                let keys = prop
+                    .and_then(|p| p.get("kf"))
+                    .map_or(Value::Null, json_value);
+                out.push((id.clone(), key.to_string_lossy(), keys));
             }
         }
     }
