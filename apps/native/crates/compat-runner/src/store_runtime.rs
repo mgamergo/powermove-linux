@@ -183,7 +183,7 @@ impl StoreRuntimeHost {
                 .get("storePrivateStorageV1")
                 .and_then(pm_model::Value::as_object)
                 .and_then(|values| values.get(key))
-                .map(|value| pm_model::json::to_serde(value))
+                .map(pm_model::json::to_serde)
                 .transpose()
                 .map_err(|_| Error::Invalid("Store storage value"))?;
             return Ok(Some(

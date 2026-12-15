@@ -11277,8 +11277,17 @@ fn paint_with_controls(
             }
             if op.detail["count"].as_u64().unwrap_or(1) <= 1 {
                 let side = f32::from(area.size.width) * 0.62;
-                let scale = window.scale_factor();
-                if let Some(image) = cut_glyph((side * scale).round() as u32, tint) {
+                let pixels = (side * window.scale_factor()).round();
+                if pixels > 0.
+                    && let Some(image) = pm_shell::symbol::rasterize_turned(
+                        "scissors",
+                        pixels,
+                        pm_shell::symbol::Weight::Regular,
+                        tint,
+                        1.,
+                        90.,
+                    )
+                {
                     let head = area.size.width / 2.;
                     let centre = area.origin + point(head, head);
                     let glyph = Bounds::new(
@@ -11948,26 +11957,6 @@ fn teardrop(mut path: PathBuilder, area: Bounds<Pixels>, inset: f32) -> PathBuil
     );
     path.close();
     path
-}
-
-/// Cut glyphs made so far, by (side, colour).
-type CutGlyphs = std::collections::HashMap<(u32, u32), Option<Arc<RenderImage>>>;
-/// The scissors, turned to cut sideways, tinted `color` at `side` pixels.
-fn cut_glyph(side: u32, color: u32) -> Option<Arc<RenderImage>> {
-    thread_local! {
-        static CUT: RefCell<CutGlyphs> = RefCell::default();
-    }
-    CUT.with(|c| {
-        c.borrow_mut()
-            .entry((side, color))
-            .or_insert_with(|| {
-                let glyph = pm_shell::icons::glyph("scissors")?;
-                let pixels = pm_shell::icons::tinted_bgra(glyph, side, color, 90.)?;
-                let image = image::RgbaImage::from_raw(side, side, pixels)?;
-                Some(Arc::new(RenderImage::new([image::Frame::new(image)])))
-            })
-            .clone()
-    })
 }
 
 fn playhead_pin(area: Bounds<Pixels>) -> PathBuilder {

@@ -119,6 +119,7 @@ impl<'a> Planner<'a> {
         )
     }
 
+    #[cfg(any(target_os = "macos", test))]
     pub fn previous(&self, clip: &str) -> Option<String> {
         neighbour(&self.index, self.layout()?, clip, Edge::In)
     }

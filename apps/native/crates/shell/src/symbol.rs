@@ -1,6 +1,5 @@
-//! SF Symbols as GPUI elements. AppKit draws the symbol (template, tinted with a
-//! token colour) into a bitmap at the window's backing scale; the bitmap is
-//! cached per name, size, weight, colour and scale.
+//! Rasterized GPUI symbols. Both hosts use the bundled artwork first.
+//! AppKit also supplies system symbols for names without a bundled glyph.
 use gpui::{prelude::*, *};
 #[cfg(target_os = "macos")]
 use objc2::AnyThread;
@@ -18,9 +17,25 @@ pub enum Weight {
     Semibold,
 }
 
-type Key = (String, u32, Weight, u32, u32, u32);
-thread_local! {
-    static CACHE: RefCell<HashMap<Key, Option<Arc<RenderImage>>>> = RefCell::new(HashMap::new());
+type Images<K> = HashMap<K, Option<Arc<RenderImage>>>;
+type IconCache<K> = RefCell<HashMap<Box<str>, Images<K>>>;
+
+fn cached<K: std::hash::Hash + Eq>(
+    cache: &IconCache<K>,
+    name: &str,
+    style: K,
+    render: impl FnOnce() -> Option<Arc<RenderImage>>,
+) -> Option<Arc<RenderImage>> {
+    if let Some(image) = cache.borrow().get(name).and_then(|icons| icons.get(&style)) {
+        return image.clone();
+    }
+    let image = render();
+    cache
+        .borrow_mut()
+        .entry(name.into())
+        .or_default()
+        .insert(style, image.clone());
+    image
 }
 
 /// SF Symbol for a layer kind (language §8: kind badges use symbols, not letters).
@@ -59,25 +74,45 @@ pub fn rasterize(
 pub fn rasterize_turned(
     name: &str,
     points: f32,
-    weight: Weight,
+    _weight: Weight,
     color: u32,
     scale: f32,
     degrees: f32,
 ) -> Option<Arc<RenderImage>> {
-    let key = (
-        name.to_string(),
-        points.to_bits(),
-        weight,
-        color,
-        scale.to_bits(),
-        degrees.to_bits(),
-    );
-    if let Some(hit) = CACHE.with(|c| c.borrow().get(&key).cloned()) {
-        return hit;
+    // Bundled artwork only depends on the final pixel size, tint and rotation.
+    if let Some(glyph) = crate::icons::glyph(name) {
+        thread_local! {
+            static CACHE: IconCache<(u32, u32, u32)> = RefCell::default();
+        }
+        let side = (points * scale).ceil().max(1.) as u32;
+        let tint = if glyph.full_color {
+            0
+        } else {
+            glyph.color.unwrap_or(color)
+        };
+        return CACHE.with(|cache| {
+            cached(cache, name, (side, tint, degrees.to_bits()), || {
+                let pixels = crate::icons::tinted_bgra(glyph, side, tint, degrees)?;
+                from_bgra(side, side, pixels)
+            })
+        });
     }
-    let image = draw(name, points, weight, color, scale, degrees);
-    CACHE.with(|c| c.borrow_mut().insert(key, image.clone()));
-    image
+    #[cfg(target_os = "linux")]
+    {
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        thread_local! {
+            static SYSTEM: IconCache<(u32, Weight, u32, u32)> = RefCell::default();
+        }
+        let key = (points.to_bits(), _weight, color, scale.to_bits());
+        SYSTEM.with(|cache| {
+            cached(cache, name, key, || {
+                draw(name, points, _weight, color, scale)
+            })
+        })
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -87,16 +122,7 @@ fn draw(
     weight: Weight,
     color: u32,
     scale: f32,
-    degrees: f32,
 ) -> Option<Arc<RenderImage>> {
-    // A vendored glyph that stands for this symbol (`crate::icons`): drawn
-    // from its SVG on the same square, in the same tint.
-    if let Some(glyph) = crate::icons::glyph(name) {
-        let side = (points * scale).ceil().max(1.) as u32;
-        let pixels = crate::icons::tinted_bgra(glyph, side, color, degrees)?;
-        let buffer = image::RgbaImage::from_raw(side, side, pixels)?;
-        return Some(Arc::new(RenderImage::new([image::Frame::new(buffer)])));
-    }
     let symbol = NSImage::imageWithSystemSymbolName_accessibilityDescription(
         &NSString::from_str(name),
         None,
@@ -159,34 +185,8 @@ fn draw(
     }
     let len = (side * side * 4) as usize;
     let mut pixels = unsafe { std::slice::from_raw_parts(data, len) }.to_vec();
-    // Premultiplied RGBA → straight BGRA (GPUI's sprite format).
-    for p in pixels.chunks_exact_mut(4) {
-        let a = p[3];
-        if a > 0 && a < 255 {
-            for c in &mut p[..3] {
-                *c = ((*c as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8;
-            }
-        }
-        p.swap(0, 2);
-    }
-    let buffer = image::RgbaImage::from_raw(side as u32, side as u32, pixels)?;
-    Some(Arc::new(RenderImage::new([image::Frame::new(buffer)])))
-}
-
-#[cfg(target_os = "linux")]
-fn draw(
-    name: &str,
-    points: f32,
-    _weight: Weight,
-    color: u32,
-    scale: f32,
-    degrees: f32,
-) -> Option<Arc<RenderImage>> {
-    let glyph = crate::icons::glyph(name)?;
-    let side = (points * scale).ceil().max(1.) as u32;
-    let pixels = crate::icons::tinted_bgra(glyph, side, color, degrees)?;
-    let buffer = image::RgbaImage::from_raw(side, side, pixels)?;
-    Some(Arc::new(RenderImage::new([image::Frame::new(buffer)])))
+    crate::icons::straight_bgra(&mut pixels);
+    from_bgra(side as u32, side as u32, pixels)
 }
 
 /// An SF Symbol element `points` square, tinted `color`. Draws nothing (but
@@ -253,6 +253,27 @@ pub fn panel_symbol_with_manifest<'a>(id: &str, manifest: Option<&'a str>) -> &'
 #[cfg(test)]
 mod panel_symbol_tests {
     #[test]
+    fn bundled_symbols_share_pixels_only_for_equivalent_styles() {
+        use super::{Weight::*, rasterize_turned};
+        use std::sync::Arc;
+
+        let draw = |size, weight, color, scale, degrees| {
+            rasterize_turned("scissors", size, weight, color, scale, degrees).unwrap()
+        };
+        let a = draw(14., Regular, 0x123456, 1.5, 90.);
+        let b = draw(21., Semibold, 0x123456, 1., 90.);
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(a.as_bytes(0).unwrap().len(), 21 * 21 * 4);
+        for other in [
+            draw(14., Regular, 0x123456, 1.5, 0.),
+            draw(14., Regular, 0x123456, 2., 90.),
+            draw(14., Regular, 0xff0000, 1.5, 90.),
+        ] {
+            assert_ne!(a.as_bytes(0), other.as_bytes(0));
+        }
+    }
+
+    #[test]
     fn builtins_aliases_and_unknown_panels_have_symbols() {
         assert_eq!(super::panel_symbol("timeline"), "timeline.selection");
         assert_eq!(
@@ -281,7 +302,11 @@ pub fn picture(width: u32, height: u32, mut rgba: Vec<u8>) -> Option<Arc<RenderI
     for p in rgba.chunks_exact_mut(4) {
         p.swap(0, 2);
     }
-    let buffer = image::RgbaImage::from_raw(width, height, rgba)?;
+    from_bgra(width, height, rgba)
+}
+
+fn from_bgra(width: u32, height: u32, pixels: Vec<u8>) -> Option<Arc<RenderImage>> {
+    let buffer = image::RgbaImage::from_raw(width, height, pixels)?;
     Some(Arc::new(RenderImage::new([image::Frame::new(buffer)])))
 }
 
@@ -298,7 +323,9 @@ fn installed_app(spec: &str) -> Option<String> {
     }
     let mut found: Vec<std::path::PathBuf> = vec![];
     let mut look = |dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>, deeper: bool| {
-        let Ok(entries) = std::fs::read_dir(dir) else { return vec![] };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return vec![];
+        };
         let mut folders = vec![];
         for entry in entries.flatten() {
             let path = entry.path();
@@ -334,13 +361,9 @@ fn installed_app(spec: &str) -> Option<String> {
 #[cfg(target_os = "macos")]
 pub fn app_icon_image(spec: &str, points: f32, scale: f32) -> Option<Arc<RenderImage>> {
     thread_local! {
-        static ICONS: RefCell<HashMap<(String, u32), Option<Arc<RenderImage>>>> = RefCell::new(HashMap::new());
+        static ICONS: IconCache<u32> = RefCell::default();
     }
     let side = (points * scale).ceil().max(1.) as isize;
-    let key = (spec.to_owned(), side as u32);
-    if let Some(hit) = ICONS.with(|c| c.borrow().get(&key).cloned()) {
-        return hit;
-    }
     let draw = || -> Option<Arc<RenderImage>> {
         let path = installed_app(spec)?;
         let icon = NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(&path));
@@ -376,22 +399,10 @@ pub fn app_icon_image(spec: &str, points: f32, scale: f32) -> Option<Arc<RenderI
         }
         let len = (side * side * 4) as usize;
         let mut pixels = unsafe { std::slice::from_raw_parts(data, len) }.to_vec();
-        // Premultiplied RGBA → straight BGRA (GPUI's sprite format).
-        for p in pixels.chunks_exact_mut(4) {
-            let a = p[3];
-            if a > 0 && a < 255 {
-                for c in &mut p[..3] {
-                    *c = ((*c as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8;
-                }
-            }
-            p.swap(0, 2);
-        }
-        let buffer = image::RgbaImage::from_raw(side as u32, side as u32, pixels)?;
-        Some(Arc::new(RenderImage::new([image::Frame::new(buffer)])))
+        crate::icons::straight_bgra(&mut pixels);
+        from_bgra(side as u32, side as u32, pixels)
     };
-    let image = draw();
-    ICONS.with(|c| c.borrow_mut().insert(key, image.clone()));
-    image
+    ICONS.with(|cache| cached(cache, spec, side as u32, draw))
 }
 
 /// A mark that may be an installed app's icon: `"app:<name>|<bundle id>|<symbol>"`
@@ -422,7 +433,9 @@ pub fn app_mark(mark: &str, points: f32, window: &Window) -> Result<AnyElement, 
 /// crate's `assets/` folder when it is there (a checkout that has them),
 /// `None` otherwise, so builds never depend on it.
 pub(crate) fn optional_asset(rel: &str) -> Option<Vec<u8>> {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets").join(rel);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("assets")
+        .join(rel);
     std::fs::read(path).ok()
 }
 /// The copy of an editor's icon bundled in `assets/editors` (see its
@@ -430,7 +443,7 @@ pub(crate) fn optional_asset(rel: &str) -> Option<Vec<u8>> {
 /// the square, resampled once to `points` at the window's scale.
 fn bundled_icon_image(spec: &str, points: f32, scale: f32) -> Option<Arc<RenderImage>> {
     thread_local! {
-        static ICONS: RefCell<HashMap<(&'static str, u32), Option<Arc<RenderImage>>>> = RefCell::new(HashMap::new());
+        static ICONS: IconCache<u32> = RefCell::default();
     }
     let bundle = spec.split_once('|').map_or(spec, |(_, id)| id);
     let asset = match bundle {
@@ -443,24 +456,14 @@ fn bundled_icon_image(spec: &str, points: f32, scale: f32) -> Option<Arc<RenderI
         _ => return None,
     };
     let side = (points * scale).ceil().max(1.) as u32;
-    let key = (asset, side);
-    if let Some(hit) = ICONS.with(|c| c.borrow().get(&key).cloned()) {
-        return hit;
-    }
     let decode = || -> Option<Arc<RenderImage>> {
         let rgba =
             image::load_from_memory_with_format(&optional_asset(asset)?, image::ImageFormat::Png)
                 .ok()?
                 .into_rgba8();
-        let mut fitted =
+        let fitted =
             image::imageops::resize(&rgba, side, side, image::imageops::FilterType::Lanczos3);
-        // GPUI's sprites are BGRA.
-        for p in fitted.pixels_mut() {
-            p.0.swap(0, 2);
-        }
-        Some(Arc::new(RenderImage::new([image::Frame::new(fitted)])))
+        picture(side, side, fitted.into_raw())
     };
-    let image = decode();
-    ICONS.with(|c| c.borrow_mut().insert(key, image.clone()));
-    image
+    ICONS.with(|cache| cached(cache, asset, side, decode))
 }

@@ -732,6 +732,8 @@ impl Controller {
     /// Crossfade on each selected clip's In; in Tracks, across the cut when
     /// a clip on its track ends where it starts. An audio clip fades in, or
     /// crossfades across its cut.
+    // Linux dispatches this command through layer_commands.
+    #[cfg(target_os = "macos")]
     pub(crate) fn add_default_transition(&mut self, cx: &mut Context<Self>) {
         use pm_kernel::commands::effects::Edge;
         const DEFAULT: &str = "crossfade";
