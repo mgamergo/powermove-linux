@@ -564,6 +564,9 @@ pub struct Controller {
     pub(crate) shortcut_asked: Option<String>,
     /// First run's Bring My Workspace waits for the project being created.
     pub(crate) workspace_after_open: bool,
+    /// The project a Home import is waiting for, and the import.
+    #[cfg(target_os = "linux")]
+    pub(crate) media_after_open: Option<(String, crate::media_import::HomeImport)>,
     /// First run's editor mash waits for the project being created.
     pub(crate) mash_after_open: Option<serde_json::Value>,
     pub(crate) keymap_revision: Option<u64>,
@@ -1104,6 +1107,10 @@ impl pm_shell::integration::Integration for Bridge {
             .compile_sheet_host
             .borrow()
             .has_active_modal_for(&owner)
+    }
+    #[cfg(target_os = "linux")]
+    fn modal_key(&self, event: &KeyDownEvent, window: &mut Window, cx: &mut App) -> bool {
+        self.0.update(cx, |v, cx| v.embedded_sheet_key(event, window, cx))
     }
     #[cfg(target_os = "linux")]
     fn home(&self, w: &mut Window, cx: &mut App) -> Option<AnyElement> {
@@ -1792,6 +1799,12 @@ impl Controller {
         // it (`Controller::command`) instead of being refused.
         if v.opening || v.settling.is_some() {
             off.retain(|name| !crate::layer_commands::waits_for_project(name));
+        }
+        // With no project open, these make one for what they bring.
+        #[cfg(target_os = "linux")]
+        if v.published.is_none() {
+            off.remove("importFolder");
+            off.remove("importSequence");
         }
         // Home in front of the window's project: nothing to export (v1 dims
         // File ▸ Export there), its keys included (PM-472).
@@ -2620,6 +2633,8 @@ impl Controller {
             shortcut_recording: None,
             shortcut_asked: None,
             workspace_after_open: false,
+            #[cfg(target_os = "linux")]
+            media_after_open: None,
             mash_after_open: None,
             keymap_revision: None,
             keymap_seen: None,
@@ -7858,7 +7873,14 @@ impl Controller {
             file,
             new_window,
             created,
+            import,
         } = open;
+        self.media_after_open = match (&reply, import) {
+            (ShellReply::Opened { session, .. }, Some(import)) => {
+                Some((session.project.clone(), import))
+            }
+            _ => None,
+        };
         if new_window {
             crate::entry::open_in_new_window(
                 crate::entry::Pending::Adopt {
@@ -8650,12 +8672,28 @@ impl Controller {
                 return true;
             }
             "import" | "importFolder" | "importSequence" => {
-                if self.published.is_none() { return false; }
+                use crate::media_import::HomeImportKind;
+                if self.session.is_none() {
+                    if !self.home_shown() { return false; }
+                    let how = match name {
+                        "import" => HomeImportKind::Media,
+                        "importFolder" => HomeImportKind::Folder,
+                        _ => HomeImportKind::Sequence,
+                    };
+                    self.pick_for_new_project(how, cx);
+                    return true;
+                }
+                // Over a project, Home would hide what the import brings.
+                self.hide_home(cx);
                 match name {
                     "import" => self.pick_media(None, true, cx),
                     "importFolder" => self.pick_media_folder(None, cx),
                     _ => self.pick_sequence_again(true, Some((self.time(), None)), None, cx),
                 }
+                return true;
+            }
+            "importHomeMedia" => {
+                self.import_home_media(cx);
                 return true;
             }
             "cancelImport" | "cancel" | "escape" if self.importing.is_some() => {

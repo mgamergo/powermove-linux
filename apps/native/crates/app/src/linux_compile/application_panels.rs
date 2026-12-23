@@ -5,7 +5,9 @@
 //! its application-runtime facts, key recording state and menu answers.
 use crate::seams::modal::{ModalHost, ModalPlacement};
 use crate::session::Controller;
-use gpui::{Context, Entity, SharedString, Window, div, prelude::*, px, rgb};
+use gpui::{
+    Context, Entity, KeyDownEvent, SharedString, WeakEntity, Window, div, prelude::*, px, rgb,
+};
 use pm_builtins::{Builtins, PlatformRequest, Publication};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -147,12 +149,73 @@ fn settings_navigation(
         .into_any_element()
 }
 
+/// Draws the close button's cross, whose symbol needs the frame's window.
+#[derive(gpui::IntoElement)]
+struct CloseGlyph {
+    size: f32,
+    ink: u32,
+}
+
+impl gpui::RenderOnce for CloseGlyph {
+    fn render(self, window: &mut Window, _: &mut gpui::App) -> impl gpui::IntoElement {
+        let weight = pm_shell::symbol::Weight::Regular;
+        pm_shell::symbol::symbol("xmark", self.size, weight, self.ink, window)
+    }
+}
+
 fn settings_content(
     view: Entity<crate::v4_view::SurfaceView>,
     sidebar: Value,
     runtime: Arc<Builtins>,
     tokens: pm_design::Tokens,
+    controller: WeakEntity<Controller>,
 ) -> gpui::AnyElement {
+    let title = sidebar["sections"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|section| section["id"] == sidebar["active"])
+        .and_then(|section| section["title"].as_str())
+        .unwrap_or("Settings")
+        .to_owned();
+    let hover = tokens.colors.hover;
+    let header = div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_between()
+        .h(px(tokens.settings.header_height))
+        .my(px(tokens.space.sm))
+        .child(
+            div()
+                .text_size(px(tokens.typography.heading))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(tokens.colors.text))
+                .child(title),
+        )
+        .child(
+            div()
+                .id("settings-close")
+                .debug_selector(|| "settings-close".into())
+                .role(gpui::Role::Button)
+                .aria_label("Close Settings")
+                .focusable()
+                .tab_stop(true)
+                .size(px(tokens.metrics.control))
+                .rounded(px(tokens.metrics.control_radius))
+                .flex()
+                .items_center()
+                .justify_center()
+                .hover_style(move |style| style.bg(rgb(hover)))
+                .cursor_pointer()
+                .child(CloseGlyph {
+                    size: tokens.metrics.symbol_panel,
+                    ink: tokens.colors.secondary,
+                })
+                .on_click(move |_, _, cx| {
+                    let _ = controller.update(cx, |v, cx| v.close_settings_sheet(cx));
+                }),
+        );
     div()
         .size_full()
         .flex()
@@ -165,9 +228,12 @@ fn settings_content(
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
+                .flex()
+                .flex_col()
                 .overflow_hidden()
                 .px(px(tokens.settings.page_inset))
-                .child(view),
+                .child(header)
+                .child(div().flex_1().min_h_0().child(view)),
         )
         .into_any_element()
 }
@@ -506,12 +572,14 @@ impl Controller {
         let sidebar = self.builtins.settings_sidebar.clone();
         let width = tokens.settings.window_width;
         let height = tokens.settings.window_default_height;
+        let controller = cx.weak_entity();
         let content = std::rc::Rc::new(move || {
             let content = settings_content(
                 view.clone(),
                 sidebar.clone(),
                 runtime.clone(),
                 tokens.clone(),
+                controller.clone(),
             );
             gpui::div()
                 .size_full()
@@ -551,6 +619,39 @@ impl Controller {
             self.compile_sheet_host.borrow().modal().dismiss(id, cx);
             cx.notify();
         }
+    }
+
+    /// A key pressed while Settings or Export has the window's sheet slot.
+    /// Sheets drawn by the sheet and alert presenters scope their own keys.
+    pub(crate) fn embedded_sheet_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let owner = crate::seams::window::WindowRef::new(self.shell_window_id(cx));
+        let Some(active) = self.compile_sheet_host.borrow().modal().active(&owner) else {
+            return false;
+        };
+        if self.builtins.settings_modal == Some(active) {
+            if self.capture_compile_shortcut_key(event, cx) {
+                return true;
+            }
+            let close = event.keystroke.key == "escape"
+                && !event.keystroke.modifiers.modified()
+                && !window.has_focused_text_input();
+            if close {
+                self.close_settings_sheet(cx);
+            }
+            return close;
+        }
+        if self.builtins.export_modal == Some(active)
+            && let Some(view) = self.builtins.views.get("export").cloned()
+            && !view.read(cx).holds_keyboard(window, cx)
+        {
+            return view.update(cx, |view, cx| view.root_key_down(event, window, cx));
+        }
+        false
     }
 
     pub(crate) fn settings_sheet_open(&self) -> bool {

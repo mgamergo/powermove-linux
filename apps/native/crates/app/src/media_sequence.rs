@@ -466,6 +466,16 @@ pub(crate) struct SequenceSheet {
     sheet: SheetId,
 }
 
+/// The picker for a sequence's frames.
+#[cfg(target_os = "linux")]
+pub(crate) fn frame_files() -> crate::platform::PickKind {
+    crate::platform::PickKind::Files {
+        extensions: ACCEPT.into_iter().map(str::to_owned).collect(),
+        multiple: true,
+        folders: false,
+    }
+}
+
 #[cfg(target_os = "linux")]
 impl Controller {
     /// The shared sequence sheet, presented through the compile shell's sheet host.
@@ -621,12 +631,7 @@ impl Controller {
         folder: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let kind = crate::platform::PickKind::Files {
-            extensions: ACCEPT.into_iter().map(str::to_owned).collect(),
-            multiple: true,
-            folders: false,
-        };
-        self.pick_import_paths(kind, cx, move |v, paths, _, cx| {
+        self.pick_import_paths(frame_files(), cx, move |v, paths, _, cx| {
             v.choose_sequence(paths, None, required, place, folder, cx);
         });
     }

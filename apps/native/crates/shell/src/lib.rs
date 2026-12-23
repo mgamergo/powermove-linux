@@ -52,9 +52,36 @@ pub mod linux;
 mod macos;
 /// The tokens that do not change with the appearance (sizes, text steps,
 /// ink steps, fixed art colours): readable on any thread, without AppKit.
+#[cfg(not(target_os = "linux"))]
 pub fn scale() -> &'static pm_design::Tokens {
     static SCALE: std::sync::OnceLock<pm_design::Tokens> = std::sync::OnceLock::new();
     SCALE.get_or_init(|| pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default()))
+}
+/// The tokens the editor shows now, appearance included: on Linux the menus,
+/// Home, sheets and alerts are drawn from them beside the editor's own chrome.
+#[cfg(target_os = "linux")]
+pub fn scale() -> &'static pm_design::Tokens {
+    let current = *SHOWN.read().unwrap_or_else(|e| e.into_inner());
+    current.unwrap_or_else(|| {
+        static DARK: std::sync::OnceLock<pm_design::Tokens> = std::sync::OnceLock::new();
+        DARK.get_or_init(|| pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default()))
+    })
+}
+#[cfg(target_os = "linux")]
+static SHOWN: std::sync::RwLock<Option<&'static pm_design::Tokens>> = std::sync::RwLock::new(None);
+/// Each different look is kept for the life of the process, so a reference
+/// from [`scale`] never dangles; a look already shown is found again.
+#[cfg(target_os = "linux")]
+pub(crate) fn show_tokens(tokens: &pm_design::Tokens) {
+    static KEPT: std::sync::Mutex<Vec<&'static pm_design::Tokens>> =
+        std::sync::Mutex::new(Vec::new());
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let shown = kept.iter().copied().find(|k| *k == tokens).unwrap_or_else(|| {
+        let new: &'static _ = Box::leak(Box::new(tokens.clone()));
+        kept.push(new);
+        new
+    });
+    *SHOWN.write().unwrap_or_else(|e| e.into_inner()) = Some(shown);
 }
 pub mod menu;
 pub use menu::{MenuEntry, opens_in_place, project_menu_entries};

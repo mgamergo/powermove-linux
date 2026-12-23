@@ -195,10 +195,15 @@ impl AlertRegistry {
         self.states.get(&id).cloned()
     }
 
-    fn state_for_owner(&self, owner: u64) -> Option<(ModalId, Rc<dyn AlertState>)> {
+    fn state_in_window(
+        &self,
+        window: AnyWindowHandle,
+        cx: &App,
+    ) -> Option<(ModalId, Rc<dyn AlertState>)> {
         self.owners
-            .get(&owner)
-            .and_then(|id| self.state(*id).map(|state| (*id, state)))
+            .iter()
+            .filter(|(owner, _)| owner_window(**owner, cx) == Some(window))
+            .find_map(|(_, id)| Some((*id, self.state(*id)?)))
     }
 
     fn owner_has_alerts(&self, owner: &WindowRef) -> bool {
@@ -261,22 +266,17 @@ fn presenter_content(presenter: &Entity<AlertPresenter>) -> ModalContentFactory 
     })
 }
 
+/// The window an alert's owner lives in. The app files an alert under its
+/// editor (`Controller::shell_window_id`), other callers under the window.
 fn owner_window(owner: u64, cx: &App) -> Option<AnyWindowHandle> {
-    cx.windows()
+    crate::entry::editor_windows(cx)
         .into_iter()
-        .find(|handle| handle.window_id().as_u64() == owner)
+        .find(|(editor, _)| editor.entity_id().as_u64() == owner)
+        .map(|(_, window)| window)
         .or_else(|| {
-            #[cfg(target_os = "linux")]
-            {
-                crate::entry::editor_windows(cx)
-                    .into_iter()
-                    .find(|(editor, _)| editor.entity_id().as_u64() == owner)
-                    .map(|(_, window)| window)
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                None
-            }
+            cx.windows()
+                .into_iter()
+                .find(|handle| handle.window_id().as_u64() == owner)
         })
 }
 
@@ -783,8 +783,13 @@ impl AlertPresenter {
 
 impl Render for AlertPresenter {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let owner = window.window_handle().window_id().as_u64();
-        let Some((id, state)) = self.registry.borrow().state_for_owner(owner) else {
+        // The appearance may have changed since the window opened.
+        self.tokens = pm_shell::scale().clone();
+        let shown = self
+            .registry
+            .borrow()
+            .state_in_window(window.window_handle(), cx);
+        let Some((id, state)) = shown else {
             self.focus_handles.clear();
             self.focus_order.clear();
             return div().into_any_element();
@@ -897,6 +902,7 @@ impl Render for AlertPresenter {
             .occlude()
             .bg(hsla(0., 0., 0., 0.28))
             .flex()
+            .items_start()
             .justify_center()
             .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
             .child(
@@ -973,7 +979,6 @@ impl Render for AlertPresenter {
                             .mt(px(tokens.space.lg))
                             .flex()
                             .flex_row_reverse()
-                            .justify_end()
                             .gap(px(tokens.space.sm))
                             .children(buttons),
                     )

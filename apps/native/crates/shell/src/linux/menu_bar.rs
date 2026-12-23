@@ -520,7 +520,7 @@ mod tests {
     }
 }
 
-fn linux_chord(accelerator: &str) -> Option<String> {
+pub(super) fn linux_chord(accelerator: &str) -> Option<String> {
     let chord = keymap::from_accelerator(accelerator)?;
     // A Command+Control combination shares one physical key on Linux.
     if let Some(rest) = chord.strip_prefix("cmd+") {
@@ -532,7 +532,7 @@ fn linux_chord(accelerator: &str) -> Option<String> {
     Some(chord)
 }
 
-fn shortcut_label(chord: String) -> String {
+pub(super) fn shortcut_label(chord: String) -> String {
     let mut label = String::new();
     let mut rest = chord.as_str();
     for (modifier, title) in [("ctrl+", "Ctrl+"), ("alt+", "Alt+"), ("shift+", "Shift+")] {

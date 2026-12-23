@@ -8,6 +8,7 @@ use crate::{
     layout::Rect,
     view::Editor,
 };
+use crate::linux::palette::{Palette, PaletteKey};
 use gpui::{prelude::*, *};
 use pm_design::{Accessibility, Scheme, Tokens};
 use std::{
@@ -70,6 +71,9 @@ pub struct Host {
     controls: pm_design::ControlStyleRegistry,
     menu_state: Rc<RefCell<MenuState>>,
     popup: RefCell<Option<Popup>>,
+    palette: Option<Palette>,
+    /// The title bar's empty space is held: moving the pointer moves the window.
+    title_pressed: Rc<Cell<bool>>,
     commands: async_channel::Sender<Command>,
     title: RefCell<Option<String>>,
     subtitle: RefCell<String>,
@@ -136,6 +140,7 @@ struct Popup {
 
 impl Host {
     fn new(tokens: Tokens, commands: async_channel::Sender<Command>, cx: &mut App) -> Self {
+        crate::show_tokens(&tokens);
         let menu_state = Rc::new(RefCell::new(MenuState::default()));
         let menu = cx.new({
             let state = menu_state.clone();
@@ -206,6 +211,8 @@ impl Host {
             menu_state,
             commands,
             popup: RefCell::new(None),
+            palette: None,
+            title_pressed: Rc::default(),
             title: RefCell::new(None),
             subtitle: RefCell::default(),
             document_path: RefCell::default(),
@@ -434,6 +441,7 @@ impl Host {
         &self.tokens
     }
     pub fn update_tokens(&mut self, tokens: Tokens) {
+        crate::show_tokens(&tokens);
         self.tokens = tokens;
     }
 
@@ -519,19 +527,55 @@ impl Host {
         }
     }
 
-    pub fn open_palette(&mut self, _state: &MenuState) {
-        let mut entries: Vec<_> = crate::menu::menus()
-            .into_iter()
-            .flat_map(|(_, items)| items)
-            .filter(|item| {
-                !item.command.is_empty() && item.args.is_empty() && item.command != "palette"
-            })
-            .filter(|item| !self.menu_state.borrow().disabled.contains(&item.command))
-            .map(|item| MenuEntry::item(item.label, item.command))
-            .collect();
-        entries.sort_by(|a, b| a.label.cmp(&b.label));
-        entries.dedup_by(|a, b| a.command == b.command);
-        self.context_menu(&entries, (self.frame[2] / 3.) as f32, self.toolbar_inset());
+    /// Opens the command palette with the keyboard in its search field.
+    pub(crate) fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Editor>) {
+        self.dismiss_transients();
+        let rows = {
+            let state = self.menu_state.borrow();
+            crate::linux::palette::rows(&state)
+        };
+        self.palette = Some(Palette::open(rows, window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn palette_open(&self) -> bool {
+        self.palette.is_some()
+    }
+
+    /// Closes the palette and gives the keyboard back.
+    pub(crate) fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Editor>) {
+        if let Some(palette) = self.palette.take() {
+            palette.restore_focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// The palette has the keyboard while it is open: true when the key was
+    /// its own, and the rest go to its search field, never to the editor.
+    pub(crate) fn palette_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Editor>,
+    ) -> (bool, Option<Command>) {
+        let Some(palette) = self.palette.as_mut() else {
+            return (false, None);
+        };
+        match palette.key(event, cx) {
+            PaletteKey::Field => (false, None),
+            PaletteKey::Used => {
+                cx.notify();
+                (true, None)
+            }
+            PaletteKey::Close => {
+                self.close_palette(window, cx);
+                (true, None)
+            }
+            PaletteKey::Run(command) => {
+                self.close_palette(window, cx);
+                (true, Some(command))
+            }
+        }
     }
 
     pub fn set_export_progress(&mut self, activity: Option<ExportActivity>) {
@@ -901,16 +945,26 @@ impl Host {
                     !self.home.get() && self.toolbar.visible != Some(false),
                     |bar| bar.child(self.toolbar_buttons(window, cx)),
                 )
-                .child(div().h_full().flex_1().on_mouse_down(
-                    MouseButton::Left,
-                    |event, window, _| {
-                        if event.click_count == 2 {
-                            window.zoom_window();
-                        } else if !event.modifiers.modified() {
-                            window.start_window_move();
-                        }
-                    },
-                ))
+                .child({
+                    // The window moves with the pointer, not on the press: a
+                    // move takes the pointer, and with it the second click.
+                    let [press, drag, release] = [(); 3].map(|_| self.title_pressed.clone());
+                    div()
+                        .h_full()
+                        .flex_1()
+                        .on_mouse_down(MouseButton::Left, move |event, window, _| {
+                            press.set(event.click_count == 1 && !event.modifiers.modified());
+                            if event.click_count == 2 {
+                                window.zoom_window();
+                            }
+                        })
+                        .on_mouse_move(move |event, window, _| {
+                            if drag.take() && event.pressed_button == Some(MouseButton::Left) {
+                                window.start_window_move();
+                            }
+                        })
+                        .on_mouse_up(MouseButton::Left, move |_, _, _| release.set(false))
+                })
                 .when(client && !window.is_fullscreen(), |bar| {
                     bar.children(
                         [
@@ -939,6 +993,13 @@ impl Host {
                         }
                     }))
                 });
+        let chrome = chrome.children(self.palette.as_ref().map(|palette| {
+            div()
+                .absolute()
+                .top(px(self.toolbar_inset()))
+                .left_0()
+                .child(deferred(palette.element(t, viewport, cx)).priority(2))
+        }));
         let overlay = self.popup.borrow();
         let Some(popup) = overlay.as_ref() else {
             return chrome;
@@ -1103,7 +1164,11 @@ pub fn open_integrated(
             editor
         });
         editor.update(cx, |editor, cx| {
-            editor.focus_canvas(window, cx);
+            window.focus(&editor.root_focus, cx);
+            cx.on_focus_lost(window, |editor, window, cx| {
+                window.focus(&editor.root_focus, cx)
+            })
+            .detach();
             cx.observe_window_appearance(window, |editor, window, cx| {
                 editor.follow_appearance(window, cx)
             })
@@ -1171,6 +1236,28 @@ mod tests {
         fn drop_paths(&self, _: Vec<std::path::PathBuf>, _: &mut App) {}
     }
 
+    /// `KeyboardLog` that leaves the palette to the shell.
+    struct PaletteLog(KeyboardLog);
+
+    impl Integration for PaletteLog {
+        fn observe(&self, cx: &mut Context<Editor>) {
+            self.0.observe(cx);
+        }
+        fn command(&self, command: &Command, window: &mut Window, cx: &mut App) -> bool {
+            command.name != "palette" && self.0.command(command, window, cx)
+        }
+        fn panel(&self, _: &str, _: Rect, _: &mut Window, _: &mut App) -> Option<AnyElement> {
+            None
+        }
+        fn project_id(&self, _: &App) -> Option<String> {
+            None
+        }
+        fn status(&self, _: &App) -> String {
+            String::new()
+        }
+        fn drop_paths(&self, _: Vec<std::path::PathBuf>, _: &mut App) {}
+    }
+
     #[gpui::test]
     fn linux_window_dispatches_control_and_replays_declined_keys(cx: &mut TestAppContext) {
         let commands = Rc::new(RefCell::new(Vec::new()));
@@ -1186,6 +1273,48 @@ mod tests {
         commands.borrow_mut().clear();
         cx.simulate_keystrokes(handle.into(), "ctrl-o ctrl-e super-e space");
         assert_eq!(commands.borrow().as_slice(), &["open", "export", "play"]);
+    }
+
+    #[gpui::test]
+    fn the_palette_keeps_the_keyboard_and_runs_the_chosen_command(cx: &mut TestAppContext) {
+        let commands = Rc::new(RefCell::new(Vec::new()));
+        let handle = cx.update(|cx| {
+            open_integrated(
+                WindowOptions::default(),
+                |_, _, _| Rc::new(PaletteLog(KeyboardLog(commands.clone()))),
+                cx,
+            )
+            .unwrap()
+        });
+        cx.run_until_parked();
+        let open = |cx: &mut TestAppContext| {
+            handle
+                .update(cx, |editor, _, _| {
+                    editor.host.as_ref().unwrap().borrow().palette_open()
+                })
+                .unwrap()
+        };
+        cx.simulate_keystrokes(handle.into(), "ctrl-k");
+        cx.run_until_parked();
+        assert!(open(cx));
+        commands.borrow_mut().clear();
+        cx.simulate_input(handle.into(), "import folder");
+        cx.run_until_parked();
+        assert!(commands.borrow().is_empty(), "typing reached the editor");
+        cx.simulate_keystrokes(handle.into(), "enter");
+        cx.run_until_parked();
+        assert_eq!(commands.borrow().as_slice(), &["importFolder"]);
+        assert!(!open(cx));
+
+        cx.simulate_keystrokes(handle.into(), "ctrl-k");
+        cx.run_until_parked();
+        assert!(open(cx));
+        cx.simulate_keystrokes(handle.into(), "escape");
+        cx.run_until_parked();
+        assert!(!open(cx));
+        commands.borrow_mut().clear();
+        cx.simulate_keystrokes(handle.into(), "space");
+        assert_eq!(commands.borrow().as_slice(), &["play"], "the editor has its keys back");
     }
 }
 

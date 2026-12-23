@@ -3,6 +3,7 @@
 use gpui::{App, Application};
 
 mod menu_bar;
+pub(crate) mod palette;
 pub use crate::native::open_integrated;
 pub use menu_bar::MenuBar;
 

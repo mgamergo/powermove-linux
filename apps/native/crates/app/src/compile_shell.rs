@@ -1289,17 +1289,16 @@ mod tests {
         }
         assert!(asked, "the recovery question did not reach the controller");
 
-        let owner_id = fixture.entity.entity_id().as_u64();
-        fixture.entity.update(cx, |controller, cx| {
-            let owner = crate::seams::window::WindowRef::new(owner_id);
-            assert!(
-                controller
-                    .compile_alert_host
-                    .borrow_mut()
-                    .press_button(&owner, 0, cx),
-                "the recovery alert had no Recover button"
-            );
-        });
+        // Answered as a person does: the question is on the screen and Return
+        // presses Recover.
+        cx.run_until_parked();
+        let mut visual = gpui::VisualTestContext::from_window(fixture.window.into(), cx);
+        visual.simulate_frame();
+        assert!(
+            visual.debug_bounds("linux-alert").is_some(),
+            "the recovery question is not drawn"
+        );
+        visual.simulate_keystrokes("enter");
         settle_kernel_events(&fixture, cx);
         let mut opened = false;
         for _ in 0..120 {
@@ -3534,6 +3533,96 @@ status("done", 1.0, destination)
         assert_eq!(asset_count(&fixture, cx), before_assets + 2);
     }
 
+    /// Home on screen with its library worker ready to create projects.
+    fn home_fixture(cx: &mut TestAppContext) -> RealControllerFixture {
+        let fixture = real_controller_fixture(cx);
+        let mut visual = gpui::VisualTestContext::from_window(fixture.window.into(), cx);
+        fixture.entity.update(cx, |controller, cx| controller.sync_home_visibility(cx));
+        wait_for_shell(cx, "Home never loaded its library", |cx| {
+            visual.simulate_frame();
+            cx.run_until_parked();
+            cx.update(|cx| {
+                let library = fixture.entity.read(cx).library.clone()?;
+                let home = library.read(cx);
+                matches!(
+                    home.library_controller().content(),
+                    crate::surfaces::library::controller::Content::Empty(_)
+                )
+                .then_some(())
+            })
+        });
+        fixture
+    }
+
+    /// Runs frames until the project made for an import holds `count` assets.
+    fn wait_for_home_import(fixture: &RealControllerFixture, cx: &mut TestAppContext, count: usize) {
+        let mut visual = gpui::VisualTestContext::from_window(fixture.window.into(), cx);
+        wait_for_shell(cx, "the media never reached a new project", |cx| {
+            visual.simulate_frame();
+            cx.run_until_parked();
+            let open = cx.update(|cx| fixture.entity.read(cx).published.is_some());
+            (open && asset_count(fixture, cx) == count).then_some(())
+        });
+    }
+
+    #[gpui::test]
+    fn import_on_home_makes_a_project_for_the_media(cx: &mut TestAppContext) {
+        let fixture = home_fixture(cx);
+        let image = fixture.profile.join("pixel.png");
+        write_import_png(&image);
+        cx.update(|cx| {
+            let off = fixture.entity.read(cx).unavailable_commands_at(cx);
+            for name in ["import", "importFolder", "importSequence"] {
+                assert!(!off.contains(name), "{name} is refused on Home");
+            }
+        });
+        assert!(send_integration(&fixture, cx, "import", vec![]));
+        assert!(cx.did_prompt_for_paths());
+        cx.simulate_path_prompt_response(move |_| Some(vec![image]));
+        wait_for_home_import(&fixture, cx, 1);
+        assert!(project_layers(&fixture, cx).iter().any(|row| row.kind == "image"));
+        cx.update(|cx| assert!(!fixture.entity.read(cx).home_shown()));
+    }
+
+    #[gpui::test]
+    fn import_folder_on_home_makes_a_project_for_the_folder(cx: &mut TestAppContext) {
+        let fixture = home_fixture(cx);
+        let dir = fixture.profile.join("shots");
+        std::fs::create_dir(&dir).unwrap();
+        for name in ["harbour.png", "market.png"] {
+            write_import_png(&dir.join(name));
+        }
+        assert!(send_integration(&fixture, cx, "importFolder", vec![]));
+        assert!(cx.did_prompt_for_paths());
+        cx.simulate_path_prompt_response(move |_| Some(vec![dir]));
+        wait_for_home_import(&fixture, cx, 2);
+    }
+
+    #[gpui::test]
+    fn media_dropped_on_home_makes_a_project_for_it(cx: &mut TestAppContext) {
+        let fixture = home_fixture(cx);
+        let image = fixture.profile.join("dropped.png");
+        write_import_png(&image);
+        let integration = fixture.integration.clone();
+        cx.update(|cx| integration.drop_paths(vec![image], cx));
+        wait_for_home_import(&fixture, cx, 1);
+    }
+
+    #[gpui::test]
+    fn a_cancelled_picker_on_home_makes_no_project(cx: &mut TestAppContext) {
+        let fixture = home_fixture(cx);
+        assert!(send_integration(&fixture, cx, "import", vec![]));
+        assert!(cx.did_prompt_for_paths());
+        cx.simulate_path_prompt_response(|_| None);
+        for _ in 0..20 {
+            settle_kernel_events(&fixture, cx);
+        }
+        cx.update(|cx| {
+            let controller = fixture.entity.read(cx);
+            assert!(controller.session.is_none() && controller.home_shown());
+        });
+    }
+
     #[gpui::test]
     fn save_as_switches_the_active_file_and_preserves_the_original(cx: &mut TestAppContext) {
         let fixture = open_transport_fixture(cx, "save-as");
@@ -3844,6 +3933,69 @@ status("done", 1.0, destination)
             "the export sheet never dismissed",
             |controller| controller.builtins.export_modal.is_none(),
         );
+    }
+
+    #[gpui::test]
+    fn the_export_sheet_is_drawn_inside_its_card(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "export-sheet-placement");
+        assert!(send_integration(&fixture, cx, "export", vec![]));
+        let mut visual = gpui::VisualTestContext::from_window(fixture.window.into(), cx);
+        let (card, sheet) = wait_for_shell(cx, "the export sheet was never drawn", |cx| {
+            cx.run_until_parked();
+            fixture.window.update(cx, |_, _, cx| cx.notify()).unwrap();
+            visual.simulate_frame();
+            visual
+                .debug_bounds("export-card")
+                .zip(visual.debug_bounds("export.sheet"))
+        });
+        assert_eq!(card.origin, sheet.origin);
+        assert!(sheet.right() <= card.right() && sheet.bottom() <= card.bottom());
+    }
+
+    #[gpui::test]
+    fn settings_closes_with_its_button_and_with_escape(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "settings-close");
+        let mut visual = gpui::VisualTestContext::from_window(fixture.window.into(), cx);
+        assert!(send_integration(&fixture, cx, "settings", vec![]));
+        let close = wait_for_shell(cx, "Settings never drew its close button", |cx| {
+            cx.run_until_parked();
+            fixture.window.update(cx, |_, _, cx| cx.notify()).unwrap();
+            visual.simulate_frame();
+            visual.debug_bounds("settings-close")
+        });
+        visual.simulate_click(close.center(), Default::default());
+        cx.run_until_parked();
+        assert!(!cx.update(|cx| fixture.entity.read(cx).settings_sheet_open()));
+        // The pressed button had the keyboard and is gone; shortcuts still work.
+        visual.simulate_frame();
+        visual.simulate_keystrokes("ctrl-,");
+        cx.run_until_parked();
+        assert!(cx.update(|cx| fixture.entity.read(cx).settings_sheet_open()));
+        visual.simulate_frame();
+        visual.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!cx.update(|cx| fixture.entity.read(cx).settings_sheet_open()));
+    }
+
+    #[gpui::test]
+    fn an_opened_project_lists_its_layers_beside_their_clips(cx: &mut TestAppContext) {
+        let fixture = open_transport_fixture(cx, "timeline-names");
+        let mut visual = gpui::VisualTestContext::from_window(fixture.window.into(), cx);
+        let names = wait_for_shell(cx, "the timeline never listed the layers", |cx| {
+            cx.run_until_parked();
+            fixture.window.update(cx, |_, _, cx| cx.notify()).unwrap();
+            visual.simulate_frame();
+            let view = cx.update(|cx| {
+                fixture.entity.read(cx).builtins.views.get("timeline").cloned()
+            })?;
+            let (_, names) = cx.update(|cx| view.read(cx).timeline_outline_rows());
+            let clips = visual.debug_bounds("timeline:surface");
+            let name = visual.debug_bounds("timeline:row:[\"layer\",\"nested\"]");
+            let (clips, name) = (clips?, name?);
+            (name.size.height > gpui::px(0.) && name.origin.y >= clips.origin.y)
+                .then_some(names)
+        });
+        assert_eq!(names, ["[\"layer\",\"nested\"]", "[\"layer\",\"captions\"]"]);
     }
 
     #[gpui::test]

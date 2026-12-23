@@ -177,7 +177,8 @@ The dock hosts the shared native timeline and canvas tools, plus the
 authored Viewer, Project, Properties, Effect Controls, Effects, Settings,
 Agent and Export panels. Ctrl is the primary menu shortcut modifier.
 New Project creates a composition. Import Media retains the original and
-places a layer. File drops use the shared import pipeline for batches,
+places a layer. With no project open, importing or dropping media on Home first
+creates a project for it. Ctrl+K searches every command by name. File drops use the shared import pipeline for batches,
 folders, image sequences and SVGs; a drop away from a more specific target
 places media at the playhead. You can also drag an asset from Project to the
 timeline. Project grid thumbnails are generated under the profile's media

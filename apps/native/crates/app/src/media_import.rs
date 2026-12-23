@@ -22,6 +22,26 @@ pub(crate) fn lookup_received_drop(
         .map(lease_as_media)
 }
 
+/// Media chosen or dropped on Home, where no project is open: a new project is
+/// created for it, and it is imported once that project shows.
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+pub(crate) struct HomeImport {
+    paths: Vec<PathBuf>,
+    how: HomeImportKind,
+    /// Keeps a drop's temporary files alive until the import takes them.
+    received: Option<Arc<dyn pm_builtins::media_import::ReceivedMedia>>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+pub(crate) enum HomeImportKind {
+    Media,
+    Folder,
+    Sequence,
+    Dropped,
+}
+
 #[cfg(target_os = "linux")]
 /// An extension import token, preserved as data while execution is gated off.
 pub(crate) struct ExtensionImport {
@@ -34,6 +54,27 @@ pub(crate) struct ExtensionImport {
 pub(crate) struct ExtensionImport {
     pub answer: u64,
     pub file: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn media_files(multiple: bool) -> crate::platform::PickKind {
+    crate::platform::PickKind::Files {
+        extensions: pm_builtins::media_import::extensions()
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        multiple,
+        folders: false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn media_folder() -> crate::platform::PickKind {
+    crate::platform::PickKind::Files {
+        extensions: vec![],
+        multiple: false,
+        folders: true,
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -116,11 +157,34 @@ impl Controller {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, Vec<PathBuf>, u64, &mut Context<Self>) + 'static,
     ) {
-        use crate::platform::PlatformIo;
         let Some(document) = self.published.as_ref().map(|p| p.snapshot.doc_id) else {
             self.note("Open a project before importing media".into(), cx);
             return;
         };
+        self.pick_paths(kind, cx, move |v, result, cx| {
+            if v.published
+                .as_ref()
+                .is_none_or(|p| p.snapshot.doc_id != document)
+            {
+                return;
+            }
+            match result {
+                Ok(Some(paths)) if !paths.is_empty() => then(v, paths, document, cx),
+                Err(error) => v.note(error, cx),
+                _ => {}
+            }
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    fn pick_paths(
+        &mut self,
+        kind: crate::platform::PickKind,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, Result<Option<Vec<PathBuf>>, String>, &mut Context<Self>)
+        + 'static,
+    ) {
+        use crate::platform::PlatformIo;
         let owner = crate::seams::window::WindowRef::new(self.shell_window_id(cx));
         let rx = crate::platform::linux::io(cx).pick(&owner, kind);
         cx.spawn(async move |this, cx| {
@@ -139,17 +203,124 @@ impl Controller {
                 }
             };
             let _ = this.update(cx, |v, cx| {
+                then(v, result.map_err(|error| error.to_string()), cx)
+            });
+        })
+        .detach();
+    }
+
+    /// File ▸ Import… and its siblings with no project open: the chosen media
+    /// get a new project instead of a refusal.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn pick_for_new_project(&mut self, how: HomeImportKind, cx: &mut Context<Self>) {
+        let kind = match how {
+            HomeImportKind::Media | HomeImportKind::Dropped => media_files(true),
+            HomeImportKind::Folder => media_folder(),
+            HomeImportKind::Sequence => crate::media_sequence::frame_files(),
+        };
+        self.pick_paths(kind, cx, move |v, result, cx| match result {
+            Ok(Some(paths)) if !paths.is_empty() => v.import_into_new_project(paths, how, cx),
+            Err(error) => v.home_notice(error, cx),
+            _ => {}
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    fn import_into_new_project(
+        &mut self,
+        paths: Vec<PathBuf>,
+        how: HomeImportKind,
+        cx: &mut Context<Self>,
+    ) {
+        // A project opened here while the picker was up: it isn't the one the
+        // files were chosen for.
+        if self.session.is_some() || !self.home_shown() {
+            self.note(
+                "The media wasn’t imported: a project opened first. Import it again.".into(),
+                cx,
+            );
+            return;
+        }
+        let received = lookup_received_drop(&paths);
+        let import = HomeImport {
+            paths,
+            how,
+            received,
+        };
+        if let Some(library) = self.library(cx) {
+            library.update(cx, |home, cx| home.create_for_import(import, cx));
+        }
+    }
+
+    /// Home shows no status line, so what it must say goes in its own notice.
+    #[cfg(target_os = "linux")]
+    fn home_notice(&mut self, text: String, cx: &mut Context<Self>) {
+        match self.library.clone().filter(|_| self.home_shown()) {
+            Some(library) => library.update(cx, |home, cx| home.show_notice(text, cx)),
+            None => self.note(text, cx),
+        }
+    }
+
+    /// The project made for a Home import shows: bring the media in.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn import_home_media(&mut self, cx: &mut Context<Self>) {
+        let Some((project, import)) = self.media_after_open.take() else {
+            return;
+        };
+        if self.session.as_ref().is_none_or(|s| s.project != project) {
+            return;
+        }
+        match import.how {
+            HomeImportKind::Media => self.import_picked(import.paths, true, cx),
+            HomeImportKind::Folder => self.import(
+                ImportRequest {
+                    paths: import.paths,
+                    keep_folders: true,
+                    ..Default::default()
+                },
+                cx,
+            ),
+            HomeImportKind::Sequence => {
+                let at = Some((self.time(), None));
+                self.choose_sequence(import.paths, None, true, at, None, cx);
+            }
+            // `received` is held until the drop has looked its lease up again.
+            HomeImportKind::Dropped => self.import_dropped(import.paths, cx),
+        }
+        drop(import.received);
+    }
+
+    /// Files from the picker: kept folders, sequences and SVGs found off the
+    /// main thread, then imported into the project they were chosen for.
+    #[cfg(target_os = "linux")]
+    fn import_picked(&mut self, paths: Vec<PathBuf>, place: bool, cx: &mut Context<Self>) {
+        let Some(document) = self.published.as_ref().map(|p| p.snapshot.doc_id) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let mut plan = cx
+                .background_executor()
+                .spawn(async move { plan_import(paths, false) })
+                .await;
+            let _ = this.update(cx, |v, cx| {
                 if v.published
                     .as_ref()
                     .is_none_or(|p| p.snapshot.doc_id != document)
                 {
                     return;
                 }
-                match result {
-                    Ok(Some(paths)) if !paths.is_empty() => then(v, paths, document, cx),
-                    Err(error) => v.note(error.to_string(), cx),
-                    _ => {}
+                let place_at = (place && v.places_imports()).then(|| v.time());
+                if place && place_at.is_none() {
+                    v.place_svg_files(&mut plan.files, cx);
                 }
+                v.bring(
+                    plan,
+                    place_at.map(|at| (at, None)),
+                    None,
+                    None,
+                    SvgPlacement::default(),
+                    cx,
+                );
             });
         })
         .detach();
@@ -163,16 +334,9 @@ impl Controller {
         cx: &mut Context<Self>,
     ) {
         self.pick_import_paths(
-            crate::platform::PickKind::Files {
-                extensions: pm_builtins::media_import::extensions()
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect(),
-                multiple: replace.is_none(),
-                folders: false,
-            },
+            media_files(replace.is_none()),
             cx,
-            move |v, paths, document, cx| {
+            move |v, paths, _, cx| {
                 if replace.is_some() {
                     v.import(
                         ImportRequest {
@@ -182,35 +346,9 @@ impl Controller {
                         },
                         cx,
                     );
-                    return;
+                } else {
+                    v.import_picked(paths, place, cx);
                 }
-                cx.spawn(async move |this, cx| {
-                    let mut plan = cx
-                        .background_executor()
-                        .spawn(async move { plan_import(paths, false) })
-                        .await;
-                    let _ = this.update(cx, |v, cx| {
-                        if v.published
-                            .as_ref()
-                            .is_none_or(|p| p.snapshot.doc_id != document)
-                        {
-                            return;
-                        }
-                        let place_at = (place && v.places_imports()).then(|| v.time());
-                        if place && place_at.is_none() {
-                            v.place_svg_files(&mut plan.files, cx);
-                        }
-                        v.bring(
-                            plan,
-                            place_at.map(|at| (at, None)),
-                            None,
-                            None,
-                            SvgPlacement::default(),
-                            cx,
-                        );
-                    });
-                })
-                .detach();
             },
         );
     }
@@ -218,11 +356,7 @@ impl Controller {
     #[cfg(target_os = "linux")]
     pub(crate) fn pick_media_folder(&mut self, folder: Option<String>, cx: &mut Context<Self>) {
         self.pick_import_paths(
-            crate::platform::PickKind::Files {
-                extensions: vec![],
-                multiple: false,
-                folders: true,
-            },
+            media_folder(),
             cx,
             move |v, paths, _, cx| {
                 v.import(
@@ -964,10 +1098,18 @@ impl Controller {
             return;
         }
         if self.session.is_none() {
-            self.message = "Open a project before importing media".into();
-            cx.notify();
+            #[cfg(target_os = "linux")]
+            self.import_into_new_project(media, HomeImportKind::Dropped, cx);
+            #[cfg(not(target_os = "linux"))]
+            {
+                self.message = "Open a project before importing media".into();
+                cx.notify();
+            }
             return;
         }
+        // Over a project, Home would hide what the drop brings.
+        #[cfg(target_os = "linux")]
+        self.hide_home(cx);
         let (captions, media): (Vec<_>, Vec<_>) = media
             .into_iter()
             .partition(|p| crate::captions_panel::is_caption_file(p));

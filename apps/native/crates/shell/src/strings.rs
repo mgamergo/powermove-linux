@@ -37,6 +37,65 @@ fn boundary(text: &str, at: usize) -> bool {
 fn boundary_after(text: &str, at: usize) -> bool {
     text[at..].chars().next().is_none_or(|c| !c.is_alphanumeric())
 }
+/// `text` with its key glyphs written as this keyboard names them: panels
+/// write `⇧⌘Y`, which Linux shows as `Ctrl+Shift+Y`.
+#[cfg(target_os = "linux")]
+pub fn key_names(text: &str) -> Cow<'_, str> {
+    const MODIFIERS: [char; 4] = ['⌃', '⌥', '⇧', '⌘'];
+    if !text.contains(MODIFIERS) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if !MODIFIERS.contains(&ch) {
+            out.push(ch);
+            continue;
+        }
+        let mut held = vec![ch];
+        while let Some(next) = chars.next_if(|c| MODIFIERS.contains(c)) {
+            held.push(next);
+        }
+        let mut names = Vec::new();
+        if held.contains(&'⌘') || held.contains(&'⌃') {
+            names.push("Ctrl");
+        }
+        if held.contains(&'⌥') {
+            names.push("Alt");
+        }
+        if held.contains(&'⇧') {
+            names.push("Shift");
+        }
+        out.push_str(&names.join("+"));
+        // A key follows, or the modifiers stand alone ("⇧ faster", "⌘-drag").
+        let mut rest = chars.clone();
+        let key = rest.next();
+        let alone = match key {
+            None => true,
+            Some('-') => rest.next().is_some_and(char::is_alphabetic),
+            Some(c) => c.is_whitespace() || c == ')',
+        };
+        if !alone {
+            out.push('+');
+            let named = match key {
+                Some('↩') => "Enter",
+                Some('⌫') => "Backspace",
+                Some('⌦') => "Delete",
+                Some('⎋') => "Escape",
+                Some('⇥') => "Tab",
+                _ => continue,
+            };
+            chars.next();
+            out.push_str(named);
+        }
+    }
+    Cow::Owned(out)
+}
+#[cfg(not(target_os = "linux"))]
+pub fn key_names(text: &str) -> Cow<'_, str> {
+    Cow::Borrowed(text)
+}
+
 /// `text` with the renames applied at word boundaries, case as given (a
 /// plural takes its own entry: "Layers" → "Clips"), in one pass: at each
 /// place the longest phrase that starts there is replaced, and what a rename
@@ -76,6 +135,24 @@ pub fn apply(text: &str) -> Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn key_glyphs_are_named_as_on_a_linux_keyboard() {
+        for (glyphs, named) in [
+            ("⌘I", "Ctrl+I"),
+            ("⌥⇧⌘Y", "Ctrl+Alt+Shift+Y"),
+            ("Export (⌘E)", "Export (Ctrl+E)"),
+            ("Cite selection · ⌘⇧.", "Cite selection · Ctrl+Shift+."),
+            ("Show Graph Editor (⇧F3)", "Show Graph Editor (Shift+F3)"),
+            ("⇧ faster · ⌥ slower", "Shift faster · Alt slower"),
+            ("Click to insert · ⌘-drag to bend", "Click to insert · Ctrl-drag to bend"),
+            ("⌘-", "Ctrl+-"),
+            ("⌘↩", "Ctrl+Enter"),
+        ] {
+            assert_eq!(key_names(glyphs), named);
+        }
+        assert!(matches!(key_names("Layer 1"), Cow::Borrowed(_)));
+    }
     #[test]
     fn whole_words_and_phrases_are_renamed_longest_first() {
         let map: BTreeMap<String, String> = [

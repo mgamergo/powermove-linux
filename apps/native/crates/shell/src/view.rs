@@ -181,6 +181,10 @@ pub struct Editor {
     panel_redo: Vec<PanelHistoryEntry>,
     interface_history_pending: bool,
     focus: FocusHandle,
+    /// The window's root, always drawn: it has the keyboard when nothing else
+    /// does, so shortcuts work on Home and after a sheet or field is gone.
+    #[cfg(target_os = "linux")]
+    pub(crate) root_focus: FocusHandle,
     panel_focus: HashMap<String, FocusHandle>,
     panel_order: Vec<String>,
     /// The panel Ctrl-F6 moved to. Only it shows a focus ring, until a press.
@@ -382,6 +386,8 @@ impl Editor {
             panel_redo: Vec::new(),
             interface_history_pending: false,
             focus: cx.focus_handle(),
+            #[cfg(target_os = "linux")]
+            root_focus: cx.focus_handle(),
             panel_focus: HashMap::new(),
             ringed_panel: None,
             panel_order: vec![],
@@ -2443,12 +2449,18 @@ impl Editor {
         if window.has_active_prompt() {
             return false;
         }
-        if self
-            .integration
-            .as_ref()
-            .is_some_and(|integration| integration.modal_active(cx))
+        if let Some(integration) = self.integration.clone()
+            && integration.modal_active(cx)
         {
-            return false;
+            // An open menu is above the modal: Escape closes it first.
+            return host.borrow().menu_key(event, cx) || integration.modal_key(event, window, cx);
+        }
+        if host.borrow().palette_open() {
+            let (used, command) = host.borrow_mut().palette_key(event, window, cx);
+            if let Some(command) = command {
+                self.command(command, window, cx);
+            }
+            return used;
         }
         if event.keystroke.key == "escape"
             && self
@@ -2863,6 +2875,11 @@ impl Editor {
         let mut handled = true;
         match cmd.name.as_str() {
             "palette" => {
+                #[cfg(target_os = "linux")]
+                if let Some(h) = self.host.clone() {
+                    h.borrow_mut().open_palette(window, cx);
+                }
+                #[cfg(not(target_os = "linux"))]
                 if let Some(h) = &self.host {
                     let state = self.menu_state_with_focus(window, cx);
                     h.borrow_mut().open_palette(&state);
@@ -4591,7 +4608,8 @@ impl Render for Editor {
             .children(self.drag_overlay(w, cx));
         #[cfg(target_os = "linux")]
         let root = if let Some(host) = &self.host {
-            root.child(host.borrow().chrome(w, cx))
+            root.track_focus(&self.root_focus)
+                .child(host.borrow().chrome(w, cx))
                 .capture_key_down(cx.listener(|editor, event, window, cx| {
                     if editor.dispatch_linux_key(event, window, cx) {
                         cx.stop_propagation();

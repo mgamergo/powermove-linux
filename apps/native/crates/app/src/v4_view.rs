@@ -6611,6 +6611,12 @@ impl SurfaceView {
         else {
             return element;
         };
+        // Linux shows the Export sheet in a card inside the editor's window
+        // (`show_builtin`): the card places it.
+        #[cfg(target_os = "linux")]
+        if node.component == Some(Component::SheetAnchor) && self.publication.panel == "export" {
+            return element;
+        }
         let t = &self.table.tokens;
         let origin = self.origin.get();
         // In its own sheet window (Export) the sheet is the whole window.
@@ -7342,6 +7348,15 @@ impl SurfaceView {
             cx,
         );
         true
+    }
+
+    /// Whether the keyboard is on something in this view, which then hears
+    /// its own keys.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn holds_keyboard(&self, window: &Window, cx: &App) -> bool {
+        self.focus.values().any(|focus| focus.is_focused(window))
+            || self.controls.values().any(|control| control.read(cx).focused())
+            || self.fields.values().any(|field| field.read(cx).has_keyboard())
     }
 
     /// A key its window's root took while nothing in the panel was focused

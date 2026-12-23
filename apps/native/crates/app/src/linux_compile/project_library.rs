@@ -107,6 +107,12 @@ impl HomeOwner for ControllerHomeOwner {
         });
     }
 
+    fn import_media(&self, cx: &mut App) {
+        let _ = self.update(cx, |controller, _| {
+            controller.host.borrow().send_command("import", vec![]);
+        });
+    }
+
     fn open_sheet(
         &self,
         blueprint: SheetBlueprint,

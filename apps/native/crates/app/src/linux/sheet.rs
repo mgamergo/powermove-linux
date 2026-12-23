@@ -344,6 +344,8 @@ impl LinuxSheetHost {
                 .id("linux-modal-slot")
                 .absolute()
                 .inset_0()
+                // The window behind a sheet takes no clicks, drags or scrolls.
+                .occlude()
                 .child(content())
                 .into_any_element(),
         )
@@ -1599,6 +1601,8 @@ impl<T> Pipe for T {}
 
 impl Render for SheetPresenter {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The appearance may have changed since the window opened.
+        self.tokens = pm_shell::scale().clone();
         let Some((sheet, state)) = self.active() else {
             self.fields.clear();
             self.focus_handles.clear();

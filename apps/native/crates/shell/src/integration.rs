@@ -135,6 +135,13 @@ pub trait Integration {
     fn modal_active(&self, _cx: &App) -> bool {
         false
     }
+    /// A key pressed while [`Self::modal_active`], before the focused element
+    /// hears it: the modal's Escape works wherever the keyboard is. `true`
+    /// means the modal used it.
+    #[cfg(target_os = "linux")]
+    fn modal_key(&self, _event: &gpui::KeyDownEvent, _window: &mut Window, _cx: &mut App) -> bool {
+        false
+    }
     fn action_toast(&self, _cx: &mut App) -> Option<AnyElement> {
         None
     }
