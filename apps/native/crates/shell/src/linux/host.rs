@@ -558,7 +558,7 @@ impl Host {
         window: &mut Window,
         cx: &mut Context<Editor>,
     ) -> (bool, Option<Command>) {
-        let Some(palette) = self.palette.as_mut() else {
+        let Some(palette) = self.palette.as_ref() else {
             return (false, None);
         };
         match palette.key(event, cx) {

@@ -377,6 +377,16 @@ impl Controller {
         {
             return;
         }
+        // Workers cannot wake the main thread, so a task waits for the ticket.
+        if let Some(Ok(ticket)) = runtime.publish_speech_changes() {
+            let done = cx.background_spawn(async move { pollster::block_on(ticket).is_ok() });
+            let runtime = runtime.clone();
+            cx.spawn(async move |this, cx| {
+                done.await;
+                let _ = this.update(cx, |v, cx| v.drain_application_builtins(&runtime, cx));
+            })
+            .detach();
+        }
         let mut mounted = false;
         for publication in runtime.take_publications() {
             self.builtins
@@ -552,6 +562,8 @@ impl Controller {
             .modal()
             .reserve(ModalPlacement::Sheet(owner));
         self.builtins.settings_modal = Some(modal);
+        // A field behind the sheet stops taking what is typed.
+        window.blur(cx);
         self.builtins.settings_sheet_application = application;
         self.pro_media.refresh_usage();
         self.refresh_storage(cx);

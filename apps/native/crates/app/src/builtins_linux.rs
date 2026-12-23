@@ -1533,6 +1533,8 @@ impl Controller {
                 cx,
             );
             self.builtins.export_modal = Some(modal_id);
+            // A field behind the sheet stops taking what is typed.
+            window.blur(cx);
         }
         let facts = self.builtins_facts(cx);
         let panel = id.to_owned();

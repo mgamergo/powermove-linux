@@ -10,6 +10,7 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 use pm_design::Tokens;
+use std::cell::{Cell, RefCell};
 
 const WIDTH: f32 = 560.;
 const SHOWN_ROWS: f32 = 12.;
@@ -135,8 +136,8 @@ pub(crate) enum PaletteKey {
 pub(crate) struct Palette {
     rows: Vec<Row>,
     field: Entity<TextInputView>,
-    query: String,
-    selected: usize,
+    query: RefCell<String>,
+    selected: Cell<usize>,
     scroll: ScrollHandle,
     /// What had the keyboard before.
     focused: Option<FocusHandle>,
@@ -162,8 +163,8 @@ impl Palette {
         Self {
             rows,
             field,
-            query: String::new(),
-            selected: 0,
+            query: RefCell::default(),
+            selected: Cell::new(0),
             scroll: ScrollHandle::new(),
             focused,
             _changed: changed,
@@ -177,16 +178,17 @@ impl Palette {
         }
     }
 
-    pub(crate) fn key(&mut self, event: &KeyDownEvent, cx: &App) -> PaletteKey {
+    pub(crate) fn key(&self, event: &KeyDownEvent, cx: &App) -> PaletteKey {
         let stroke = &event.keystroke;
         let found = matches(&self.rows, &self.typed(cx));
         let last = found.len().saturating_sub(1);
         self.follow(cx);
+        let current = self.selected.get();
         let selected = match stroke.key.as_str() {
             "escape" => return PaletteKey::Close,
             "k" if stroke.modifiers.secondary() => return PaletteKey::Close,
             "enter" => {
-                return found.get(self.selected).map_or(PaletteKey::Used, |row| {
+                return found.get(current).map_or(PaletteKey::Used, |row| {
                     let row = &self.rows[*row];
                     PaletteKey::Run(Command {
                         name: row.name.clone(),
@@ -195,17 +197,17 @@ impl Palette {
                     })
                 });
             }
-            "down" if self.selected >= last => 0,
-            "down" => self.selected + 1,
-            "up" if self.selected == 0 => last,
-            "up" => self.selected - 1,
-            "pagedown" => (self.selected + SHOWN_ROWS as usize).min(last),
-            "pageup" => self.selected.saturating_sub(SHOWN_ROWS as usize),
+            "down" if current >= last => 0,
+            "down" => current + 1,
+            "up" if current == 0 => last,
+            "up" => current - 1,
+            "pagedown" => (current + SHOWN_ROWS as usize).min(last),
+            "pageup" => current.saturating_sub(SHOWN_ROWS as usize),
             // The keyboard stays in the field.
-            "tab" => self.selected,
+            "tab" => current,
             _ => return PaletteKey::Field,
         };
-        self.selected = selected;
+        self.selected.set(selected);
         self.scroll.scroll_to_item(selected);
         PaletteKey::Used
     }
@@ -215,11 +217,11 @@ impl Palette {
     }
 
     /// Another query starts again from its best row.
-    fn follow(&mut self, cx: &App) {
+    fn follow(&self, cx: &App) {
         let typed = self.typed(cx);
-        if typed != self.query {
-            self.query = typed;
-            self.selected = 0;
+        if typed != *self.query.borrow() {
+            self.query.replace(typed);
+            self.selected.set(0);
             self.scroll.scroll_to_item(0);
         }
     }
@@ -230,9 +232,9 @@ impl Palette {
         viewport: Size<Pixels>,
         cx: &mut Context<Editor>,
     ) -> impl IntoElement + use<> {
+        self.follow(cx);
         let typed = self.typed(cx);
-        // A query typed since the last key shows its best row as chosen.
-        let selected = if typed == self.query { self.selected } else { 0 };
+        let selected = self.selected.get();
         let found = matches(&self.rows, &typed);
         let (radius, inset) = (t.radius.lg, t.space.xs);
         let inner = px(t.radius.nested(radius, inset));
