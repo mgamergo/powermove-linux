@@ -295,6 +295,46 @@ fn resident_memory_over_budget_kills_and_reaps_the_process() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn a_worker_that_has_not_started_yet_is_not_charged_the_hosts_memory() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // The worker holds next to nothing. The host holds far more than the budget
+    // and keeps its memory map locked, which delays the worker leaving it.
+    const MAP: usize = 64 << 20;
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|threads| {
+        for _ in 0..8 {
+            threads.spawn(|| {
+                // SAFETY: a private anonymous mapping this thread alone uses.
+                unsafe {
+                    let map = libc::mmap(
+                        std::ptr::null_mut(),
+                        MAP,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                        -1,
+                        0,
+                    );
+                    assert_ne!(map, libc::MAP_FAILED);
+                    std::ptr::write_bytes(map.cast::<u8>(), 1, MAP);
+                    while !stop.load(Ordering::Relaxed) {
+                        libc::mprotect(map, MAP, libc::PROT_READ);
+                        libc::mprotect(map, MAP, libc::PROT_READ | libc::PROT_WRITE);
+                    }
+                    libc::munmap(map, MAP);
+                }
+            });
+        }
+        let pool = Pool::new(PathBuf::from("/bin/true"), 1).with_resident_limit(64 << 20);
+        let misread = (0..200)
+            .filter_map(|_| pool.run(request(SRC), Duration::from_secs(5)).err())
+            .find(|failure| failure.stage != FailureStage::CompilerProcess);
+        stop.store(true, Ordering::Relaxed);
+        assert!(misread.is_none(), "{misread:?}");
+    });
+}
+
+#[test]
 fn the_default_resident_budget_leaves_the_translation_stack_room_for_the_compile() {
     // The worker compiles on a `TRANSLATION_STACK` stack in the process the
     // monitor reads, so touched stack pages are already resident: a budget set

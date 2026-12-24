@@ -89,7 +89,7 @@ jobs:
           chmod 1777 /tmp
           apt-get update
           apt-get install --yes --no-install-recommends \
-            ca-certificates curl git jq nodejs python3 rustup unzip xz-utils zstd \
+            ca-certificates curl git jq python3 rustup unzip xz-utils zstd \
             build-essential pkg-config clang libclang-dev libpipewire-0.3-dev cmake \
             libdbus-1-dev dbus-x11 gnome-keyring libsecret-tools \
             libavcodec-dev libavformat-dev libavutil-dev libswscale-dev ffmpeg \
@@ -147,6 +147,11 @@ jobs:
           echo "VK_ICD_FILENAMES=$icd" >> "$GITHUB_ENV"
           echo "VK_DRIVER_FILES=$icd" >> "$GITHUB_ENV"
           vulkaninfo --summary | head -40
+      # Ubuntu's own Node is built without the TypeScript support the parity
+      # tests use.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - uses: oven-sh/setup-bun@v2
         with:
           # js/v4/bun.lock is lockfileVersion 2 (Bun 1.4 and later); the 1.3.14
