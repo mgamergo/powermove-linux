@@ -2853,7 +2853,7 @@ impl Editor {
         if let Some(host) = &self.host {
             host.borrow().canvas_focus.set(
                 window.focused(cx).is_none_or(|f| {
-                    f == self.focus || self.panel_focus.get("viewer").is_some_and(|p| *p == f)
+                    self.is_editor_focus(&f) || self.panel_focus.get("viewer").is_some_and(|p| *p == f)
                 }) && self.layout.open_panels().contains(&"viewer"),
             );
         }
@@ -3434,10 +3434,19 @@ impl Editor {
         self.tab_slides.snap();
     }
 
+    /// Whether `focus` is the editor itself, not a control in it: its own
+    /// handle, or on Linux the root that has the keyboard when nothing else does.
+    fn is_editor_focus(&self, focus: &FocusHandle) -> bool {
+        #[cfg(target_os = "linux")]
+        if *focus == self.root_focus {
+            return true;
+        }
+        *focus == self.focus
+    }
     fn shell_history_focus(&self, window: &Window, cx: &App) -> bool {
         window
             .focused(cx)
-            .is_none_or(|f| f == self.focus || f == self.workspace_focus)
+            .is_none_or(|f| self.is_editor_focus(&f) || f == self.workspace_focus)
             && self
                 .host
                 .as_ref()
@@ -5235,12 +5244,12 @@ impl Editor {
                 .get("viewer")
                 .is_some_and(|p| p.contains_focused(w, cx));
             h.canvas_focus.set(
-                viewer.is_some() && (in_viewer || w.focused(cx).is_none_or(|f| f == self.focus)),
+                viewer.is_some() && (in_viewer || w.focused(cx).is_none_or(|f| self.is_editor_focus(&f))),
             );
             h.publish_menu_state(&self.menu_state_with_focus(w, cx));
             h.keyboard_control_focus.set(control_has_keyboard(
                 w.focused(cx).is_some_and(|f| {
-                    f != self.focus && !self.panel_focus.values().any(|p| *p == f)
+                    !self.is_editor_focus(&f) && !self.panel_focus.values().any(|p| *p == f)
                 }),
                 in_viewer,
             ));
@@ -9238,6 +9247,33 @@ mod keyboard_tests {
                 }
             }
         });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[::core::prelude::v1::test]
+    fn the_root_with_the_keyboard_keeps_the_workspace_history() {
+        let mut cx = app();
+        let window = cx
+            .open_window(size(px(1440.), px(900.)), |_, cx| {
+                cx.new(|cx| {
+                    Editor::new(
+                        Tokens::new(pm_design::Scheme::Dark, Default::default()),
+                        None,
+                        cx,
+                    )
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |v, w, cx| {
+                w.focus(&v.root_focus, cx);
+                assert!(v.shell_history_focus(w, cx));
+                assert!(v.is_editor_focus(&v.root_focus));
+                w.focus(&v.panel_focus["timeline"].clone(), cx);
+                assert!(!v.shell_history_focus(w, cx));
+            })
+            .unwrap();
     }
 
     #[::core::prelude::v1::test]

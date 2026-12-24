@@ -568,6 +568,20 @@ impl SheetPresenter {
         }
     }
 
+    /// Draws the sheet, and the fields it already has, in `tokens`.
+    fn follow_tokens(&mut self, tokens: &pm_design::Tokens, cx: &mut Context<Self>) {
+        if self.tokens == *tokens {
+            return;
+        }
+        self.tokens = tokens.clone();
+        for slot in self.fields.values() {
+            slot.field.update(cx, |field, cx| {
+                field.tokens = tokens.clone();
+                cx.notify();
+            });
+        }
+    }
+
     fn active(&self) -> Option<(SheetId, Rc<RefCell<SheetState>>)> {
         self.registry
             .borrow()
@@ -1602,7 +1616,7 @@ impl<T> Pipe for T {}
 impl Render for SheetPresenter {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The appearance may have changed since the window opened.
-        self.tokens = pm_shell::scale().clone();
+        self.follow_tokens(pm_shell::scale(), cx);
         let Some((sheet, state)) = self.active() else {
             self.fields.clear();
             self.focus_handles.clear();
@@ -2034,6 +2048,14 @@ mod tests {
             host.mark_state(sheet, "expression"),
             Some((Some(5), pm_shell::scale().colors.danger))
         );
+
+        // A change of appearance reaches a field the open sheet already has.
+        let light = pm_design::Tokens::new(pm_design::Scheme::Light, Default::default());
+        vcx.update(|_, cx| probe.update(cx, |presenter, cx| presenter.follow_tokens(&light, cx)));
+        field.read_with(&vcx, |field, _| {
+            assert_eq!(field.tokens, light);
+            assert_eq!(field.editing_text(), "line one\nline two");
+        });
 
         vcx.update(|_, cx| {
             field.update(cx, |field, cx| field.commit(cx));

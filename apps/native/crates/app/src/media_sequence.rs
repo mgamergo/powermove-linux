@@ -502,6 +502,11 @@ impl Controller {
             .active(&owner)
             .is_some()
         {
+            self.note(
+                "The image sequence wasn’t imported: close the open dialog, then import it again."
+                    .into(),
+                cx,
+            );
             return;
         }
         let lease = crate::seams::file_drop::system_file_drops().lease_for_paths(&paths);
