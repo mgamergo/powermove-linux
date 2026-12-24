@@ -177,6 +177,8 @@ fn budget(pid: u32, deadline: Instant, resident_limit: u64) -> Result<Duration, 
     }
     #[cfg(target_os = "linux")]
     {
+        // Asked first: once the worker has its own memory it keeps it.
+        let borrowed = linux_borrows_host_memory(pid);
         let resident = match std::fs::read_to_string(format!("/proc/{pid}/status")) {
             Ok(status) => linux_resident_bytes(&status).or_else(|e| {
                 // /proc/status snapshots State and the memory map separately:
@@ -203,7 +205,7 @@ fn budget(pid: u32, deadline: Instant, resident_limit: u64) -> Result<Duration, 
                 format!("could not monitor compiler resident memory: {e}"),
             )
         })?;
-        if resident > resident_limit {
+        if resident > resident_limit && !borrowed {
             return Err(Failure::new(
                 FailureStage::CompilerResources,
                 format!(
@@ -213,6 +215,19 @@ fn budget(pid: u32, deadline: Instant, resident_limit: u64) -> Result<Duration, 
         }
     }
     Ok(left.min(WATCH_INTERVAL))
+}
+
+/// Whether the worker is still on the address space it borrowed from this
+/// process. Spawning returns while the kernel is replacing it, and a host busy
+/// mapping memory can hold that up; until then /proc shows the host's size, and
+/// its command line, as the worker's.
+#[cfg(target_os = "linux")]
+fn linux_borrows_host_memory(pid: u32) -> bool {
+    let own = std::fs::read("/proc/self/cmdline").unwrap_or_default();
+    let Ok(worker) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+        return false;
+    };
+    worker.is_empty() || worker == own
 }
 
 #[cfg(target_os = "linux")]
