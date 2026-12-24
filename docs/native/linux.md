@@ -323,6 +323,12 @@ to tell a dead writer from a reused process number.
 
 ## Linux packages
 
+The published tarball and AppImage are built on Ubuntu 26.04 and use the
+system's libraries. They need glibc 2.43 or newer, FFmpeg 8
+(`libavcodec.so.62`), OpenEXR 3.1 and a Vulkan driver. They do not start on a
+distribution with other FFmpeg or OpenEXR versions, such as Arch with FFmpeg 9.
+There, build the package from source with the command below.
+
 `apps/native/packaging/linux/package.py` builds the release editor and shader
 compiler, then writes a tarball and, when appimagetool is available, an
 AppImage. The package script copies the host's `ffmpeg` and `ffprobe` tools
