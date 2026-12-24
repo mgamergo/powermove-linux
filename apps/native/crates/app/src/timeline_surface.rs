@@ -886,9 +886,7 @@ impl TimelineSurface {
             layer_column,
             column_chosen: false,
         };
-        #[cfg(target_os = "macos")]
         outline.column.set(layer_column as f32);
-        #[cfg(target_os = "macos")]
         outline.bind_surface(cx.entity().downgrade());
         timeline_opened();
         let mut this = Self {
@@ -1127,7 +1125,6 @@ impl TimelineSurface {
             let column = column.max(least_layer_column(&self.tokens.metrics));
             self.view.layer_column = column;
             self.view.column_chosen = true;
-            #[cfg(target_os = "macos")]
             self.outline.column.set(column as f32);
         }
     }
@@ -1220,7 +1217,6 @@ impl TimelineSurface {
             self.frame = None;
             self.graph = None;
             self.graph_fitted = None;
-            #[cfg(target_os = "macos")]
             self.outline.clear_composition(cx);
             cx.notify();
         }
@@ -1544,7 +1540,6 @@ impl TimelineSurface {
         self.graph_axis = false;
         self.graph_active_handle = None;
         self.readout = None;
-        #[cfg(target_os = "macos")]
         self.outline.layer_dragged.set(false);
         match gesture {
             Gesture::Dragging { .. } => {
@@ -2017,21 +2012,14 @@ impl TimelineSurface {
             }
         }
         if stepped && moved_y {
-            #[cfg(target_os = "linux")]
-            {
-                stepped = step(&self.rows_handle, point(px(0.), px(-y)), window, cx);
-            }
-            #[cfg(target_os = "macos")]
-            {
-                stepped = step(&self.rows_handle, point(px(0.), px(-y)), window, cx)
-                    && self.outline.step(
-                        y,
-                        self.visible_rows(),
-                        (f32::from(self.bounds.size.height) - self.tokens.metrics.ruler) as f64,
-                        window,
-                        cx,
-                    );
-            }
+            stepped = step(&self.rows_handle, point(px(0.), px(-y)), window, cx)
+                && self.outline.step(
+                    y,
+                    self.visible_rows(),
+                    (f32::from(self.bounds.size.height) - self.tokens.metrics.ruler) as f64,
+                    window,
+                    cx,
+                );
             if stepped {
                 let next_thumb = bar.rows_thumb();
                 stepped = match (self.rows_thumb_drawn, next_thumb) {
@@ -2096,7 +2084,6 @@ impl TimelineSurface {
         next.bars = bars;
         let next = Arc::new(next);
         self.scene = Some(next.clone());
-        #[cfg(target_os = "macos")]
         self.outline.set_scene(Some(next));
         if seen {
             self.frame = None;
@@ -2111,7 +2098,6 @@ impl TimelineSurface {
     }
     fn changed(&mut self, persist: bool, cx: &mut Context<Self>) {
         self.frame = None;
-        #[cfg(target_os = "macos")]
         if let Some((y, column, rows)) = self.changed_outline_geometry() {
             self.outline.scrolled(y, column, rows, cx);
         }
@@ -2448,7 +2434,6 @@ impl TimelineSurface {
             self.model = model.clone();
             self.expanded_properties.set(self.has_expanded_properties());
             self.scene = Some(self.with_focus(built.scene));
-            #[cfg(target_os = "macos")]
             self.outline.set_scene(self.scene.clone());
             self.install_graph(built.graph);
             self.frame = None;
@@ -2476,7 +2461,6 @@ impl TimelineSurface {
             cx.defer(move |cx| delegate.timeline_outline(model, refresh, cx));
         }
         if refresh {
-            #[cfg(target_os = "macos")]
             self.outline.reconcile_timeline(cx);
             // Never let a stale/mismatched outline publication hold `pending_scene`
             // indefinitely and freeze timeline clicks while hovers keep running.
@@ -2620,7 +2604,6 @@ impl TimelineSurface {
             self.pending_scene_fallback = None;
             return;
         }
-        #[cfg(target_os = "macos")]
         if !self.outline.covers(
             &built.model,
             &built.scene,
@@ -2704,7 +2687,6 @@ impl TimelineSurface {
         cx.defer(move |cx| delegate.tracks_view(view, cx));
         self.scene = Some(self.with_focus(built.scene.clone()));
         self.install_graph(built.graph);
-        #[cfg(target_os = "macos")]
         self.outline.set_scene(self.scene.clone());
         self.frame = None;
         self.clamp_scroll();
@@ -2831,7 +2813,6 @@ impl TimelineSurface {
             self.clamp_time();
             // The viewport can clamp vertical scroll without a wheel event.
             // Publish its native geometry after this render releases the view.
-            #[cfg(target_os = "macos")]
             if let Some((y, column, rows)) = self.changed_outline_geometry() {
                 let outline = self.outline.clone();
                 cx.defer(move |cx| outline.scrolled(y, column, rows, cx));
@@ -5107,7 +5088,6 @@ impl TimelineSurface {
             let locked = locked_id.is_some();
             if !locked {
                 self.cursor = CursorStyle::ClosedHand;
-                #[cfg(target_os = "macos")]
                 self.outline.layer_dragged.set(true);
             }
             self.gesture = if locked {
@@ -7031,7 +7011,6 @@ impl TimelineSurface {
         self.focused = focused;
         if let Some(scene) = self.scene.take() {
             let scene = self.with_focus(scene);
-            #[cfg(target_os = "macos")]
             self.outline.set_scene(Some(scene.clone()));
             self.scene = Some(scene);
             self.frame = None;

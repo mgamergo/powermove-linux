@@ -31,6 +31,8 @@ pub(crate) trait HomeOwner {
     fn focus_project(&self, project: &str, cx: &mut App);
     fn reveal(&self, path: &Path, cx: &mut App);
     fn open_project_file(&self, path: PathBuf, cx: &mut App);
+    /// File ▸ Import….
+    fn import_media(&self, cx: &mut App);
     fn open_sheet(
         &self,
         blueprint: SheetBlueprint,
@@ -69,6 +71,8 @@ pub(crate) struct PreparedOpen {
     pub file: Option<PathBuf>,
     pub new_window: bool,
     pub created: bool,
+    /// Media the project was created for.
+    pub import: Option<crate::media_import::HomeImport>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -131,6 +135,8 @@ pub(crate) struct LinuxHome {
     focus: FocusHandle,
     notice: Option<String>,
     new_project_sheet: Option<SheetId>,
+    /// Media the New Project sheet's project is for.
+    import: Option<crate::media_import::HomeImport>,
     rename_sheet: Option<SheetId>,
     delete_toast: Option<Entity<crate::action_toast::ToastView>>,
     layout: Layout,
@@ -213,6 +219,7 @@ impl LinuxHome {
             focus: cx.focus_handle().tab_stop(true),
             notice: None,
             new_project_sheet: None,
+            import: None,
             rename_sheet: None,
             delete_toast: None,
             layout: preferences.layout,
@@ -372,6 +379,33 @@ impl LinuxHome {
         self.pump(cx);
     }
 
+    /// A project with the default format, for media brought to Home. When it
+    /// can't be made, the sheet stays up and its Create button tries again.
+    pub(crate) fn create_for_import(
+        &mut self,
+        import: crate::media_import::HomeImport,
+        cx: &mut Context<Self>,
+    ) {
+        let owner = self.owner.window_key().to_string();
+        let default = crate::project_library_shared::default_format();
+        if self.controller.begin_new(owner, None, &default).is_err() {
+            self.show_notice("Finish the sheet that is already open first.".into(), cx);
+            return;
+        }
+        self.import = Some(import);
+        self.pump(cx);
+        if self.controller.create().is_err() {
+            self.notice = Some("The project couldn’t be created.".into());
+        }
+        self.sync_new_project_buttons(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn show_notice(&mut self, text: String, cx: &mut Context<Self>) {
+        self.notice = Some(text);
+        cx.notify();
+    }
+
     fn pick_project_file(&mut self, cx: &mut Context<Self>) {
         let owner = self.owner.clone();
         let chosen = {
@@ -485,6 +519,7 @@ impl LinuxHome {
                     created,
                 } => {
                     self.close_new_project(cx);
+                    let import = self.import.take().filter(|_| created);
                     self.owner.open_prepared(
                         PreparedOpen {
                             reply,
@@ -492,6 +527,7 @@ impl LinuxHome {
                             file,
                             new_window,
                             created,
+                            import,
                         },
                         cx,
                     );
@@ -723,6 +759,7 @@ impl LinuxHome {
                 return false;
             }
             self.controller.escape();
+            self.import = None;
             self.owner.sheet_close(sheet, cx);
             self.new_project_sheet = None;
             self.pump(cx);
@@ -1190,6 +1227,14 @@ impl LinuxHome {
                         |home, cx| home.pick_project_file(cx),
                     ))
                     .child(self.button(
+                        "home-import",
+                        "Import Media…",
+                        tokens,
+                        false,
+                        cx,
+                        |home, cx| home.owner.import_media(cx),
+                    ))
+                    .child(self.button(
                         "home-new-project",
                         "New Project",
                         tokens,
@@ -1506,6 +1551,10 @@ mod tests {
             self.events
                 .borrow_mut()
                 .push(format!("open-file:{}", path.display()));
+        }
+
+        fn import_media(&self, _cx: &mut App) {
+            self.events.borrow_mut().push("import-media".into());
         }
 
         fn open_sheet(

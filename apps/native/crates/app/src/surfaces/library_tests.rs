@@ -1043,6 +1043,27 @@ fn open_in_new_window_asks_for_a_window_of_its_own() {
 }
 
 #[test]
+fn a_new_window_that_focused_an_open_project_does_not_move_the_next_one() {
+    use pm_kernel::{locks::OpenDecision, session::ShellReply};
+    for first in [Ok(Outcome::Focus("b".into())), Err(Failure::Busy)] {
+        let mut c = ready();
+        c.menu("b", MenuAction::OpenNewWindow).unwrap();
+        let serial = c.port.sent.last().unwrap().serial;
+        complete(&mut c, serial, first);
+        c.take_effects();
+        c.begin_new("owner".into(), None, &format()).unwrap();
+        c.create().unwrap();
+        let serial = c.port.sent.last().unwrap().serial;
+        let reply = ShellReply::Library(OpenDecision::Writable);
+        complete(&mut c, serial, Ok(Outcome::Opened(reply)));
+        assert!(c.take_effects().iter().any(|e| matches!(
+            e,
+            HostEffect::OpenEditor { new_window: false, .. }
+        )));
+    }
+}
+
+#[test]
 fn delete_toast_follows_successful_home_trash_and_undo_uses_put_back() {
     let mut c = ready();
     c.menu("a", MenuAction::Trash).unwrap();

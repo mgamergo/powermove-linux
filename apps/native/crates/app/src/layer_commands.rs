@@ -3301,7 +3301,7 @@ const DOCUMENT: &[&str] = &[
 /// arriving, it waits for it (`Controller::command`) instead of finding none.
 pub fn waits_for_project(name: &str) -> bool {
     let keyframe_sheet = crate::dialogs::keyframe_sheet_model::Kind::of(name).is_some();
-    DOCUMENT.contains(&name) || name == "export" || keyframe_sheet
+    DOCUMENT.contains(&name) || matches!(name, "export" | "import") || keyframe_sheet
 }
 
 /// The sheet's starting state; Leave All Attributes needs one layer with a source.

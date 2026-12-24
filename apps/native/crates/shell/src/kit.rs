@@ -2902,12 +2902,19 @@ impl Render for Tip {
         div().pt(px(t.space.md)).pl(px(t.space.xs)).child(bubble)
     }
 }
+/// The keys a tooltip names, as this platform's keyboard names them.
+fn key_names(text: SharedString) -> SharedString {
+    match crate::strings::key_names(&text) {
+        std::borrow::Cow::Owned(text) => text.into(),
+        std::borrow::Cow::Borrowed(_) => text,
+    }
+}
 /// A tooltip builder naming a control's action.
 pub fn tooltip(
     t: &Tokens,
     text: impl Into<SharedString>,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-    let (tokens, text) = (t.clone(), text.into());
+    let (tokens, text) = (t.clone(), key_names(text.into()));
     move |_, cx| {
         cx.new(|_| Tip {
             text: text.clone(),
@@ -2923,7 +2930,7 @@ pub fn tooltip_with_controls(
     controls: &ControlStyleRegistry,
     text: impl Into<SharedString>,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-    let (tokens, controls, text) = (t.clone(), controls.clone(), text.into());
+    let (tokens, controls, text) = (t.clone(), controls.clone(), key_names(text.into()));
     move |_, cx| {
         cx.new(|_| Tip {
             text: text.clone(),

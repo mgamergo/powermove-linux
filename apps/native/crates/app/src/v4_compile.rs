@@ -1429,7 +1429,8 @@ fn compile(
             Some(if KEEP_WORDS.get() {
                 node.text.clone().into()
             } else {
-                pm_shell::strings::apply(&node.text).into_owned().into()
+                let words = pm_shell::strings::apply(&node.text);
+                pm_shell::strings::key_names(&words).into_owned().into()
             })
         } else if component == Some(Component::PopUpButton) {
             popup_title(node)

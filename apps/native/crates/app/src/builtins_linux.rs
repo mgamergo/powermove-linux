@@ -1120,6 +1120,9 @@ impl Controller {
         if shown && std::mem::take(&mut self.workspace_after_open) {
             self.host.borrow().send_command("bringWorkspace", vec![]);
         }
+        if shown && self.media_after_open.as_ref().is_some_and(|(p, _)| p == project) {
+            self.host.borrow().send_command("importHomeMedia", vec![]);
+        }
     }
 
     /// Publishes current project facts to every mounted builtin panel.
@@ -1205,6 +1208,24 @@ impl Controller {
         let Some(runtime) = self.builtins.runtime.clone() else {
             return;
         };
+        // The Export sheet's checks and speech model downloads finish on their
+        // workers. Their new state is published here, then drained as any other
+        // publication. Workers cannot wake the main thread, so a task waits.
+        for ticket in [
+            runtime.publish_finished_checks(),
+            runtime.publish_speech_changes(),
+        ]
+        .into_iter()
+        .flatten()
+        .flatten()
+        {
+            let done = cx.background_spawn(async move { pollster::block_on(ticket).is_ok() });
+            cx.spawn(async move |this, cx| {
+                done.await;
+                let _ = this.update(cx, |v, cx| v.drain_builtins(cx));
+            })
+            .detach();
+        }
         let mut mounted = false;
         for publication in runtime.take_publications() {
             if !runtime.is_panel_generation(&publication.panel, publication.generation) {
@@ -1499,6 +1520,7 @@ impl Controller {
                         .justify_center()
                         .child(
                             gpui::div()
+                                .debug_selector(|| "export-card".into())
                                 .w(gpui::px(width))
                                 .h(gpui::px(height))
                                 .rounded(gpui::px(radius))
@@ -1511,6 +1533,8 @@ impl Controller {
                 cx,
             );
             self.builtins.export_modal = Some(modal_id);
+            // A field behind the sheet stops taking what is typed.
+            window.blur(cx);
         }
         let facts = self.builtins_facts(cx);
         let panel = id.to_owned();

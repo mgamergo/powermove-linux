@@ -11,7 +11,7 @@ native input methods, graphical output or media playback on hardware.
 | --- | --- |
 | Setup | `welcome_only_on_normal_launch_before_completion` checks launch filtering. `first_run_presents_the_shared_welcome_and_completes_non_account_steps` checks keyboard navigation, saving and dismissal. |
 | Project window | `parity_open_new_project`, `parity_open_file_project`, `parity_open_from_library`, `parity_second_instance_handoff` `save_as_switches_the_active_file_and_preserves_the_original` and `parity_close_save_dont_save_and_cancel` |
-| Media | `parity_import_media_image_and_video`, `import_folder_and_sequence_commands_open_their_own_pickers` and `media_refresh_notices_a_modified_source_file` |
+| Media | `import_on_home_makes_a_project_for_the_media`, `parity_import_media_image_and_video`, `import_folder_and_sequence_commands_open_their_own_pickers` and `media_refresh_notices_a_modified_source_file` |
 | Source preview | `project_panel_source_preview_seeks_and_cancels_on_close` checks panel requests. `source_picture_seeks_sequence_frames_and_honours_cancellation` checks decoded frame colours and cancellation. |
 | Timeline | `parity_layer_edit_add_move_delete_and_undo_redo` and `parity_timeline_trim_split_and_move` |
 | Export | `parity_export_immediate` and `parity_export_queued` exercise the coordinator with a test engine. `portable_video_round_trips_picture_and_sound` embeds video, deletes its source, reopens the project through the CLI and checks the exported frames and audio. |

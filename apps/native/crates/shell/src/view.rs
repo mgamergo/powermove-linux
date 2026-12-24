@@ -181,6 +181,10 @@ pub struct Editor {
     panel_redo: Vec<PanelHistoryEntry>,
     interface_history_pending: bool,
     focus: FocusHandle,
+    /// The window's root, always drawn: it has the keyboard when nothing else
+    /// does, so shortcuts work on Home and after a sheet or field is gone.
+    #[cfg(target_os = "linux")]
+    pub(crate) root_focus: FocusHandle,
     panel_focus: HashMap<String, FocusHandle>,
     panel_order: Vec<String>,
     /// The panel Ctrl-F6 moved to. Only it shows a focus ring, until a press.
@@ -382,6 +386,8 @@ impl Editor {
             panel_redo: Vec::new(),
             interface_history_pending: false,
             focus: cx.focus_handle(),
+            #[cfg(target_os = "linux")]
+            root_focus: cx.focus_handle(),
             panel_focus: HashMap::new(),
             ringed_panel: None,
             panel_order: vec![],
@@ -2443,12 +2449,18 @@ impl Editor {
         if window.has_active_prompt() {
             return false;
         }
-        if self
-            .integration
-            .as_ref()
-            .is_some_and(|integration| integration.modal_active(cx))
+        if let Some(integration) = self.integration.clone()
+            && integration.modal_active(cx)
         {
-            return false;
+            // An open menu is above the modal: Escape closes it first.
+            return host.borrow().menu_key(event, cx) || integration.modal_key(event, window, cx);
+        }
+        if host.borrow().palette_open() {
+            let (used, command) = host.borrow_mut().palette_key(event, window, cx);
+            if let Some(command) = command {
+                self.command(command, window, cx);
+            }
+            return used;
         }
         if event.keystroke.key == "escape"
             && self
@@ -2841,7 +2853,7 @@ impl Editor {
         if let Some(host) = &self.host {
             host.borrow().canvas_focus.set(
                 window.focused(cx).is_none_or(|f| {
-                    f == self.focus || self.panel_focus.get("viewer").is_some_and(|p| *p == f)
+                    self.is_editor_focus(&f) || self.panel_focus.get("viewer").is_some_and(|p| *p == f)
                 }) && self.layout.open_panels().contains(&"viewer"),
             );
         }
@@ -2863,6 +2875,11 @@ impl Editor {
         let mut handled = true;
         match cmd.name.as_str() {
             "palette" => {
+                #[cfg(target_os = "linux")]
+                if let Some(h) = self.host.clone() {
+                    h.borrow_mut().open_palette(window, cx);
+                }
+                #[cfg(not(target_os = "linux"))]
                 if let Some(h) = &self.host {
                     let state = self.menu_state_with_focus(window, cx);
                     h.borrow_mut().open_palette(&state);
@@ -3417,10 +3434,19 @@ impl Editor {
         self.tab_slides.snap();
     }
 
+    /// Whether `focus` is the editor itself, not a control in it: its own
+    /// handle, or on Linux the root that has the keyboard when nothing else does.
+    fn is_editor_focus(&self, focus: &FocusHandle) -> bool {
+        #[cfg(target_os = "linux")]
+        if *focus == self.root_focus {
+            return true;
+        }
+        *focus == self.focus
+    }
     fn shell_history_focus(&self, window: &Window, cx: &App) -> bool {
         window
             .focused(cx)
-            .is_none_or(|f| f == self.focus || f == self.workspace_focus)
+            .is_none_or(|f| self.is_editor_focus(&f) || f == self.workspace_focus)
             && self
                 .host
                 .as_ref()
@@ -4591,7 +4617,8 @@ impl Render for Editor {
             .children(self.drag_overlay(w, cx));
         #[cfg(target_os = "linux")]
         let root = if let Some(host) = &self.host {
-            root.child(host.borrow().chrome(w, cx))
+            root.track_focus(&self.root_focus)
+                .child(host.borrow().chrome(w, cx))
                 .capture_key_down(cx.listener(|editor, event, window, cx| {
                     if editor.dispatch_linux_key(event, window, cx) {
                         cx.stop_propagation();
@@ -5217,12 +5244,12 @@ impl Editor {
                 .get("viewer")
                 .is_some_and(|p| p.contains_focused(w, cx));
             h.canvas_focus.set(
-                viewer.is_some() && (in_viewer || w.focused(cx).is_none_or(|f| f == self.focus)),
+                viewer.is_some() && (in_viewer || w.focused(cx).is_none_or(|f| self.is_editor_focus(&f))),
             );
             h.publish_menu_state(&self.menu_state_with_focus(w, cx));
             h.keyboard_control_focus.set(control_has_keyboard(
                 w.focused(cx).is_some_and(|f| {
-                    f != self.focus && !self.panel_focus.values().any(|p| *p == f)
+                    !self.is_editor_focus(&f) && !self.panel_focus.values().any(|p| *p == f)
                 }),
                 in_viewer,
             ));
@@ -9220,6 +9247,33 @@ mod keyboard_tests {
                 }
             }
         });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[::core::prelude::v1::test]
+    fn the_root_with_the_keyboard_keeps_the_workspace_history() {
+        let mut cx = app();
+        let window = cx
+            .open_window(size(px(1440.), px(900.)), |_, cx| {
+                cx.new(|cx| {
+                    Editor::new(
+                        Tokens::new(pm_design::Scheme::Dark, Default::default()),
+                        None,
+                        cx,
+                    )
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |v, w, cx| {
+                w.focus(&v.root_focus, cx);
+                assert!(v.shell_history_focus(w, cx));
+                assert!(v.is_editor_focus(&v.root_focus));
+                w.focus(&v.panel_focus["timeline"].clone(), cx);
+                assert!(!v.shell_history_focus(w, cx));
+            })
+            .unwrap();
     }
 
     #[::core::prelude::v1::test]

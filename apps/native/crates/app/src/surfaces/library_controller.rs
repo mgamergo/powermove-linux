@@ -486,6 +486,9 @@ impl<P: LibraryPort> LibraryController<P> {
                 continue;
             }
             let request = self.mutation.take().expect("matching request");
+            // Only this request asked for the window: a project that was
+            // focused instead, or failed, must not pass it to the next one.
+            let new_window = std::mem::take(&mut self.open_new_window);
             match completion.result {
                 Ok(outcome) => {
                     if let Command::Trash(id) = &request.command {
@@ -522,7 +525,7 @@ impl<P: LibraryPort> LibraryController<P> {
                                 reply,
                                 name,
                                 file,
-                                new_window: std::mem::take(&mut self.open_new_window),
+                                new_window,
                                 created: matches!(request.command, Command::Create(_)),
                             });
                         }
