@@ -1,5 +1,5 @@
 # Native Linux tests: builds and tests the Linux desktop crates on
-# ubuntu-latest with lavapipe, so a pull request that touches the port is
+# an instabox machine with lavapipe, so a pull request that touches the port is
 # checked by CI instead of the maintainer's laptop (docs/plan.md, item B3).
 # Test only: this workflow never builds a release, publishes or dispatches
 # anything.
@@ -25,9 +25,12 @@ concurrency:
   cancel-in-progress: true
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # A fresh instabox machine (8 vCPU, 16 GB, GitHub's ubuntu-24.04 tools),
+    # deleted when the job ends. It has the memory ubuntu-latest has; the
+    # 4 vCPU size has only half of it.
+    runs-on: instabox-large
     # A cold native workspace debug build (GPUI, wgpu, the pinned V8 archive
-    # and the FFmpeg bindings) takes most of the 4-core runner's time. Three of
+    # and the FFmpeg bindings) took most of a 4-core runner's time. Three of
     # the suites below are engine-workspace steps, and engine/Cargo.toml builds
     # its test profile at opt-level 2, so they also compile an optimized engine
     # tree the app-workspace build does not produce; like the other quick
@@ -47,7 +50,7 @@ jobs:
     env:
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: '0'
-      CARGO_BUILD_JOBS: '4'
+      CARGO_BUILD_JOBS: '8'
       # One target dir for every step, so the suites share one build and the
       # cache keeps it across runs.
       CARGO_TARGET_DIR: ${{ github.workspace }}/target/native
