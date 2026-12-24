@@ -1,6 +1,6 @@
 # Native and WebAssembly builds of the evaluator must answer bit-identically
 # (docs/rust-engine.md, section 7 "Determinism"; the Phase 1 gate "native and
-# WASM bit-identical"). Unit-level only: no corpus, no secrets, hosted runner
+# WASM bit-identical"). Unit-level only: no corpus, no secrets, ephemeral runner
 # (section 19, decision 20).
 name: Engine wasm identity
 on:
@@ -23,7 +23,7 @@ permissions:
 jobs:
   identity:
     # The reference architecture (aarch64-apple-darwin, section 19).
-    runs-on: macos-15
+    runs-on: instabox-macos
     timeout-minutes: 60
     env:
       CARGO_TERM_COLOR: never

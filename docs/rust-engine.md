@@ -1375,11 +1375,12 @@ bulk data through shared surfaces or cache files.
 ### Packaging and CI
 
 - Pinned Rust toolchain; `aarch64-apple-darwin` first.
-- **Reference machines (decision 20):** no self-hosted runners on the public
-  repository. Hosted runners run unit, lint, and build jobs. Parity and performance
+- **Reference machines (decision 20):** no persistent self-hosted runners on the
+  public repository. Pull request checks run unit, lint, and build jobs on instabox,
+  which gives each job a fresh machine and deletes it when the job ends. Parity and performance
   gates run locally on the reference machines with a pinned Blender LTS; the private
-  corpus never leaves them; each PR carries the gate report. If self-hosted runners are
-  added later, they run only on trusted events, as ephemeral VMs, or from a private
+  corpus never leaves them; each PR carries the gate report. If other self-hosted runners
+  are added later, they run only on trusted events, as ephemeral VMs, or from a private
   mirror.
 - `pm-node` and `pm-bridge` are napi-rs addons in `asarUnpack`, signed with the Team
   ID and hardened runtime; `apps/desktop/scripts/release-mac.mjs` verification is
@@ -2153,7 +2154,7 @@ The owner delegated these decisions on 2026-10-11, except the ones marked **Open
 | 17 | 3D tone curves | ACES Filmic for Native and AgX for Blender at cutover; unified after |
 | 18 | Engine-side feature policy | From Phase 0, features touching the engine land with corpus cases and port notes; hard freeze from Phase 3a to 5b. This binds work by the owner and other agents on main |
 | 19 | Shader fallback runner | Keep a minimal in-renderer GLSL runner for shaders that fail translation |
-| 20 | CI hardware | No self-hosted runners on the public repository. Hosted runners run unit, lint, and build jobs; parity and performance gates run locally on the reference machines and their reports are attached to each PR |
+| 20 | CI hardware | No persistent self-hosted runners on the public repository. Ephemeral instabox machines run unit, lint, and build jobs; parity and performance gates run locally on the reference machines and their reports are attached to each PR |
 | 21 | Worker models | Coding agents for implementation and reviews |
 | 22 | FFmpeg ProRes decoder | Kept in our FFmpeg build for agent media tools; the engine decodes ProRes only through VideoToolbox (Phase 0 amendment 13) |
 
