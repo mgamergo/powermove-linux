@@ -25,10 +25,12 @@ concurrency:
   cancel-in-progress: true
 jobs:
   test:
-    # A fresh instabox machine (8 vCPU, 16 GB, GitHub's ubuntu-24.04 tools),
-    # deleted when the job ends. It has the memory ubuntu-latest has; the
-    # 4 vCPU size has only half of it.
+    # A fresh instabox machine (8 vCPU, 16 GB), deleted when the job ends. The
+    # 4 vCPU size has only 8 GB, half of what ubuntu-latest has.
     runs-on: instabox-large
+    # The machine itself is Ubuntu 24.04, whose FFmpeg 6.1 is too old for
+    # pm-media. Build and test on 26.04, the release docs/native/linux.md names.
+    container: public.ecr.aws/docker/library/ubuntu:26.04
     # A cold native workspace debug build (GPUI, wgpu, the pinned V8 archive
     # and the FFmpeg bindings) took most of a 4-core runner's time. Three of
     # the suites below are engine-workspace steps, and engine/Cargo.toml builds
@@ -51,9 +53,7 @@ jobs:
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: '0'
       CARGO_BUILD_JOBS: '8'
-      # One target dir for every step, so the suites share one build and the
-      # cache keeps it across runs.
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target/native
+      LANG: C.UTF-8
       # Software Vulkan (lavapipe from mesa-vulkan-drivers). Nothing in this
       # job has a GPU: the window and viewer tests that need one are gated in
       # code, not skipped here. The lavapipe ICD's exact file name is
@@ -65,9 +65,37 @@ jobs:
       # pm-media's build script falls back to pkg-config for the same build.
       PM_FFMPEG_DIR: /usr
     steps:
+      # The container image is bare: git has to be there before the checkout.
+      - name: System libraries and software Vulkan
+        shell: bash
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install --yes --no-install-recommends \
+            ca-certificates curl git jq nodejs rustup unzip xz-utils zstd \
+            build-essential pkg-config clang libclang-dev libpipewire-0.3-dev cmake \
+            libdbus-1-dev dbus-x11 gnome-keyring libsecret-tools \
+            libavcodec-dev libavformat-dev libavutil-dev libswscale-dev ffmpeg \
+            libdav1d-dev libopenexr-dev libturbojpeg0-dev \
+            libasound2-dev libfontconfig1-dev fonts-dejavu-core \
+            libwayland-dev libxcb1-dev libxcb-xkb-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libvulkan1 mesa-vulkan-drivers vulkan-tools
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Workspace paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The runner user owns the checkout and the container runs as root.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          # One target dir for every step, so the suites share one build and the
+          # cache keeps it across runs. Set here because the github.workspace
+          # expression is the machine's path, not the container's.
+          echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target/native" >> "$GITHUB_ENV"
       # The shallow checkout lacks the original desktop readers. Load their
       # exact revisions and verify the entry points by blob ID. The blob filter
       # also lets Git retrieve the other pinned test sources on demand.
@@ -82,20 +110,6 @@ jobs:
             = 210ab04352befb49bcc5e0d0831b3f00a3567cc4
           test "$(git rev-parse "$v13:apps/desktop/src/main/storage-codec.ts")" \
             = 0c097493ec2dce4ab88a937a78f5fa38975cfb1e
-      - name: System libraries and software Vulkan
-        shell: bash
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends \
-            build-essential pkg-config clang libclang-dev libpipewire-0.3-dev cmake \
-            libdbus-1-dev dbus-x11 gnome-keyring libsecret-tools \
-            libavcodec-dev libavformat-dev libavutil-dev libswscale-dev ffmpeg \
-            libdav1d-dev libopenexr-dev libturbojpeg0-dev \
-            libasound2-dev libfontconfig1-dev fonts-dejavu-core \
-            libwayland-dev libxcb1-dev libxcb-xkb-dev \
-            libxkbcommon-dev libxkbcommon-x11-dev \
-            libvulkan1 mesa-vulkan-drivers vulkan-tools
       - name: Pinned Rust and Bun
         shell: bash
         run: |
