@@ -30,7 +30,15 @@ jobs:
     runs-on: instabox-large
     # The machine itself is Ubuntu 24.04, whose FFmpeg 6.1 is too old for
     # pm-media. Build and test on 26.04, the release docs/native/linux.md names.
-    container: public.ecr.aws/docker/library/ubuntu:26.04
+    container:
+      image: public.ecr.aws/docker/library/ubuntu:26.04
+      # The workspace is on the machine's 20 GB data disk, which the build
+      # outgrows; its root disk has twice that free. The tests' temporary files
+      # go there too, because the app treats the container's overlay file system
+      # as a shared volume.
+      volumes:
+        - /var/ci/target:/target
+        - /var/ci/tmp:/tmp
     # A cold native workspace debug build (GPUI, wgpu, the pinned V8 archive
     # and the FFmpeg bindings) took most of a 4-core runner's time. Three of
     # the suites below are engine-workspace steps, and engine/Cargo.toml builds
@@ -49,11 +57,17 @@ jobs:
     # not hold, so a hung project ends the job and it is re-run rather than
     # passed on a partial result. 150 is this crew's ceiling for a job.
     timeout-minutes: 150
+    defaults:
+      run:
+        shell: setpriv --reuid=ci --regid=ci --init-groups bash --noprofile --norc -eo pipefail {0}
     env:
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: '0'
       CARGO_BUILD_JOBS: '8'
       LANG: C.UTF-8
+      # One target dir for every step, so the suites share one build and the
+      # cache keeps it across runs.
+      CARGO_TARGET_DIR: /target/native
       # Software Vulkan (lavapipe from mesa-vulkan-drivers). Nothing in this
       # job has a GPU: the window and viewer tests that need one are gated in
       # code, not skipped here. The lavapipe ICD's exact file name is
@@ -72,9 +86,10 @@ jobs:
           DEBIAN_FRONTEND: noninteractive
         run: |
           set -euo pipefail
+          chmod 1777 /tmp
           apt-get update
           apt-get install --yes --no-install-recommends \
-            ca-certificates curl git jq nodejs rustup unzip xz-utils zstd \
+            ca-certificates curl git jq nodejs python3 rustup unzip xz-utils zstd \
             build-essential pkg-config clang libclang-dev libpipewire-0.3-dev cmake \
             libdbus-1-dev dbus-x11 gnome-keyring libsecret-tools \
             libavcodec-dev libavformat-dev libavutil-dev libswscale-dev ffmpeg \
@@ -86,21 +101,23 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Workspace paths
+      - name: Unprivileged user
         shell: bash
         run: |
           set -euo pipefail
-          # The runner user owns the checkout and the container runs as root.
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          # One target dir for every step, so the suites share one build and the
-          # cache keeps it across runs. Set here because the github.workspace
-          # expression is the machine's path, not the container's.
-          echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target/native" >> "$GITHUB_ENV"
+          # The container runs as root, and root ignores the file permissions that
+          # the failure tests take away. Every step below runs as this user (see
+          # defaults above). It has the uid of the runner outside the container,
+          # which owns the step files both sides write.
+          useradd --non-unique --uid "$(stat -c %u "$GITHUB_ENV")" --home-dir "$HOME" --shell /bin/bash ci
+          # Made here because a restored cache would create them as root.
+          mkdir -p "$HOME/.cargo" "$CARGO_TARGET_DIR"
+          chown -R ci: "$HOME" "$GITHUB_WORKSPACE" /target
+          chown ci: "$RUNNER_TEMP"
       # The shallow checkout lacks the original desktop readers. Load their
       # exact revisions and verify the entry points by blob ID. The blob filter
       # also lets Git retrieve the other pinned test sources on demand.
       - name: Fetch audited desktop reader revisions
-        shell: bash
         run: |
           set -euo pipefail
           v12=07ed5fa17ee640659cb075f9cad1af2095011d60
@@ -111,7 +128,6 @@ jobs:
           test "$(git rev-parse "$v13:apps/desktop/src/main/storage-codec.ts")" \
             = 0c097493ec2dce4ab88a937a78f5fa38975cfb1e
       - name: Pinned Rust and Bun
-        shell: bash
         run: |
           set -euo pipefail
           # The version apps/native/rust-toolchain.toml pins. The minimal
@@ -120,7 +136,6 @@ jobs:
           rustup run 1.96.1 rustc --version
           rustup run 1.96.1 cargo clippy --version
       - name: Software Vulkan ICD
-        shell: bash
         run: |
           set -euo pipefail
           ls /usr/share/vulkan/icd.d/
@@ -138,7 +153,6 @@ jobs:
           # pin in the root package.json predates it and cannot read it.
           bun-version: 1.4.4
       - name: Runner facts
-        shell: bash
         run: |
           set -euo pipefail
           ffmpeg -version | head -1
@@ -158,13 +172,11 @@ jobs:
           key: cargo-target-linux-${{ hashFiles('apps/native/Cargo.lock', 'engine/Cargo.lock') }}
           restore-keys: cargo-target-linux-
       - name: Panel JavaScript dependencies
-        shell: bash
         working-directory: apps/native/js/v4
         run: |
           set -euo pipefail
           bun install --frozen-lockfile
       - name: GLSL compiler binary
-        shell: bash
         run: |
           set -euo pipefail
           # The builtins effect tests spawn $CARGO_TARGET_DIR/debug/pm-glsl-compiler:
@@ -172,7 +184,6 @@ jobs:
           cargo +1.96.1 build --locked --manifest-path engine/Cargo.toml -p pm-glsl --bin pm-glsl-compiler
       - name: Clippy warnings (engine)
         if: ${{ !cancelled() }}
-        shell: bash
         run: |
           set -euo pipefail
           # C6 (docs/plan.md): no job ran clippy on the engine, so its warning
@@ -233,7 +244,6 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Clippy gate (engine crates at zero warnings)
         if: ${{ !cancelled() }}
-        shell: bash
         run: |
           set -euo pipefail
           # The engine crates whose count in the step above is zero. Each one is
@@ -324,12 +334,10 @@ jobs:
         env:
           # The debug GPUI chrome layout fixture exceeds libtest's default stack.
           RUST_MIN_STACK: '33554432'
-        shell: bash
         run: |
           set -euo pipefail
           cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-shell --lib --tests
       - name: pm-capture tests
-        shell: bash
         run: |
           set -euo pipefail
           # A runner has no Wayland session, no ScreenCast portal and no PipeWire
@@ -339,7 +347,6 @@ jobs:
           cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-capture --lib --tests
       - name: pm-builtins tests
         if: ${{ !cancelled() }}
-        shell: bash
         run: |
           set -euo pipefail
           # Provider credentials use the desktop Secret Service with no
@@ -364,19 +371,16 @@ jobs:
           '
       - name: pm-panel-timeline tests
         if: ${{ !cancelled() }}
-        shell: bash
         run: |
           set -euo pipefail
           cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-panel-timeline --lib --tests
       - name: pm-panel-viewerchrome tests
         if: ${{ !cancelled() }}
-        shell: bash
         run: |
           set -euo pipefail
           cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-panel-viewerchrome --lib --tests
       - name: pm-promedia disk tests
         if: ${{ !cancelled() }}
-        shell: bash
         run: |
           set -euo pipefail
           # Two honest Linux suites the thirty-nine targets missed (POLI-7's
@@ -387,13 +391,11 @@ jobs:
           cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-promedia --test disk
       - name: pm-studio3d-engine compositor tests
         if: ${{ !cancelled() }}
-        shell: bash
         run: |
           set -euo pipefail
           cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-studio3d-engine --test compositor
       - name: pm-engine-service lib and av tests
         if: ${{ !cancelled() }}
-        shell: bash
         run: |
           set -euo pipefail
           cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-engine-service --lib --test av
@@ -402,7 +404,6 @@ jobs:
         env:
           # Avoid competing with other software renders for the GLSL worker deadline.
           RUST_TEST_THREADS: '1'
-        shell: bash
         run: |
           set -euo pipefail
           # The renderer's own suite, and the fixture corpus proof in
@@ -418,7 +419,6 @@ jobs:
           cargo +1.96.1 test --locked --manifest-path engine/Cargo.toml -p pm-render -p pm-render-test-support --lib
       - name: pm-media probe tests
         if: ${{ !cancelled() }}
-        shell: bash
         run: |
           set -euo pipefail
           # Probe reads a container's streams, colour tags, field order,
@@ -429,7 +429,6 @@ jobs:
           cargo +1.96.1 test --locked --manifest-path engine/Cargo.toml -p pm-media --test probe
       - name: pm-media ProRes in Matroska tests
         if: ${{ !cancelled() }}
-        shell: bash
         run: |
           set -euo pipefail
           # The engine's only ProRes path on Linux is FFmpeg's software
@@ -441,7 +440,6 @@ jobs:
           cargo +1.96.1 test --locked --manifest-path engine/Cargo.toml -p pm-media --test prores_matroska
       - name: pm-export lib tests
         if: ${{ !cancelled() }}
-        shell: bash
         run: |
           set -euo pipefail
           # The delivery encoders and their policies: PNG and MP4 boxes,
@@ -454,7 +452,6 @@ jobs:
           cargo +1.96.1 test --locked --manifest-path engine/Cargo.toml -p pm-export --lib
       - name: pm-kernel tests
         if: ${{ !cancelled() }}
-        shell: bash
         run: |
           set -euo pipefail
           # The kernel is pure Rust with no GPUI: the single-writer actor,
