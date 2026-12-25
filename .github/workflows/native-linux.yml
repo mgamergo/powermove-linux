@@ -25,9 +25,16 @@ concurrency:
   cancel-in-progress: true
 jobs:
   test:
-    # A fresh instabox machine (8 vCPU, 16 GB), deleted when the job ends. The
-    # 4 vCPU size has only 8 GB, half of what ubuntu-latest has.
-    runs-on: instabox-large
+    name: ${{ matrix.suite }}
+    # A fresh instabox machine (16 vCPU, 32 GB) for each suite, deleted when the
+    # job ends. Every `-p` selection unifies features differently and so
+    # rebuilds the shared crates for itself: side by side the suites repeat
+    # little work that one job would have saved.
+    runs-on: instabox-xlarge
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [lint, render, media, app, builtins, engine-service, kernel, kernel-hostile]
     # The machine itself is Ubuntu 24.04, whose FFmpeg 6.1 is too old for
     # pm-media. Build and test on 26.04, the release docs/native/linux.md names.
     container:
@@ -39,34 +46,23 @@ jobs:
       volumes:
         - /var/ci/target:/target
         - /var/ci/tmp:/tmp
-    # A cold native workspace debug build (GPUI, wgpu, the pinned V8 archive
-    # and the FFmpeg bindings) took most of a 4-core runner's time. Three of
-    # the suites below are engine-workspace steps, and engine/Cargo.toml builds
-    # its test profile at opt-level 2, so they also compile an optimized engine
-    # tree the app-workspace build does not produce; like the other quick
-    # suites, they run in minutes inside the old budget.
-    #
-    # The kernel suite is the one that does not fit: 56 targets (the lib, the
-    # fifty-four integration files and the journal-soak bin), fifteen minutes
-    # of test time on an idle four-core machine, forty-eight minutes
-    # wall clock on a loaded one (load 12 to 24), most of it hostile_open,
-    # whose default case gives each answer up to a 900 s hang limit before
-    # calling it a hang. The old ceiling of 90 plus that 48 is 138, which
-    # leaves twelve minutes for the other suites; a run that also spends a
-    # whole 900 s hang limit needs 153 and is the one case this ceiling does
-    # not hold, so a hung project ends the job and it is re-run rather than
-    # passed on a partial result. 150 is this crew's ceiling for a job.
-    timeout-minutes: 150
+    # The longest suites take minutes. The slowest honest failure is a hostile
+    # project that spends the whole 900 s hang limit of hostile_open.
+    timeout-minutes: 45
     defaults:
       run:
         shell: setpriv --reuid=ci --regid=ci --init-groups bash --noprofile --norc -eo pipefail {0}
     env:
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: '0'
-      CARGO_BUILD_JOBS: '8'
+      CARGO_BUILD_JOBS: '16'
+      # Nothing here reads debug info: panics carry their location without it.
+      # It is most of the engine workspace's artifacts and link time.
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      # Tests share one software renderer, so more threads only add contention.
+      RUST_TEST_THREADS: '8'
       LANG: C.UTF-8
-      # One target dir for every step, so the suites share one build and the
-      # cache keeps it across runs.
+      # One target dir for both workspaces, on the machine's root disk.
       CARGO_TARGET_DIR: /target/native
       # Software Vulkan (lavapipe from mesa-vulkan-drivers). Nothing in this
       # job has a GPU: the window and viewer tests that need one are gated in
@@ -87,6 +83,8 @@ jobs:
         run: |
           set -euo pipefail
           chmod 1777 /tmp
+          # The machine is thrown away, so dpkg need not sync every file.
+          echo force-unsafe-io > /etc/dpkg/dpkg.cfg.d/unsafe-io
           apt-get update
           apt-get install --yes --no-install-recommends \
             ca-certificates curl git jq python3 rustup unzip xz-utils zstd \
@@ -162,40 +160,46 @@ jobs:
           set -euo pipefail
           ffmpeg -version | head -1
           vulkaninfo --summary | head -40
+      # Only main saves caches. A cache saved by a pull request is invisible to
+      # every other branch, takes minutes to upload and pushes main's out of
+      # the repository's 10 GB.
       - name: Cargo registry cache
-        uses: actions/cache@v4
+        id: registry
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: cargo-registry-ubuntu-26.04-${{ hashFiles('apps/native/Cargo.lock', 'engine/Cargo.lock') }}
+          key: cargo-registry-ubuntu-26.04-v2-${{ hashFiles('apps/native/Cargo.lock', 'engine/Cargo.lock') }}
           restore-keys: cargo-registry-ubuntu-26.04-
       - name: Cargo target cache
-        uses: actions/cache@v4
+        id: target
+        uses: actions/cache/restore@v4
         with:
           path: ${{ env.CARGO_TARGET_DIR }}
-          key: cargo-target-ubuntu-26.04-${{ hashFiles('apps/native/Cargo.lock', 'engine/Cargo.lock') }}
-          restore-keys: cargo-target-ubuntu-26.04-
+          key: cargo-target-ubuntu-26.04-v2-${{ matrix.suite }}-${{ hashFiles('apps/native/Cargo.lock', 'engine/Cargo.lock') }}
+          restore-keys: cargo-target-ubuntu-26.04-v2-${{ matrix.suite }}-
       - name: Panel JavaScript dependencies
         working-directory: apps/native/js/v4
         run: |
           set -euo pipefail
           bun install --frozen-lockfile
       - name: GLSL compiler binary
+        if: matrix.suite != 'lint'
         run: |
           set -euo pipefail
           # The builtins effect tests spawn $CARGO_TARGET_DIR/debug/pm-glsl-compiler:
           # compiling pm-glsl as a dependency builds its library, not its binary.
           cargo +1.96.1 build --locked --manifest-path engine/Cargo.toml -p pm-glsl --bin pm-glsl-compiler
       - name: GLSL compiler process tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.suite == 'media' }}
         run: |
           set -euo pipefail
           # The guards around the worker process: its deadline, its memory budget
           # and what happens when it crashes.
           cargo +1.96.1 test --locked --manifest-path engine/Cargo.toml -p pm-glsl --test compiler_process
       - name: Clippy warnings (engine)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.suite == 'lint' }}
         run: |
           set -euo pipefail
           # C6 (docs/plan.md): no job ran clippy on the engine, so its warning
@@ -255,7 +259,7 @@ jobs:
             echo "$total unique warnings in total."
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Clippy gate (engine crates at zero warnings)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.suite == 'lint' }}
         run: |
           set -euo pipefail
           # The engine crates whose count in the step above is zero. Each one is
@@ -334,7 +338,7 @@ jobs:
           done
           test "$status" -eq 0
       - name: Linux editor end-to-end tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.suite == 'app' }}
         env:
           RUST_TEST_THREADS: '1'
           RUST_MIN_STACK: '33554432'
@@ -342,7 +346,7 @@ jobs:
           cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-native-app \
             --test linux_cli --test linux_mcp_stdio -- --include-ignored
       - name: pm-shell tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.suite == 'app' }}
         env:
           # The debug GPUI chrome layout fixture exceeds libtest's default stack.
           RUST_MIN_STACK: '33554432'
@@ -350,6 +354,7 @@ jobs:
           set -euo pipefail
           cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-shell --lib --tests
       - name: pm-capture tests
+        if: ${{ !cancelled() && matrix.suite == 'app' }}
         run: |
           set -euo pipefail
           # A runner has no Wayland session, no ScreenCast portal and no PipeWire
@@ -358,7 +363,7 @@ jobs:
           # test that needs a bus makes its own.
           cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-capture --lib --tests
       - name: pm-builtins tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.suite == 'builtins' }}
         run: |
           set -euo pipefail
           # Provider credentials use the desktop Secret Service with no
@@ -382,17 +387,17 @@ jobs:
             cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-builtins --lib --tests
           '
       - name: pm-panel-timeline tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.suite == 'builtins' }}
         run: |
           set -euo pipefail
           cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-panel-timeline --lib --tests
       - name: pm-panel-viewerchrome tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.suite == 'builtins' }}
         run: |
           set -euo pipefail
           cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-panel-viewerchrome --lib --tests
       - name: pm-promedia disk tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.suite == 'engine-service' }}
         run: |
           set -euo pipefail
           # Two honest Linux suites the thirty-nine targets missed (POLI-7's
@@ -402,17 +407,17 @@ jobs:
           # print and nothing opt-in.
           cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-promedia --test disk
       - name: pm-studio3d-engine compositor tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.suite == 'engine-service' }}
         run: |
           set -euo pipefail
           cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-studio3d-engine --test compositor
       - name: pm-engine-service lib and av tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.suite == 'engine-service' }}
         run: |
           set -euo pipefail
           cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-engine-service --lib --test av
       - name: Renderer and reference library tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.suite == 'render' }}
         env:
           # Avoid competing with other software renders for the GLSL worker deadline.
           RUST_TEST_THREADS: '1'
@@ -430,7 +435,7 @@ jobs:
           # wants a real GPU or a window.
           cargo +1.96.1 test --locked --manifest-path engine/Cargo.toml -p pm-render -p pm-render-test-support --lib
       - name: pm-media probe tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.suite == 'media' }}
         run: |
           set -euo pipefail
           # Probe reads a container's streams, colour tags, field order,
@@ -440,7 +445,7 @@ jobs:
           # Vulkan* installs, so it needs neither a GPU nor a desktop session.
           cargo +1.96.1 test --locked --manifest-path engine/Cargo.toml -p pm-media --test probe
       - name: pm-media ProRes in Matroska tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.suite == 'media' }}
         run: |
           set -euo pipefail
           # The engine's only ProRes path on Linux is FFmpeg's software
@@ -451,7 +456,7 @@ jobs:
           # Backend::Ffmpeg by name, and needs no GPU and no corpus.
           cargo +1.96.1 test --locked --manifest-path engine/Cargo.toml -p pm-media --test prores_matroska
       - name: pm-export lib tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.suite == 'media' }}
         run: |
           set -euo pipefail
           # The delivery encoders and their policies: PNG and MP4 boxes,
@@ -463,7 +468,7 @@ jobs:
           # lavapipe ICD this job selected before the suites.
           cargo +1.96.1 test --locked --manifest-path engine/Cargo.toml -p pm-export --lib
       - name: pm-kernel tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.suite == 'kernel' }}
         run: |
           set -euo pipefail
           # The kernel is pure Rust with no GPUI: the single-writer actor,
@@ -479,4 +484,55 @@ jobs:
           # --no-fail-fast because this crate has known reds on main: without
           # it the first failing target ends the step, and the fifty-four
           # integration targets after it never run at all.
-          cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-kernel --lib --tests --no-fail-fast
+          #
+          # hostile_open is one test that takes as long as all the others, so
+          # it is the kernel-hostile suite below.
+          cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-kernel --lib --tests --no-fail-fast \
+            -- --skip hostile_projects_open_or_refuse_without_crashing_or_hanging
+      - name: pm-kernel hostile project tests
+        if: ${{ !cancelled() && matrix.suite == 'kernel-hostile' }}
+        run: |
+          set -euo pipefail
+          cargo +1.96.1 test --locked --manifest-path apps/native/Cargo.toml -p pm-kernel --test hostile_open
+      - name: Drop this repository's crates from the target cache
+        if: (github.ref == 'refs/heads/main' || github.head_ref == 'perf/parallel-native-linux') && steps.target.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          # A checkout gives every source file a new modification time, so cargo
+          # rebuilds these crates whatever the cache holds. Keep the rest.
+          {
+            git ls-files -z '*Cargo.toml' | xargs -0 sed -n 's/^name *= *"\(.*\)".*/\1/p'
+            git ls-files '*/tests/*.rs' '*/examples/*.rs' '*/src/bin/*.rs' | sed 's|/main\.rs$||; s|.*/||; s|\.rs$||'
+          } | sort -u > "$RUNNER_TEMP/own-names"
+          # A test here can share its name with a dependency (digest): keep those.
+          awk '/^name = /{name = $3} /^source = /{gsub("\"", "", name); print name}' \
+            apps/native/Cargo.lock engine/Cargo.lock | sort -u > "$RUNNER_TEMP/dependencies"
+          comm -23 "$RUNNER_TEMP/own-names" "$RUNNER_TEMP/dependencies" > "$RUNNER_TEMP/own-crates"
+          cd "$CARGO_TARGET_DIR/debug"
+          find .fingerprint build deps -mindepth 1 -maxdepth 1 | awk '
+            NR == FNR { own[$0]; gsub("-", "_"); own[$0]; next }
+            {
+              name = $0
+              sub(".*/", "", name)
+              sub("-[0-9a-f]+(\\..*)?$", "", name)
+              short = name
+              sub("^lib", "", short)
+              if (name in own || short in own) print
+            }' "$RUNNER_TEMP/own-crates" - | xargs -r rm -rf --
+          find . -maxdepth 1 -type f -delete
+          rm -rf incremental examples
+          du -sh "$CARGO_TARGET_DIR"
+      - name: Save the target cache
+        if: (github.ref == 'refs/heads/main' || github.head_ref == 'perf/parallel-native-linux') && steps.target.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.CARGO_TARGET_DIR }}
+          key: ${{ steps.target.outputs.cache-primary-key }}
+      - name: Save the registry cache
+        if: (github.ref == 'refs/heads/main' || github.head_ref == 'perf/parallel-native-linux') && matrix.suite == 'app' && steps.registry.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ steps.registry.outputs.cache-primary-key }}
