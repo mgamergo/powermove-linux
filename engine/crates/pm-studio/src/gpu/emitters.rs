@@ -206,7 +206,7 @@ mod tests {
         scene.lights.clear();
         let matte = Material::dielectric(Vec3::ZERO, 1.);
         scene.materials = vec![
-            matte.clone(),
+            matte,
             Material {
                 // Keep luminance below glow::LIMIT (0.5) so the scene stays on
                 // the stripped opaque_native path and exercises EMITTER_BOUNDS.

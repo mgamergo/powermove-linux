@@ -220,24 +220,17 @@ pub fn prepare(s: &Scene) -> Prepared {
         let normal = inv.transpose().to_cols_array_2d();
         let iv = inv.to_cols_array_2d();
         let mw = m.to_cols_array_2d();
-        for r in 0..3 {
-            out.sdata.push([iv[0][r], iv[1][r], iv[2][r], iv[3][r]]);
-        }
-        for r in 0..3 {
-            out.sdata.push([
-                normal[0][r],
-                normal[1][r],
-                normal[2][r],
-                match r {
-                    0 => roots[inst.object] as f32,
-                    1 => inst.layer.map_or(0., |l| ((l + 1) * 2) as f32),
-                    _ => 0.,
-                },
-            ]);
-        }
-        for r in 0..3 {
-            out.sdata.push([mw[0][r], mw[1][r], mw[2][r], 0.]);
-        }
+        out.sdata.extend([
+            [iv[0][0], iv[1][0], iv[2][0], iv[3][0]],
+            [iv[0][1], iv[1][1], iv[2][1], iv[3][1]],
+            [iv[0][2], iv[1][2], iv[2][2], iv[3][2]],
+            [normal[0][0], normal[1][0], normal[2][0], roots[inst.object] as f32],
+            [normal[0][1], normal[1][1], normal[2][1], inst.layer.map_or(0., |l| ((l + 1) * 2) as f32)],
+            [normal[0][2], normal[1][2], normal[2][2], 0.],
+            [mw[0][0], mw[1][0], mw[2][0], 0.],
+            [mw[0][1], mw[1][1], mw[2][1], 0.],
+            [mw[0][2], mw[1][2], mw[2][2], 0.],
+        ]);
         placements.push(RtPlacement {
             geometry: inst.object,
             triangle_offset: geometries[inst.object].first_vertex / 3,

@@ -229,11 +229,11 @@ impl Window {
         let pad = 1e-5 * bounds.into_iter().map(f32::abs).fold(1., f32::max);
         for &i in &changing {
             let mut region = boxes[i];
-            for j in 0..3 {
-                let speed = self.velocity[i][j];
-                let margin = 0.25 * (region[1][j] - region[0][j]) + pad;
-                region[0][j] += (-2. * speed).min(Self::LOOKAHEAD * speed) - margin;
-                region[1][j] += (-2. * speed).max(Self::LOOKAHEAD * speed) + margin;
+            let [min, max] = &mut region;
+            for ((lo, hi), speed) in min.iter_mut().zip(max.iter_mut()).zip(self.velocity[i]) {
+                let margin = 0.25 * (*hi - *lo) + pad;
+                *lo += (-2. * speed).min(Self::LOOKAHEAD * speed) - margin;
+                *hi += (-2. * speed).max(Self::LOOKAHEAD * speed) + margin;
             }
             if !region.iter().flatten().all(|v| v.is_finite()) {
                 return Action::Full;
@@ -252,9 +252,11 @@ impl Window {
         }
         // Keep the outer numerical safety pad outside the CPU containment test.
         for region in groups.values_mut() {
-            for j in 0..3 {
-                region[0][j] -= pad;
-                region[1][j] += pad;
+            for v in &mut region[0] {
+                *v -= pad;
+            }
+            for v in &mut region[1] {
+                *v += pad;
             }
             if !region.iter().flatten().all(|v| v.is_finite()) {
                 return Action::Full;

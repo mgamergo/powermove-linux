@@ -6553,7 +6553,8 @@ fn path_core(px: vec2f)->Sample {
       }
       let diff_u = select(rnd2(), camera_direction(3u), use_qmc);
       view_blur = 1.;
-      l = sample_guided_diffuse(sf.p, cloth_normal(m, n), diff_u);
+      let cn = cloth_normal(m, n);
+      l = sample_guided_diffuse(sf.p, cn, diff_u);
       if (dot(l, ng) <= 0.0) { break; }
       if (guide_training && guide_train_slot == 0xffffffffu && b < 2u) {
         let uv_g = equal_area_sphere_to_square(l);

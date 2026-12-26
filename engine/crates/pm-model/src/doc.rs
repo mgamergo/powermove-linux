@@ -265,6 +265,7 @@ impl LeafInterner {
         Arc::new(ObjectMap::from_members(members, start))
     }
 
+    #[allow(clippy::wrong_self_convention)]
     fn from_value(&mut self, value: Value, rev: u64) -> Node {
         self.from_value_inner(value, rev, 0, true)
     }
@@ -308,6 +309,7 @@ impl LeafInterner {
         nodes.pop().expect("root node")
     }
 
+    #[allow(clippy::wrong_self_convention)]
     fn from_value_inner(
         &mut self,
         value: Value,

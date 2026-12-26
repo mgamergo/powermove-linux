@@ -627,6 +627,7 @@ const TRUN_CTO: u32 = 0x800;
 const NON_SYNC: u32 = 0x1_0000;
 
 /// Appends the track's samples from every `moof` (headers only).
+#[allow(clippy::too_many_arguments)]
 fn fragment_samples(
     f: &File,
     file_len: u64,

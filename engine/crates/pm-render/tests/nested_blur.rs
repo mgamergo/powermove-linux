@@ -10,7 +10,7 @@
 //! wherever it cannot show (nothing moves inside or with the layer), and
 //! otherwise against the mean of the frames its samples show.
 
-mod support;
+use pm_render_test_support as support;
 
 use pm_protocol::color::Precision;
 use pm_protocol::common::Size;

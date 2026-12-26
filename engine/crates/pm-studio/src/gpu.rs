@@ -1143,11 +1143,13 @@ mod native_shadow_tests {
     fn a_still_filters_the_light_of_a_blurred_screen() {
         use crate::{math::{Vec3, v3}, scene::{Camera, Material, Object}};
         let Ok(mut r) = Renderer::new(16, 16) else { return };
-        let mut mesh = crate::mesh::Mesh::default();
-        mesh.positions = [(-9., -9.), (9., -9.), (9., 9.), (-9., 9.)].map(|(x, y)| v3(x, y, 0.)).into();
-        mesh.normals = vec![v3(0., 0., 1.); 4];
-        mesh.uvs = vec![[0.5; 2]; 4];
-        mesh.indices = vec![[0, 1, 2], [0, 2, 3]];
+        let mesh = crate::mesh::Mesh {
+            positions: [(-9., -9.), (9., -9.), (9., 9.), (-9., 9.)].map(|(x, y)| v3(x, y, 0.)).into(),
+            normals: vec![v3(0., 0., 1.); 4],
+            uvs: vec![[0.5; 2]; 4],
+            indices: vec![[0, 1, 2], [0, 2, 3]],
+            ..Default::default()
+        };
         let mut scene = crate::scene::preset("hero", "blue", 0.).unwrap();
         scene.meters_per_unit = 1.;
         scene.shadow_catcher = false;
@@ -2009,10 +2011,11 @@ fn verify_floor(@builtin(global_invocation_id) g: vec3u) {
 
         // Shared ORM texture across slots 2 (roughness), 3 (metallic), 5 (occlusion)
         // plus baseColor (slot 0) and a secondary-UV normal map (slot 4).
-        let mut orm = crate::scene::GpuTextureMap::default();
-        orm.info = [2.0, 0.0, 0.0, 0.0];
-        orm.u = [1.0, 0.0, 0.0, 0.0];
-        orm.v = [0.0, 1.0, 0.0, 0.0];
+        let orm = crate::scene::GpuTextureMap {
+            info: [2.0, 0.0, 0.0, 0.0],
+            u: [1.0, 0.0, 0.0, 0.0],
+            v: [0.0, 1.0, 0.0, 0.0],
+        };
         base.physical_maps[0] = crate::scene::GpuTextureMap {
             info: [0.0, 0.0, 0.0, 0.0],
             u: [1.0, 0.0, 0.0, 0.0],
@@ -2779,7 +2782,7 @@ impl Renderer {
     /// Studio on a host's device (the native engine's): no hardware ray
     /// tracing unless the device was created with ray queries (`rt`).
     pub fn with_device(device: wgpu::Device, queue: wgpu::Queue, adapter: String, rt_ok: bool, width: u32, height: u32) -> Result<Renderer, String> {
-        crate::validation::target_bytes(width,height,u64::from(device.limits().max_storage_buffer_binding_size))?;
+        crate::validation::target_bytes(width,height,device.limits().max_storage_buffer_binding_size)?;
         let rt_ok = rt_ok && device.limits().max_storage_buffers_per_shader_stage >= 14;
         if device.limits().max_storage_buffers_per_shader_stage < 10 {
             return Err("Studio needs 10 storage buffers per shader stage".into());
@@ -3050,7 +3053,7 @@ impl Renderer {
     /// Resize image storage without rebuilding the device, shaders, scene or
     /// acceleration structures. Live's adaptive budget uses this between frames.
     pub fn resize(&mut self, width:u32, height:u32)->Result<bool,String> {
-        crate::validation::target_bytes(width,height,u64::from(self.device.limits().max_storage_buffer_binding_size))?;
+        crate::validation::target_bytes(width,height,self.device.limits().max_storage_buffer_binding_size)?;
         if (width,height)==(self.width,self.height) && !self.film_released {return Ok(false);}
         self.film_released=false;
         self.replace_film(u64::from(width)*u64::from(height));
@@ -4501,6 +4504,7 @@ impl Renderer {
         parts
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_tlas_and_group(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -5439,6 +5443,7 @@ impl Renderer {
         split.pipelines.insert(key, pair);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_aniso_split_passes(
         enc: &mut wgpu::CommandEncoder,
         rt: &Rt,
@@ -5797,6 +5802,7 @@ impl Renderer {
     /// The tracing deadline is checked between submissions. The sample minimum
     /// controls error stopping; the deadline can preempt it.
     /// No extra image buffers or GPU allocations are needed for adaptive work.
+    #[allow(clippy::too_many_arguments)]
     pub fn trace_budgeted_interruptible(&mut self, spp:u32, bounces:u32, reset:bool, clamp:u32, min_samples:u32, budget_ms:u64, cancelled:&dyn Fn()->bool)->f64 {
         self.trace_impl(spp,bounces,reset,clamp,min_samples,budget_ms,cancelled,true,None)
     }
@@ -6078,6 +6084,7 @@ impl Renderer {
     /// `restart` clears the map first, as does an empty one. `aimed` launches
     /// them at what can focus light instead of the whole scene. Returns false if
     /// cancelled between chunks, which leaves no partial map marked complete.
+    #[allow(clippy::too_many_arguments)]
     fn emit_photons(&mut self, mut p: Params, count: u32, chunk: u32, mask: Option<u32>, restart: bool, aimed: bool, cancelled: &dyn Fn() -> bool) -> bool {
         if let Some(replay) = &mut self.photon_replay {
             // Clearing the grid also clears the stored paths behind it.
@@ -6140,6 +6147,7 @@ impl Renderer {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn trace_impl(&mut self, spp:u32, bounces:u32, reset:bool, clamp:u32, min_samples:u32, budget_ms:u64, cancelled:&dyn Fn()->bool, wait:bool, progress:Option<&dyn Fn(u32,u32)->bool>)->f64 {
         self.trace_batches(spp, bounces, reset, clamp, min_samples, budget_ms, cancelled, wait, progress, false)
     }
@@ -6147,6 +6155,7 @@ impl Renderer {
     // Instant product stills use the same four-sample sequence as Final.
     // Only the active pixel list changes. Keep this policy local to the
     // call so the next frame retains its authored adaptive configuration.
+    #[allow(clippy::too_many_arguments)]
     fn trace_batches(
         &mut self, spp: u32, bounces: u32, reset: bool, clamp: u32, min_samples: u32,
         budget_ms: u64, cancelled: &dyn Fn() -> bool, wait: bool,
@@ -6193,7 +6202,7 @@ impl Renderer {
             && reset && spp >= 16 && self.has_shadow_catcher()
             && u64::from(w) * u64::from(h) >= 256 * 256
             && self.full_film_bytes() + FLOOR_CACHE_BYTES
-                <= u64::from(self.device.limits().max_storage_buffer_binding_size);
+                <= self.device.limits().max_storage_buffer_binding_size;
         if cache_floor {
             self.ensure_film_storage(FLOOR_CACHE_BYTES);
         }
@@ -6395,7 +6404,7 @@ impl Renderer {
                 self.classify_edges();
             }
             first = false;
-            if !instant_detail && mode_opt == 0 && adaptive && self.samples >= min_samples && self.samples % 32 == 0 && left > 0 {
+            if !instant_detail && mode_opt == 0 && adaptive && self.samples >= min_samples && self.samples.is_multiple_of(32) && left > 0 {
                 let probe=Instant::now();let maximum=self.max_sample_count();
                 self.timings.convergence_check_ms+=probe.elapsed().as_secs_f64()*1000.;
                 if maximum <= self.samples-4 {break;}
@@ -6814,6 +6823,7 @@ impl Renderer {
     /// Resolve/filter once on the worker, retaining the composed image on GPU.
     /// All per-layer presentations can then share this result without repeating
     /// stochastic guide passes or OIDN. Denoiser errors reach the caller.
+    #[allow(clippy::type_complexity)]
     pub fn prepare_frame(&mut self, passes: u32,
         denoise: Option<&dyn Fn(&mut [f32], &mut [f32], &[f32], &[f32]) -> Result<(), String>>,
     ) -> Result<f64, String> {
@@ -6822,6 +6832,7 @@ impl Renderer {
 
     // Image callers can read the packed result in the same submission as
     // composition. Keep error propagation identical to texture output.
+    #[allow(clippy::type_complexity)]
     fn prepare_output(&mut self, passes: u32,
         denoise: Option<&dyn Fn(&mut [f32], &mut [f32], &[f32], &[f32]) -> Result<(), String>>,
         readback: bool,
@@ -6921,6 +6932,7 @@ impl Renderer {
     /// albedo and normals, goes through `denoise` (color, albedo, normal; RGBA
     /// f32, RGB read) before it is composed. The backdrop's shadow-catcher
     /// shading is denoised the same way. Returns (pixels, ms).
+    #[allow(clippy::type_complexity)]
     pub fn finish_with(&mut self, denoise: &dyn Fn(&mut [f32], &[f32], &[f32]) -> Result<(), String>) -> (Vec<u8>, f64) {
         self.finish_with_layers(&|color, shade, albedo, normal| {
             denoise(color, albedo, normal)?;
@@ -6929,6 +6941,7 @@ impl Renderer {
     }
 
     /// Denoise both noisy layers together so auxiliary prefiltering is shared.
+    #[allow(clippy::type_complexity)]
     pub fn finish_with_layers(&mut self, denoise: &dyn Fn(&mut [f32], &mut [f32], &[f32], &[f32]) -> Result<(), String>) -> (Vec<u8>, f64) {
         self.post(0, true, Some(denoise), None)
     }
@@ -7395,7 +7408,7 @@ impl Renderer {
             self.set_screen(&[0; 4], 1, 1);
             return;
         }
-        let mips = if width >= 64 && height >= 64 && width % 8 == 0 && height % 8 == 0 { 4u32 } else { 1u32 };
+        let mips = if width >= 64 && height >= 64 && width.is_multiple_of(8) && height.is_multiple_of(8) { 4u32 } else { 1u32 };
         // Release old texture before allocating the replacement to avoid doubling GPU RAM.
         self.trace_group = None;
         self.screen = self.device.create_texture(&wgpu::TextureDescriptor {

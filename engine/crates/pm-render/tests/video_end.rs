@@ -3,7 +3,7 @@
 //! export. Distinct grey frames prove selection at matching and mixed
 //! source/composition rates, in direct layers and nested compositions.
 
-mod support;
+use pm_render_test_support as support;
 
 use pm_protocol::color::Precision;
 use pm_protocol::common::Size;

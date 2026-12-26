@@ -120,7 +120,7 @@ pub fn apply(
     context: &Context,
 ) -> Result<(Value, Option<Value>), &'static str> {
     if !enabled(project)
-        && !(context.author == "user" && matches!(operation, Operation::Remove { .. }))
+        && (context.author != "user" || !matches!(operation, Operation::Remove { .. }))
     {
         return Err("project memory is disabled");
     }

@@ -155,7 +155,7 @@ impl Resampling {
         let Some(bytes) = elems.checked_mul(RESERVOIR_STRIDE_BYTES) else {
             return false;
         };
-        let max_binding = u64::from(device.limits().max_storage_buffer_binding_size);
+        let max_binding = device.limits().max_storage_buffer_binding_size;
         bytes > 0 && bytes <= MAX_RESERVOIR_BUFFER_BYTES.min(max_binding)
     }
 
@@ -201,23 +201,17 @@ impl Resampling {
 
 fn camera_continuous(cur: &[[f32; 4]; 4], prev: &[[f32; 4]; 4], scene_radius: f32) -> bool {
     let dot_fwd = cur[1][0] * prev[1][0] + cur[1][1] * prev[1][1] + cur[1][2] * prev[1][2];
-    if !(dot_fwd > 0.70) {
-        return false;
-    }
     let dx = cur[0][0] - prev[0][0];
     let dy = cur[0][1] - prev[0][1];
     let dz = cur[0][2] - prev[0][2];
     let max_step = (scene_radius * 1.5).max(10.0);
-    if !(dx * dx + dy * dy + dz * dz <= max_step * max_step) {
-        return false;
-    }
     let cur_tan = cur[3][3].abs();
     let prev_tan = prev[3][3].abs();
-    if !(cur_tan > 1e-6 && prev_tan > 1e-6) {
-        return false;
-    }
-    let ratio = cur_tan / prev_tan;
-    (0.5..=2.0).contains(&ratio)
+    dot_fwd > 0.70
+        && dx * dx + dy * dy + dz * dz <= max_step * max_step
+        && cur_tan > 1e-6
+        && prev_tan > 1e-6
+        && (0.5..=2.0).contains(&(cur_tan / prev_tan))
 }
 
 pub(super) fn source(base: &str) -> String {

@@ -387,7 +387,7 @@ fn restir_many_lights_and_ray_visibility_respect_light_linking() {
     }
     s.world.material_light_groups = vec![1];
     let mut masks = vec![1u32]; // light 0 -> group 1
-    masks.extend(std::iter::repeat(2u32).take(9)); // lights 1..=9 -> group 2 only
+    masks.extend(std::iter::repeat_n(2u32, 9)); // lights 1..=9 -> group 2 only
     s.world.light_link_masks = masks;
 
     r.set_scene(&s, &s.prepare());

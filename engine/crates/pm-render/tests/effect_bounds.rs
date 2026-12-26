@@ -2,7 +2,7 @@
 //! change (`effects::bounds`) render exactly the bits of passes that shade
 //! their whole target: every comparison here is of the frames' bits, not a
 //! tolerance.
-mod support;
+use pm_render_test_support as support;
 use pm_protocol::color::Precision;
 use pm_protocol::common::{PixelRect, Size};
 use pm_render::{MapResolver, OutputKind, RenderRequest, Renderer};

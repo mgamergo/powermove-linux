@@ -293,9 +293,10 @@ struct CachedShaderCode {
 
 const MAX_SHADER_CODE_CACHE: usize = 512;
 
-fn shader_code_cache() -> &'static Mutex<(u64, HashMap<(String, bool), CachedShaderCode>)> {
-    static CACHE: OnceLock<Mutex<(u64, HashMap<(String, bool), CachedShaderCode>)>> =
-        OnceLock::new();
+type ShaderCodeCache = Mutex<(u64, HashMap<(String, bool), CachedShaderCode>)>;
+
+fn shader_code_cache() -> &'static ShaderCodeCache {
+    static CACHE: OnceLock<ShaderCodeCache> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new((0, HashMap::new())))
 }
 

@@ -2444,7 +2444,6 @@ impl TextGpu {
                             params: [1.0, if downscale { 1.0 } else { 0.0 }, tw, th],
                             inv0: [a as f32, c as f32, e as f32, 0.0],
                             inv1: [bb as f32, d as f32, f as f32, 0.0],
-                            ..Default::default()
                         },
                     });
                 }

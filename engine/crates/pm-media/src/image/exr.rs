@@ -439,9 +439,7 @@ mod tests {
 
     fn refusal(data: [i32; 4], display: [i32; 4], tile: Option<u32>) -> MediaError {
         let file = header_only(data, display, tile);
-        read(file.path(), &FramePool::new(0))
-            .err()
-            .expect("refused")
+        read(file.path(), &FramePool::new(0)).expect_err("refused")
     }
 
     /// The header alone is enough to refuse: the error names the open or the

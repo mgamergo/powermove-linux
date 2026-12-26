@@ -105,6 +105,7 @@ fn group_transitions_read_their_members_whatever_else_the_composition_holds() {
 
 /// A group's span and transition by `kept` and by an evaluator that has
 /// seen nothing, which must agree.
+#[allow(clippy::type_complexity)]
 fn spans(kept: &mut Evaluator, d: &Document) -> Vec<(Span, Vec<Option<(bool, f64)>>)> {
     let read = |ev: &mut Evaluator| {
         let comp = Comp::resolve(d, "C").unwrap();

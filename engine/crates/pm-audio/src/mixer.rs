@@ -2406,6 +2406,7 @@ impl Mixer {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_into(
         &mut self,
         start: i64,

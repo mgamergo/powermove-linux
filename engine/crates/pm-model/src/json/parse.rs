@@ -166,9 +166,7 @@ fn scan_value_units(bytes: &[u8], start: usize) -> Option<(usize, Vec<Unit>)> {
                 open.push(i - start);
             }
             b'}' | b']' => {
-                let Some(open_rel) = open.pop() else {
-                    return None;
-                };
+                let open_rel = open.pop()?;
                 let end_rel = i - start + 1;
                 if end_rel - open_rel <= UNIT_MAX_BYTES {
                     while pending.last().is_some_and(|unit| unit.start > open_rel) {

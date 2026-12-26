@@ -281,6 +281,7 @@ impl Compaction {
         }).clone()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ensure_rt_trace(
         &mut self,
         device: &wgpu::Device,
@@ -497,6 +498,7 @@ impl Renderer {
         Ok(count)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_compact_step(
         &mut self,
         enc: &mut wgpu::CommandEncoder,

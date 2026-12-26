@@ -160,7 +160,7 @@ fn for_sequence_copy(
         SequenceFrames::Light => !another_reading,
         SequenceFrames::Hdr { signal, .. } => {
             !another_reading
-                && !(signal == Transfer::Hlg && interp.tone_mapping == Some(REFERENCE_TONE_MAPPING))
+                && (signal != Transfer::Hlg || interp.tone_mapping != Some(REFERENCE_TONE_MAPPING))
         }
         SequenceFrames::Varied => false,
     };

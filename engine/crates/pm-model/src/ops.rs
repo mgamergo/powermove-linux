@@ -1036,7 +1036,7 @@ mod tests {
         for _ in 0..40_000 {
             // Arrays of up to seven elements: ids repeat, and now and then an
             // element has none.
-            let mut array = |below: &mut dyn FnMut(u64) -> u64| {
+            let array = |below: &mut dyn FnMut(u64) -> u64| {
                 let items = (0..below(8))
                     .map(|_| match below(24) {
                         0 => v(r#"{"n":1}"#),

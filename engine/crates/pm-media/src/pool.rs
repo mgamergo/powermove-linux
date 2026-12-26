@@ -88,6 +88,9 @@ impl SlotRef {
     pub fn len(&self) -> usize {
         self.slot().len
     }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
     /// Identifies the slot's memory (stable while any reference lives).
     pub fn id(&self) -> usize {
         self.slot().ptr as usize

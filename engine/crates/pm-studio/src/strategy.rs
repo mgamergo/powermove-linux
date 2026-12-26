@@ -63,7 +63,7 @@ impl Features {
     /// adaptive path does, many times faster.
     pub fn choose(self, draft: bool, native: bool, temporal: bool, video: bool) -> Path {
         let scatters = self.volume || self.subsurface || self.fiber;
-        if !draft && !(video && native) && (self.dispersion || scatters) {
+        if !(draft || (video && native)) && (self.dispersion || scatters) {
             return Path::Adaptive;
         }
         if native && !draft {

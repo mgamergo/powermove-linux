@@ -107,7 +107,7 @@ impl<M> Idle<M> {
 
 /// A new block for a texture of `bytes`: a little larger, for the sizes
 /// that follow it.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn block_bytes(bytes: u64) -> u64 {
     bytes.next_multiple_of(bytes.next_power_of_two() / 16)
 }
@@ -322,7 +322,9 @@ mod tests {
             assert_eq!(idle.take(400), Some((400, 400)));
             assert_eq!(idle.take(300), Some((300, 300)));
             assert_eq!(idle.take(200), None);
-            frame.map(|bytes| idle.give(bytes, bytes));
+            for bytes in frame {
+                idle.give(bytes, bytes);
+            }
         }
         // Blocks of an earlier picture make room first.
         idle.begin_frame();

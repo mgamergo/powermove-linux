@@ -13,7 +13,7 @@
 //!
 //! Runs without the harness (the CoreText registry needs the main thread).
 
-mod support;
+use pm_render_test_support as support;
 
 #[cfg(target_os = "macos")]
 fn main() {

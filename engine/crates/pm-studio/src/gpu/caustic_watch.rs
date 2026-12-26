@@ -114,7 +114,7 @@ impl Renderer {
         let watch = &mut self.caustic_watch;
         watch.active = true;
         // Keep looking until the first answer is on its way.
-        watch.probing = watch.age % cadence.period() == 0 && watch.pending.is_none();
+        watch.probing = watch.age.is_multiple_of(cadence.period()) && watch.pending.is_none();
         if watch.probing {
             self.ensure_full_ebuf();
         }

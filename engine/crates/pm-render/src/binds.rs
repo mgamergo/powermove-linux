@@ -164,6 +164,7 @@ impl BindCache {
     }
 
     /// [`Self::retained_bytes`], measured now.
+    #[allow(clippy::mutable_key_type)]
     fn measure_retained(&self) -> u64 {
         let textures: HashSet<_> = self
             .textures

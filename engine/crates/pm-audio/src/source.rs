@@ -126,6 +126,9 @@ impl Block {
     pub fn len(&self) -> usize {
         self.channels.first().map_or(0, Vec::len)
     }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
     fn bytes(&self) -> usize {
         self.channels
             .iter()

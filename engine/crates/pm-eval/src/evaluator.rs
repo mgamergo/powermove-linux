@@ -609,6 +609,7 @@ impl Evaluator {
 
     /// `path`'s time-independent vertices kept across the frames of an
     /// unchanged document (`crate::channel_memo`).
+    #[allow(clippy::type_complexity)]
     pub(crate) fn kept_path_vertices(
         &mut self,
         cx: &Comp<'_>,

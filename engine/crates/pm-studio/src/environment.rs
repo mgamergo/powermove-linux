@@ -747,8 +747,8 @@ impl World {
         if let Some(m) = &self.hdri {
             m.validate()?;
         }
-        if let Some(s) = self.sky {
-            if [
+        if let Some(s) = self.sky
+            && ([
                 s.elevation,
                 s.azimuth,
                 s.turbidity,
@@ -765,10 +765,9 @@ impl World {
                 || s.intensity < 0.
                 || s.sun_intensity < 0.
                 || !color_valid(s.ground_albedo)
-                || !(0. ..=1.).contains(&s.overcast)
-            {
-                return Err("invalid sky parameters".into());
-            }
+                || !(0. ..=1.).contains(&s.overcast))
+        {
+            return Err("invalid sky parameters".into());
         }
         let a = self.atmosphere;
         if self.volumes.len() > 32
@@ -799,18 +798,17 @@ impl World {
             if self.volume_grids.get(i).and_then(Option::as_ref).is_some_and(|g| !matches!(v.shape, VolumeShape::Box) || !g.valid()) {
                 return Err("invalid volume grid".into());
             }
-            if let Some(n) = self.volume_noise.get(i) {
-                if !n.noise_scale.is_finite()
+            if let Some(n) = self.volume_noise.get(i)
+                && (!n.noise_scale.is_finite()
                     || n.noise_scale < 0.
                     || !n.noise_amp.is_finite()
                     || !(0. ..=1.).contains(&n.noise_amp)
                     || !n.edge_softness.is_finite()
                     || !(0. ..=1.).contains(&n.edge_softness)
                     || !n.emission.is_finite()
-                    || n.emission < 0.
-                {
-                    return Err("invalid volume noise parameters".into());
-                }
+                    || n.emission < 0.)
+            {
+                return Err("invalid volume noise parameters".into());
             }
         }
         if self.adaptive.min_samples < 4
@@ -920,20 +918,20 @@ impl World {
             tail.push([lights.len() as f32, mat_group_count as f32, 0., 0.]);
             for chunk in (0..lights.len()).step_by(4) {
                 let mut row = [0.; 4];
-                for lane in 0..4 {
+                for (lane, slot) in row.iter_mut().enumerate() {
                     let li = chunk + lane;
                     if li < lights.len() {
-                        row[lane] = (self.light_link_masks.get(li).copied().unwrap_or(0) & 0x00ff_ffff) as f32;
+                        *slot = (self.light_link_masks.get(li).copied().unwrap_or(0) & 0x00ff_ffff) as f32;
                     }
                 }
                 tail.push(row);
             }
             for chunk in (0..mat_group_count).step_by(4) {
                 let mut row = [0.; 4];
-                for lane in 0..4 {
+                for (lane, slot) in row.iter_mut().enumerate() {
                     let mi = chunk + lane;
                     if mi < mat_group_count {
-                        row[lane] = (self.material_light_groups[mi] & 0x00ff_ffff) as f32;
+                        *slot = (self.material_light_groups[mi] & 0x00ff_ffff) as f32;
                     }
                 }
                 tail.push(row);
@@ -974,6 +972,283 @@ pub fn light_power(l: &GpuLight) -> f64 {
     };
     lum * area as f64
 }
+
+/// Validate optional GPU trailers before accepting untrusted binary uploads.
+pub fn validate_packed(data: &[[f32; 4]], light_count: usize) -> Result<(), String> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    if data.len() < 6
+        || data[0][0] != 735031.
+        || !data[0][1].is_finite()
+        || data[0][1].fract() != 0.
+        || data[0][1] < 1.
+    {
+        return Err("invalid environment trailer header".into());
+    }
+    let integer = |v: f32, max: usize| -> Result<usize, String> {
+        if !v.is_finite() || v < 0. || v.fract() != 0. || v > max as f32 {
+            Err("invalid environment trailer offset/count".into())
+        } else {
+            Ok(v as usize)
+        }
+    };
+    let w = integer(data[0][2], 2048)?;
+    let h = integer(data[0][3], 1024)?;
+    if (w == 0) != (h == 0) {
+        return Err("invalid environment dimensions".into());
+    }
+    let pixels = w * h;
+    let volumes = integer(data[4][1], 32)?;
+    let volume_rows = 6 + pixels * 2;
+    let mut volumes_end = volume_rows + volumes * 4;
+    for i in 0..volumes {
+        let at = volume_rows + i * 4;
+        if data.get(at).is_some_and(|row| row[3] == 2.) {
+            let row = *data.get(at + 3).ok_or("invalid volume grid")?;
+            let (xy, z) = (integer(row[1], (1 << 20) - 1)?, integer(row[2].abs(), 1023)?);
+            let cells = (xy & 1023) * (xy >> 10) * z;
+            if cells == 0 || cells > VolumeGrid::MAX_CELLS || row[0] != (volumes_end - volume_rows) as f32 {
+                return Err("invalid volume grid".into());
+            }
+            volumes_end += VolumeGrid::BLOCK_ROWS + if row[2] < 0. { cells } else { cells.div_ceil(4) };
+        }
+    }
+    let link_rows = if data[0][1] > 1. {
+        if light_count == 0
+            || data[0][1] != (1 + volumes_end) as f32
+            || volumes_end >= data.len()
+        {
+            return Err("invalid light link offset".into());
+        }
+        let ctrl = data[volumes_end];
+        if ctrl[0] != light_count as f32 {
+            return Err("invalid light link count".into());
+        }
+        let mat_groups = integer(ctrl[1], 1_048_576)?;
+        1 + light_count.div_ceil(4) + mat_groups.div_ceil(4)
+    } else {
+        0
+    };
+    let cdf_base = volumes_end + link_rows;
+    if data[1][3] != 6.
+        || data[4][0] != (6 + pixels * 2) as f32
+        || data[4][2] != cdf_base as f32
+        || data.len()
+            != cdf_base
+                + light_count
+                + if data[4][3] > 0. {
+                    3 * (2 * light_count).saturating_sub(1)
+                } else {
+                    0
+                }
+    {
+        return Err("invalid environment trailer ranges".into());
+    }
+    if data.iter().flatten().any(|x| !x.is_finite())
+        || data[2][3] < 0.
+        || data[3][2] < 0.
+        || data[3][3] <= 0.
+        || data[3][0].abs() > 0.95
+        || !color_valid(v3(data[2][0], data[2][1], data[2][2]))
+    {
+        return Err("invalid environment trailer values".into());
+    }
+    for (base, count) in [(6 + pixels, pixels), (data[4][2] as usize, light_count)] {
+        let mut previous = 0.;
+        for i in 0..count {
+            let p = data[base + i];
+            if p[0] < previous || p[0] > 1. || p[1] < 0. {
+                return Err("invalid environment CDF".into());
+            }
+            previous = p[0];
+        }
+        if count > 0 && previous != 1. {
+            return Err("environment CDF must end at one".into());
+        }
+    }
+    if data[4][3] > 0. {
+        if light_count <= 8 || data[4][3] != (cdf_base + light_count) as f32 {
+            return Err("invalid light tree offset".into());
+        }
+        let base = data[4][3] as usize;
+        let nodes = light_count * 2 - 1;
+        for i in 0..nodes {
+            let a = data[base + i * 3];
+            let b = data[base + i * 3 + 1];
+            let c = data[base + i * 3 + 2];
+            let parent = integer(c[2], nodes - 1)?;
+            if (i == 0 && parent != 0) || (i > 0 && parent >= i) {
+                return Err("cyclic light tree parent".into());
+            }
+            if c[0] < 0. || c[1] < 0. {
+                return Err("negative light tree power".into());
+            }
+            if b[3] < 0. {
+                integer(a[3], light_count - 1)?;
+            } else {
+                let l = integer(a[3], nodes - 1)?;
+                let r = integer(b[3], nodes - 1)?;
+                if l <= i || r <= i {
+                    return Err("cyclic light tree".into());
+                }
+            }
+        }
+    }
+    for i in 0..volumes {
+        let at = data[4][0] as usize + i * 4;
+        if data[at + 1][3] < 0.
+            || data[at + 1][..3].iter().any(|x| *x <= 0.)
+            || data[at + 2][3].abs() > 0.95
+            || !color_valid(v3(data[at + 2][0], data[at + 2][1], data[at + 2][2]))
+            || data[at + 3][0] < 0.
+            || data[at][3] != 2.
+                && (!(0. ..=1.).contains(&data[at + 3][1]) || !(0. ..=1.).contains(&data[at + 3][2]))
+            || data[at + 3][3] < 0.
+        {
+            return Err("invalid packed volume".into());
+        }
+    }
+    Ok(())
+}
+
+/// The light CDF and optional tree are the last rows of every packed world.
+/// Node links are relative to the tree, so the same routine can also emit
+/// just the replacement rows when all environment data is already resident.
+pub(crate) fn append_light_distribution(
+    tail: &mut Vec<[f32; 4]>,
+    lights: &[GpuLight],
+    tail_base: usize,
+) -> Option<usize> {
+    let cdf_tail_idx = tail.len();
+    let weights: Vec<f64> = lights.iter().map(|l| light_power(l).max(1e-12)).collect();
+    let sum = weights.iter().sum::<f64>().max(1e-30);
+    let mut cdf = 0.;
+    for (i, w) in weights.iter().enumerate() {
+        cdf += w / sum;
+        tail.push([
+            if i + 1 == weights.len() {
+                1.
+            } else {
+                cdf as f32
+            },
+            (w / sum) as f32,
+            0.,
+            0.,
+        ]);
+    }
+    append_light_tree_into(tail, lights, tail_base, cdf_tail_idx)
+}
+
+/// Balanced spatial light hierarchy. Each node stores bounds, finite/infinite
+/// power and parent. Leaf indices in the CDF allow O(log N) reverse PMF lookup.
+fn append_light_tree_into(
+    data: &mut Vec<[f32; 4]>,
+    lights: &[GpuLight],
+    trailer_offset: usize,
+    cdf: usize,
+) -> Option<usize> {
+    if lights.len() <= 8 {
+        return None;
+    }
+    let base = data.len();
+    fn bounds(l: &GpuLight) -> (Vec3, Vec3) {
+        let p = v3(l.pos[0], l.pos[1], l.pos[2]);
+        if l.pos[3] == 3. {
+            return (Vec3::ZERO, Vec3::ZERO);
+        }
+        let r = if l.pos[3] == 0. {
+            v3(
+                l.u[0].abs() + l.v[0].abs(),
+                l.u[1].abs() + l.v[1].abs(),
+                l.u[2].abs() + l.v[2].abs(),
+            )
+        } else {
+            Vec3::splat(l.u[0])
+        };
+        (p - r, p + r)
+    }
+    fn build(
+        data: &mut Vec<[f32; 4]>,
+        lights: &[GpuLight],
+        indices: &mut [usize],
+        base: usize,
+        cdf: usize,
+        parent: usize,
+    ) -> usize {
+        let index = (data.len() - base) / 3;
+        data.extend([[0.; 4]; 3]);
+        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        let mut finite = 0.;
+        let mut infinite = 0.;
+        for &i in indices.iter() {
+            let (a, b) = bounds(&lights[i]);
+            lo = lo.min(a);
+            hi = hi.max(b);
+            let p = light_power(&lights[i]).max(1e-12);
+            if lights[i].pos[3] == 3. {
+                infinite += p;
+            } else {
+                finite += p;
+            }
+        }
+        let (left, right) = if indices.len() == 1 {
+            data[cdf + indices[0]][2] = index as f32;
+            (indices[0] as f32, -1.)
+        } else {
+            let extent = hi - lo;
+            let axis = if extent.x >= extent.y && extent.x >= extent.z {
+                0
+            } else if extent.y >= extent.z {
+                1
+            } else {
+                2
+            };
+            indices.sort_unstable_by(|&a, &b| {
+                lights[a].pos[axis]
+                    .total_cmp(&lights[b].pos[axis])
+                    .then(a.cmp(&b))
+            });
+            let mid = indices.len() / 2;
+            let (a, b) = indices.split_at_mut(mid);
+            let left = build(data, lights, a, base, cdf, index);
+            let right = build(data, lights, b, base, cdf, index);
+            (left as f32, right as f32)
+        };
+        let at = base + index * 3;
+        data[at] = lo.to4(left);
+        data[at + 1] = hi.to4(right);
+        data[at + 2] = [finite as f32, infinite as f32, parent as f32, 0.];
+        index
+    }
+    build(
+        data,
+        lights,
+        &mut (0..lights.len()).collect::<Vec<_>>(),
+        base,
+        cdf,
+        0,
+    );
+    Some(trailer_offset + base)
+}
+
+/// True only for a validated optional trailer carrying nonzero extinction.
+pub fn packed_has_media(data: &[[f32; 4]], lights: usize, instances: usize) -> bool {
+    let base = lights * 4 + instances * 9;
+    if data.len() < base + 6 || data[base][0] != 735031. {
+        return false;
+    }
+    if data[base + 2][3] > 0. {
+        return true;
+    }
+    let offset = data[base + 4][0] as usize;
+    let count = data[base + 4][1] as usize;
+    (0..count.min(32)).any(|i| {
+        data.get(base + offset + i * 4 + 1)
+            .is_some_and(|v| v[3] > 0.)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1318,280 +1593,4 @@ mod tests {
             }
         }
     }
-}
-
-/// Validate optional GPU trailers before accepting untrusted binary uploads.
-pub fn validate_packed(data: &[[f32; 4]], light_count: usize) -> Result<(), String> {
-    if data.is_empty() {
-        return Ok(());
-    }
-    if data.len() < 6
-        || data[0][0] != 735031.
-        || !data[0][1].is_finite()
-        || data[0][1].fract() != 0.
-        || data[0][1] < 1.
-    {
-        return Err("invalid environment trailer header".into());
-    }
-    let integer = |v: f32, max: usize| -> Result<usize, String> {
-        if !v.is_finite() || v < 0. || v.fract() != 0. || v > max as f32 {
-            Err("invalid environment trailer offset/count".into())
-        } else {
-            Ok(v as usize)
-        }
-    };
-    let w = integer(data[0][2], 2048)?;
-    let h = integer(data[0][3], 1024)?;
-    if (w == 0) != (h == 0) {
-        return Err("invalid environment dimensions".into());
-    }
-    let pixels = w * h;
-    let volumes = integer(data[4][1], 32)?;
-    let volume_rows = 6 + pixels * 2;
-    let mut volumes_end = volume_rows + volumes * 4;
-    for i in 0..volumes {
-        let at = volume_rows + i * 4;
-        if data.get(at).is_some_and(|row| row[3] == 2.) {
-            let row = *data.get(at + 3).ok_or("invalid volume grid")?;
-            let (xy, z) = (integer(row[1], (1 << 20) - 1)?, integer(row[2].abs(), 1023)?);
-            let cells = (xy & 1023) * (xy >> 10) * z;
-            if cells == 0 || cells > VolumeGrid::MAX_CELLS || row[0] != (volumes_end - volume_rows) as f32 {
-                return Err("invalid volume grid".into());
-            }
-            volumes_end += VolumeGrid::BLOCK_ROWS + if row[2] < 0. { cells } else { cells.div_ceil(4) };
-        }
-    }
-    let link_rows = if data[0][1] > 1. {
-        if light_count == 0
-            || data[0][1] != (1 + volumes_end) as f32
-            || volumes_end >= data.len()
-        {
-            return Err("invalid light link offset".into());
-        }
-        let ctrl = data[volumes_end];
-        if ctrl[0] != light_count as f32 {
-            return Err("invalid light link count".into());
-        }
-        let mat_groups = integer(ctrl[1], 1_048_576)?;
-        1 + light_count.div_ceil(4) + mat_groups.div_ceil(4)
-    } else {
-        0
-    };
-    let cdf_base = volumes_end + link_rows;
-    if data[1][3] != 6.
-        || data[4][0] != (6 + pixels * 2) as f32
-        || data[4][2] != cdf_base as f32
-        || data.len()
-            != cdf_base
-                + light_count
-                + if data[4][3] > 0. {
-                    3 * (2 * light_count).saturating_sub(1)
-                } else {
-                    0
-                }
-    {
-        return Err("invalid environment trailer ranges".into());
-    }
-    if data.iter().flatten().any(|x| !x.is_finite())
-        || data[2][3] < 0.
-        || data[3][2] < 0.
-        || data[3][3] <= 0.
-        || data[3][0].abs() > 0.95
-        || !color_valid(v3(data[2][0], data[2][1], data[2][2]))
-    {
-        return Err("invalid environment trailer values".into());
-    }
-    for (base, count) in [(6 + pixels, pixels), (data[4][2] as usize, light_count)] {
-        let mut previous = 0.;
-        for i in 0..count {
-            let p = data[base + i];
-            if p[0] < previous || p[0] > 1. || p[1] < 0. {
-                return Err("invalid environment CDF".into());
-            }
-            previous = p[0];
-        }
-        if count > 0 && previous != 1. {
-            return Err("environment CDF must end at one".into());
-        }
-    }
-    if data[4][3] > 0. {
-        if light_count <= 8 || data[4][3] != (cdf_base + light_count) as f32 {
-            return Err("invalid light tree offset".into());
-        }
-        let base = data[4][3] as usize;
-        let nodes = light_count * 2 - 1;
-        for i in 0..nodes {
-            let a = data[base + i * 3];
-            let b = data[base + i * 3 + 1];
-            let c = data[base + i * 3 + 2];
-            let parent = integer(c[2], nodes - 1)?;
-            if (i == 0 && parent != 0) || (i > 0 && parent >= i) {
-                return Err("cyclic light tree parent".into());
-            }
-            if c[0] < 0. || c[1] < 0. {
-                return Err("negative light tree power".into());
-            }
-            if b[3] < 0. {
-                integer(a[3], light_count - 1)?;
-            } else {
-                let l = integer(a[3], nodes - 1)?;
-                let r = integer(b[3], nodes - 1)?;
-                if l <= i || r <= i {
-                    return Err("cyclic light tree".into());
-                }
-            }
-        }
-    }
-    for i in 0..volumes {
-        let at = data[4][0] as usize + i * 4;
-        if data[at + 1][3] < 0.
-            || data[at + 1][..3].iter().any(|x| *x <= 0.)
-            || data[at + 2][3].abs() > 0.95
-            || !color_valid(v3(data[at + 2][0], data[at + 2][1], data[at + 2][2]))
-            || data[at + 3][0] < 0.
-            || data[at][3] != 2.
-                && (!(0. ..=1.).contains(&data[at + 3][1]) || !(0. ..=1.).contains(&data[at + 3][2]))
-            || data[at + 3][3] < 0.
-        {
-            return Err("invalid packed volume".into());
-        }
-    }
-    Ok(())
-}
-
-/// The light CDF and optional tree are the last rows of every packed world.
-/// Node links are relative to the tree, so the same routine can also emit
-/// just the replacement rows when all environment data is already resident.
-pub(crate) fn append_light_distribution(
-    tail: &mut Vec<[f32; 4]>,
-    lights: &[GpuLight],
-    tail_base: usize,
-) -> Option<usize> {
-    let cdf_tail_idx = tail.len();
-    let weights: Vec<f64> = lights.iter().map(|l| light_power(l).max(1e-12)).collect();
-    let sum = weights.iter().sum::<f64>().max(1e-30);
-    let mut cdf = 0.;
-    for (i, w) in weights.iter().enumerate() {
-        cdf += w / sum;
-        tail.push([
-            if i + 1 == weights.len() {
-                1.
-            } else {
-                cdf as f32
-            },
-            (w / sum) as f32,
-            0.,
-            0.,
-        ]);
-    }
-    append_light_tree_into(tail, lights, tail_base, cdf_tail_idx)
-}
-
-/// Balanced spatial light hierarchy. Each node stores bounds, finite/infinite
-/// power and parent. Leaf indices in the CDF allow O(log N) reverse PMF lookup.
-fn append_light_tree_into(
-    data: &mut Vec<[f32; 4]>,
-    lights: &[GpuLight],
-    trailer_offset: usize,
-    cdf: usize,
-) -> Option<usize> {
-    if lights.len() <= 8 {
-        return None;
-    }
-    let base = data.len();
-    fn bounds(l: &GpuLight) -> (Vec3, Vec3) {
-        let p = v3(l.pos[0], l.pos[1], l.pos[2]);
-        if l.pos[3] == 3. {
-            return (Vec3::ZERO, Vec3::ZERO);
-        }
-        let r = if l.pos[3] == 0. {
-            v3(
-                l.u[0].abs() + l.v[0].abs(),
-                l.u[1].abs() + l.v[1].abs(),
-                l.u[2].abs() + l.v[2].abs(),
-            )
-        } else {
-            Vec3::splat(l.u[0])
-        };
-        (p - r, p + r)
-    }
-    fn build(
-        data: &mut Vec<[f32; 4]>,
-        lights: &[GpuLight],
-        indices: &mut [usize],
-        base: usize,
-        cdf: usize,
-        parent: usize,
-    ) -> usize {
-        let index = (data.len() - base) / 3;
-        data.extend([[0.; 4]; 3]);
-        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
-        let mut finite = 0.;
-        let mut infinite = 0.;
-        for &i in indices.iter() {
-            let (a, b) = bounds(&lights[i]);
-            lo = lo.min(a);
-            hi = hi.max(b);
-            let p = light_power(&lights[i]).max(1e-12);
-            if lights[i].pos[3] == 3. {
-                infinite += p;
-            } else {
-                finite += p;
-            }
-        }
-        let (left, right) = if indices.len() == 1 {
-            data[cdf + indices[0]][2] = index as f32;
-            (indices[0] as f32, -1.)
-        } else {
-            let extent = hi - lo;
-            let axis = if extent.x >= extent.y && extent.x >= extent.z {
-                0
-            } else if extent.y >= extent.z {
-                1
-            } else {
-                2
-            };
-            indices.sort_unstable_by(|&a, &b| {
-                lights[a].pos[axis]
-                    .total_cmp(&lights[b].pos[axis])
-                    .then(a.cmp(&b))
-            });
-            let mid = indices.len() / 2;
-            let (a, b) = indices.split_at_mut(mid);
-            let left = build(data, lights, a, base, cdf, index);
-            let right = build(data, lights, b, base, cdf, index);
-            (left as f32, right as f32)
-        };
-        let at = base + index * 3;
-        data[at] = lo.to4(left);
-        data[at + 1] = hi.to4(right);
-        data[at + 2] = [finite as f32, infinite as f32, parent as f32, 0.];
-        index
-    }
-    build(
-        data,
-        lights,
-        &mut (0..lights.len()).collect::<Vec<_>>(),
-        base,
-        cdf,
-        0,
-    );
-    Some(trailer_offset + base)
-}
-
-/// True only for a validated optional trailer carrying nonzero extinction.
-pub fn packed_has_media(data: &[[f32; 4]], lights: usize, instances: usize) -> bool {
-    let base = lights * 4 + instances * 9;
-    if data.len() < base + 6 || data[base][0] != 735031. {
-        return false;
-    }
-    if data[base + 2][3] > 0. {
-        return true;
-    }
-    let offset = data[base + 4][0] as usize;
-    let count = data[base + 4][1] as usize;
-    (0..count.min(32)).any(|i| {
-        data.get(base + offset + i * 4 + 1)
-            .is_some_and(|v| v[3] > 0.)
-    })
 }

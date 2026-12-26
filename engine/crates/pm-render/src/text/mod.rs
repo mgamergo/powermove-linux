@@ -1509,6 +1509,7 @@ impl TextContext {
     /// Render a text layer partitioned into per-unit effect-control buckets when
     /// any enabled text animator targets an active effect on `layer`.
     /// Returns `Ok(None)` when no animator targets an active effect.
+    #[allow(clippy::type_complexity)]
     pub(crate) fn text_layer_effect_buckets<'d>(
         &mut self,
         scope: &mut Scope<'_, 'd>,

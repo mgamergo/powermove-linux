@@ -30,11 +30,11 @@ pub struct FontBytes {
 
 static NEXT_FONT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-fn shared_registry()
--> &'static std::sync::Mutex<HashMap<u64, std::sync::Weak<dyn AsRef<[u8]> + Send + Sync>>> {
-    static REG: std::sync::OnceLock<
-        std::sync::Mutex<HashMap<u64, std::sync::Weak<dyn AsRef<[u8]> + Send + Sync>>>,
-    > = std::sync::OnceLock::new();
+type SharedFontRegistry =
+    std::sync::Mutex<HashMap<u64, std::sync::Weak<dyn AsRef<[u8]> + Send + Sync>>>;
+
+fn shared_registry() -> &'static SharedFontRegistry {
+    static REG: std::sync::OnceLock<SharedFontRegistry> = std::sync::OnceLock::new();
     REG.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 

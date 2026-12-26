@@ -191,7 +191,7 @@ fn solidity(m: &GpuMaterial) -> Solidity {
     let casts = flags & 1 != 0;
     let vertex_alpha = flags & 16 != 0;
     let procedural = m.policy[3] > 0. && m.policy[3] != 8.;
-    if !casts || vertex_alpha || procedural || !(m.extra[2] >= 1.) || m.spec[3] > 0. {
+    if !casts || vertex_alpha || procedural || m.extra[2].is_nan() || m.extra[2] < 1. || m.spec[3] > 0. {
         return Solidity::Never;
     }
     let map = if m.imported[5][3] > 0.5 { m.physical_maps[0].info[0] } else { m.maps[0] };
@@ -268,10 +268,10 @@ mod tests {
         s.update(&[solid, glass, printed], &geometries, &placements, &[true, true]);
         assert_eq!(s.masks(), [MIXED, SOLID, MIXED]);
         assert_eq!(s.split_of(), [Some(0), None, Some(0)]);
-        assert_eq!(s.splits(), [Split { solid: vec![2..602, 612..812], clear: vec![602..612] }]);
+        assert_eq!(s.splits(), [Split { solid: vec![2..602, 612..812], clear: Vec::from([602..612]) }]);
         // A hole in the printed part joins the glass.
         assert!(s.refresh(&[true, false]));
         assert_eq!(s.masks(), [MIXED, SOLID, MIXED]);
-        assert_eq!(s.splits(), [Split { solid: vec![2..502, 612..812], clear: vec![502..612] }]);
+        assert_eq!(s.splits(), [Split { solid: vec![2..502, 612..812], clear: Vec::from([502..612]) }]);
     }
 }

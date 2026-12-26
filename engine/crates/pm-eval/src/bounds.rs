@@ -538,11 +538,12 @@ impl<'d> Scope<'_, 'd> {
         for path in node::array(paths).unwrap_or(&[]) {
             out.push(self.path_values_noting(layer, path, time, None, fixed, true)?);
         }
-        if out.is_empty() && node::is_str(node::member(Some(layer), "type"), "shape") {
-            if let Some(path) = self.parametric_path_values(layer, time, false)? {
-                out.push(path);
-                *fixed = false;
-            }
+        if out.is_empty()
+            && node::is_str(node::member(Some(layer), "type"), "shape")
+            && let Some(path) = self.parametric_path_values(layer, time, false)?
+        {
+            out.push(path);
+            *fixed = false;
         }
         Ok(out)
     }

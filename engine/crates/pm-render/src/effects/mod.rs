@@ -513,10 +513,10 @@ fn prepare_trusted_shared(
         return hit.clone();
     }
     let prepared = cache.prepare_trusted(&loops::tight(source), line_offset);
-    if let Ok(mut guard) = SHARED.get_or_init(Default::default).lock() {
-        if guard.len() < 512 {
-            guard.insert(key, prepared.clone());
-        }
+    if let Ok(mut guard) = SHARED.get_or_init(Default::default).lock()
+        && guard.len() < 512
+    {
+        guard.insert(key, prepared.clone());
     }
     prepared
 }
