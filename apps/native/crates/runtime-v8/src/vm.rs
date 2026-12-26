@@ -30,6 +30,22 @@ const MIB: usize = 1024 * 1024;
 ///   there. (Turbofan allocates its code when it finalizes on the owner;
 ///   marking and sweeping never allocate; lazy-compile dispatch and turbolev
 ///   are off by default.)
+/// - On x86_64 Linux, V8's memory protection keys (Intel PKU) allocate a pkey
+///   during lazy `V8::initialize()`, updating `PKRU` only for the calling
+///   thread and threads spawned afterwards. Any pre-existing thread that later
+///   locks a shared isolate hits `SEGV_PKUERR` on `JSDispatchTable` access, so
+///   Linux disables PKU in `v8_flags!`.
+#[cfg(target_os = "linux")]
+macro_rules! v8_flags {
+    () => {
+        "--no-extensible-ro-snapshot --no-concurrent-sparkplug \
+         --no-maglev-build-code-on-background --no-maglev-deopt-data-on-background \
+         --optimize-for-size --max-semi-space-size=1 \
+         --memory-reducer --memory-reducer-for-small-heaps \
+         --no-memory-protection-keys"
+    };
+}
+#[cfg(not(target_os = "linux"))]
 macro_rules! v8_flags {
     () => {
         "--no-extensible-ro-snapshot --no-concurrent-sparkplug \
