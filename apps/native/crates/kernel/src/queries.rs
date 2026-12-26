@@ -383,10 +383,8 @@ impl QueryContext {
     /// context is at; on any mismatch the mirror is replaced from `current`
     /// (a resync, never a silent divergence).
     pub(crate) fn apply(&mut self, ops: &[Op], base: u64, revision: u64, current: &Document) {
-        let ok = self.engine.revision() == base
-            && pm_model::binary::encode(ops)
-                .ok()
-                .is_some_and(|body| self.engine.apply(&body, base, revision).is_ok());
+        let ok = current.revision() == revision
+            && self.engine.adopt_commit(base, current, ops).is_ok();
         if ok {
             if model::changes_layer_index(ops, false) {
                 self.layer_indices.clear();

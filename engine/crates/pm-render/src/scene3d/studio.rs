@@ -280,7 +280,7 @@ impl StudioPass {
             let rt_ok = device
                 .features()
                 .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
-                && std::env::var_os("STUDIO_NO_RT").is_none();
+                && pm_studio::gpu::hardware_rt_enabled();
             self.renderer =
                 Renderer::with_device(device.clone(), queue.clone(), "native".into(), rt_ok, w, h)
                     .ok();

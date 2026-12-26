@@ -2408,7 +2408,7 @@ impl StudioService {
         if let Some(use_rt) = self.rt_extraction {
             return use_rt;
         }
-        let use_rt = if std::env::var_os("STUDIO_NO_RT").is_some() {
+        let use_rt = if !pm_studio::gpu::hardware_rt_enabled() {
             false
         } else if let Some(r) = &self.renderer {
             r.has_hardware_rt() && r.hardware_rt
@@ -2417,6 +2417,7 @@ impl StudioService {
                 device
                     .features()
                     .contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+                    && device.limits().max_storage_buffers_per_shader_stage >= 14
             })
         };
         self.rt_extraction = Some(use_rt);
