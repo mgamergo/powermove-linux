@@ -18,6 +18,7 @@ const MEASURE: u32 = 2;
 const SPLIT: u32 = 4;
 
 #[derive(Default)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(super) struct Aim {
     pass: Option<([wgpu::ComputePipeline; 2], wgpu::BindGroupLayout, wgpu::Buffer)>,
     /// Between begin and finish, so stills never inherit a guess.
@@ -39,6 +40,7 @@ impl Aim {
 
 impl Renderer {
     /// A video's native frame. Its later moments and second look follow suit.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(super) fn begin_glow_aim(&mut self, cut: bool) {
         let active = self.watch_caustics == Some(Cadence::Export) && self.trace_mode() == 3
             && self.samples_glow_inline(3)
@@ -53,6 +55,7 @@ impl Renderer {
         aim.size = size;
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(super) fn finish_glow_aim(&mut self) {
         if !std::mem::take(&mut self.glow_aim.active) {
             return;

@@ -55,10 +55,12 @@ pub(super) struct Part {
 }
 
 /// How many pixels a part holds: as many as the GPU traces in [`Self::PART_MS`].
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(super) struct Parts {
     pixel_samples: f64,
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl Parts {
     /// Long enough that waiting between parts costs little, and short enough
     /// that a frame made to wait for one is not noticed.
@@ -369,6 +371,7 @@ impl Renderer {
     /// Has the pipeline of [`Self::ensure_compact_pipeline`] compiled on another
     /// thread: whether it is there. It can take a second after an update, and a
     /// frame that gives way to input must not wait that long.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(super) fn compact_pipeline_comes(&mut self, mask: Option<u32>, cap_mask2: u32, opaque_native: bool) -> bool {
         if !self.uses_hardware_rt() {
             return true;

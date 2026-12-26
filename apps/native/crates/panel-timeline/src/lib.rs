@@ -18,6 +18,7 @@ pub mod level;
 pub mod waveform;
 mod snapshot;
 pub mod stagger;
+mod storyline;
 pub mod tracks;
 pub mod v4;
 pub mod vector;

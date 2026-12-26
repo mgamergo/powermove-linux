@@ -374,6 +374,16 @@ pub fn animation(path: &Path) -> Result<Option<Animation>> {
     imageio::animation(path)
 }
 
+/// Decodes frame `index` of an animated image file.
+pub fn read_animation_frame(path: &Path, index: usize, pool: &FramePool) -> Result<StillImage> {
+    let mut head = [0u8; 64];
+    let n = {
+        use std::io::Read;
+        std::fs::File::open(path)?.read(&mut head)?
+    };
+    imageio::read_frame(path, index, pool, sniff(&head[..n]))
+}
+
 /// Packed RGBA samples ready to place in pool memory.
 pub enum Rgba<'a> {
     U8(&'a [u8]),

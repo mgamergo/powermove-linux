@@ -115,6 +115,7 @@ fn surface_formats(
     }
 }
 
+#[cfg(target_os = "macos")]
 fn check_size(size: Size) -> Result<(), BridgeOutError> {
     if !(1..=16384).contains(&size.width) || !(1..=16384).contains(&size.height) {
         return Err(BridgeOutError::Size(size));

@@ -57,6 +57,7 @@ impl FontBytes {
     /// Look up the shared backing buffer for a live [`FontBytes::id`] so native
     /// font providers (e.g. CoreGraphics `CGDataProvider`) can reference read-only
     /// memory-mapped system fonts zero-copy instead of duplicating 25+ MB files.
+    #[cfg(target_os = "macos")]
     pub(crate) fn lookup_shared(id: u64) -> Option<Arc<dyn AsRef<[u8]> + Send + Sync>> {
         shared_registry()
             .lock()

@@ -79,6 +79,7 @@ impl<M> Idle<M> {
         }
     }
 
+    #[cfg(any(target_os = "macos", test))]
     fn give(&mut self, memory: M, bytes: u64) {
         self.blocks.push(Block {
             memory,
@@ -90,6 +91,7 @@ impl<M> Idle<M> {
     }
 
     /// The smallest block that holds `bytes` and is mostly filled by them.
+    #[cfg(any(target_os = "macos", test))]
     fn take(&mut self, bytes: u64) -> Option<(M, u64)> {
         let (index, _) = self
             .blocks

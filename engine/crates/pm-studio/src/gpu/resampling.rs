@@ -76,10 +76,12 @@ pub(super) struct Resampling {
 impl Resampling {
     /// What reservoir_group() changes about the stored indirect light, for a
     /// trace that only fills in part of a frame.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(super) fn history(&self) -> (bool, u32, Option<IndirectTransport>) {
         (self.gi_valid, self.gi_phase, self.gi_transport)
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(super) fn set_history(&mut self, held: (bool, u32, Option<IndirectTransport>)) {
         (self.gi_valid, self.gi_phase, self.gi_transport) = held;
     }

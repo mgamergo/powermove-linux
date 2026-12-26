@@ -356,7 +356,7 @@ fn thread_id(agent: &agent_host::SharedAgent) -> String {
     agent.lock().unwrap().panel.active_id().to_owned()
 }
 fn idle(state: &agent_host::AgentState) -> bool {
-    state.runs.is_empty()
+    state.runs.is_empty() && state.sends.is_empty()
 }
 #[test]
 fn a_sign_in_between_selection_and_launch_starts_fresh_with_history() {
@@ -816,8 +816,8 @@ fn composition_run_gets_session_and_edit_tools_and_the_chosen_model() {
         !allowed.contains("mcp__powermove__export_video"),
         "{allowed}"
     );
-    // The tool server gets the run's grant token, never its id; the token
-    // names this run while it lives.
+    // The tool server gets the run's grant token via environment variable,
+    // never in argv or its run id; the token names this run while it lives.
     let config = std::fs::read_to_string(value("--mcp-config")).unwrap();
     let config: Value = serde_json::from_str(&config).unwrap();
     let server = config["mcpServers"]["powermove"]["args"]
@@ -826,7 +826,14 @@ fn composition_run_gets_session_and_edit_tools_and_the_chosen_model() {
         .iter()
         .filter_map(Value::as_str)
         .collect::<Vec<_>>();
-    let token = server[server.iter().position(|a| *a == "--agent-run").unwrap() + 1];
+    assert!(
+        !server.contains(&"--agent-run"),
+        "agent grant token must not appear in process args: {server:?}"
+    );
+    let token_owned =
+        std::fs::read_to_string(format!("{}.grant", record.display())).unwrap();
+    let token = token_owned.trim();
+    assert!(!token.is_empty(), "missing POWERMOVE_MCP_GRANT in provider env");
     let run = agent
         .lock()
         .unwrap()

@@ -133,6 +133,7 @@ pub struct Layer {
     pub locked: bool,
     pub effectively_locked: bool,
     pub visible: bool,
+    pub(crate) visibility_animated: bool,
     pub solo: bool,
     /// Shy: left out of the timeline's rows while Hide Shy Layers is on.
     pub shy: bool,
@@ -147,6 +148,8 @@ pub struct Layer {
     pub detached_audio: Option<String>,
     /// Its media's playback rate (`d.speed`, 1 when absent).
     pub speed: f64,
+    pub(crate) complex_timing: bool,
+    pub(crate) pitch_follows_speed: bool,
     pub collapsed: bool,
     pub smart_group: bool,
     pub group_collapsed: bool,
@@ -168,6 +171,8 @@ pub struct Layer {
     pub gain: f64,
     /// `d.gain` has keys or an expression: the level line shows the base.
     pub gain_animated: bool,
+    pub(crate) has_audio_processing: bool,
+    pub(crate) has_extension_data: bool,
     pub fade_in: f64,
     pub fade_out: f64,
     /// Effects whose extension is missing (`fx[].missing`): the layer draws
@@ -830,18 +835,33 @@ impl TimelineIndex {
         let channel_value = |n: Option<&Node>| {
             number(n).or_else(|| number(n.and_then(|n| n.get("v"))))
         };
-        let gain_node = field("gain");
-        let gain_animated = gain_node.is_some_and(|g| {
+        let animated = |g: &Node| {
             matches!(g.get("kf").map(Node::kind), Some(NodeKind::Array(k)) if !k.is_empty())
                 || string(g.get("expr")).is_some_and(|e| !e.is_empty())
-        });
+        };
+        let kind_str = string(layer.get("type")).unwrap_or_default();
+        let is_audio = kind_str == "audio";
+        let gain_key = if is_audio { "gain" } else { "audioGain" };
+        let gain_node = field(gain_key);
+        let gain_animated = gain_node.is_some_and(animated);
         let fade = |key: &str| channel_value(field(key)).filter(|f| *f > 0.).unwrap_or(0.);
+        let base_node = |key: &str| {
+            field(key).map(|n| n.get("v").unwrap_or(n))
+        };
+        let remap = base_node("timeRemap");
         Layer {
             gain: channel_value(gain_node).filter(|g| *g >= 0.).unwrap_or(1.),
             gain_animated,
-            fade_in: fade("fadeIn"),
-            fade_out: fade("fadeOut"),
-            trim: number(layer.get("d").and_then(|d| d.get("trim")))
+            has_audio_processing: !array(layer.get("audioFx")).is_empty()
+                || fade(if is_audio { "overlapIn" } else { "audioOverlapIn" }) > 0.
+                || fade(if is_audio { "overlapOut" } else { "audioOverlapOut" }) > 0.,
+            has_extension_data: matches!(
+                layer.get("ext").map(Node::kind),
+                Some(NodeKind::Object(fields)) if !fields.is_empty()
+            ),
+            fade_in: fade(if is_audio { "fadeIn" } else { "audioFadeIn" }),
+            fade_out: fade(if is_audio { "fadeOut" } else { "audioFadeOut" }),
+            trim: number(base_node("trim"))
                 .filter(|t| t.is_finite())
                 .unwrap_or(0.)
                 .max(0.),
@@ -855,7 +875,7 @@ impl TimelineIndex {
                 .expect("row identifiers contain only strings"),
             id,
             name: js_string(layer.get("name")).unwrap_or_default(),
-            kind: string(layer.get("type")).unwrap_or_default(),
+            kind: kind_str,
             label_color: string(layer.get("labelColor")).filter(|s| pm_kernel::commands::layers::valid_label_color(s)),
             group: string(layer.get("group")),
             parent: string(layer.get("parent")),
@@ -870,6 +890,7 @@ impl TimelineIndex {
                     Some(NodeKind::Bool(false))
                 ),
             },
+            visibility_animated: layer.get("on").is_some_and(animated),
             solo: boolean(layer.get("solo")),
             shy: boolean(layer.get("shy")),
             three_d: boolean(layer.get("threeD"))
@@ -880,12 +901,26 @@ impl TimelineIndex {
             blend_mode: string(layer.get("blend"))
                 .or_else(|| string(layer.get("blend").and_then(|n| n.get("v"))))
                 .unwrap_or_else(|| "normal".to_owned()),
-            audio_muted: boolean(layer.get("d").and_then(|n| n.get("audioMuted"))),
+            audio_muted: boolean(base_node("audioMuted")),
             embedded_audio: boolean(layer.get("d").and_then(|n| n.get("embeddedAudio"))),
             detached_audio: string(layer.get("d").and_then(|n| n.get("detachedAudio"))),
-            speed: number(layer.get("d").and_then(|d| d.get("speed")))
+            speed: number(base_node("speed"))
                 .filter(|s| s.is_finite() && *s > 0.)
                 .unwrap_or(1.),
+            pitch_follows_speed: base_node("pitch").and_then(Node::as_str) == Some("follow"),
+            complex_timing: [
+                "trim",
+                "speed",
+                "timeRemap",
+                "audioMuted",
+                "sourceTime",
+                "pitch",
+                if is_audio { "fadeIn" } else { "audioFadeIn" },
+                if is_audio { "fadeOut" } else { "audioFadeOut" },
+            ]
+            .into_iter()
+            .any(|key| field(key).is_some_and(animated))
+                || matches!(remap.map(Node::kind), Some(NodeKind::Number(_) | NodeKind::Bool(true))),
             collapsed: string(layer.get("type")).as_deref() == Some("group")
                 || !matches!(
                     layer.get("collapsed").map(Node::kind),
