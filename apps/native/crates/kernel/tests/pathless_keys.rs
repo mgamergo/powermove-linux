@@ -299,13 +299,7 @@ fn an_undo_after_a_reopen_never_leaves_two_keys_one_id() {
     // And the file the undo leads to is stored without ids.
     let again = dir.path("again.pmv");
     save_as(&mut reopened, &again).unwrap();
-    let again = stored(&again);
-    assert_eq!(counts(&again).0 - counts(&again).1, 1, "only the opacity key has an id");
-    // The reopen gave the older path its Path track; without it, the file
-    // holds the keys the undo brought back.
-    let older = common::without_added_path_tracks(&again, &project());
-    assert_ne!(older, again);
-    assert_eq!(counts(&older), (6, 5));
+    assert_eq!(counts(&stored(&again)), (6, 5));
 }
 
 /// Opens `path`, edits the key `id` (stored without an id) to a new value,
