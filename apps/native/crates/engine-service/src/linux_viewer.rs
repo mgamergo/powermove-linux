@@ -261,7 +261,7 @@ impl PlaybackQuality {
         self.clock += step;
         self.auto.record_play(
             policy::PlayCost {
-                cpu_ms: (cost_ms - gpu_ms).max(0.),
+                cpu_ms: cost_ms,
                 gpu_ms,
             },
             content_ms,

@@ -1177,7 +1177,6 @@ impl RuntimePool {
         let mut config = self.config.clone();
         config.limits = limits;
         let worker_kind = kind.clone();
-        crate::vm::initialize();
         thread::Builder::new()
             .name("pm-v8-owner".into())
             .spawn(move || worker(mailbox, control, name, worker_kind, config, shared_builtin))

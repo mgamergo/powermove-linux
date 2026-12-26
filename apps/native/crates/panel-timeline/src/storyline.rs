@@ -176,7 +176,28 @@ impl TimelineModel {
                 .0
                 .total_cmp(&self.index.strip_span(b).0)
         });
-        let deleted: HashSet<_> = self.index.expanded_ids(ids).into_iter().collect();
+        let base: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        // Match kernel `delete_layers`: normalize overlapping selections to
+        // roots first, and keep any locked layer or group with a locked
+        // descendant out of `deleted` so it acts as a barrier below.
+        let mut deleted = HashSet::new();
+        for l in &self.index.layers {
+            if !base.contains(l.id.as_str()) {
+                continue;
+            }
+            let mut ancestor = l.group.as_deref();
+            let mut nested = false;
+            while let Some(gid) = ancestor {
+                if base.contains(gid) {
+                    nested = true;
+                    break;
+                }
+                ancestor = self.index.layer(gid).and_then(|g| g.group.as_deref());
+            }
+            if !nested && self.can_move_strip(l) {
+                deleted.extend(self.index.expanded_ids(std::slice::from_ref(&l.id)));
+            }
+        }
         let scope = self.active_focused_group();
         // Duplication can leave two clips referring to one detached track.
         // Moving that track for one picture would desynchronize the other.
@@ -190,47 +211,72 @@ impl TimelineModel {
             *owners.entry(id).or_insert(0usize) += 1;
         }
         let mut shifts = HashMap::new();
-        let mut shift = 0.;
+        let mut removed: Vec<(f64, f64)> = Vec::new();
+        let mut occupied_end = f64::NEG_INFINITY;
         for l in clips {
+            let (from, duration) = self.index.strip_span(l);
             if deleted.contains(l.id.as_str()) {
-                shift += self.index.strip_span(l).1;
-            } else if shift > 0. {
-                // A locked clip is a barrier. A deletion farther along may
-                // start a fresh ripple, but this one cannot cross the lock.
-                if !self.can_move_strip(l) {
-                    shift = 0.;
-                    continue;
+                let start = from.max(occupied_end);
+                let end = from + duration;
+                if end > start {
+                    if let Some(last) = removed.last_mut()
+                        && start <= last.1
+                    {
+                        last.1 = last.1.max(end);
+                    } else {
+                        removed.push((start, end));
+                    }
                 }
-                let members = self.index.expanded_ids(std::slice::from_ref(&l.id));
-                let mut connected = Vec::new();
-                for member in members.iter().filter_map(|id| self.index.layer(id)) {
-                    connected.push(member.id.as_str());
-                    let Some(id) = &member.detached_audio else {
-                        continue;
-                    };
-                    if deleted.contains(id) {
-                        continue;
-                    }
-                    if owners[id.as_str()] > 1 {
-                        shift = 0.;
-                        break;
-                    }
-                    if members.contains(id) {
-                        continue;
-                    }
-                    let Some(audio) = self.index.layer(id).filter(|a| {
-                        a.kind == "audio"
-                            && a.asset == member.asset
-                            && a.group.as_deref() == scope
-                            && !a.effectively_locked
-                    }) else {
-                        shift = 0.;
-                        break;
-                    };
-                    connected.push(audio.id.as_str());
+            } else {
+                // Only time vacated outside surviving clips ripples; transition
+                // overlap covered by `l` was never vacated.
+                for (_, end) in &mut removed {
+                    *end = end.min(from);
                 }
+                removed.retain(|(start, end)| end > start);
+                occupied_end = occupied_end.max(from + duration);
+                let shift: f64 = removed.iter().map(|(s, e)| e - s).sum();
                 if shift > 0. {
-                    shifts.extend(connected.into_iter().map(|id| (id, shift)));
+                    // A locked clip is a barrier. A deletion farther along may
+                    // start a fresh ripple, but this one cannot cross the lock.
+                    if !self.can_move_strip(l) {
+                        removed.clear();
+                        continue;
+                    }
+                    let members = self.index.expanded_ids(std::slice::from_ref(&l.id));
+                    let mut connected = Vec::new();
+                    let mut blocked = false;
+                    for member in members.iter().filter_map(|id| self.index.layer(id)) {
+                        connected.push(member.id.as_str());
+                        let Some(id) = &member.detached_audio else {
+                            continue;
+                        };
+                        if deleted.contains(id) {
+                            continue;
+                        }
+                        if owners[id.as_str()] > 1 {
+                            blocked = true;
+                            break;
+                        }
+                        if members.contains(id) {
+                            continue;
+                        }
+                        let Some(audio) = self.index.layer(id).filter(|a| {
+                            a.kind == "audio"
+                                && a.asset == member.asset
+                                && a.group.as_deref() == scope
+                                && !a.effectively_locked
+                        }) else {
+                            blocked = true;
+                            break;
+                        };
+                        connected.push(audio.id.as_str());
+                    }
+                    if blocked {
+                        removed.clear();
+                    } else {
+                        shifts.extend(connected.into_iter().map(|id| (id, shift)));
+                    }
                 }
             }
         }
@@ -337,7 +383,7 @@ impl TimelineModel {
                             video.name.to_string_lossy()
                         )));
                     }
-                    if a.solo
+                    if a.solo != video.solo
                         || a.group != video.group
                         || (a.visible && (!video.visible || a.audio_muted))
                         || a.pitch_follows_speed != video.pitch_follows_speed
