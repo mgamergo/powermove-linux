@@ -12,7 +12,6 @@
 //! target to the end of the frame), and the batched frame records fewer
 //! render passes.
 
-use pm_render_test_support as support;
 
 use pm_perf::Counter;
 use pm_protocol::color::Precision;

@@ -13,7 +13,6 @@
 //! the source time, the first frame held before its own time, and a sample
 //! straddling a head-trimming edit left out.
 
-use pm_render_test_support as support;
 
 use pm_protocol::color::Precision;
 use pm_protocol::common::Size;

@@ -9,7 +9,6 @@
 //! Find Edges. Levels, Levels (Individual Controls), Arithmetic and Color
 //! Profile Converter clip only where their own switch says so (Levels'
 //! start off).
-use pm_render_test_support as support;
 
 use pm_protocol::{
     color::Precision,

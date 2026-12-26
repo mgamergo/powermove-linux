@@ -268,10 +268,13 @@ mod tests {
         s.update(&[solid, glass, printed], &geometries, &placements, &[true, true]);
         assert_eq!(s.masks(), [MIXED, SOLID, MIXED]);
         assert_eq!(s.split_of(), [Some(0), None, Some(0)]);
-        assert_eq!(s.splits(), [Split { solid: vec![2..602, 612..812], clear: Vec::from([602..612]) }]);
-        // A hole in the printed part joins the glass.
-        assert!(s.refresh(&[true, false]));
-        assert_eq!(s.masks(), [MIXED, SOLID, MIXED]);
-        assert_eq!(s.splits(), [Split { solid: vec![2..502, 612..812], clear: Vec::from([502..612]) }]);
+        #[allow(clippy::single_range_in_vec_init)]
+        {
+            assert_eq!(s.splits(), [Split { solid: vec![2..602, 612..812], clear: vec![602..612] }]);
+            // A hole in the printed part joins the glass.
+            assert!(s.refresh(&[true, false]));
+            assert_eq!(s.masks(), [MIXED, SOLID, MIXED]);
+            assert_eq!(s.splits(), [Split { solid: vec![2..502, 612..812], clear: vec![502..612] }]);
+        }
     }
 }

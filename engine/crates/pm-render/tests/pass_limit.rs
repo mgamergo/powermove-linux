@@ -13,7 +13,6 @@
 //! `add` then gives the pixels of the same layers with normal blend, which
 //! render in a handful of batched passes.
 
-use pm_render_test_support as support;
 
 use pm_perf::Counter;
 use pm_protocol::color::Precision;

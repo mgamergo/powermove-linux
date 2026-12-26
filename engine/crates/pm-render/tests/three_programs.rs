@@ -5,7 +5,6 @@
 //! mismatch, the first differing line is reported against the recorded
 //! source when a reference capture is on this machine.
 
-use pm_render_test_support as support;
 
 use pm_render::three::program::{Parameters, ToneMapping, chunk, sources};
 use sha2::{Digest, Sha256};
