@@ -4,7 +4,8 @@
 //! sequence on a stack, an audio file's waveform. Made off the main thread,
 //! two at a time, at thumbnail size, and kept under the profile
 //! (`caches/media-thumbnails/<digest>.png`, the digest naming the file's
-//! path, length and modification), so a project opens with them drawn.
+//! path, length and modification, see [`make`]), so a project opens with them
+//! drawn.
 //!
 //! The panel never sees a path: an asset's runtime state carries an opaque
 //! key (`thumb/<digest>`) that only the view layer resolves ([`resolve`]).
@@ -75,8 +76,24 @@ fn agent_cached_file(root: &Path, key: &str) -> Option<PathBuf> {
     (digest.len() == 32 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
         .then(|| root.join(format!("{digest}.png")))
 }
-/// Square, aspect-fill attachment pictures. Project tiles keep their own 16:9 recipe.
-const ATTACHMENT_THUMB_EDGE: usize = 112; // 56pt at 2x.
+/// An attachment's preview keeps its media's shape inside a square this many
+/// pixels a side.
+const PREVIEW_EDGE: u32 = 480;
+
+/// What a preview was made from, for how it is drawn.
+#[derive(Clone, Copy, PartialEq)]
+pub enum PreviewOf {
+    Picture,
+    Video,
+    Audio,
+}
+/// A preview in the attachment cache: its key, file and size in pixels.
+pub struct Preview {
+    pub key: String,
+    pub file: PathBuf,
+    pub width: u32,
+    pub height: u32,
+}
 
 /// Reply posters use the same cache as composer attachments, off the UI thread.
 pub(crate) fn reply_preview(path: &Path, video: bool) -> serde_json::Value {
@@ -99,11 +116,14 @@ pub(crate) fn reply_preview(path: &Path, video: bool) -> serde_json::Value {
     {
         facts = json!({"width":width,"height":height});
     }
-    if let Some((key, file)) =
-        make_attachment(&path, use_ffmpeg, ffmpeg.as_ref().map(|(p, _)| p.as_path()))
-    {
-        register(&key, file);
-        facts["thumbnail"] = key.into();
+    let of = if use_ffmpeg {
+        PreviewOf::Video
+    } else {
+        PreviewOf::Picture
+    };
+    if let Some(preview) = make_attachment(&path, of, ffmpeg.as_ref().map(|(p, _)| p.as_path())) {
+        register(&preview.key, preview.file);
+        facts["thumbnail"] = preview.key.into();
     }
     facts
 }
@@ -126,14 +146,9 @@ fn reply_dimensions(path: &Path, probe: &Path) -> Option<(u64, u64)> {
     Some(if rotation % 180 != 0 { (h, w) } else { (w, h) })
 }
 
-pub fn make_attachment(
-    path: &Path,
-    use_ffmpeg: bool,
-    ffmpeg: Option<&Path>,
-) -> Option<(String, PathBuf)> {
-    const EDGE: usize = ATTACHMENT_THUMB_EDGE;
+pub fn make_attachment(path: &Path, of: PreviewOf, ffmpeg: Option<&Path>) -> Option<Preview> {
     let meta = std::fs::metadata(path).ok()?;
-    let mut hash = blake3::Hasher::new_derive_key("powermove attachment thumbnail 1");
+    let mut hash = blake3::Hasher::new_derive_key("powermove attachment preview 2");
     hash.update(path.as_os_str().as_encoded_bytes());
     hash.update(&meta.len().to_le_bytes());
     hash.update(
@@ -145,125 +160,134 @@ pub fn make_attachment(
             .as_nanos()
             .to_le_bytes(),
     );
-    let digest = hash.finalize().to_hex()[..32].to_owned();
-    let key = format!("agent-thumb/{digest}");
+    let key = format!("agent-thumb/{}", &hash.finalize().to_hex()[..32]);
+    cached_preview(key, || match of {
+        PreviewOf::Video => video_preview(path, ffmpeg?),
+        PreviewOf::Audio => audio_preview(path),
+        PreviewOf::Picture => {
+            if cfg!(target_os = "linux")
+                && path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("avif"))
+            {
+                return video_preview(path, ffmpeg?);
+            }
+            if let Some((w, h, rgba)) = svg_rgba(path, PREVIEW_EDGE) {
+                return image::RgbaImage::from_raw(w as u32, h as u32, rgba);
+            }
+            let pool = pm_media::pool::FramePool::new(0);
+            let still = pm_media::image::imageio::read_preview(path, &pool, PREVIEW_EDGE).ok()?;
+            let (w, h) = (still.frame.format.width, still.frame.format.height);
+            let rgba = pm_media::image::imageio::rgba_unit(&still.frame)
+                .ok()?
+                .iter()
+                .map(|v| (v.clamp(0., 1.) * 255.).round() as u8)
+                .collect();
+            image::RgbaImage::from_raw(w as u32, h as u32, rgba)
+        }
+    })
+}
+
+/// The preview kept under `key`, or `make`'s picture kept there now.
+fn cached_preview(key: String, make: impl FnOnce() -> Option<image::RgbaImage>) -> Option<Preview> {
     let root = agent_cache()?;
     let file = agent_cached_file(&root, &key)?;
-    if file.is_file() {
-        return Some((key, file));
-    }
-    let rgba = if use_ffmpeg {
-        let out = std::process::Command::new(ffmpeg?)
-            .args(["-v", "error", "-nostdin", "-protocol_whitelist", "file", "-i"])
-            .arg(path)
-            .args([
-                "-frames:v",
-                "1",
-                "-vf",
-                &format!(
-                    "scale={EDGE}:{EDGE}:force_original_aspect_ratio=increase,crop={EDGE}:{EDGE}"
-                ),
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgba",
-                "pipe:1",
-            ])
-            .output()
-            .ok()?;
-        if !out.status.success() || out.stdout.len() != EDGE * EDGE * 4 {
-            return None;
+    let (width, height) = match image::image_dimensions(&file) {
+        Ok(size) => size,
+        Err(_) => {
+            let picture = make()?;
+            std::fs::create_dir_all(&root).ok()?;
+            let staged = tempfile::NamedTempFile::new_in(&root).ok()?;
+            write_png_sized(staged.path(), &picture, picture.width(), picture.height())?;
+            staged.persist(&file).ok()?;
+            picture.dimensions()
         }
-        out.stdout
-    } else if let Some((w, h, rgba)) = svg_rgba(path, (EDGE * 2) as u32) {
-        let side = w.min(h);
-        let (ox, oy) = ((w - side) / 2, (h - side) / 2);
-        let mut cropped = Vec::with_capacity(EDGE * EDGE * 4);
-        for y in 0..EDGE {
-            for x in 0..EDGE {
-                let at = ((oy + y * side / EDGE) * w + ox + x * side / EDGE) * 4;
-                cropped.extend_from_slice(&rgba[at..at + 4]);
-            }
-        }
-        cropped
-    } else {
-        let pool = pm_media::pool::FramePool::new(0);
-        let still = pm_media::image::imageio::read_preview(path, &pool, (EDGE * 4) as u32).ok()?;
-        let (w, h) = (still.frame.format.width, still.frame.format.height);
-        if w == 0 || h == 0 {
-            return None;
-        }
-        let unit = pm_media::image::imageio::rgba_unit(&still.frame).ok()?;
-        let side = w.min(h);
-        let (ox, oy) = ((w - side) / 2, (h - side) / 2);
-        let mut rgba = Vec::with_capacity(EDGE * EDGE * 4);
-        for y in 0..EDGE {
-            for x in 0..EDGE {
-                let at = ((oy + y * side / EDGE) * w + ox + x * side / EDGE) * 4;
-                rgba.extend(
-                    unit[at..at + 4]
-                        .iter()
-                        .map(|v| (v.clamp(0., 1.) * 255.).round() as u8),
-                );
-            }
-        }
-        rgba
     };
-    save_attachment_thumbnail(&root, &file, &rgba)?;
-    Some((key, file))
+    Some(Preview { key, file, width, height })
 }
 
-/// Captures already have pixels. Build their preview without staging or decoding
-/// another copy of the full image.
-pub(crate) fn capture_thumbnail(
-    png: &[u8],
-    width: u32,
-    height: u32,
-    pixels: &[u8],
-) -> Option<String> {
-    const EDGE: usize = ATTACHMENT_THUMB_EDGE;
-    let digest = blake3::hash(png).to_hex();
-    let key = format!("agent-thumb/{}", &digest[..32]);
-    let root = agent_cache()?;
-    let file = agent_cached_file(&root, &key)?;
-    if !file.is_file() {
-        let (width, height) = (width as usize, height as usize);
-        let side = width.min(height);
-        let (ox, oy) = ((width - side) / 2, (height - side) / 2);
-        let mut rgba = Vec::with_capacity(EDGE * EDGE * 4);
-        for y in 0..EDGE {
-            for x in 0..EDGE {
-                let at = ((oy + y * side / EDGE) * width + ox + x * side / EDGE) * 4;
-                rgba.extend_from_slice(&pixels[at..at + 4]);
+/// The most telling of a video's first frames: many open on black.
+fn video_preview(path: &Path, ffmpeg: &Path) -> Option<image::RgbaImage> {
+    let out = std::process::Command::new(ffmpeg)
+        .args(["-v", "error", "-nostdin", "-protocol_whitelist", "file", "-i"])
+        .arg(path)
+        .args(["-frames:v", "1", "-vf"])
+        .arg(format!(
+            "thumbnail=24,scale={PREVIEW_EDGE}:{PREVIEW_EDGE}:force_original_aspect_ratio=decrease"
+        ))
+        .args(["-c:v", "png", "-f", "image2pipe", "pipe:1"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(image::load_from_memory_with_format(&out.stdout, image::ImageFormat::Png).ok()?.to_rgba8())
+}
+
+/// A sound's waveform, mirrored about its middle, on nothing.
+fn audio_preview(path: &Path) -> Option<image::RgbaImage> {
+    const BARS: usize = 48;
+    const PITCH: u32 = 8;
+    const BAR: u32 = 5;
+    const TALL: u32 = 96;
+    let (envelope, _) = pm_audio::waveform::clip_envelope(
+        path,
+        &[None],
+        pm_media::clip::ClipTiming::Presentation,
+        100.,
+    )
+    .ok()?;
+    if envelope.is_empty() {
+        return None;
+    }
+    let ink = pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default()).colors.success;
+    let ink = image::Rgba([(ink >> 16) as u8, (ink >> 8) as u8, ink as u8, 255]);
+    let level = |bar: usize| {
+        let from = bar * envelope.len() / BARS;
+        let to = ((bar + 1) * envelope.len() / BARS).clamp(from + 1, envelope.len().max(from + 1));
+        let part = &envelope[from.min(envelope.len() - 1)..to.min(envelope.len())];
+        part.iter().sum::<f32>() / part.len().max(1) as f32
+    };
+    // Against its own loudest bar: a quiet recording still shows its shape.
+    let loudest = (0..BARS).map(level).fold(0.01, f32::max);
+    let mut picture = image::RgbaImage::new(BARS as u32 * PITCH - (PITCH - BAR), TALL);
+    for bar in 0..BARS {
+        let height = ((level(bar) / loudest * TALL as f32) as u32).clamp(BAR, TALL);
+        let top = (TALL - height) / 2;
+        for y in top..top + height {
+            for x in 0..BAR {
+                picture.put_pixel(bar as u32 * PITCH + x, y, ink);
             }
         }
-        save_attachment_thumbnail(&root, &file, &rgba)?;
     }
-    register(&key, file);
-    Some(key)
+    Some(picture)
 }
 
-fn save_attachment_thumbnail(root: &Path, file: &Path, rgba: &[u8]) -> Option<()> {
-    const EDGE: usize = ATTACHMENT_THUMB_EDGE;
-    std::fs::create_dir_all(root).ok()?;
-    let staged = tempfile::NamedTempFile::new_in(&root).ok()?;
-    let writer = std::io::BufWriter::new(staged.reopen().ok()?);
-    let mut encoder = png::Encoder::new(writer, EDGE as u32, EDGE as u32);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder.write_header().ok()?;
-    writer.write_image_data(rgba).ok()?;
-    writer.finish().ok()?;
-    staged.persist(file).ok()?;
-    Some(())
-}
-
-/// The cached picture behind a key the panel drew (`thumb/<digest>`).
 /// A picture the host made elsewhere (Settings' project poster) under `key`.
 pub fn register(key: &str, path: PathBuf) {
     if let Ok(mut keys) = registry().lock() {
         keys.insert(key.to_owned(), path);
     }
+}
+/// Digests [`make`] was asked for in this run, whose files cleanup keeps: they
+/// are made again only when a project opens, and the timeline remembers a
+/// missing frame.
+fn used() -> &'static Mutex<HashSet<String>> {
+    static USED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    USED.get_or_init(Default::default)
+}
+/// Whether `path` is a file of a media thumbnail this run made, found made or
+/// is making now.
+pub(crate) fn in_use(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str()?.get(..32))
+        .is_some_and(|digest| used().lock().is_ok_and(|used| used.contains(digest)))
+}
+/// Forgets `path`'s thumbnail was used, as a restart does.
+#[cfg(test)]
+pub(crate) fn let_go(path: &Path) {
+    let digest = &path.file_name().unwrap().to_str().unwrap()[..32];
+    used().lock().unwrap().remove(digest);
 }
 pub fn resolve(key: &str) -> Option<PathBuf> {
     if let Some(raw_path) = key.strip_prefix("local-image:") {
@@ -423,7 +447,16 @@ impl Thumbs {
     }
 }
 
-fn source_key(item: &Item) -> Option<String> {
+/// Whether `path` is a media-cache object (beside the thumbnails' `dir`),
+/// named by its bytes: its modification says only when it was last used or
+/// extracted (`media::resolve`). Not so for an image sequence's manifest,
+/// which stays the same when its frames are rendered again.
+fn content_named(dir: &Path, path: &Path) -> bool {
+    path.parent() == Some(dir.with_file_name(crate::media::OBJECTS).as_path())
+        && matches!(pm_media::image::sequence::Manifest::read(path), Ok(None))
+}
+
+fn source_key(dir: &Path, item: &Item) -> Option<String> {
     let meta = std::fs::metadata(&item.path).ok()?;
     let modified = meta
         .modified()
@@ -433,14 +466,16 @@ fn source_key(item: &Item) -> Option<String> {
     let mut hash = blake3::Hasher::new_derive_key(RECIPE);
     hash.update(item.path.as_os_str().as_encoded_bytes());
     hash.update(&meta.len().to_le_bytes());
-    hash.update(&modified.to_le_bytes());
+    if !content_named(dir, &item.path) {
+        hash.update(&modified.to_le_bytes());
+    }
     hash.update(item.kind.as_bytes());
     let digest = hash.finalize().to_hex()[..32].to_owned();
     Some(format!("thumb/{digest}"))
 }
 
 fn key_file(dir: &Path, item: &Item) -> Option<(String, PathBuf)> {
-    let key = source_key(item)?;
+    let key = source_key(dir, item)?;
     let digest = key.strip_prefix("thumb/")?.to_owned();
     Some((key, dir.join(format!("{digest}.png"))))
 }
@@ -450,6 +485,8 @@ fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
 }
 
 /// Makes `item`'s thumbnail under `dir` (or finds it made): its key and file.
+/// The key follows the file's path, length and modification; a
+/// [`content_named`] file's path and length say it all.
 pub fn make(dir: &Path, item: &Item, ffmpeg: Option<&Path>) -> Option<(String, PathBuf)> {
     make_cancellable(dir, item, ffmpeg, None)
 }
@@ -465,7 +502,12 @@ pub(crate) fn make_cancellable(
         return None;
     }
     let (key, file) = key_file(dir, item)?;
-
+    // Before looking for its files, so cleanup can't remove what is found.
+    if let Some(digest) = key.strip_prefix("thumb/")
+        && let Ok(mut used) = used().lock()
+    {
+        used.insert(digest.to_owned());
+    }
     // A video's filmstrip beside its poster (`thumb/<digest>/strip`, and
     // its frames `thumb/<digest>/f0`…`f7`), for browsers that show clips as
     // filmstrips or skim them. Best-effort: the poster never waits on it.
@@ -1183,6 +1225,101 @@ mod tests {
             at: None,
         };
         assert!(make(&cache, &none, None).is_none());
+    }
+
+    /// A project's embedded media, resolved into the cache as opening it does.
+    fn open(cache: &Path, bytes: &[u8]) -> PathBuf {
+        use pm_kernel::project_io::{MediaEntry, MediaSource, MediaTable};
+        let project = pm_model::json::parse(
+            r##"{"id":"p","name":"Synthetic","compId":"c","w":64,"h":36,"fps":30,"dur":1,"bg":"#000000","assets":{"a":{"name":"a.png","kind":"image"}},"comps":{},"layers":[]}"##,
+        )
+        .unwrap();
+        let mut media = MediaTable::default();
+        media.insert(MediaEntry {
+            id: "a".into(),
+            media_type: "image/png".into(),
+            revision: "1".into(),
+            source: MediaSource::Memory(bytes.into()),
+        });
+        let snapshot = pm_kernel::DocumentStore::new_untitled(project).snapshot();
+        let resolved = crate::media::for_session(&snapshot, &media, None, cache).unwrap();
+        resolved.catalog.originals["a"].clone()
+    }
+    fn modify(path: &Path, seconds: u64) {
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+        let file = std::fs::File::options().append(true).open(path).unwrap();
+        file.set_modified(at).unwrap();
+    }
+    fn image(path: &Path) -> Item {
+        Item {
+            asset: "a".into(),
+            kind: "image".into(),
+            path: path.to_owned(),
+            at: None,
+        }
+    }
+
+    #[test]
+    fn opening_a_project_again_finds_its_cached_medias_thumbnails() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = crate::media::cache_root(dir.path());
+        let thumbs = cache.join("media-thumbnails");
+        let red = crate::comment_attach::encode_png(2, 2, &[200, 40, 40, 255].repeat(4)).unwrap();
+        let object = open(&cache, &red);
+        modify(&object, 1_000);
+        let first = make(&thumbs, &image(&object), None).unwrap();
+        assert_eq!(open(&cache, &red), object);
+        let used = std::fs::metadata(&object).unwrap().modified().unwrap();
+        assert!(
+            used > std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000),
+            "eviction still sees the object used"
+        );
+        assert_eq!(make(&thumbs, &image(&object), None).unwrap(), first);
+        // Evicted, then extracted again.
+        std::fs::remove_file(&object).unwrap();
+        assert_eq!(open(&cache, &red), object);
+        modify(&object, 2_000);
+        assert_eq!(make(&thumbs, &image(&object), None).unwrap(), first);
+        assert_eq!(std::fs::read_dir(&thumbs).unwrap().count(), 1);
+        // Other bytes are another object, with its own thumbnail.
+        let blue = crate::comment_attach::encode_png(2, 2, &[40, 40, 200, 255].repeat(4)).unwrap();
+        let other = open(&cache, &blue);
+        assert_ne!(make(&thumbs, &image(&other), None).unwrap().0, first.0);
+    }
+
+    /// Each file here can show another picture at the same path and length.
+    #[test]
+    fn a_file_changed_in_place_gets_a_new_thumbnail() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = crate::media::cache_root(dir.path());
+        let thumbs = cache.join("media-thumbnails");
+        let objects = crate::media::objects_dir(dir.path());
+        std::fs::create_dir_all(&objects).unwrap();
+        let png = crate::comment_attach::encode_png(2, 2, &[255; 16]).unwrap();
+        let linked = dir.path().join("plate.png");
+        std::fs::write(&linked, &png).unwrap();
+        // A sequence's manifest, whose frames are read in place.
+        std::fs::write(dir.path().join("shot.0001.png"), &png).unwrap();
+        let manifest = objects.join("0123abcd.png");
+        let sequence = pm_media::image::sequence::Manifest {
+            powermove_image_sequence: 1,
+            dir: dir.path().to_owned(),
+            prefix: "shot.".into(),
+            suffix: ".png".into(),
+            padding: 4,
+            first: 1,
+            last: 1,
+            rate: [24, 1],
+        };
+        std::fs::write(&manifest, sequence.to_bytes()).unwrap();
+        for path in [linked, manifest] {
+            modify(&path, 1_000);
+            let before = make(&thumbs, &image(&path), None).unwrap().0;
+            assert_eq!(make(&thumbs, &image(&path), None).unwrap().0, before);
+            modify(&path, 2_000);
+            let after = make(&thumbs, &image(&path), None).unwrap().0;
+            assert_ne!(after, before, "{}", path.display());
+        }
     }
 }
 

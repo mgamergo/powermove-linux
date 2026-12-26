@@ -83,8 +83,10 @@ pub(crate) fn gate(
             return false;
         }
         let asked = Instant::now();
+        let mut backoff_us = 1000u64;
         while (traffic.holds(expected) || pressing()) && asked.elapsed() < hold {
-            std::thread::sleep(Duration::from_micros(500));
+            std::thread::sleep(Duration::from_micros(backoff_us));
+            backoff_us = (backoff_us * 2).min(4000);
             if stop() {
                 return true;
             }
@@ -340,6 +342,10 @@ impl Settler {
         self.shared.abort.store(true, Ordering::Release);
         let _ = self.jobs.send(Message::Release);
     }
+    #[cfg(test)]
+    pub(crate) fn gives_way(&self) -> bool {
+        self.shared.abort.load(Ordering::Acquire)
+    }
     pub(crate) fn held(&self) -> Held {
         *self.shared.held.lock().unwrap()
     }
@@ -390,7 +396,7 @@ fn run(
         Duration::from_secs_f64(crate::policy::SETTLE_SLICE_SECONDS),
         Arc::new(|_| false),
     )));
-    let mut document = None;
+    let mut document: Option<Installed> = None;
     let mut fonts = None;
     let mut idle = false;
     loop {
@@ -399,8 +405,13 @@ fn run(
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if !std::mem::replace(&mut idle, true) {
                     objc2::rc::autoreleasepool(|_| {
+                        renderer.clear_draw_reuse();
                         renderer.release_idle_targets();
                         renderer.release_idle_media();
+                        if document.is_some_and(|installed| installed.3) {
+                            renderer.set_studio_source(None, Default::default());
+                            document = None;
+                        }
                         renderer.trim(0);
                     });
                     let now = held(&renderer, budget, &shared);
@@ -428,10 +439,16 @@ fn run(
             }
             Message::Release => {
                 objc2::rc::autoreleasepool(|_| {
+                    renderer.clear_draw_reuse();
                     renderer.release_idle_targets();
                     renderer.release_idle_media();
+                    if document.is_some_and(|installed| installed.3) {
+                        renderer.set_studio_source(None, Default::default());
+                        document = None;
+                    }
                     renderer.trim(0);
                 });
+                crate::memory::pressure_relief();
             }
             Message::Draw(job, sent) => {
                 // A release asked before this picture is not about it.
@@ -535,19 +552,9 @@ fn draw(
             draws_studio,
         );
         if *document != Some(state) {
-            let busy = |e: &str| e.contains("compiler-busy");
-            let failures = renderer
+            renderer
                 .set_document_effects(&scene.doc, &job.resources.definitions)
-                .map_err(|e| {
-                    if busy(&e) {
-                        anyhow::Error::new(crate::render::CompilerBusy)
-                    } else {
-                        anyhow::Error::msg(e)
-                    }
-                })?;
-            if failures.iter().any(|failure| busy(&failure.message)) {
-                return Err(anyhow::Error::new(crate::render::CompilerBusy));
-            }
+                .map_err(anyhow::Error::msg)?;
             #[cfg(feature = "kernel")]
             if draws_studio {
                 crate::studio::attach(renderer, scene.doc.clone(), scene.media.as_ref());

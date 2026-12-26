@@ -541,9 +541,10 @@ impl ExportChild for EngineJobs {
             })
             .and_then(|(path, mut notes)| {
                 crate::export_coordinator::write_sidecars(&sidecars, replace).map_err(failed)?;
+                let cancel = std::sync::atomic::AtomicBool::new(false);
                 let verified = verify_plan
                     .as_ref()
-                    .map(|p| crate::verified::check(&path, p, size, fps, burn_captions));
+                    .map(|p| crate::verified::check(&path, p, size, fps, burn_captions, &cancel));
                 let captions = verified
                     .as_ref()
                     .filter(|_| burn_captions)

@@ -2,10 +2,11 @@ mod common;
 use pm_kernel::commands::{
     keyframes::{CopiedKey, KeyframeSpec, ReplaceKeyframes},
     layers::LayerPatch,
-    properties::SetProperty,
+    properties::{KeyMode, SetProperty},
 };
 use pm_kernel::{
-    Command, DocumentStore, KeyframeCommand, LayerCommand, Origin, PropertyCommand, Scene3dCommand,
+    Command, DocumentStore, GroupCommand, KeyframeCommand, LayerCommand, Origin, PropertyCommand,
+    Scene3dCommand,
 };
 use pm_scene3d::{from_model, to_model};
 use serde_json::{Value, json};
@@ -332,14 +333,17 @@ fn ordinary_property_commands_find_3d_channels() {
     assert_eq!(project(&s), before);
 }
 #[test]
-fn locks_and_hand_edits_are_enforced() {
+fn agents_can_change_materials_before_a_layer_is_locked() {
     let mut s = store();
     apply(&mut s, json!({"operation":"add_object","id":"model"}));
     let mut property = SetProperty::new("model", "m.roughness", 0.6, 0.);
     property.mark_intent = true;
     s.execute(PropertyCommand::Set(property).into(), Origin::Interface)
         .unwrap();
-    assert!(s.execute(command(json!({"operation":"update_object","target":"model","patch":{"material":{"p":{"roughness":0.4}}}})),Origin::Mcp).is_err());
+    s.execute(
+        command(json!({"operation":"update_object","target":"model","patch":{"material":{"p":{"roughness":0.4}}}})),
+        Origin::Mcp,
+    ).unwrap();
     s.execute(
         LayerCommand::Set {
             layer_id: "model".into(),
@@ -374,6 +378,55 @@ fn native_channels_preserve_temporal_metadata_on_full_assignment() {
         c
     );
 }
+#[test]
+fn agents_edit_the_original_hand_keyed_camera_in_place() {
+    for origin in [Origin::Agent, Origin::Mcp] {
+        let mut s = store();
+        apply(&mut s, json!({"operation":"add_camera","id":"cam"}));
+        for (channel, value) in [("position.x", 100.), ("camera.fov", 50.)] {
+            let mut p = SetProperty::new("cam", channel, value, 7.43);
+            p.mode = KeyMode::Keyframe;
+            p.mark_intent = true;
+            s.execute(PropertyCommand::Set(p).into(), Origin::Interface)
+                .unwrap();
+        }
+        let before = project(&s);
+        let commands = [
+            PropertyCommand::Set(SetProperty::new("cam", "position.x", 140., 7.43)).into(),
+            KeyframeCommand::Replace(Box::new(ReplaceKeyframes {
+                layer_id: "cam".into(),
+                channel: "camera.fov".into(),
+                keyframes: vec![KeyframeSpec::new(7.43, 60.)],
+                replace: true,
+                expression: None,
+                preserve_hand_edits: true,
+                time: 7.43,
+            }))
+            .into(),
+        ];
+        assert!(s.transact("Camera", Origin::Extension, &commands).is_err());
+        s.transact("Camera", origin, &commands).unwrap();
+        let cam = layer(&s, "cam");
+        assert_eq!(cam["p"]["position.x"]["kf"].as_array().unwrap().len(), 1);
+        assert_eq!(cam["p"]["position.x"]["kf"][0]["v"], 140.);
+        assert_eq!(camera_fov_keys(&s)[0]["v"], 60.);
+        s.undo().unwrap();
+        assert_eq!(project(&s), before);
+        s.execute(
+            command(json!({"operation":"shot","shot":"orbit","duration":4})),
+            origin,
+        )
+        .unwrap();
+        assert_eq!(
+            layer(&s, "cam")["p"]["position.x"]["kf"]
+                .as_array()
+                .unwrap()
+                .len(),
+            9
+        );
+    }
+}
+
 #[test]
 fn shots_are_normal_tracks_and_one_undo() {
     let mut s = store();
@@ -462,6 +515,40 @@ fn animated_legacy_upgrade_uses_original_expression_context() {
     assert_eq!(model["p"]["rotation.y"]["kf"].as_array().unwrap().len(), 31);
     assert_eq!(model["p"]["rotation.y"]["kf"][30]["v"], 50.);
 }
+#[test]
+fn deferred_undo_migrates_escaped_legacy_definition() {
+    let dir = common::TempDir::new("scene3d-deferred");
+    let file = dir.path("escaped.pmv");
+    let path = json!(["comps", "C", "layers"]);
+    let old = json!({"id":"old","name":"Old","type":"extension","from":0,"dur":5,"p":{},
+        "d":{"definition":"powermove.3d.object","data":{"object":{"source":{"primitive":"box"}}}}});
+    let envelope = json!({
+        "proj":{"id":"P","name":"History","compId":"C","w":640,"h":360,"fps":30,"dur":10,"layers":[],"assets":{}},
+        "history":{"version":1,"paths":"composition","index":0,"padding":"x".repeat(256 * 1024),
+            "entries":[{"label":"Remove","forward":[{"path":path,"exists":true,"value":[]}],
+                "backward":[{"path":path,"exists":true,"value":[old]}]}]}
+    });
+    // Plain JSON opens eagerly. A wrapped PMV3 header retains raw history.
+    let header = json!({"document":envelope,"media":[]})
+        .to_string()
+        .replace("3d.object", r"3d.\u006fbject");
+    let mut bytes = b"PMV3\n".to_vec();
+    bytes.extend_from_slice(&(header.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(header.as_bytes());
+    std::fs::write(&file, bytes).unwrap();
+    let opened = pm_kernel::project_io::open_project_deferred(&file, Default::default()).unwrap();
+    assert!(opened.history.is_none());
+    let mut store = DocumentStore::open(opened);
+    assert!(store.upgraded_on_open());
+    store.undo().unwrap();
+    let mut eager = DocumentStore::open(
+        pm_kernel::project_io::open_project(&file, Default::default()).unwrap(),
+    );
+    eager.undo().unwrap();
+    assert_eq!(layer(&store, "old")["threeD"], true);
+    assert_eq!(project(&store), project(&eager));
+}
+
 #[test]
 fn legacy_history_and_redo_are_upgraded_without_duplicate_archive() {
     let mut dir = common::TempDir::new("scene3d-history");
@@ -608,6 +695,137 @@ fn place_on_uses_world_bounds() {
             < 1e-10
     );
 }
+
+fn group(s: &mut DocumentStore, ids: &[&str]) {
+    s.execute(
+        GroupCommand::Group {
+            layer_ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+            group_id: "group".into(),
+            name: None,
+            time: 0.,
+        }
+        .into(),
+        Origin::Interface,
+    )
+    .unwrap();
+}
+
+/// Where a group's `key` channels, in the pixels it is placed in, are in the
+/// scene.
+fn in_scene(group: &Value, key: &str) -> [f64; 3] {
+    let m = pm_eval::space3d::pixel_to_scene(640., 360.);
+    let v = ["x", "y", "z"].map(|axis| group["p"][format!("{key}.{axis}")]["v"].as_f64().unwrap());
+    [0, 1, 2].map(|i| m[i] * v[0] + m[4 + i] * v[1] + m[8 + i] * v[2] + m[12 + i])
+}
+
+#[test]
+fn group_studio_objects_centers_their_extents_and_preserves_world_poses() {
+    let mut s = store();
+    apply(
+        &mut s,
+        json!({"operation":"add_object","id":"a","object":{
+            "source":{"primitive":"box","parameters":{"width":2,"height":2,"depth":2}},
+            "p":{"x":2,"y":3,"z":4}
+        }}),
+    );
+    apply(
+        &mut s,
+        json!({"operation":"add_object","id":"b","object":{
+            "source":{"primitive":"roundedBox","parameters":{"width":4,"height":6,"depth":8}},
+            "p":{"x":9,"y":9,"z":9}
+        }}),
+    );
+    let before = project(&s);
+    let worlds = |s: &DocumentStore| {
+        pm_kernel::commands::scene3d::resolve_scene(&s.snapshot(), None, 0.)
+            .unwrap()
+            .model_worlds
+    };
+    let original = worlds(&s);
+    group(&mut s, &["a", "b"]);
+    let g = layer(&s, "group");
+    assert_eq!(g["threeD"], true);
+    // The union runs from (1, 2, 3) to (11, 12, 13).
+    for key in ["anchor", "position"] {
+        let center = in_scene(&g, key);
+        for (at, center) in center.into_iter().zip([6., 7., 8.]) {
+            assert!((at - center).abs() < 1e-9, "{key}: {at} != {center}");
+        }
+    }
+    assert_eq!(worlds(&s), original);
+    s.undo().unwrap();
+    assert_eq!(project(&s), before);
+    s.redo().unwrap();
+    assert_eq!(worlds(&s), original);
+    s.execute(
+        GroupCommand::Ungroup {
+            group_ids: vec!["group".into()],
+            time: 0.,
+        }
+        .into(),
+        Origin::Interface,
+    )
+    .unwrap();
+    assert_eq!(worlds(&s), original);
+}
+
+#[test]
+fn group_imported_model_uses_retained_bounds_with_a_3d_null() {
+    let mut s = store();
+    apply(&mut s, json!({"operation":"add_object","id":"model"}));
+    let mut p = project(&s);
+    p["assets"]["mesh"] = json!({"kind":"model","native3dBounds":{
+        "version":1,"bounds":[-1,-1,-2,1,1,2]
+    }});
+    let layers = p["comps"]["C"]["layers"].as_array_mut().unwrap();
+    layers[0]["d"]["data"]["object"]["source"] = json!({"assetId":"mesh"});
+    layers.push(
+        // A null is placed in pixels: this one stands at 10 in the scene.
+        json!({"id":"pivot","type":"null","threeD":true,"from":0,"dur":10,
+        "on":true,"p":{"position.z":{"v":-600,"kf":[]}},"d":{}}),
+    );
+    let mut s = DocumentStore::new_untitled(to_model(&p));
+    group(&mut s, &["model", "pivot"]);
+    let g = layer(&s, "group");
+    // The model reaches from -2 to 2.
+    for key in ["anchor", "position"] {
+        let z = in_scene(&g, key)[2];
+        assert!((z - 4.).abs() < 1e-9, "{key}: {z}");
+    }
+}
+
+#[test]
+fn enabling_3d_on_an_existing_model_group_centers_depth() {
+    let mut s = store();
+    apply(
+        &mut s,
+        json!({"operation":"add_object","id":"box","object":{"source":{"primitive":"box"},"p":{"z":7}}}),
+    );
+    let mut p = project(&s);
+    let layers = p["comps"]["C"]["layers"].as_array_mut().unwrap();
+    layers[0]["group"] = json!("g");
+    layers.insert(
+        0,
+        json!({"id":"g","type":"group","threeD":false,"on":true,"from":0,"dur":10,"p":{},"d":{}}),
+    );
+    let mut s = DocumentStore::new_untitled(to_model(&p));
+    s.execute(
+        LayerCommand::Set {
+            layer_id: "g".into(),
+            patch: LayerPatch {
+                three_d: Some(true),
+                ..Default::default()
+            },
+        }
+        .into(),
+        Origin::Interface,
+    )
+    .unwrap();
+    let g = layer(&s, "g");
+    assert_eq!(g["p"]["anchor.z"]["v"], 7.);
+    assert_eq!(g["p"]["position.z"]["v"], 7.);
+}
+
 #[test]
 fn exploded_group_writes_normal_position_tracks() {
     let mut s = store();
@@ -617,15 +835,7 @@ fn exploded_group_writes_normal_position_tracks() {
             json!({"operation":"add_object","id":id,"object":{"source":{"primitive":"box"},"p":{"x":x}}}),
         );
     }
-    // A saved native model group. The general GroupCommand's geometry-host
-    // integration is outside this test's scene-command contract.
-    let mut p = project(&s);
-    let ls = p["comps"]["C"]["layers"].as_array_mut().unwrap();
-    for l in ls.iter_mut() {
-        l["group"] = json!("group");
-    }
-    ls.insert(0,json!({"id":"group","type":"group","name":"Group","threeD":true,"on":true,"from":0,"dur":10,"p":{},"d":{}}));
-    let mut s = DocumentStore::new_untitled(to_model(&p));
+    group(&mut s, &["left", "right"]);
     let before = project(&s);
     geometric(
         &mut s,
@@ -989,7 +1199,7 @@ fn studio_environment_quality_channels_undo_and_pmv_are_exact() {
 }
 
 #[test]
-fn environment_cycles_ranges_and_locks_fail_atomically() {
+fn environment_cycles_and_invalid_ranges_fail_atomically() {
     let mut s = store();
     apply(&mut s, json!({"operation":"set_world","id":"world"}));
     apply(
@@ -1010,19 +1220,15 @@ fn environment_cycles_ranges_and_locks_fail_atomically() {
     property.mark_intent = true;
     s.execute(PropertyCommand::Set(property).into(), Origin::Interface)
         .unwrap();
-    let before = project(&s);
-    assert!(
-        s.execute(
-            command(json!({"operation":"set_world","patch":{"p":{"intensity":3}}})),
-            Origin::Mcp
-        )
-        .is_err()
-    );
-    assert_eq!(project(&s), before);
+    s.execute(
+        command(json!({"operation":"set_world","patch":{"p":{"intensity":3}}})),
+        Origin::Mcp,
+    ).unwrap();
+    assert_eq!(layer(&s, "world")["d"]["data"]["object"]["world"]["p"]["intensity"]["v"], 3.);
 }
 
 #[test]
-fn structural_region_replacement_preserves_hand_edited_channels() {
+fn agents_replace_hand_edited_terrain_regions() {
     let mut s = store();
     apply(
         &mut s,
@@ -1032,9 +1238,11 @@ fn structural_region_replacement_preserves_hand_edited_channels() {
     p.mark_intent = true;
     s.execute(PropertyCommand::Set(p).into(), Origin::Interface)
         .unwrap();
-    let before = project(&s);
-    assert!(s.execute(command(json!({"operation":"update_terrain","target":"ground","patch":{"regions":[{"p":{"roughness":0.4}}]}})),Origin::Mcp).is_err());
-    assert_eq!(project(&s), before);
+    s.execute(
+        command(json!({"operation":"update_terrain","target":"ground","patch":{"regions":[{"p":{"roughness":0.4}}]}})),
+        Origin::Mcp,
+    ).unwrap();
+    assert_eq!(layer(&s, "ground")["d"]["data"]["object"]["terrain"]["regions"][0]["p"]["roughness"]["v"], 0.4);
 }
 
 #[test]
@@ -1519,6 +1727,45 @@ fn constant_scene_channels_match_the_expression_evaluator_with_animation() {
 }
 
 #[test]
+fn animated_channels_stay_separate_per_layer_and_follow_edits() {
+    let track = |from: f64, to: f64| json!({"v":from,"kf":[{"t":0,"v":from,"i":"linear"},{"t":2,"v":to,"i":"linear"}],"expr":null});
+    let mut s = store();
+    for (id, from, to) in [("a", 10., 30.), ("b", 100., 300.)] {
+        apply(&mut s, json!({"operation":"add_light","id":id,"light":{"type":"area","p":{"intensity":track(from,to)}}}));
+    }
+    apply(&mut s, json!({"operation":"add_camera","id":"cam"}));
+    let read = |s: &DocumentStore, id: &str, t: f64| {
+        let scene = pm_kernel::commands::scene3d::resolve_scene(&s.snapshot(), None, t).unwrap().scene;
+        let lights = scene["lights"].as_array().unwrap();
+        let light = lights.iter().find(|l| l["id"] == id).unwrap();
+        light["p"]["intensity"]["v"].as_f64().unwrap()
+    };
+    // Repeated frames of one revision reuse the prepared tracks.
+    for _ in 0..3 {
+        for (t, a, b) in [(0., 10., 100.), (1., 20., 200.), (2., 30., 300.)] {
+            assert!((read(&s, "a", t) - a).abs() < 1e-6);
+            assert!((read(&s, "b", t) - b).abs() < 1e-6);
+        }
+    }
+    s.execute(
+        KeyframeCommand::Add {
+            layer_id: "a".into(),
+            channel: "light.intensity".into(),
+            time: 1.,
+            key_id: "edit".into(),
+            value: Some(50.0.into()),
+        }
+        .into(),
+        Origin::Interface,
+    )
+    .unwrap();
+    assert!((read(&s, "a", 1.) - 50.).abs() < 1e-6);
+    assert!((read(&s, "b", 1.) - 200.).abs() < 1e-6);
+    s.undo().unwrap();
+    assert!((read(&s, "a", 1.) - 20.).abs() < 1e-6);
+}
+
+#[test]
 fn enabling_untouched_legacy_landscape_fog_migrates_with_undo_and_reopen() {
     let mut s = store();
     apply(&mut s, json!({"operation":"set_world","id":"world"}));
@@ -1646,8 +1893,28 @@ fn offline_sampling_limits_are_undoable_saved_and_legacy_quality_still_opens() {
         pm_scene3d::quality::validate(legacy.clone()).unwrap(),
         legacy
     );
+    // Production is Final now, whichever numbers were saved with either name;
+    // authored numbers stay as they are.
+    let current = pm_scene3d::quality::preset("final").unwrap();
+    assert_eq!(pm_scene3d::quality::preset("production").unwrap(), current);
+    let mut old_final = legacy.clone();
+    old_final["preset"] = json!("final");
+    old_final["minSamples"] = json!(512);
+    old_final["maxSamples"] = json!(1024);
+    old_final["noiseThreshold"] = json!(0.015);
+    let mut custom = old_final.clone();
+    custom["preset"] = json!("custom");
+    for (stored, want) in [
+        (None, &current),
+        (Some(&legacy), &current),
+        (Some(&old_final), &current),
+        (Some(&custom), &custom),
+    ] {
+        assert_eq!(&pm_scene3d::quality::saved(stored).unwrap(), want);
+    }
     legacy["diffuseBounces"] = json!(33);
-    assert!(pm_scene3d::quality::validate(legacy).is_err());
+    assert!(pm_scene3d::quality::validate(legacy.clone()).is_err());
+    assert!(pm_scene3d::quality::saved(Some(&legacy)).is_err());
 }
 
 #[test]
@@ -1706,4 +1973,86 @@ fn studio_world_fog_activation_and_creation_migrate_only_untouched_shapes() {
             assert_eq!(project(&s), after);
         }
     }
+}
+
+#[test]
+fn inline_meshes_resolve_once_and_keep_the_vertex_budget() {
+    use pm_kernel::commands::scene3d::resolve_scene;
+    let mesh = |vertices: usize, z: f64| {
+        let positions: Vec<f64> = (0..vertices)
+            .flat_map(|i| [(i % 100) as f64, (i / 100) as f64, z])
+            .collect();
+        json!({"mesh":{"positions":positions}})
+    };
+    let mut s = store();
+    for (id, source) in [("leaf", mesh(300, 0.)), ("twin", mesh(300, 0.)), ("other", mesh(300, 1.))] {
+        apply(&mut s, json!({"operation":"add_object","id":id,"object":{"source":source}}));
+    }
+    apply(&mut s, json!({"operation":"add_object","id":"box","object":{"source":{"primitive":"box"}}}));
+    let first = resolve_scene(&s.snapshot(), None, 0.).unwrap();
+    let object = |r: &pm_scene3d::service::ResolvedScene, id: &str| {
+        r.scene["objects"].as_array().unwrap().iter().find(|o| o["id"] == id).unwrap().clone()
+    };
+    // The frame names the mesh; the document keeps its only copy.
+    assert_eq!(object(&first, "leaf")["source"], json!({"mesh":{"shared":&*first.meshes["leaf"].key}}));
+    assert_eq!(object(&first, "box")["source"]["primitive"], "box");
+    assert!(!first.meshes.contains_key("box"));
+    assert_eq!(first.meshes["leaf"].vertices, 300);
+    assert_eq!(first.meshes["leaf"].key, first.meshes["twin"].key);
+    assert_ne!(first.meshes["leaf"].key, first.meshes["other"].key);
+    assert_eq!(
+        from_model(&first.meshes["leaf"].source.to_value()).unwrap(),
+        layer(&s, "leaf")["d"]["data"]["object"]["source"],
+    );
+    // A model that also keeps its recipe draws like any other mesh.
+    let mut modeled = project(&s);
+    let layers = modeled["comps"]["C"]["layers"].as_array_mut().unwrap();
+    let leaf = layers.iter_mut().find(|l| l["id"] == "leaf").unwrap();
+    leaf["d"]["data"]["object"]["modeling"] = json!({"version":1,"solid":{"shape":{}}});
+    let modeled = DocumentStore::new_untitled(to_model(&modeled));
+    let modeled = resolve_scene(&modeled.snapshot(), None, 0.).unwrap();
+    assert_eq!(object(&modeled, "leaf"), object(&first, "leaf"));
+    assert_eq!(modeled.meshes["leaf"].key, first.meshes["leaf"].key);
+    // Editing a material changes the frame, not the mesh's identity.
+    s.execute(
+        PropertyCommand::Set(SetProperty::new("leaf", "m.roughness", 0.9, 0.)).into(),
+        Origin::Interface,
+    )
+    .unwrap();
+    let edited = resolve_scene(&s.snapshot(), None, 0.).unwrap();
+    assert_eq!(object(&edited, "leaf")["material"]["p"]["roughness"]["v"], 0.9);
+    assert_eq!(edited.meshes, first.meshes);
+    // Shared meshes still count towards one scene's vertex limit.
+    let mut large = project(&s);
+    let source = mesh(99_900, 0.);
+    let layers = large["comps"]["C"]["layers"].as_array_mut().unwrap();
+    let leaf = layers.iter().find(|l| l["id"] == "leaf").unwrap().clone();
+    for i in 0..6 {
+        let mut copy = leaf.clone();
+        copy["id"] = json!(format!("large{i}"));
+        copy["d"]["data"]["object"]["source"] = source.clone();
+        layers.push(copy);
+    }
+    let large = DocumentStore::new_untitled(to_model(&large));
+    let error = resolve_scene(&large.snapshot(), None, 0.).unwrap_err().to_string();
+    assert!(error.contains("geometry budget"), "{error}");
+    // A broken mesh is never shared, so the scene still reports it. (Opening
+    // a project already sets such a layer aside.)
+    let broken = json!({"mesh":{"positions":[0, 1]}});
+    let error = pm_scene3d::service::SharedMesh::identify(&broken).unwrap_err();
+    assert!(error.0.contains("xyz triples"), "{error}");
+}
+
+#[test]
+fn a_group_centers_a_code_model_at_the_size_its_controls_give_it() {
+    let mut s = store();
+    let code = "size=1\nbox([size,1,1],{at:[size/2,0,0]})";
+    apply(&mut s, json!({"operation":"add_object","id":"a","object":{"source":{"code":code},"code":{"p":{"size":8}}}}));
+    apply(&mut s, json!({"operation":"add_object","id":"b","object":{
+        "source":{"primitive":"box","parameters":{"width":2,"height":2,"depth":2}},"p":{"x":-1}
+    }}));
+    group(&mut s, &["a", "b"]);
+    // The box runs from -2 to 0 and the model from 0 to 8.
+    let x = in_scene(&layer(&s, "group"), "position")[0];
+    assert!((x - 3.).abs() < 1e-6, "{x}");
 }

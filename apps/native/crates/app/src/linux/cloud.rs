@@ -66,6 +66,10 @@ fn fetch(
         body: vec![],
     };
     let until = Instant::now() + deadline;
+    let headers: Vec<(String, String)> = headers
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
     // ReqwestNet rejects redirects. The bearer never follows a Location header.
     ReqwestNet::stream_with_timeout(
         &NetRequest {

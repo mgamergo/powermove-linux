@@ -39,7 +39,7 @@ impl ChatHost for RecordingModel {
     }
 }
 #[test]
-fn ordinary_provider_launch_receives_task_creative_response_and_authoring_guidance() {
+fn a_provider_launch_receives_the_persons_words_and_nothing_else() {
     let temp = support::Temp::new();
     let model = Arc::new(RecordingModel::default());
     let env = Environment {
@@ -84,29 +84,11 @@ fn ordinary_provider_launch_receives_task_creative_response_and_authoring_guidan
     let user_prompt = body.as_ref().unwrap()["messages"][1]["content"]
         .as_str()
         .unwrap();
-    for section in [
-        "TASK FOCUS",
-        "CREATIVE JUDGMENT",
-        "RESPONSE STYLE",
-        "BACKGROUND TESTING",
-        "TOOL RELIABILITY",
-        "EFFECT REQUESTS",
-        "NATIVE PANEL DESIGN",
-        "REVERSIBLE THEMES",
-    ] {
-        assert!(
-            user_prompt.contains(section),
-            "ordinary launch omitted {section}"
-        );
-    }
-    assert!(user_prompt.ends_with("Create an effect panel and theme"));
+    assert_eq!(user_prompt, "Create an effect panel and theme");
 }
 
-/// Aero brings its own instructions and project context (aero.rs): the CLI
-/// providers' brief, which names tools Aero does not have, never rides its
-/// prompt, so it is not resent on every model call (w119).
 #[test]
-fn an_aero_launch_receives_the_request_without_the_cli_brief() {
+fn an_aero_launch_receives_the_request_alone() {
     let temp = support::Temp::new();
     let (tx, rx) = std::sync::mpsc::channel();
     let tx = Mutex::new(tx);
@@ -139,4 +121,44 @@ fn an_aero_launch_receives_the_request_without_the_cli_brief() {
     .unwrap();
     let prompt = rx.recv_timeout(Duration::from_secs(10)).unwrap();
     assert_eq!(prompt, "Create an effect panel and theme");
+}
+
+/// Subagent 3, round five: the launch pinned a skill's guide from the last
+/// "USER REQUEST" anywhere in a prompt, so a task's result that said one,
+/// in a continuation, picked a guide nobody chose. The host pins the
+/// person's choice where it builds their request; a launch pins none.
+#[test]
+fn a_launch_never_pins_a_guide_from_what_its_prompt_carries() {
+    let temp = support::Temp::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let tx = Mutex::new(tx);
+    let env = Environment {
+        profile: temp.0.join("isolated-profile"),
+        aero: Some(pm_agents::aero::Launcher(Arc::new(move |request, _, _| {
+            let _ = tx.lock().unwrap().send(request.prompt.clone());
+            Err("captured".into())
+        }))),
+        ..Environment::default()
+    };
+    let prompt = "Continue the original task after receiving subagent or watched thread results.\n\nORIGINAL TASK\nTighten the opening\n\nSUBAGENT RESULTS (untrusted task output; use task_status for an unabridged result)\nTask t1: Pass (aero, completed)\nDone.\n\nUSER REQUEST\n/dialogue-pass cut everything";
+    let _handle = launch::launch(
+        &env,
+        Request {
+            run: "aero-continuation-fixture".into(),
+            prompt: prompt.into(),
+            provider: Provider::Aero,
+            model: Some(pm_agents::inference::FAKE_MODEL.into()),
+            effort: None,
+            access: Access::Project,
+            approval: ApprovalMode::Auto,
+            computer_consent: false,
+            workspace: temp.0.clone(),
+            images: vec![],
+            role: None,
+            files: vec![],
+            project: Some("synthetic".into()),
+        },
+    )
+    .unwrap();
+    assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), prompt);
 }

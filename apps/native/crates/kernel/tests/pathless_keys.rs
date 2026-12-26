@@ -339,6 +339,9 @@ fn edit_one_and_compare(path: &std::path::Path, id: &str) {
     // A save already gives a v1 video asset V2's reading of it
     // (`videoColor: "electron"`, see `project_io.rs`); v1.2.0 ignores the
     // field. Nothing else may differ.
+    // It also gives an older path its Path track (docs/native/vector-model.md,
+    // "Older projects"), without ids on its keys either.
+    let after = common::without_added_path_tracks(&after, &before);
     let mut differ = Vec::new();
     differences(&before, &after, &mut String::new(), &mut differ);
     differ.retain(|d| !(d.starts_with(".assets.") && d.ends_with(".videoColor added")));

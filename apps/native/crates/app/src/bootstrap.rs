@@ -76,7 +76,6 @@ pub fn finish<Engine>(
 ) -> Result<Bootstrap<Engine>> {
     let tools = crate::mcp::Tools::new(kernel.mcp_host.clone(), exports);
     connect_engine(&engine, &tools)?;
-    tools.keep_for_stills();
     {
         let mut automation = tools.automation.lock().unwrap();
         configure_automation(&mut automation);

@@ -539,7 +539,6 @@ function Wheels({
         rowGap: t("metrics.gap"),
         paddingTop: t("metrics.gap"),
         paddingBottom: t("metrics.gap"),
-        // On the rows' inset.
         paddingLeft: t("metrics.inset"),
         paddingRight: t("metrics.inset"),
       }}

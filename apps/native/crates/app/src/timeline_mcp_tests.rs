@@ -100,7 +100,6 @@ fn call(tools: &mut crate::mcp::Connection, name: &str, args: Value) -> Value {
 }
 
 // The normal Rust test executable uses libtest's main and cannot serve
-// --engine-job. Lane runs supply a separate headless worker.
 fn render_frame(tools: &mut crate::mcp::Connection, args: Value) {
     if std::env::var_os("PM_TIMELINE_ENGINE_WORKER").is_some() {
         call(tools, "render_frames", args);
@@ -1572,16 +1571,23 @@ fn timeline_mcp_drag_recovers_when_the_mouse_up_is_lost(cx: &mut TestAppContext)
     stage
         .vcx
         .simulate_mouse_down(body, MouseButton::Left, Modifiers::none());
+    // Shift holds snapping off.
     stage
         .vcx
-        .simulate_mouse_move(moved, MouseButton::Left, Modifiers::none());
+        .simulate_mouse_move(moved, MouseButton::Left, Modifiers::shift());
     stage.idle(cx);
     stage.vcx.simulate_event(gpui::MouseMoveEvent {
         position: moved,
         pressed_button: None,
-        modifiers: Modifiers::none(),
+        modifiers: Modifiers::shift(),
     });
     stage.idle(cx);
+    // The drag ends where the button was last seen down, as its mouse-up
+    // there would have, in one undo step.
+    let pps = stage.surface.read_with(&stage.vcx, |t, _| t.pps());
+    let landed = stage.start_of("l0");
+    assert!((landed - (start + 40. / pps)).abs() <= 1. / 30. + 0.001, "{start} {landed}");
+    stage.undo(cx);
     assert_eq!(stage.start_of("l0"), start);
     assert_strip_edits(&mut stage, "l1", cx);
 }

@@ -93,13 +93,14 @@ impl StoreTransport for Http {
             body: Vec::new(),
         };
         let mut code = ServiceErrorCode::Offline;
+        let headers = [(
+            "X-Powermove-Client".to_owned(),
+            concat!("desktop/", env!("CARGO_PKG_VERSION")).to_owned(),
+        )];
         let request = NetRequest {
             method: "GET",
             url: request.url.as_str(),
-            headers: &[(
-                "X-Powermove-Client",
-                concat!("desktop/", env!("CARGO_PKG_VERSION")),
-            )],
+            headers: &headers,
             body: &[],
         };
         self.services
@@ -208,10 +209,11 @@ impl StoreWindow {
         cx.notify();
     }
 
+    pub fn returned(&mut self, _cx: &mut Context<Self>) {}
+
     fn cancel(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.stop = Arc::new(AtomicBool::new(false));
-        self.catalog.close();
         if self.browse == CatalogState::Loading {
             self.browse = CatalogState::Idle;
         }
@@ -302,7 +304,7 @@ impl StoreWindow {
                 text: (!text.is_empty()).then(|| text.to_owned()),
                 category: kind.map(str::to_owned),
             };
-            if let Ok(work) = self.catalog.search(query) {
+            if let Ok(work) = self.catalog.search_sorted(query, None) {
                 self.search_page(work, cx);
             }
         }

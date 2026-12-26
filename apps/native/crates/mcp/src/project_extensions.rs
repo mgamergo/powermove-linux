@@ -16,6 +16,10 @@ use crate::extensions::{extension_id, project_tree};
 
 const MANIFEST: &str = "extensions/manifest";
 const FILES: &str = "extensions/files";
+/// In the profile: an empty file for each package that may run when a project
+/// brings it, named by the hash of all its files. Changed files are another
+/// package, so they ask again.
+const TRUSTED: &str = "trusted-project-extensions";
 pub const STORE_MARKER: &str = ".powermove-store.json";
 const MAX_PACKAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_BUNDLE_BYTES: usize = 64 * 1024 * 1024;
@@ -324,12 +328,11 @@ impl Bundle {
     /// Keep opaque PMV data even when its manifest cannot be reported.
     /// Return whether the resulting inventory is readable.
     #[cfg(target_os = "linux")]
-    pub fn preserve_project_records(&mut self, snapshot: &pm_kernel::Snapshot) -> bool {
-        let records = &snapshot.extension_bundle;
+    pub fn preserve_project_records(&mut self, records: &pm_model::json::Map) -> bool {
         if records.is_empty() {
             return true;
         }
-        self.inert = Some(records.clone());
+        self.inert = Some(std::sync::Arc::new(records.clone()));
         self.packages.clear();
         self.entries.clear();
         if records.get(MANIFEST).is_some() && let Ok(bundle) = Self::read(records) {
@@ -505,6 +508,32 @@ impl Bundle {
                 .map(str::to_owned)
                 .collect(),
         )
+    }
+
+    fn trust_file(&self, id: &str, profile: &Path) -> Option<PathBuf> {
+        let files = self.packages.get(id)?;
+        Some(profile.join(TRUSTED).join(package_hash(files)))
+    }
+
+    /// Whether these very files were trusted on this Mac.
+    pub fn trusted(&self, id: &str, profile: &Path) -> bool {
+        self.trust_file(id, profile).is_some_and(|path| path.is_file())
+    }
+
+    /// Call only for the person's own answer in the app, never for a tool.
+    pub fn trust(&self, id: &str, profile: &Path) -> std::io::Result<()> {
+        let Some(path) = self.trust_file(id, profile) else {
+            return Ok(());
+        };
+        fs::create_dir_all(profile.join(TRUSTED))?;
+        fs::write(path, b"")
+    }
+
+    /// What this Mac packs already runs here, so its own project never asks.
+    pub fn trust_all(&self, profile: &Path) {
+        for id in self.packages.keys() {
+            let _ = self.trust(id, profile);
+        }
     }
 
     /// Call only after the person accepts. Re-exposes only verified bytes.

@@ -104,7 +104,12 @@ pub fn preview_size(
     presentation_height: u32,
     quality_scale: f64,
 ) -> pm_protocol::common::Size {
-    let size = render::still_size(width, height, 960);
+    let (cw, ch) = (f64::from(width.max(1)), f64::from(height.max(1)));
+    let cap = (960.0 / cw.max(ch)).min(1.0);
+    let size = pm_protocol::common::Size::new(
+        ((cw * cap).round() as u32).max(2),
+        ((ch * cap).round() as u32).max(2),
+    );
     let presentation = if presentation_width > 0 && presentation_height > 0 {
         (f64::from(presentation_width) / f64::from(size.width))
             .min(f64::from(presentation_height) / f64::from(size.height))
@@ -240,7 +245,13 @@ impl PlaybackQuality {
         // The policy drops a sample it cannot use, and this clock must not move
         // for one: six of them would step past the run gap and restart the
         // warm-up in the middle of a run.
-        if !cost_ms.is_finite() || !content_ms.is_finite() {
+        if !cost_ms.is_finite()
+            || cost_ms < 0.
+            || !gpu_ms.is_finite()
+            || gpu_ms < 0.
+            || !content_ms.is_finite()
+            || content_ms <= 0.
+        {
             return false;
         }
         let before = self.scale(policy::Moment::Playing);
@@ -254,8 +265,16 @@ impl PlaybackQuality {
             step += policy::NEW_RUN_S;
         }
         self.clock += step;
-        self.auto
-            .record_play(cost_ms, gpu_ms, content_ms, before, self.clock);
+        let gpu_ms = gpu_ms.min(cost_ms);
+        self.auto.record_play_serial(
+            policy::PlayCost {
+                cpu_ms: (cost_ms - gpu_ms).max(0.),
+                gpu_ms,
+            },
+            content_ms,
+            before,
+            self.clock,
+        );
         self.scale(policy::Moment::Playing) != before
     }
 }
@@ -519,6 +538,7 @@ impl Preview {
             ticks: time.get(),
             width: size.width,
             height: size.height,
+            still: None,
         };
         let edition = doc.edition();
         let fonts = self.fonts.generation();
@@ -555,6 +575,7 @@ impl Preview {
                 self.pane.tier,
                 camera.clone(),
                 Some(&self.fonts),
+                None,
                 None,
                 self.studio_resources.clone(),
             )
@@ -1020,8 +1041,6 @@ mod tests {
         );
         let root = pm_model::Node::from_value(pm_model::json::parse(&project).unwrap(), 0);
         let snapshot = crate::Snapshot {
-            #[cfg(feature = "kernel")]
-            extension_bundle: Default::default(),
             doc_id: 1,
             revision: 0,
             document: Arc::new(pm_model::Document::from_root(Some(root), 0)),
@@ -1116,7 +1135,7 @@ mod tests {
     fn a_new_run_starts_the_warm_up_over() {
         let content = 1000. / 24.;
         let mut quality = PlaybackQuality::new(policy::Quality::Auto);
-        for _ in 0..12 {
+        for _ in 0..4 {
             quality.measure_play(120., content, 1);
         }
         quality.measure_play(120., content, 1);
@@ -1126,7 +1145,7 @@ mod tests {
             1.,
             "two late frames are a pace, not a drop"
         );
-        for _ in 0..12 {
+        for _ in 0..4 {
             quality.measure_play(120., content, 2);
         }
         assert_eq!(
@@ -1134,7 +1153,9 @@ mod tests {
             1.,
             "a new run's first frames are not judged"
         );
-        quality.measure_play(120., content, 2);
+        for _ in 0..3 {
+            quality.measure_play(120., content, 2);
+        }
         assert_eq!(
             quality.scale(Moment::Playing),
             policy::AUTO_FLOOR,
@@ -1148,7 +1169,7 @@ mod tests {
     fn an_unmeasurable_sample_leaves_the_clock_alone() {
         let content = 1000. / 24.;
         let mut quality = PlaybackQuality::new(policy::Quality::Auto);
-        for _ in 0..12 {
+        for _ in 0..4 {
             quality.measure_play(120., content, 1);
         }
         quality.measure_play(120., content, 1);

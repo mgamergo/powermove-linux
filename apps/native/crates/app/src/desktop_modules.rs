@@ -2,6 +2,7 @@
 mod access;
 mod action_toast;
 mod after_open;
+mod agent_changes;
 mod agent_coedit;
 mod agent_commands;
 mod agent_speech;
@@ -15,10 +16,16 @@ mod captions_generate;
 mod cloud;
 mod cloud_human;
 mod cloud_media;
+mod code_highlight;
 #[cfg_attr(target_os = "linux", path = "linux_compile/colour.rs")]
 mod colour;
 mod colour_model;
 mod colour_picker;
+mod comment_attach;
+mod comment_controls;
+#[cfg_attr(target_os = "linux", path = "linux_compile/comment_recording.rs")]
+mod comment_recording;
+mod comments;
 mod diag;
 #[path = "surfaces/dialogs.rs"]
 mod dialogs;
@@ -41,6 +48,7 @@ mod gizmo;
 mod gizmo_layer;
 mod infinite_drag;
 mod interaction_work;
+mod interface_motion;
 #[cfg_attr(target_os = "linux", path = "linux_compile/interpret_sheet.rs")]
 mod interpret_sheet;
 #[cfg_attr(target_os = "linux", allow(dead_code, unused_imports))]
@@ -55,6 +63,7 @@ mod media_refresh;
 mod media_sequence;
 mod media_thumbs;
 mod mixer_panel;
+mod new_from_media;
 mod notes_panel;
 mod notifications;
 mod pages;
@@ -71,19 +80,22 @@ mod pro_media;
 mod project_extensions;
 #[cfg_attr(target_os = "linux", path = "linux_compile/project_library.rs")]
 mod project_library;
+mod project_notes;
 #[cfg_attr(target_os = "linux", path = "linux_compile/raster_overrides.rs")]
 mod raster_overrides;
 mod recent_work;
-mod region_attach;
 mod render_frames;
 mod render_queue;
 mod rows;
 mod session;
 mod shader_panel;
 mod shape_tool;
+mod shots;
 mod shuttle;
 mod skimming;
+mod spring_graph;
 mod storage;
+mod store_button;
 #[cfg_attr(target_os = "linux", path = "linux_compile/store_window.rs")]
 mod store_window;
 #[cfg_attr(target_os = "linux", path = "linux_compile/studio_panes.rs")]
@@ -102,6 +114,7 @@ mod text_host;
 mod timeline_surface;
 mod transcription;
 mod transitions;
+mod user_mcp;
 #[cfg_attr(target_os = "linux", path = "linux_compile/v4_native.rs")]
 mod v4_native;
 mod v4_quote;

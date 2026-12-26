@@ -1,4 +1,4 @@
-use crate::snap::{Anchor, DirectionalSnap, Edge, SnapTimes, Target};
+use crate::snap::{Anchor, DirectionalSnap, Edge, Target};
 use crate::{GraphDisplay, GraphMode, PropertyFacts, TimelineIndex, TimelineMode, TimelineModel};
 use pm_kernel::commands::{
     comps::CompPatch,
@@ -7,7 +7,7 @@ use pm_kernel::commands::{
     properties::SetProperty,
 };
 use pm_kernel::{
-    Call, Command, CompCommand, HistoryCall, KeyframeCommand, LayerCommand, MarkerCommand,
+    Call, Command, CompCommand, HistoryCall, KeyframeCommand, LayerCommand,
     PropertyCommand, SelectionCall, TimingCommand, WriteBody, new_id,
 };
 use pm_model::Value;
@@ -291,7 +291,7 @@ impl TimelineModel {
                 .adjacent_key(if id.ends_with("prev") { -1 } else { 1 }, time, None)
                 .map_or_else(Plan::default, Plan::seek),
             // The stops After Effects counts as visible: the composition's
-            // ends, the work area's, markers, layer ends and keyframes.
+            // ends, the work area's, layer ends and keyframes.
             // Edges are the composition's ends, layer ends and keyframes;
             // selected events are the selected layers' ends and keyframes.
             "prevVisibleEvent" | "nextVisibleEvent" | "prevEdge" | "nextEdge"
@@ -300,14 +300,13 @@ impl TimelineModel {
                 let mut events = if selected { vec![] } else { vec![0., duration] };
                 if id.ends_with("VisibleEvent") {
                     events.extend(self.index.work);
-                    events.extend(self.index.markers.iter().map(|m| m.time));
                 }
                 for l in &self.index.layers {
                     if selected && !layers.contains(&l.id) {
                         continue;
                     }
                     events.extend([l.from, l.from + l.duration]);
-                    for c in &l.channels {
+                    for c in l.channels() {
                         events.extend(c.keys.iter().map(|k| l.from + k.time));
                     }
                 }
@@ -395,15 +394,13 @@ impl TimelineModel {
                         layer_ids.push(id);
                     } else if selected.contains(&id) {
                         return Err(ModelError::KernelPlan(
-                            "Trim refused: the playhead must leave at least one frame in the clip."
-                                .into(),
+                            "Trim refused: the playhead must leave at least one frame in the clip.".into(),
                         ));
                     } else {
                         // A member that cannot keep a frame inside the new
                         // edge would go on drawing outside its group.
                         return Err(ModelError::KernelPlan(
-                            "Trim refused: a layer in the group would stay outside the new edge."
-                                .into(),
+                            "Trim refused: a layer in the group would stay outside the new edge.".into(),
                         ));
                     }
                 }
@@ -446,15 +443,40 @@ impl TimelineModel {
             "split" => {
                 let tracks_mode = self.mode == TimelineMode::Tracks;
                 let margin = 1. / self.index.fps.max(1.);
-                let layers = if tracks_mode && layers.is_empty() {
+                let layers = if layers.is_empty() {
+                    // A group with a locked layer in it doesn't split, so its
+                    // other layers split by themselves. Any other group takes
+                    // everything in it along.
+                    let mut held = std::collections::HashSet::new();
+                    for l in self.index.layers.iter().filter(|l| l.effectively_locked) {
+                        let mut group = l.group.as_deref();
+                        while let Some(id) = group.filter(|id| held.insert(*id)) {
+                            group = self.index.layer(id).and_then(|g| g.group.as_deref());
+                        }
+                    }
+                    let taken = |l: &crate::Layer| {
+                        !l.effectively_locked
+                            && !held.contains(l.id.as_str())
+                            && time - l.from > margin + 1e-9
+                            && l.from + l.duration - time > margin + 1e-9
+                    };
+                    let with_group = |l: &crate::Layer| {
+                        let mut group = l.group.as_deref();
+                        for _ in 0..self.index.layers.len() {
+                            let Some(g) = group.and_then(|id| self.index.layer(id)) else {
+                                return false;
+                            };
+                            if g.kind == "group" && taken(g) {
+                                return true;
+                            }
+                            group = g.group.as_deref();
+                        }
+                        false
+                    };
                     self.index
                         .layers
                         .iter()
-                        .filter(|l| {
-                            !l.effectively_locked
-                                && time - l.from > margin + 1e-9
-                                && l.from + l.duration - time > margin + 1e-9
-                        })
+                        .filter(|l| taken(l) && !with_group(l))
                         .map(|l| l.id.clone())
                         .collect()
                 } else {
@@ -603,13 +625,21 @@ impl TimelineModel {
                     .into(),
                 )
             }
+            "delete" if self.mode == TimelineMode::Tracks
+                && self.chrome.magnetic
+                && self.magnetic_delete(&layers, time).is_some() =>
+            {
+                self.magnetic_delete(&layers, time).expect("checked")
+            }
             "delete" => {
+                let selected: std::collections::HashSet<&str> =
+                    layers.iter().map(String::as_str).collect();
                 let roots: Vec<_> = self
                     .index
                     .layers
                     .iter()
                     .filter(|l| {
-                        if !layers.contains(&l.id) {
+                        if !selected.contains(l.id.as_str()) {
                             return false;
                         }
                         let mut next = l.group.as_deref();
@@ -618,7 +648,7 @@ impl TimelineModel {
                             if !seen.insert(id) {
                                 break;
                             }
-                            if layers.iter().any(|selected| selected == id) {
+                            if selected.contains(id) {
                                 return false;
                             }
                             next = self.index.layer(id).and_then(|g| g.group.as_deref());
@@ -638,13 +668,7 @@ impl TimelineModel {
                     .collect();
                 let locked = skipped.len();
                 let groups = skipped.iter().all(|l| l.kind == "group");
-                let mut plan = if self.mode == TimelineMode::Tracks
-                    && self.chrome.magnetic
-                    && skipped.is_empty()
-                    && let Some(plan) = self.magnetic_delete(&layers, time)
-                {
-                    plan
-                } else if layers.iter().any(|id| self.index.layer(id).is_some()) {
+                let mut plan = if layers.iter().any(|id| self.index.layer(id).is_some()) {
                     edit(
                         LayerCommand::DeleteAt {
                             layer_ids: layers,
@@ -687,7 +711,6 @@ impl TimelineModel {
                 ],
                 ..Plan::default()
             },
-            "timeline.addMarker" => self.add_marker(time)?,
             // Toggle Hold Keyframe (After Effects): hold every selected key,
             // or release them when all of them hold.
             "timeline.toggleHold" => {
@@ -713,17 +736,6 @@ impl TimelineModel {
                 Plan::default()
             }
             "timeline.toggleLink" => self.toggle_link(time)?,
-            "timeline.removeMarker" => {
-                if let Some(marker) = self.index.marker_at(time) {
-                    let id = marker
-                        .id
-                        .clone()
-                        .ok_or(ModelError::MissingHost("legacy marker without id"))?;
-                    edit(MarkerCommand::RemoveById { comp: None, id }.into())
-                } else {
-                    Plan::default()
-                }
-            }
             "timeline.revealAll" | "toggleLayerStrips" => {
                 self.reveal_property(
                     if id == "toggleLayerStrips" { 'm' } else { '*' },
@@ -919,7 +931,7 @@ impl TimelineModel {
             .iter()
             .filter(|l| self.selection.contains(&l.id) && !l.effectively_locked)
             .flat_map(|l| {
-                l.channels
+                l.channels()
                     .iter()
                     .filter(|c| {
                         l.channel_available(&c.path) && wanted(&l.id, &c.path, !c.keys.is_empty())
@@ -956,25 +968,6 @@ impl TimelineModel {
                         .is_some_and(|n| n.to_value().as_str() == Some("hold"))
             })
         })
-    }
-    pub fn add_marker(&self, time: f64) -> Result<Plan, ModelError> {
-        finite(time)?;
-        let time = frame(time, self.index.fps).clamp(0., self.index.duration);
-        if self.index.marker_at(time).is_some() {
-            return Ok(Plan::default());
-        }
-        Ok(Plan::edit(
-            vec![
-                MarkerCommand::Add {
-                    comp: None,
-                    id: new_id("M"),
-                    time,
-                    name: None,
-                }
-                .into(),
-            ],
-            self.index.revision,
-        ))
     }
     /// Context menu identity is resolved from the current publication, never a cached index.
     pub fn context_keys(&self, hit: &[String]) -> Vec<String> {
@@ -1171,7 +1164,64 @@ impl TimelineModel {
         };
         self.set_switch(&ids, switch, target)
     }
+    /// The groups around a layer, from the inside out.
+    fn enclosing_groups(&self, id: &str) -> Vec<&str> {
+        let group = |id: &str| self.index.layer(id).and_then(|l| l.group.as_deref());
+        let mut out: Vec<&str> = Vec::new();
+        let mut at = group(id);
+        while let Some(id) = at
+            && !out.contains(&id)
+        {
+            out.push(id);
+            at = group(id);
+        }
+        out
+    }
+    /// Whether `parent` already follows `child` (or is `child`, or a group
+    /// around it), so `child` can't follow `parent`: the kernel's `wouldCycle`.
+    pub fn would_cycle(&self, child: &str, parent: &str) -> bool {
+        if self.enclosing_groups(child).contains(&parent) {
+            return true;
+        }
+        let is_group = self.index.layer(child).is_some_and(|l| l.kind == "group");
+        let mut seen = HashSet::new();
+        let mut at = Some(parent);
+        while let Some(id) = at.filter(|id| seen.insert(*id)) {
+            if id == child || is_group && self.enclosing_groups(id).contains(&child) {
+                return true;
+            }
+            at = self.index.layer(id).and_then(|l| l.parent.as_deref());
+        }
+        false
+    }
+    /// The layers of `ids` that can follow `parent`. A selection often holds
+    /// the parent itself (Select All, or a null just made): it and the layers
+    /// it follows are left out rather than refusing the rest. So is a member
+    /// whose group is linked too: it moves with the group, and following the
+    /// parent as well would move it twice.
+    pub fn linkable(&self, ids: &[String], parent: &str) -> Vec<String> {
+        let able: Vec<&String> = ids
+            .iter()
+            .filter(|id| !self.would_cycle(id, parent))
+            .collect();
+        able.iter()
+            .filter(|id| {
+                !self
+                    .enclosing_groups(id)
+                    .iter()
+                    .any(|group| able.iter().any(|id| id == group))
+            })
+            .map(|id| (*id).clone())
+            .collect()
+    }
+    /// Links `ids` to `parent` (`linkable` ones), or unlinks them all. With
+    /// none that can, the kernel is asked anyway and says why.
     pub fn parent(&self, ids: &[String], parent: Option<String>, time: f64) -> Plan {
+        let ids = match &parent {
+            Some(parent) => Some(self.linkable(ids, parent)).filter(|ids| !ids.is_empty()),
+            None => None,
+        }
+        .unwrap_or_else(|| ids.to_vec());
         let commands = ids
             .iter()
             .map(|id| {
@@ -1340,10 +1390,6 @@ pub enum DragKind {
     WorkIn,
     WorkOut,
     WorkMove,
-    /// A placed composition marker dragged along the ruler.
-    Marker {
-        id: String,
-    },
     /// An audio clip's level line: `start` is the gain's place on the fader
     /// law (0 floor, 1 top) when the drag began; the sample's `value_delta`
     /// moves it (a share of the clip's height).
@@ -1395,7 +1441,7 @@ pub struct Drag {
     pub kind: DragKind,
     pub start: Arc<TimelineIndex>,
     pub snap: DirectionalSnap,
-    fixed: Option<SnapTimes>,
+    fixed: Option<Vec<Target>>,
     anchors: Vec<Anchor>,
     pub key_snap: Option<crate::snap::GroupLock>,
     track_snap: Option<bool>,
@@ -1449,7 +1495,7 @@ fn key_eases(index: &TimelineIndex, ids: &[String]) -> Vec<(String, EaseSide, Te
         let stored: Vec<_> = channel.keys.iter().map(|k| k.stored.to_value()).collect();
         let points = pm_kernel::commands::keyframes::handle_points(&stored);
         let key = &channel.keys[i];
-        let Some(value) = key.value.as_f64() else {
+        let Some(value) = key.value_f64() else {
             continue;
         };
         for (side, neighbour) in [
@@ -1634,13 +1680,6 @@ impl Drag {
                     return Err(ModelError::UnknownId(layer.clone()));
                 }
             }
-            DragKind::Marker { id } => {
-                index
-                    .markers
-                    .iter()
-                    .find(|m| m.id.as_deref() == Some(id.as_str()))
-                    .ok_or_else(|| ModelError::UnknownId(id.clone()))?;
-            }
             _ => {}
         }
         let mut anchors = Vec::new();
@@ -1716,20 +1755,9 @@ impl Drag {
                     });
                 }
             }
-            DragKind::Marker { id } => {
-                let marker = index
-                    .markers
-                    .iter()
-                    .find(|m| m.id.as_deref() == Some(id.as_str()))
-                    .unwrap();
-                anchors.push(Anchor {
-                    time: marker.time,
-                    edge: None,
-                });
-            }
             _ => {}
         }
-        // Clips, their edges and markers snap by default in both modes (the
+        // Clips and their edges snap by default in both modes (the
         // magnet: View ▸ Timeline Snapping); Shift inverts it for the moment.
         // Keys keep After Effects' Shift-to-snap.
         let magnet = matches!(
@@ -1738,7 +1766,6 @@ impl Drag {
                 | DragKind::DuplicateLayers { .. }
                 | DragKind::TrimIn { .. }
                 | DragKind::TrimOut { .. }
-                | DragKind::Marker { .. }
         );
         let track_snap = magnet.then_some(!model.track_snap_disabled);
         // Tracks keep clips from starting before 0:00; Layers (After Effects)
@@ -1766,16 +1793,16 @@ impl Drag {
                     EaseSide::In
                 };
                 let is_speed = model.graph_mode == GraphMode::Speed
-                    || index
-                        .key(id)
-                        .is_some_and(|(l, c, _)| model.is_combined_position_speed(&l.id, &c.path));
+                    || index.key(id).is_some_and(|(l, c, _)| {
+                        model.is_combined_position_speed(&l.id, &c.path)
+                    });
                 let expanded = model.expand_graph_keys(std::slice::from_ref(id));
                 let mut raw: Vec<HandleTarget> = Vec::new();
                 for target_id in expanded {
                     let Some((_, channel, key)) = index.key(&target_id) else {
                         continue;
                     };
-                    let Some(value) = key.value.as_f64() else {
+                    let Some(value) = key.value_f64() else {
                         continue;
                     };
                     let Some(idx) = channel.keys.iter().position(|k| k.id == target_id) else {
@@ -1788,8 +1815,8 @@ impl Drag {
                         }?;
                         let dt = (n.time - key.time).abs();
                         let dv = match s {
-                            EaseSide::In => value - n.value.as_f64()?,
-                            _ => n.value.as_f64()? - value,
+                            EaseSide::In => value - n.value_f64()?,
+                            _ => n.value_f64()? - value,
                         };
                         (dt > 1e-6).then_some((dt, dv / dt))
                     };
@@ -1800,10 +1827,8 @@ impl Drag {
                         .find(|(_, s, _)| *s == other)
                         .map(|(_, _, e)| e);
                     let stored = key.stored.to_value();
-                    let continuous =
-                        stored.get("continuous").and_then(Value::as_bool) == Some(true);
-                    let auto_bezier =
-                        stored.get("autoBezier").and_then(Value::as_bool) == Some(true);
+                    let continuous = stored.get("continuous").and_then(Value::as_bool) == Some(true);
+                    let auto_bezier = stored.get("autoBezier").and_then(Value::as_bool) == Some(true);
                     let in_interp = stored
                         .get("inInterp")
                         .and_then(Value::as_str)
@@ -1834,16 +1859,8 @@ impl Drag {
                     });
                 }
                 if is_speed && raw.len() > 1 {
-                    let side_norm = raw
-                        .iter()
-                        .map(|r| r.side_dir * r.side_dir)
-                        .sum::<f64>()
-                        .sqrt();
-                    let opp_norm = raw
-                        .iter()
-                        .map(|r| r.opp_dir * r.opp_dir)
-                        .sum::<f64>()
-                        .sqrt();
+                    let side_norm = raw.iter().map(|r| r.side_dir * r.side_dir).sum::<f64>().sqrt();
+                    let opp_norm = raw.iter().map(|r| r.opp_dir * r.opp_dir).sum::<f64>().sqrt();
                     for r in &mut raw {
                         r.side_dir = if side_norm > 1e-6 {
                             r.side_dir / side_norm
@@ -1940,7 +1957,6 @@ impl Drag {
                 _ => "Edit Properties".into(),
             },
             DragKind::WorkMove => "Move Work Area".into(),
-            DragKind::Marker { .. } => "Move Marker".into(),
             // The Mixer names an audio layer's level edit the same.
             DragKind::Gain { .. } => "Gain".into(),
             DragKind::Transition { .. } => "Transition Duration".into(),
@@ -1973,12 +1989,6 @@ impl Drag {
                     })
                     .then_some(target)
             }
-            DragKind::Marker { id } => index
-                .markers
-                .iter()
-                .find(|m| m.id.as_deref() == Some(id.as_str()))
-                .filter(|m| (m.time - target).abs() < 1e-9)
-                .map(|_| target),
             _ => Some(target),
         }
     }
@@ -2000,44 +2010,61 @@ impl Drag {
                 &self.start,
                 self.moving_layers(),
                 self.moving_keys(),
-                self.moving_marker(),
                 is_key,
             ));
         }
-        let fixed = self.fixed.as_ref().filter(|_| snapping);
-        let resolved = if is_key {
-            // Keys prefer the playhead on a tie, never its exclusive out-edge.
-            let (delta, lock) = fixed.map_or((sample.time_delta, None), |times| {
-                times.resolve_keys(
-                    self.anchors.iter().map(|a| a.time),
-                    sample.time_delta,
-                    &[key_target(sample.playhead)],
-                    sample.acquire_tolerance,
-                    self.key_snap,
-                    sample.release_tolerance,
-                )
-            });
-            self.key_snap = lock;
-            delta
+        let mut targets = if snapping {
+            self.fixed.clone().unwrap_or_default()
         } else {
-            let playhead = Target {
+            Vec::new()
+        };
+        if is_key && snapping {
+            // Electron keys prefer the playhead on equal distances. They do not
+            // offer the strip-only exclusive out-edge at playhead + one frame.
+            targets.insert(0, Target::at(sample.playhead));
+        } else if snapping {
+            targets.push(Target {
                 time: sample.playhead,
                 edge: None,
                 weight: 1.5,
-            };
-            self.snap.resolve_indexed(
+            });
+            targets.push(Target {
+                time: sample.playhead + 1. / self.start.fps,
+                edge: Some(Edge::Out),
+                weight: 1.5,
+            });
+        }
+        let resolved = if matches!(
+            self.kind,
+            DragKind::Keys { .. } | DragKind::GraphKeys { .. }
+        ) {
+            if snapping {
+                let anchors: Vec<_> = self.anchors.iter().map(|a| a.time).collect();
+                let times: Vec<_> = targets
+                    .iter()
+                    .map(|t| (t.time * 1e6 + 0.5).floor() / 1e6)
+                    .collect();
+                let (delta, lock) = crate::snap::keyframe_group(
+                    &anchors,
+                    sample.time_delta,
+                    &times,
+                    sample.acquire_tolerance,
+                    self.key_snap,
+                    sample.release_tolerance,
+                );
+                self.key_snap = lock;
+                delta
+            } else {
+                self.key_snap = None;
+                sample.time_delta
+            }
+        } else {
+            self.snap.resolve(
                 &self.anchors,
                 sample.time_delta,
-                fixed,
-                &[
-                    playhead,
-                    Target {
-                        time: sample.playhead + 1. / self.start.fps,
-                        edge: Some(Edge::Out),
-                        ..playhead
-                    },
-                ],
+                &targets,
                 sample.release_tolerance,
+                snapping,
             )
         };
         Ok(if self.snap.lock.is_some() {
@@ -2205,9 +2232,7 @@ impl Drag {
                 let step = if self.clamp_start {
                     let earliest = self.start.expanded_ids(ids).iter().filter_map(|id| self.start.layer(id)).filter(|l| l.kind != "group").map(|l| l.from).reduce(f64::min).unwrap_or(0.);
                     step.max(-earliest)
-                } else {
-                    step
-                };
+                } else { step };
                 out.push(
                     LayerCommand::Duplicate {
                         layer_ids: ids.clone(),
@@ -2298,18 +2323,13 @@ impl Drag {
                     });
                     batches[index].1.push(id.clone());
                 }
-                out.extend(
-                    legacy_groups
-                        .into_iter()
-                        .chain(batches)
-                        .map(|(time, layer_ids)| {
-                            if is_in {
-                                TimingCommand::TrimIn { layer_ids, time }.into()
-                            } else {
-                                TimingCommand::TrimOut { layer_ids, time }.into()
-                            }
-                        }),
-                );
+                out.extend(legacy_groups.into_iter().chain(batches).map(|(time, layer_ids)| {
+                    if is_in {
+                        TimingCommand::TrimIn { layer_ids, time }.into()
+                    } else {
+                        TimingCommand::TrimOut { layer_ids, time }.into()
+                    }
+                }));
             }
             DragKind::QuickOffsetLayers { ids } => {
                 let roots: Vec<_> = ids
@@ -2600,7 +2620,7 @@ impl Drag {
                         .copied()
                         .or_else(|| {
                             if channel.keys.is_empty() && channel.expression.is_none() {
-                                channel.value.as_f64()
+                                channel.value_f64()
                             } else {
                                 None
                             }
@@ -2630,7 +2650,7 @@ impl Drag {
                                 .property_values
                                 .get(&(l.clone(), paired.into()))
                                 .copied()
-                                .or_else(|| self.start.channel(l, paired)?.value.as_f64())
+                                .or_else(|| self.start.channel(l, paired)?.value_f64())
                                 .ok_or(ModelError::InvalidNumber)?;
                             peers.push((paired, other));
                         }
@@ -2703,27 +2723,6 @@ impl Drag {
                     .into(),
                 );
             }
-            DragKind::Marker { id } => {
-                let marker = self
-                    .start
-                    .markers
-                    .iter()
-                    .find(|m| m.id.as_deref() == Some(id.as_str()))
-                    .ok_or_else(|| ModelError::UnknownId(id.clone()))?;
-                let time = if self.snap.lock.is_some() {
-                    (marker.time + delta).clamp(0., self.start.duration)
-                } else {
-                    frame(marker.time + delta, self.start.fps).clamp(0., self.start.duration)
-                };
-                out.push(
-                    MarkerCommand::Move {
-                        comp: None,
-                        id: id.clone(),
-                        time,
-                    }
-                    .into(),
-                );
-            }
             DragKind::Gain { layer, start } => {
                 let at = (start + sample.value_delta).clamp(0., 1.);
                 let gain = crate::level::db_gain(crate::level::fader_db(at));
@@ -2789,19 +2788,13 @@ impl Drag {
             _ => &[],
         }
     }
-    fn moving_marker(&self) -> Option<&str> {
-        match &self.kind {
-            DragKind::Marker { id } => Some(id.as_str()),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
 pub struct Scrub {
     index: Arc<TimelineIndex>,
     snap: DirectionalSnap,
-    targets: Option<SnapTimes>,
+    targets: Option<Vec<Target>>,
     pub raw_time: f64,
 }
 impl Scrub {
@@ -2825,17 +2818,22 @@ impl Scrub {
         self.raw_time = time;
         let raw = time.clamp(0., self.index.duration);
         if snap && self.targets.is_none() {
-            self.targets = Some(self.index.scrub_targets().clone());
+            self.targets = Some(
+                playhead_targets(&self.index)
+                    .into_iter()
+                    .map(Target::at)
+                    .collect(),
+            );
         }
-        let delta = self.snap.resolve_indexed(
+        let delta = self.snap.resolve(
             &[Anchor {
                 time: 0.,
                 edge: None,
             }],
             raw,
-            self.targets.as_ref().filter(|_| snap),
-            &[],
+            self.targets.as_deref().unwrap_or_default(),
             tolerance,
+            snap,
         );
         Ok(HostEffect::Seek(delta))
     }
@@ -2850,56 +2848,35 @@ impl Scrub {
         self.update(self.raw_time, snap, tolerance)
     }
 }
-fn key_target(time: f64) -> f64 {
-    (time * 1e6 + 0.5).floor() / 1e6
-}
-
 fn snap_targets(
     index: &TimelineIndex,
     moving_layers: &[String],
     moving_keys: &[String],
-    moving_marker: Option<&str>,
     keys: bool,
-) -> SnapTimes {
-    let moving_layers: HashSet<_> = moving_layers.iter().collect();
-    let moving_keys: HashSet<_> = moving_keys.iter().collect();
-    // Most gestures touch very few layers. Resolve those owners once so
-    // unrelated channels can append times without hashing each key id.
-    let owners = index.key_owner_subset(&moving_keys);
-    let mut out = vec![0., index.duration, index.work[0], index.work[1]];
-    out.extend(
-        index
-            .markers
-            .iter()
-            .filter(|m| moving_marker.is_none() || m.id.as_deref() != moving_marker)
-            .map(|m| m.time),
-    );
+) -> Vec<Target> {
+    let mut out: Vec<_> = [0., index.duration, index.work[0], index.work[1]]
+        .into_iter()
+        .map(Target::at)
+        .collect();
     for l in &index.layers {
         if moving_layers.contains(&l.id) {
             continue;
         }
         if keys || l.duration > 0. {
-            out.extend([l.from, l.from + l.duration]);
+            out.extend([Target::at(l.from), Target::at(l.from + l.duration)]);
         }
         if keys {
-            if owners.as_ref().is_none_or(|ids| ids.contains(&l.id)) {
-                for c in &l.channels {
-                    out.extend(
-                        c.keys
-                            .iter()
-                            .filter(|k| !moving_keys.contains(&k.id))
-                            .map(|k| l.from + k.time),
-                    );
+            for c in l.channels() {
+                for k in &c.keys {
+                    if !moving_keys.contains(&k.id) {
+                        let time = l.from + k.time;
+                        out.push(Target::at(time));
+                    }
                 }
-            } else {
-                out.extend(l.key_times(None));
             }
         }
     }
-    SnapTimes::new(
-        out.into_iter()
-            .map(|t| if keys { key_target(t) } else { t }),
-    )
+    out
 }
 /// The command setting `layer`'s transition at `edge` to `seconds` (kept
 /// within 0.02 s and the clip, as the kernel allows), or removing it with
@@ -2981,8 +2958,7 @@ impl MenuItem {
 }
 #[derive(Clone, Debug)]
 pub enum Context {
-    Ruler { time: f64 },
-    Marker { id: String },
+    Ruler,
     Keys { ids: Vec<String> },
     Track { layer: String, channel: String },
     Layer { id: String },
@@ -3019,22 +2995,6 @@ impl TimelineModel {
             );
         };
         match context {
-            Context::Marker { id } => add(
-                "marker.remove",
-                self.index.markers.iter().any(|m| m.id.as_ref() == Some(id)),
-                false,
-            ),
-            Context::Ruler { time } => {
-                add(
-                    "marker.add",
-                    self.index
-                        .marker_at(frame(*time, self.index.fps).clamp(0., self.index.duration))
-                        .is_none(),
-                    false,
-                );
-                add(MenuItem::SEPARATOR, false, false);
-                work_and_mode(&mut add);
-            }
             Context::Keys { ids } => {
                 let keys = self.context_keys(ids);
                 let editable = !keys.is_empty()
@@ -3051,11 +3011,7 @@ impl TimelineModel {
                 drop(add);
                 row(
                     MenuItem::HEADER,
-                    if many {
-                        format!("{count} Keyframes")
-                    } else {
-                        "Keyframe".into()
-                    },
+                    if many { format!("{count} Keyframes") } else { "Keyframe".into() },
                     false,
                     false,
                 );
@@ -3138,7 +3094,7 @@ impl TimelineModel {
                     self.graph_display == GraphDisplay::Combined,
                 );
             }
-            Context::Empty => work_and_mode(&mut add),
+            Context::Ruler | Context::Empty => work_and_mode(&mut add),
         }
         items
     }
@@ -3162,24 +3118,6 @@ impl TimelineModel {
             Vec::new()
         };
         Ok(match action {
-            "marker.add" => self.add_marker(if let Context::Ruler { time } = context {
-                *time
-            } else {
-                time
-            })?,
-            "marker.remove" => {
-                if let Context::Marker { id } = context {
-                    edit(
-                        MarkerCommand::RemoveById {
-                            comp: None,
-                            id: id.clone(),
-                        }
-                        .into(),
-                    )
-                } else {
-                    return Err(ModelError::InvalidGesture);
-                }
-            }
             "work.start" => edit(
                 CompCommand::SetWorkArea {
                     comp: None,
@@ -3347,7 +3285,6 @@ pub fn last_frame(from: f64, duration: f64, fps: f64) -> f64 {
 pub fn playhead_targets(index: &TimelineIndex) -> Vec<f64> {
     let mut times = vec![0., last_frame(0., index.duration, index.fps)];
     times.extend(index.work.iter().map(|t| frame(*t, index.fps)));
-    times.extend(index.markers.iter().map(|m| frame(m.time, index.fps)));
     for l in &index.layers {
         if l.duration <= 0. {
             continue;
@@ -3356,7 +3293,7 @@ pub fn playhead_targets(index: &TimelineIndex) -> Vec<f64> {
             first_frame(l.from, index.fps),
             last_frame(l.from, l.duration, index.fps),
         ]);
-        for c in &l.channels {
+        for c in l.channels() {
             times.extend(c.keys.iter().map(|k| frame(l.from + k.time, index.fps)));
         }
     }
@@ -3369,8 +3306,6 @@ pub fn playhead_targets(index: &TimelineIndex) -> Vec<f64> {
 /// Menu row titles, shared by every surface that shows the model's menus.
 pub fn menu_label(id: &str) -> &'static str {
     match id {
-        "marker.add" => "Add Marker Here",
-        "marker.remove" => "Remove Marker",
         "work.start" => "Set Work Area Start",
         "work.end" => "Set Work Area End",
         "work.reset" => "Reset Work Area",
@@ -3441,38 +3376,40 @@ impl TimelineModel {
         if self.mode == crate::TimelineMode::Tracks {
             // Freeze the displayed lanes before Split creates its new pieces.
             // Otherwise the automatic layout can pack them into another track.
-            commands.push(
-                TimingCommand::PinTracks {
-                    lanes: crate::tracks::relative_lanes(&self.index, &self.reveal),
-                }
-                .into(),
-            );
+            commands.push(TimingCommand::PinTracks {
+                lanes: crate::tracks::relative_lanes(&self.index, &self.reveal),
+            }.into());
         }
-        commands.push(
-            TimingCommand::Split {
-                layer_ids: ids,
-                time,
-                new_ids: tails,
-            }
-            .into(),
-        );
+        commands.push(TimingCommand::Split {
+            layer_ids: ids,
+            time,
+            new_ids: tails,
+        }.into());
         let mut plan = Plan::edit(commands, self.index.revision);
         if let Some(Call::Transact { label: slot, .. }) = plan.calls.first_mut() {
             *slot = Some(label);
         }
         Ok(plan)
     }
-    /// Snap to actual cut boundaries, keys, markers and the stationary playhead.
+    /// Snap to actual cut boundaries, keys and the stationary playhead.
     pub fn split_time(&self, raw: f64, playhead: f64, radius: f64) -> f64 {
         let rounded = frame(raw, self.index.fps);
         if self.track_snap_disabled {
             return rounded;
         }
-        // A tie belongs to the playhead, then the earliest source target.
-        std::iter::once(playhead)
-            .chain(self.index.split_targets().nearest(raw))
-            .filter(|t| t.is_finite() && (*t - raw).abs() <= radius)
-            .min_by(|a, b| (a - raw).abs().total_cmp(&(b - raw).abs()))
-            .unwrap_or(rounded)
+        let cuts = self.index.split_targets();
+        let next = cuts.partition_point(|(time, _)| *time < raw);
+        let previous = next.checked_sub(1).and_then(|i| cuts.get(i).copied());
+        [Some((playhead, 0)), previous, cuts.get(next).copied()]
+            .into_iter()
+            .flatten()
+            .filter(|(t, _)| t.is_finite() && (*t - raw).abs() <= radius)
+            .min_by(|(a, a_order), (b, b_order)| {
+                (a - raw)
+                    .abs()
+                    .total_cmp(&(b - raw).abs())
+                    .then(a_order.cmp(b_order))
+            })
+            .map_or(rounded, |(time, _)| time)
     }
 }

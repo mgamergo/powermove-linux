@@ -9,7 +9,6 @@
 use std::sync::{Arc, OnceLock};
 
 use pm_protocol::color::Precision;
-use pm_protocol::interop::AdapterIdentity;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DeviceError {
@@ -30,8 +29,6 @@ pub struct Gpu {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub info: wgpu::AdapterInfo,
-    /// The Metal `registryID`, used to match Chromium's GPU process.
-    pub registry_id: Option<u64>,
     pub limits: wgpu::Limits,
     health: DeviceHealth,
 }
@@ -160,7 +157,7 @@ impl Gpu {
             // stage and its scene buffers can be large.
             max_storage_buffers_per_shader_stage: adapter_limits
                 .max_storage_buffers_per_shader_stage
-                .min(12),
+                .min(16),
             max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
             max_buffer_size: adapter_limits.max_buffer_size,
             max_storage_textures_per_shader_stage: adapter_limits
@@ -198,13 +195,11 @@ impl Gpu {
             &info,
             crate::pipeline_cache::vulkan_driver_version(adapter),
         );
-        let registry_id = metal_registry_id(&device);
         let health = DeviceHealth::track(&device);
         Ok(Gpu {
             device,
             queue,
             info,
-            registry_id,
             limits,
             health,
         })
@@ -222,27 +217,6 @@ impl Gpu {
         }
     }
 
-    /// The adapter identity of contract 3.
-    pub fn adapter_identity(&self) -> AdapterIdentity {
-        if let Some(id) = self.registry_id {
-            return AdapterIdentity::Metal {
-                registry_id: id.to_string(),
-                name: self.info.name.clone(),
-            };
-        }
-        match self.info.backend {
-            wgpu::Backend::Vulkan => AdapterIdentity::Vulkan {
-                // wgpu's portable AdapterInfo does not expose the Vulkan UUID;
-                // vendor/device are stable for one installed adapter and keep
-                // engine/client matching deterministic on Linux.
-                uuid: format!("{:04x}:{:04x}", self.info.vendor, self.info.device),
-                name: self.info.name.clone(),
-            },
-            _ if self.info.device_type == wgpu::DeviceType::Cpu => AdapterIdentity::Software,
-            _ => AdapterIdentity::Software,
-        }
-    }
-
     pub fn health(&self) -> DeviceHealth {
         self.health.clone()
     }
@@ -255,22 +229,6 @@ impl Gpu {
         polled?;
         Ok(())
     }
-}
-
-#[cfg(target_os = "macos")]
-fn metal_registry_id(device: &wgpu::Device) -> Option<u64> {
-    use objc2_metal::MTLDevice;
-    // SAFETY: the raw device is only read for its registry id.
-    unsafe {
-        device
-            .as_hal::<wgpu_hal::api::Metal>()
-            .map(|hal| hal.raw_device().registryID())
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn metal_registry_id(_device: &wgpu::Device) -> Option<u64> {
-    None
 }
 
 /// The bytes the Metal device has allocated for this process's buffers,

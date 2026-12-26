@@ -305,6 +305,7 @@ impl MediaPanel {
                 if nested_control {
                     return Ok(Outcome::default());
                 }
+                self.last_drag = None;
                 if !self.rows.contains(&id) {
                     return Err(Error::MissingItem);
                 }
@@ -362,6 +363,7 @@ impl MediaPanel {
                     copy_to_timeline: copy,
                     move_to_bin: bin,
                 });
+                self.last_drag = self.drag.clone();
             }
             Input::DragEnd => {
                 self.drag = None;

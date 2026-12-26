@@ -87,16 +87,6 @@ pub fn box_points(poses: &[Pose], delta: [f64; 2]) -> Vec<[f64; 2]> {
         })
         .unwrap_or_default()
 }
-/// The correction on each unlocked axis and the guides it draws, each from
-/// where the moved point lands to what it met.
-pub fn snap(
-    moving: &[[f64; 2]],
-    targets: &[[f64; 2]],
-    threshold: f64,
-    axes: [bool; 2],
-) -> ([f64; 2], Vec<Guide>) {
-    snap_with_rulers(moving, targets, &[], threshold, axes)
-}
 /// Ruler guides are targets on their own axis only. Their feedback endpoint
 /// stays at the ruler origin so moving along a guide does not repeat haptics.
 pub fn snap_with_rulers(
@@ -225,20 +215,10 @@ pub(super) fn resize_target(
     ([at[0] + offset[0], at[1] + offset[1]], guides)
 }
 /// The system's alignment feedback when a move catches a guide.
-pub fn haptic() {
-    #[cfg(target_os = "macos")]
-    {
-        use objc2_app_kit::{
-            NSHapticFeedbackManager, NSHapticFeedbackPattern, NSHapticFeedbackPerformanceTime,
-            NSHapticFeedbackPerformer,
-        };
-        let performer = NSHapticFeedbackManager::defaultPerformer();
-        performer.performFeedbackPattern_performanceTime(
-            NSHapticFeedbackPattern::Alignment,
-            NSHapticFeedbackPerformanceTime::Now,
-        );
-    }
-}
+#[cfg(target_os = "macos")]
+pub use pm_shell::appkit::haptic;
+#[cfg(not(target_os = "macos"))]
+pub fn haptic() {}
 impl GizmoSurface {
     /// viewer-chrome.md: 1 pt accent guides.
     pub(super) fn guides_paint(&self, frame: super::ViewFrame, window: &mut Window) {
@@ -275,12 +255,12 @@ mod tests {
     fn the_nearest_candidate_wins_on_each_unlocked_axis() {
         let moving = [[10., 10.], [20., 20.]];
         let targets = [[13., 50.], [0., 23.], [100., 100.]];
-        let (offset, guides) = super::snap(&moving, &targets, 4., [true, true]);
+        let (offset, guides) = super::snap_with_rulers(&moving, &targets, &[], 4., [true, true]);
         assert_eq!(offset, [3., 3.]);
         assert_eq!(guides.len(), 2);
-        let (offset, _) = super::snap(&moving, &targets, 4., [true, false]);
+        let (offset, _) = super::snap_with_rulers(&moving, &targets, &[], 4., [true, false]);
         assert_eq!(offset, [3., 0.]);
-        let (offset, _) = super::snap(&moving, &targets, 2., [true, true]);
+        let (offset, _) = super::snap_with_rulers(&moving, &targets, &[], 2., [true, true]);
         assert_eq!(offset, [0., 0.]);
     }
 }

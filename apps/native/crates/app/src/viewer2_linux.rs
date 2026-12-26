@@ -366,7 +366,7 @@ fn paint_overlay_mark(window: &mut Window, frame: Bounds<Pixels>, mark: crate::g
         }
     }
     match mark.shape {
-        Shape::To(to) => paint_overlay_line(
+        Shape::To(to) | Shape::InvertTo(to) => paint_overlay_line(
             window,
             frame,
             mark.at,

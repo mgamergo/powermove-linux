@@ -10,6 +10,13 @@ pub struct Area {
     pub h: f64,
 }
 
+/// Placeholder for macOS CGImage window captures used by `panel_stage`.
+pub struct Picture;
+
+pub fn picture(_window: u32, _area: Option<Area>, _nominal: bool) -> Option<Picture> {
+    None
+}
+
 pub fn capture(window: &mut Window, area: Option<Area>, nominal: bool) -> Option<RgbaImage> {
     let frame = window.render_to_image().ok()?;
     let scale = f64::from(window.scale_factor());

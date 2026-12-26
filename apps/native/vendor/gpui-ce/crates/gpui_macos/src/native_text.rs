@@ -48,7 +48,7 @@ impl TextKind {
     fn dense(self) -> bool {
         matches!(self, Self::DenseText | Self::DenseNumber)
     }
-    fn number(self) -> bool {
+    pub fn number(self) -> bool {
         matches!(self, Self::DenseNumber | Self::FormNumber)
     }
     fn form(self) -> bool {
@@ -103,6 +103,8 @@ impl Editor {
         }
     }
 }
+/// See `NativeTextSlot::set_number_reader`.
+pub type NumberReader = Rc<dyn Fn(&str, &str) -> Option<String>>;
 struct State {
     kind: TextKind,
     editor: Editor,
@@ -115,6 +117,9 @@ struct State {
     /// inspector (Option-Tab still types a tab).
     tab_inserts: Cell<bool>,
     host_navigation: Cell<bool>,
+    /// Reads what was typed in a number field, given the number it held:
+    /// `960/2` or `+=10`. Without one, only a plain number is taken.
+    number_reader: RefCell<Option<NumberReader>>,
     focus_pending: Cell<bool>,
     selection_pending: Cell<Option<(usize, usize)>>,
     /// A composer takes the keyboard only when the person asked for it: a
@@ -129,9 +134,8 @@ struct State {
     key: RefCell<Option<Retained<NSEvent>>>,
     original: RefCell<String>,
     last_font: RefCell<Option<(String, u64)>>,
-    /// A composer's own undo (PM-749): its typing undo names ranges of the
-    /// text typed, so a text the host sets (the field emptied after a send)
-    /// clears it. ⌘Z then never reaches text the field no longer holds.
+    /// Each owned NSTextView has its own typing history. Window history can
+    /// outlive a transient editor and retain actions targeting a dead view.
     undo: Option<Retained<NSUndoManager>>,
     events: RefCell<Vec<TextEvent>>,
     wake: RefCell<Option<Rc<dyn Fn()>>>,
@@ -169,8 +173,17 @@ impl State {
         if !self.editing.replace(false) {
             return;
         }
-        let value = self.editor.value();
+        let mut value = self.editor.value();
         // Validate only the committed value. Intermediate IME/number strings stay untouched.
+        if self.kind.number()
+            && !cancel
+            && let Some(reader) = self.number_reader.borrow().clone()
+            && let Some(read) = reader(&value, &self.original.borrow())
+            && read != value
+        {
+            self.editor.set(&read);
+            value = read;
+        }
         if cancel || (self.kind.number() && !valid_number(&value)) {
             self.editor.set(&self.original.borrow());
             self.forget_typing();
@@ -186,8 +199,7 @@ impl State {
     }
 }
 impl State {
-    /// A text set from outside: a composer's typing undo goes with the text
-    /// it named (PM-749).
+    /// Typing actions refer to ranges in the old text (PM-749).
     fn forget_typing(&self) {
         if let Some(undo) = &self.undo {
             undo.removeAllActions();
@@ -376,14 +388,6 @@ define_class!(
             });
             if !claimed { unsafe { let _: () = msg_send![super(self), paste: sender]; } }
         }
-        /// Its own undo, never the window's (`State::undo`).
-        #[unsafe(method(undoManager))]
-        fn undo_manager(&self) -> *mut NSUndoManager {
-            match self.ivars().borrow().upgrade().and_then(|s| s.undo.clone()) {
-                Some(undo) => Retained::autorelease_return(undo),
-                None => unsafe { msg_send![super(self), undoManager] },
-            }
-        }
         #[unsafe(method(becomeFirstResponder))]
         fn become_first_responder(&self) -> bool {
             if self.wanted() {
@@ -499,7 +503,15 @@ define_class!(
     unsafe impl NSControlTextEditingDelegate for TextDelegate {}
     unsafe impl NSTextDelegate for TextDelegate {}
     unsafe impl NSTextFieldDelegate for TextDelegate {}
-    unsafe impl NSTextViewDelegate for TextDelegate {}
+    unsafe impl NSTextViewDelegate for TextDelegate {
+        // NSWindow consults the text view delegate for menu Undo/Redo.
+        // Overriding undoManager on the view alone leaves those actions
+        // pointing at the window's history while typing uses the view's.
+        #[unsafe(method_id(undoManagerForTextView:))]
+        fn undo_manager_for_text_view(&self, _: &NSTextView) -> Option<Retained<NSUndoManager>> {
+            self.ivars().undo.clone()
+        }
+    }
     impl TextDelegate {
         #[unsafe(method(textView:candidatesForSelectedRange:))]
         fn candidates_for_range(&self, _: &NSTextView, _: NSRange) -> *mut NSArray {
@@ -703,6 +715,14 @@ impl TextDelegate {
             if !repeat { self.ivars().emit(TextEvent::Key("backspace")); }
             return true;
         }
+        // Up in an empty composer brings back the last message sent.
+        if self.ivars().kind == TextKind::Composer
+            && self.ivars().editor.value().is_empty()
+            && command == objc2::sel!(moveUp:)
+        {
+            self.ivars().emit(TextEvent::Key("up"));
+            return true;
+        }
         // Escape in a composer belongs to its host (close a menu, then the
         // popover around it); AppKit's own cancelOperation: does nothing here.
         if command == objc2::sel!(cancelOperation:) && self.ivars().kind == TextKind::Composer {
@@ -747,6 +767,11 @@ pub struct NativeTextSlot {
     _delegate: Retained<TextDelegate>,
 }
 impl NativeTextSlot {
+    /// How a number field reads what was typed when it is committed: the
+    /// text and the number the field held, to the number it means.
+    pub fn set_number_reader(&self, reader: NumberReader) {
+        *self.state.number_reader.borrow_mut() = Some(reader);
+    }
     /// A form number field gets a stepper at its trailing edge (Frame Rate):
     /// a click is a step, as Up or Down in the field.
     pub fn set_stepper(&self, on: bool) {
@@ -1013,6 +1038,7 @@ impl NativeTextSlot {
             wrapper.addSubview(editor.view());
             None
         };
+        let undo = matches!(editor, Editor::Multiline(_)).then(|| NSUndoManager::new(mtm));
         let state = Rc::new(State {
             kind,
             editor,
@@ -1022,13 +1048,14 @@ impl NativeTextSlot {
             editing: Cell::new(false),
             tab_inserts: Cell::new(false),
             host_navigation: Cell::new(false),
+            number_reader: RefCell::new(None),
             focus_pending: Cell::new(false),
             selection_pending: Cell::new(None),
             armed: Cell::new(false),
             key: RefCell::new(None),
             original: RefCell::new(initial.into()),
             last_font: RefCell::new(None),
-            undo: (kind == TextKind::Composer).then(|| NSUndoManager::new(mtm)),
+            undo,
             events: RefCell::new(Vec::new()),
             wake: RefCell::new(None),
             paste: RefCell::new(None),
@@ -1190,8 +1217,7 @@ impl NativeTextSlot {
     }
     /// A cached GPUI view reuses its paint, so its slot keeps the last geometry.
     pub fn keep(&self) {
-        self.state.stage(self.state.staged.get());
-        self.stage_build_alpha(self.state.kept_alpha.get());
+        self.state.keep();
     }
     /// Stages nothing: the next present hides the editor; [`Self::keep`]
     /// keeps it hidden.
@@ -1440,6 +1466,7 @@ impl Drop for NativeTextSlot {
                 w.makeFirstResponder(Some(&self.state.gpui));
             }
         }
+        self.state.forget_typing();
         crate::hierarchy::remove(&self.state.wrapper);
         if let Some((host, _)) = &self.state.caret {
             crate::hierarchy::remove(host);
@@ -1462,6 +1489,11 @@ impl State {
         let paint = crate::composition::open_paint(Retained::as_ptr(&self.gpui) as usize);
         self.geometry
             .set(geometry.map(|placement| (paint, placement)));
+    }
+    fn keep(&self) {
+        self.stage(self.staged.get());
+        let paint = crate::composition::open_paint(Retained::as_ptr(&self.gpui) as usize);
+        self.build_alpha.set(Some((paint, self.kept_alpha.get())));
     }
 }
 /// Applies staged text-slot geometry. Returns `Moved` when any slot's frame,
@@ -1495,17 +1527,6 @@ fn place(key: usize, apply: bool) -> bool {
         if apply {
             state.geometry.set(None);
         }
-        // A region's slot goes in its container's content view; a region the
-        // last draw did not make hides it.
-        let parent = geometry.and_then(|p| p.region).map(|region| {
-            crate::slot_region::content_view(&state.gpui, region, apply)
-        });
-        if !apply && matches!(parent, Some(None)) {
-            moved = true;
-            continue;
-        }
-        let geometry = geometry.filter(|_| !matches!(parent, Some(None)));
-        let parent = parent.flatten();
         let Some(crate::slot_region::Placement { bounds, clip, region }) = geometry else {
             if !state.wrapper.isHidden() {
                 moved = true;
@@ -1530,14 +1551,6 @@ fn place(key: usize, apply: bool) -> bool {
             }
             continue;
         };
-        if let Some((paint, alpha)) = state.build_alpha.get() {
-            if Some(paint) == last && state.wrapper.alphaValue() != alpha {
-                moved = true;
-                if apply {
-                    state.wrapper.setAlphaValue(alpha);
-                }
-            }
-        }
         // From GPUI's frame in its parent (P-EMBED).
         let visible = intersection(bounds, clip);
         // In a region, hidden while its region's view shows none of it: no
@@ -1550,28 +1563,75 @@ fn place(key: usize, apply: bool) -> bool {
         // Powermove P-HIDDEN-MOVES: a wrapper hidden before and after (a dense
         // field at rest, a field scrolled out) still follows its row, but
         // nothing on screen moved, so the frame needs no synchronous
-        // present: a panel of number fields made every frame of its scroll
-        // one.
+        // present and must not activate its region's container: a panel of
+        // dense number fields otherwise forced a CATransaction on every scroll
+        // frame even with no visible AppKit view.
         let unseen = hidden && state.wrapper.isHidden();
+        // A visible region slot goes in its container's content view; a hidden
+        // slot never wakes or moves the container.
+        let parent = if !hidden {
+            let resolved = region.map(|r| crate::slot_region::content_view(&state.gpui, r, apply));
+            if !apply && matches!(resolved, Some(None)) {
+                moved = true;
+                continue;
+            }
+            if matches!(resolved, Some(None)) {
+                if !state.wrapper.isHidden() {
+                    moved = true;
+                    if apply {
+                        state.wrapper.setHidden(true);
+                        crate::composition_accessibility::changed(key);
+                    }
+                }
+                if let Some((host, indicator)) = &state.caret
+                    && !host.isHidden()
+                {
+                    moved = true;
+                    if apply {
+                        indicator.setDisplayMode(NSTextInsertionIndicatorDisplayMode::Hidden);
+                        host.setHidden(true);
+                    }
+                }
+                continue;
+            }
+            resolved.flatten()
+        } else {
+            None
+        };
+        if let Some((paint, alpha)) = state.build_alpha.get() {
+            if Some(paint) == last && state.wrapper.alphaValue() != alpha {
+                moved |= !unseen;
+                if apply {
+                    state.wrapper.setAlphaValue(alpha);
+                }
+            }
+        }
         // Top-down content coordinates in a region.
         let mut frame = match region {
             Some(_) => visible,
             None => crate::composition::hosted_rect(&state.gpui, visible),
         };
-        if apply {
-            let (adopted, placed) =
-                crate::slot_region::reparent(&state.gpui, &state.wrapper, parent.as_deref(), frame, !hidden);
-            frame = placed;
-            if adopted {
-                moved = true;
-                // In a region its container's clip fades, not its own mask.
-                if parent.is_some() {
-                    state.scroll_fade.clear(&state.wrapper);
+        if !hidden {
+            if apply {
+                let (adopted, placed) = crate::slot_region::reparent(
+                    &state.gpui,
+                    &state.wrapper,
+                    parent.as_deref(),
+                    frame,
+                    true,
+                );
+                frame = placed;
+                if adopted {
+                    moved = true;
+                    // In a region its container's clip fades, not its own mask.
+                    if parent.is_some() {
+                        state.scroll_fade.clear(&state.wrapper);
+                    }
                 }
+            } else {
+                moved |= crate::slot_region::misplaced(&state.gpui, &state.wrapper, parent.as_deref())
+                    || (parent.is_some() && unsafe { state.wrapper.superview() }.is_none());
             }
-        } else {
-            moved |= crate::slot_region::misplaced(&state.gpui, &state.wrapper, parent.as_deref())
-                || (parent.is_some() && unsafe { state.wrapper.superview() }.is_none());
         }
         if state.wrapper.frame() != frame {
             moved |= !unseen;
@@ -1700,6 +1760,18 @@ fn place(key: usize, apply: bool) -> bool {
         }
     }
     moved
+}
+
+/// Every text slot of `gpui` on screen stays where it is
+/// (`native_control::keep_shown`).
+pub fn keep_shown(gpui: &NSView) {
+    let key = gpui as *const NSView as usize;
+    let slots = SLOTS.with(|slots| slots.borrow().get(&key).cloned().unwrap_or_default());
+    for state in slots.into_iter().filter_map(|s| s.upgrade()) {
+        if !state.wrapper.isHidden() {
+            state.keep();
+        }
+    }
 }
 
 /// Hide any non-canvas native text slot already staged earlier in the current

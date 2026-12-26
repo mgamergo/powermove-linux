@@ -1,72 +1,70 @@
-import type { Commit, SnapshotNode } from "../src/protocol";
-import { nativeTools } from "../../native-tools";
+/** Test only: the native programs the panel tests talk to, built from the app's workspace. */
+import { fileURLToPath } from "node:url";
+import { join, resolve } from "node:path";
 
-/** Development/test utility only. The examples use the real Rust validators. */
-export function nativeWire() {
-  const [surface, kit, host] = nativeTools(
-    "pm-surface",
-    "example",
-    "surface_wire",
-    "ui_kit_wire",
-    "host_wire",
+const workspace = fileURLToPath(new URL("../../../", import.meta.url));
+const target = resolve(
+  process.env.CARGO_TARGET_DIR ?? join(workspace, "target"),
+);
+const built = new Map<string, string>();
+
+/**
+ * The path of one crate's built example. Call it while a test file loads, so a
+ * cold Rust build is never counted as interaction time.
+ */
+export function nativeExample(crate: string, example: string): string {
+  const key = `${crate}/${example}`;
+  const known = built.get(key);
+  if (known) return known;
+  const result = Bun.spawnSync(
+    [
+      "cargo",
+      "build",
+      "--locked",
+      "-p",
+      crate,
+      "--example",
+      example,
+      "--target-dir",
+      target,
+    ],
+    { cwd: workspace, stdout: "pipe", stderr: "pipe" },
   );
-  return { surface, kit, host };
-}
-
-interface AXNode {
-  id: number;
-  role: string;
-  label: string | null;
-  value: string | null;
-  help: string | null;
-  selected: boolean | null;
-  disabled: boolean;
-  rowCount: number | null;
-  children: number[];
-  actions: string[];
-  numericValue: number | null;
-  toggled: string;
-  expanded: boolean | null;
-}
-
-interface Inspection {
-  accepted: true;
-  nodes: Record<number, SnapshotNode>;
-  diagnostics: unknown[];
-  wireDiagnostics: unknown[];
-  focusOrder: number[];
-  ax: AXNode[];
-  accessibilityNodes: number;
-}
-
-export function inspectPanel(
-  commits: readonly Commit[],
-  display?: { appearance: number; focus?: number },
-  executable?: string,
-): Inspection[] {
-  if (!commits.length) return [];
-  const command = executable
-    ? [executable]
-    : [process.env.PM_UI_KIT_WIRE ?? nativeWire().kit, "--inspect"];
-  const result = Bun.spawnSync(command, {
-    stdin: Buffer.from(
-      commits
-        .map((commit) => JSON.stringify({ commit, ...display }))
-        .join("\n") + "\n",
-    ),
-  });
   if (result.exitCode !== 0) throw new Error(result.stderr.toString());
-  const rows: Inspection[] = result.stdout
-    .toString()
-    .trim()
-    .split("\n")
-    .map((line) => {
-      const row = JSON.parse(line);
-      if (row?.accepted !== true || !Array.isArray(row.ax))
-        throw new Error(`Invalid panel commit: ${line}`);
-      return row;
-    });
-  if (rows.length !== commits.length)
-    throw new Error("Incomplete panel replay");
-  return rows;
+  const path = join(target, "debug/examples", example);
+  built.set(key, path);
+  return path;
 }
+
+/** The surface, kit and accessibility validator (`pm-surface`'s `wire` example). */
+export const surfaceWire = () => nativeExample("pm-surface", "wire");
+
+/** Sends every line to a native program and returns its answer to each. */
+export function replay(
+  lines: readonly unknown[],
+  { program = surfaceWire(), webview = false } = {},
+): any[] {
+  const child = Bun.spawnSync([program], {
+    stdin: new TextEncoder().encode(
+      lines.map((line) => JSON.stringify(line) + "\n").join(""),
+    ),
+    stdout: "pipe",
+    stderr: "pipe",
+    env: { ...process.env, PM_SURFACE_WEBVIEW: webview ? "1" : "0" },
+  });
+  if (child.exitCode !== 0) throw new Error(child.stderr.toString());
+  const answers = child.stdout
+    .toString()
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+  if (answers.length !== lines.length)
+    throw new Error(`${answers.length} answers to ${lines.length} lines`);
+  return answers;
+}
+
+/** Each accessibility node of an answer, reduced to the fields a test records. */
+export const accessibility = (answer: any, ...fields: string[]): any[] =>
+  answer.accessibility.map((node: any) =>
+    Object.fromEntries(fields.map((field) => [field, node[field]])),
+  );

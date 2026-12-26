@@ -383,18 +383,18 @@ pub fn merge_tool_defaults(tool: &mut Value, tool_kind: &str, patch: &Value) -> 
 #[derive(Clone, Debug, PartialEq)]
 pub struct UiState {
     pub tool: Value,
-    pub timeline: Value,
+    pub timeline: Arc<Value>,
     pub viewer: Value,
     pub transport: Value,
-    pub session: Value,
+    pub session: Arc<Value>,
 }
 impl Default for UiState {
     fn default() -> Self {
         Self {
     tool: default_tool_state(),
-    timeline: parse(r#"{"graph":false,"pps":100,"scrollY":0,"scrollT":0,"keySelectionActive":false}"#).unwrap(),
+    timeline: Arc::new(parse(r#"{"graph":false,"pps":100,"scrollY":0,"scrollT":0,"keySelectionActive":false}"#).unwrap()),
     viewer: parse(r#"{"pan":[0,0],"zoom":1,"fit":true,"shown":0,"showControls":true,"activePath":null,"textSelection":null,"canvasTextEditing":null,"preview":null}"#).unwrap(),
-    transport: parse(r#"{"time":0,"playing":false}"#).unwrap(), session: Value::Object(Default::default()),
+    transport: parse(r#"{"time":0,"playing":false}"#).unwrap(), session: Arc::new(Value::Object(Default::default())),
 }
     }
 }
@@ -692,7 +692,22 @@ impl StateSnapshot {
         }
         let mut next = self.clone();
         for op in tx.ops {
+            let op = match op {
+                StateOp::UiMerge {
+                    project,
+                    base,
+                    next: ours,
+                } => {
+                    let stored = next.ui.get(&project).cloned().unwrap_or_default();
+                    StateOp::Ui {
+                        project,
+                        next: ours.merged(&base, &stored),
+                    }
+                }
+                op => op,
+            };
             match op {
+                StateOp::UiMerge { .. } => unreachable!("merged above"),
                 StateOp::Setting { key, value } => {
                     if !is_setting(&key) {
                         return Err(format!("Not a settings key: {key}"));
@@ -717,10 +732,10 @@ impl StateSnapshot {
                 } => {
                     if ![
                         &ui.tool,
-                        &ui.timeline,
+                        ui.timeline.as_ref(),
                         &ui.viewer,
                         &ui.transport,
-                        &ui.session,
+                        ui.session.as_ref(),
                     ]
                     .iter()
                     .all(|v| v.as_object().is_some())
@@ -1078,6 +1093,15 @@ pub enum StateOp {
         document: u64,
         next: UiState,
     },
+    /// Writes only what `next` changes from `base` onto the project's UI
+    /// entry as it is when this lands (`merge3`). Several writers share the
+    /// entry: a whole `Ui` from a copy read earlier would undo what another
+    /// wrote since. A member `base` lacks is written whatever it was.
+    UiMerge {
+        project: String,
+        base: UiState,
+        next: UiState,
+    },
     Register {
         registry: String,
         entry: Registration,
@@ -1235,9 +1259,26 @@ fn read_extension(record: &Value) -> Result<ExtensionEntry, String> {
 }
 
 impl UiState {
-    pub fn from_session(session: Value) -> Self {
+    /// This state's changes from `base`, on `stored`.
+    fn merged(self, base: &Self, stored: &Self) -> Self {
+        let shared = |base: &Arc<Value>, ours: Arc<Value>, stored: &Arc<Value>| {
+            if Arc::ptr_eq(base, &ours) || base == &ours {
+                stored.clone()
+            } else {
+                Arc::new(merge3(base, Arc::unwrap_or_clone(ours), stored))
+            }
+        };
+        Self {
+            tool: merge3(&base.tool, self.tool, &stored.tool),
+            timeline: shared(&base.timeline, self.timeline, &stored.timeline),
+            viewer: merge3(&base.viewer, self.viewer, &stored.viewer),
+            transport: merge3(&base.transport, self.transport, &stored.transport),
+            session: shared(&base.session, self.session, &stored.session),
+        }
+    }
+    pub fn from_session(session: impl Into<Arc<Value>>) -> Self {
         let mut ui = Self {
-            session,
+            session: session.into(),
             ..Default::default()
         };
         if let Some(timeline) = ui
@@ -1245,7 +1286,7 @@ impl UiState {
             .get("timeline")
             .filter(|v| v.as_object().is_some())
         {
-            ui.timeline = timeline.clone();
+            ui.timeline = Arc::new(timeline.clone());
         }
         if let Some(tool) = ui.session.get("tool").filter(|v| v.as_object().is_some()) {
             let mut normalized = tool.clone();
@@ -1273,7 +1314,7 @@ impl UiState {
     }
     pub fn to_session(&self) -> Value {
         let mut m = self.session.as_object().cloned().unwrap_or_default();
-        m.insert("timeline", self.timeline.clone());
+        m.insert("timeline", self.timeline.as_ref().clone());
         m.insert("tool", self.tool.clone());
         m.insert("view", self.viewer.clone());
         if let Some(time) = self.transport.get("time") {
@@ -1316,6 +1357,36 @@ mod workspace_tests {
             v(r#"{"a":3,"b":{"x":2,"y":3},"c":[2],"e":1}"#)
         );
         assert_eq!(merge3(&base, base.clone(), &theirs), theirs);
+    }
+    #[test]
+    fn a_merged_ui_write_leaves_what_others_wrote_since() {
+        let v = |j: &str| parse(j).unwrap();
+        let ui = |timeline: &str, transport: &str| UiState {
+            timeline: v(timeline).into(),
+            transport: v(transport),
+            ..Default::default()
+        };
+        let stored = ui(r#"{"mode":"tracks","nativePps":80}"#, r#"{"time":5,"rate":2}"#);
+        let s = stage(
+            &StateSnapshot::default(),
+            vec![StateOp::Ui {
+                project: "P".into(),
+                next: stored,
+            }],
+        );
+        let s = stage(
+            &s,
+            vec![StateOp::UiMerge {
+                project: "P".into(),
+                // Read before the mode changed; the time is always written.
+                base: ui(r#"{"mode":"layers","nativePps":80}"#, "{}"),
+                next: ui(r#"{"mode":"layers","nativePps":120}"#, r#"{"time":3}"#),
+            }],
+        );
+        assert_eq!(
+            s.ui["P"],
+            ui(r#"{"mode":"tracks","nativePps":120}"#, r#"{"time":3,"rate":2}"#)
+        );
     }
     #[test]
     fn id_keyed_arrays_merge_item_by_item_and_keep_the_reorderers_order() {

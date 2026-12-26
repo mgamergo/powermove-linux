@@ -42,9 +42,6 @@ use super::sampling_reference::Bitmap;
 
 use super::svg_f64;
 
-#[path = "effect_reference.rs"]
-mod effects;
-
 pub const PATH_SAMPLES: usize = 16;
 
 /// A proof variant with only one open-composition layer drawing. The other
@@ -162,14 +159,14 @@ struct Depth {
 
 // Individual gate binaries consume different parts of this shared facade.
 #[allow(unused_imports)]
-pub use effects::{
+pub use super::effect_reference::{
     Chain, Reference, Transition, apply_effects, apply_transition, composite_open, effect_chain,
     isolated_effect_layer, layer_transition,
 };
 
 /// `#RRGGBB` or `#RRGGBBAA` as straight E values; `None` for anything the
 /// reference does not read.
-fn hex(s: &str) -> Option<[f64; 4]> {
+pub(super) fn hex(s: &str) -> Option<[f64; 4]> {
     let d = s.strip_prefix('#')?;
     if !(d.len() == 6 || d.len() == 8) || !d.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
@@ -182,7 +179,7 @@ fn hex(s: &str) -> Option<[f64; 4]> {
 /// along the angle (or the radius × 1.4142) from the pixel center with y up,
 /// colors mixed stop by stop with `smoothstep` (a hard step where two stops
 /// coincide), in E.
-fn gradient(
+pub(super) fn gradient(
     fill: &pm_render::plan::Fill,
     x: usize,
     y: usize,
@@ -222,7 +219,7 @@ fn gradient(
     Some(color)
 }
 
-fn reference_blend(mode: BlendMode) -> Blend {
+pub(super) fn reference_blend(mode: BlendMode) -> Blend {
     match mode {
         BlendMode::Normal => Blend::Normal,
         BlendMode::Add => Blend::LinearDodge,
@@ -344,7 +341,14 @@ fn render_matte<'d>(
     if depth.matte >= pm_render::composite::MATTE_MAX_DEPTH as usize {
         return Ok(None);
     }
-    let Some(source) = pm_render::composite::build::matte_source(scope.layers(), layer) else {
+    // `proj.layers.find(l => l.id === L.matteSource)`, read as today's
+    // compositor does: the plan's lookup goes through the layer index.
+    let id = node::get(layer, b"matteSource").to_js();
+    let Some(source) = scope
+        .layers()
+        .iter()
+        .find(|l| pm_eval::js_sem::strict_eq(&node::get(l, b"id").to_js(), &id))
+    else {
         return Ok(None);
     };
     let fail = |e: pm_eval::JsThrow| format!("evaluation: {e:?}");
@@ -385,7 +389,7 @@ pub fn render(
     assets: &dyn AssetResolver,
 ) -> Reference {
     if document.root().is_some_and(has_effects_or_transitions) {
-        return effects::render(
+        return super::effect_reference::render(
             document,
             composition,
             time,
@@ -612,8 +616,9 @@ fn draw_pass<'d>(
     let layers = if let Some(layer) = explicit {
         vec![layer]
     } else {
+        let owners = pm_eval::groups::LayerOwners::of(&all);
         scope
-            .compositing_layers(&all, parent_id.as_ref(), &mut boundary)
+            .compositing_layers_with(&all, &owners, parent_id.as_ref(), &mut boundary)
             .map_err(fail)?
     };
     let matte_sources: Vec<_> = all
@@ -1019,7 +1024,7 @@ fn layer_pixels(
     Ok(px)
 }
 
-struct SvgSource {
+pub(super) struct SvgSource {
     tree: usvg::Tree,
     /// Natural image size saved with the asset, used by the authored fit.
     natural: (f64, f64),
@@ -1051,7 +1056,7 @@ fn svg_fit_window(fit: &str, sw: f64, sh: f64, bw: f64, bh: f64) -> [f64; 4] {
     }
 }
 
-fn svg_source(
+pub(super) fn svg_source(
     root: &Node,
     content: &pm_eval::Content,
     assets: &dyn AssetResolver,
@@ -1085,7 +1090,7 @@ fn svg_source(
 /// averaged in f64, with a half-CV paint quantization limitation. Placement,
 /// fit, crop and layer compositing are independent f64 math in both paths.
 #[allow(clippy::too_many_arguments)]
-fn svg_pixels<'d>(
+pub(super) fn svg_pixels<'d>(
     scope: &mut Scope<'_, 'd>,
     layer: &'d Node,
     time: f64,
@@ -1228,7 +1233,7 @@ fn svg_pixels<'d>(
 
 /// A solid or shape layer's own pixels at `time` (premultiplied, before
 /// opacity and masks), and where they are partially covered.
-fn content_pixels<'d>(
+pub(super) fn content_pixels<'d>(
     scope: &mut Scope<'_, 'd>,
     layer: &'d Node,
     ty: &str,
@@ -1303,7 +1308,7 @@ fn content_pixels<'d>(
 
 /// Marks the pixels `outline` (output pixels) touches, grown by `grow`
 /// pixels, unreferenced.
-fn unreference(out: &mut Reference, outline: &kurbo::BezPath, grow: usize) {
+pub(super) fn unreference(out: &mut Reference, outline: &kurbo::BezPath, grow: usize) {
     let (w, h) = (out.width, out.height);
     let c = fill(outline, FillRule::NonZero, 1, w, h);
     let mut inside = vec![false; w * h];
@@ -1329,7 +1334,7 @@ fn unreference(out: &mut Reference, outline: &kurbo::BezPath, grow: usize) {
 /// unreferenced. A footprint this cannot bound (groups, precomps, 2.5D
 /// planes, transitions, which move content) is the whole frame.
 #[allow(clippy::too_many_arguments)]
-fn footprint<'d>(
+pub(super) fn footprint<'d>(
     scope: &mut Scope<'_, 'd>,
     effects: &pm_render::effects::Effects,
     layer: &'d Node,

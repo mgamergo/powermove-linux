@@ -9,6 +9,39 @@ use gpui::{prelude::*, *};
 use crate::text_input::PasteHandler;
 
 pub use crate::text_input::TextEvent;
+pub type NumberReader = std::rc::Rc<dyn Fn(&str, &str) -> Option<String>>;
+
+/// What sits at a field's left edge: a short label (`R`, `#`) or a symbol.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FieldPrefix {
+    Text(SharedString),
+    Symbol(SharedString),
+}
+impl FieldPrefix {
+    pub fn element(&self, t: &pm_design::Tokens, window: &Window) -> gpui::Div {
+        let square = div()
+            .absolute()
+            .left_0()
+            .top_0()
+            .size(px(t.metrics.field))
+            .flex()
+            .items_center()
+            .justify_center();
+        match self {
+            Self::Text(text) => square
+                .text_size(px(t.typography.label))
+                .text_color(rgb(t.colors.muted))
+                .child(text.clone()),
+            Self::Symbol(name) => square.child(crate::symbol::symbol(
+                name,
+                t.metrics.symbol_inline,
+                crate::symbol::Weight::Regular,
+                t.colors.muted,
+                window,
+            )),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextKind {
@@ -23,6 +56,10 @@ pub enum TextKind {
 }
 
 impl TextKind {
+    pub fn number(self) -> bool {
+        matches!(self, Self::DenseNumber | Self::FormNumber)
+    }
+
     fn input_kind(self) -> TextInputKind {
         match self {
             Self::Primary => TextInputKind::Primary,
@@ -47,6 +84,8 @@ pub struct TextField {
     value: String,
     editing: String,
     unit: Option<SharedString>,
+    prefix: Option<FieldPrefix>,
+    number_reader: Option<NumberReader>,
     build: Option<crate::native_control::BuildSnapshot>,
     focus_pending: Option<FocusRequest>,
     escape_cancels: bool,
@@ -88,6 +127,7 @@ impl TextField {
             TextInputView::with_kind(kind.input_kind(), label, value.to_owned(), tokens, cx)
         });
         let subscription = cx.subscribe(&inner, |this, _, event: &TextEvent, cx| {
+            let mut outgoing = event.clone();
             match event {
                 TextEvent::Changed(text) => {
                     this.editing = text.clone();
@@ -95,7 +135,17 @@ impl TextField {
                         this.value = text.clone();
                     }
                 }
-                TextEvent::Committed(text) | TextEvent::Submitted(text) => {
+                TextEvent::Committed(text) => {
+                    let resolved = this
+                        .number_reader
+                        .as_ref()
+                        .and_then(|reader| reader(text, &this.value))
+                        .unwrap_or_else(|| text.clone());
+                    this.value = resolved.clone();
+                    this.editing = resolved.clone();
+                    outgoing = TextEvent::Committed(resolved);
+                }
+                TextEvent::Submitted(text) => {
                     this.value = text.clone();
                     this.editing = text.clone();
                 }
@@ -104,7 +154,7 @@ impl TextField {
                 }
                 _ => {}
             }
-            cx.emit(event.clone());
+            cx.emit(outgoing);
         });
         Self {
             inner,
@@ -112,6 +162,8 @@ impl TextField {
             value: value.to_owned(),
             editing: value.to_owned(),
             unit: None,
+            prefix: None,
+            number_reader: None,
             build: None,
             focus_pending: None,
             escape_cancels: false,
@@ -161,6 +213,32 @@ impl TextField {
         self.unit = unit;
     }
 
+    pub fn set_prefix(&mut self, prefix: Option<FieldPrefix>) {
+        self.prefix = prefix;
+    }
+
+    pub fn set_segment(&mut self, _segment: bool) {}
+
+    pub fn host_set(&self, revision: u64) -> bool {
+        self.host_value != revision
+    }
+
+    pub fn put_in_composer(
+        &mut self,
+        text: &str,
+        epoch: u64,
+        revision: u64,
+        _caret: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        self.host_value = revision;
+        self.set_composer_value(text, epoch, None, cx);
+    }
+
+    pub fn set_number_reader(&mut self, reader: NumberReader) {
+        self.number_reader = Some(reader);
+    }
+
     pub fn set_stepper(&mut self, _on: bool) {}
 
     pub fn snapshot_pending(&self) -> bool {
@@ -187,7 +265,7 @@ impl TextField {
         self.pending_placeholder = Some(text.to_owned());
     }
 
-    pub fn keep(&self, _window: &Window) {}
+    pub fn keep(&self) {}
 
     pub fn set_label(&self, _label: &str) {}
 
@@ -343,14 +421,24 @@ impl Render for TextField {
             });
         }
         let (filters, alpha) = crate::native_control::reveal_paint(self.build);
+        let tokens = self.inner.read(cx).tokens.clone();
+        let has_prefix = self.prefix.is_some();
         div()
+            .relative()
             .w_full()
             .filter(filters)
             .opacity(alpha)
             .when(self.unit.is_some(), |row| row.flex().items_center())
-            .child(self.inner.clone())
+            .children(self.prefix.as_ref().map(|p| p.element(&tokens, window)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .when(has_prefix, |d| d.pl(px(tokens.metrics.field)))
+                    .child(self.inner.clone()),
+            )
             .children(self.unit.clone().map(|unit| {
-                let gap = unit_gap(&unit, self.inner.read(cx).tokens.space.hair);
+                let gap = unit_gap(&unit, tokens.space.hair);
                 div().flex_none().ml(px(gap)).child(unit)
             }))
     }

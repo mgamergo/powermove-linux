@@ -168,10 +168,6 @@ pub enum Finished {
 #[derive(Debug)]
 pub enum Message {
     Event(Event),
-    /// The agent's thread on the interface request, as it stands.
-    Feed(Option<pm_builtins::InterfaceFeed>),
-    /// That thread's Agent panel, as its window draws it now.
-    Live(pm_shell::welcome::LiveImage),
     /// A provider's sign-in changed: its line on the agent step, `None`
     /// for not connected.
     Account(pm_agents::Provider, Option<String>),
@@ -243,10 +239,6 @@ pub enum Effect {
     SkipFolder,
     /// Open the library and the editor, applying the choices if there are any.
     Enter(Option<serde_json::Value>),
-    /// The interface request, sent: the library and the app's first window
-    /// open behind the steps now, and that window's Agent starts on it
-    /// (`firstRunInterfaceMash`) while setup goes on.
-    StartInterface(serde_json::Value),
     /// Look for original-app extensions the library doesn't have (read-only).
     ScanExtensions,
     /// Bring In Extensions: copy and check them on a worker.
@@ -256,6 +248,8 @@ pub enum Effect {
     /// Sign in to an agent's provider, as Settings › Providers does (the
     /// provider's own sign-in, in the browser).
     Connect(pm_agents::Provider),
+    /// Take the code that sign-in's page showed.
+    EnterCode,
     /// Checkout for Aero's plan (this id), in the browser.
     Subscribe(String),
     /// The account step: email a code to this address (the sign-in sheet's
@@ -324,9 +318,6 @@ pub(crate) struct Choices {
     /// on a worker has finished: the speech step offers those copies.
     pub found:
         std::sync::Arc<std::sync::OnceLock<std::collections::BTreeMap<String, &'static str>>>,
-    /// The editors the person is switching from, the model and the request
-    /// that mashes them into Powermove.
-    pub mash: crate::first_run_mash::Mash,
 }
 /// Powermove's community, offered on onboarding's last step.
 pub(crate) const DISCORD_URL: &str = "https://discord.gg/5N7Pum4bEN";
@@ -417,7 +408,6 @@ impl Default for Choices {
             speech_source: None,
             starred: false,
             found: Default::default(),
-            mash: Default::default(),
         }
     }
 }
@@ -643,14 +633,6 @@ impl Flow {
                 }
                 vec![]
             }
-            Message::Feed(feed) => {
-                self.choices.mash.feed = feed;
-                vec![]
-            }
-            Message::Live(image) => {
-                self.choices.mash.live = Some(image);
-                vec![]
-            }
             Message::AeroPlan(plan) => {
                 self.choices.aero = plan;
                 vec![]
@@ -865,6 +847,14 @@ impl Flow {
             }
         }
     }
+    /// An agent's button: its sign-in, or, with that out in the browser, the
+    /// code its page showed.
+    fn connect_or_enter_code(&self, provider: pm_agents::Provider) -> Effect {
+        match self.accounts.get(provider.name()) {
+            Some(line) if line == IN_BROWSER => Effect::EnterCode,
+            _ => Effect::Connect(provider),
+        }
+    }
     /// The account step's own actions; `None` for the step's ordinary ones
     /// (Back from the email, Not now).
     fn sign_in_action(&mut self, id: &str) -> Option<Vec<Effect>> {
@@ -994,41 +984,8 @@ impl Flow {
                 ms_on_step,
             }];
         }
-        // The mash's request, as it is typed.
-        if let Some(text) = id.strip_prefix("field:request:") {
-            if onboarding.step == Onboard::Mashup && !self.choices.mash.sent {
-                self.choices.mash.edited = Some(text.to_owned());
-            }
-            return vec![];
-        }
-        // The composer's reasoning menu.
-        if let Some(level) = id.strip_prefix("effort:") {
-            if onboarding.step == Onboard::Mashup && !self.choices.mash.sent {
-                self.choices.mash.effort = Some(level.to_owned());
-            }
-            return vec![];
-        }
-        // A strength's chip on the mash: its words into the composer.
-        if let Some(chip) = id.strip_prefix("chip:") {
-            if onboarding.step == Onboard::Mashup && !self.choices.mash.sent {
-                self.choices.mash.toggle_chip(chip);
-            }
-            return vec![];
-        }
         if let Some(choice) = id.strip_prefix("choose:") {
             match onboarding.step {
-                Onboard::Purpose => self.choices.mash.toggle_purpose(choice),
-                Onboard::Expertise if self.choices.mash.asking_control => {
-                    self.choices.mash.set_control(choice)
-                }
-                Onboard::Expertise => self.choices.mash.set_level(choice),
-                Onboard::SwitchFrom => self.choices.mash.pick(choice),
-                // A model from the composer's menu.
-                Onboard::Mashup if !self.choices.mash.sent => {
-                    if crate::first_run_mash::MODELS.iter().any(|m| m.id == choice) {
-                        self.choices.mash.model = Some(choice.into());
-                    }
-                }
                 Onboard::Agent => {
                     self.choices.agent = choice.into();
                     self.choices.agent_picked = true;
@@ -1089,27 +1046,7 @@ impl Flow {
                             return vec![];
                         }
                     };
-                    return vec![Effect::Connect(provider)];
-                }
-                // A model's Connect (its row, or the primary while the
-                // chosen one can't run): picks it, then its provider's
-                // sign-in, as the agent step's Connect does.
-                Onboard::Mashup if !self.choices.mash.sent => {
-                    self.choices.mash.model = Some(row.to_owned());
-                    let provider = match crate::first_run_mash::split(row).0 {
-                        "claude" => pm_agents::Provider::Claude,
-                        "chatgpt" => pm_agents::Provider::Chatgpt,
-                        // Aero on Free: Checkout for its plan.
-                        _ if let AeroPlan::Offer { id, .. } = &self.choices.aero => {
-                            return vec![Effect::Subscribe(id.clone())];
-                        }
-                        // Aero signed out: the Powermove account's sign-in.
-                        _ => {
-                            while onboarding.step != Onboard::Account && onboarding.back().is_ok() {}
-                            return vec![];
-                        }
-                    };
-                    return vec![Effect::Connect(provider)];
+                    return vec![self.connect_or_enter_code(provider)];
                 }
                 // Buy Aerolite beside Powermove Cloud: Checkout for the plan
                 // offered (it comes back here, on that plan, Cloud chosen);
@@ -1146,132 +1083,13 @@ impl Flow {
             "continue" if onboarding.step == Onboard::Workspace => {
                 return self.onboarding_action("fresh");
             }
-            // Skip, anywhere in "Your interface": past the whole section
-            // (Back from past it returns to where Skip was pressed).
-            "skip"
-                if matches!(
-                    onboarding.step,
-                    Onboard::InterfaceIntro
-                        | Onboard::Purpose
-                        | Onboard::Expertise
-                        | Onboard::SwitchFrom
-                        | Onboard::Mashup
-                ) =>
-            {
-                self.choices.mash.sent = false;
-                self.choices.mash.asking_control = false;
-                self.choices.mash.skipped = Some(onboarding.step);
-                while onboarding.step != Onboard::Transcription && onboarding.advance().is_ok() {}
-            }
-            "continue" if onboarding.step == Onboard::InterfaceIntro => {
-                self.choices.mash.skipped = None;
-                let _ = onboarding.advance();
-            }
-            "continue" if onboarding.step == Onboard::Purpose => {
-                self.choices.mash.skipped = None;
-                if !self.choices.mash.purposes.is_empty() {
-                    let _ = onboarding.advance();
-                }
-            }
-            // New to editing: no editor to switch from.
-            "continue" if onboarding.step == Onboard::Expertise => {
-                self.choices.mash.skipped = None;
-                // Editing for real: how they want to work comes first.
-                if self.choices.mash.edits_for_real() && !self.choices.mash.asking_control {
-                    self.choices.mash.asking_control = true;
-                    return vec![];
-                }
-                if self.choices.mash.asking_control && self.choices.mash.control.is_none() {
-                    return vec![];
-                }
-                self.choices.mash.asking_control = false;
-                if self.choices.mash.level.is_some() {
-                    let _ = onboarding.advance();
-                    if self.choices.mash.new_to_editing() {
-                        self.choices.mash.editors.clear();
-                        self.choices.mash.chips.clear();
-                        let _ = onboarding.advance();
-                    }
-                }
-            }
-            "continue" if onboarding.step == Onboard::SwitchFrom => {
-                self.choices.mash.skipped = None;
-                if !self.choices.mash.editors.is_empty() {
-                    let _ = onboarding.advance();
-                }
-            }
-            // Sent: the editor generates on the step, which stays for
-            // Continue Setup (or Edit Request, to take it back).
-            "send" if onboarding.step == Onboard::Mashup => {
-                let agent = self.choices.agent_for(&self.accounts);
-                let aero_ready = self.powermove.is_some()
-                    && matches!(self.choices.aero, AeroPlan::On(_));
-                if self.choices.mash.has_answers()
-                    && crate::first_run_mash::can_run(
-                        &self.choices.mash,
-                        &agent,
-                        &self.accounts,
-                        aero_ready,
-                    )
-                {
-                    self.choices.mash.sent = true;
-                    self.choices.mash.skipped = None;
-                    if let Some(record) = crate::first_run_mash::record(&self.choices.mash, &agent) {
-                        return vec![Effect::StartInterface(record)];
-                    }
-                }
-            }
-            "edit" if onboarding.step == Onboard::Mashup => {
-                self.choices.mash.sent = false;
-                self.choices.mash.resume = None;
-            }
-            // Continue Setup: on to the next step, or back to the one the
-            // agent's button was pressed on.
-            "continue" if onboarding.step == Onboard::Mashup => {
-                let resume = self.choices.mash.resume.take();
-                while onboarding.advance().is_ok() {
-                    if resume.is_none_or(|step| onboarding.step == step) {
-                        break;
-                    }
-                }
-            }
-            // The agent's corner button: back to the request and the editor
-            // generating, from wherever setup has got to.
-            "agent"
-                if self.choices.mash.sent
-                    && matches!(onboarding.step, Onboard::Transcription | Onboard::Workspace) =>
-            {
-                self.choices.mash.resume = Some(onboarding.step);
-                while onboarding.step != Onboard::Mashup && onboarding.back().is_ok() {}
-            }
             "continue" => {
                 let _ = onboarding.advance();
             }
-            // Back from how they want to work: how much they have edited.
-            "back"
-                if onboarding.step == Onboard::Expertise && self.choices.mash.asking_control =>
-            {
-                self.choices.mash.asking_control = false;
-            }
             "back" => {
                 let _ = onboarding.back();
-                // Back onto "How much have you edited?" from past it: its
-                // last question.
-                if onboarding.step == Onboard::Expertise {
-                    self.choices.mash.asking_control = self.choices.mash.edits_for_real();
-                }
                 if onboarding.step == Onboard::Welcome {
                     onboarding.step = Onboard::Animation;
-                }
-                // Skipped: Back returns to the section step Skip was pressed on.
-                if onboarding.step == Onboard::Mashup
-                    && let Some(skipped) = self.choices.mash.skipped
-                {
-                    while onboarding.step != skipped && onboarding.back().is_ok() {}
-                }
-                // New to editing never saw "Switching from?".
-                if onboarding.step == Onboard::SwitchFrom && self.choices.mash.new_to_editing() {
-                    let _ = onboarding.back();
                 }
             }
             "import" | "fresh" => {
@@ -1298,9 +1116,6 @@ impl Flow {
                 }
                 if self.choices.starred {
                     raw[COMMUNITY_STARRED] = true.into();
-                }
-                if let Some(mash) = crate::first_run_mash::record(&self.choices.mash, &agent) {
-                    raw["interfaceMash"] = mash;
                 }
                 match Chosen::parse(raw.clone()).and_then(|choice| onboarding.begin(choice)) {
                     Ok(_) => {
@@ -1482,7 +1297,6 @@ impl Flow {
         if onboarding.step == Onboard::Account {
             sign_in_frame(&self.sign_in, self.powermove.as_deref(), &mut frame);
         }
-        frame.agent = crate::first_run_mash::agent_button(&self.choices.mash, onboarding.step);
         frame
     }
 }
@@ -1589,6 +1403,15 @@ pub(crate) fn step_frame(
     // An agent's row: Connect, or what its sign-in says.
     let agent = |id: &str, label: &str, detail: &str, mark: &str, account: &str| {
         let status = accounts.get(account).cloned();
+        // Out in the browser, its line under the name leaves the row's end
+        // to the button that takes the code its page may show.
+        if status.as_deref() == Some(IN_BROWSER) {
+            return Choice {
+                mark: Some(mark.into()),
+                pill: Some("Enter Code…".into()),
+                ..row(id, label, IN_BROWSER)
+            };
+        }
         Choice {
             mark: Some(mark.into()),
             pill: status.is_none().then(|| "Connect".into()),
@@ -1695,23 +1518,6 @@ pub(crate) fn step_frame(
             preview: Some("agent".into()),
             ..Frame::default()
         }),
-        Onboard::InterfaceIntro => crate::first_run_mash::intro_frame(steps_outline(Some(2))),
-        Onboard::Purpose => {
-            crate::first_run_mash::purpose_frame(&choices.mash, steps_outline(Some(2)))
-        }
-        Onboard::Expertise => {
-            crate::first_run_mash::expertise_frame(&choices.mash, steps_outline(Some(2)))
-        }
-        Onboard::SwitchFrom => {
-            crate::first_run_mash::switch_frame(&choices.mash, steps_outline(Some(2)))
-        }
-        Onboard::Mashup => crate::first_run_mash::mashup_frame(
-            &choices.mash,
-            &choices.agent_for(accounts),
-            accounts,
-            powermove.is_some() && matches!(choices.aero, AeroPlan::On(_)),
-            steps_outline(Some(2)),
-        ),
         Onboard::Transcription => {
             // Every model in the catalogue, the recommended one first
             // (Cohere Transcribe 2 Nano, the default for editing), then the
@@ -1784,9 +1590,9 @@ pub(crate) fn step_frame(
             });
             continuing(Frame {
                 surface: "S109".into(),
-                back: Some("Back to Your Editors".into()),
+                back: Some("Back to Agent".into()),
                 title: "Speech to text".into(),
-                outline: Some(steps_outline(Some(3))),
+                outline: Some(steps_outline(Some(2))),
                 line: "Transcribe speech for captions and editing.".into(),
                 segments: Some(pm_shell::welcome::Segments {
                     label: "Transcribe with".into(),
@@ -1808,7 +1614,7 @@ pub(crate) fn step_frame(
             surface: "S110".into(),
             back: Some("Back to Speech to Text".into()),
             title: "You’re all set".into(),
-            outline: Some(steps_outline(Some(4))),
+            outline: Some(steps_outline(Some(3))),
             line: "Powermove is free and open source.".into(),
             // Two tiles, the whole tile the button: the mark and one label.
             choices: [
@@ -1833,7 +1639,7 @@ pub(crate) fn step_frame(
         Onboard::Starting | Onboard::Complete => Frame {
             surface: "S110".into(),
             title: "Opening Powermove".into(),
-            outline: Some(steps_outline(Some(4))),
+            outline: Some(steps_outline(Some(3))),
             status: Some("Opening Powermove…".into()),
             spinner: true,
             ..Frame::default()
@@ -1841,6 +1647,8 @@ pub(crate) fn step_frame(
     }
 }
 
+/// A sign-in out in the browser that takes the code its page may show.
+pub(crate) const IN_BROWSER: &str = "Finish in your browser.";
 /// What an agent's row says in place of its Connect button, as Settings ›
 /// Providers says it: `None` while it is not connected.
 fn account_line(status: &pm_agents::account::Status) -> Option<String> {
@@ -1865,6 +1673,7 @@ fn account_line(status: &pm_agents::account::Status) -> Option<String> {
                 Download::Failed(_) => status.detail.clone(),
             }
         }
+        State::Connecting if status.code.is_some() => Some(IN_BROWSER.into()),
         State::Connecting => Some("Signing in…".into()),
         State::Checking => Some("Checking…".into()),
         State::Disconnected | State::Unavailable => None,
@@ -1883,17 +1692,16 @@ fn account_updates(
         .collect()
 }
 
-/// The first run's four steps, the one under way (`None`: the Welcome).
+/// The first run's three steps, the one under way (`None`: the Welcome).
 fn steps_outline(current: Option<usize>) -> pm_shell::welcome::Outline {
     pm_shell::welcome::Outline {
-        steps: ["Account", "Agent", "Your Interface", "Speech Model"]
+        steps: ["Account", "Agent", "Speech Model"]
             .map(str::to_owned)
             .to_vec(),
         // Each step's own line, shortened.
         notes: [
             "Your Powermove account.",
             "It builds what you ask for, in the editor.",
-            "Your agent builds Powermove around you.",
             "Captions and transcripts, on this Mac.",
         ]
         .map(str::to_owned)
@@ -2168,23 +1976,6 @@ pub fn later_store(plan: &Plan, events: impl FnMut(Event) -> Result<()>) -> Resu
     ))
 }
 
-/// The steps are up over the app's first window, which opened early for the
-/// interface request: that window leaves the keys and the front to them.
-static ONBOARDING_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-pub(crate) fn onboarding_up() -> bool {
-    ONBOARDING_UP.load(std::sync::atomic::Ordering::Acquire)
-}
-type AgentWindow = Box<dyn Fn(&gpui::App) -> Option<gpui::AnyWindowHandle>>;
-thread_local! {
-    /// Where the window that took the interface request keeps its Agent
-    /// panel's window (`note_agent_window`).
-    static AGENT_WINDOW: RefCell<Option<AgentWindow>> = const { RefCell::new(None) };
-}
-/// The editor that took the interface request: how to find its Agent panel's
-/// window, which the steps show while they are up.
-pub(crate) fn note_agent_window(find: AgentWindow) {
-    AGENT_WINDOW.with(|w| *w.borrow_mut() = Some(find));
-}
 /// One window, one flow. With nothing to show, a later launch merges and opens.
 pub fn gate(
     plan: Plan,
@@ -2195,7 +1986,6 @@ pub fn gate(
     Box::new(move |finish, cx| {
         let (tx, rx) = async_channel::unbounded();
         let driver = Driver {
-            started: Default::default(),
             library: Library {
                 plan: plan.clone(),
                 kernel,
@@ -2233,16 +2023,10 @@ struct Opened {
     bring_workspace: bool,
     /// The merge before the attach stopped.
     later_failed: bool,
-    /// The editor mash sent on onboarding (`interfaceMash`).
-    mash: Option<serde_json::Value>,
 }
 const LATER_FAILED: &str = "Recent changes from the original app couldn’t be brought in. Powermove will try again next launch.";
 #[derive(Clone)]
 struct Driver {
-    /// The app's first window opened early, for the interface request
-    /// (`start_interface`): the end of setup neither opens another nor sends
-    /// the request again.
-    started: Rc<std::cell::Cell<bool>>,
     library: Library,
     finish: pm_shell::Finish,
     pause: Arc<AtomicBool>,
@@ -2321,6 +2105,24 @@ impl Driver {
             made
         });
         accounts.connect(provider);
+    }
+    /// The code Claude's page showed, over the steps.
+    fn enter_code(&self, cx: &mut gpui::App) {
+        let Some(accounts) = self.accounts.borrow().clone() else {
+            return;
+        };
+        let gate = self.window.borrow().clone();
+        let window = match gate {
+            Some(GateWindow::Welcome(h)) => h
+                .update(cx, |_, window, _| pm_shell::appkit::ns_window(window))
+                .ok()
+                .flatten(),
+            Some(GateWindow::Stage(stage)) => stage.ns_window(cx),
+            None => None,
+        };
+        if let Some(window) = window {
+            crate::provider_keys::open_code(window, accounts, cx);
+        }
     }
     fn begin(self, rx: async_channel::Receiver<Message>, cx: &mut gpui::App) {
         let effects = self.flow.borrow_mut().start();
@@ -2474,6 +2276,7 @@ impl Driver {
         for effect in effects {
             match effect {
                 Effect::Connect(provider) => self.connect(provider),
+                Effect::EnterCode => self.enter_code(cx),
                 Effect::Subscribe(plan) => crate::cloud::subscribe(plan, cx),
                 Effect::SendCode(email) => {
                     let tx = self.tx.clone();
@@ -2564,7 +2367,6 @@ impl Driver {
                     crate::migration_report::open(self.library.plan.profile.clone(), cx)
                 }
                 Effect::Enter(choices) => self.enter(choices, cx),
-                Effect::StartInterface(record) => self.start_interface(record, cx),
                 Effect::ScanExtensions => self.extensions(false),
                 Effect::RunExtensions => self.extensions(true),
                 // One small file, written before the library opens.
@@ -2638,108 +2440,6 @@ impl Driver {
         .detach();
     }
     /// Library first, then the MCP server, then windows. Off main until the last.
-    /// The interface request, sent: the library opens and the app's first
-    /// window with it, behind the steps, whose Agent takes the request at
-    /// once (`firstRunInterfaceMash`). The steps keep the keys; they show
-    /// the agent working (`interface_feed`) until setup ends.
-    fn start_interface(&self, record: serde_json::Value, cx: &mut gpui::App) {
-        if self.started.get() {
-            // Edited and sent again: the open window takes the new request.
-            crate::first_run_mash::note_request(Some(record));
-            return;
-        }
-        let library = self.library.clone();
-        let work = cx.background_executor().spawn(async move { library.open(None) });
-        let driver = self.clone();
-        cx.spawn(async move |cx| {
-            let result = work.await;
-            cx.update(|cx| match result {
-                Ok(_) => {
-                    if driver.started.replace(true) {
-                        return;
-                    }
-                    ONBOARDING_UP.store(true, std::sync::atomic::Ordering::Release);
-                    crate::first_run_mash::note_request(Some(record));
-                    // The app's windows open unseen: off every display,
-                    // drawing, never taking the keys, until setup ends.
-                    gpui_macos::hold_windows();
-                    (driver.finish)(cx);
-                    driver.watch_feed(cx);
-                    driver.watch_agent(cx);
-                }
-                Err(error) => {
-                    crate::error_log::shared(cx)
-                        .borrow_mut()
-                        .push("Library", &format!("{error:#}"));
-                }
-            });
-        })
-        .detach();
-    }
-    /// The editor's Agent panel window, working unseen: its picture copied
-    /// into the steps a few times a second, so they show the real panel.
-    fn watch_agent(&self, cx: &mut gpui::App) {
-        let driver = self.clone();
-        cx.spawn(async move |cx| {
-            while ONBOARDING_UP.load(std::sync::atomic::Ordering::Acquire) {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(160))
-                    .await;
-                let window = cx.update(|cx| {
-                    let handle = AGENT_WINDOW.with(|w| w.borrow().as_ref().and_then(|f| f(cx)))?;
-                    handle
-                        .update(cx, |_, window, _| {
-                            crate::platform::ns_window(window)
-                                .map(|ns| (ns.windowNumber() as u32, window.scale_factor()))
-                        })
-                        .ok()
-                        .flatten()
-                });
-                let Some((number, scale)) = window else {
-                    continue;
-                };
-                let image = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let mut rgba = crate::platform::capture_window(number)?;
-                        // GPUI's sprites are BGRA.
-                        for p in rgba.pixels_mut() {
-                            p.0.swap(0, 2);
-                        }
-                        Some(std::sync::Arc::new(gpui::RenderImage::new([image::Frame::new(rgba)])))
-                    })
-                    .await;
-                if let Some(image) = image {
-                    let live = pm_shell::welcome::LiveImage(image, scale);
-                    cx.update(|cx| driver.step(|flow| flow.message(Message::Live(live)), cx));
-                }
-            }
-        })
-        .detach();
-    }
-    /// The agent's thread, read into the steps while it works.
-    fn watch_feed(&self, cx: &mut gpui::App) {
-        let driver = self.clone();
-        cx.spawn(async move |cx| {
-            let mut last = None;
-            while ONBOARDING_UP.load(std::sync::atomic::Ordering::Acquire) {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(250))
-                    .await;
-                let feed = cx
-                    .background_executor()
-                    .spawn(async { pm_builtins::interface_feed() })
-                    .await;
-                if feed.is_some() && feed != last {
-                    last = feed.clone();
-                    cx.update(|cx| {
-                        driver.step(|flow| flow.message(Message::Feed(feed)), cx)
-                    });
-                }
-            }
-        })
-        .detach();
-    }
     fn enter(&self, choices: Option<serde_json::Value>, cx: &mut gpui::App) {
         let library = self.library.clone();
         let work = cx
@@ -2768,24 +2468,10 @@ impl Driver {
         }
         // The editor that opens next starts the transfer (`firstRunWorkspace`).
         note_workspace_request(opened.bring_workspace);
-        // …and sends the editor mash to a new Agent thread (`firstRunInterfaceMash`),
-        // unless the window that opened for it early has it already.
-        let early = self.started.replace(true);
-        ONBOARDING_UP.store(false, std::sync::atomic::Ordering::Release);
-        if early {
-            // The app's first window, at work behind the steps: it comes
-            // forward as they leave.
-            gpui_macos::release_held_windows();
-        }
-        if !early {
-            crate::first_run_mash::note_request(opened.mash);
-        }
         // Before anything else can call `show`: the first run never opens a
         // window again (the stage came back on a billing change).
         self.flow.borrow_mut().entered();
-        if !early {
-            (self.finish)(cx);
-        }
+        (self.finish)(cx);
         match self.window.borrow_mut().take() {
             Some(GateWindow::Welcome(handle)) => {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
@@ -2837,10 +2523,6 @@ impl Library {
             *self.server.lock().unwrap() = Some(server);
         }
         let choices_bring_workspace = choices.as_ref().is_some_and(requests_workspace);
-        let mash = choices
-            .as_ref()
-            .map(|c| c["interfaceMash"].clone())
-            .filter(serde_json::Value::is_object);
         if let Some(choices) = choices {
             std::fs::create_dir_all(&self.plan.profile)?;
             if let Some(provider) = choices["agent"]["provider"].as_str() {
@@ -2897,7 +2579,6 @@ impl Library {
         }
         Ok(Opened {
             bring_workspace: choices_bring_workspace,
-            mash,
             media: *later.as_ref().unwrap_or(&false),
             later_failed: later.is_err(),
         })
@@ -3025,12 +2706,12 @@ static CHIME_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 /// intro's animation frames on the main UI thread.
 fn play_chime() {
     use objc2::{AnyThread, MainThreadMarker};
-    use objc2_app_kit::{NSSound, NSWorkspace};
+    use objc2_app_kit::NSSound;
     use objc2_foundation::NSData;
     use std::sync::atomic::Ordering;
     const SOUND: &[u8] = include_bytes!("../assets/onboarding-chime.wav");
     if MainThreadMarker::new().is_none()
-        || NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+        || pm_shell::motion_reduced()
     {
         return;
     }
@@ -3081,6 +2762,35 @@ mod step_frame_tests {
             assert_eq!(choice.status.is_some(), connected, "{}", choice.id);
         }
         assert_eq!(frame.choices[0].status.as_deref(), Some("ana@example.com"));
+    }
+
+    /// A sign-in out in the browser takes the code its page may show, from
+    /// the same button.
+    #[test]
+    fn a_sign_in_in_the_browser_offers_to_enter_its_code() {
+        let waiting = std::collections::BTreeMap::from([("claude".to_owned(), IN_BROWSER.to_owned())]);
+        let frame = step_frame(Onboard::Agent, &Choices::default(), &waiting, None, None);
+        let claude = frame.choices.iter().find(|c| c.id == "claude").unwrap();
+        assert_eq!(claude.pill.as_deref(), Some("Enter Code…"));
+        assert_eq!(claude.detail.as_deref(), Some(IN_BROWSER));
+        assert_eq!(claude.status, None);
+
+        let mut flow = Flow::new(Plan {
+            config: None,
+            original: None,
+            profile: PathBuf::from("/tmp/pm-unused"),
+            launch: Launch::Fresh,
+            onboard: true,
+            speech_places: None,
+        });
+        flow.start();
+        for action in ["begin", "continue", "not_now"] {
+            flow.action(action);
+        }
+        let press = |flow: &mut Flow| flow.action("pill:claude");
+        assert!(matches!(press(&mut flow)[..], [Effect::Connect(pm_agents::Provider::Claude)]));
+        flow.message(Message::Account(pm_agents::Provider::Claude, Some(IN_BROWSER.into())));
+        assert!(matches!(press(&mut flow)[..], [Effect::EnterCode]));
     }
 
     /// Pressing Connect on one provider must not publish the other untouched
@@ -3381,7 +3091,7 @@ mod step_frame_tests {
     fn step_titles_are_sentence_case() {
         let choices = Choices::default();
         let none = Default::default();
-        for step in [Onboard::Welcome, Onboard::Account, Onboard::Agent, Onboard::InterfaceIntro, Onboard::Purpose, Onboard::Expertise, Onboard::SwitchFrom, Onboard::Mashup, Onboard::Transcription, Onboard::Workspace] {
+        for step in [Onboard::Welcome, Onboard::Account, Onboard::Agent, Onboard::Transcription, Onboard::Workspace] {
             let title = step_frame(step, &choices, &none, None, None).title;
             assert!(!title.ends_with('.'), "{title}");
             let words: Vec<_> = title.split(' ').skip(1).collect();

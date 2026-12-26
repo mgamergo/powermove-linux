@@ -35,8 +35,8 @@ use crate::queries::QueryContext;
 use crate::selection::Selection;
 use crate::tx::{Ack, Notice, RealmMessage, Request, Writer};
 
-// ── a small oneshot future (no runtime dependency) ─────────────────────────
 
+// A small oneshot future (no runtime dependency).
 struct Slot<T> {
     value: Option<T>,
     waker: Option<Waker>,
@@ -164,6 +164,7 @@ impl<T> Pending<T> {
 
     /// Blocks until the answer arrives (`None`: the kernel stopped). Worker
     /// threads and tests only.
+    #[track_caller]
     pub fn wait(self) -> Option<T> {
         assert_not_main_thread();
         let mut slot = self.inner.slot.lock().expect("oneshot");
@@ -201,7 +202,9 @@ unsafe extern "C" {
 }
 
 /// Kernel waits are asynchronous in every host (§3.2): a blocking wait on
-/// the main thread is a bug, caught here.
+/// the main thread is a bug, caught here. `track_caller` all the way up, so
+/// a report names the code that blocked and not this assertion.
+#[track_caller]
 fn assert_not_main_thread() {
     #[cfg(target_os = "macos")]
     {
@@ -214,7 +217,6 @@ fn assert_not_main_thread() {
     }
 }
 
-// ── publication ─────────────────────────────────────────────────────────────
 
 /// Undo menu state.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -979,6 +981,7 @@ impl KernelHandle {
     }
 
     /// Worker threads and tests only (panics on the main thread).
+    #[track_caller]
     pub fn call_blocking(&self, project: &str, request: Request) -> Result<Ack, KernelFailure> {
         self.call(project, request)
             .wait()
@@ -1854,6 +1857,12 @@ fn step(kernel: &mut Kernel, shared: &Arc<Shared>, turns: &mut Turns, msg: Msg) 
             reply,
         } => {
             let actor_started = std::time::Instant::now();
+            if request.call.only_reads() {
+                // A publication would tell every listener of a change there
+                // isn't, and one that asks on each would never stop.
+                reply(kernel.handle(&project, request).map(|h| h.reply.expect("a read answers at once")));
+                return;
+            }
             let before_state = shared.state.lock().expect("state").clone();
             let before_selection = kernel
                 .project(&project)
@@ -2054,7 +2063,6 @@ mod fault_tests;
 #[path = "actor_undo_race_tests.rs"]
 mod undo_race_tests;
 
-// ── the UI's synchronous query mirror ───────────────────────────────────────
 
 /// A [`QueryContext`] owned by the UI thread, following published changes.
 pub struct QueryMirror {
@@ -2093,6 +2101,7 @@ impl QueryMirror {
             self.queries.apply(
                 &change.ops,
                 change.base_revision,
+                change.revision,
                 &published.snapshot.document,
             );
         } else {

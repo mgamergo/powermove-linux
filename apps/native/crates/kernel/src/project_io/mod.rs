@@ -3,8 +3,7 @@
 //! # Open ([`open_project`])
 //!
 //! Blocking and I/O heavy: call it **off the UI thread** (GPUI callers pass
-//! it to their background executor; [`spawn_open`] is a plain-thread
-//! fallback). It reads JSON, PMV3 and PMV4 through
+//! it to their background executor). It reads JSON, PMV3 and PMV4 through
 //! [`pm_model::container::read_container`], then, like `ProjectFiles.open`
 //! in the old app:
 //!
@@ -30,17 +29,14 @@
 //! Always writes PMV4, the format and layout of the old `ProjectSave`; see
 //! the [`save`] module for the algorithm and guarantees.
 
-pub mod autosave;
 pub(crate) mod base64;
 mod durable;
 mod envelope;
 #[cfg(test)]
 mod main_delta_tests;
-pub mod media_jobs;
 pub mod save;
 mod transaction;
 
-use indexmap::IndexMap;
 use std::collections::HashSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -56,9 +52,11 @@ use sha2::{Digest, Sha256};
 pub use crate::error::kept_beside;
 pub(crate) use durable::stat_of as durable_stat_of;
 pub use durable::{
-    BackupPolicy, FileStat, FileVersion, Publish, check_version, confirm_backup_moves, hash_file,
-    is_recovery_stage, list_backups, local_time, temporary_sibling, tidy_backups,
+    BackupPolicy, FileStat, FileVersion, Publish, check_version, hash_file, is_recovery_stage,
+    list_backups, local_time, temporary_sibling, tidy_backups,
 };
+#[cfg(target_os = "linux")]
+pub use durable::confirm_backup_moves;
 pub(crate) use durable::{Host, folder_sync_now, lstat_file, remove_abandoned_temps};
 pub use durable::{
     PublishHook, PublishHooks, ReadHook, SharedWriteCoordinator, StepHook, Stray, Strays,
@@ -80,8 +78,8 @@ pub const ENVELOPE_VERSION: &str = "1.0.0";
 pub enum MediaSource {
     /// A range of a project file we opened or saved. Copied into the new
     /// file and checksum verified; never held in memory. `file` is the
-    /// version the range belongs to and is re-checked before reading, so a
-    /// replaced source is an error, never silent corruption.
+    /// version the range belongs to. PMV4 ranges have their own digest,
+    /// while older ranges require proof of the whole container.
     Embedded {
         file: Arc<FileVersion>,
         offset: u64,
@@ -123,44 +121,10 @@ impl MediaEntry {
     }
 
     /// Stream this read capability to a new private cache file. Never writes a
-    /// source project or creates a source-side lock. Checks version and digest.
-    /// The version check is the save path's: the container was hashed at open,
-    /// and identity, size, mtime and ctime rehash it only when it changed, so a
-    /// project with many items is never hashed once per item (a 285 MB PMV3
-    /// file sat on Opening for minutes). An item's own digest proves its bytes.
+    /// source project or creates a source-side lock. Use the same verified
+    /// reads as Save As, including when retaining an original for Undo.
     pub fn copy_to(&self, destination: &Path) -> Result<(), ProjectIoError> {
-        use std::io::{Read, Seek, SeekFrom, Write};
-        enum Input<'a> {
-            Bytes(&'a [u8]),
-            File(std::io::Take<File>, Option<&'a str>),
-        }
-        let input = match &self.source {
-            MediaSource::Memory(bytes) => Input::Bytes(bytes),
-            MediaSource::File {
-                path,
-                length,
-                sha256,
-            } => {
-                let file = File::open(path).map_err(|e| io_err(path, e))?;
-                if file.metadata().map_err(|e| io_err(path, e))?.len() != *length {
-                    return Err(ProjectIoError::Invalid("Media source changed".into()));
-                }
-                Input::File(file.take(*length), sha256.as_deref())
-            }
-            MediaSource::Embedded {
-                file,
-                offset,
-                length,
-                sha256,
-            } => {
-                file.check(false)?;
-                let mut input = File::open(&file.path).map_err(|e| io_err(&file.path, e))?;
-                input
-                    .seek(SeekFrom::Start(*offset))
-                    .map_err(|e| io_err(&file.path, e))?;
-                Input::File(input.take(*length), sha256.as_deref())
-            }
-        };
+        use std::io::Write;
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -171,42 +135,14 @@ impl MediaEntry {
         let mut output = options
             .open(destination)
             .map_err(|e| io_err(destination, e))?;
-        let result = (|| {
-            let dest_err = |e| io_err(destination, e);
-            let valid = match input {
-                Input::Bytes(bytes) => {
-                    output.write_all(bytes).map_err(dest_err)?;
-                    true
-                }
-                // PMV3 and some imports have no digest. Keep the range limit
-                // and exact length check while allowing direct file copies.
-                Input::File(mut reader, None) => {
-                    std::io::copy(&mut reader, &mut output).map_err(dest_err)? == self.length()
-                }
-                Input::File(mut reader, Some(expected)) => {
-                    let mut digest = Sha256::new();
-                    let mut buffer = vec![0; reader.limit().min(1 << 20) as usize];
-                    while reader.limit() != 0 {
-                        let n = reader.read(&mut buffer).map_err(dest_err)?;
-                        if n == 0 {
-                            break;
-                        }
-                        output.write_all(&buffer[..n]).map_err(dest_err)?;
-                        digest.update(&buffer[..n]);
-                    }
-                    reader.limit() == 0 && expected == durable::hex(&digest.finalize())
-                }
-            };
-            if !valid {
-                return Err(ProjectIoError::Invalid(
-                    "Media source length or checksum changed".into(),
-                ));
-            }
-            if let MediaSource::Embedded { file, .. } = &self.source {
-                file.check(false)?;
-            }
-            output.sync_all().map_err(|e| io_err(destination, e))
-        })();
+        let mut buffer = vec![0; 1 << 20];
+        let result = save::write_media(
+            self,
+            |bytes| output.write_all(bytes),
+            &mut buffer,
+            destination,
+        )
+        .and_then(|_| output.sync_all().map_err(|e| io_err(destination, e)));
         drop(output);
         if result.is_err() {
             let _ = std::fs::remove_file(destination);
@@ -220,19 +156,16 @@ impl MediaEntry {
     }
 }
 
-/// Provenance is independent of whether the bytes are in a file or memory.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Provenance {
-    Owned,
-    Linked,
-    ProxyOnly,
-}
-
-/// Media by asset id, in file order. The entry and its provenance change
-/// together, including when an edit replaces the bytes of an existing id.
+/// Embedded media by asset id, in file order.
 #[derive(Clone, Debug, Default)]
 pub struct MediaTable {
-    entries: Arc<IndexMap<JsString, (MediaEntry, Provenance)>>,
+    entries: Arc<Vec<MediaEntry>>,
+    /// Explicit provenance, independent of File vs Memory. Generated/imported
+    /// owned files must never be mistaken for source links.
+    linked: Arc<HashSet<JsString>>,
+    /// Bytes known to be a playback proxy whatever the asset record says
+    /// (the first launch found the original gone). Never an export's original.
+    proxy_only: Arc<HashSet<JsString>>,
 }
 
 impl MediaTable {
@@ -242,7 +175,7 @@ impl MediaTable {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &MediaEntry> {
-        self.entries.values().map(|(entry, _)| entry)
+        self.entries.iter()
     }
 
     pub fn len(&self) -> usize {
@@ -254,16 +187,18 @@ impl MediaTable {
     }
 
     pub fn get(&self, id: &str) -> Option<&MediaEntry> {
-        self.entries.get(id.as_bytes()).map(|(entry, _)| entry)
+        self.entries.iter().find(|e| e.id == *id)
     }
 
     /// Adds or replaces an entry by id; an existing id keeps its position.
     pub fn insert(&mut self, entry: MediaEntry) {
-        self.store(entry, Provenance::Owned);
-    }
-
-    fn store(&mut self, entry: MediaEntry, provenance: Provenance) {
-        Arc::make_mut(&mut self.entries).insert(entry.id.clone(), (entry, provenance));
+        Arc::make_mut(&mut self.linked).remove(&entry.id);
+        Arc::make_mut(&mut self.proxy_only).remove(&entry.id);
+        let entries = Arc::make_mut(&mut self.entries);
+        match entries.iter_mut().find(|e| e.id == entry.id) {
+            Some(slot) => *slot = entry,
+            None => entries.push(entry),
+        }
     }
 
     /// Register a source link after admission has verified its complete digest.
@@ -277,47 +212,35 @@ impl MediaTable {
                 "A source link needs a verified SHA-256.".into(),
             ));
         }
-        self.store(entry, Provenance::Linked);
+        let id = entry.id.clone();
+        self.insert(entry);
+        Arc::make_mut(&mut self.linked).insert(id);
         Ok(())
     }
 
     pub fn is_linked(&self, id: &JsString) -> bool {
-        matches!(self.entries.get(id), Some((_, Provenance::Linked)))
+        self.linked.contains(id)
     }
 
     /// Adds bytes that are a playback proxy of an original that is gone.
     pub fn insert_proxy_only(&mut self, entry: MediaEntry) {
-        self.store(entry, Provenance::ProxyOnly);
+        let id = entry.id.clone();
+        self.insert(entry);
+        Arc::make_mut(&mut self.proxy_only).insert(id);
     }
 
     /// Whether `id`'s bytes are a proxy whose original is gone.
     pub fn is_proxy_only(&self, id: &str) -> bool {
-        matches!(
-            self.entries.get(id.as_bytes()),
-            Some((_, Provenance::ProxyOnly))
-        )
+        self.proxy_only.iter().any(|p| *p == *id)
     }
 
     pub fn remove(&mut self, id: &str) -> Option<MediaEntry> {
-        // A miss must not copy a published snapshot or change its identity.
-        let index = self.entries.get_index_of(id.as_bytes())?;
-        let (_, (entry, _)) = Arc::make_mut(&mut self.entries).shift_remove_index(index)?;
+        let pos = self.entries.iter().position(|e| e.id == *id)?;
+        let entry = Arc::make_mut(&mut self.entries).remove(pos);
+        Arc::make_mut(&mut self.linked).remove(&entry.id);
+        Arc::make_mut(&mut self.proxy_only).remove(&entry.id);
         Some(entry)
     }
-}
-
-/// The inert extension records of an opened file's envelope
-/// (`extensions/manifest` and `extensions/files`, absent members skipped).
-/// Extension entries are immutable for the life of an open document, so one
-/// extraction at open cannot go stale.
-pub fn extension_bundle(file: &ProjectFile) -> pm_model::json::Map {
-    let mut bundle = pm_model::json::Map::new();
-    for key in ["extensions/manifest", "extensions/files"] {
-        if let Some(value) = file.envelope.extra.get(key) {
-            bundle.insert(key, value.clone());
-        }
-    }
-    bundle
 }
 
 /// The saved document minus the project.
@@ -393,6 +316,31 @@ pub struct OpenedProject {
     pub open_comp: Option<String>,
     /// The saved undo history, when replayable.
     pub history: Option<History>,
+    /// Background-hydrated saved history when opened with [`open_project_deferred`].
+    pub(crate) pending_history: Option<crate::history::PendingHistory>,
+}
+
+impl OpenedProject {
+    /// Joins any background history hydration so `self.history` and
+    /// `self.file.envelope.history` are materialized in place.
+    pub fn ensure_history(&mut self) {
+        if let Some(pending) = self.pending_history.take() {
+            let (retained, history) = pending.into_parts();
+            self.file.envelope.history = Some(retained);
+            self.history = history;
+        }
+    }
+
+    /// Assemble an already hydrated project, such as a recovered session.
+    pub fn with_history(file: ProjectFile, document: pm_model::Document, history: History) -> Self {
+        Self {
+            file,
+            document,
+            open_comp: None,
+            history: Some(history),
+            pending_history: None,
+        }
+    }
 }
 
 /// How to open.
@@ -509,6 +457,24 @@ fn verify_media(file: &File, path: &Path, media: &[&MediaRecord]) -> Result<(), 
 
 /// Opens a project file. **Blocking**: run it off the UI thread.
 pub fn open_project(path: &Path, options: OpenOptions) -> Result<OpenedProject, ProjectIoError> {
+    open_project_inner(path, options, false)
+}
+
+/// Opens a project file for interactive viewing/playback, hydrating large
+/// saved undo histories asynchronously on a background thread while returning
+/// the ready document immediately.
+pub fn open_project_deferred(
+    path: &Path,
+    options: OpenOptions,
+) -> Result<OpenedProject, ProjectIoError> {
+    open_project_inner(path, options, true)
+}
+
+fn open_project_inner(
+    path: &Path,
+    options: OpenOptions,
+    defer_history: bool,
+) -> Result<OpenedProject, ProjectIoError> {
     // Before the first read of the file: the version's stat proves its bytes
     // later only if this sample is past the tick of its stamps.
     let taken = durable::wall_ns();
@@ -540,7 +506,7 @@ pub fn open_project(path: &Path, options: OpenOptions) -> Result<OpenedProject, 
     // (a 285 MB project: both are hundreds of milliseconds); media
     // checksums need the index, so they are verified after it.
     let stop = std::sync::atomic::AtomicBool::new(false);
-    let (container, hash) = std::thread::scope(|scope| {
+    let (container_and_history, hash, media_check) = std::thread::scope(|scope| {
         let whole = scope.spawn(|| hash_project_file(&file, path, before.size, &stop));
         let container = read_container_with_history(
             &file,
@@ -548,26 +514,37 @@ pub fn open_project(path: &Path, options: OpenOptions) -> Result<OpenedProject, 
                 verify_media: false,
             },
         );
-        // A container that failed is the open's error: the hash stops at
-        // its next chunk instead of reading the rest of the file.
         if container.is_err() {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let hash = whole
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            return (container, hash, Ok(()));
+        }
+        let Ok((container, raw_history)) = container else {
+            unreachable!()
+        };
+        let media_check = if options.verify_media {
+            let records: Vec<&MediaRecord> = container
+                .media
+                .iter()
+                .chain(&container.archived_media)
+                .collect();
+            verify_media(&file, path, &records)
+        } else {
+            Ok(())
+        };
+        if media_check.is_err() {
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         let hash = whole
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        (container, hash)
+        (Ok((container, raw_history)), hash, media_check)
     });
-    let (container, raw_history) = container?;
+    let (container, raw_history) = container_and_history?;
     let hash = hash?;
-    if options.verify_media {
-        let records: Vec<&MediaRecord> = container
-            .media
-            .iter()
-            .chain(&container.archived_media)
-            .collect();
-        verify_media(&file, path, &records)?;
-    }
+    media_check?;
     let after = durable::stat_of(&file.metadata().map_err(|e| io_err(path, e))?);
     if before.size != after.size
         || before.mtime_ns != after.mtime_ns
@@ -584,7 +561,13 @@ pub fn open_project(path: &Path, options: OpenOptions) -> Result<OpenedProject, 
         held: file.try_clone().ok().map(durable::HeldFile::new),
         stat_taken: taken,
     });
-    from_container_with_history(container, Some(path.to_owned()), Some(version), raw_history)
+    from_container_with_history(
+        container,
+        Some(path.to_owned()),
+        Some(version),
+        raw_history,
+        defer_history,
+    )
 }
 
 /// Legacy files predate native colour management. Keep their preview intent
@@ -659,7 +642,7 @@ pub(crate) fn from_container(
     path: Option<PathBuf>,
     version: Option<Arc<FileVersion>>,
 ) -> Result<OpenedProject, ProjectIoError> {
-    from_container_with_history(container, path, version, None)
+    from_container_with_history(container, path, version, None, false)
 }
 
 /// Splits, validates and canonicalizes a decoded container.
@@ -668,6 +651,7 @@ fn from_container_with_history(
     path: Option<PathBuf>,
     version: Option<Arc<FileVersion>>,
     mut raw_history: Option<pm_model::json::RawHistory>,
+    defer_history: bool,
 ) -> Result<OpenedProject, ProjectIoError> {
     let format = container.format;
     // `document.proj || document`.
@@ -778,22 +762,50 @@ fn from_container_with_history(
     let parsed_history = fields.remove("history");
     let workspace = fields.remove("ws");
     normalize_compositions(&mut project);
-    let canonical = canonical_with_vectors(project);
-    let open_comp = open_comp_id(&canonical).map(str::to_owned);
-    let (retained_history, history) = if let Some(raw) = raw_history {
-        let (retained, history) = History::from_saved_json(raw.json(), open_comp.as_deref());
-        (Some(retained), history)
+    let open_comp = open_comp_id(&project).map(str::to_owned);
+    const DEFER_HISTORY_MIN_BYTES: usize = 256 * 1024;
+    let deferred = if defer_history
+        && raw_history
+            .as_ref()
+            .is_some_and(|raw| raw.json().as_str().len() >= DEFER_HISTORY_MIN_BYTES)
+    {
+        let raw = raw_history.take().unwrap();
+        Some(crate::history::PendingHistory::spawn(raw, open_comp.clone()))
+    } else {
+        None
+    };
+    let ((document, open_comp_final), (retained_history, history)) = if deferred.is_some() {
+        let canonical = canonical_with_vectors(project);
+        let oc = open_comp_id(&canonical).map(str::to_owned);
+        let doc = pm_model::Document::new(Some(canonical), 1);
+        ((doc, oc), (None, None))
     } else {
         pm_model::parallel::join(
             || {
-                parsed_history
-                    .as_ref()
-                    .map(crate::history::CompactJson::history)
+                let canonical = canonical_with_vectors(project);
+                let oc = open_comp_id(&canonical).map(str::to_owned);
+                let doc = pm_model::Document::new(Some(canonical), 1);
+                (doc, oc)
             },
             || {
-                parsed_history
-                    .as_ref()
-                    .and_then(|h| History::from_saved(h, open_comp.as_deref()))
+                if let Some(raw) = raw_history {
+                    let (retained, history) =
+                        History::from_saved_json(raw.json(), open_comp.as_deref());
+                    (Some(retained), history)
+                } else {
+                    pm_model::parallel::join(
+                        || {
+                            parsed_history
+                                .as_ref()
+                                .map(crate::history::CompactJson::history)
+                        },
+                        || {
+                            parsed_history
+                                .as_ref()
+                                .and_then(|h| History::from_saved(h, open_comp.as_deref()))
+                        },
+                    )
+                }
             },
         )
     };
@@ -814,9 +826,10 @@ fn from_container_with_history(
             },
             media,
         },
-        document: pm_model::Document::new(Some(canonical), 1),
-        open_comp,
+        document,
+        open_comp: open_comp_final,
         history,
+        pending_history: deferred,
     };
     crate::memory::pressure_relief();
     Ok(opened)
@@ -824,13 +837,12 @@ fn from_container_with_history(
 
 /// Share the vector upgrade between file and library opens.
 pub(crate) fn canonical_with_vectors(project: Value) -> Value {
-    let mut canonical = crate::model::to_canonical(project);
-    if pm_eval::vector::migrate_project(
+    let mut canonical = crate::model::to_canonical_without_key_ids(project);
+    let _ = pm_eval::vector::migrate_project(
         &mut canonical,
         Some(Arc::new(pm_wasm::expr::PmExpressions)),
-    ) {
-        crate::model::name_keys_without_ids(&mut canonical);
-    }
+    );
+    crate::model::name_keys_without_ids(&mut canonical);
     canonical
 }
 
@@ -1016,16 +1028,4 @@ pub(crate) fn validate_stored_project(project: &Value) -> Result<(), ProjectIoEr
     } else {
         Err(ProjectIoError::NotAProject)
     }
-}
-
-/// Runs [`open_project`] on a new thread. GPUI callers usually use their
-/// own background executor instead.
-pub fn spawn_open(
-    path: PathBuf,
-    options: OpenOptions,
-) -> std::thread::JoinHandle<Result<OpenedProject, ProjectIoError>> {
-    std::thread::Builder::new()
-        .name("pm-open-project".into())
-        .spawn(move || open_project(&path, options))
-        .expect("spawn the open thread")
 }

@@ -589,7 +589,7 @@ impl Exec<'_> {
             .draws
             .iter()
             .filter_map(|d| match &d.content {
-                Content::Composite(n) => Some(node_padding(n, self.final_frame, self.exact_region)),
+                Content::Composite(n) => Some(node_padding(n, self.final_frame, false)),
                 _ => None,
             })
             .fold(Padding::NONE, Padding::max);
@@ -671,7 +671,7 @@ impl Exec<'_> {
                 // scenes can share a coverage pass. Nested targets stay
                 // live until the pending draws that read them are recorded.
                 let (resolved, groups) =
-                    self.resolve_draws_owned(encoder, plan, run, source_region);
+                    self.resolve_draws_owned(encoder, plan, run, source_region, true);
                 pending.draws.extend(resolved);
                 for target in groups {
                     pending.hold(target);
@@ -689,6 +689,10 @@ impl Exec<'_> {
             if self.effects.slices.as_ref().is_some_and(|s| s.stopped()) {
                 break;
             }
+            // A node records passes of its own (its composite, a blended
+            // solid's whole draw) between the slice points of what it
+            // resolves: a long stack of them is submitted in pieces too.
+            crate::slices::relieve(self.effects, self.device, self.queue, encoder);
             // Everything beneath the node goes into the accumulator first,
             // unless nothing in the node reads it: its passes are then
             // recorded first, its image joins `pending` after the draws
@@ -768,8 +772,9 @@ impl Exec<'_> {
                         view: Some(res.view.clone()),
                         depth,
                         alpha: n.alpha,
+                        opaque: false,
                         solid: None,
-                        flip_v: true,
+                        from_fbo: true,
                         encoded: false,
                         scene: None,
                         uv: [0.0, 0.0, 1.0, 1.0],
@@ -1167,11 +1172,15 @@ impl Exec<'_> {
                     label: Some("pm frame after oversized vector draws"),
                 }),
         );
+        self.effects.recorded.reset();
         self.effects.uniforms.flush(self.queue);
         if let Some(slices) = &mut self.effects.slices {
             slices.admit();
         }
-        let submission = self.queue.submit([completed.finish()]);
+        let completed = completed.finish();
+        let started = std::time::Instant::now();
+        let submission = self.queue.submit([completed]);
+        self.effects.recorded.piece_submitted(started);
         let repeated = crate::renderer::media_prepare::repeated_vectors(plan);
         self.binds
             .drop_textures(&self.vector.trim_submitted_prefix(&repeated));
@@ -1407,7 +1416,7 @@ impl Exec<'_> {
             None
         } else {
             let (resolved, groups) =
-                self.resolve_draws_owned(encoder, plan, &n.content, pass_region);
+                self.resolve_draws_owned(encoder, plan, &n.content, pass_region, true);
             // A 3D layer keeps its linear view depth over the whole output.
             let depth = match resolved.as_slice() {
                 [only] if pass_region.is_none() => only.depth.clone(),
@@ -2055,14 +2064,14 @@ mod tests {
                     for precision in [Precision::Float16, Precision::Float32] {
                         let what = format!("{what} {kind:?} ×{scale} {precision:?}");
                         r.set_effect_scissor(false);
-                        let scope = pm_perf::Scope::begin();
+                        let before = pm_perf::snapshot();
                         let whole = render(&mut r, &doc, kind, scale, precision);
-                        let off = scope.finish().get(pm_perf::Counter::EffectScissorHits);
+                        let off = pm_perf::snapshot().since(&before).get(pm_perf::Counter::EffectScissorHits);
                         assert_eq!(off, 0, "{what}: scissored with the scissor off");
                         r.set_effect_scissor(true);
-                        let scope = pm_perf::Scope::begin();
+                        let before = pm_perf::snapshot();
                         let kept = render(&mut r, &doc, kind, scale, precision);
-                        let hits = scope.finish().get(pm_perf::Counter::EffectScissorHits);
+                        let hits = pm_perf::snapshot().since(&before).get(pm_perf::Counter::EffectScissorHits);
                         assert_eq!(whole.len(), kept.len(), "{what}");
                         if let Some(i) = whole.iter().zip(&kept).position(|(a, b)| a != b) {
                             panic!(

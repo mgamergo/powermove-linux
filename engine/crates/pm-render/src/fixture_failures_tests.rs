@@ -8,7 +8,7 @@
 //! on the belief that the kernel filled it in on open; nothing does, so every
 //! fixture reported that failure — `chart-plate.pmv` included, whose only layer
 //! is the plate. These tests pin the data and the frame that read it.
-use crate::plan::{BuildOptions, build_with};
+use crate::plan::{BuildOptions, build_reusing};
 use pm_model::container::{ReadOptions, read_container_bytes};
 use pm_model::{Document, NodeKind};
 use std::path::{Path, PathBuf};
@@ -228,7 +228,7 @@ fn plan_fixture(f: &Fixture) -> usize {
     let mut evaluator = pm_eval::Evaluator::new();
     let mut draws = 0;
     for time in sample_times(f) {
-        let (plan, build) = build_with(
+        let (plan, build) = build_reusing(
             &mut evaluator,
             &comp,
             &comp,
@@ -241,6 +241,7 @@ fn plan_fixture(f: &Fixture) -> usize {
             crate::scene3d::Options3d::default(),
             None,
             BuildOptions::default(),
+            None,
             None,
         );
         assert!(

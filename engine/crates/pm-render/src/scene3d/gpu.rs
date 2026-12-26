@@ -28,9 +28,6 @@ type StillMapLoader<'a> = dyn FnMut(
     ) -> Result<(wgpu::Texture, bool), MapError>
     + 'a;
 
-#[path = "chrome_gpu.rs"]
-mod chrome;
-
 /// The MSAA sample count of the output canvas (`antialias: true`; ANGLE on
 /// Metal allocates 4 samples, recorded by `tools/three-ref`).
 pub const SAMPLES: u32 = 4;
@@ -357,7 +354,6 @@ pub struct Scene3dRenderer {
     prepass: Option<PrepassKey>,
     prepass_recordings: u64,
     depth_surface: Option<DepthSurface>,
-    chrome: Option<chrome::Targets>,
     textures: Textures,
     // The standalone render entry point also supports native-depth maps.
     // The full compositor supplies its shared media cache separately.
@@ -394,7 +390,6 @@ impl Default for Scene3dRenderer {
             prepass: None,
             prepass_recordings: 0,
             depth_surface: None,
-            chrome: None,
             textures: Textures::default(),
             standalone_media: None,
             empty: None,
@@ -626,16 +621,6 @@ impl Scene3dRenderer {
         self.math = math;
         self.by_parameters.clear();
         self.prepass = None;
-    }
-
-    /// The math mode the programs compile with on `device` (fast when the
-    /// device has no passthrough shaders).
-    pub fn math_mode(&self, device: &wgpu::Device) -> MathMode {
-        if self.math != MathMode::Fast && pm_gpu::msl::supported(device) {
-            self.math
-        } else {
-            MathMode::Fast
-        }
     }
 
     /// Sets the MSAA sample count (4 as today's canvas; 1 only to classify
@@ -1967,6 +1952,82 @@ impl Scene3dRenderer {
         }
     }
 
+    /// Whether the first sample of an [`super::exposure::expose`]d stack is
+    /// one picture of the scene.
+    pub(crate) fn joins_studio_layers(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        exposed: &crate::plan::Draw,
+    ) -> bool {
+        let Some((layers, kinds)) = super::exposure::samples(exposed) else {
+            return false;
+        };
+        let super::Render3d::Studio { request, settings, final_output, shutter_samples } = kinds[0] else {
+            return false;
+        };
+        self.provider.as_mut().is_some_and(|provider| {
+            provider.joins(device, queue, &layers, request, *settings, *final_output, *shutter_samples)
+        })
+    }
+
+    /// An exposed stack traced into one film, or `None` to draw its samples.
+    pub(crate) fn render_exposed_studio(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        pool: &mut TargetPool,
+        exposed: &crate::plan::Draw,
+    ) -> Result<Option<Rendered3d>, Error3d> {
+        let Some((layers, kinds)) = super::exposure::samples(exposed) else {
+            return Ok(None);
+        };
+        let requests: Option<Vec<_>> = kinds
+            .iter()
+            .map(|kind| match kind {
+                super::Render3d::Studio { request, final_output: true, .. } => Some(request.clone()),
+                _ => None,
+            })
+            .collect();
+        let (Some(requests), super::Render3d::Studio { settings, .. }) = (requests, kinds[0]) else {
+            return Ok(None);
+        };
+        self.provider
+            .as_mut()
+            .ok_or("Studio scene provider is not attached")?
+            .render_exposure(device, queue, encoder, pool, &layers, &requests, *settings)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_studio_layers(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        pool: &mut TargetPool,
+        layers: &[&str],
+        request: &super::provider::SceneRequest,
+        settings: super::provider::Settings,
+        final_output: bool,
+        shutters: u32,
+    ) -> Result<Option<Rendered3d>, Error3d> {
+        self.provider
+            .as_mut()
+            .ok_or("Studio scene provider is not attached")?
+            .render_layers(
+                device,
+                queue,
+                encoder,
+                pool,
+                layers,
+                request,
+                settings,
+                final_output,
+                shutters,
+            )
+    }
+
     /// Keeps only the shadow maps `scene`'s casting lights use (at most 4).
     fn keep_shadows(&mut self, scene: &Scene3d) {
         self.shadows.retain(|&i, _| {
@@ -2244,7 +2305,7 @@ impl Scene3dRenderer {
             }
             for mesh in &object.meshes {
                 let gpu = self.mesh(device, &mesh.geometry, false);
-                let mv: Mat4 = crate::three::math::multiply(&view, &mesh.world);
+                let mv: Mat4 = pm_geom3d::gltf::math::multiply(&view, &mesh.world);
                 let data: Vec<u8> = mv
                     .iter()
                     .chain(projection.iter())

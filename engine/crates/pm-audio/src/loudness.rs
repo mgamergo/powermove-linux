@@ -491,7 +491,6 @@ fn k_weighting(rate: f64) -> [Biquad; 2] {
 
 /// Accumulates planar samples into 100 ms K-weighted sub-blocks.
 pub struct Meter {
-    rate: f64,
     filters: Vec<[Biquad; 2]>,
     per_block: usize,
     filled: usize,
@@ -502,7 +501,6 @@ impl Meter {
     pub fn new(rate: u32, channels: usize) -> Meter {
         let rate = f64::from(rate.max(1));
         Meter {
-            rate,
             filters: (0..channels.max(1)).map(|_| k_weighting(rate)).collect(),
             per_block: (rate / 10.).round().max(1.) as usize,
             filled: 0,
@@ -531,9 +529,6 @@ impl Meter {
                 self.sum = 0.;
             }
         }
-    }
-    pub fn rate(&self) -> f64 {
-        self.rate
     }
     pub fn finish(mut self) -> Blocks {
         if self.filled * 2 >= self.per_block {

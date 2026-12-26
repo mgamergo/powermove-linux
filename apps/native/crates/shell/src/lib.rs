@@ -24,6 +24,8 @@ pub fn set_tabs_mode(tabs: bool) {
     TABS_MODE.store(tabs, std::sync::atomic::Ordering::Relaxed);
 }
 pub mod agent_menu;
+#[cfg(target_os = "macos")]
+pub mod appkit;
 pub mod area;
 pub mod brand;
 pub mod control;
@@ -33,8 +35,7 @@ pub mod drag;
 pub mod control_plane;
 pub use control_plane::{
     EditorChromeState, EditorControlPlane, FloatingPanelRect, PanelHeaderOverride,
-    StatusBarOverride, ToolbarOverride, UiSnapshot, WorkspaceSummary, capture_ui_snapshot,
-    restore_ui_snapshot,
+    StatusBarOverride, ToolbarOverride, UiSnapshot, WorkspaceSummary,
 };
 pub mod interface_mod;
 pub use interface_mod::{ChromeOverrides, INTERFACE_MOD_VERSION, PersistedInterfaceMod};
@@ -125,16 +126,17 @@ pub mod native_control;
 pub mod native_control;
 pub mod pill;
 #[cfg(target_os = "macos")]
-pub mod native_symbol;
-#[cfg(target_os = "macos")]
 pub mod glass_bar;
 #[cfg(target_os = "linux")]
 #[path = "linux/glass_bar.rs"]
 pub mod glass_bar;
-#[cfg(target_os = "macos")]
-pub mod region_pick;
 pub mod scopes;
 pub mod session;
+#[cfg(target_os = "macos")]
+mod panel_stage;
+#[cfg(target_os = "linux")]
+#[path = "linux/panel_stage.rs"]
+mod panel_stage;
 #[cfg(target_os = "macos")]
 pub mod window_capture;
 #[cfg(target_os = "linux")]
@@ -160,41 +162,78 @@ pub mod view;
 pub mod welcome;
 pub mod welcome_view;
 pub mod workspace;
+#[cfg(target_os = "linux")]
+static REDUCE_INTERFACE_MOTION: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(target_os = "linux")]
+pub fn reduce_interface_motion() -> bool {
+    REDUCE_INTERFACE_MOTION.load(std::sync::atomic::Ordering::Relaxed)
+}
+#[cfg(target_os = "linux")]
+pub fn set_reduce_interface_motion(on: bool) {
+    REDUCE_INTERFACE_MOTION.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+#[cfg(target_os = "linux")]
+pub fn motion_reduced() -> bool {
+    reduce_interface_motion() || native::settings().reduce_motion
+}
+#[cfg(target_os = "linux")]
+pub fn settings_family_chrome(_w: &gpui::Window, _t: &pm_design::Tokens, _sidebar: f32) {}
+#[cfg(target_os = "linux")]
+pub fn popover_frame(_w: &gpui::Window, _t: &pm_design::Tokens) {}
+#[cfg(target_os = "linux")]
+static VIEWER_PREFS: std::sync::LazyLock<
+    std::sync::RwLock<std::collections::HashMap<String, bool>>,
+> = std::sync::LazyLock::new(Default::default);
+#[cfg(target_os = "linux")]
+pub fn viewer_preference(key: &str, default: bool) -> bool {
+    VIEWER_PREFS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key)
+        .copied()
+        .unwrap_or(default)
+}
+#[cfg(target_os = "linux")]
+pub fn set_viewer_preference(key: &str, value: bool) {
+    VIEWER_PREFS
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key.to_owned(), value);
+}
+
 #[cfg(all(debug_assertions, target_os = "macos"))]
-pub use macos::capture_app;
+pub use macos::{capture_app, smoke};
 #[cfg(target_os = "macos")]
 pub use macos::open_editor_tab;
 #[cfg(target_os = "macos")]
-pub(crate) use macos::open_settings;
-#[cfg(target_os = "macos")]
-pub use macos::{
-    Finish, Gate, OpenUrls, left_button_held, open_editor, run, run_gated, run_integrated,
-    set_synthetic_button_held,
-    run_with_device, smoke, tokens,
-};
-#[cfg(target_os = "macos")]
 pub use native::agent_chooser::Spec as ChooserSpec;
-#[cfg(target_os = "macos")]
-#[doc(hidden)]
-pub use native::{ToolbarControlProbe, ToolsGeometry, probe_toolbar_with_controls, tools_geometry, probe_toolbar_source};
-#[cfg(target_os = "macos")]
-pub use native::{
-    ADD, AgentStatus, Command, ExportActivity, FlowchartRow, Host, SHAPES, TaskStatus,
-    accent_color, agent_menu_windows, apply_tabs_mode, capture_agent_picker, check_palette_typing,
-    check_view3d, document_subtitle, editor_window_tabbing, flush_typing, front_window_id,
-    history_titles, live_window_ids, native_color, popover_frame, popover_frame_with_controls, request_close, resize_from_top,
-    send_menu_command, set_viewer_preference, system_accent, viewer_preference, viewer_slot,
-    viewer_window, window_backdrop, zoom_limit,
-};
 #[cfg(target_os = "macos")]
 pub use native::{
     ExtensionAddMenuItem, ExtensionMenuItem, ExtensionMenuSection, ExtensionToolbarItem,
-    ExtensionToolbarMod, bring_forward, install_menus, on_menus_installed, quit_blocker_window, set_extension_menus,
-    set_quit_hook, show_in_tab_group,
+    ExtensionToolbarMod, bring_forward, install_menus, on_menus_installed,
+    quit_blocker_window, set_extension_menus, set_quit_hook, show_in_tab_group,
+};
+#[cfg(target_os = "macos")]
+pub use macos::{
+    Finish, Gate, OpenUrls, left_button_held, open_editor, run_gated, run_integrated,
+    set_synthetic_button_held, tokens,
+};
+#[cfg(all(target_os = "macos", any(debug_assertions, feature = "test-support")))]
+#[doc(hidden)]
+pub use native::{
+    ToolbarControlProbe, ToolsGeometry, capture_agent_picker, check_palette_typing,
+    glass_bar_centring, probe_toolbar_source, probe_toolbar_with_controls, tools_geometry,
 };
 #[cfg(target_os = "macos")]
 pub use native::{
-    composer_passes, front_restoring, restore_arranging, set_front_restoring, window_shown,
+    ADD, AgentStatus, Command, ExportActivity, FlowchartRow, Host, SHAPES, TaskStatus,
+    accent_color, agent_menu_windows, apply_tabs_mode, check_view3d, composer_passes,
+    document_subtitle, editor_window_tabbing, flush_typing, front_restoring, front_window_id,
+    history_titles, live_window_ids, motion_reduced, popover_frame, reduce_interface_motion,
+    request_close, resize_from_top, restore_arranging, send_menu_command, set_front_restoring,
+    set_reduce_interface_motion, set_viewer_preference, settings_family_chrome, system_accent,
+    viewer_preference, viewer_slot, viewer_window, window_backdrop, window_shown, zoom_limit,
 };
 
 #[cfg(all(test, target_os = "macos"))]

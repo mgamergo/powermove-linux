@@ -28,6 +28,9 @@ impl Client {
         if let Some(project) = project {
             command.arg(project);
         }
+        Self::spawn(command)
+    }
+    fn spawn(mut command: Command) -> Self {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -85,6 +88,39 @@ impl Drop for Client {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn bundled_mcp_does_not_register_as_the_editor() {
+    let root = tempfile::tempdir().unwrap();
+    let contents = root.path().join("Launch Test.app/Contents");
+    let editor = contents.join("MacOS/Powermove");
+    let helper = contents.join("Helpers/pm-mcp");
+    std::fs::create_dir_all(contents.join("MacOS")).unwrap();
+    std::fs::create_dir_all(contents.join("Helpers")).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_powermove-native"), &editor).unwrap();
+    std::os::unix::fs::symlink("../MacOS/Powermove", &helper).unwrap();
+    let id = "com.powermove.native.dev.mcp-launch-test";
+    let plist = include_str!("../../../bundle/Info.plist")
+        .replace("com.powermove.native.dev", id)
+        .replace("powermove-native", "Powermove");
+    std::fs::write(contents.join("Info.plist"), plist).unwrap();
+
+    // Exercise the exact command already saved by external clients. AppKit
+    // has finished launching by the time the stdio server responds.
+    let mut command = Command::new(editor);
+    command.args(["--powermove-mcp", "--profile"]).arg(root.path().join("profile"));
+    let mut client = Client::spawn(command);
+    client.rpc("initialize", json!({}));
+    let info = Command::new("/usr/bin/lsappinfo")
+        .args(["info", &client.child.id().to_string()])
+        .output()
+        .unwrap();
+    let info = String::from_utf8(info.stdout).unwrap();
+    assert!(info.contains("/Contents/Helpers/pm-mcp"), "{info}");
+    assert!(!info.contains(id), "{info}");
+    client.finish();
 }
 
 #[test]
@@ -488,7 +524,7 @@ fn app_stdio_conformance_on_a_corpus_copy_commit_and_rollback() {
         let init=client.rpc("initialize",json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}));
         assert_eq!(init["serverInfo"]["name"], "powermove");
         let tools = client.rpc("tools/list", json!({}));
-        assert_eq!(tools["tools"], json!(pm_mcp::catalog::served_tools()));
+        assert_eq!(tools["tools"], pm_mcp::script::listing());
         client.tool(
             "start_session",
             json!({"prompt":"Synthetic corpus transport test"}),
@@ -699,8 +735,10 @@ fn a_raster_wrapper_draws_in_stills_and_exports_of_a_project_without_a_window() 
     client.tool("start_session", json!({"prompt":"Synthetic wrap"}));
     client.tool(
         "apply_commands",
+        // A new title is anchored at its own text's middle; the extension's
+        // picture has its own anchor, so this layer has none.
         json!({"commands":[{"type":"add_layer","id":"title","layerType":"text","name":"Title",
-            "content":{"text":"."}}]}),
+            "content":{"text":"."},"properties":{"anchor.y":0}}]}),
     );
     let frames = client.rpc(
         "tools/call",
@@ -1294,7 +1332,7 @@ fn idle_mcp_does_not_lock_library_and_proxies_when_app_starts() {
         json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}),
     );
     let tools = client.rpc("tools/list", json!({}));
-    assert_eq!(tools["tools"], json!(pm_mcp::catalog::served_tools()));
+    assert_eq!(tools["tools"], pm_mcp::script::listing());
 
     // Idle MCP must hold neither store/library.lock nor mcp/connection.json.
     assert!(
@@ -1359,8 +1397,13 @@ fn active_headless_mcp_hands_off_library_lock_to_app_and_continues_as_proxy() {
         "initialize",
         json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}),
     );
+    // Clients keep the first list they get (listChanged is false), so it must
+    // not change when a host attaches or hands off.
+    let idle = client.rpc("tools/list", json!({}));
+    assert_eq!(idle["tools"][0]["name"], "run_script");
     let created = client.tool("create_project", json!({"name": "Before GUI handoff"}));
     assert!(created["projectId"].is_string(), "{created}");
+    assert_eq!(client.rpc("tools/list", json!({})), idle);
 
     // Active headless MCP holds library.lock and advertises role = "mcp-headless".
     assert!(profile.join("store/library.lock").exists());
@@ -1397,6 +1440,7 @@ fn active_headless_mcp_hands_off_library_lock_to_app_and_continues_as_proxy() {
         !profile.join("mcp/connection.json").exists(),
         "headless descriptor should be removed on handoff"
     );
+    assert_eq!(client.rpc("tools/list", json!({})), idle);
 
     let attached = probe
         .handle()

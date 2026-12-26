@@ -218,8 +218,25 @@ async fn kernel_pending<T: Send + 'static>(
 #[derive(Clone)]
 struct CompositionView {
     time: f64,
-    timeline: pm_model::Value,
+    timeline: Arc<pm_model::Value>,
     viewer: pm_model::Value,
+}
+impl CompositionView {
+    /// Shows a composition as it was left. Layers or Tracks is how the person
+    /// works, not a place in the composition: it stays as last chosen.
+    fn show(&self, ui: &mut pm_kernel::state::UiState) {
+        let mut timeline = self.timeline.as_object().cloned().unwrap_or_default();
+        match ui.timeline.get("mode") {
+            Some(mode) => {
+                timeline.insert("mode", mode.clone());
+            }
+            None => {
+                timeline.remove("mode");
+            }
+        }
+        ui.timeline = Arc::new(pm_model::Value::Object(timeline));
+        ui.viewer = self.viewer.clone();
+    }
 }
 
 thread_local! {
@@ -412,6 +429,7 @@ pub struct Controller {
     pub cut_preview: crate::cut_review::Preview,
     /// What the latest agent turn changed, shown on the timeline.
     pub review: crate::see_changes::State,
+    pub agent_changes: crate::agent_changes::State,
     pub transcript: crate::transcript_panel::State,
     pub shader: crate::shader_panel::State,
     pub takes: crate::takes_panel::State,
@@ -456,6 +474,15 @@ pub struct Controller {
     /// The revision [`RAW_ERROR_NOTE`] was shown at ([`Self::settle_message`]).
     raw_note_at: Option<u64>,
     pub(crate) action_toast: Option<Entity<crate::action_toast::ToastView>>,
+    /// The agent overwrites the showing toast offers to undo, and that toast:
+    /// another one lands in the same toast while it is still up.
+    agent_overwrites: (
+        Option<Entity<crate::action_toast::ToastView>>,
+        Vec<pm_mcp::overwrite::Overwrite>,
+    ),
+    /// The message offering to put deleted project notes back, and the
+    /// document they came from: it goes away with that document.
+    pub(crate) notes_toast: Option<(u64, Entity<crate::action_toast::ToastView>)>,
     pub path: Option<PathBuf>,
     pub recent: Vec<(String, String)>,
     /// What the shell reads from the project on every frame, kept per
@@ -556,6 +583,9 @@ pub struct Controller {
         Option<crate::media_import::ExtensionImport>,
     )>,
     pub(crate) importing: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Extension imports done, each answered with its asset once the media
+    /// catalog holds it (`answer_cataloged_imports`).
+    pub(crate) import_answers: Vec<(u64, String)>,
     /// Settings › Shortcuts: the row whose next key is being taken, the
     /// state revision and keymap value this window's keys follow, and the
     /// page as last built (`stamp` changes with it).
@@ -567,8 +597,6 @@ pub struct Controller {
     /// The project a Home import is waiting for, and the import.
     #[cfg(target_os = "linux")]
     pub(crate) media_after_open: Option<(String, crate::media_import::HomeImport)>,
-    /// First run's editor mash waits for the project being created.
-    pub(crate) mash_after_open: Option<serde_json::Value>,
     pub(crate) keymap_revision: Option<u64>,
     pub(crate) keymap_seen: Option<pm_model::Value>,
     pub(crate) shortcuts_page: serde_json::Value,
@@ -1173,11 +1201,11 @@ impl pm_shell::integration::Integration for Bridge {
     }
     #[cfg(target_os = "macos")]
     fn panel_focused(&self, id: &str, focused: bool, cx: &mut App) {
-        if focused && id != "agent" {
-            let v = self.0.read(cx);
-            if let Some(runtime) = &v.builtins.runtime {
-                runtime.set_agent_focus(serde_json::json!({"panelId":id,"projectId":v.session.as_ref().map(|s| &s.project),"windowId":v.window_key}));
-            }
+        if focused
+            && id != "agent"
+            && let Some(runtime) = &self.0.read(cx).builtins.runtime
+        {
+            runtime.set_agent_panel(id);
         }
         if id != "timeline" {
             return;
@@ -1251,6 +1279,7 @@ impl pm_shell::integration::Integration for Bridge {
             host.read_records(|records| {
                 for surface in records.filter(|record| {
                     record["surface"] == true
+                        && record["hasPanel"] == true
                         && record["enabled"] == true
                         && record["health"]["state"] == "ok"
                         && crate::extension_authoring::replaced_panel(&record["manifest"]).is_none()
@@ -1289,9 +1318,19 @@ impl pm_shell::integration::Integration for Bridge {
     #[cfg(target_os = "macos")]
     fn open_panels(&self, open: &[&str], cx: &mut App) {
         self.0.update(cx, |v, cx| {
-            // Each layout pass places the timeline again, if it draws it.
-            v.builtins.timeline_place = None;
-            v.builtins.viewer_place = None;
+            // Only clear panel rects when the panel leaves the open set;
+            // `shown_panels` clears them when hidden in a tab group. Clearing
+            // `viewer_place` unconditionally every render pass forced
+            // `place_changed = true` -> `gizmos.redraw(cx)` -> 120 fps idle loop.
+            if !open.contains(&"timeline") {
+                v.builtins.timeline_place = None;
+            }
+            if !open.contains(&"viewer") {
+                v.builtins.viewer_place = None;
+            }
+            let layout_changed = v.builtins.runtime.is_some()
+                && (v.builtins.open.len() != open.len()
+                    || !open.iter().all(|id| v.builtins.open.contains(*id)));
             crate::telemetry::panels_shown(&mut v.telemetry_panels, open, |id| {
                 v.extensions.stores.get(id).map(|(store, _)| store.clone())
             });
@@ -1306,7 +1345,7 @@ impl pm_shell::integration::Integration for Bridge {
                 }
             }
             let effective: Vec<String> = effective.into_iter().map(str::to_owned).collect();
-            v.sync_extension_panels(&effective.iter().map(String::as_str).collect::<Vec<_>>());
+            v.sync_extension_panels(&effective.iter().map(String::as_str).collect::<Vec<_>>(), cx);
             v.sync_parking(open, cx);
             let was_docked = v.builtins.agent_docked;
             v.builtins.agent_docked = open.contains(&"agent");
@@ -1334,9 +1373,25 @@ impl pm_shell::integration::Integration for Bridge {
             {
                 v.host.borrow().send_command("agent", vec![]);
             }
-            if let Some(runtime) = &v.builtins.runtime {
+            if layout_changed && let Some(runtime) = &v.builtins.runtime {
                 let open_list: Vec<String> = open.iter().map(|s| (*s).to_owned()).collect();
                 runtime.emit_event("layout", &serde_json::json!({ "open": open_list }));
+            }
+        });
+    }
+    fn shown_widths(&self, widths: &[(&str, f32)], cx: &mut App) {
+        // Below its composer's full row the docked Agent says so in its
+        // facts (`atMinimumDockWidth`), republished only when that changes.
+        let at_minimum = widths
+            .iter()
+            .any(|(id, width)| *id == "agent" && *width < crate::builtins::AGENT_FULL_ROW);
+        self.0.update(cx, |v, cx| {
+            if v.builtins.agent_at_minimum_width != at_minimum {
+                v.builtins.agent_at_minimum_width = at_minimum;
+                cx.spawn(async move |this, cx| {
+                    let _ = this.update(cx, |v, cx| v.update_builtins(cx));
+                })
+                .detach();
             }
         });
     }
@@ -1359,7 +1414,7 @@ impl pm_shell::integration::Integration for Bridge {
                 }
             }
             crate::gesture_publish::follow_shown(&mut v.builtins.shown, &effective);
-            v.finish_extension_layout(&effective.iter().map(String::as_str).collect::<Vec<_>>());
+            v.finish_extension_layout(&effective.iter().map(String::as_str).collect::<Vec<_>>(), cx);
             // The viewer's transport and timecode follow the timeline's
             // presence: one set of play controls on screen, never two.
             let timeline = shown.contains(&"timeline")
@@ -1613,7 +1668,7 @@ impl Controller {
                         .unwrap_or(pm_model::Value::Null),
                 );
                 timeline.insert("nativeModel", pm_model::Value::Object(native));
-                ui.timeline = pm_model::Value::Object(timeline);
+                ui.timeline = Arc::new(pm_model::Value::Object(timeline));
                 match kernel
                     .state_transaction(StateTransaction {
                         expected_revision: Some(state.revision),
@@ -1688,6 +1743,7 @@ impl Controller {
             (v.guides, "viewer.guides"),
             (v.rulers, "viewer.rulers"),
             (v.grid, "viewer.grid"),
+            (crate::comments::shown(), "viewer.comments"),
         ] {
             if shown {
                 on.insert(command.to_owned());
@@ -2310,10 +2366,12 @@ impl Controller {
             }
         })
         .detach();
-        // The profile's Appearance, from launch on.
+        // The profile's Appearance, Download Updates Automatically and Use My
+        // MCP Servers, from launch on.
         crate::appearance::follow(&kernel.state());
         #[cfg(target_os = "macos")]
         crate::updates::follow(&kernel.state(), cx);
+        crate::user_mcp::follow(&kernel.state(), cx);
         let events = kernel.subscribe();
         // Kernel events are a blocking OS channel. The forwarder therefore
         // writes into a synchronous queue and the foreground polls it on the
@@ -2388,6 +2446,7 @@ impl Controller {
                                         crate::appearance::follow(&v.kernel.state());
                                         #[cfg(target_os = "macos")]
                                         crate::updates::follow(&v.kernel.state(), cx);
+                                        crate::user_mcp::follow(&v.kernel.state(), cx);
                                     }
                                 }
                                 _ => {}
@@ -2519,7 +2578,7 @@ impl Controller {
             settling_open: 0,
             rows: Default::default(),
             saving_note: false,
-            output_mode: crate::viewer2::OutputMode::from_env(),
+            output_mode: Default::default(),
             media_mode: Default::default(),
             quality: Default::default(),
             focus_group: None,
@@ -2543,6 +2602,7 @@ impl Controller {
             captions: Default::default(),
             cut_preview: Default::default(),
             review: Default::default(),
+            agent_changes: Default::default(),
             transcript: Default::default(),
             shader: Default::default(),
             takes: Default::default(),
@@ -2573,6 +2633,8 @@ impl Controller {
             message: "No project".into(),
             raw_note_at: None,
             action_toast: None,
+            notes_toast: None,
+            agent_overwrites: (None, Vec::new()),
             path: None,
             recent: vec![],
             frame_facts: Default::default(),
@@ -2630,12 +2692,12 @@ impl Controller {
             close_after_save: None,
             imports: Default::default(),
             importing: None,
+            import_answers: Vec::new(),
             shortcut_recording: None,
             shortcut_asked: None,
             workspace_after_open: false,
             #[cfg(target_os = "linux")]
             media_after_open: None,
-            mash_after_open: None,
             keymap_revision: None,
             keymap_seen: None,
             shortcuts_page: serde_json::Value::Null,
@@ -2662,18 +2724,25 @@ impl Controller {
         cx.spawn(async move |this, cx| {
             let mut sequence = None;
             loop {
-                let current = this.update(cx, |v, _| {
-                    let current = v.builtins.export_tasks.lock().unwrap().sequence();
+                let state = this.update(cx, |v, _| {
+                    let tasks = v.builtins.export_tasks.lock().unwrap();
+                    let current = tasks.sequence();
+                    let active = v.builtins.export_job.is_some()
+                        || tasks.iter().next().is_some();
+                    drop(tasks);
                     if sequence != Some(current) {
                         v.sync_export_toolbar();
                     }
-                    current
+                    (current, active)
                 });
-                let Ok(current) = current else { break };
+                let Ok((current, active)) = state else { break };
                 sequence = Some(current);
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(150))
-                    .await;
+                let interval = if active {
+                    std::time::Duration::from_millis(150)
+                } else {
+                    std::time::Duration::from_secs(2)
+                };
+                cx.background_executor().timer(interval).await;
             }
         })
         .detach();
@@ -2734,6 +2803,7 @@ impl Controller {
         };
         if let Some(session) = session {
             let project = session.project.clone();
+            drop(crate::new_from_media::take(&project));
             let kernel = self.kernel.clone();
             let profile = self.profile.clone();
             let closing = kernel.shell(ShellCall::Close(session));
@@ -3030,6 +3100,11 @@ impl Controller {
         let _span = crate::diag::span("refresh");
         let Some(session) = &self.session else {
             self.linked_sync = Default::default();
+            // A Settings window this window owns lists what the profile now
+            // says, whichever window (the Store, another project) changed it.
+            if force_panels && self.builtins.settings_chrome.is_some() {
+                self.update_builtins(cx);
+            }
             cx.notify();
             return;
         };
@@ -3039,6 +3114,7 @@ impl Controller {
         if self.unsaved_new && shows_a_save(&p) {
             self.unsaved_new = false;
         }
+        self.end_notes_undo(p.snapshot.doc_id);
         let previous = self.published.clone();
         let document_changed = previous.as_ref().is_none_or(|old| {
             old.snapshot.doc_id != p.snapshot.doc_id || old.revision() != p.revision()
@@ -3112,8 +3188,17 @@ impl Controller {
             let saved = self.composition_views.get(&key).cloned();
             let mut next = (*p).clone();
             let time = if let Some(saved) = saved {
-                next.ui_state.timeline = saved.timeline;
-                next.ui_state.viewer = saved.viewer;
+                saved.show(&mut next.ui_state);
+                if let Some(session) = &self.session {
+                    let _ = self.kernel.state_transaction(StateTransaction {
+                        ops: vec![StateOp::UiMerge {
+                            project: session.project.clone(),
+                            base: p.ui_state.clone(),
+                            next: next.ui_state.clone(),
+                        }],
+                        ..Default::default()
+                    });
+                }
                 saved.time
             } else {
                 0.
@@ -3225,7 +3310,15 @@ impl Controller {
         if let Ok(chrome) = pm_panel_viewerchrome::Chrome::read(&p.ui_state) {
             self.view.adopt(&chrome.navigation);
             // Preview Resolution in the viewer bar: the engine renders at it.
-            let quality = crate::viewer2::engine_quality(chrome.quality);
+            let mut quality = crate::viewer2::engine_quality(chrome.quality);
+            // Older projects can carry a fixed low preview resolution. Keep
+            // the stored 2D preference intact when entering a 3D composition.
+            use pm_engine_service::Quality;
+            if matches!(quality, Quality::Half | Quality::Quarter)
+                && pm_engine_service::draws_studio(&p.snapshot.document, &p.snapshot.render_comp())
+            {
+                quality = Quality::Auto;
+            }
             if self.quality != quality {
                 self.quality = quality;
                 viewer_changed = true;
@@ -3266,7 +3359,7 @@ impl Controller {
         self.host.borrow().set_document_metadata(
             &title,
             &copy_subtitle(
-                p.session.as_ref().map(|s| &s.metadata),
+                p.session.as_ref().map(|s| s.metadata.as_ref()),
                 if self.unprotected && !saving {
                     "Not protected: save now"
                 } else {
@@ -3286,8 +3379,16 @@ impl Controller {
         self.builtins.natives.published.replace(Some(p.clone()));
         let shape = (self.duration(), self.work_area());
         if let Some(previous) = &self.published {
+            // A project arriving (opening, or another project's publication
+            // before this one) brings its agent-made panels in built: only
+            // an edit to them while it shows plays the dot build (owner,
+            // 2026-12-20: the dither on opening a project is annoying).
+            let arriving = self.opening
+                || self.settling.is_some()
+                || previous.snapshot.doc_id != p.snapshot.doc_id;
+            let before = if arriving { &p.workspace } else { &previous.workspace };
             self.workspace_json
-                .follow(&mut self.panel_builds, &previous.workspace, &p.workspace);
+                .follow(&mut self.panel_builds, before, &p.workspace);
         }
         let selection_changed = previous
             .as_ref()
@@ -3318,7 +3419,7 @@ impl Controller {
             && self.shape_variant != variant
         {
             self.shape_variant = variant.to_owned();
-            self.host.borrow().select_shape(&self.shape_variant);
+            self.host.borrow().set_shape_variant(&self.shape_variant);
         }
         // An Undo or a save waits for an agent's edit still applying (PM-718).
         let was_waiting = self.published.as_ref().is_some_and(|q| q.history.waiting);
@@ -3372,9 +3473,13 @@ impl Controller {
         }
         if timeline_changed {
             self.refresh_review(cx);
+            self.follow_change_cards(cx);
         }
         if (gizmos_changed || viewer_changed) && let Some(gizmos) = &self.builtins.gizmos {
             gizmos.update(cx, |g, cx| g.refresh(cx));
+        }
+        if !view_only {
+            self.refresh_comments(cx);
         }
         if !view_only {
             self.update_disabled();
@@ -3471,6 +3576,9 @@ impl Controller {
     pub fn call_at(&mut self, call: Call, input: Option<f64>, cx: &mut Context<Self>) {
         if self.close_pending {
             return;
+        }
+        if crate::agent_changes::ends_preview(&call) {
+            self.end_before_preview();
         }
         let Some(session) = &self.session else { return };
         if let Some(input) = input
@@ -4014,6 +4122,59 @@ impl Controller {
         self.run_layer_plan_with_svg(plan, revision, None, cx);
     }
 
+    /// Tells the person a held agent write replaced values they changed while
+    /// it waited, with Undo to put theirs back.
+    fn show_overwrite_toast(
+        &mut self,
+        project: String,
+        overwrites: Vec<pm_mcp::overwrite::Overwrite>,
+        cx: &mut Context<Self>,
+    ) {
+        let (shown, all) = &mut self.agent_overwrites;
+        let still_up = shown.as_ref().is_some_and(|toast| {
+            self.action_toast.as_ref() == Some(toast) && toast.read(cx).live()
+        });
+        if !still_up {
+            all.clear();
+        }
+        all.extend(overwrites);
+        let all = all.clone();
+        let message = pm_mcp::overwrite::Overwrite::message(&all);
+        let kernel = self.kernel.clone();
+        let toast = cx.new(|cx| {
+            crate::action_toast::ToastView::new(
+                message,
+                move |cx| {
+                    let Some(publication) = kernel.published(&project) else {
+                        return;
+                    };
+                    let ops = pm_mcp::overwrite::Overwrite::restore(&all, &publication.snapshot);
+                    if ops.is_empty() {
+                        return;
+                    }
+                    let request = pm_kernel::Request::new(
+                        pm_kernel::Caller::native(),
+                        pm_kernel::Call::Transact {
+                            label: Some("Undo Agent Change".into()),
+                            body: pm_kernel::WriteBody::Ops(ops),
+                            expected_revision: Some(publication.revision()),
+                        },
+                    )
+                    .with_document(publication.snapshot.doc_id);
+                    let pending = kernel.call(&project, request);
+                    cx.spawn(async move |_| {
+                        let _ = pending.await;
+                    })
+                    .detach();
+                },
+                cx,
+            )
+        });
+        self.agent_overwrites.0 = Some(toast.clone());
+        self.action_toast = Some(toast);
+        cx.notify();
+    }
+
     pub(crate) fn run_layer_plan_with_svg(
         &mut self,
         plan: crate::layer_commands::Plan,
@@ -4159,35 +4320,39 @@ impl Controller {
         time: f64,
     ) -> Option<pm_kernel::Pending<Result<pm_kernel::state::StateAck, pm_kernel::KernelFailure>>>
     {
-        let (Some(s), Some(p)) = (&self.session, &self.published) else {
+        let (Some(s), Some(_)) = (&self.session, &self.published) else {
             return None;
         };
-        let mut ui = p.ui_state.clone();
-        // A project saved without viewer or transport state still records them.
-        for value in [&mut ui.transport, &mut ui.viewer] {
-            if !matches!(value, pm_model::Value::Object(_)) {
-                *value = pm_model::Value::Object(Default::default());
-            }
-        }
-        if let pm_model::Value::Object(m) = &mut ui.transport {
-            m.insert("time", pm_model::Value::from(time));
-            m.insert(
-                "playing",
-                pm_model::Value::from(self.viewer.as_ref().is_some_and(|v| v.status().playing)),
-            );
-        }
-        if let pm_model::Value::Object(m) = &mut ui.viewer {
-            m.insert("zoom", pm_model::Value::from(self.view.zoom.unwrap_or(1.)));
-            m.insert("fit", pm_model::Value::from(self.view.zoom.is_none()));
-            m.insert(
-                "pan",
-                pm_model::Value::Array(vec![self.view.pan[0].into(), self.view.pan[1].into()]),
-            );
-        }
+        let mut transport = pm_model::Map::new();
+        transport.insert("time", pm_model::Value::from(time));
+        #[cfg(target_os = "macos")]
+        let playing = self
+            .viewer
+            .as_ref()
+            .and_then(|v| v.status().clock)
+            .is_some_and(|c| c.state != TransportState::Stopped);
+        #[cfg(target_os = "linux")]
+        let playing = self.viewer.as_ref().is_some_and(|v| v.status().playing);
+        transport.insert("playing", pm_model::Value::from(playing));
+        let mut viewer = pm_model::Map::new();
+        viewer.insert("zoom", pm_model::Value::from(self.view.zoom.unwrap_or(1.)));
+        viewer.insert("fit", pm_model::Value::from(self.view.zoom.is_none()));
+        viewer.insert(
+            "pan",
+            pm_model::Value::Array(vec![self.view.pan[0].into(), self.view.pan[1].into()]),
+        );
+        // Only these members: the timeline, its header and the tools write
+        // the same entry, and `published` may not have their last write yet.
+        let ui = |transport, viewer| pm_kernel::state::UiState {
+            transport: pm_model::Value::Object(transport),
+            viewer: pm_model::Value::Object(viewer),
+            ..Default::default()
+        };
         Some(self.kernel.state_transaction(StateTransaction {
-            ops: vec![StateOp::Ui {
+            ops: vec![StateOp::UiMerge {
                 project: s.project.clone(),
-                next: ui,
+                base: ui(Default::default(), Default::default()),
+                next: ui(transport, viewer),
             }],
             ..Default::default()
         }))
@@ -5494,7 +5659,6 @@ impl Controller {
         self.composition_views.clear();
         self.rows.clear();
         self.keyframes = 0;
-        self.end_region_pick();
         self.end_cut_preview();
         self.session = Some(session);
         self.poster_once_open(cx);
@@ -5725,6 +5889,14 @@ impl Controller {
                     timeline.update(cx, |t, cx| t.agent_presence(events, cx));
                 }
             }
+            let mut overwrites = self.mcp.take_overwrites(&session.project);
+            // One from before the project was reopened has nothing to undo.
+            let open = self.kernel.published(&session.project);
+            overwrites.retain(|o| open.as_ref().is_some_and(|p| p.snapshot.doc_id == o.document));
+            if !overwrites.is_empty() {
+                let project = session.project.clone();
+                self.show_overwrite_toast(project, overwrites, cx);
+            }
         }
         if self.opening || self.close_pending {
             return;
@@ -5795,6 +5967,7 @@ impl Controller {
         .detach();
     }
     pub fn save(&mut self, as_path: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.end_before_preview();
         if self.recovery_pending || self.save_pending {
             self.message = "Finish the recovery decision or current save first".into();
             if self.close_after_save.take().is_some() {
@@ -6509,7 +6682,7 @@ impl Controller {
             .strip_prefix("dismissAgentPicker:")
             .and_then(|id| id.parse().ok())
         {
-            self.dismiss_agent_picker(id);
+            self.dismiss_agent_picker(id, cx);
             return true;
         }
         if let Some(id) = cmd
@@ -6521,7 +6694,7 @@ impl Controller {
             return true;
         }
         if let Some(index) = cmd.name.strip_prefix("agentPick:") {
-            self.agent_picked(index);
+            self.agent_picked(index, cx);
             return true;
         }
         if let Some(index) = cmd.name.strip_prefix("agentPickDelete:") {
@@ -6580,32 +6753,31 @@ impl Controller {
         }
         match cmd.name.as_str() {
             "timeline.parentMenu" => {
-                let Some(id) = cmd
+                let ids: Vec<String> = cmd
                     .args
                     .first()
                     .and_then(|v| v.as_array())
-                    .and_then(|v| v.first())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                // The layer clicked, or (a caller that names none) the first.
+                let Some(layer) = cmd
+                    .args
+                    .get(1)
                     .and_then(|v| v.as_str())
+                    .or_else(|| ids.first().map(String::as_str))
                 else {
                     return false;
                 };
                 let Some(published) = self.published.as_ref() else {
                     return false;
                 };
-                let rows = crate::layer_commands::layer_menu(
-                    published,
-                    id,
-                    self.time(),
-                    crate::layer_commands::can_paste(),
-                );
-                let items = rows
-                    .iter()
-                    .find(|row| row["label"] == "Parent")
-                    .and_then(|row| row["children"].as_array())
-                    .cloned()
-                    .unwrap_or_default();
+                let items = crate::layer_commands::link_menu(published, layer, &ids);
+                if items.is_empty() {
+                    return false;
+                }
                 let choices = items.clone();
-                let ids = cmd.args.first().cloned().unwrap_or_default();
                 let host = self.host.clone();
                 crate::v4_native::menu(
                     window,
@@ -6686,7 +6858,11 @@ impl Controller {
             } else if cmd.token.is_some() && self.tool == "toolShape" {
                 self.shape_variant = variants[(at + 1) % variants.len()].into();
             }
-            self.host.borrow().select_shape(&self.shape_variant);
+            self.host.borrow().set_shape_variant(&self.shape_variant);
+        }
+        if cmd.name.starts_with("comment.") {
+            let id = cmd.args.first().and_then(|v| v.as_str()).map(str::to_owned);
+            return self.comment_command(&cmd.name, id, cx);
         }
         if cmd.name.starts_with("tool") && cmd.name.len() > 4 {
             if self.tool != cmd.name {
@@ -6703,6 +6879,10 @@ impl Controller {
             // The vector tools show the selection's paths.
             if let Some(gizmos) = self.builtins.gizmos.clone() {
                 gizmos.update(cx, |g, cx| g.refresh(cx));
+            }
+            // The Comment tool shows every open thread.
+            if let Some(comments) = self.builtins.comments.clone() {
+                cx.defer(move |cx| comments.update(cx, |c, cx| c.tool_changed(cx)));
             }
             self.sync_tool_state_to_ui(cx);
             return false;
@@ -6839,6 +7019,11 @@ impl Controller {
         if matches!(cmd.name.as_str(), "deselect" | "cancel") && self.cancel_gesture(cx) {
             return true;
         }
+        // Escape with no comment open puts the Comment tool down.
+        if matches!(cmd.name.as_str(), "deselect" | "cancel") && self.tool == "toolComment" {
+            self.host.borrow().send_command("toolSelect", vec![]);
+            return true;
+        }
         if let Some(handled) = self.studio_command(cmd, window, cx) {
             return handled;
         }
@@ -6919,27 +7104,8 @@ impl Controller {
                 return crate::gizmo::text::edit_selected_text_after(gizmos, window, cx);
             }
             // The viewer's View-menu actions, for the palette and for keys.
-            "viewer.safeAreas"
-            | "viewer.guides"
-            | "viewer.showRGB"
-            | "viewer.showRed"
-            | "viewer.showGreen"
-            | "viewer.showBlue"
-            | "viewer.showAlpha"
-            | "viewer.showAlphaOverlay"
-            | "viewer.showRangeOverlay"
-            | "viewer.rulers"
-            | "viewer.grid"
-            | "viewer.snapping"
-            | "viewer.lockGuides"
-            | "viewer.clearGuides"
-            | "viewer.popout"
-            | "viewer.toggleProxies"
-            | "viewer.renderSelection"
-            | "viewer.keepRendered"
-            | "viewer.deleteRendered"
-            | "viewer.applyLut" => {
-                let Some(action) = crate::viewer2::command_action(&cmd.name) else {
+            name if crate::viewer2::command_action(name).is_some() => {
+                let Some(action) = crate::viewer2::command_action(name) else {
                     return false;
                 };
                 if self.viewer.is_none() {
@@ -7144,10 +7310,7 @@ impl Controller {
                 self.replace_project(crate::entry::Pending::Library(id), cx);
             }
             // Rename Project… is the Name row of Settings › Project.
-            "renameProject" => {
-                self.builtins.settings_page = Some("project".into());
-                self.show_builtin("settings", window, cx);
-            }
+            "renameProject" => self.open_settings("project", window, cx),
             "revealProject" => match self.path.clone() {
                 Some(path) => crate::platform::reveal(&path),
                 None => {
@@ -7195,12 +7358,26 @@ impl Controller {
                 };
                 timeline.update(cx, |t, cx| t.focus_graph(layer, channel, cx));
             }
+            "properties.pickFocus" => {
+                let (Some(layer), Some(gizmos)) = (
+                    cmd.args.first().and_then(|v| v.as_str()),
+                    self.builtins.gizmos.clone(),
+                ) else { return false };
+                let hint = gizmos.update(cx, |g, cx| g.toggle_focus_pick(layer, cx));
+                if let Some(shell) = self.shell.clone() {
+                    window.defer(cx, move |window, cx| {
+                        let _ = shell.update(cx, |shell, cx| shell.focus_canvas(window, cx));
+                    });
+                }
+                self.note(hint.into(), cx);
+            }
             "properties.expression" => {
                 let Some(input) = cmd.args.first() else {
                     return false;
                 };
                 self.expression_sheet(input, cx);
             }
+            "importNewProjectMedia" => self.import_new_project_media(cx),
             "import" => self.pick_media(None, true, cx),
             "importFolder" => self.pick_media_folder(None, cx),
             "importSequence" => self.pick_sequence(cx),
@@ -7226,7 +7403,15 @@ impl Controller {
                 let rx = platform::paths(&self.host.borrow().window_handle(), false);
                 cx.spawn(async move |this, cx| {
                     if let Ok(Some(path)) = rx.recv().await {
-                        let _ = this.update(cx, |v, cx| v.open_file(path, cx));
+                        let _ = this.update(cx, |v, cx| {
+                            // The panel takes any file: media starts a new
+                            // project instead of failing as a project.
+                            if crate::new_from_media::is_media(&path) {
+                                v.new_project_from(vec![path], cx);
+                            } else {
+                                v.open_file(path, cx);
+                            }
+                        });
                     }
                 })
                 .detach();
@@ -7376,16 +7561,6 @@ impl Controller {
             // v1: Return (and the row menu's Rename…) opens the selected
             // layer's name field in the timeline; a text layer's Return edits
             // its text first (text.editSelected steps aside otherwise).
-            "saveAnimationPreset" => {
-                if let Some(runtime) = self.builtins.runtime.clone() {
-                    let _ = runtime
-                        .preset_sheet(cmd.args.first().cloned().unwrap_or(serde_json::json!({})));
-                    self.host
-                        .borrow()
-                        .send_command("panel:show:fxbrowser", vec![]);
-                    self.drain_builtins(cx);
-                }
-            }
             "renameLayer" => {
                 let Some(runtime) = self.builtins.runtime.clone() else {
                     return false;
@@ -7533,8 +7708,8 @@ impl Controller {
                 };
                 self.run_layer_plan(plan, cx);
             }
-            // First run's Bring My Workspace (v1's onboarding handoff): it
-            // needs a project, so with none open a blank one comes first.
+            // First run's Bring My Workspace (onboarding's handoff): it needs a
+            // project, so with none open a blank one comes first.
             "firstRunWorkspace" => {
                 if self.session.is_some() {
                     self.bring_workspace(window, cx);
@@ -7565,49 +7740,15 @@ impl Controller {
                     });
                 }
             }
-            // First run's editor mash: the Agent panel needs a project, so
-            // with none open a blank one comes first.
-            "firstRunInterfaceMash" => {
-                let Some(mash) = cmd.args.first().filter(|m| m.is_object()).cloned() else {
-                    return false;
-                };
-                if self.session.is_some() {
-                    self.send_interface_mash(mash, window, cx);
-                } else if let Some(library) = self.library(cx) {
-                    self.mash_after_open = Some(mash);
-                    library.update(cx, |v, cx| {
-                        let _ = v.controller.refresh();
-                        let _ = v.controller.begin_new(
-                            String::new(),
-                            None,
-                            &crate::project_library::default_format(),
-                        );
-                        let _ = v.controller.create();
-                        v.pump(cx);
-                    });
-                }
-            }
-            // Settings › Account (the billing return link, Aero's Subscribe).
-            "accountSettings" => {
-                self.builtins.settings_page = Some("account".into());
-                self.show_builtin("settings", window, cx);
-            }
-            // Settings › Transcription (Cloud | Local).
-            "transcriptionSettings" => {
-                self.builtins.settings_page = Some("transcription".into());
-                self.show_builtin("settings", window, cx);
-            }
-            // Edit ▸ Keyboard Shortcuts… (After Effects' place for it).
-            "keyboardShortcuts" => {
-                self.builtins.settings_page = Some("shortcuts".into());
-                self.show_builtin("settings", window, cx);
-            }
+            // Settings › Account / Transcription / Shortcuts / Project.
+            "accountSettings" => self.open_settings("account", window, cx),
+            "transcriptionSettings" => self.open_settings("transcription", window, cx),
+            "keyboardShortcuts" => self.open_settings("shortcuts", window, cx),
             "projectSettings" => {
                 if self.published.is_none() {
                     return false;
                 }
-                self.builtins.settings_page = Some("project".into());
-                self.show_builtin("settings", window, cx);
+                self.open_settings("project", window, cx);
             }
             "actualSize" => self.step_zoom(1., Some(1.), window, cx),
             "viewer.zoom200" => self.step_zoom(1., Some(2.), window, cx),
@@ -7696,6 +7837,18 @@ impl Controller {
                 if !panned {
                     self.host.borrow().send_command("play", vec![]);
                 }
+            }
+            // The popup button and Space use the same temporary, key-bounded
+            // playback. Pause still goes through the normal transport below.
+            "play" if self.viewer.is_some() && self.easing_preview_range(cx).is_some() => {
+                if self.running() {
+                    self.transport(TransportCommand::Pause);
+                } else if let Some(range) = self.easing_preview_range(cx) {
+                    self.skim(None, Self::event_time());
+                    pm_telemetry::note_playback_target(self.rate.to_f64() as f32);
+                    self.start_easing_preview(range);
+                }
+                self.tick_builtins(cx);
             }
             // Space on a Project item a click left with the keyboard is the
             // item's (Quick Look, as in Finder): Play declines and the key
@@ -9102,7 +9255,8 @@ impl Controller {
     }
 }
 fn composition_rate(composition: &pm_model::Node) -> pm_time::Rate {
-    pm_model::IngestRate::of_composition(composition).map_or(pm_time::Rate::FPS_30, |r| r.rate)
+    pm_model::IngestRate::of_composition(&composition.to_value())
+        .map_or(pm_time::Rate::FPS_30, |r| r.rate)
 }
 
 /// Status note for a save in flight, including saves started by MCP or the
@@ -9157,7 +9311,6 @@ impl Drop for Controller {
         self.stop_watching_media();
         #[cfg(target_os = "macos")]
         {
-            self.end_region_pick();
             if let Some(v) = &self.viewer {
                 v.retire();
             }
@@ -9385,6 +9538,24 @@ mod save_note_tests {
         // One bound a moment ago has none yet: the seek that restored it.
         assert_eq!(left_at(None, Some(12.)), 12.);
         assert_eq!(left_at(None, None), 0.);
+    }
+    /// Going back to a composition returns to its zoom and scroll, never to
+    /// the Layers | Tracks choice it was left in.
+    #[::core::prelude::v1::test]
+    fn a_composition_shown_again_keeps_the_mode_chosen_meanwhile() {
+        let v = |json: &str| pm_model::json::parse(json).unwrap();
+        let left = CompositionView {
+            time: 0.,
+            timeline: Arc::new(v(r#"{"mode":"layers","nativePps":80}"#)),
+            viewer: v(r#"{"zoom":2}"#),
+        };
+        let mut ui = pm_kernel::state::UiState {
+            timeline: Arc::new(v(r#"{"mode":"tracks","nativePps":120}"#)),
+            ..Default::default()
+        };
+        left.show(&mut ui);
+        assert_eq!(*ui.timeline, v(r#"{"mode":"tracks","nativePps":80}"#));
+        assert_eq!(ui.viewer, left.viewer);
     }
     #[::core::prelude::v1::test]
     fn ntsc_projects_get_the_exact_rate_the_viewer_needs() {
@@ -9855,7 +10026,7 @@ impl Controller {
             && self.shape_variant != defaults.shape.variant
         {
             self.shape_variant = defaults.shape.variant.clone();
-            self.host.borrow().select_shape(&self.shape_variant);
+            self.host.borrow().set_shape_variant(&self.shape_variant);
         }
         let kernel = self.kernel.clone();
         let tool = self.tool.clone();

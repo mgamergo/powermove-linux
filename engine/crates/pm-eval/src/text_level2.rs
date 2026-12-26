@@ -3,12 +3,12 @@
 
 use crate::{
     anchor::{BoundsValues, Offset, font_anchor_offset},
-    evaluator::{Content, content_get as get},
+    evaluator::Content,
     js_sem::{JsResult, JsThrow, JsValue},
     node,
     scope::Scope,
     text_anim::{StyleState, TextAnimation},
-    text_geom::{Selection, TextMeasure, TextRaster, glyph_style, text_content},
+    text_geom::{Selection, TextMeasure, TextRaster, text_content, text_outline},
     transform::{Mat2d, mul},
 };
 use pm_model::{JsString, Node};
@@ -21,30 +21,6 @@ use std::collections::{HashMap, HashSet};
 
 pub fn is_level2(layer: &Node) -> bool {
     node::member(Some(layer), "compat").is_some_and(|v| node::to_number(Some(v)) >= 2.0)
-}
-
-/// The ids of the document's text layers at compatibility level 2, in the
-/// root composition and every `comps` entry. Today's engine ignores
-/// `compat` and draws these at level 1, so a legacy capture of such a
-/// document is no level 2 reference: the parity gates send it to the native
-/// semantic gate instead of comparing it.
-pub fn level2_text_layers(doc: &pm_model::Document) -> Vec<String> {
-    let root = doc.root();
-    let mut lists = vec![node::member(root, "layers")];
-    if let Some(comps) = node::member(root, "comps") {
-        lists.extend(
-            node::entries(comps)
-                .into_iter()
-                .map(|(_, comp)| node::member(comp.node(), "layers")),
-        );
-    }
-    lists
-        .into_iter()
-        .filter_map(node::array)
-        .flatten()
-        .filter(|l| node::is_str(node::member(Some(l), "type"), "text") && is_level2(l))
-        .map(|l| node::to_js_string(node::member(Some(l), "id")).to_string_lossy())
-        .collect()
 }
 
 pub struct Shaped {
@@ -63,6 +39,8 @@ pub struct Draw {
 }
 
 pub struct Frame {
+    /// The resolved content the frame was laid out from.
+    pub content: Content,
     pub layout: Level2Layout,
     pub draws: Vec<Draw>,
     /// The padded resting interaction box that bounds and picks use. An
@@ -129,6 +107,11 @@ const IDENTITY: Mat2d = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 fn translate(x: f64, y: f64) -> Mat2d {
     [1.0, 0.0, 0.0, 1.0, x, y]
 }
+fn get<'a>(d: &'a Content, key: &str) -> &'a JsValue {
+    static UNDEFINED: JsValue = JsValue::Undefined;
+    d.get(&JsString::from(key)).unwrap_or(&UNDEFINED)
+}
+
 /// Resolve spans at grapheme boundaries; the last authored style wins for
 /// each property. Includes whitespace, which participates in line breaking.
 fn spans(d: &Content, styles: &[StyleState]) -> Vec<StyleSpan> {
@@ -149,13 +132,11 @@ fn spans(d: &Content, styles: &[StyleState]) -> Vec<StyleSpan> {
     let mut spans: Vec<StyleSpan> = Vec::new();
     // Graphemes under the same styles share one resolved content: it is
     // built once per change of the covering styles, not per grapheme.
-    let mut covering = Vec::with_capacity(styles.len());
-    let mut now = Vec::with_capacity(styles.len());
+    let mut covering: Option<Vec<bool>> = None;
     for r in pm_text::compat::graphemes(&units) {
         let at = r.start as f64;
-        now.clear();
-        now.extend(ranges.iter().map(|(s, e)| at >= *s && at < *e));
-        if covering == now
+        let now: Vec<bool> = ranges.iter().map(|(s, e)| at >= *s && at < *e).collect();
+        if covering.as_ref() == Some(&now)
             && let Some(last) = spans.last_mut()
         {
             last.end = r.end;
@@ -165,7 +146,7 @@ fn spans(d: &Content, styles: &[StyleState]) -> Vec<StyleSpan> {
         for (style, _) in styles.iter().zip(&now).filter(|(_, on)| **on) {
             content.extend(style.p.clone());
         }
-        std::mem::swap(&mut covering, &mut now);
+        covering = Some(now);
         let content = text_content(&content);
         if let Some(last) = spans.last_mut()
             && last.content == content
@@ -225,25 +206,32 @@ impl<'d> Scope<'_, 'd> {
                 styles: controls.styles,
             }
         };
-        let posed = !state.animators.is_empty() || !state.styles.is_empty();
-        let mut poses = HashMap::new();
-        if posed {
-            let glyphs = self.level2_glyphs(&glyph_style(&d), &layout.units, &state);
-            poses.extend(
-                glyphs
-                    .into_iter()
-                    .zip(&layout.units.characters)
-                    .map(|(pose, unit)| (unit.source_start, (pose, unit))),
-            );
-        }
-        let channels: Vec<_> = state
-            .animators
+        let poses = self.level2_glyphs(&d, &layout.units, &state);
+        let poses: HashMap<_, _> = poses.iter().map(|g| (g.unit.source_start, g)).collect();
+        let units: HashMap<_, _> = layout
+            .units
+            .characters
             .iter()
-            .filter(|a| a.has_effect_channels())
+            .map(|g| (g.source_start, g))
             .collect();
-        let mut fx_key = Vec::with_capacity(channels.len());
-        let mut last_fx_key = Vec::with_capacity(channels.len());
         let mut draws = Vec::new();
+        let posed = !state.animators.is_empty() || !state.styles.is_empty();
+        let has_fx_anim = state.animators.iter().any(|a| a.has_effect_channels());
+        let fx_key_for = |source: usize| -> Vec<i64> {
+            if !has_fx_anim {
+                return Vec::new();
+            }
+            let Some(u) = units.get(&source) else {
+                return Vec::new();
+            };
+            state
+                .animators
+                .iter()
+                .filter(|a| a.has_effect_channels())
+                .map(|a| (crate::text_anim::animator_weight_for_unit(a, u) * 1000.0).round() as i64)
+                .collect()
+        };
+        let mut last_fx_key: Vec<i64> = Vec::new();
         for run in &layout.runs {
             let data = shaped
                 .faces
@@ -266,13 +254,10 @@ impl<'d> Scope<'_, 'd> {
                     .get(i)
                     .copied()
                     .ok_or_else(|| JsThrow::type_error("level 2 glyph source unavailable"))?;
-                fx_key.clear();
-                let (matrix, opacity, blur, color) = match poses.get(&source) {
-                    Some((p, u)) => {
-                        fx_key.extend(channels.iter().map(|a| {
-                            (crate::text_anim::animator_weight_for_unit(a, u) * 1000.0).round()
-                                as i64
-                        }));
+                let pose = poses.get(&source);
+                let unit = units.get(&source);
+                let (matrix, opacity, blur, color) = match (pose, unit) {
+                    (Some(p), Some(u)) => {
                         let baseline = layout.lines[run.line].baseline;
                         let matrix = if p.matrix[..4] == IDENTITY[..4] {
                             // Do not subtract and re-add the baseline for a
@@ -295,38 +280,40 @@ impl<'d> Scope<'_, 'd> {
                                 .unwrap_or_else(|| color_at(&d, &state.styles, source)),
                         )
                     }
-                    None => (IDENTITY, 1.0, 0.0, color_at(&d, &state.styles, source)),
+                    _ => (IDENTITY, 1.0, 0.0, color_at(&d, &state.styles, source)),
+                };
+                let fx_key = fx_key_for(source);
+                let atom = Run {
+                    line: run.line,
+                    font: run.font.clone(),
+                    size: run.size,
+                    coords: run.coords.clone(),
+                    synthetic_bold: run.synthetic_bold,
+                    skew: run.skew,
+                    glyphs: vec![*glyph],
+                    sources: vec![source],
                 };
                 if let Some(last) = draws.last_mut()
-                    && last.run.font == run.font
-                    && last.run.line == run.line
-                    && last.run.size == run.size
-                    && last.run.coords == run.coords
-                    && last.run.skew == run.skew
-                    && last.run.synthetic_bold == run.synthetic_bold
+                    && last.run.font == atom.font
+                    && last.run.line == atom.line
+                    && last.run.size == atom.size
+                    && last.run.coords == atom.coords
+                    && last.run.skew == atom.skew
+                    && last.run.synthetic_bold == atom.synthetic_bold
                     && last.matrix == matrix
                     && last.opacity == opacity
                     && last.blur == blur
                     && last.color == color
-                    && last_fx_key == fx_key
+                    && (!has_fx_anim || last_fx_key == fx_key)
                 {
                     // One paint operation for equal poses retains the
                     // shaped run's coverage/compositing behavior at rest.
-                    last.run.glyphs.push(*glyph);
-                    last.run.sources.push(source);
+                    last.run.glyphs.extend(atom.glyphs);
+                    last.run.sources.extend(atom.sources);
                 } else {
-                    std::mem::swap(&mut last_fx_key, &mut fx_key);
+                    last_fx_key = fx_key;
                     draws.push(Draw {
-                        run: Run {
-                            line: run.line,
-                            font: run.font.clone(),
-                            size: run.size,
-                            coords: run.coords.clone(),
-                            synthetic_bold: run.synthetic_bold,
-                            skew: run.skew,
-                            glyphs: vec![*glyph],
-                            sources: vec![source],
-                        },
+                        run: atom,
                         data: data.clone(),
                         matrix,
                         opacity,
@@ -344,14 +331,15 @@ impl<'d> Scope<'_, 'd> {
             w: 0.0,
             h: layout.height,
         };
+        let outline = text_outline(&d);
         // Blank text has no ink: its box is the interaction box alone.
         let (rest, mut ink) = if tc.text.trim().is_empty() {
             (None, None)
         } else {
-            bounds(&draws, &tc.text, measure)
+            bounds(&draws, &tc.text, outline, measure)
         };
         let mut resting = rest.unwrap_or(empty);
-        let mut selection = resting_selection(&tc, &layout, rest);
+        let mut selection = resting_selection(&tc, &layout, rest.map(|r| grown(&r, outline)));
         if !state.styles.is_empty()
             && let Some(posed) = ink
         {
@@ -383,6 +371,7 @@ impl<'d> Scope<'_, 'd> {
             }
         }
         Ok(Frame {
+            content: d,
             layout,
             draws,
             selection,
@@ -395,7 +384,8 @@ impl<'d> Scope<'_, 'd> {
 }
 
 /// The resting styled ink box (no pose, hidden glyphs included) and the
-/// posed visible ink (transformed outline control boxes with blur reach),
+/// posed visible ink (transformed outline control boxes with the text's
+/// `outline` and blur reach),
 /// from one glyph box per glyph. `None` when no glyph has ink: blank text,
 /// or (posed) every glyph hidden by an animator. Glyphs of whitespace,
 /// controls and default-ignorables never have ink, even when a font gives
@@ -403,6 +393,7 @@ impl<'d> Scope<'_, 'd> {
 fn bounds(
     draws: &[Draw],
     text: &str,
+    outline: f64,
     measure: &mut dyn TextMeasure,
 ) -> (Option<Selection>, Option<Selection>) {
     let units: Vec<u16> = text.encode_utf16().collect();
@@ -437,11 +428,11 @@ fn bounds(
             let Some(ink) = measure.level2_ink(&draw.data, &draw.run, glyph.id) else {
                 continue;
             };
-            for (x, y) in [
-                (ink[0], ink[1]),
-                (ink[2], ink[1]),
-                (ink[0], ink[3]),
-                (ink[2], ink[3]),
+            for (x, y, dx, dy) in [
+                (ink[0], ink[1], -outline, -outline),
+                (ink[2], ink[1], outline, -outline),
+                (ink[0], ink[3], -outline, outline),
+                (ink[2], ink[3], outline, outline),
             ] {
                 let (x, y) = (x + glyph.x, y + glyph.y);
                 resting_box[0] = resting_box[0].min(x);
@@ -449,6 +440,7 @@ fn bounds(
                 resting_box[2] = resting_box[2].max(x);
                 resting_box[3] = resting_box[3].max(y);
                 if visible {
+                    let (x, y) = (x + dx, y + dy);
                     let (px, py) = (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
                     posed_box[0] = posed_box[0].min(px - pad);
                     posed_box[1] = posed_box[1].min(py - pad);
@@ -506,6 +498,10 @@ fn rect(b: [f64; 4]) -> Selection {
     }
 }
 
+fn grown(s: &Selection, by: f64) -> Selection {
+    rect([s.x0 - by, s.y0 - by, s.x1 + by, s.y1 + by])
+}
+
 fn union(a: &Selection, b: &Selection) -> Selection {
     rect([
         a.x0.min(b.x0),
@@ -550,20 +546,6 @@ mod tests {
             };
             assert_eq!(resting_selection(&auto, &layout, None).y1, 33.0);
         }
-    }
-
-    #[test]
-    fn level2_text_layers_are_found_in_every_composition() {
-        let doc =
-            |json: &str| pm_model::Document::new(Some(pm_model::json::parse(json).unwrap()), 1);
-        let found = level2_text_layers(&doc(
-            r#"{"layers":[{"id":"a","type":"text","compat":2},{"id":"b","type":"text"},
-                {"id":"c","type":"text","compat":1},{"id":"d","type":"image","compat":2}],
-               "comps":{"C1":{"layers":[{"id":"e","type":"text","compat":3}]},"C2":{}}}"#,
-        ));
-        assert_eq!(found, ["a", "e"]);
-        assert!(level2_text_layers(&doc(r#"{"layers":[{"id":"b","type":"text"}]}"#)).is_empty());
-        assert!(level2_text_layers(&pm_model::Document::new(None, 1)).is_empty());
     }
 
     #[test]
@@ -710,7 +692,7 @@ mod tests {
             blur: 0.0,
             color: JsValue::from("#fff"),
         };
-        let (resting, ink) = bounds(std::slice::from_ref(&draw), "A\u{2003}", &mut measure);
+        let (resting, ink) = bounds(std::slice::from_ref(&draw), "A\u{2003}", 0.0, &mut measure);
         let resting = resting.unwrap();
         assert_eq!((resting.x0, resting.x1), (0.5, 4.5));
         assert_eq!(ink.unwrap().x1, 4.5);

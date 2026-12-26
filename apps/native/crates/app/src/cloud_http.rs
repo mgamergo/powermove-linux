@@ -624,7 +624,8 @@ impl std::fmt::Debug for AeroAccount {
     }
 }
 impl pm_agents::inference::PowermoveAccount for AeroAccount {
-    fn ended(&self, rejected: pm_agents::inference::Session) {
+    fn ended_for(&self, rejected: &pm_agents::inference::Session) {
+        let rejected = rejected.clone();
         // Compare and forget on the same worker that signs in and signs out.
         let _ = self.0.submit(move |host| {
             host.session_ended(rejected);

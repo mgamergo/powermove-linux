@@ -10,11 +10,13 @@ use std::{
     },
 };
 
+mod cutout;
 pub(crate) mod hold;
 pub(crate) mod script;
+pub(crate) use cutout::CUTOUT as SCRIPT_CUTOUT;
 pub(crate) use script::{
-    CARD as SCRIPT_CARD, FrameStore, PROGRESS as SCRIPT_PROGRESS, RESULT as SCRIPT_RESULT, SHOW as SCRIPT_SHOW,
-    SKILLS as SCRIPT_SKILLS, STATE as SCRIPT_STATE, UI as SCRIPT_UI,
+    CARD as SCRIPT_CARD, MODEL as SCRIPT_MODEL, CODE3D as SCRIPT_CODE3D, FrameStore, PROGRESS as SCRIPT_PROGRESS, RESULT as SCRIPT_RESULT, SHOW as SCRIPT_SHOW,
+    SKILLS as SCRIPT_SKILLS, STATE as SCRIPT_STATE, UI as SCRIPT_UI, WATCH as SCRIPT_WATCH,
 };
 #[path = "aero_tools.rs"]
 pub mod aero_tools;
@@ -158,15 +160,31 @@ pub(crate) struct Active {
     /// A private `transport.seek` set `time`: it no longer follows the
     /// user's playhead (external sessions otherwise track it per call).
     own_time: bool,
-    default_comp: Option<String>,
+    /// The person's last message, whose playhead and selection these are.
+    pub(crate) asked: Option<pm_agents::launch::Asked>,
+    pub(crate) default_comp: Option<String>,
     focus_comp: Option<String>,
     comp_focus: std::collections::HashMap<Option<String>, Vec<String>>,
     known_layers: std::collections::HashSet<String>,
-    owned_scopes: Vec<Vec<pm_model::patch::PathPart>>,
-    observed_revision: u64,
-    steer_epoch: u64,
 }
 impl Active {
+    /// "Here" and "this" mean where the person was as they sent their
+    /// message, not where playback has got to since: the run's time and
+    /// selection start there, and move there again when they direct it.
+    fn follow(&mut self, host: &Automation, token: Option<&str>) {
+        let Some(asked) = token.and_then(|token| (host.agent_asked.as_ref()?)(token)) else {
+            return;
+        };
+        if self.project.as_deref() != Some(&asked.project)
+            || self.asked.as_ref().map(|a| a.message) == Some(asked.message)
+        {
+            return;
+        }
+        self.time = asked.time;
+        self.own_time = false;
+        self.focus = asked.selection.clone();
+        self.asked = Some(asked);
+    }
     fn editor_permits(&self, name: &str) -> bool {
         if self.internal {
             catalog::composition_names().iter().any(|tool| tool == name)
@@ -200,6 +218,8 @@ pub struct McpSession {
     /// While a script runs: Aero's Stop flag (if any), polled alongside
     /// `script_deadline` and `run_revoked()` during waits (pause, exports).
     script_halt: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// While a script runs that the model is still writing ([`crate::live`]).
+    script_live: Option<Arc<pm_runtime_v8::Live>>,
     /// Set by the transport when this connection's client is gone mid-call:
     /// its script halts and rolls back (w223).
     connection_lost: Arc<std::sync::atomic::AtomicBool>,
@@ -212,6 +232,26 @@ pub struct McpSession {
     /// Frames `pm.show` couldn't show this run (past the cap, or unknown):
     /// said in the script's result, never only in pm.show's return.
     pub(crate) script_not_shown: usize,
+    /// What the running script watched (`pm.watch`): each watch's digest,
+    /// frames and sound, as content blocks for its result.
+    pub(crate) script_watched: Vec<Value>,
+    /// What the running script's watches spent of its room.
+    pub(crate) script_watch_spent: crate::watch::Room,
+    /// Seconds of sound this session's watches handed its model (a session
+    /// outside a run's thread; a thread's count is the host's), and those
+    /// the running script holds for its result, taken from the count of
+    /// `heard_in` (its run's conversation, as found when they were taken).
+    pub(crate) heard: f64,
+    pub(crate) heard_held: f64,
+    pub(crate) heard_in: Option<(String, std::path::PathBuf)>,
+    /// The client's own name and version (`initialize`'s `clientInfo`):
+    /// what a client Powermove didn't launch is handed (`pm.watch`).
+    pub(crate) client: Option<(String, String)>,
+    /// The session began by itself on an outside client's first tool call
+    /// (no start_session): each edit is kept as it lands, one Undo step a
+    /// script, and a disconnect keeps them. A session the client started
+    /// itself still rolls back what it left unfinished.
+    pub(crate) implicit: bool,
     /// Where the running call's progress lines go (`pm.progress`): the
     /// transport sets it around a call whose client asked for progress.
     pub(crate) progress_sink: Option<Box<dyn FnMut(Value) + Send>>,
@@ -224,6 +264,8 @@ pub struct McpSession {
     /// The last script's returned value as JSON when it was too big to hand
     /// back whole (`pm.result.last()` / `pm.result.page(n)` read it).
     pub(crate) script_overflow: Option<String>,
+    /// The last script, when it failed and left nothing: what `fix` edits.
+    pub(crate) failed_script: Option<String>,
     /// The running script's starting focus, restored when it rolls back.
     pub(crate) script_focus: Option<script::FocusMark>,
     /// The open composition (id, name) at this session's last read: a read
@@ -348,17 +390,18 @@ fn next_writer() -> u32 {
     static NEXT: AtomicU32 = AtomicU32::new(1000);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
+/// The tools that edit the open project.
+const EDITS: [&str; 4] = ["apply_commands", "edit_layer_strips", "edit_video", "edit_3d"];
+/// What the kernel answers an edit planned on an older revision.
+const CHANGED: &str = "The project changed or has an open edit";
+
 impl McpSession {
     pub fn new(host: Arc<Mutex<Automation>>) -> Self {
-        Self::with_writer(host, next_writer())
-    }
-
-    fn with_writer(host: Arc<Mutex<Automation>>, writer: u32) -> Self {
         Self {
             host,
             active: None,
             agent_token: None,
-            writer,
+            writer: next_writer(),
             closed: false,
             pending: None,
             bypass_hold: false,
@@ -370,15 +413,24 @@ impl McpSession {
             rolled_back: false,
             script_deadline: None,
             script_halt: None,
+            script_live: None,
             connection_lost: Arc::default(),
             defer_reads: false,
             deferred: None,
             script_shown: Vec::new(),
             script_not_shown: 0,
+            script_watched: Vec::new(),
+            script_watch_spent: crate::watch::Room::NONE,
+            heard: 0.,
+            heard_held: 0.,
+            heard_in: None,
+            client: None,
+            implicit: false,
             progress_sink: None,
             script_frames: Arc::new(Mutex::new(FrameStore::default())),
             script_state: std::collections::BTreeMap::new(),
             script_overflow: None,
+            failed_script: None,
             script_focus: None,
             seen_comp: None,
             presenting: false,
@@ -403,7 +455,8 @@ impl McpSession {
             host.completion_ui_change(&owner, what);
         }
     }
-    /// Records a successful whole-window capture.
+    /// Nothing is left to look at: the whole window was captured, or this
+    /// run has no window it may capture.
     pub(crate) fn note_ui_capture(&mut self) {
         self.ui.verified_revision = self.ui.revision;
         self.ui.pending.clear();
@@ -414,6 +467,22 @@ impl McpSession {
             host.completion_ui_verified(&owner);
         }
     }
+    /// Whether this run still has to capture the window it changed. A run
+    /// without a project owes nothing while every window has a project.
+    pub fn owes_ui_capture(&self) -> bool {
+        if !self.ui.unverified() {
+            return false;
+        }
+        if self.active.as_ref().is_none_or(|session| session.project.is_some()) {
+            return true;
+        }
+        let surfaces = self.host.lock().ok().and_then(|host| host.surfaces.clone());
+        !surfaces.is_some_and(|surfaces| {
+            surfaces
+                .call("get_panel_layout", None, &json!({}))
+                .is_err_and(|e| e.is_no_window())
+        })
+    }
     /// The interface verification state (for completion gates).
     pub fn ui_verification(&self) -> &UiVerification {
         &self.ui
@@ -423,18 +492,9 @@ impl McpSession {
     pub fn take_rolled_back(&mut self) -> bool {
         std::mem::take(&mut self.rolled_back)
     }
-    /// What an agent sees: `run_script` (typed against this session's live
-    /// registry) and the few tools a script can't replace. Every other tool
-    /// stays callable by name for clients that already use it.
+    /// What an agent sees, typed against this session's live registry.
     pub fn tools(&self) -> Value {
-        let mut tools = Vec::with_capacity(crate::script::AGENT_TOOLS.len() + 1);
-        tools.push(crate::script::spec_for(&self.script_registry()));
-        tools.extend(
-            catalog::callable_tools()
-                .filter(|t| crate::script::AGENT_TOOLS.contains(&t["name"].as_str().unwrap_or("")))
-                .cloned(),
-        );
-        Value::Array(tools)
+        crate::script::listing_for(&self.script_registry())
     }
     pub(crate) fn note_eval_playhead(&mut self, time: f64) {
         if let Some(active) = &mut self.active {
@@ -444,6 +504,68 @@ impl McpSession {
 
     pub fn set_agent_run(&mut self, token: &str) {
         self.agent_token = Some(token.to_owned());
+    }
+    /// The client's own name and version, as `initialize` gave them.
+    pub fn set_client(&mut self, name: &str, version: &str) {
+        self.client = Some((name.to_owned(), version.to_owned()));
+    }
+    /// The name this session's comments are signed with: the provider of a run
+    /// Powermove launched, else what the client calls itself.
+    fn comment_name(&self) -> String {
+        if self.agent_token.as_deref().and_then(pm_agents::launch::grants::provider).is_some() {
+            return agent_name(self.agent_token.as_deref()).to_owned();
+        }
+        let name = self.client.as_ref().map_or("", |(name, _)| name.trim());
+        match name.to_ascii_lowercase() {
+            n if n.contains("claude") => "Claude".into(),
+            n if n.contains("codex") => "Codex".into(),
+            n if n.is_empty() => "Agent".into(),
+            _ => name.chars().take(40).collect(),
+        }
+    }
+    /// Who watches through this session (`pm.watch`): a run Powermove
+    /// launched by its provider and model, else the client by its name. GPT
+    /// through Codex reads single frames; Claude, Aero and clients Powermove
+    /// doesn't know read contact sheets. Only a model that hears gets sound;
+    /// one that doesn't, or may not, gets what was said.
+    pub(crate) fn viewer(&self) -> crate::watch::Viewer {
+        use crate::watch::{Layout, Viewer};
+        use pm_agents::{Provider, hearing::CODEX_PASSES, launch::grants};
+        let viewer = |layout, hears: std::result::Result<String, String>| Viewer {
+            reads: hears.as_ref().map_or(true, |how| how == CODEX_PASSES),
+            layout,
+            hears,
+            sound_left: crate::watch::CONVERSATION_SOUND_SECONDS_MAX,
+        };
+        let token = self.agent_token.as_deref();
+        if let Some(provider) = token.and_then(grants::provider) {
+            return viewer(
+                if provider == Provider::Chatgpt { Layout::Frames } else { Layout::Sheets },
+                token.and_then(grants::hearing).unwrap_or_else(|| Err("this run's model is unknown".into())),
+            );
+        }
+        let (name, version) = self.client.clone().unwrap_or_default();
+        let name = name.to_ascii_lowercase();
+        if name.contains("codex") {
+            let mut parts = version.split('.').map(|p| p.trim().parse::<u32>().unwrap_or(0));
+            let passes = (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) >= (0, 169);
+            return viewer(
+                Layout::Frames,
+                if passes {
+                    Ok(CODEX_PASSES.into())
+                } else {
+                    Err(format!("Codex {version} passes no sound on (0.169 and later do)"))
+                },
+            );
+        }
+        viewer(
+            Layout::Sheets,
+            Err(if name.contains("claude") {
+                "Claude models take text and images, not sound".into()
+            } else {
+                "this client isn't known to take sound".into()
+            }),
+        )
     }
     pub fn call(&mut self, name: &str, args: Value) -> Value {
         if std::env::var_os("PM_MCP_TIMING").as_deref() != Some(std::ffi::OsStr::new("1")) {
@@ -464,15 +586,20 @@ impl McpSession {
         );
         result
     }
+    /// Reads where the person was as they sent their last message, before a
+    /// call and never inside a script: its own time stays where it put it.
+    pub(crate) fn follow_the_person(&mut self) {
+        if let Some(active) = &mut self.active
+            && self.agent_token.is_some()
+            && let Ok(host) = self.host.lock()
+        {
+            active.follow(&host, self.agent_token.as_deref());
+        }
+    }
     fn call_tool(&mut self, name: &str, args: Value) -> Value {
+        self.follow_the_person();
         if name == crate::script::TOOL {
             return self.call_script(&args);
-        }
-        if name == "project_memory" && self.pending.is_none() {
-            return match self.project_memory(&args) {
-                Ok(value) => crate::success_model(&value),
-                Err(error) => failure(error),
-            };
         }
         match self.dispatch(name, &args) {
             Ok(v) if name == "render_effect_lab" && v.is_array() => crate::effect_lab::result(v),
@@ -500,43 +627,6 @@ impl McpSession {
             }),
             Err(e) => failure(e),
         }
-    }
-    /// No schema admission, as on main: the session and memory switch refuse
-    /// first, and a JavaScript slice's lone surrogate is kept (tests/wave4.rs,
-    /// tests/main_memory.rs).
-    fn project_memory(&mut self, args: &Value) -> Result<pm_model::Value> {
-        self.check_agent_grant()?;
-        if self.closed {
-            return Err(Error::invalid("This MCP connection is closed."));
-        }
-        self.retire_replaced_document()?;
-        if self.active.is_none() && self.agent_token.is_some() {
-            self.auto_start_agent_session()?;
-        }
-        let session = self
-            .active
-            .as_ref()
-            .ok_or_else(|| Error::invalid("Call start_session before using Powermove tools."))?;
-        if session.access == "editor" && !session.editor_permits("project_memory") {
-            return Err(Error::invalid(
-                "This connection can only inspect the project.",
-            ));
-        }
-        if session.context == "app"
-            && session.project.is_none()
-            && !catalog::permits("app", "project_memory")
-        {
-            return Err(Error::invalid(
-                "This agent has no project attached. Open a project to use composition tools.",
-            ));
-        }
-        let id = session
-            .project
-            .as_deref()
-            .ok_or_else(|| Error::invalid("This tool requires an attached project."))?;
-        let mut host = Automation::fenced(&self.host, session.document)?;
-        assert_project(session, &host, id)?;
-        host.project_memory(id, args, self.writer)
     }
     fn run_revoked(&self) -> bool {
         self.agent_token.as_deref().is_some_and(|token| {
@@ -635,6 +725,32 @@ impl McpSession {
         }
         Ok(())
     }
+    /// An app run works in one composition wherever the person goes. One it
+    /// opens itself is where it works from then on.
+    fn follow_own_open(&mut self, args: &Value) -> Result<()> {
+        let opens = args["commands"]
+            .as_array()
+            .is_some_and(|all| all.iter().any(|c| c["type"] == "open_composition"));
+        let Some(active) = self.active.as_mut().filter(|_| opens && self.agent_token.is_some())
+        else {
+            return Ok(());
+        };
+        let Some(project) = active.project.as_deref() else {
+            return Ok(());
+        };
+        let host = Automation::fenced(&self.host, active.document)?;
+        let now = views::open_composition(&host, project)?;
+        active.default_comp = Some(now.0.clone());
+        self.seen_comp = Some(now);
+        Ok(())
+    }
+
+    /// Says once that the person opened another composition.
+    fn composition_change(&self, seen: Option<&(String, String)>, now: &(String, String)) -> Option<Value> {
+        let pinned = self.active.as_ref().and_then(|s| s.default_comp.as_deref());
+        views::composition_change(seen, now, pinned.filter(|_| self.agent_token.is_some()))
+    }
+
     pub fn dispatch(&mut self, name: &str, args: &Value) -> Result<Value> {
         self.check_agent_grant()?;
         if !self.take_hold(name == "finish_session")? {
@@ -659,10 +775,46 @@ impl McpSession {
                 None
             } else { Some(self.capture_ui_snapshot()) }
         } else { None };
-        let mut result = self.dispatch_inner(name, args)?;
-        if let Some(before) = before { self.record_interface_change(before)?; }
-        if name == "capture_panel" && verifies_window(args["panelId"].as_str().unwrap_or_default())
+        let whole_window = name == "capture_panel"
+            && verifies_window(args["panelId"].as_str().unwrap_or_default());
+        let mut ran = self.dispatch_inner(name, args);
+        // The person edited between an agent's edit being planned and landing:
+        // none of it applied, so it is planned again on what is there now.
+        for _ in 0..3 {
+            if self.agent_token.is_none()
+                || !EDITS.contains(&name)
+                || !ran.as_ref().is_err_and(|e| e.message.contains(CHANGED))
+            {
+                break;
+            }
+            if let Some(held) = self.defer_if_touched(name, args)? {
+                return Ok(held);
+            }
+            ran = self.dispatch_inner(name, args);
+        }
+        if ran.is_ok() && name == "apply_commands" {
+            self.follow_own_open(args)?;
+        }
+        if let Err(e) = &mut ran
+            && let Some((_, layer)) = e.message.split_once("Layer not found or ambiguous: ")
+            && let Some(active) = &self.active
+            && let Some(project) = &active.project
+            && let Ok(host) = Automation::fenced(&self.host, active.document)
+            && let Ok(view) = host.original_view(project)
+            && let Some(hint) = view.snapshot.root().and_then(|r| views::layer_elsewhere(r, layer))
         {
+            e.message = format!("{}. {hint}", e.message);
+        }
+        let mut result = match ran {
+            Err(e) if whole_window && e.is_no_window() => {
+                // There is no picture this run may take, so none is owed.
+                self.note_ui_capture();
+                return Err(e);
+            }
+            result => result?,
+        };
+        if let Some(before) = before { self.record_interface_change(before)?; }
+        if whole_window {
             self.note_ui_capture();
         } else if changes_visible_ui(name, args) {
             self.note_ui_change(name);
@@ -701,10 +853,19 @@ impl McpSession {
                 None
             };
             let mode = commands::EditMode::parse(args)?;
-            let cleaned = commands::prepare_edits(args, mode)?;
+            let mut cleaned = commands::prepare_edits(args, mode)?;
+            commands::sign_comments(&mut cleaned, &self.comment_name());
             let needs_definitions = cleaned.iter().filter_map(|c| c.as_ref().ok()).any(|c| {
                 matches!(c["type"].as_str(), Some("add_effect" | "set_transition"))
             });
+            // A composition opened from its own handle changes the project, not
+            // the composition staged here.
+            if comp_arg.is_some()
+                && cleaned.iter().flatten().any(|c| c["type"] == "open_composition")
+            {
+                self.flush_script_staging(None)?;
+                return Ok(None);
+            }
             let mut staging = self.script_frames.lock().unwrap().staging.take();
             if staging.is_none() && !self.script_frames.lock().unwrap().script_committed {
                 return Ok(None);
@@ -905,7 +1066,7 @@ impl McpSession {
                             views::open_composition_from_snapshot(&snap, &staging.project)
                     {
                         if let Some(changed) =
-                            views::composition_change(self.seen_comp.as_ref(), &now)
+                            views::composition_change(self.seen_comp.as_ref(), &now, None)
                         {
                             result["compositionChanged"] = changed;
                         }
@@ -1034,8 +1195,6 @@ impl McpSession {
         tx.changed |= changed;
         tx.interleaved |= ack.folded.is_some();
         session.baseline = ack.revision;
-        session.observed_revision = ack.revision;
-        observe_foreign(session, &host, &id);
         if let Some(owner) = &session.owner {
             let interleaved = session.transaction.as_ref().is_some_and(|tx| tx.interleaved);
             host.completion_edit(owner, revision, ack.revision, interleaved);
@@ -1053,11 +1212,6 @@ impl McpSession {
         if self.script_frames.lock().unwrap().staging.is_some() {
             self.flush_script_staging(None)?;
         }
-        if name == "project_memory" {
-            return self
-                .project_memory(args)
-                .and_then(crate::memory_admission::unicode);
-        }
         if self.closed {
             return Err(Error::invalid("This MCP connection is closed."));
         }
@@ -1071,6 +1225,10 @@ impl McpSession {
                 return Err(Error::invalid("No MCP session is active."));
             }
             return self.finish(args["commit"] == true);
+        }
+        // A session that began by itself is not in the way of another project.
+        if self.implicit && ["create_project", "open_project"].contains(&name) {
+            self.finish(true)?;
         }
         let shared = self.host.clone();
         let mut host = Automation::fenced(
@@ -1112,7 +1270,7 @@ impl McpSession {
             }
             return Ok(result);
         }
-        if self.active.is_none() && self.agent_token.is_some() {
+        if self.active.is_none() && self.starts_itself() {
             drop(host);
             self.auto_start_agent_session()?;
             host = Automation::fenced(
@@ -1155,6 +1313,18 @@ impl McpSession {
                 "This run has Composition-only access. Switch Approvals to Supervised, Auto, or Full access to use this tool."
             } else {
                 "This connection can only inspect the project."
+            }));
+        }
+        // A file by path is outside the project: Composition-only access
+        // and an inspecting connection read the project's media, no files.
+        if session.access == "editor"
+            && matches!(name, "probe_media" | "sample_media_frames" | "media_contact_sheet" | "media_waveform" | "transcribe_media")
+            && [&args["path"], &args["align"]["path"]].iter().any(|p| p.as_str().is_some_and(|p| !p.trim().is_empty()))
+        {
+            return Err(Error::invalid(if session.internal {
+                "This run has Composition-only access, which reads no files: read the project's media or its clips. Switch Approvals to Supervised, Auto, or Full access to read a file by path."
+            } else {
+                "This connection reads the project's media, not files by path."
             }));
         }
         if session.context == "app" && session.project.is_none() && !catalog::permits("app", name) {
@@ -1665,36 +1835,24 @@ impl McpSession {
             let project = session
                 .project
                 .as_deref()
-                .map(|id| host.view(id))
+                .map(|id| host.read_document(id))
                 .transpose()?;
-            let layers = project
-                .as_ref()
-                .map(|p| crate::integrity::layers(&p.snapshot))
-                .transpose()?
-                .unwrap_or_default();
-            let live: std::collections::HashSet<_> = crate::integrity::layer_ids(layers).collect();
-            let invalid = || {
-                Error::invalid(
-                    "Select existing layer IDs from get_project_state. No selection was changed.",
-                )
-            };
-            let ids = args["layerIds"].as_array().ok_or_else(invalid)?;
+            let ids = args["layerIds"].as_array().filter(|ids| ids.iter().all(|id| {
+                id.is_string() && project.as_ref().and_then(|p| p["layers"].as_array()).is_some_and(|layers| layers.iter().any(|layer| layer["id"] == *id))
+            })).ok_or_else(|| Error::invalid("Select existing layer IDs from get_project_state. No selection was changed."))?;
             Some(
                 ids.iter()
-                    .map(|id| {
-                        id.as_str()
-                            .filter(|id| live.contains(*id))
-                            .map(str::to_owned)
-                            .ok_or_else(invalid)
-                    })
-                    .collect::<Result<Vec<_>>>()?,
+                    .map(|id| id.as_str().unwrap().to_owned())
+                    .collect::<Vec<_>>(),
             )
         } else {
             None
         };
         let command_edits = if name == "apply_commands" {
             let mode = commands::EditMode::parse(args)?;
-            Some((mode, commands::prepare_edits(args, mode)?))
+            let mut edits = commands::prepare_edits(args, mode)?;
+            commands::sign_comments(&mut edits, &self.comment_name());
+            Some((mode, edits))
         } else {
             if name != "select_layers" {
                 catalog::validate(name, args)?;
@@ -1757,9 +1915,18 @@ impl McpSession {
                 views::timeline(&host, &id, args)?
             };
             if name == "get_project_state" {
+                // To an app run the open composition is the one it works in.
+                if self.agent_token.is_some()
+                    && let Some(own) = &session.default_comp
+                {
+                    for comp in result["compositions"].as_array_mut().into_iter().flatten() {
+                        comp["open"] = json!(comp["id"] == own.as_str());
+                    }
+                }
                 if args.get("compositionId").is_none() {
                     let now = views::open_composition(&host, &id)?;
-                    if let Some(changed) = views::composition_change(self.seen_comp.as_ref(), &now)
+                    let pinned = session.default_comp.as_deref().filter(|_| self.agent_token.is_some());
+                    if let Some(changed) = views::composition_change(self.seen_comp.as_ref(), &now, pinned)
                     {
                         result["compositionChanged"] = changed;
                     }
@@ -2125,10 +2292,7 @@ impl McpSession {
                 });
                 let revision = host.revision(&id)?;
                 if expected != revision {
-                    let current = host.view(&id)?;
-                    let layers = crate::integrity::layers(&current.snapshot)?;
-                    let live: std::collections::HashSet<_> =
-                        crate::integrity::layer_ids(layers).collect();
+                    let current = host.read_document(&id)?;
                     for command in args["commands"].as_array().into_iter().flatten() {
                         let target = command["target"]
                             .as_str()
@@ -2136,7 +2300,13 @@ impl McpSession {
                             .or_else(|| session.focus.first().map(String::as_str));
                         if let Some(target) = target
                             && session.known_layers.contains(target)
-                            && !live.contains(target)
+                            && !["layers", "compositions"].into_iter().any(|list| {
+                                current[list]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .any(|entry| entry["id"] == target)
+                            })
                         {
                             return Err(Error {
                                 code: "target_removed".into(),
@@ -2413,7 +2583,10 @@ impl McpSession {
                                             let root = v.snapshot.root()?;
                                             let location = pm_kernel::model::find_layer(root, target)?;
                                             let layer = pm_kernel::model::layer_at(root, &location)?;
-                                            layer.get("from")?.as_f64()
+                                            match layer.get("from")?.kind() {
+                                                pm_model::NodeKind::Number(n) => Some(*n),
+                                                _ => None,
+                                            }
                                         })
                                     })
                                     .unwrap_or(0.)
@@ -2450,10 +2623,12 @@ impl McpSession {
                 // found still meet and no recording plays twice at once,
                 // unless it placed those clips on purpose. One that breaks
                 // it is put back and refused with what broke (w258).
-                if ack.revision != revision && name != "edit_3d" {
-                    let after = host.view(&id)?;
-                    let broken =
-                        crate::integrity::check_edit(name, args, &view.snapshot, &after.snapshot)?;
+                if ack.revision != revision && name != "edit_3d" && crate::integrity::may_move_clips(name, args) {
+                    let before = crate::automation::document_json(&view.snapshot)?;
+                    let after = host.read_document(&id)?;
+                    let fps = after["fps"].as_f64().or(before["fps"].as_f64()).unwrap_or(30.);
+                    let placed = crate::integrity::placed(name, args, &before, &after);
+                    let broken = crate::integrity::broken(&before, &after, &placed, fps);
                     if !broken.is_empty() {
                         let restored = host.restore(
                             &id,
@@ -2489,7 +2664,6 @@ impl McpSession {
                 tx.changed |= changed;
                 // Folded foreign gestures retain their own normal undo entry.
                 tx.interleaved |= ack.folded.is_some();
-                observe_foreign(session, &host, &id);
                 if let Some(owner) = &session.owner {
                     let interleaved = session.transaction.as_ref().is_some_and(|tx| tx.interleaved);
                     host.completion_edit(owner, revision, ack.revision, interleaved);
@@ -2541,7 +2715,7 @@ impl McpSession {
     /// Renderer/document replacement ends the run, not the external connection.
     /// Never restore an old snapshot into a replacement document. Preserve staged
     /// files even when archival fails; cleanup cannot replace the primary loss.
-    fn retire_replaced_document(&mut self) -> Result<()> {
+    pub(crate) fn retire_replaced_document(&mut self) -> Result<()> {
         let replaced = if let Some(session) = self.active.as_ref() {
             if let Some(id) = session.project.as_deref() {
                 let host = self
@@ -2564,11 +2738,32 @@ impl McpSession {
                     "MCP replaced-document workspace retained after archive failure: {error}"
                 );
             }
+            // What was asked for was meant for that document, not for
+            // whichever is open now: the next call begins there knowingly.
+            if std::mem::take(&mut self.implicit) {
+                return Err(Error::conflict(
+                    "The project this connection was working in was closed or reopened, so nothing ran. Call again to work in the project that is open now, reading it first.",
+                ));
+            }
         }
         Ok(())
     }
+    /// What `initialize` tells this client's model.
+    pub fn client_instructions(&self) -> Option<String> {
+        crate::transport::client_instructions(
+            self.agent_token.is_some(),
+            self.client.as_ref().map(|(name, _)| name.as_str()),
+        )
+    }
+    /// Whether a tool call may begin the session: a run Powermove launched,
+    /// or an outside client that said who it is when it connected. A model
+    /// spent a request on start_session, one on finish_session, and often one
+    /// more finding out that it had to.
+    pub(crate) fn starts_itself(&self) -> bool {
+        self.agent_token.is_some() || self.client.is_some()
+    }
     pub(crate) fn auto_start_agent_session(&mut self) -> Result<()> {
-        if self.active.is_some() || self.agent_token.is_none() || self.closed {
+        if self.active.is_some() || !self.starts_itself() || self.closed {
             return Ok(());
         }
         let context = {
@@ -2592,6 +2787,7 @@ impl McpSession {
             "context": context,
             "includeExtensionStaging": true,
         }))?;
+        self.implicit = self.agent_token.is_none();
         Ok(())
     }
 
@@ -2637,10 +2833,9 @@ impl McpSession {
             && view.is_some()
             && let Some(id) = session.project.as_deref()
         {
-            let input = crate::memory::into_agent_snapshot(host.read_document_model(id)?);
+            let input = crate::memory::agent_snapshot_model(&host.read_document_model(id)?);
             result["project"] = json_value(&input);
         }
-        result["instructions"] = json!(pm_agents::AGENT_INSTRUCTIONS);
         if session.access == "editor" {
             result["situation"] = json!(
                 "Planning only: read with run_script and look with render_frames; edits are refused in this session."
@@ -2670,7 +2865,12 @@ impl McpSession {
             if self.agent_token.is_some() {
                 return self.reuse_active_session(args);
             }
-            return Err(Error::invalid("Finish the current MCP session first."));
+            if !self.implicit {
+                return Err(Error::invalid("Finish the current MCP session first."));
+            }
+            // The one that began by itself gives way, its edits kept.
+            crate::validation::session("start_session", args)?;
+            self.finish(true)?;
         }
         crate::validation::session("start_session", args)?;
         let mut host = self
@@ -2748,7 +2948,7 @@ impl McpSession {
             access != "editor" || context == "app" || granted.is_some() || include_extension_staging;
         let has_workspace = has_workspace && self.aero_project.is_none();
         let input = if (has_workspace || full) && let Some(id) = &project {
-            crate::memory::into_agent_snapshot(host.read_document_model(id)?)
+            crate::memory::agent_snapshot_model(&host.read_document_model(id)?)
         } else {
             pm_model::Value::Object(pm_model::Map::new())
         };
@@ -2756,9 +2956,12 @@ impl McpSession {
             result["project"] = json_value(&input);
         }
         // Every agent's instructions, word for word (pm-agents
-        // agent/instructions.md); what is particular to this session is
-        // its situation.
-        result["instructions"] = json!(pm_agents::AGENT_INSTRUCTIONS);
+        // agent/instructions.md), for a client that may not show its model
+        // the ones `initialize` gave it. A run Powermove launched has them in
+        // its prompt. What is particular to this session is its situation.
+        if self.agent_token.is_none() {
+            result["instructions"] = json!(pm_agents::AGENT_INSTRUCTIONS);
+        }
         if access == "editor" {
             result["situation"] = json!(
                 "Planning only: read with run_script and look with render_frames; edits are refused in this session."
@@ -2778,11 +2981,14 @@ impl McpSession {
             static TOOL_DOCS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
             std::fs::write(
                 root.join("api/mcp-tools.json"),
-                TOOL_DOCS.get_or_init(|| Value::Array(catalog::served_tools()).to_string()),
+                TOOL_DOCS.get_or_init(|| json!(catalog::served_tools()).to_string()),
             )?;
             // The full typed API for this project, to read or search.
             let registry = host.script_registry(project.as_deref());
-            std::fs::write(root.join("api/pm.d.ts"), registry.full_declarations())?;
+            std::fs::write(
+                root.join("api/pm.d.ts"),
+                crate::script::declarations(&registry),
+            )?;
             let staging = root.join("extensions");
             attach_workspace_metadata(
                 &mut result,
@@ -2827,10 +3033,10 @@ impl McpSession {
         };
         let time = project.as_deref().map_or(0., |id| host.playhead(id));
         let known_layers = view
-            .as_ref()
-            .and_then(|v| v.snapshot.root())
-            .map(|root| pm_kernel::model::layer_ids(root, None))
-            .unwrap_or_default();
+            .iter()
+            .flat_map(|v| v.snapshot.layers(None))
+            .map(|layer| layer.id)
+            .collect();
         let focus = view.as_ref().map_or_else(Vec::new, |v| v.selection.layers().to_vec());
         let default_comp = view.as_ref().and_then(|v| v.snapshot.open_comp());
         self.writer = next_writer();
@@ -2839,7 +3045,6 @@ impl McpSession {
         {
             host.agent_turn(id, self.writer, true)?;
         }
-        let steer_epoch = project.as_deref().map_or(0, crate::coedit::steer_epoch);
         self.panel_lease = Some(crate::panel_lease::Lease::new());
         // pm.state carries over from this project's earlier sessions in the
         // same agent run (an external client's turns are one run each per
@@ -2871,15 +3076,16 @@ impl McpSession {
             panel_actions: false,
             time,
             own_time: false,
+            asked: None,
             default_comp: default_comp.clone(),
             focus_comp: default_comp,
             comp_focus: Default::default(),
             known_layers,
-            owned_scopes: Vec::new(),
-            observed_revision: baseline,
-            steer_epoch,
             focus,
         });
+        if let Some(active) = &mut self.active {
+            active.follow(&host, self.agent_token.as_deref());
+        }
         Ok(result)
     }
     pub fn finish(&mut self, commit: bool) -> Result<Value> {
@@ -2898,6 +3104,7 @@ impl McpSession {
             host.keep_script_overflow(state_key(id, active.owner.as_deref()), self.script_overflow.take());
         }
         self.script_overflow = None;
+        let implicit = std::mem::take(&mut self.implicit);
         let Some(mut session) = self.active.take() else {
             return Ok(json!({"changed":false}));
         };
@@ -2920,6 +3127,10 @@ impl McpSession {
                 let Some(tx) = session.transaction.as_ref() else {
                     return Ok(json!({"changed":session.committed}));
                 };
+                // Its scripts are each an Undo step already: they stay so.
+                if commit && implicit {
+                    return Ok(json!({"changed": session.committed || tx.changed}));
+                }
                 if commit {
                     let history = checkpoint(&mut session, &mut host, &id, agent)?;
                     return Ok(
@@ -3104,7 +3315,11 @@ impl McpSession {
         self.cancel_hold();
         // In-app Stop preserves every acknowledged edit. Explicit rollback
         // and external MCP disconnect retain their existing contract.
-        let result = self.finish(self.agent_token.is_some()).map(|_| ());
+        // An outside client that never opened a session asked for nothing to
+        // be undone when it leaves.
+        let result = self
+            .finish(self.agent_token.is_some() || self.implicit)
+            .map(|_| ());
         self.closed = true;
         result
     }
@@ -3156,20 +3371,21 @@ fn attach(
     }
     let baseline = host.revision(id)?;
     let default_comp = view.snapshot.open_comp();
-    active.known_layers = crate::integrity::layer_ids(crate::integrity::layers(&view.snapshot)?)
-        .map(std::borrow::Cow::into_owned)
+    active.known_layers = host.read_document(id)?["layers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|l| l["id"].as_str().map(str::to_owned))
         .collect();
     active.document = Some(view.document);
     active.baseline = baseline;
-    active.observed_revision = baseline;
     active.time = host.playhead(id);
     active.own_time = false;
+    active.asked = None;
     active.focus = view.selection.layers().to_vec();
     active.focus_comp = default_comp.clone();
     active.default_comp = default_comp;
     active.comp_focus.clear();
-    active.owned_scopes.clear();
-    active.steer_epoch = crate::coedit::steer_epoch(id);
     if agent {
         host.agent_turn(id, writer, true)?;
     }
@@ -3184,80 +3400,7 @@ fn assert_project(session: &Active, host: &Automation, id: &str) -> Result<()> {
     }
     Ok(())
 }
-fn observe_foreign(session: &mut Active, host: &Automation, id: &str) {
-    let Some(app) = host.coedit_host() else {
-        return;
-    };
-    let Some(publication) = app.kernel.published(id) else {
-        return;
-    };
-    // An open gesture is provisional. Its immutable starting revision is the
-    // committed frontier, even when another composition commits meanwhile.
-    let frontier = publication
-        .entry_before
-        .as_ref()
-        .map_or(publication.revision(), |before| before.revision);
-    let mut human_paths = Vec::new();
-    let mut gesture_paths: Vec<Vec<pm_model::patch::PathPart>> = Vec::new();
-    let mut entry_id = None;
-    for change in publication
-        .changes
-        .iter()
-        .filter(|c| c.revision > session.observed_revision && c.revision <= frontier)
-    {
-        match &change.cause {
-            pm_kernel::ChangeCause::Write {
-                origin: Origin::Interface,
-                entry: Some(entry),
-                ..
-            } => {
-                if entry_id != Some(*entry) {
-                    human_paths.append(&mut gesture_paths);
-                    entry_id = Some(*entry);
-                }
-                gesture_paths.extend(change.ops.iter().map(|o| o.path().to_vec()));
-            }
-            pm_kernel::ChangeCause::GestureStep { .. } => {
-                gesture_paths.extend(change.ops.iter().map(|o| o.path().to_vec()));
-            }
-            pm_kernel::ChangeCause::Revert { .. }
-            | pm_kernel::ChangeCause::GestureCancel { .. } => {
-                // Cancel erases only provisional ownership, never an earlier
-                // committed edit to that same path.
-                gesture_paths.retain(|path| {
-                    !change
-                        .ops
-                        .iter()
-                        .any(|op| path.starts_with(op.path()) || op.path().starts_with(path))
-                });
-            }
-            pm_kernel::ChangeCause::Write {
-                origin: Origin::Interface,
-                ..
-            }
-            | pm_kernel::ChangeCause::Edit {
-                origin: Origin::Interface,
-                ..
-            }
-            | pm_kernel::ChangeCause::Restore {
-                origin: Origin::Interface,
-                ..
-            }
-            | pm_kernel::ChangeCause::Undo { .. }
-            | pm_kernel::ChangeCause::Redo { .. } => {
-                human_paths.append(&mut gesture_paths);
-                entry_id = None;
-                human_paths.extend(change.ops.iter().map(|o| o.path().to_vec()));
-            }
-            _ => {}
-        }
-    }
-    human_paths.append(&mut gesture_paths);
-    session.owned_scopes.extend(human_paths);
-    session.observed_revision = frontier;
-}
 fn refresh(session: &mut Active, host: &mut Automation, id: &str, writer: u32) -> Result<()> {
-    observe_foreign(session, host, id);
     let revision = host.revision(id)?;
     session.baseline = revision;
     if let Some(tx) = &mut session.transaction

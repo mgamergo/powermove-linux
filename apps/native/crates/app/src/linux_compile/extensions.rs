@@ -28,6 +28,7 @@ impl Host {
     }
     pub fn set_window_shown(&self, _shown: bool) {}
     pub fn shell_state(&self, _state: serde_json::Value) {}
+    pub fn answer(&self, _answer: u64, _value: serde_json::Value) {}
 }
 
 impl Extensions {

@@ -255,11 +255,7 @@ impl NotesHost for Kernel<'_> {
         }
     }
 }
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
+use pm_kernel::locks::now_ms;
 
 pub(crate) fn panel<H: NotesPanelController>(
     v: &mut H,

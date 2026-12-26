@@ -1,7 +1,8 @@
 import { beforeAll, test, expect } from "bun:test";
 import { ViewerPanel, type ViewerActions } from "../panel";
-import { snapshot, zoomTitle, resolutionTitle, percent } from "../contract";
+import { snapshot, zoomTitle, resolutionTitle } from "../contract";
 import type { ViewerSnapshot } from "../contract";
+import { changes, read } from "../../../test/reader";
 import { binaries, fixture, recorder, replay } from "./helpers";
 
 // A cold Rust build is setup work, not part of a five-second UI assertion.
@@ -10,187 +11,237 @@ beforeAll(() => {
 }, 120_000);
 
 const actions: ViewerActions = { drive() {}, open() {}, command() {} };
-const cases: [string, (s: ViewerSnapshot) => void][] = [
+async function show(change: (s: ViewerSnapshot) => void = () => {}) {
+  const state = fixture();
+  change(state);
+  const { root, commits } = recorder();
+  await root.render(<ViewerPanel state={snapshot(state)} actions={actions} />);
+  const native = replay(commits).at(-1);
+  expect(native.accepted).toBe(true);
+  expect(native.wireDiagnostics).toEqual([]);
+  for (const appearance of native.appearances)
+    expect(appearance.diagnostics).toEqual([]);
+  const reading = read(commits);
+  const { nodes } = root.inspect();
+  await root.dispose();
+  const canvas = nodes.find((n) => n.props.id === "viewer.canvas")?.props;
+  return { ...reading, canvas };
+}
+const usual = await show();
+const STILL: NonNullable<ViewerSnapshot["host"]["source"]> = {
+  id: "a",
+  name: "Still.png",
+  kind: "image",
+  time: 0,
+  duration: null,
+  playing: false,
+  epoch: "1",
+};
+const ZOOMS =
+  "5 % | 12.5 % | 25 % | 50 % | 100 % | 200 % | 400 % | 800 % | Zoom In | Zoom Out | Actual Size | Fit Composition";
+const POPUPS = [
+  'ComboBox "Channels, RGB" = "RGB" (Channels): RGB | Red | Green | Blue | Alpha | Alpha Overlay',
+  `ComboBox "Zoom, Fit, 54 percent" = "Fit (54 %)" (Zoom): Fit (54 %) | ${ZOOMS}`,
+  'ComboBox "Preview resolution, Auto, currently Half" = "Auto" (Preview Resolution): Auto | Full | Half | Quarter',
+  '"Auto (Half)"',
+];
+const canvas = (selected = "2 layers") => [
+  `Group "Viewer" = "Launch Film, 54 percent, Half resolution, ${selected} selected"`,
+  'GenericContainer "Extension overlays"',
+  'GenericContainer "Transform gizmos"',
+  'GenericContainer "Comments"',
+];
+
+test("a docked composition: time, transport, the three pop-ups, then the picture", () => {
+  expect(usual.lines).toEqual([
+    '"Current time"',
+    '"00:00:02:22"',
+    '"00:00:20:00"',
+    'Group "Transport"',
+    'Button "Go to Start" (Go to Start (Home))',
+    'Button "Previous Frame" (Previous Frame (←))',
+    'Button "Play" (Play (Space))',
+    'Button "Next Frame" (Next Frame (→))',
+    'Button "Go to End" (Go to End (End))',
+    'Button "Loop Playback" off',
+    ...POPUPS,
+    ...canvas(),
+  ]);
+});
+
+test("without a project, only the way to open one", async () => {
+  const none = await show((s) => {
+    s.model = null;
+    s.host.frame.resource = null;
+  });
+  expect(none.lines).toEqual([
+    'Group "Viewer"',
+    'Group "No Composition"',
+    '"Open a project to start editing."',
+    'Button "Open…"',
+  ]);
+  expect(none.tabStops).toEqual(["Open…"]);
+});
+
+test("the picture says how many layers are selected", async () => {
+  for (const [count, says] of [
+    [0, "0 layers"],
+    [1, "1 layer"],
+    [60_000, "60000 layers"],
+  ] as const)
+    expect(
+      changes(usual, await show((s) => void (s.model!.selectionCount = count))),
+    ).toEqual([`~ ${canvas(says)[0]}`]);
+});
+
+test.each<[string, (s: ViewerSnapshot) => void, string[]]>([
   [
-    "empty-no-project",
-    (s) => {
-      s.model = null;
-      s.host.frame.resource = null;
-    },
-  ],
-  [
-    "empty-composition",
-    (s) => {
-      s.model!.empty = true;
-      s.model!.selectionCount = 0;
-    },
-  ],
-  [
-    "loading-first-frame",
-    (s) => {
-      s.host.frame.resource = null;
-      s.host.frame.loading = true;
-    },
-  ],
-  [
-    "loading-retains-last-good",
-    (s) => {
-      s.host.frame.loading = true;
-    },
-  ],
-  [
-    "selected",
-    (s) => {
-      s.model!.selectionCount = 1;
-    },
-  ],
-  [
-    "hover",
-    (s) => {
-      s.host.interaction = "hover";
-    },
-  ],
-  [
-    "focus",
-    (s) => {
-      s.host.interaction = "focus";
-    },
-  ],
-  // No-project hides the bar (§3); there are no focusable disabled pop-ups.
-  [
-    "disabled-no-project",
-    (s) => {
-      s.model = null;
-      s.host.frame.resource = null;
-    },
-  ],
-  [
-    "error-last-good",
-    (s) => {
-      s.host.frame.failed = true;
-    },
-  ],
-  [
-    "drag-media",
-    (s) => {
-      s.host.interaction = "media-drop";
-    },
-  ],
-  [
-    "drag-effect",
-    (s) => {
-      s.host.interaction = "effect-drop";
-    },
-  ],
-  [
-    "multi-select",
-    (s) => {
-      s.model!.selectionCount = 2;
-    },
-  ],
-  [
-    "source-image",
-    (s) => {
-      s.host.source = {
-        id: "a",
-        name: "Still.png",
-        kind: "image",
-        time: 0,
-        duration: null,
-        playing: false,
-        epoch: "1",
-      };
-    },
-  ],
-  [
-    "source-video",
-    (s) => {
-      s.host.source = {
-        id: "a",
-        name: "Take.mov",
-        kind: "video",
-        time: 0.125,
-        duration: 3,
-        playing: false,
-        epoch: "2",
-      };
-    },
-  ],
-  [
-    "source-audio",
-    (s) => {
-      s.host.source = {
-        id: "a",
-        name: "VO_take03.wav",
-        kind: "audio",
-        time: 0.125,
-        duration: 3,
-        playing: true,
-        epoch: "3",
-      };
-    },
-  ],
-  [
-    // The native timecode layer draws the time while playing; the bar's
-    // readout steps aside and Play reads Pause.
-    "transport-playing-looping",
+    "playing in a loop: the native clock takes over the running time",
     (s) => {
       s.host.transport!.playing = true;
       s.host.transport!.looping = true;
     },
+    [
+      '- "00:00:02:22"',
+      '- Button "Play"',
+      '+ Button "Pause" (Pause (Space))',
+      '~ Button "Loop Playback" on',
+    ],
   ],
   [
-    "playing-auto-half",
-    (s) => {
-      s.model!.effectiveQuality = 0.5;
-    },
-  ],
-  [
-    "playing-auto-full",
+    "Auto resolution back at full",
     (s) => {
       s.model!.effectiveQuality = 1;
     },
+    [
+      '- ComboBox "Preview resolution, Auto, currently Half"',
+      '- "Auto (Half)"',
+      '+ ComboBox "Preview resolution, Auto, currently Full" = "Auto" (Preview Resolution): Auto | Full | Half | Quarter',
+      '~ Group "Viewer" = "Launch Film, 54 percent, Full resolution, 2 layers selected"',
+    ],
   ],
   [
-    "focus-workspace",
-    (s) => {
-      s.host.presentation = "Focus";
-    },
-  ],
-  [
-    "full-screen",
-    (s) => {
-      s.host.presentation = "FullScreen";
-    },
-  ],
-  [
-    "lost-canvas",
-    (s) => {
-      s.model!.canvasLost = true;
-    },
-  ],
-  [
-    "hidden-controls",
-    (s) => {
-      s.model!.showControls = false;
-    },
-  ],
-  [
-    "custom-zoom",
+    "a zoom between the menu's steps",
     (s) => {
       s.model!.fit = false;
       s.model!.shownZoom = 0.54321;
     },
+    [
+      '- ComboBox "Zoom, Fit, 54 percent"',
+      `+ ComboBox "Zoom, 54 percent" = "0.543" (Zoom): Fit | ${ZOOMS}`,
+      '+ "54 %"',
+    ],
   ],
   [
-    "60000-selected-no-row-list",
+    "a picture dragged out of sight can be brought back",
     (s) => {
-      s.model!.selectionCount = 60_000;
+      s.model!.canvasLost = true;
     },
+    ['+ Button "Return to Composition"'],
   ],
-];
-for (const [name, change] of cases) {
-  test(`wire tree / AX: ${name} (placeholders do not certify rendering)`, async () => {
+])("%s", async (_, change, expected) => {
+  expect(changes(usual, await show(change))).toEqual(expected);
+});
+
+test.each(["Focus", "FullScreen"] as const)(
+  "%s keeps the picture and the pop-ups, without the transport",
+  async (presentation) => {
+    const { lines } = await show((s) => {
+      s.host.presentation = presentation;
+    });
+    expect(lines).toEqual([...canvas(), 'Group "Viewer controls"', ...POPUPS]);
+  },
+);
+
+test("a source clip shows its name and the way back, not the composition's transport", async () => {
+  for (const [name, kind] of [
+    ["Still.png", "image"],
+    ["Take.mov", "video"],
+    ["VO_take03.wav", "audio"],
+  ] as const) {
+    const source = await show((s) => {
+      s.host.source = {
+        ...STILL,
+        name,
+        kind,
+        time: 0.125,
+        duration: kind === "image" ? null : 3,
+        playing: kind === "audio",
+      };
+    });
+    expect(source.lines).toEqual([
+      '"Source:"',
+      `"${name}"`,
+      'Button "Back to Composition"',
+      ...POPUPS,
+      ...canvas(),
+    ]);
+    expect(source.canvas!.metadata).toMatchObject({ source: { name, kind } });
+  }
+});
+
+// These read the same; the native picture draws the difference.
+test.each<[string, (s: ViewerSnapshot) => void, object]>([
+  [
+    "the first frame still loading",
+    (s) => {
+      s.host.frame.resource = null;
+      s.host.frame.loading = true;
+    },
+    { metadata: { frame: { resource: null, loading: true } } },
+  ],
+  [
+    "a new frame loading keeps the last good one",
+    (s) => {
+      s.host.frame.loading = true;
+    },
+    { metadata: { frame: { resource: "synthetic:last-good", loading: true } } },
+  ],
+  [
+    "a failed frame keeps the last good one",
+    (s) => {
+      s.host.frame.failed = true;
+    },
+    { metadata: { frame: { resource: "synthetic:last-good", failed: true } } },
+  ],
+  [
+    "an empty composition",
+    (s) => {
+      s.model!.empty = true;
+    },
+    { metadata: { empty: true } },
+  ],
+  [
+    "hidden layer controls",
+    (s) => {
+      s.model!.showControls = false;
+    },
+    { metadata: { showControls: false } },
+  ],
+  ...(["hover", "focus", "media-drop", "effect-drop"] as const).map(
+    (interaction) =>
+      [
+        interaction,
+        (s: ViewerSnapshot) => {
+          s.host.interaction = interaction;
+        },
+        { state: { interaction } },
+      ] as [string, (s: ViewerSnapshot) => void, object],
+  ),
+])("the picture is told of %s", async (_, change, expected) => {
+  const now = await show(change);
+  expect(changes(usual, now)).toEqual([]);
+  expect(now.canvas).toMatchObject(expected);
+});
+
+for (const [name, change] of [
+  ["a composition", () => {}],
+  ["no project", (s) => (s.model = null)],
+  ["a source clip", (s) => (s.host.source = STILL)],
+  ["a lost picture", (s) => (s.model!.canvasLost = true)],
+  ["full screen", (s) => (s.host.presentation = "FullScreen")],
+] as [string, (s: ViewerSnapshot) => void][]) {
+  test(`Tab goes through the bar, then the picture: ${name}`, async () => {
     const state = fixture();
     change(state);
     const { root, commits } = recorder();
@@ -198,11 +249,6 @@ for (const [name, change] of cases) {
       <ViewerPanel state={snapshot(state)} actions={actions} />,
     );
     const result = replay(commits).at(-1);
-    expect(result.accepted).toBe(true);
-    expect(result.wireDiagnostics).toEqual([]);
-    for (const appearance of result.appearances)
-      expect(appearance.diagnostics).toEqual([]);
-    expect(result.nodes).toMatchSnapshot(name);
     const nodes = Object.values(result.nodes) as any[];
     const focus = result.focusOrder.map(
       (id: number) => result.nodes[id].props.id,
@@ -226,9 +272,9 @@ for (const [name, change] of cases) {
               ...(state.host.source
                 ? ["viewer.source.close"]
                 : [
-                    // 2D | 3D leads the bar (its checked segment takes focus).
+                    // Camera | Viewport leads the bar (its checked segment takes focus).
                     ...(state.model?.studio ? [nodes.find(
-                      (n) => n.props.role === "radio" && n.props.label === "2D",
+                      (n) => n.props.role === "radio" && n.props.label === "Camera",
                     )?.props.id] : []),
                     ...[
                     "gotoStart",
@@ -246,42 +292,6 @@ for (const [name, change] of cases) {
               ...lost,
             ],
     );
-    for (const { accessibility: ax } of result.appearances) {
-      const byId = (id: string) =>
-        ax.find((n: any) => n.id === nodes.find((n) => n.props.id === id)?.id);
-      if (state.model) {
-        expect(byId("viewer.canvas")).toMatchObject({
-          role: "Group",
-          label: "Viewer",
-          disabled: false,
-        });
-        expect(byId("viewer.canvas").value).toContain(
-          `${state.model.selectionCount} ${state.model.selectionCount === 1 ? "layer" : "layers"} selected`,
-        );
-        {
-          // Docked bar or Focus/full-screen overlay: same controls, same labels.
-          expect(byId("viewer.zoom")).toMatchObject({
-            role: "ComboBox",
-            label:
-              "Zoom, " +
-              (state.model.fit ? "Fit, " : "") +
-              percent(state.model.shownZoom) +
-              " percent",
-          });
-          expect(byId("viewer.quality").label).toContain("Preview resolution");
-        }
-        if (state.host.source && state.host.presentation === "Docked")
-          expect(byId("viewer.source.close")).toMatchObject({
-            role: "Button",
-            label: "Back to Composition",
-          });
-      } else
-        expect(byId("viewer.open")).toMatchObject({
-          role: "Button",
-          label: "Open…",
-        });
-    }
-    expect(nodes.length).toBeLessThan(40);
     await root.dispose();
   });
 }
@@ -452,6 +462,33 @@ test("the transport runs the app's own commands, once each", async () => {
   ]);
   await root.dispose();
 });
+test("the way out of a focused group, and back to a canvas that went out of view", async () => {
+  const seen: [string, unknown][] = [];
+  const drive = (id: string, v?: unknown) => void seen.push([id, v]);
+  const state = fixture();
+  state.model!.focusedGroups = [
+    { id: "card", name: "Card" },
+    { id: "title", name: "Title" },
+  ];
+  state.model!.canvasLost = true;
+  const { root } = recorder();
+  await root.render(
+    <ViewerPanel state={state} actions={{ ...actions, drive }} />,
+  );
+  const { nodes } = root.inspect();
+  for (const id of [
+    "viewer.crumb.root",
+    "viewer.group.card",
+    "viewer.canvas.return",
+  ])
+    await root.drive(nodes.find((n) => n.props.id === id)!.id, "click", {});
+  expect(seen).toEqual([
+    ["viewer.group.focus", null],
+    ["viewer.group.focus", "card"],
+    ["viewer.fit", undefined],
+  ]);
+  await root.dispose();
+});
 test("with a timeline in the workspace the viewer shows no transport or timecode", async () => {
   const { root } = recorder();
   const s = fixture();
@@ -496,7 +533,7 @@ test("a 3D composition adds no toolbar; away from the shot one top-left control 
   ])
     expect(nodes.some((n) => n.props.id === id)).toBe(false);
   await root.dispose();
-  // Focus has no bar (no 2D | 3D): one control returns.
+  // Focus has no bar (no Camera | Viewport): one control returns.
   const focused = at("free");
   focused.host.presentation = "Focus";
   const { root: free } = recorder();
@@ -522,35 +559,20 @@ test("a 3D composition adds no toolbar; away from the shot one top-left control 
   await free.dispose();
 });
 
-test("a 3D composition's bar has one preview pop-up: Fast by default, before RGB", async () => {
-  const seen: [string, unknown][] = [];
-  const drive = (id: string, v?: unknown) => void seen.push([id, v]);
-  const s = fixture();
-  s.model!.studio = { tier: "fast", tool: "move", look: "camera" };
-  const { root } = recorder();
-  await root.render(<ViewerPanel state={s} actions={{ ...actions, drive }} />);
-  const nodes = root.inspect().nodes;
-  const ids = nodes.map((n) => String(n.props.id));
-  const tier = nodes.find((n) => n.props.id === "viewer.studio.tier")!;
-  expect(tier).toBeDefined();
-  expect(tier.props.label).toBe("3D preview, Fast");
-  expect(ids.indexOf("viewer.studio.tier")).toBeLessThan(ids.indexOf("viewer.channels"));
-  await root.drive(tier.id, "change", { value: "live" });
-  await root.drive(tier.id, "change", { value: "refine" });
-  await root.drive(tier.id, "change", { value: "final" });
-  expect(seen).toEqual([
-    ["viewer.studio.tier", "live"],
-    ["viewer.studio.tier", "refine"],
-  ]);
-  await root.dispose();
-  // A 2D composition has no 3D preview control.
-  const { root: flat } = recorder();
-  await flat.render(<ViewerPanel state={fixture()} actions={{ ...actions, drive }} />);
-  expect(flat.inspect().nodes.some((n) => n.props.id === "viewer.studio.tier")).toBe(false);
-  await flat.dispose();
+test("the viewer keeps channel controls without a 3D preview selector", async () => {
+  for (const tier of ["refine", "live", "fast"] as const) {
+    const s = fixture();
+    s.model!.studio = { tier, tool: "move", look: "camera", hasScene: true };
+    const { root } = recorder();
+    await root.render(<ViewerPanel state={s} actions={actions} />);
+    const ids = root.inspect().nodes.map((n) => n.props.id);
+    expect(ids).not.toContain("viewer.studio.tier");
+    expect(ids).toContain("viewer.channels");
+    await root.dispose();
+  }
 });
 
-test("2D | 3D leads the bar: it switches the shot and the scene, and hides without a scene", async () => {
+test("Camera | Viewport leads the bar: it switches the shot and the scene, and hides without a scene", async () => {
   const seen: [string, unknown][] = [];
   const drive = (id: string, v?: unknown) => void seen.push([id, v]);
   const segment = (nodes: { props: Record<string, unknown> }[], label: string) =>
@@ -563,18 +585,18 @@ test("2D | 3D leads the bar: it switches the shot and the scene, and hides witho
   const ids = nodes.map((n) => String(n.props.id));
   expect(ids.indexOf("viewer.dimension")).toBeGreaterThanOrEqual(0);
   expect(ids.indexOf("viewer.dimension")).toBeLessThan(ids.indexOf("viewer.channels"));
-  expect(segment(nodes, "2D").props["aria-checked"]).toBe(true);
-  expect(segment(nodes, "3D").props.disabled).toBeFalsy();
-  await root.drive((segment(nodes, "3D") as unknown as { id: number }).id, "click", {});
+  expect(segment(nodes, "Camera").props["aria-checked"]).toBe(true);
+  expect(segment(nodes, "Viewport").props.disabled).toBeFalsy();
+  await root.drive((segment(nodes, "Viewport") as unknown as { id: number }).id, "click", {});
   await root.dispose();
-  // In the scene: 3D is on, and the bar replaces the floating View camera.
+  // In the scene: Viewport is on, and the bar replaces the floating View camera.
   s.model!.studio = { tier: "fast", tool: "move", look: "free" };
   const { root: scene } = recorder();
   await scene.render(<ViewerPanel state={s} actions={{ ...actions, drive }} />);
   nodes = scene.inspect().nodes;
-  expect(segment(nodes, "3D").props["aria-checked"]).toBe(true);
+  expect(segment(nodes, "Viewport").props["aria-checked"]).toBe(true);
   expect(nodes.some((n) => n.props.id === "viewer.studio.viewCamera")).toBe(false);
-  await scene.drive((segment(nodes, "2D") as unknown as { id: number }).id, "click", {});
+  await scene.drive((segment(nodes, "Camera") as unknown as { id: number }).id, "click", {});
   expect(seen).toEqual([
     ["viewer.studio.look", "free"],
     ["viewer.studio.look", "camera"],
@@ -618,5 +640,50 @@ test("nested composition breadcrumbs navigate ancestors and retain the way back 
   expect(report.accepted).toBe(true);
   expect(report.wireDiagnostics).toEqual([]);
   expect(report.focusOrder.map((id: number) => report.nodes[id].props.id)).not.toContain("viewer.crumb.logo");
+  await root.dispose();
+});
+
+test("long composition and group names clip independently and keep their full titles", async () => {
+  const state = fixture();
+  const m = state.model!;
+  m.studio = { tier: "fast", tool: "move", look: "camera" };
+  m.compositions = [
+    { id: "main", name: "01 • Opening shot • Before and after", parents: [] },
+    { id: "detail", name: "02 • Close up • Alternate version", parents: ["main"] },
+  ];
+  const { root, commits } = recorder();
+  for (const [index, nested] of [[0, false], [1, false], [1, true]] as const) {
+    m.trail = { ids: ["main", "detail"], index };
+    m.composition = m.trail.ids[index]!;
+    m.focusedGroups = !nested ? [] : [
+      { id: "art", name: "Illustration and background shapes" },
+      { id: "lines", name: "Fine outlines and shadows" },
+    ];
+    await root.render(<ViewerPanel state={state} actions={actions} />);
+    const nodes = root.inspect().nodes;
+    const path = nodes.find((n) => n.props.id === "viewer.path")!;
+    expect(path.props.style).toMatchObject({ minWidth: 0, overflow: "hidden" });
+    const crumbs = nodes.filter((n) =>
+      /^viewer\.(crumb|group)\./.test(String(n.props.id)),
+    );
+    expect(crumbs).toHaveLength(2 + m.focusedGroups.length);
+    for (const { id, props } of crumbs) {
+      // The path assigns space directly to each label and separator.
+      expect(path.children).toContain(id);
+      expect(props.style).toMatchObject({
+        flexShrink: 1,
+        overflow: "hidden",
+        whiteSpace: "nowrap",
+        textOverflow: "ellipsis",
+      });
+      expect(props.title).toBe(props.label);
+    }
+  }
+  for (const frame of replay(commits)) {
+    expect(frame.accepted).toBe(true);
+    expect(frame.wireDiagnostics).toEqual([]);
+    for (const appearance of frame.appearances)
+      expect(appearance.diagnostics).toEqual([]);
+  }
   await root.dispose();
 });

@@ -18,22 +18,19 @@ use pm_color::ycbcr::Matrix;
 use pm_gpu::decode_in::deinterlace::{CodeSpace, Deinterlacer, FieldPass};
 use pm_gpu::decode_in::{DecodeImporter, ImportedFrame, Normalized};
 use pm_gpu::{Target, working_format};
-use pm_media::clip::ClipTiming;
 use pm_media::decode::scrub::{ScrubStats, ViewerDecode, Want};
 use pm_media::decode::service::{
     DecodeService, MediaLease, MediaSource, MediaUsage, ServiceConfig,
 };
-use pm_media::frame::DecodedFrame;
 use pm_media::interpret::{Interpretation, ToneMap, resolve_video};
 use pm_media::pool::FramePool;
 use pm_media::probe::color::{ContentLight, HdrFormat, MasteringDisplay};
-use pm_media::probe::{FieldOrder, VideoProbe};
+use pm_media::probe::VideoProbe;
 use pm_media::vt::DecodePurpose;
 use pm_protocol::color::{
     AlphaMode, ChromaSiting, ColorDescription, MatrixCoefficients, Precision, Primaries, Transfer,
     WorkingEncoding,
 };
-use pm_protocol::common::Ticks;
 
 use crate::capability::Feature;
 use crate::footage::{Geometry, Orient, Pick, Timing};
@@ -41,7 +38,7 @@ use crate::pipelines::{Pipelines, SourceUniform, bytes_of};
 
 #[path = "media/prewarm.rs"]
 mod prewarm;
-mod stills;
+pub(crate) mod stills;
 pub(crate) use prewarm::PlannedVideoDraw;
 
 /// Why a media file cannot be drawn.
@@ -427,6 +424,95 @@ fn still_facts(path: &Path) -> Result<StillFacts, ProbeIssue> {
 
 static STILL_FACTS: StampCache<Result<StillFacts, ProbeIssue>> = OnceLock::new();
 
+/// Fast first-sight path for large 8-bit sRGB PNG/JPEG stills when a viewer
+/// preview edge is requested: probes the header, decodes only the requested
+/// thumbnail via ImageIO, validates it with [`crate::stills::check`], and
+/// populates `STILL_FACTS` without decoding the full-resolution image first.
+/// A file that does not end as its format does (still being copied, or cut
+/// off) is left to the whole decode, which reports it.
+pub(super) fn try_preview_first(
+    path: &Path,
+    pool: &FramePool,
+    ask: stills::StillAsk,
+) -> Option<(pm_media::image::StillImage, u32)> {
+    use pm_media::image::{ImageFormat, icc::IccClass};
+    use std::io::{Read, Seek, SeekFrom};
+
+    let edge = ask.edge?;
+    if ask.interpreted || ask.rendition != pm_media::image::Rendition::default() {
+        return None;
+    }
+    let mut head = [0u8; 29];
+    let mut file = std::fs::File::open(path).ok()?;
+    let n = file.read(&mut head).ok()?;
+    let format = pm_media::image::sniff(&head[..n]);
+    let ending: &[u8] = match format {
+        ImageFormat::Png => b"IEND\xAE\x42\x60\x82",
+        ImageFormat::Jpeg => b"\xFF\xD9",
+        _ => return None,
+    };
+    let mut tail = vec![0u8; ending.len()];
+    file.seek(SeekFrom::End(-(ending.len() as i64))).ok()?;
+    file.read_exact(&mut tail).ok()?;
+    if tail != ending {
+        return None;
+    }
+    match format {
+        ImageFormat::Png => {
+            if n < 29 || &head[12..16] != b"IHDR" || head[24] > 8 {
+                return None;
+            }
+            let chunks = pm_media::image::png_color::PngChunks::read(path).ok()??;
+            if chunks.cicp.is_some() || chunks.mastering_peak.is_some() {
+                return None;
+            }
+            if !chunks.iccp
+                && !chunks.srgb
+                && (chunks.chrm.is_some() || chunks.gamma.is_some())
+            {
+                return None;
+            }
+        }
+        ImageFormat::Jpeg => {
+            // Deep and CMYK JPEGs keep their native reader; ImageIO reports
+            // the depth it decodes them to.
+            if !matches!(pm_media::image::jpeg::samples(path), Ok((8, 1 | 3))) {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    let (native_w, native_h, depth) = pm_media::image::imageio::preview_probe(path)?;
+    if depth > 8 || native_w.max(native_h) <= edge {
+        return None;
+    }
+    let mut still = pm_media::image::imageio::read_preview(path, pool, edge).ok()?;
+    still.format = format;
+    if still.float
+        || still.bit_depth > 8
+        || still.frame.format.layout != pm_media::frame::Layout::Rgba
+        || still.color.gamma.is_some()
+        || still.color.cicp.is_some()
+        || still.color.chromaticities.is_some()
+        || still.color.gain_map
+        || !matches!(still.color.icc_class, None | Some(IccClass::Srgb))
+    {
+        return None;
+    }
+    if crate::stills::check(path, &still).is_err() {
+        return None;
+    }
+    let facts = StillFacts {
+        color: still.color.clone(),
+        float: false,
+        planar: false,
+        deep: false,
+        size: (native_w as usize, native_h as usize),
+    };
+    let _ = per_stamp(&STILL_FACTS, path, || Ok(facts));
+    Some((still, edge))
+}
+
 /// [`still_facts`] taken from `decoded`, the whole still a worker just read
 /// at this stamp, so that it is not decoded a second time for its facts.
 fn still_facts_from(
@@ -620,7 +706,14 @@ pub fn hdr_content(
                         .iter()
                         .filter_map(|(path, interpret, still)| match still {
                             true => still_light(path, interpret.as_ref()),
-                            false => source_light(path, interpret.as_ref()),
+                            // A sequence read in place is taken at its first
+                            // frame: each file is a whole still to open.
+                            false => match native_sequence(path) {
+                                Some(frames) => {
+                                    still_light(&frames.file(frames.first), interpret.as_ref())
+                                }
+                                None => source_light(path, interpret.as_ref()),
+                            },
                         })
                         .collect::<Vec<_>>()
                 })
@@ -676,15 +769,17 @@ fn source_light(path: &Path, interp: Option<&Interpretation>) -> Option<SourceLi
         pm_media::probe::probe(path).ok()?.probe.video
     })??;
     let none = Interpretation::default();
-    let reading = resolve_video(&video, interp.unwrap_or(&none));
-    match reading.transfer.value {
+    // The movie of a sequence of SDR or scene-linear frames has no tone map,
+    // and is no HDR source, as its frames are none.
+    let tone = resolve_video(&video, interp.unwrap_or(&none)).tone_map?;
+    match tone.transfer {
         Transfer::Pq | Transfer::Hlg => Some(SourceLight {
-            peak_nits: reading.tone_map.map_or(1000.0, |t| t.peak_nits),
+            peak_nits: tone.peak_nits,
             mastering: video.color.mastering.clone(),
             content_light: video.color.content_light,
         }),
         camera if pm_color::camera_log::is_log(camera) => Some(SourceLight {
-            peak_nits: pm_media::interpret::camera_log_peak(camera)?,
+            peak_nits: tone.peak_nits,
             mastering: None,
             content_light: None,
         }),
@@ -896,15 +991,6 @@ pub fn probe_video_issue(path: &Path) -> Result<(), ProbeIssue> {
     .unwrap_or_else(|| Err(ProbeIssue::Unreadable(offline(path))))
 }
 
-/// [`probe_video`] for an asset with Interpret Footage overrides.
-pub fn probe_interpreted_video(path: &Path, interp: &Interpretation) -> Result<(), String> {
-    probe_interpreted_video_issue(path, interp).map_err(|issue| match issue {
-        ProbeIssue::Unreadable(message) => message,
-        ProbeIssue::Unsupported(Feature::Media(message)) => message,
-        ProbeIssue::Unsupported(feature) => feature.to_string(),
-    })
-}
-
 /// Typed interpreted probe. Facts are kept per file stamp (path, size,
 /// modification and change time, inode), independently
 /// of changing interpretation overrides.
@@ -956,26 +1042,6 @@ fn video_probe_drawable(video: Option<&VideoProbe>, interp: &Interpretation) -> 
     Ok(())
 }
 
-/// What a source monitor can't show from the decoded planes alone: fields,
-/// pixel aspect, a cropped aperture, HDR light or wide-gamut primaries.
-fn needs_engine_conversion(src: &MediaSource) -> bool {
-    let Some(v) = src.probe.video.as_ref() else {
-        return true;
-    };
-    let cropped = v.clean_aperture.is_some_and(|c| {
-        c.width != f64::from(v.width)
-            || c.height != f64::from(v.height)
-            || c.horizontal_offset != 0.0
-            || c.vertical_offset != 0.0
-    });
-    matches!(
-        v.fields.order,
-        FieldOrder::TopFirst | FieldOrder::BottomFirst
-    ) || v.pixel_aspect.0 != v.pixel_aspect.1
-        || cropped
-        || is_hdr_signal(src.color.transfer)
-}
-
 /// How a video frame's code values become colour: the probe's reading
 /// ([`pm_media::probe::color::video_reading`], the table the source monitor
 /// shares), Interpret Footage's overrides, or the host's per-file override.
@@ -993,11 +1059,7 @@ fn video_color(
     // The file's reading is the source monitor's (`frame_reading`, with its
     // image-sequence rule); Interpret Footage members replace their fields,
     // and the host's per-file override replaces it all.
-    let mut file = if interp.electron_color {
-        pm_media::probe::color::electron_frame_reading(&v.color, &v.codec.codec, sequence)
-    } else {
-        pm_media::probe::color::frame_reading(&v.color, sequence)
-    };
+    let mut file = interp.file_color(&v.color, &v.codec.codec, sequence);
     // A proxy or optimized copy reads as its original does.
     if let Some(original) = interp.original {
         file.primaries = original.primaries;
@@ -1033,26 +1095,8 @@ fn video_color(
             (true, AlphaMode::Opaque) if interp.alpha.is_none() => AlphaMode::Straight,
             (true, other) => other,
         },
-        // A sequence's proxy or optimized movie carries its frames' light
-        // (pm-proxy's BT.2020 PQ), which draws as the frames do: tone mapped
-        // when its frames are HDR signals (the carrier says so), else
-        // untone mapped unless Interpret Footage chooses a tone mapping.
-        tone_map: pm_media::interpret::default_tone_mapping(desc.transfer)
-            .filter(|_| {
-                !hdr_light
-                    && (!sequence || interp.tone_mapping.is_some() || v.color.hdr_frames.is_some())
-            })
-            .map(|automatic| {
-                reading
-                    .tone_map
-                    .filter(|t| t.transfer == desc.transfer)
-                    .unwrap_or(ToneMap {
-                        transfer: desc.transfer,
-                        peak_nits: pm_media::interpret::camera_log_peak(desc.transfer)
-                            .unwrap_or(1000.0),
-                        method: interp.tone_mapping.unwrap_or(automatic),
-                    })
-            }),
+        tone_map: pm_media::interpret::video_tone_map(&v.color, desc.transfer, interp)
+            .filter(|_| !hdr_light),
         chromaticities: None,
         power: None,
     }
@@ -1221,42 +1265,6 @@ fn source_uniform(
     u
 }
 
-/// The source pass into `format` storage, which may be deeper than the
-/// working precision ([`video_storage`]).
-#[allow(clippy::too_many_arguments)]
-fn convert_format(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    pipelines: &Pipelines,
-    encoder: &mut wgpu::CommandEncoder,
-    normalized: &Normalized,
-    color: &SourceColor,
-    working: WorkingEncoding,
-    precision: Precision,
-    factors: Factors,
-    reuse: Option<Target>,
-    format: wgpu::TextureFormat,
-    still_chroma: bool,
-    packed: Option<&pm_media::frame::PixelFormat>,
-) -> Target {
-    convert_format_scaled(
-        device,
-        queue,
-        pipelines,
-        encoder,
-        SourcePlanes::Normalized(normalized),
-        color,
-        working,
-        precision,
-        factors,
-        reuse,
-        format,
-        still_chroma,
-        packed,
-        None,
-    )
-}
-
 enum SourcePlanes<'a> {
     Normalized(&'a Normalized),
     ProgressiveYuv(&'a ImportedFrame, [f32; 5]),
@@ -1268,6 +1276,7 @@ fn convert_format_scaled(
     queue: &wgpu::Queue,
     pipelines: &Pipelines,
     encoder: &mut wgpu::CommandEncoder,
+    uniforms: &mut crate::exec::UniformPool,
     planes: SourcePlanes<'_>,
     color: &SourceColor,
     working: WorkingEncoding,
@@ -1335,7 +1344,7 @@ fn convert_format_scaled(
         uniform.c[2] &= !1;
     }
     dispatch_source(
-        device, queue, pipelines, encoder, &out, luma, chroma, cr, &uniform,
+        device, queue, pipelines, encoder, uniforms, &out, luma, chroma, cr, &uniform,
     );
     out
 }
@@ -1346,19 +1355,15 @@ fn dispatch_source(
     queue: &wgpu::Queue,
     pipelines: &Pipelines,
     encoder: &mut wgpu::CommandEncoder,
+    uniforms: &mut crate::exec::UniformPool,
     out: &Target,
     luma: &wgpu::Texture,
     chroma: Option<&wgpu::Texture>,
     cr: Option<&wgpu::Texture>,
     uniform: &SourceUniform,
 ) {
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("pm source params"),
-        size: size_of::<SourceUniform>() as u64,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    queue.write_buffer(&buffer, 0, bytes_of(uniform));
+    let (buffer, offset) = uniforms.put(device, bytes_of(uniform));
+    uniforms.flush(queue);
     let luma_view = luma.create_view(&Default::default());
     // RGB never samples the chroma binding (source_uniform sets kind=0).
     // Both bindings accept an unfilterable float texture, so reuse its view.
@@ -1384,7 +1389,11 @@ fn dispatch_source(
             },
             wgpu::BindGroupEntry {
                 binding: 2,
-                resource: buffer.as_entire_binding(),
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &buffer,
+                    offset,
+                    size: std::num::NonZeroU64::new(size_of::<SourceUniform>() as u64),
+                }),
             },
             wgpu::BindGroupEntry {
                 binding: 3,
@@ -1444,8 +1453,14 @@ struct FrameKey {
     preview: Option<(u32, u32)>,
 }
 
+struct Still {
+    target: Target,
+    opaque: bool,
+}
+
 struct ConvertedFrame {
     target: Target,
+    opaque: bool,
     revision: u64,
     entry_epoch: u64,
 }
@@ -1503,9 +1518,6 @@ pub struct MediaCache {
     /// Display frames decode on workers (docs/engine/scrub.md); export
     /// frames decode here, on the caller's thread.
     viewer: ViewerDecode,
-    /// Interactive source frames use exact Export-purpose decode on a warm
-    /// worker. Batch jobs continue to decode on their caller's thread.
-    source_viewer: ViewerDecode,
     /// Scrub frames: a video whose exact frame is not decoded yet shows
     /// the nearest decoded frame while it decodes ([`Want::Scrub`]).
     pub scrub: bool,
@@ -1525,9 +1537,14 @@ pub struct MediaCache {
     /// are submitted, so their storage can be overwritten on this queue.
     free_frames: Vec<Target>,
     importer: Option<DecodeImporter>,
-    images: BTreeMap<ImageKey, Target>,
+    images: BTreeMap<ImageKey, Still>,
     image_seen: BTreeMap<ImageKey, u64>,
     image_budget: u64,
+    /// When set, `flush()` defers image eviction until the enclosing batch of
+    /// sibling renders (e.g., multiple live Studio material captures for one
+    /// parent frame) finishes, so an earlier source never evicts a later
+    /// sibling's stills from the previous frame.
+    image_batch_start: Option<u64>,
     applied_video_lease: Option<MediaLease>,
     /// Critical memory pressure: after a frame is submitted its stills too
     /// go down to the budget ([`Self::flush`]).
@@ -1541,6 +1558,9 @@ pub struct MediaCache {
     /// Video frames converted at the view's resolution.
     pub(crate) preview_video: bool,
     pub(crate) draw_density: Option<(u32, u32)>,
+    /// The next video is under a picture that hides it: its frames keep
+    /// decoding, so that it is there when it shows, and are not converted.
+    pub(crate) hidden: bool,
     /// Stills decoded ahead of the playhead ([`Self::prepare_image`]).
     stills: stills::StillPrefetch,
     /// Recent still requests: the two-second look-ahead has time to reach
@@ -1551,7 +1571,7 @@ pub struct MediaCache {
     sources: BTreeMap<PathBuf, ((u64, u128), Arc<MediaSource>)>,
     source_seen: BTreeMap<PathBuf, std::time::Instant>,
     frames: BTreeMap<FrameKey, ConvertedFrame>,
-    frame_epoch: u64,
+    pub(crate) frame_epoch: u64,
     submitted_frame_epoch: u64,
     /// Display streams read by recent frames. Background preparation must
     /// not seek their pooled decoder ahead of the playing picture.
@@ -1567,6 +1587,8 @@ pub struct MediaCache {
     deinterlacer: Option<Deinterlacer>,
     /// The display geometry pass (clean aperture, rotation), made on first use.
     orient: Option<Orient>,
+    /// Reusable uniform buffer pool for `dispatch_source` conversions.
+    source_uniforms: crate::exec::UniformPool,
     /// Bytes of converted textures held (stills and frames).
     pub bytes: u64,
     /// The render's project keeps BT.2100 light: PQ and HLG sources are not
@@ -1608,7 +1630,6 @@ impl MediaCache {
         MediaCache {
             pool: FramePool::new(8 << 20),
             viewer: ViewerDecode::new(service.clone()),
-            source_viewer: ViewerDecode::with_purpose(service.clone(), DecodePurpose::Export),
             service,
             lease: Mutex::new(MediaLease {
                 frame_cache: DEFAULT_FRAME_CACHE,
@@ -1629,6 +1650,7 @@ impl MediaCache {
             images: BTreeMap::new(),
             image_seen: BTreeMap::new(),
             image_budget: 48 << 20,
+            image_batch_start: None,
             applied_video_lease: None,
             image_pressure: false,
             image_over: None,
@@ -1636,6 +1658,7 @@ impl MediaCache {
             preview_media: false,
             preview_video: false,
             draw_density: None,
+            hidden: false,
             stills: Default::default(),
             still_prepared_at: None,
             sources: BTreeMap::new(),
@@ -1649,15 +1672,10 @@ impl MediaCache {
             interpretations: BTreeMap::new(),
             deinterlacer: None,
             orient: None,
+            source_uniforms: Default::default(),
             bytes: 0,
             hdr_light: false,
         }
-    }
-
-    fn importer(&self) -> Result<&DecodeImporter, MediaFailure> {
-        self.importer
-            .as_ref()
-            .ok_or_else(|| MediaFailure::Failed("the device cannot import decoded frames".into()))
     }
 
     /// The working texture of a still, read with the asset's Interpret
@@ -1765,23 +1783,30 @@ impl MediaCache {
             self.media_pending = true;
             return Err(MediaFailure::Pending);
         }
-        // A still seen for the first time is decoded once: its facts are
-        // read from that decode (a worker's decode gave them otherwise).
+        // A still seen for the first time is decoded once: for large 8-bit
+        // sRGB PNG/JPEG previews, probe the header and decode only the
+        // requested thumbnail instead of decoding the full-res image twice.
         let mut whole = None;
+        let mut fast_preview = None;
         if known_still_facts(path).is_none() {
             pm_perf::bump(pm_perf::Counter::StillDecodes);
-            whole = pm_media::image::read(path, &self.pool).ok();
-            let _ = still_facts_from(path, whole.as_ref());
-            // The facts are the default reading's; a still read for its
-            // SDR base is decoded as such below.
-            whole = whole.filter(|_| ask.rendition == pm_media::image::Rendition::default());
+            if let Some((preview_still, edge)) = try_preview_first(path, &self.pool, ask) {
+                fast_preview = Some((preview_still, Some(edge)));
+            } else {
+                whole = pm_media::image::read(path, &self.pool).ok();
+                let _ = still_facts_from(path, whole.as_ref());
+                // The facts are the default reading's; a still read for its
+                // SDR base is decoded as such below.
+                whole = whole.filter(|_| ask.rendition == pm_media::image::Rendition::default());
+            }
         }
         probe_interpreted_image(path, interp).map_err(issue)?;
         let facts = still_facts(path).map_err(issue)?;
         let preview = facts.preview_edge(ask);
         // The key records what was decoded, including a worker's larger
         // preview or a fallback to the original if thumbnailing fails.
-        let (mut still, decoded_edge) = match self.stills.take(path, (len, modified), ask, preview)
+        let (mut still, decoded_edge) = match fast_preview
+            .or_else(|| self.stills.take(path, (len, modified), ask, preview))
         {
             Some(decoded) => decoded,
             None => {
@@ -1815,7 +1840,9 @@ impl MediaCache {
             still = pm_media::image::imageio::convert_to_linear_srgb(&still, &self.pool, alpha)
                 .map_err(failed)?;
         }
-        let importer = self.importer()?;
+        let importer = self.importer.as_ref().ok_or_else(|| {
+            MediaFailure::Failed("the device cannot import decoded frames".into())
+        })?;
         let imported = importer
             .import(&still.frame)
             .map_err(|e| MediaFailure::Failed(e.to_string()))?;
@@ -1846,12 +1873,13 @@ impl MediaCache {
         } else {
             video_storage(precision, if deep { 16 } else { 8 }, false)
         };
-        let mut target = convert_format(
+        let mut target = convert_format_scaled(
             device,
             queue,
             pipelines,
             encoder,
-            &normalized,
+            &mut self.source_uniforms,
+            SourcePlanes::Normalized(&normalized),
             &read.color,
             working,
             precision,
@@ -1870,6 +1898,7 @@ impl MediaCache {
             format,
             true,
             packed,
+            None,
         );
         // The normalization is scratch. Reuse it for the next source only
         // after these reads; the queue preserves command order.
@@ -1907,12 +1936,22 @@ impl MediaCache {
                 || k.hdr_light != key.hdr_light
         });
         self.image_seen.insert(key.clone(), self.frame_epoch);
-        self.images.insert(key, target.clone());
+        self.images.insert(
+            key,
+            Still {
+                target: target.clone(),
+                opaque: read.color.alpha == AlphaMode::Opaque,
+            },
+        );
         // While the frame draws, the frame before's stills stay: it draws
         // its newest still first (the top layer), and pushing them out here
         // decoded again the ones it reads next. Those it did not read again
-        // go once it is submitted ([`Self::flush`]).
-        self.evict_images(self.frame_epoch.saturating_sub(1));
+        // go once it is submitted ([`Self::flush`]). During a multi-capture
+        // batch, defer eviction until the batch ends so sibling captures never
+        // evict each other's stills mid-frame.
+        if self.image_batch_start.is_none() {
+            self.evict_images(self.frame_epoch.saturating_sub(1));
+        }
         if self.look_ahead && self.image_bytes() > self.image_budget {
             self.apply_shares();
         }
@@ -1920,15 +1959,18 @@ impl MediaCache {
     }
 
     fn cached_image(&self, key: &ImageKey) -> Option<(&ImageKey, &Target)> {
-        self.images.get_key_value(key).or_else(|| {
-            key.edge?;
-            let full = key.with_edge(None);
-            self.images.get_key_value(&full).or_else(|| {
-                self.images
-                    .range(key..=&key.with_edge(Some(u32::MAX)))
-                    .next()
+        self.images
+            .get_key_value(key)
+            .or_else(|| {
+                key.edge?;
+                let full = key.with_edge(None);
+                self.images.get_key_value(&full).or_else(|| {
+                    self.images
+                        .range(key..=&key.with_edge(Some(u32::MAX)))
+                        .next()
+                })
             })
-        })
+            .map(|(key, still)| (key, &still.target))
     }
 
     /// A converted picture of the same file read the same way as `key`, at
@@ -1949,7 +1991,7 @@ impl MediaCache {
                     k.edge.unwrap_or(u32::MAX),
                 )
             })
-            .map(|(_, t)| t.clone())
+            .map(|(_, still)| still.target.clone())
     }
 
     /// A still of the frame about to be drawn whose decode an earlier frame
@@ -2039,7 +2081,6 @@ impl MediaCache {
                 // Replaced on disk: drop the stale index and frames.
                 if let Some((_, old)) = self.sources.remove(path) {
                     self.viewer.release(Some(old.id));
-                    self.source_viewer.release(Some(old.id));
                     self.service.release(None, Some(old.id));
                 }
                 self.frames.retain(|k, _| k.path != path);
@@ -2117,13 +2158,11 @@ impl MediaCache {
             interpret,
             Some(composition),
             sequence,
-            false,
         )
     }
 
     /// Source-only conversion has no composition cadence: select all source
-    /// fields. Interactive requests keep the exact Export worker warm;
-    /// admitted job batches decode directly without worker look-ahead.
+    /// fields.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn source_video(
         &mut self,
@@ -2138,7 +2177,6 @@ impl MediaCache {
         precision: Precision,
         interpret: Option<&Interpretation>,
         sequence: bool,
-        exact_worker: bool,
     ) -> Result<Option<Target>, MediaFailure> {
         self.video_inner(
             device,
@@ -2154,43 +2192,7 @@ impl MediaCache {
             interpret,
             None,
             sequence,
-            exact_worker,
         )
-    }
-
-    /// The original decoded code planes for the source monitor's video
-    /// presenter, from the exact Export worker shared with RGBA source
-    /// frames. Composition decode is unaffected. `None` when the source needs
-    /// the engine's own conversion instead (`presentable` refuses it, or it
-    /// needs more than a matrix and tags: rotation, fields, pixel aspect,
-    /// cropping, HDR or wide gamut).
-    pub(crate) fn source_exact_decoded(
-        &mut self,
-        path: &Path,
-        time: Ticks,
-        clip: ClipTiming,
-        presentable: impl FnOnce(&MediaSource) -> bool,
-    ) -> Result<Option<(Arc<MediaSource>, DecodedFrame)>, MediaFailure> {
-        let source = self.source(path)?;
-        // What the engine cannot draw at all fails as composition would.
-        video_drawable(&source, &Interpretation::default())
-            .map_err(|m| MediaFailure::Unsupported(Feature::Media(m)))?;
-        if needs_engine_conversion(&source) || !presentable(&source) {
-            return Ok(None);
-        }
-        let frame = source
-            .select_as(clip, time.get())
-            .ok_or_else(|| MediaFailure::Failed("No source frame at this time".into()))?;
-        let fetched = self
-            .source_viewer
-            .fetch(&source, 0, frame, Want::Exact)
-            .map_err(|e| MediaFailure::Failed(e.to_string()))?;
-        if !fetched.exact || fetched.shown != frame {
-            return Err(MediaFailure::Failed(
-                "The source decoder returned a non-exact frame".into(),
-            ));
-        }
-        Ok(Some((source, fetched.frame)))
     }
 
     fn cached_video_frame(&mut self, key: &FrameKey) -> Option<Target> {
@@ -2243,10 +2245,9 @@ impl MediaCache {
         interpret: Option<&Interpretation>,
         composition: Option<pm_time::Rate>,
         sequence: bool,
-        source_exact: bool,
     ) -> Result<Option<Target>, MediaFailure> {
         let src = self.source(path)?;
-        if !export && !source_exact {
+        if !export {
             if self.playback.is_some() {
                 self.service.note_active_display(src.id, instance);
             } else {
@@ -2274,14 +2275,24 @@ impl MediaCache {
         };
         let override_color = self.interpretations.get(path).copied();
         let reading_key = {
-            use std::hash::{Hash, Hasher};
+            use std::fmt::Write as _;
+            use std::hash::Hasher;
+            struct HashWriter<'a>(&'a mut std::collections::hash_map::DefaultHasher);
+            impl std::fmt::Write for HashWriter<'_> {
+                fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                    self.0.write(s.as_bytes());
+                    Ok(())
+                }
+            }
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            format!("{interp:?}{composition:?}{sequence}{override_color:?}").hash(&mut h);
+            let _ = write!(
+                HashWriter(&mut h),
+                "{interp:?}{composition:?}{sequence}{override_color:?}"
+            );
             h.finish()
         };
         let preview = if self.preview_video
             && !export
-            && !source_exact
             && Geometry::of(&reading, (v.width, v.height)).is_identity()
             && !timing.deinterlaced()
         {
@@ -2329,13 +2340,7 @@ impl MediaCache {
                 .message(),
             )
         };
-        let (n, frame, fields) = if source_exact && !deinterlaced {
-            let fetched = self
-                .source_viewer
-                .fetch(&src, instance, n, Want::Exact)
-                .map_err(|e| damaged(&e))?;
-            (n, fetched.frame, None)
-        } else if export || deinterlaced {
+        let (n, frame, fields) = if export || deinterlaced {
             let purpose = if export {
                 DecodePurpose::Export
             } else {
@@ -2399,6 +2404,9 @@ impl MediaCache {
         if let Some(target) = self.cached_video_frame(&key) {
             return Ok(Some(target));
         }
+        if self.hidden {
+            return Ok(None);
+        }
         pm_perf::bump(pm_perf::Counter::MediaCacheMisses);
         let color = video_color(
             v,
@@ -2413,7 +2421,9 @@ impl MediaCache {
             self.deinterlacer = Some(Deinterlacer::new(device));
         }
         let preview = key.preview;
-        let compact = preview.is_some()
+        // Only preview conversions have a distinct cache key. A regular
+        // viewer frame must keep the same precision as its export.
+        let compact = preview.is_some() && precision != Precision::Float32
             && frame.format.bits <= 8
             && !self.hdr_light
             && working == WorkingEncoding::Standard
@@ -2429,12 +2439,14 @@ impl MediaCache {
         // submitted) is overwritten instead of allocating another.
         let native = (frame.format.width as u32, frame.format.height as u32);
         let (w, h) = preview.map_or(native, |needed| video_preview_size(native, needed));
-        let reuse =
-            if self.playback.is_some() && !export && Geometry::of(&reading, (w, h)).is_identity() {
-                self.take_video_target(&key, w, h, format)
-            } else {
-                None
-            };
+        let reuse = if (self.playback.is_some() || self.scrub)
+            && !export
+            && Geometry::of(&reading, (w, h)).is_identity()
+        {
+            self.take_video_target(&key, w, h, format)
+        } else {
+            None
+        };
         let importer = self.importer.as_ref().ok_or_else(|| {
             MediaFailure::Failed("the device cannot import decoded frames".into())
         })?;
@@ -2507,6 +2519,7 @@ impl MediaCache {
             queue,
             pipelines,
             encoder,
+            &mut self.source_uniforms,
             match codes {
                 Some(codes) => SourcePlanes::ProgressiveYuv(&imported, codes),
                 None => SourcePlanes::Normalized(normalized.as_ref().expect("normalized above")),
@@ -2551,17 +2564,13 @@ impl MediaCache {
             key,
             ConvertedFrame {
                 target: target.clone(),
+                opaque: color.alpha == AlphaMode::Opaque,
                 revision: self.next_texture_revision,
                 entry_epoch: self.frame_epoch,
             },
         );
         self.recount();
         Ok(Some(target))
-    }
-
-    /// Whether a per-file colour override ([`Self::interpret`]) reads `path`.
-    pub(crate) fn overrides_color(&self, path: &Path) -> bool {
-        self.interpretations.contains_key(path)
     }
 
     /// Reads `path` with `color` instead of the probe's interpretation (or
@@ -2599,6 +2608,15 @@ impl MediaCache {
         Ok(self.source(path)?.color)
     }
 
+    /// What the stills of a cut coming up may take past their part of the
+    /// decoded frame allowance.
+    pub fn set_still_room(&mut self, bytes: usize) {
+        self.stills.set_room(bytes);
+    }
+    /// Drops the stills decoded ahead and not asked for since `at`.
+    pub fn keep_stills_since(&mut self, at: std::time::Instant) {
+        self.stills.keep_since(at);
+    }
     /// Critical memory pressure ([`Self::flush`]).
     pub fn set_image_pressure(&mut self, critical: bool) {
         self.image_pressure = critical;
@@ -2616,14 +2634,11 @@ impl MediaCache {
         self.stills.held() as u64
     }
 
-    /// Bytes of converted textures held (images and decoded frames).
-    pub fn texture_bytes(&self) -> u64 {
-        self.bytes
-    }
-
     /// Whether a still kept here is in `texture`.
     pub(crate) fn holds_image(&self, texture: &wgpu::Texture) -> bool {
-        self.images.values().any(|image| image.texture == *texture)
+        self.images
+            .values()
+            .any(|still| still.target.texture == *texture)
     }
 
     /// Drops the stills read whole (not at a view's size). A viewer's
@@ -2633,6 +2648,24 @@ impl MediaCache {
         self.images.retain(|key, _| key.edge.is_some());
         self.image_seen.retain(|key, _| key.edge.is_some());
         self.recount();
+    }
+
+    pub(crate) fn begin_image_batch(&mut self) {
+        if self.image_batch_start.is_none() {
+            self.image_batch_start = Some(self.frame_epoch.saturating_add(1));
+        }
+    }
+
+    pub(crate) fn end_image_batch(&mut self) {
+        if let Some(start) = self.image_batch_start.take() {
+            let floor = if self.image_pressure {
+                u64::MAX
+            } else {
+                start.min(self.frame_epoch)
+            };
+            self.evict_images(floor);
+            self.recount();
+        }
     }
 
     /// Keeps the stills within `budget`, oldest first. What the last frame
@@ -2711,7 +2744,7 @@ impl MediaCache {
     }
 
     pub fn image_bytes(&self) -> u64 {
-        self.images.values().map(Target::bytes).sum()
+        self.images.values().map(|still| still.target.bytes()).sum()
     }
 
     pub fn frame_bytes(&self) -> u64 {
@@ -2738,10 +2771,42 @@ impl MediaCache {
         self.bytes = self
             .images
             .values()
+            .map(|still| &still.target)
             .chain(self.frames.values().map(|frame| &frame.target))
             .chain(&self.free_frames)
             .map(Target::bytes)
             .sum();
+    }
+
+    /// Counts the stills at `paths` read since frame `epoch` as read by this
+    /// one, whose number it returns: a copy of their pixels is drawn, and
+    /// they are at hand when it no longer is.
+    pub(crate) fn keep_stills<'a>(
+        &mut self,
+        paths: impl Iterator<Item = &'a Path>,
+        epoch: u64,
+    ) -> u64 {
+        for path in paths {
+            for (_, at) in self
+                .image_seen
+                .iter_mut()
+                .filter(|(key, at)| key.path == path && **at >= epoch)
+            {
+                *at = self.frame_epoch;
+            }
+        }
+        self.frame_epoch
+    }
+
+    /// Whether every texel of a converted frame or still is opaque.
+    pub(crate) fn opaque(&self, texture: &wgpu::Texture) -> bool {
+        self.frames
+            .values()
+            .any(|frame| frame.opaque && frame.target.texture == *texture)
+            || self
+                .images
+                .values()
+                .any(|image| image.opaque && image.target.texture == *texture)
     }
 
     /// The converted texels change only on a cache miss, including when a
@@ -2807,12 +2872,6 @@ impl MediaCache {
         self.viewer.stats()
     }
 
-    /// Exact Export-purpose source decoder counters, separate from the
-    /// composition viewer and its Display-purpose cache.
-    pub fn source_scrub_stats(&self) -> ScrubStats {
-        self.source_viewer.stats()
-    }
-
     /// Applies the renderer's shares of the engine's lease to its decode
     /// service. The frame cache stays within its maximum; warm decoder
     /// references can borrow its unused capacity within the same combined
@@ -2856,7 +2915,7 @@ impl MediaCache {
 
     fn effective_image_budget(&self) -> u64 {
         let lease = *self.lease.lock().unwrap();
-        let stills = self.stills.limit().max(self.stills.held());
+        let stills = self.stills.limit().max(self.stills.charged());
         self.image_budget
             .saturating_add(self.video_loan(lease).saturating_sub(stills) as u64)
     }
@@ -2883,7 +2942,7 @@ impl MediaCache {
             self.stills.set_limit(stills);
         }
         let extra = stills
-            .max(self.stills.held())
+            .max(self.stills.charged())
             .saturating_sub(base_stills)
             .saturating_add(images);
         // Keep the core video-frame share available first. Leave some
@@ -3028,7 +3087,6 @@ impl MediaCache {
         self.video_seen.clear();
         self.service.set_active_display([]);
         self.viewer.release(None);
-        self.source_viewer.release(None);
         if keep.is_empty() {
             self.service.release(None, None);
         }
@@ -3048,25 +3106,62 @@ impl MediaCache {
         self.recount();
     }
 
+    /// Drops idle converted still-image textures (reloaded on next frame if needed).
+    pub fn clear_idle_images(&mut self) {
+        self.images.clear();
+        self.image_seen.clear();
+        self.free_frames.clear();
+        self.free_frames.shrink_to_fit();
+        self.source_uniforms = Default::default();
+        self.recount();
+    }
+
     /// Plans and their two-second look-ahead touch wanted sources. Close
     /// decoders for clips no recent plan wants; retain only their cheap index.
+    /// Also bounds simultaneously warm clip decoders (beyond the 4 most
+    /// recently seen clips) so scrubbing across a 40-clip timeline does not
+    /// pile up gigabytes of VideoToolbox/FFmpeg decoder surfaces. A clip on
+    /// screen in this frame or the one before keeps its decoder however many
+    /// play at once: closing it would open it again on the next frame.
     pub(crate) fn retire_cold_sessions(&mut self) {
-        let cold: Vec<_> = self
+        const MAX_WARM_SOURCES: usize = 4;
+        let mut cold: Vec<PathBuf> = self
             .source_seen
             .iter()
-            .filter(|(_, at)| at.elapsed() >= std::time::Duration::from_secs(2))
+            .filter(|(_, at)| at.elapsed() >= std::time::Duration::from_secs(3))
             .map(|(p, _)| p.clone())
             .collect();
+        if self.source_seen.len().saturating_sub(cold.len()) > MAX_WARM_SOURCES {
+            let shown: std::collections::HashSet<&PathBuf> = self
+                .video_seen
+                .iter()
+                .filter(|(_, seen)| self.frame_epoch.wrapping_sub(**seen) <= 1)
+                .map(|((path, _), _)| path)
+                .collect();
+            let mut recent: Vec<(&PathBuf, std::time::Instant)> = self
+                .source_seen
+                .iter()
+                .filter(|(p, _)| !cold.contains(p))
+                .map(|(p, at)| (p, *at))
+                .collect();
+            recent.sort_by_key(|(_, at)| *at);
+            let excess = recent.len().saturating_sub(MAX_WARM_SOURCES);
+            cold.extend(
+                recent
+                    .into_iter()
+                    .filter(|(p, _)| !shown.contains(p))
+                    .take(excess)
+                    .map(|(p, _)| p.clone()),
+            );
+        }
         for path in cold {
             self.source_seen.remove(&path);
             if let Some((_, source)) = self.sources.get(&path) {
                 self.viewer.release(Some(source.id));
-                self.source_viewer.release(Some(source.id));
                 self.service.release(None, Some(source.id));
             }
         }
         self.viewer.prune();
-        self.source_viewer.prune();
     }
 
     /// After a render's commands are submitted: releases CoreVideo texture
@@ -3077,6 +3172,7 @@ impl MediaCache {
     /// and under critical memory pressure this frame's too (nothing is being
     /// drawn now; the submitted commands own what they read).
     pub fn flush(&mut self) {
+        self.source_uniforms.reset();
         if let Some(i) = &self.importer {
             i.flush_cache();
         }
@@ -3086,11 +3182,13 @@ impl MediaCache {
             .iter()
             .filter(|(_, at)| **at == epoch)
             .filter_map(|(key, _)| self.images.get(key))
-            .map(Target::bytes)
+            .map(|still| still.target.bytes())
             .sum();
         let budget = self.effective_image_budget();
         self.image_over = (current > budget).then_some((current, budget));
-        self.evict_images(if self.image_pressure { u64::MAX } else { epoch });
+        if self.image_batch_start.is_none() {
+            self.evict_images(if self.image_pressure { u64::MAX } else { epoch });
+        }
         self.submitted_frame_epoch = epoch;
         let active_instances = self
             .video_seen
@@ -3108,6 +3206,12 @@ impl MediaCache {
         self.recount();
         if self.frame_bytes() > self.frame_budget {
             self.trim_frames(self.frame_budget);
+        }
+        if self.source_seen.len() > 2 {
+            self.retire_cold_sessions();
+            if let Some(i) = &self.importer {
+                i.flush_cache();
+            }
         }
     }
 }
@@ -3289,7 +3393,7 @@ mod stamp_frame_tests {
         let path = dir.join("a.png");
         std::fs::write(&path, b"one").unwrap();
         let first = stamp(&path).unwrap();
-        let scope = pm_perf::Scope::begin();
+        let before = pm_perf::snapshot();
         {
             let _frame = StampFrame::begin();
             assert_eq!(stamp(&path), Some(first));
@@ -3303,7 +3407,7 @@ mod stamp_frame_tests {
             }
             assert_eq!(stamp(&path), Some(first));
         }
-        assert_eq!(scope.finish().get(pm_perf::Counter::FileStats), 1);
+        assert_eq!(pm_perf::snapshot().since(&before).get(pm_perf::Counter::FileStats), 1);
         // The next frame, and any read outside a frame, look again.
         let _frame = StampFrame::begin();
         assert_eq!(stamp(&path).map(|s| s.0), Some(5));

@@ -89,6 +89,119 @@ fn layers(f: &Fixture) -> usize {
         .unwrap()
         .len()
 }
+
+#[cfg(debug_assertions)]
+#[test]
+#[ignore = "requires bun run local:billing and the local Aerolite account"]
+fn local_aero_multi_turn_smoke() {
+    use pm_agents::{aero, inference, launch};
+    #[derive(Debug)]
+    struct Local(inference::Session);
+    impl inference::PowermoveAccount for Local {
+        fn session(&self) -> Option<inference::Session> {
+            Some(self.0.clone())
+        }
+    }
+    let origin = std::env::var("PM_CLOUD_ORIGIN").unwrap();
+    assert!(inference::local_origin(&origin));
+    let session = inference::Session {
+        origin,
+        token: std::env::var("PM_CLOUD_SESSION").unwrap(),
+    };
+    let f = Fixture::new();
+    let _jobs =
+        crate::mcp_services::connect_engine(&f.tools, Default::default(), Default::default())
+            .unwrap();
+    let mut env = launch::Environment::current(f.host.profile.clone(), vec![], vec![]);
+    env.powermove = Some(Arc::new(Local(session)));
+    let tools = f.tools.automation.clone();
+    env.aero = Some(aero::Launcher(Arc::new(move |request, path, _| {
+        pm_mcp::session::aero_tools::Tools::open(
+            tools.clone(),
+            "test",
+            None,
+            path,
+            request.access,
+            None,
+        )
+        .map(|t| Box::new(t) as Box<dyn aero::Session>)
+        .map_err(|e| e.to_string())
+    })));
+    assert!(matches!(
+        inference::standing(&env),
+        inference::Standing::Ready { .. }
+    ));
+    let workspace = f._root.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    for turn in 1..=10 {
+        let run = format!("smoke-{turn}");
+        let multi = turn == 4 || turn == 8;
+        let prompt = if multi {
+            "[aero-smoke] [multi] Check the duration, then add one title."
+        } else {
+            "[aero-smoke] Add one title."
+        };
+        let handle = launch::launch(
+            &env,
+            launch::Request {
+                run: run.clone(),
+                prompt: prompt.into(),
+                provider: pm_agents::Provider::Aero,
+                model: Some("pm/anthropic/claude-opus-5-5".into()),
+                effort: Some("high".into()),
+                access: pm_agents::Access::Project,
+                approval: pm_agents::ApprovalMode::Auto,
+                computer_consent: false,
+                workspace: workspace.clone(),
+                images: vec![],
+                role: None,
+                files: vec![],
+                project: Some("test".into()),
+            },
+        )
+        .unwrap();
+        let mut calls = 0;
+        let mut steered = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        loop {
+            assert!(std::time::Instant::now() < deadline, "turn {turn} stalled");
+            match handle.try_event() {
+                Ok(pm_agents::Event::Completed { result, .. }) => {
+                    assert!(
+                        matches!(result, pm_agents::RunResult::Success { .. }),
+                        "{result:?}"
+                    );
+                    break;
+                }
+                Ok(pm_agents::Event::Trace { value, .. }) if value["kind"] == "tool-end" => {
+                    assert_ne!(value["isError"], true, "tool {calls} on turn {turn} failed");
+                    calls += 1;
+                    if multi && calls == 2 {
+                        let receipt = handle
+                            .send_checked(pm_agents::transport::Action::Steer {
+                                run: run.clone(),
+                                prompt: "Keep the title one second long.".into(),
+                                images: vec![],
+                            })
+                            .unwrap();
+                        steered = receipt
+                            .recv_timeout(std::time::Duration::from_secs(3))
+                            .unwrap();
+                    }
+                }
+                Ok(_) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    std::thread::sleep(std::time::Duration::from_millis(5))
+                }
+                Err(_) => panic!("turn {turn} closed"),
+            }
+        }
+        assert_eq!(calls, if multi { 8 } else { 1 });
+        assert_eq!(steered, multi);
+        assert_eq!(layers(&f), turn);
+        println!("Turn {turn}: {calls} tools, steer={steered}, {turn} titles");
+    }
+}
 /// What the agent panel saved is what `thread_read` returns.
 #[test]
 fn thread_tools_page_the_durable_archive() {
@@ -100,11 +213,18 @@ fn thread_tools_page_the_durable_archive() {
         "updatedAt":5,"provider":"claude","access":"project","lastRunStatus":"completed",
         "lastRunId":"r1","conversation":[{"role":"user","text":long},
         {"role":"assistant","text":"Done."}]}]});
-    use pm_agents::persistence::Store;
-    let mut store =
-        pm_panel_agentpanel::store::KernelStore::bind(fixture.host.kernel.clone()).unwrap();
-    assert!(store.get("agentThreads.test").unwrap().is_none());
-    store.set("agentThreads.test", &archive).unwrap();
+    fixture
+        .host
+        .kernel
+        .profile(pm_kernel::profile::ProfileCall::AgentSet {
+            application: false,
+            key: "agentThreads.test".into(),
+            expected: Some(None),
+            value: archive,
+        })
+        .wait()
+        .unwrap()
+        .unwrap();
     let mut c = fixture.connection();
     c.dispatch("start_session", &json!({"prompt":"read"}))
         .unwrap();
@@ -551,194 +671,199 @@ fn live_app_named_mcp_save_is_in_place_and_stale_document_saves_are_refused() {
 }
 
 #[test]
-fn app_memory_uses_durable_metadata_and_survives_agent_rollback_and_reopen() {
+fn live_mcp_script_replaces_media_even_when_the_working_file_cannot_be_saved() {
     let f = Fixture::new();
-    let before = f.host.kernel.published("test").unwrap();
-    let mut c = f.connection();
-    start(&mut c);
-    let added = c.dispatch("project_memory", &json!({"operation":"add", "kind":"decision", "text":"Synthetic intent", "why":"Synthetic reason"})).unwrap();
-    let noted = f.host.kernel.published("test").unwrap();
-    assert_eq!(noted.revision(), before.revision());
-    assert_eq!(noted.history.entries, before.history.entries);
-    assert_eq!(noted.dirty, before.dirty);
-    assert!(noted.metadata_revision > before.metadata_revision);
-    assert_eq!(added["entry"]["author"], "agent");
-    add(&mut c, "temporary");
-    c.dispatch("project_memory", &json!({"operation":"update", "id":added["entry"]["id"], "text":"Retained intent", "resolved":true})).unwrap();
-    c.dispatch("rollback_changes", &json!({})).unwrap();
-    let listed = c
-        .dispatch("project_memory", &json!({"operation":"list"}))
-        .unwrap();
-    assert_eq!(listed["memory"][0]["text"], "Retained intent");
-    assert_eq!(layers(&f), 0);
-    c.dispatch("finish_session", &json!({"commit":true}))
-        .unwrap();
-    let session = f.host.current().unwrap();
-    f.host.shell(ShellCall::Close(session)).unwrap();
-    f.host.bind_window(0, None);
-    f.host
-        .open(
-            "test".into(),
-            SessionSource::Library {
-                profile: f.host.profile.clone(),
-                project: "test".into(),
-            },
-        )
-        .unwrap();
-    let mut reopened = f.connection();
-    start(&mut reopened);
-    assert_eq!(
-        reopened
-            .dispatch("project_memory", &json!({"operation":"list"}))
-            .unwrap()["memory"],
-        listed["memory"]
-    );
-}
-
-#[test]
-fn app_agent_inputs_hide_disabled_active_and_retired_notes_without_deleting_them() {
-    let f = Fixture::new();
-    let mut c = f.connection();
-    start(&mut c);
-    let first = c
-        .dispatch(
-            "project_memory",
-            &json!({"operation":"add","kind":"decision","text":"Synthetic retired intent"}),
-        )
-        .unwrap();
-    c.dispatch(
-        "project_memory",
-        &json!({"operation":"remove","id":first["entry"]["id"]}),
-    )
-    .unwrap();
-    c.dispatch(
-        "project_memory",
-        &json!({"operation":"add","kind":"goal","text":"Synthetic active intent"}),
-    )
-    .unwrap();
-    c.dispatch("finish_session", &json!({"commit":true}))
-        .unwrap();
-    let before = f.host.kernel.published("test").unwrap();
-    let ack = f
-        .host
-        .kernel
-        .call_blocking(
-            "test",
-            Request::new(
-                Caller::native(),
-                pm_kernel::MemoryCall::SetEnabled {
-                    expected: None,
-                    enabled: false,
-                },
-            )
-            .with_document(before.snapshot.doc_id),
-        )
-        .unwrap();
-    assert!(matches!(ack.reply, Reply::Memory { .. }), "{ack:?}");
-    let mut next = f.connection();
-    let started = next
-        .dispatch(
-            "start_session",
-            &json!({"prompt":"Synthetic disabled notes"}),
-        )
-        .unwrap();
-    let input: Value = serde_json::from_slice(
-        &std::fs::read(
-            PathBuf::from(started["workspace"].as_str().unwrap())
-                .join("inputs/powermove-project.json"),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    assert!(input.get("memory").is_none());
-    assert!(input.get("nativeMemoryArchive").is_none());
-    assert_eq!(
-        next.dispatch("project_memory", &json!({"operation":"list"}))
-            .unwrap_err()
-            .message,
-        pm_mcp::memory::DISABLED
-    );
-    assert_eq!(
-        next.dispatch("get_project_state", &json!({"indexOnly":true}))
-            .unwrap()["memory"],
-        json!({"enabled":false})
-    );
-    let after = f.host.kernel.published("test").unwrap();
-    assert_eq!(
-        after.snapshot.root().unwrap().get("memory"),
-        before.snapshot.root().unwrap().get("memory")
-    );
-    assert_eq!(
-        after.snapshot.root().unwrap().get("nativeMemoryArchive"),
-        before.snapshot.root().unwrap().get("nativeMemoryArchive")
-    );
-    assert_eq!(after.revision(), before.revision());
-}
-
-#[test]
-fn app_memory_wire_keeps_split_utf16_emoji_through_reads_and_updates() {
-    let f = Fixture::new();
-    let mut c = f.connection();
-    start(&mut c);
-    let decode = |wire: Value| {
-        let wire: Value = serde_json::from_str(&wire.to_string()).unwrap();
-        assert_eq!(wire["isError"], false, "{wire}");
-        pm_model::json::parse(wire["content"][0]["text"].as_str().unwrap()).unwrap()
+    let _jobs =
+        crate::mcp_services::connect_engine(&f.tools, Default::default(), Default::default())
+            .unwrap();
+    let image = |name: &str, red| {
+        let path = f._root.path().join(name);
+        let bytes = crate::mcp_services::png(&[red, 40, 60, 255], 1, 1).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        (path, bytes)
     };
-    let published = f.host.kernel.published("test").unwrap();
-    let ack = f
-        .host
-        .kernel
-        .call_blocking(
-            "test",
-            Request::new(
-                Caller::native(),
-                pm_kernel::MemoryCall::Mutate {
-                    expected: None,
-                    operation: pm_model::memory::Operation::Add {
-                        kind: "decision".into(),
-                        text: format!("{}😀", "x".repeat(599)).as_str().into(),
-                        why: None,
-                        resolved: false,
-                    },
-                    now: 1000.,
-                    id: "utf16-note".into(),
-                },
-            )
-            .with_document(published.snapshot.doc_id),
-        )
+    let (first, old) = image("first.png", 20);
+    let (next, new) = image("next.png", 200);
+    let mut setup = f.connection();
+    start(&mut setup);
+    let imported = setup
+        .dispatch("import_media", &json!({"path":first}))
         .unwrap();
-    assert!(matches!(ack.reply, Reply::Memory { .. }), "{ack:?}");
-    let added = decode(
-        c.invoke("project_memory", json!({"operation":"list"}))
-            .unwrap(),
+    let asset = imported["assetId"].as_str().unwrap();
+    setup
+        .dispatch("finish_session", &json!({"commit":true}))
+        .unwrap();
+    let path = f._root.path().join("working.pmv");
+    f.host
+        .save(f.host.current().unwrap(), Some(path.clone()))
+        .unwrap();
+    std::fs::remove_file(first).unwrap();
+    let incoming = f._root.path().join("incoming.pmv");
+    std::fs::write(&incoming, b"outside version").unwrap();
+    std::fs::rename(incoming, &path).unwrap();
+    let published = || f.host.kernel.published("test").unwrap();
+    assert!(!published().dirty);
+    let doc = published().snapshot.doc_id;
+    f.add_ui();
+    let before = document(&published())["name"].clone();
+    assert!(before.as_str().unwrap().starts_with("UI rename"));
+
+    let mut c = f.connection();
+    start(&mut c);
+    let script = format!(
+        "const [item] = await pm.media.list(); await pm.media.replace(item.id, {});",
+        json!(next)
     );
-    let entry = &added.get("memory").unwrap().as_array().unwrap()[0];
-    let text = entry.get("text").unwrap().as_js_string().unwrap();
-    assert_eq!(text.utf16_units().count(), 600);
-    assert_eq!(text.utf16_units().last(), Some(0xd83d));
-    let id = entry.get("id").unwrap().as_str().unwrap();
-    let updated = decode(
-        c.invoke(
-            "project_memory",
-            json!({"operation":"update","id":id,"resolved":true}),
-        )
-        .unwrap(),
-    );
-    assert_eq!(updated.get("entry").unwrap().get("text"), entry.get("text"));
-    let listed = decode(
-        c.invoke("project_memory", json!({"operation":"list"}))
-            .unwrap(),
-    );
-    assert_eq!(
-        listed.get("memory").unwrap().as_array().unwrap()[0],
-        *updated.get("entry").unwrap()
-    );
-    assert_eq!(
-        f.host.kernel.published("test").unwrap().revision(),
-        published.revision()
-    );
+    let reply = c.invoke("run_script", json!({"script":script})).unwrap();
+    assert_eq!(reply["isError"], false, "{reply}");
+    assert!(c.dispatch("save_project", &json!({})).is_err());
+    c.dispatch("finish_session", &json!({"commit":true}))
+        .unwrap();
+    let check = |name: &str, expected: &[u8]| {
+        let current = published();
+        assert_eq!(current.snapshot.doc_id, doc);
+        assert_eq!(document(&current)["name"], before);
+        assert!(current.dirty);
+        let dest = f._root.path().join(name);
+        current.media.get(asset).unwrap().copy_to(&dest).unwrap();
+        assert_eq!(std::fs::read(dest).unwrap(), expected);
+    };
+    check("edited", &new);
+    f.ui(HistoryCall::Undo);
+    check("undone", &old);
+    f.ui(HistoryCall::Redo);
+    check("redone", &new);
+    let copy = f._root.path().join("copy.pmv");
+    f.host
+        .save(f.host.current().unwrap(), Some(copy.clone()))
+        .unwrap();
+    assert!(!published().dirty);
+    assert!(pm_kernel::open_project(&copy, Default::default()).is_ok());
+    assert_eq!(std::fs::read(path).unwrap(), b"outside version");
 }
+
+/// Save two replacements of one model in separate MCP sessions. On the
+/// second save, simulate a sync client's metadata write during the check
+/// of the previous version, with its size, mtime and bytes unchanged.
+#[cfg(target_os = "macos")]
+#[test]
+fn successive_model_replacements_do_not_report_a_sync_metadata_update_as_another_version() {
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let f = Fixture::new();
+    let _jobs =
+        crate::mcp_services::connect_engine(&f.tools, Default::default(), Default::default())
+            .unwrap();
+    let model_path = |n| {
+        let file = f._root.path().join(format!("model-{n}.obj"));
+        std::fs::write(&file, format!("v 0 0 0\nv {n} 0 0\nv 0 1 0\nf 1 2 3\n")).unwrap();
+        file
+    };
+    let mut setup = f.connection();
+    start(&mut setup);
+    let imported = setup
+        .dispatch("import_media", &json!({"path":model_path(1)}))
+        .unwrap();
+    let asset = imported["assetId"].as_str().unwrap();
+    setup
+        .dispatch("finish_session", &json!({"commit":true}))
+        .unwrap();
+    let path = f._root.path().join("working.pmv");
+    f.host
+        .save(f.host.current().unwrap(), Some(path.clone()))
+        .unwrap();
+
+    for n in [2, 3] {
+        let mut c = f.connection();
+        start(&mut c);
+        let next = model_path(n);
+        let script = format!(
+            "const [item] = await pm.media.list(); await pm.media.replace(item.id, {});",
+            json!(next)
+        );
+        let reply = c.invoke("run_script", json!({"script":script})).unwrap();
+        assert_eq!(reply["isError"], false, "{reply}");
+        c.dispatch("finish_session", &json!({"commit":true}))
+            .unwrap();
+
+        let prior = path.metadata().unwrap();
+        let touched = Arc::new(AtomicBool::new(false));
+        let did_touch = touched.clone();
+        let _guard = pm_kernel::project_io::watch_whole_reads(
+            f._root.path(),
+            Arc::new(move |file| {
+                if n != 3
+                    || !matches!(
+                        file.extension().and_then(|e| e.to_str()),
+                        Some("tmp" | "aside")
+                    )
+                    || !file.metadata().is_ok_and(|m| m.ino() == prior.ino())
+                    || did_touch.swap(true, Ordering::SeqCst)
+                {
+                    return;
+                }
+                let name = std::ffi::CString::new(file.as_os_str().as_bytes()).unwrap();
+                // SAFETY: both names are NUL-terminated and the value is one byte.
+                let rc = unsafe {
+                    libc::setxattr(
+                        name.as_ptr(),
+                        c"com.powermove.test-sync".as_ptr(),
+                        b"1".as_ptr().cast(),
+                        1,
+                        0,
+                        0,
+                    )
+                };
+                assert_eq!(rc, 0);
+                assert_eq!(
+                    file.metadata().unwrap().modified().unwrap(),
+                    prior.modified().unwrap()
+                );
+            }),
+        );
+        let kernel = &f.host.kernel;
+        let plan = kernel
+            .prepare_save(f.host.current().unwrap(), None)
+            .wait()
+            .unwrap()
+            .unwrap();
+        let saved = kernel.finish_save(plan.run()).wait().unwrap().unwrap();
+        assert_eq!(touched.load(Ordering::SeqCst), n == 3);
+        assert!(
+            matches!(
+                saved,
+                ShellReply::Saved {
+                    displaced: None,
+                    recovery_copy: None,
+                    ..
+                }
+            ),
+            "{saved:?}"
+        );
+        let opened = pm_kernel::open_project(&path, Default::default()).unwrap();
+        let copy = f._root.path().join(format!("saved-{n}.obj"));
+        opened
+            .file
+            .media
+            .get(asset)
+            .unwrap()
+            .copy_to(&copy)
+            .unwrap();
+        assert_eq!(std::fs::read(copy).unwrap(), std::fs::read(next).unwrap());
+    }
+}
+
+#[test]
+fn retired_project_notes_are_unavailable_to_app_agents() {
+    let f = Fixture::new();
+    let mut c = f.connection();
+    start(&mut c);
+    for operation in ["list", "add", "update", "remove"] {
+        assert!(c.dispatch("project_memory", &json!({"operation":operation})).is_err());
+    }
+}
+
 #[test]
 fn a_recovery_choice_in_the_window_is_named_and_library_reads_still_run() {
     let f = Fixture::new();
@@ -928,20 +1053,11 @@ fn window_jumps_import_completion_keeps_the_key_windows_project() {
     );
     // A real import finishes in window 1 after window 2 took focus.
     let still = host.profile.join("focus-test.png");
-    std::fs::write(
-        &still,
-        crate::mcp_services::png(&[20, 40, 60, 255], 1, 1).unwrap(),
-    )
-    .unwrap();
+    std::fs::write(&still, crate::mcp_services::png(&[20, 40, 60, 255], 1, 1).unwrap()).unwrap();
     let panels = pm_builtins::Builtins::new(actor.handle(), &alpha.project, || {}).unwrap();
     let outcome = panels
         .import_media(
-            actor
-                .handle()
-                .published(&alpha.project)
-                .unwrap()
-                .snapshot
-                .doc_id,
+            actor.handle().published(&alpha.project).unwrap().snapshot.doc_id,
             &host.profile,
             pm_builtins::media_import::ImportRequest {
                 paths: vec![still],
@@ -1046,8 +1162,15 @@ fn a_connection_acts_as_the_run_that_launched_it() {
         "{}",
         refused.message
     );
-    let grant =
-        pm_agents::launch::grants::issue("run-9", pm_agents::Access::Project, None).unwrap();
+    let grant = pm_agents::launch::grants::issue_for_workspace(
+        "run-9",
+        pm_agents::Access::Project,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     let mut c = f.connection();
     pm_mcp::transport::ToolConnection::bind_agent_run(&mut c, grant.token());
     start(&mut c);
@@ -1321,10 +1444,7 @@ async fn a_new_tabs_project_waits_for_the_fence_instead_of_being_dropped(
     assert!(!host.operation_in_progress(), "released for a moment");
     executor.advance_clock(std::time::Duration::from_millis(100));
     let taken = waiting.await;
-    assert!(
-        host.operation_in_progress(),
-        "now the new tab's open holds it"
-    );
+    assert!(host.operation_in_progress(), "now the new tab's open holds it");
     drop(taken);
     assert!(!host.operation_in_progress());
 }
@@ -1392,14 +1512,13 @@ fn headless_publication_loads_effect_before_first_add_effect() {
             &json!({"extensions":[{"id":"cps-probe","action":"created","summary":"Synthetic effect regression"}]}),
         )
         .unwrap();
-    assert!(
-        f.host
-            .kernel
-            .state()
-            .provider("effects", "cps-probe.fx")
-            .is_none(),
-        "publication alone creates no persistent realm"
-    );
+    let registered = || {
+        let state = f.host.kernel.state();
+        state.registries["effects"].iter().filter(|e| e.id == "cps-probe.fx").count()
+    };
+    // The health read after publishing loads the effect, and its first use
+    // takes that one: it is never registered twice.
+    assert_eq!(registered(), 1, "after publishing");
     connection
         .dispatch(
             "apply_commands",
@@ -1812,6 +1931,19 @@ fn aero_repairs_a_compile_error_and_loads_the_published_extension() {
     }
     .unwrap();
     let frames = worker.is_some();
+    /// The person's window, for the look every run takes after it changes the
+    /// interface (publishing an extension counts).
+    struct Window;
+    impl pm_mcp::automation::SurfaceHook for Window {
+        fn call(&self, tool: &str, _: Option<&str>, args: &Value) -> pm_mcp::Result<Value> {
+            if tool != "capture_panel" || args["panelId"] != "window" {
+                return Err(pm_mcp::Error::unavailable(tool));
+            }
+            let png = crate::mcp_services::png(&[40, 40, 40, 255], 1, 1).unwrap();
+            Ok(json!([{"type":"image","data":crate::mcp_services::base64(&png),"mimeType":"image/png"}]))
+        }
+    }
+    fixture.tools.automation.lock().unwrap().surfaces = Some(Arc::new(Window));
     let scope = fixture.host.profile.join("aero/sessions/extension");
     let host = fixture.tools.automation.clone();
     let source = include_str!("../../../js/compat/api-pack/samples/gradient-tint/index.ts");
@@ -1862,8 +1994,9 @@ fn aero_repairs_a_compile_error_and_loads_the_published_extension() {
                     "args":{"script":"await pm.effects.add(pm.ids.layer(\"plate\"), \"gradient-tint.effect\", {});"}}),
                 }
             }
-            7 if frames => tool("look", "frames", json!({"times":[0.5],"width":160})),
-            8 if frames => {
+            7 => tool("look", "window", json!({})),
+            8 if frames => tool("look", "frames", json!({"times":[0.5],"width":160})),
+            9 if frames => {
                 assert!(text.contains("Capture id"), "{text}");
                 Reply::Text("Published the repaired gradient tint.".into())
             }
@@ -2337,11 +2470,7 @@ fn eval_host_seeks_times_an_effect_and_reports_registrations() {
     assert!(!failed, "{text}");
     let state: Value = serde_json::from_str(&text).unwrap();
     // Built-ins are the engine's; registrations list extension definitions.
-    for key in [
-        "registeredEffects",
-        "registeredTransitions",
-        "registeredPanels",
-    ] {
+    for key in ["registeredEffects", "registeredTransitions", "registeredPanels"] {
         assert!(state[key].is_array(), "{key}: {state}");
     }
     assert!(state["extensions"].is_array());
@@ -2613,10 +2742,7 @@ fn reopening_the_project_during_a_run_never_edits_the_new_document() {
     let mut tools = aero_tools(&fixture, "reopen");
     let revision = fixture.host.kernel.published("test").unwrap().revision();
     // Reopen the saved project: a new document under the same id.
-    fixture
-        .host
-        .save(fixture.host.current().unwrap(), None)
-        .unwrap();
+    fixture.host.save(fixture.host.current().unwrap(), None).unwrap();
     fixture
         .host
         .shell(ShellCall::Close(fixture.host.current().unwrap()))
@@ -2648,9 +2774,9 @@ fn reopening_the_project_during_a_run_never_edits_the_new_document() {
 fn a_new_project_never_lists_another_open_projects_media() {
     use crate::library_surface::{
         controller::{Command, Outcome},
+        form::NewProjectForm,
         kernel::KernelLibrary,
     };
-    use crate::surfaces::new_project::NewProjectForm;
     let f = Fixture::new();
     // Window 1 shows the open project; window 2 is empty, as a new window is.
     let _first = f.host.attach_window(1);
@@ -2702,11 +2828,10 @@ fn a_new_project_never_lists_another_open_projects_media() {
         &crate::project_library::default_format(),
         &["Synthetic".into(), "By MCP".into()],
     );
-    let mut library = KernelLibrary::new(
-        f.host.kernel.clone(),
-        f.host.profile.clone(),
-        crate::library_surface::kernel::noop_telemetry(),
-    );
+    let mut library = KernelLibrary {
+        kernel: f.host.kernel.clone(),
+        profile: f.host.profile.clone(),
+    };
     let Outcome::Opened(ShellReply::Opened { session, .. }) = library
         .execute(Command::Create(form.values().unwrap()))
         .unwrap()
@@ -2790,6 +2915,35 @@ fn locked_library_attach_reports_clean_user_facing_message() {
     first.shutdown();
 }
 
+/// 1.4 s of quiet with a tone from 0.6 to 0.8 s, as a spoken word would sit.
+fn write_word(path: &std::path::Path) {
+    const RATE: u32 = 48_000;
+    let samples: Vec<i16> = (0..RATE * 14 / 10)
+        .map(|i| {
+            let t = f64::from(i) / f64::from(RATE);
+            let on = (0.6..0.8).contains(&t);
+            if on { ((t * 440. * std::f64::consts::TAU).sin() * 9000.) as i16 } else { 0 }
+        })
+        .collect();
+    let bytes = samples.len() as u32 * 2;
+    let mut wav = b"RIFF".to_vec();
+    wav.extend_from_slice(&(36 + bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    for half in [1u16, 1] {
+        wav.extend_from_slice(&half.to_le_bytes());
+    }
+    wav.extend_from_slice(&RATE.to_le_bytes());
+    wav.extend_from_slice(&(RATE * 2).to_le_bytes());
+    for half in [2u16, 16] {
+        wav.extend_from_slice(&half.to_le_bytes());
+    }
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&bytes.to_le_bytes());
+    wav.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
+    std::fs::write(path, wav).unwrap();
+}
+
 /// "Here's my footage, make the video" in one script on the real engine:
 /// understand the file, assemble takes, cut a range out of the edit, grade,
 /// title, a music bed, review, and a vertical variant.
@@ -2814,14 +2968,25 @@ fn a_script_makes_a_video_from_dropped_off_footage() {
         .join("../../../../engine/fixtures/tone.wav")
         .canonicalize()
         .unwrap();
+    let word = f._root.path().join("word.wav");
+    write_word(&word);
     let script = format!(
         r#"const added = await pm.media.add({path}, {{ place: false }});
 const music = await pm.media.add({tone}, {{ place: false }});
-const [footage] = await pm.media.understand(added.asset, {{ transcript: false }});
+const [footage] = await pm.media.understand(added.asset, {{ transcript: false, shots: true }});
 const half = footage.duration / 2;
+// A word with quiet either side of it.
+const voice = await pm.timeline.insert((await pm.media.add({word}, {{ place: false }})).asset, {{ at: 0 }});
+const kept = {{ words: [{{ text: "kept", start: 0.6, end: 0.8 }}] }};
+const why = (range: [number, number]) => pm.timeline.cut([range], kept).then(() => "", (e) => String(e));
+// What is left beside the word: too short for a cut, or nothing at all.
+const refused = [await why([0.51, 0.89]), await why([0.55, 0.85])];
+const spoken = await pm.timeline.cut([[0.2, 1.2]], kept);
+await pm.layers.remove(spoken.clips.length ? spoken.clips : [voice]);
 const clips = await pm.timeline.assemble([{{ media: added.asset, in: 0, out: half }}, {{ media: added.asset, in: half, out: footage.duration }}]);
+// The footage is one steady tone: an edge no word explains is held.
+refused.push(await why([0.3, 1]));
 const cut = await pm.timeline.cut([[0.2, 0.4]]);
-const spoken = await pm.timeline.cut([[0.5, 0.9]], {{ words: [{{ text: "kept", start: 0.55, end: 0.85 }}] }});
 await pm.color.grade(clips, {{ look: "cinematic" }});
 const title = await pm.text.title("Dropped off", {{ kind: "lowerThird", subtitle: "Made by a script", duration: 1 }});
 const caps = await pm.captions.add([{{ start: 0.1, end: 0.4, text: "First part" }}, {{ start: 0.7, end: 1.0, text: "Second part" }}], {{ style: "whisper" }});
@@ -2866,7 +3031,7 @@ const vertInfo = await pm.compositions.with(vertical, async (vp) => {{
 }});
 const again = await pm.review({{ composition: vertical, frames: false, transcript: false }});
 return {{ footage: {{ duration: footage.duration, orientation: footage.video?.orientation, transfer: footage.video?.color.transfer, channels: footage.audio?.channels, shots: footage.shots.length, thumbnails: footage.thumbnails.length }},
-  clips: clips.length, removed: cut.removed, spokenRemoved: spoken.removed, title: title.bar !== null, bed: bed.length > 0, review: review.findings.map((f) => f.kind), reviewed: review.composition, again: again.composition, vertical,
+  clips: clips.length, removed: cut.removed, spokenRemoved: spoken.removed, refused, title: title.bar !== null, bed: bed.length > 0, review: review.findings.map((f) => f.kind), reviewed: review.composition, again: again.composition, vertical,
   ducked: ducked.dips, reducked: reducked.dips, box: vertInfo.box, gains,
   ripple: [beforeSpeed, afterSpeed, lengthBefore, lengthAfter, cueBefore, cueAfter, bedEndBefore, bedEndAfter],
   normalized, reviewLoudness: review.loudness,
@@ -2874,7 +3039,8 @@ return {{ footage: {{ duration: footage.duration, orientation: footage.video?.or
   barRight: Number(vertInfo.barX ?? 0) + Number(vertInfo.barW ?? 0),
   shots: shots.map((s) => [s.start, s.end, s.flags]), scale: vertInfo.scale, size: [vertInfo.size.width, vertInfo.size.height] }};"#,
         path = json!(clip.to_str().unwrap()),
-        tone = json!(tone.to_str().unwrap())
+        tone = json!(tone.to_str().unwrap()),
+        word = json!(word.to_str().unwrap())
     );
     let ran = connection
         .invoke(
@@ -2898,8 +3064,15 @@ return {{ footage: {{ duration: footage.duration, orientation: footage.video?.or
     assert!(value["footage"]["transfer"].is_string(), "{out}");
     assert_eq!(value["clips"], 2, "{out}");
     assert!(value["removed"].as_f64().unwrap() > 0.15, "{out}");
-    // Only the unspoken edges of [0.5, 0.9] go, never the word inside it.
-    assert!(value["spokenRemoved"].as_f64().unwrap() < 0.1, "{out}");
+    // Only the unspoken edges of [0.2, 1.2] go, 0.35 s each side of the word
+    // and what is kept around it, never the word inside.
+    let spoken = value["spokenRemoved"].as_f64().unwrap();
+    assert!((spoken - 0.7).abs() < 0.07, "{out}");
+    // A cut takes at least two frames; each refusal says what stopped it.
+    let refused = value["refused"].as_array().unwrap();
+    assert!(refused[0].as_str().unwrap().contains("under two frames"), "{out}");
+    assert!(refused[1].as_str().unwrap().contains("the words kept cover all of it"), "{out}");
+    assert!(refused[2].as_str().unwrap().contains("no word explains"), "{out}");
     assert_eq!(value["title"], true, "{out}");
     assert_eq!(value["bed"], true, "{out}");
     assert_eq!(value["size"], json!([1080, 1920]), "{out}");
@@ -3656,6 +3829,37 @@ async fn wave3c_live_bridge_services_fallback_and_isolated_channel(
     worker.join().unwrap();
 }
 
+/// A run without a project never captures a window with one open: with no
+/// other window it is told so, and that refusal is one the end check knows.
+#[gpui::test]
+async fn a_run_without_a_project_captures_no_projects_window(cx: &mut gpui::TestAppContext) {
+    use pm_mcp::automation::SurfaceHook;
+    use crate::panel_bridge::own_window;
+    let shown = |id: &str| Some(id.to_owned());
+    assert_eq!(own_window([(shown("a"), 1), (None, 2), (None, 3)], None), Some(2));
+    assert_eq!(own_window([(shown("a"), 1), (shown("b"), 2)], None), None);
+    assert_eq!(own_window([(None, 1), (shown("b"), 2)], Some("b")), Some(2));
+    assert_eq!(own_window([(None, 1), (shown("b"), 2)], Some("a")), None);
+
+    cx.executor().allow_parking();
+    let (bridge, calls) = crate::panel_bridge::channel_isolated();
+    cx.update(|cx| crate::panel_bridge::serve_isolated(calls, Default::default(), cx));
+    let worker = std::thread::spawn(move || {
+        for panel in ["window", "home", "toolbar", "inspector"] {
+            let refused = bridge
+                .call("capture_panel", None, &json!({"panelId": panel}))
+                .unwrap_err();
+            assert!(refused.is_no_window(), "{panel}: {refused:?}");
+            assert!(refused.message.contains("isn't attached to a project"), "{refused}");
+        }
+    });
+    while !worker.is_finished() {
+        cx.run_until_parked();
+        std::thread::yield_now();
+    }
+    worker.join().unwrap();
+}
+
 #[test]
 fn wave3c_mcp_services_control_plane_routing_and_atomic_rollback() {
     use pm_mcp::services::McpServices;
@@ -4060,4 +4264,406 @@ fn wave3c_mcp_services_control_plane_routing_and_atomic_rollback() {
     ] {
         assert!(seen.iter().any(|op| op == expected), "missing routed op: {expected}");
     }
+}
+
+/// Table test exercising every shared control-plane operation across all three
+/// host routes (extension `ext.*`, live MCP `panel_bridge`, headless MCP
+/// `SessionControlPlane`) and recording both shared invariants and intentional
+/// host-visible differences.
+#[gpui::test]
+async fn control_plane_three_host_parity_table(cx: &mut gpui::TestAppContext) {
+    use gpui::px;
+    use pm_mcp::control_plane::{SessionControlPlane, dispatch_local_control};
+    use pm_shell::view::Editor;
+
+    cx.executor().allow_parking();
+
+    fn make_editor(cx: &mut gpui::TestAppContext) -> gpui::Entity<Editor> {
+        let (editor, vcx) = cx.add_window_view(|_, cx| {
+            Editor::new(crate::v4_view_tests::tokens(), None, cx)
+        });
+        let mut vcx = vcx.clone();
+        vcx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        vcx.simulate_events_in_frame(std::iter::empty::<gpui::MouseMoveEvent>());
+        editor
+    }
+
+    let ext_editor = make_editor(cx);
+    let live_editor = make_editor(cx);
+    let mut headless = SessionControlPlane::default();
+
+    let call_ext = |cx: &mut gpui::TestAppContext, op: &str, args: Value| -> std::result::Result<Value, String> {
+        cx.update(|cx| crate::builtins::dispatch_ext_editor_control_plane(&ext_editor, op, &args, cx))
+    };
+    let call_live = |cx: &mut gpui::TestAppContext, op: &str, args: Value| -> std::result::Result<Value, String> {
+        cx.update(|cx| {
+            crate::panel_bridge::dispatch_live_editor_control_plane(&live_editor, op, &args, cx)
+                .map_err(|e| e.to_string())
+        })
+    };
+    let call_headless = |cp: &mut SessionControlPlane, op: &str, args: Value| -> std::result::Result<Value, String> {
+        dispatch_local_control(cp, op, &args).map_err(|e| e.to_string())
+    };
+
+    // --- 1. layout.get & layout.set ---
+    let ext_l = call_ext(cx, "ext.layout.get", json!({})).unwrap();
+    let live_l = call_live(cx, "layout.get", json!({})).unwrap();
+    let head_l = call_headless(&mut headless, "layout.get", json!({})).unwrap();
+    assert!(ext_l.get("docks").is_some());
+    assert!(ext_l.get("fullWidthBottom").is_none(), "ext returns raw layout_spec");
+    assert!(live_l.get("fullWidthBottom").is_some(), "live returns enriched layout");
+    assert!(head_l.get("fullWidthBottom").is_some(), "headless returns enriched layout");
+    assert_eq!(live_l["docks"], head_l["docks"]);
+
+    let ext_ls = call_ext(cx, "ext.layout.set", json!({ "spec": { "fullWidthBottom": true } })).unwrap();
+    let live_ls = call_live(cx, "layout.set", json!({ "spec": { "fullWidthBottom": true } })).unwrap();
+    let head_ls = call_headless(&mut headless, "layout.set", json!({ "spec": { "fullWidthBottom": true } })).unwrap();
+    assert_eq!(ext_ls["full_width_bottom"], true);
+    assert_eq!(live_ls["fullWidthBottom"], true);
+    assert_eq!(head_ls["fullWidthBottom"], true);
+
+    // --- 2. layout.movePanel, layout.tabWith, layout.setSizes ---
+    assert!(call_ext(cx, "ext.layout.movePanel", json!({ "panelId": "assets", "dockId": "right" })).is_ok());
+    assert!(call_live(cx, "layout.movePanel", json!({ "panelId": "assets", "target": "right" })).is_ok());
+    assert!(call_headless(&mut headless, "layout.movePanel", json!({ "panelId": "assets", "target": "right" })).is_ok());
+    // Protected settings guard across all three
+    assert!(call_ext(cx, "ext.layout.movePanel", json!({ "panelId": "settings", "dockId": "right" })).is_err());
+    assert!(call_live(cx, "layout.movePanel", json!({ "panelId": "settings", "target": "right" })).is_err());
+    assert!(call_headless(&mut headless, "layout.movePanel", json!({ "panelId": "settings", "target": "right" })).is_err());
+
+    assert!(call_ext(cx, "ext.layout.tabWith", json!({ "panelId": "assets", "targetId": "inspector" })).is_ok());
+    assert!(call_live(cx, "layout.tabWith", json!({ "panelId": "assets", "targetId": "inspector" })).is_ok());
+    assert!(call_headless(&mut headless, "layout.tabWith", json!({ "panelId": "assets", "targetId": "inspector" })).is_ok());
+
+    assert!(call_ext(cx, "ext.layout.setSizes", json!({ "dockId": "right", "dockSize": 340 })).is_ok());
+    assert!(call_live(cx, "layout.setSizes", json!({ "right": 340 })).is_ok());
+    assert!(call_headless(&mut headless, "layout.setSizes", json!({ "right": 340 })).is_ok());
+
+    // --- 3. layout.collapse, layout.maximize, layout.close, layout.open ---
+    assert!(call_ext(cx, "ext.layout.collapse", json!({ "panelId": "timeline", "collapsed": true })).is_ok());
+    assert!(call_live(cx, "layout.collapse", json!({ "panelId": "timeline", "collapsed": true })).is_ok());
+    assert!(call_headless(&mut headless, "layout.collapse", json!({ "panelId": "timeline", "collapsed": true })).is_ok());
+    assert!(call_ext(cx, "ext.layout.collapse", json!({ "panelId": "timeline", "collapsed": false })).is_ok());
+    assert!(call_live(cx, "layout.collapse", json!({ "panelId": "timeline", "collapsed": false })).is_ok());
+    assert!(call_headless(&mut headless, "layout.collapse", json!({ "panelId": "timeline", "collapsed": false })).is_ok());
+    // Dock collapse works on live and headless
+    assert!(call_live(cx, "layout.collapse", json!({ "id": "right", "collapsed": true })).is_ok());
+    assert!(call_live(cx, "layout.collapse", json!({ "id": "right", "collapsed": false })).is_ok());
+    assert!(call_headless(&mut headless, "layout.collapse", json!({ "id": "right", "collapsed": true })).is_ok());
+    assert!(call_headless(&mut headless, "layout.collapse", json!({ "id": "right", "collapsed": false })).is_ok());
+
+    let ext_max = call_ext(cx, "ext.layout.maximize", json!({ "panelId": "timeline" })).unwrap();
+    let live_max = call_live(cx, "layout.maximize", json!({ "panelId": "timeline" })).unwrap();
+    let head_max = call_headless(&mut headless, "layout.maximize", json!({ "panelId": "timeline" })).unwrap();
+    assert_eq!(ext_max["maximized_panel"], "timeline");
+    assert_eq!(live_max["maximizedPanel"], "timeline");
+    assert_eq!(head_max["maximizedPanel"], "timeline");
+    assert!(call_ext(cx, "ext.layout.maximize", json!({})).is_ok());
+    assert!(call_live(cx, "layout.maximize", json!({})).is_ok());
+    assert!(call_headless(&mut headless, "layout.maximize", json!({})).is_ok());
+
+    assert!(call_ext(cx, "ext.layout.close", json!({ "panelId": "assets" })).is_ok());
+    assert!(call_live(cx, "layout.close", json!({ "panelId": "assets" })).is_ok());
+    assert!(call_headless(&mut headless, "layout.close", json!({ "panelId": "assets" })).is_ok());
+    // Idempotency difference on closing already-closed panel: ext errors, live/headless succeed
+    assert!(call_ext(cx, "ext.layout.close", json!({ "panelId": "assets" })).is_err());
+    assert!(call_live(cx, "layout.close", json!({ "panelId": "assets" })).is_ok());
+    assert!(call_headless(&mut headless, "layout.close", json!({ "panelId": "assets" })).is_ok());
+
+    assert!(call_ext(cx, "ext.layout.open", json!({ "panelId": "assets" })).is_ok());
+    assert!(call_live(cx, "layout.open", json!({ "panelId": "assets" })).is_ok());
+    assert!(call_headless(&mut headless, "layout.open", json!({ "panelId": "assets" })).is_ok());
+
+    // --- 4. layout.popout (host default rect & shape differences) & layout.dockFloating ---
+    let ext_pop = call_ext(cx, "ext.layout.popout", json!({ "panelId": "assets" })).unwrap();
+    let live_pop = call_live(cx, "layout.popout", json!({ "panelId": "assets" })).unwrap();
+    let head_pop = call_headless(&mut headless, "layout.popout", json!({ "panelId": "assets" })).unwrap();
+    assert!(ext_pop.get("id").is_none());
+    assert_eq!((&ext_pop["x"], &ext_pop["y"], &ext_pop["width"], &ext_pop["height"]), (&json!(120.0), &json!(120.0), &json!(320.0), &json!(420.0)));
+    assert_eq!(live_pop["id"], "assets");
+    assert_eq!((&live_pop["x"], &live_pop["y"], &live_pop["width"], &live_pop["height"]), (&json!(120.0), &json!(120.0), &json!(340.0), &json!(480.0)));
+    assert_eq!(head_pop["id"], "assets");
+    assert_eq!((&head_pop["x"], &head_pop["y"], &head_pop["width"], &head_pop["height"]), (&json!(100.0), &json!(100.0), &json!(360.0), &json!(520.0)));
+
+    // dockFloating requires dockId on ext, defaults to "right" on live & headless
+    assert!(call_ext(cx, "ext.layout.dockFloating", json!({ "panelId": "assets" })).is_err());
+    assert!(call_ext(cx, "ext.layout.dockFloating", json!({ "panelId": "assets", "dockId": "left" })).is_ok());
+    assert!(call_live(cx, "layout.dockFloating", json!({ "panelId": "assets" })).is_ok());
+    assert!(call_headless(&mut headless, "layout.dockFloating", json!({ "panelId": "assets" })).is_ok());
+
+    // --- 5. workspace.* ---
+    let ext_wl = call_ext(cx, "ext.workspace.list", json!({})).unwrap();
+    let live_wl = call_live(cx, "workspace.list", json!({})).unwrap();
+    let head_wl = call_headless(&mut headless, "workspace.list", json!({})).unwrap();
+    assert!(ext_wl.get("activeWorkspaceId").is_some() && ext_wl["workspaces"].is_array());
+    assert!(live_wl.is_array());
+    assert!(head_wl.is_array());
+
+    let ext_wg = call_ext(cx, "ext.workspace.get", json!({})).unwrap();
+    let live_wg = call_live(cx, "workspace.get", json!({})).unwrap();
+    let head_wg = call_headless(&mut headless, "workspace.get", json!({})).unwrap();
+    assert!(ext_wg.is_object());
+    assert_eq!(live_wg["active"], true);
+    assert!(live_wg["layout"]["fullWidthBottom"].is_boolean());
+    assert_eq!(head_wg["active"], true);
+    assert!(head_wg["layout"]["fullWidthBottom"].is_boolean());
+
+    let ext_wc = call_ext(cx, "ext.workspace.create", json!({ "name": "Table WS" })).unwrap();
+    let live_wc = call_live(cx, "workspace.create", json!({ "name": "Table WS" })).unwrap();
+    let head_wc = call_headless(&mut headless, "workspace.create", json!({ "name": "Table WS" })).unwrap();
+    let ext_ws_id = ext_wc["id"].as_str().expect("ext create returns full record").to_owned();
+    let live_ws_id = live_wc.as_str().expect("live create returns id string").to_owned();
+    let head_ws_id = head_wc.as_str().expect("headless create returns id string").to_owned();
+
+    assert!(call_ext(cx, "ext.workspace.activate", json!({ "id": ext_ws_id })).is_ok());
+    assert!(call_live(cx, "workspace.activate", json!({ "id": live_ws_id })).is_ok());
+    assert!(call_headless(&mut headless, "workspace.activate", json!({ "id": head_ws_id })).is_ok());
+
+    assert!(call_ext(cx, "ext.workspace.rename", json!({ "id": ext_ws_id, "name": "Table WS 2" })).is_ok());
+    assert!(call_live(cx, "workspace.rename", json!({ "id": live_ws_id, "newName": "Table WS 2" })).is_ok());
+    assert!(call_headless(&mut headless, "workspace.rename", json!({ "id": head_ws_id, "newName": "Table WS 2" })).is_ok());
+
+    let ext_dup = call_ext(cx, "ext.workspace.duplicate", json!({ "id": ext_ws_id, "name": "Dup" })).unwrap();
+    let live_dup = call_live(cx, "workspace.duplicate", json!({ "id": live_ws_id, "name": "Dup" })).unwrap();
+    let head_dup = call_headless(&mut headless, "workspace.duplicate", json!({ "id": head_ws_id, "name": "Dup" })).unwrap();
+    let ext_dup_id = ext_dup["id"].as_str().unwrap().to_owned();
+    let live_dup_id = live_dup.as_str().unwrap().to_owned();
+    let head_dup_id = head_dup.as_str().unwrap().to_owned();
+
+    let ext_exp = call_ext(cx, "ext.workspace.export", json!({ "id": ext_dup_id })).unwrap();
+    let live_exp = call_live(cx, "workspace.export", json!({ "id": live_dup_id })).unwrap();
+    let head_exp = call_headless(&mut headless, "workspace.export", json!({ "id": head_dup_id })).unwrap();
+    assert!(ext_exp.is_object(), "ext export returns JSON object");
+    assert!(live_exp.is_string(), "live export returns JSON string");
+    assert!(head_exp.is_string(), "headless export returns JSON string");
+
+    let ext_imp = call_ext(cx, "ext.workspace.import", json!({ "json": ext_exp })).unwrap();
+    let live_imp = call_live(cx, "workspace.import", json!({ "json": live_exp })).unwrap();
+    let head_imp = call_headless(&mut headless, "workspace.import", json!({ "json": head_exp })).unwrap();
+    assert!(ext_imp["id"].is_string());
+    assert!(live_imp.is_string());
+    assert!(head_imp.is_string());
+
+    let ext_del = call_ext(cx, "ext.workspace.delete", json!({ "id": ext_dup_id })).unwrap();
+    let live_del = call_live(cx, "workspace.delete", json!({ "id": live_dup_id })).unwrap();
+    let head_del = call_headless(&mut headless, "workspace.delete", json!({ "id": head_dup_id })).unwrap();
+    assert_eq!(ext_del, json!({ "deleted": ext_dup_id }));
+    assert_eq!(live_del, json!({ "deleted": true, "id": live_dup_id }));
+    assert_eq!(head_del, json!({ "deleted": true, "id": head_dup_id }));
+
+    let ext_ap = call_ext(cx, "ext.workspace.applyPreset", json!({ "presetId": "after-effects" })).unwrap();
+    let live_ap = call_live(cx, "workspace.applyPreset", json!({ "id": "after-effects" })).unwrap();
+    let head_ap = call_headless(&mut headless, "workspace.applyPreset", json!({ "id": "after-effects" })).unwrap();
+    assert_eq!(ext_ap["preset"], "after-effects");
+    assert!(ext_ap.get("workspaceId").is_some() && ext_ap.get("theme").is_none());
+    assert_eq!(live_ap["preset"], "after-effects");
+    assert!(live_ap.get("activeWorkspaceId").is_some() && live_ap.get("workspaceId").is_some() && live_ap.get("theme").is_some());
+    assert_eq!(head_ap["preset"], "after-effects");
+    assert!(head_ap.get("activeWorkspaceId").is_some() && head_ap.get("workspaceId").is_none() && head_ap.get("theme").is_some());
+
+    assert!(call_ext(cx, "ext.workspace.reset", json!({ "id": "design" })).is_ok());
+    assert!(call_live(cx, "workspace.reset", json!({ "id": "design" })).is_ok());
+    assert!(call_headless(&mut headless, "workspace.reset", json!({ "id": "design" })).is_ok());
+
+    // --- 6. theme.* ---
+    let ext_tg = call_ext(cx, "ext.theme.get", json!({})).unwrap();
+    let live_tg = call_live(cx, "theme.get", json!({})).unwrap();
+    let head_tg = call_headless(&mut headless, "theme.get", json!({})).unwrap();
+    assert!(ext_tg.get("tokens").is_some() && ext_tg.get("resolvedDark").is_none());
+    assert!(live_tg.get("tokens").is_some() && live_tg.get("resolvedDark").is_some());
+    assert!(head_tg.get("resolvedDark").is_some() && head_tg.get("schemaCount").is_some() && head_tg.get("tokens").is_none());
+
+    let ext_tm = call_ext(cx, "ext.theme.setMode", json!({ "mode": "light" })).unwrap();
+    let live_tm = call_live(cx, "theme.setMode", json!({ "mode": "light" })).unwrap();
+    let head_tm = call_headless(&mut headless, "theme.setMode", json!({ "mode": "light" })).unwrap();
+    assert_eq!(ext_tm["mode"], "light");
+    assert_eq!(live_tm["mode"], "light");
+    assert_eq!(head_tm["mode"], "light");
+
+    let ext_tp = call_ext(cx, "ext.theme.patch", json!({ "tokens": { "colors.accent": "#2288ee" } })).unwrap();
+    let live_tp = call_live(cx, "theme.patch", json!({ "tokens": { "colors.accent": "#2288ee" } })).unwrap();
+    let head_tp = call_headless(&mut headless, "theme.patch", json!({ "tokens": { "colors.accent": "#2288ee" } })).unwrap();
+    assert!(ext_tp.get("override").is_some() && ext_tp.get("tokens").is_some());
+    assert_eq!(live_tp["dark"]["colors.accent"], "#2288EE");
+    assert_eq!(head_tp["dark"]["colors.accent"], "#2288EE");
+
+    let ext_css = call_ext(cx, "ext.theme.applyCss", json!({ "css": "/* t */" })).unwrap();
+    let live_css = call_live(cx, "theme.applyCss", json!({ "css": "/* t */" })).unwrap();
+    let head_css = call_headless(&mut headless, "theme.applyCss", json!({ "css": "/* t */" })).unwrap();
+    assert_eq!(ext_css, json!({ "customCss": "/* t */" }));
+    assert_eq!(live_css["customCss"], "/* t */");
+    assert_eq!(head_css["customCss"], "/* t */");
+
+    assert!(call_ext(cx, "ext.theme.reset", json!({})).is_ok());
+    assert!(call_live(cx, "theme.reset", json!({})).is_ok());
+    assert!(call_headless(&mut headless, "theme.reset", json!({})).is_ok());
+
+    assert!(call_ext(cx, "ext.theme.schema", json!({})).unwrap().is_array());
+    assert!(call_live(cx, "theme.schema", json!({})).unwrap().is_array());
+
+    // --- 7. chrome.* ---
+    let ext_tb = call_ext(cx, "ext.chrome.toolbar.set", json!({ "hidden": ["share"] })).unwrap();
+    let live_tb = call_live(cx, "chrome.toolbar.set", json!({ "hidden": ["share"] })).unwrap();
+    let head_tb = call_headless(&mut headless, "chrome.toolbar.set", json!({ "hidden": ["share"] })).unwrap();
+    assert_eq!(ext_tb["hidden"], json!(["share"]));
+    assert_eq!(live_tb["hidden"], json!(["share"]));
+    assert_eq!(head_tb["hidden"], json!(["share"]));
+    // Protected settings cannot be hidden in toolbar on ext & live
+    assert!(call_ext(cx, "ext.chrome.toolbar.set", json!({ "hidden": ["settings"] })).is_err());
+    assert!(call_live(cx, "chrome.toolbar.set", json!({ "hidden": ["settings"] })).is_err());
+
+    let ext_tbg = call_ext(cx, "ext.chrome.toolbar.get", json!({})).unwrap();
+    let live_tbg = call_live(cx, "chrome.toolbar.get", json!({})).unwrap();
+    let head_tbg = call_headless(&mut headless, "chrome.toolbar.get", json!({})).unwrap();
+    // Extension toolbar.set replaces the override; live & headless merge into the existing override.
+    assert_eq!(ext_tbg["hidden"], json!(["share"]));
+    assert!(ext_tbg["order"].is_null());
+    assert_eq!(live_tbg, head_tbg);
+    assert!(live_tbg["order"].is_array());
+
+    assert!(call_ext(cx, "ext.chrome.panelHeaders", json!({ "panelId": "timeline", "title": "Tracks" })).is_ok());
+    let live_ph = call_live(cx, "chrome.panelHeaders.set", json!({ "panelId": "timeline", "title": "Tracks" })).unwrap();
+    let head_ph = call_headless(&mut headless, "chrome.panelHeaders.set", json!({ "panelId": "timeline", "title": "Tracks" })).unwrap();
+    assert_eq!(live_ph["timeline"]["title"], "Tracks");
+    assert_eq!(head_ph["timeline"]["title"], "Tracks");
+    assert!(call_ext(cx, "ext.chrome.panelHeaders", json!({ "clear": true, "panelId": "timeline" })).is_ok());
+    assert!(call_live(cx, "chrome.panelHeaders.clear", json!({ "panelId": "timeline" })).is_ok());
+    assert!(call_headless(&mut headless, "chrome.panelHeaders.clear", json!({ "panelId": "timeline" })).is_ok());
+
+    let ext_sb = call_ext(cx, "ext.chrome.statusBar", json!({ "visible": false })).unwrap();
+    let live_sb = call_live(cx, "chrome.statusBar.set", json!({ "visible": false })).unwrap();
+    let head_sb = call_headless(&mut headless, "chrome.statusBar.set", json!({ "visible": false })).unwrap();
+    assert_eq!(ext_sb["visible"], false);
+    assert_eq!(live_sb["visible"], false);
+    assert_eq!(head_sb["visible"], false);
+
+    let live_str = call_live(cx, "chrome.strings.set", json!({ "strings": { "Timeline": "Sequence" } })).unwrap();
+    let head_str = call_headless(&mut headless, "chrome.strings.set", json!({ "strings": { "Timeline": "Sequence" } })).unwrap();
+    assert_eq!(live_str, head_str);
+    assert_eq!(call_live(cx, "chrome.strings.clear", json!({})).unwrap(), json!({}));
+    assert_eq!(call_headless(&mut headless, "chrome.strings.clear", json!({})).unwrap(), json!({}));
+
+    let live_tl = call_live(cx, "chrome.timeline.set", json!({ "rowHeight": 34 })).unwrap();
+    let head_tl = call_headless(&mut headless, "chrome.timeline.set", json!({ "rowHeight": 34 })).unwrap();
+    assert_eq!(live_tl["rowHeight"], 34.0);
+    assert_eq!(head_tl["rowHeight"], 34.0);
+
+    // --- 8. keymap.* ---
+    let ext_kg = call_ext(cx, "ext.keymap.get", json!({})).unwrap();
+    let live_kg = call_live(cx, "keymap.get", json!({})).unwrap();
+    let head_kg = call_headless(&mut headless, "keymap.get", json!({})).unwrap();
+    assert!(ext_kg.get("conflicts").is_none());
+    assert!(live_kg.get("conflicts").is_some());
+    assert!(head_kg.get("conflicts").is_some());
+
+    let ext_kp = call_ext(cx, "ext.keymap.presets", json!({})).unwrap();
+    let live_kp = call_live(cx, "keymap.presets", json!({})).unwrap();
+    let head_kp = call_headless(&mut headless, "keymap.presets", json!({})).unwrap();
+    assert!(ext_kp["presets"].is_array() && ext_kp["presets"][0].get("label").is_some());
+    assert!(live_kp.is_array() && live_kp[0].get("label").is_some() && live_kp[0].get("name").is_some());
+    assert!(head_kp.is_array() && head_kp[0].get("name").is_some() && head_kp[0].get("label").is_none());
+
+    assert!(call_ext(cx, "ext.keymap.setPreset", json!({ "presetId": "after-effects" })).is_ok());
+    assert!(call_live(cx, "keymap.setPreset", json!({ "id": "after-effects" })).is_ok());
+    assert!(call_headless(&mut headless, "keymap.setPreset", json!({ "id": "after-effects" })).is_ok());
+
+    assert!(call_ext(cx, "ext.keymap.bind", json!({ "command": "toolText", "keys": ["cmd+shift+9"] })).is_ok());
+    assert!(call_live(cx, "keymap.bind", json!({ "command": "toolText", "keys": ["cmd+shift+9"] })).is_ok());
+    assert!(call_headless(&mut headless, "keymap.bind", json!({ "command": "toolText", "keys": ["cmd+shift+9"] })).is_ok());
+
+    assert!(call_ext(cx, "ext.keymap.unbind", json!({ "command": "toolText", "keys": ["cmd+shift+9"] })).is_ok());
+    assert!(call_live(cx, "keymap.unbind", json!({ "command": "toolText", "keys": ["cmd+shift+9"] })).is_ok());
+    assert!(call_headless(&mut headless, "keymap.unbind", json!({ "command": "toolText", "keys": ["cmd+shift+9"] })).is_ok());
+
+    assert!(call_ext(cx, "ext.keymap.conflicts", json!({})).unwrap()["conflicts"].is_array());
+    assert!(call_live(cx, "keymap.conflicts", json!({})).unwrap().is_array());
+    assert!(call_headless(&mut headless, "keymap.conflicts", json!({})).unwrap().is_array());
+
+    // --- 9. controls.* ---
+    let ext_ci = call_ext(cx, "ext.controls.inventory", json!({})).unwrap();
+    let live_ci = call_live(cx, "controls.inventory", json!({})).unwrap();
+    let head_ci = call_headless(&mut headless, "controls.inventory", json!({})).unwrap();
+    assert_eq!(ext_ci, live_ci);
+    assert_eq!(live_ci, head_ci);
+
+    let style = json!({ "target": "toolbar.tools", "style": { "material": "flat", "radius": 4 } });
+    assert_eq!(
+        call_ext(cx, "ext.controls.set", style.clone()).unwrap(),
+        call_live(cx, "controls.set", style.clone()).unwrap()
+    );
+    assert_eq!(
+        call_live(cx, "controls.set", style.clone()).unwrap(),
+        call_headless(&mut headless, "controls.set", style).unwrap()
+    );
+    assert_eq!(
+        call_ext(cx, "ext.controls.get", json!({ "target": "toolbar.tools" })).unwrap(),
+        call_headless(&mut headless, "controls.get", json!({ "target": "toolbar.tools" })).unwrap()
+    );
+    assert!(call_ext(cx, "ext.controls.setMany", json!({ "styles": { "toolbar.tools": { "radius": 6 } } })).is_ok());
+    assert!(call_live(cx, "controls.setMany", json!({ "styles": { "toolbar.tools": { "radius": 6 } } })).is_ok());
+    assert!(call_headless(&mut headless, "controls.setMany", json!({ "styles": { "toolbar.tools": { "radius": 6 } } })).is_ok());
+    assert!(call_ext(cx, "ext.controls.preset", json!({ "name": "flat-square" })).is_ok());
+    assert!(call_live(cx, "controls.preset", json!({ "name": "flat-square" })).is_ok());
+    assert!(call_headless(&mut headless, "controls.preset", json!({ "name": "flat-square" })).is_ok());
+    let mount_args = json!({
+        "target": "chrome.topBar",
+        "spec": { "id": "test-btn", "kind": "button", "label": "Hi" },
+        "mode": "replace"
+    });
+    assert!(call_ext(cx, "ext.controls.mount", mount_args.clone()).is_ok());
+    assert!(call_live(cx, "controls.mount", mount_args.clone()).is_ok());
+    assert!(call_headless(&mut headless, "controls.mount", mount_args).is_ok());
+    assert!(call_ext(cx, "ext.controls.unmount", json!({ "target": "chrome.topBar" })).is_ok());
+    assert!(call_live(cx, "controls.unmount", json!({ "target": "chrome.topBar" })).is_ok());
+    assert!(call_headless(&mut headless, "controls.unmount", json!({ "target": "chrome.topBar" })).is_ok());
+    assert!(call_ext(cx, "ext.controls.reset", json!({})).is_ok());
+    assert!(call_live(cx, "controls.reset", json!({})).is_ok());
+    assert!(call_headless(&mut headless, "controls.reset", json!({})).is_ok());
+
+    // --- 10. tools.* (headless tool state + live canonicalization check) ---
+    let head_ts = call_headless(&mut headless, "tools.set", json!({ "tool": "pen" })).unwrap();
+    assert_eq!(head_ts["tool"], "pen");
+    assert_eq!(crate::session::canonical_tool_name("toolPen"), "pen");
+    assert_eq!(crate::session::canonical_tool_name("toolRazor"), "razor");
+}
+
+/// `pm.layers.bounds` measures what is drawn, a group by its members, in the
+/// composition the script works in; a property reads by its path.
+#[test]
+fn scripts_measure_layers() {
+    let f = Fixture::new();
+    let _jobs =
+        crate::mcp_services::connect_engine(&f.tools, Default::default(), Default::default())
+            .unwrap();
+    let mut c = f.connection();
+    start(&mut c);
+    let ran = c
+        .invoke(
+            "run_script",
+            json!({"script": r#"const reel = await pm.compositions.add({ name: "Reel", width: 1080, height: 1920, duration: 8 });
+return await pm.compositions.with(reel, async (pm) => {
+  const plate = (y: number, rotation: number) => pm.layers.add("shape", { start: 4, duration: 2, content: { shape: "rect" }, properties: { "c.w": 300, "c.h": 100, "position.x": 540, "position.y": y, rotation } });
+  const [flat, turned] = [await plate(400, 0), await plate(1200, 90)];
+  const group = await pm.layers.agentGroup([flat, turned], "All");
+  const y = await pm.properties.get(turned, "position.y");
+  const pivot = (await pm.layers.get(group)).properties;
+  return { boxes: await pm.layers.bounds([flat, turned, group]), gone: await pm.layers.bounds(flat, 1),
+    y: y.value, same: (await pm.layers.get(turned)).properties["position.y"].value, pivot: [pivot["anchor.x"].value, pivot["anchor.y"].value] };
+});"#}),
+        )
+        .unwrap();
+    assert_eq!(ran["isError"], false, "{ran}");
+    let out: Value = serde_json::from_str(ran["content"][0]["text"].as_str().unwrap()).unwrap();
+    let v = &out["value"];
+    let box_of = |l: i32, t: i32, r: i32, b: i32| json!({"left": l, "top": t, "right": r, "bottom": b, "width": r - l, "height": b - t});
+    let same = |a: &Value, b: &Value| {
+        a.as_object().unwrap().iter().all(|(k, v)| (v.as_f64().unwrap() - b[k].as_f64().unwrap()).abs() < 0.2)
+    };
+    assert!(same(&v["boxes"][0], &box_of(390, 350, 690, 450)), "{out}");
+    assert!(same(&v["boxes"][1], &box_of(490, 1050, 590, 1350)), "{out}");
+    assert!(same(&v["boxes"][2], &box_of(390, 350, 690, 1350)), "{out}");
+    assert!(v["gone"].is_null(), "{out}");
+    assert_eq!(v["y"], v["same"], "{out}");
+    // The group was made with the playhead before any of it plays.
+    assert!(v["pivot"][0].as_f64().unwrap() > 0. && v["pivot"][1].as_f64().unwrap() > 0., "{out}");
 }

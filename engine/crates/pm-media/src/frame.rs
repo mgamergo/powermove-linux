@@ -273,10 +273,6 @@ impl CvBuffer {
             self.hold = Some(pool.hold_external(bytes));
         }
     }
-
-    pub fn is_tracked(&self) -> bool {
-        self.hold.is_some()
-    }
 }
 
 #[cfg(target_os = "macos")]

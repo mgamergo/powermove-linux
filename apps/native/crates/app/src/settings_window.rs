@@ -3,9 +3,6 @@
 //! editor asking for Settings takes the window over, so Project settings and
 //! notes reflect the project it was asked from.
 pub(crate) mod form;
-pub(crate) mod model;
-
-pub(crate) use model::{History, PosterIo, base_tokens};
 
 use crate::session::Controller;
 use gpui::*;
@@ -13,9 +10,62 @@ use pm_shell::settings_window::{Event, Section, SettingsChrome};
 use serde_json::{Value, json};
 use std::{cell::RefCell, rc::Rc};
 
+/// Settings follows the user's appearance and accessibility preferences.
+pub(crate) fn base_tokens(editor: &pm_design::Tokens) -> pm_design::Tokens {
+    pm_shell::theme::hold_still(pm_design::Tokens::new(editor.scheme, editor.accessibility))
+}
+
 thread_local! {
     /// The editor hosting the Settings window.
     static HOST: RefCell<Option<WeakEntity<Controller>>> = const { RefCell::new(None) };
+}
+
+/// Where the toolbar's back and forward go: the sections visited, in order.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct History {
+    pages: Vec<String>,
+    at: usize,
+    /// The section back or forward asked for, which arriving does not record.
+    going: Option<String>,
+}
+impl History {
+    /// The page shows `id`.
+    pub fn visit(&mut self, id: &str) {
+        if self.going.as_deref() == Some(id) {
+            self.going = None;
+            return;
+        }
+        self.going = None;
+        if self.pages.get(self.at).map(String::as_str) == Some(id) {
+            return;
+        }
+        if !self.pages.is_empty() {
+            self.pages.truncate(self.at + 1);
+        }
+        self.pages.push(id.to_owned());
+        self.at = self.pages.len() - 1;
+    }
+    pub fn back(&mut self) -> Option<String> {
+        self.at = self.at.checked_sub(1)?;
+        self.going = self.pages.get(self.at).cloned();
+        self.going.clone()
+    }
+    pub fn forward(&mut self) -> Option<String> {
+        if self.at + 1 >= self.pages.len() {
+            return None;
+        }
+        self.at += 1;
+        self.going = self.pages.get(self.at).cloned();
+        self.going.clone()
+    }
+    /// The section showing.
+    pub fn current(&self) -> Option<String> {
+        self.pages.get(self.at).cloned()
+    }
+    #[cfg(test)]
+    pub fn can(&self) -> (bool, bool) {
+        (self.at > 0, self.at + 1 < self.pages.len())
+    }
 }
 
 /// Runs `closed` once the window `id` has closed, however it closed, after
@@ -103,7 +153,11 @@ pub(crate) fn install(
     let runtime = owner.update(cx, |v, cx| {
         v.builtins.settings_chrome = Some(chrome.clone());
         v.builtins.settings_history = History::default();
-        v.builtins.settings_form = Some(form::Form::new(chrome.page()));
+        let mut form = form::Form::new(chrome.page());
+        if let Some(section) = v.builtins.settings_reveal.take() {
+            form.reveal(&section);
+        }
+        v.builtins.settings_form = Some(form);
         v.mount_settings_form(cx);
         v.builtins.runtime.clone()
     });
@@ -126,6 +180,33 @@ pub(crate) fn install(
     Some(chrome)
 }
 
+/// Settings › Project's poster: the first of `candidates` that exists, keyed
+/// by its modification time. Reads the file system: call it off the main
+/// thread when it can be (`FactsIo`).
+pub(crate) struct PosterIo {
+    pub(crate) candidates: [std::path::PathBuf; 2],
+    pub(crate) id: String,
+}
+impl PosterIo {
+    pub(crate) fn resolve(self) -> Option<String> {
+        let id = self.id;
+        self.candidates
+            .into_iter()
+            .find(|f| f.exists())
+            .map(|file| {
+                // Its key names the file it shows: a picture written since is a
+                // new key, never the cached one.
+                let stamp = std::fs::metadata(&file)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_millis());
+                let key = format!("settings/poster/{id}/{stamp}");
+                crate::media_thumbs::register(&key, file);
+                key
+            })
+    }
+}
 /// The parts of the built-in panels' facts that read the file system
 /// (Settings › Storage, Settings › Project's poster). `Controller::facts`
 /// leaves them null; `resolve` fills them in, on a worker for the
@@ -273,7 +354,7 @@ impl Controller {
                 None => path.display().to_string(),
             }
         });
-        let header = json!({ "path": path, "revealLabel": "Show in Finder", "poster": Value::Null, "projects": projects });
+        let header = json!({ "path": path, "poster": Value::Null, "projects": projects });
         (header, Some(poster))
     }
     /// The header's picker: Settings shows project `id`, so the editor that
@@ -291,10 +372,7 @@ impl Controller {
         };
         cx.defer(move |cx| {
             let _ = window.update(cx, |_, window, cx| {
-                editor.update(cx, |v, cx| {
-                    v.builtins.settings_page = Some("project".into());
-                    v.show_builtin("settings", window, cx);
-                })
+                editor.update(cx, |v, cx| v.open_settings("project", window, cx))
             });
         });
     }
@@ -431,7 +509,8 @@ mod tests {
 
 /// Settings comes forward on `page` (the billing return link brings
 /// Settings › Account): in the editor hosting it, else the first one.
-pub(crate) fn show_page(page: &'static str, cx: &mut App) {
+pub(crate) fn show_page(page: impl Into<String>, cx: &mut App) {
+    let page = page.into();
     let editors = crate::entry::editor_windows(cx);
     let host = HOST.with(|h| h.borrow().clone()).and_then(|w| w.upgrade());
     let Some((editor, window)) = editors
@@ -444,10 +523,7 @@ pub(crate) fn show_page(page: &'static str, cx: &mut App) {
     };
     cx.defer(move |cx| {
         let _ = window.update(cx, |_, window, cx| {
-            editor.update(cx, |v, cx| {
-                v.builtins.settings_page = Some(page.into());
-                v.show_builtin("settings", window, cx);
-            })
+            editor.update(cx, |v, cx| v.open_settings(page, window, cx))
         });
     });
 }

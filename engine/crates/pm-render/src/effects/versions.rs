@@ -9,6 +9,7 @@ use pm_protocol::{common::DefinitionId, definitions::*};
 /// names the current texel. Filtering interpolated UVs here can bleed HDR
 /// values into an adjacent pixel. Keep the saved GLSL and its identity
 /// intact; specialize only exact sources from the pinned catalog.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(super) fn native_source<'a>(snapshot: &DefinitionSnapshot, source: &'a str) -> &'a str {
     use std::{collections::HashMap, sync::LazyLock};
     if snapshot.kind != DefinitionKind::Effect || snapshot.origin != DefinitionOrigin::BuiltIn {

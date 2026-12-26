@@ -2804,6 +2804,7 @@ pub mod linux_adapter {
                 },
                 time: frame.time,
                 hit,
+                grid: None,
             })
         }
 
@@ -3096,8 +3097,6 @@ pub mod linux_adapter {
             )
             .unwrap();
             Snapshot {
-                #[cfg(feature = "kernel")]
-                extension_bundle: Default::default(),
                 doc_id: 1,
                 revision: 1,
                 document: Arc::new(pm_model::Document::new(Some(root), 1)),
@@ -3114,8 +3113,6 @@ pub mod linux_adapter {
             )
             .unwrap();
             Snapshot {
-                #[cfg(feature = "kernel")]
-                extension_bundle: Default::default(),
                 doc_id: 1,
                 revision: 1,
                 document: Arc::new(pm_model::Document::new(
@@ -3135,8 +3132,6 @@ pub mod linux_adapter {
             )
             .unwrap();
             Snapshot {
-                #[cfg(feature = "kernel")]
-                extension_bundle: Default::default(),
                 doc_id: 1,
                 revision: 2,
                 document: Arc::new(pm_model::Document::new(
@@ -3156,8 +3151,6 @@ pub mod linux_adapter {
             )
             .unwrap();
             Snapshot {
-                #[cfg(feature = "kernel")]
-                extension_bundle: Default::default(),
                 doc_id: 1,
                 revision: 1,
                 document: Arc::new(pm_model::Document::new(
@@ -3177,8 +3170,6 @@ pub mod linux_adapter {
             )
             .unwrap();
             Snapshot {
-                #[cfg(feature = "kernel")]
-                extension_bundle: Default::default(),
                 doc_id: 1,
                 revision: 1,
                 document: Arc::new(pm_model::Document::new(

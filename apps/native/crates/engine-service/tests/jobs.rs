@@ -442,9 +442,7 @@ fn child_exports_prores_422_hevc_10_bit_and_16_bit_png() {
     ] {
         let destination = dir.path().join(name);
         let mut request = request(destination.clone(), 1);
-        let JobSpec::Export { settings, .. } = &mut request.spec else {
-            unreachable!()
-        };
+        let JobSpec::Export { settings, .. } = &mut request.spec;
         settings.format = format;
         settings.color = color;
         settings.alpha = alpha;
@@ -483,9 +481,7 @@ fn child_export_renders_extension_effects_from_its_resources() {
         }
     }
     request.document = document.to_string();
-    let JobSpec::Export { settings, .. } = &mut request.spec else {
-        unreachable!()
-    };
+    let JobSpec::Export { settings, .. } = &mut request.spec;
     settings.format = ExportFormat::PngStill { sixteen_bit: false };
     settings.range.end = Ticks::new(settings.range.start.get() + 1).unwrap();
     let run = |request: ExportRequest| {
@@ -592,9 +588,7 @@ fn going_without_offline_clips_never_drops_sound_the_export_would_hear() {
         let dir = tempfile::tempdir().unwrap();
         let mut request = request_for(&project, dir.path().join("talk.mov"), 1);
         request.without_offline = without_offline;
-        let JobSpec::Export { settings, .. } = &mut request.spec else {
-            unreachable!()
-        };
+        let JobSpec::Export { settings, .. } = &mut request.spec;
         settings.format = ExportFormat::ProRes {
             profile: pm_protocol::priority::ProResProfile::Hq,
         };
@@ -727,9 +721,7 @@ fn export_presets_keep_audio_and_sync_when_enabled() {
             let output = dir.path().join(format!("{name}.{}", format.extension()));
             let mut request = request_for(&project, output.clone(), 1);
             request.originals.insert("Avoice".into(), wav.clone());
-            let JobSpec::Export { settings, .. } = &mut request.spec else {
-                unreachable!()
-            };
+            let JobSpec::Export { settings, .. } = &mut request.spec;
             settings.color = if format.video() {
                 OutputColor::Rec709QuickTime {
                     candidate: pm_protocol::color::QuickTimeTag::Cicp1_13_1,
@@ -874,9 +866,7 @@ fn a_finished_export_says_its_sound_was_clipped_or_kept() {
             1,
         );
         request.originals.insert("Aloud".into(), wav.clone());
-        let JobSpec::Export { settings, .. } = &mut request.spec else {
-            unreachable!()
-        };
+        let JobSpec::Export { settings, .. } = &mut request.spec;
         settings.format = ExportFormat::ProRes {
             profile: pm_protocol::priority::ProResProfile::Hq,
         };
@@ -949,6 +939,119 @@ fn a_still_capture_bypasses_an_uninstalled_effect_and_a_delivery_names_it() {
         1,
     ));
     assert_eq!(off.state, JobState::Done, "{off:?}");
+}
+/// An installed effect that multiplies the picture by `factor`.
+fn darkens(id: &str, factor: f64) -> pm_protocol::definitions::DefinitionSnapshot {
+    let source = format!(
+        "#version 300 es\nprecision highp float;\nin vec2 v_st;\nuniform sampler2D u_tex;\nout vec4 o;\nvoid main(){{ o = texture(u_tex, v_st); o.rgb *= {factor:.9}; }}\n"
+    );
+    serde_json::from_value(serde_json::json!({
+        "id": id, "kind": "effect", "version": 0, "origin": "local", "renderer": null,
+        "glsl": {"source": source, "bodyLineOffset": 0, "bodyUtf16Len": source.len(), "bodyUtf8Len": source.len()},
+        "params": [],
+        "flags": {"passes": 1, "keepOrig": false, "backdrop": false, "rawShader": true, "viewportSafe": false, "viewportPadding": [], "clamp": false}
+    }))
+    .unwrap()
+}
+/// A look (an agent's still) of one layer drawn through `effects`.
+fn look_through(
+    effects: Vec<pm_protocol::definitions::DefinitionSnapshot>,
+    destination: std::path::PathBuf,
+) -> ExportRequest {
+    let mut project: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/shapes.json")).unwrap();
+    project["layers"][0]["fx"] = effects
+        .iter()
+        .enumerate()
+        .map(|(i, e)| serde_json::json!({"id": format!("e{i}"), "type": e.id.as_str(), "on": true, "p": {}}))
+        .collect();
+    let mut look = request_for(&project.to_string(), destination, 1);
+    look.preview = true;
+    look.bypass_missing_effects = true;
+    look.still_times = Some(vec![0]);
+    look.resources.definitions = effects;
+    look
+}
+/// A project's own effects are all translated when it opens, more at once
+/// than the compiler has slots for: each waits its turn, and none is left
+/// out of the picture.
+#[test]
+fn a_look_draws_every_effect_when_more_open_than_the_compiler_takes_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let factors: Vec<f64> = (0..12).map(|i| 1. - 0.01 * f64::from(i + 1)).collect();
+    let pixels = |name: &str, effects| {
+        let done = finish(look_through(effects, dir.path().join(name)));
+        assert_eq!(done.state, JobState::Done, "{done:?}");
+        assert!(done.notes.is_empty(), "{:?}", done.notes);
+        let frame = std::fs::read_dir(done.path.unwrap()).unwrap().next().unwrap();
+        let file = std::io::BufReader::new(std::fs::File::open(frame.unwrap().path()).unwrap());
+        let mut reader = png::Decoder::new(file).read_info().unwrap();
+        let mut out = vec![0; reader.output_buffer_size().unwrap()];
+        reader.next_frame(&mut out).unwrap();
+        out
+    };
+    let chain = pixels(
+        "chain",
+        factors
+            .iter()
+            .enumerate()
+            .map(|(i, f)| darkens(&format!("acme.step{i}"), *f))
+            .collect(),
+    );
+    let one = pixels("one", vec![darkens("acme.all", factors.iter().product())]);
+    let plain = pixels("plain", vec![]);
+    let off = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+    assert!(off(&chain, &one) <= 1, "{} codes from the same picture", off(&chain, &one));
+    assert!(off(&chain, &plain) > 20, "the effects drew");
+}
+/// A shader compiler that dies says nothing about the shader: neither a look
+/// nor a delivery draws the project without the effect, and both name it.
+#[test]
+fn no_job_draws_without_an_effect_whose_compiler_died() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let script = |name: &str, text: String| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{text}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    };
+    let dies = script("compiler", "kill -KILL $$".into());
+    let engine = script(
+        "engine",
+        format!(
+            "POWERMOVE_GLSL_COMPILER='{}' exec '{}' \"$@\"",
+            dies.display(),
+            env!("CARGO_BIN_EXE_pm-engine-service")
+        ),
+    );
+    for look in [true, false] {
+        let mut request = look_through(
+            vec![darkens("acme.dim", 0.5)],
+            dir.path().join(format!("look-{look}")),
+        );
+        if !look {
+            request.preview = false;
+            request.bypass_missing_effects = false;
+            request.still_times = None;
+        }
+        let refused = ExportHandle::start(&engine, request).unwrap().wait().unwrap();
+        assert_eq!(refused.state, JobState::Failed, "look {look}: {refused:?}");
+        let message = refused.error.unwrap().message;
+        assert!(message.contains("acme.dim"), "look {look}: {message}");
+    }
+}
+/// A look goes without an effect that isn't installed, and says so.
+#[test]
+fn a_look_names_the_effects_it_leaves_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut look = request_for(&with_uninstalled_effect(true), dir.path().join("look"), 1);
+    look.preview = true;
+    look.bypass_missing_effects = true;
+    look.still_times = Some(vec![0]);
+    let done = finish(look);
+    assert_eq!(done.state, JobState::Done, "{done:?}");
+    assert_eq!(done.notes, ["the effect acme.glow: it isn't installed"]);
 }
 /// An effect whose extension is installed but provides nothing now (turned
 /// off, stopped, failed to start) is refused naming that extension and why,
@@ -1030,9 +1133,7 @@ fn a_preview_still_isolates_an_invalid_extension_shader_and_deliveries_refuse_it
     let one = |document: &str, destination: std::path::PathBuf, preview| {
         let mut r = request_for(document, destination, 1);
         r.preview = preview;
-        let JobSpec::Export { settings, .. } = &mut r.spec else {
-            unreachable!()
-        };
+        let JobSpec::Export { settings, .. } = &mut r.spec;
         settings.format = ExportFormat::PngStill { sixteen_bit: false };
         settings.range.end = Ticks::new(settings.range.start.get() + 1).unwrap();
         r
@@ -1423,9 +1524,7 @@ fn a_damaged_file_of_an_image_sequence_stops_the_export_naming_it() {
     let destination = dir.path().join("damaged.mov");
     let mut request = request_for(&project, destination.clone(), 1);
     request.originals = media.originals.clone();
-    let JobSpec::Export { settings, .. } = &mut request.spec else {
-        unreachable!()
-    };
+    let JobSpec::Export { settings, .. } = &mut request.spec;
     settings.format = ExportFormat::ProRes {
         profile: pm_protocol::priority::ProResProfile::Hq,
     };
@@ -1465,9 +1564,7 @@ fn an_image_sequence_read_in_place_exports_its_frames_at_their_times() {
     let request = |name: &str, format: ExportFormat| {
         let mut request = request_for(&project, dir.path().join(name), 1);
         request.originals = media.originals.clone();
-        let JobSpec::Export { settings, .. } = &mut request.spec else {
-            unreachable!()
-        };
+        let JobSpec::Export { settings, .. } = &mut request.spec;
         settings.format = format;
         settings.color = video;
         settings.alpha = AlphaOutput::None;
@@ -1512,9 +1609,7 @@ fn prores_request(destination: std::path::PathBuf) -> ExportRequest {
 }
 /// A fifth of a second of ProRes 422 HQ.
 fn as_prores(request: &mut ExportRequest) {
-    let JobSpec::Export { settings, .. } = &mut request.spec else {
-        unreachable!()
-    };
+    let JobSpec::Export { settings, .. } = &mut request.spec;
     settings.format = ExportFormat::ProRes {
         profile: pm_protocol::priority::ProResProfile::Hq,
     };

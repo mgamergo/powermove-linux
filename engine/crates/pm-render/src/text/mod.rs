@@ -16,25 +16,23 @@ pub mod gpu;
 pub mod host;
 pub mod served;
 
-use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use kurbo::{Affine, PathEl};
+use kurbo::{Affine, PathEl, Rect};
 use pm_eval::captions::CaptionFrame;
-use pm_eval::evaluator::content_get as get;
-use pm_eval::text_anim::{AnimatorState, PosedGlyph, animator_weight_for_unit};
-use pm_eval::text_geom::{TextMeasure, TextRaster, glyph_style, text_content, text_geometry};
+use pm_eval::text_geom::{TextMeasure, TextRaster, text_content, text_geometry, text_outline};
 use pm_eval::transform::Mat2d;
 use pm_eval::{Content, JsResult, JsValue, Scope};
 use pm_model::{JsString, Node};
-use pm_text::compat::{GlyphRun, LineRuns, TextContent, Unit};
+use pm_text::compat::{GlyphRun, LineRuns, TextContent};
 use pm_text::font::{FaceId, FaceInfo, FontResolver};
 use pm_text::render::bitmap::Bitmaps;
 use pm_text::render::color::{self, Rgba};
 use pm_text::render::outline::Outlines;
 use pm_text::render::scene::{
-    CanvasRows, ImagePixels, ItemContent, Painter, PathStyle, TextScene, fill_path, rounded_rect,
+    CanvasRows, ImagePixels, Item, ItemContent, Painter, PathStyle, PlacedPath, TextOutlines,
+    TextScene, blur_radius, fill_path, rounded_rect,
 };
 
 /// The fonts a renderer lays text out with: `pm-text`'s level 1 layout
@@ -80,11 +78,6 @@ pub trait TextFonts: Send {
     /// never drawn with another font.
     fn take_failures(&mut self) -> Vec<String> {
         Vec::new()
-    }
-    /// Asks the registry for these queries' answers ahead, in one round
-    /// trip, keeping them for the layouts that ask (a served registry).
-    fn prefetch(&mut self, queries: &[pm_text::answers::Query]) {
-        let _ = queries;
     }
     /// What the next layers are laid out for (the window whose font cache
     /// seeds they measure with); applied at the next [`TextFonts::sync`].
@@ -153,68 +146,6 @@ impl<R: FontResolver + Send> TextFonts for pm_eval::text_measure::CompatMeasure<
     }
 }
 
-/// The registry queries the canvas fonts of `root`'s text layers ask first
-/// (the open composition's and every nested one's), each once.
-fn document_font_queries(root: &Node) -> Vec<pm_text::answers::Query> {
-    use pm_text::answers::Query;
-    use pm_text::blink::measure::{Family, generic_family};
-    let mut queries: Vec<Query> = Vec::new();
-    let mut add = |q: Query| {
-        if !queries.contains(&q) {
-            queries.push(q);
-        }
-    };
-    // The open composition (at the top level in the stored form) and every
-    // composition of `comps` (a map in the canonical form).
-    let comps: Vec<&Node> = match pm_eval::node::member(Some(root), "comps").map(Node::kind) {
-        Some(pm_model::NodeKind::Object(map)) => map.values().collect(),
-        Some(pm_model::NodeKind::Array(items)) => items.iter().collect(),
-        _ => Vec::new(),
-    };
-    let lists = std::iter::once(root)
-        .chain(comps)
-        .filter_map(|c| pm_eval::node::array(pm_eval::node::member(Some(c), "layers")));
-    for layer in lists.flatten() {
-        if pm_eval::node::string(pm_eval::node::member(Some(layer), "type")).map(|t| t.as_bytes())
-            != Some(b"text".as_slice())
-        {
-            continue;
-        }
-        let Some(d) = pm_eval::node::member(Some(layer), "d") else {
-            continue;
-        };
-        let content = TextContent::from_json(&node_json(d));
-        let font = pm_text::compat::canvas::canvas_font(&content, None);
-        for family in &font.families {
-            match family {
-                Family::Named(name) => add(Query::family(name, &font.desc)),
-                Family::Generic(g) => add(Query::family(generic_family(g), &font.desc)),
-                Family::Custom { .. } => {}
-            }
-        }
-        add(Query::standard(&font.desc));
-    }
-    queries
-}
-
-/// A node as JSON.
-fn node_json(node: &Node) -> serde_json::Value {
-    use pm_model::NodeKind;
-    match node.kind() {
-        NodeKind::Null => serde_json::Value::Null,
-        NodeKind::Bool(b) => (*b).into(),
-        NodeKind::Number(n) => {
-            serde_json::Number::from_f64(*n).map_or(serde_json::Value::Null, Into::into)
-        }
-        NodeKind::String(s) => s.to_string_lossy().into(),
-        NodeKind::Array(items) => items.iter().map(node_json).collect(),
-        NodeKind::Object(map) => map
-            .iter()
-            .map(|(k, v)| (k.to_string_lossy(), node_json(v)))
-            .collect(),
-    }
-}
-
 /// Everything text rendering keeps across frames.
 pub struct TextContext {
     pub(crate) fonts: Option<Box<dyn TextFonts>>,
@@ -225,9 +156,6 @@ pub struct TextContext {
     fonts_generation: u64,
     captions_hidden: bool,
     unsupported: Vec<String>,
-    /// The document edition whose text fonts were asked for ahead
-    /// ([`TextContext::prefetch_fonts`]).
-    prefetched: Option<u64>,
     /// Each plain level 1 layer's last device plan, by node address:
     /// reused while its inputs are equal.
     level1_plans: std::collections::HashMap<usize, Level1Plan>,
@@ -328,7 +256,8 @@ impl Level1PaintRun {
 struct Level1Layout {
     lines: Vec<(Vec<GlyphRun>, (f64, f64))>,
     fill: Rgba,
-    /// What laying out reported unsupported (the fill color).
+    outline: Option<TextOutline>,
+    /// What laying out reported unsupported (the colors).
     unsupported: Vec<String>,
 }
 
@@ -361,6 +290,12 @@ fn level1_key(
     (b"level1 layout", generation, target, crop, matrix).hash(&mut h);
     for c in layout.fill {
         c.to_bits().hash(&mut h);
+    }
+    if let Some(outline) = &layout.outline {
+        outline.width.to_bits().hash(&mut h);
+        for c in outline.color {
+            c.to_bits().hash(&mut h);
+        }
     }
     for (runs, (x, y)) in &layout.lines {
         (x.to_bits(), y.to_bits(), runs.len()).hash(&mut h);
@@ -402,7 +337,6 @@ impl Default for TextContext {
             fonts_generation: 0,
             captions_hidden: false,
             unsupported: Vec::new(),
-            prefetched: None,
             level1_plans: Default::default(),
             smoothing: TextWeight::default(),
         }
@@ -415,41 +349,8 @@ impl TextContext {
         self.fonts.as_deref_mut().map(|fonts| fonts.measure())
     }
 
-    /// Asks the registry ahead, in one round trip, for the faces every text
-    /// layer of `document` lays out with (each family of its canvas font,
-    /// and the standard font, at its weight, slope, and size), once per
-    /// document edition. A face first met in a frame costs that frame a
-    /// round trip, and the font service makes its fallback cascade only
-    /// once it has handed the face out (`FontService::warm_fallbacks`):
-    /// asked for at rest, a face is ready before a seek shows its text.
-    pub fn prefetch_fonts(&mut self, document: &pm_model::Document) {
-        if self.fonts.is_none() || self.prefetched == Some(document.edition()) {
-            return;
-        }
-        self.prefetched = Some(document.edition());
-        let queries = document
-            .root()
-            .map(document_font_queries)
-            .unwrap_or_default();
-        if queries.is_empty() {
-            return;
-        }
-        // The answers are the current fonts' (as before a layer).
-        self.sync_fonts();
-        if let Some(fonts) = self.fonts.as_deref_mut() {
-            let earlier = fonts.take_failures();
-            fonts.prefetch(&queries);
-            // Asking ahead is advice: a query it could not answer stays
-            // unanswered, and the layer that needs it asks and reports
-            // itself. Never left for the next layer built to be refused for.
-            drop(fonts.take_failures());
-            self.unsupported.extend(earlier);
-        }
-    }
-
     pub fn set_fonts(&mut self, fonts: Option<Box<dyn TextFonts>>) {
         self.fonts = fonts;
-        self.prefetched = None;
         self.forget_glyphs();
         self.generation += 1;
         self.fonts_generation = self.fonts.as_ref().map_or(0, |f| f.generation());
@@ -485,8 +386,10 @@ impl TextContext {
     /// `FontBytes::id`, which is never reused, so a replaced font can never
     /// hit an old entry; this releases the old entries.
     pub(crate) fn forget_glyphs(&mut self) {
-        self.outlines.clear();
-        self.bitmaps.clear();
+        self.outlines = Outlines::new();
+        self.bitmaps = Bitmaps::new();
+        self.level1_plans.clear();
+        self.level1_plans.shrink_to_fit();
     }
 
     pub fn has_fonts(&self) -> bool {
@@ -580,6 +483,24 @@ impl TextPlan {
     pub fn height(&self) -> u32 {
         self.crop[3] - self.crop[1]
     }
+
+    /// Whether `item`, with the reach of its blur, has ink in the crop.
+    pub(crate) fn needs(&self, item: &Item) -> bool {
+        let [x0, y0, x1, y1] = self.crop.map(f64::from);
+        let reach = f64::from(blur_radius(item.blur)) + 1.;
+        let bounds = item.bounds.inflate(reach, reach);
+        let r = bounds.intersect(Rect::new(x0, y0, x1, y1));
+        r.width() > 0. && r.height() > 0.
+    }
+
+    /// The outlines painting the crop fills.
+    pub(crate) fn placed_paths(&self) -> impl Iterator<Item = &PlacedPath> {
+        let needed = self.scene.items.iter().filter(|item| self.needs(item));
+        needed.flat_map(|item| match &item.content {
+            ItemContent::Coverage { paths } => paths.as_slice(),
+            _ => &[],
+        })
+    }
 }
 
 /// A text layer's quad: the plan and its placement in layer pixels.
@@ -630,6 +551,11 @@ fn affine_max_scale(m: Affine) -> f64 {
     ((xx + yy + ((xx - yy).powi(2) + 4.0 * xy * xy).sqrt()) * 0.5).sqrt()
 }
 
+fn get<'c>(d: &'c Content, key: &str) -> &'c JsValue {
+    static UNDEFINED: JsValue = JsValue::Undefined;
+    d.get(&JsString::from(key)).unwrap_or(&UNDEFINED)
+}
+
 /// Canvas size for a box at a density: `max(1, ceil(n × density))`.
 fn canvas_px(n: f64, density: f64) -> u32 {
     let v = libm::ceil(n * density);
@@ -666,6 +592,50 @@ fn css_color(s: &str, previous: Rgba, unsupported: &mut Vec<String>) -> Rgba {
             }
             previous
         }
+    }
+}
+
+/// A text layer's outline: `stroke` px outside its letters, `strokeColor`.
+#[derive(Clone, Copy)]
+struct TextOutline {
+    width: f64,
+    color: Rgba,
+}
+
+impl TextOutline {
+    fn of(d: &Content, unsupported: &mut Vec<String>) -> Option<Self> {
+        let width = text_outline(d);
+        (width > 0.0).then(|| {
+            let color = get(d, "strokeColor");
+            let color = if color.truthy() {
+                color.clone()
+            } else {
+                JsValue::from("#000")
+            };
+            TextOutline {
+                width,
+                color: fill_style(&color, color::BLACK, unsupported),
+            }
+        })
+    }
+
+    /// Gathers the outline of `runs`, which are filled with `fill`.
+    #[allow(clippy::too_many_arguments)]
+    fn draw(
+        &self,
+        painter: &mut Painter<'_>,
+        out: &mut TextOutlines,
+        runs: &[pm_text::render::scene::Run<'_>],
+        origin: (f64, f64),
+        m: Affine,
+        fill: Rgba,
+        opacity: f64,
+        blur: f64,
+    ) {
+        let hollow = fill[3] * opacity < 1.0;
+        painter.outline_text(
+            out, runs, origin, m, self.width, hollow, self.color, opacity, blur,
+        );
     }
 }
 
@@ -732,6 +702,7 @@ fn scene_key(scene: &TextScene, crop: [u32; 4], generation: u64) -> [u64; 2] {
                         }
                         match &p.style {
                             PathStyle::Fill => 0u8.hash(&mut h),
+                            PathStyle::Outline => 2u8.hash(&mut h),
                             PathStyle::Stroke(s) => {
                                 1u8.hash(&mut h);
                                 s.width.to_bits().hash(&mut h);
@@ -829,197 +800,32 @@ pub(crate) fn plain_level1(layer: &Node) -> bool {
         .is_none()
 }
 
-fn paint_animated_glyph(
-    painter: &mut Painter<'_>,
-    fonts: &mut dyn TextFonts,
-    scene: &mut TextScene,
-    matrix: Affine,
-    scale: f64,
-    g: &PosedGlyph,
-    baseline: f64,
-) {
-    let glyph_m = animated_canvas_matrix(matrix, (g.unit.x, baseline), Affine::new(g.matrix));
-    let fill = match &g.color {
-        Some(c) => JsValue::String(c.clone()),
-        None => get(&g.style, "color").clone(),
-    };
-    // Each glyph draws between `save()` and `restore()`: a
-    // rejected color leaves the canvas default, black.
-    let style_color = fill_style(&fill, color::BLACK, &mut painter.unsupported);
-    let blur = if g.blur > 0.01 { g.blur * scale } else { 0.0 };
-    let style = text_content(&g.style);
-    let runs = fonts.text_runs(&style, &g.unit.text, 0.0);
-    let faces = run_faces(fonts, &runs, glyph_m);
-    let refs = run_refs(&runs, &faces);
-    painter.fill_text(
-        &mut scene.items,
-        &refs,
-        (0.0, 0.0),
-        glyph_m,
-        style_color,
-        g.opacity,
-        blur,
-    );
-}
-
-fn paint_level2_draw(
-    painter: &mut Painter<'_>,
-    scene: &mut TextScene,
-    draw: &pm_eval::text_level2::Draw,
-    m: Affine,
-    scale: f64,
-) {
-    let run = &draw.run;
-    let face = pm_text::render::outline::FaceRef {
-        data: draw.data.as_slice(),
-        index: 0,
-        id: draw.data.id(),
-    };
-    let refs = [pm_text::render::scene::Run {
-        face,
-        size: run.size,
-        coords: pm_text::render::outline::Coords::Normalized(&run.coords),
-        synthetic_bold: run.synthetic_bold,
-        synthetic_italic: false,
-        oblique: f64::from(run.skew),
-        glyphs: &run.glyphs,
-        bitmap_size: None,
-    }];
-    let fill = fill_style(&draw.color, color::BLACK, &mut painter.unsupported);
-    painter.fill_text(
-        &mut scene.items,
-        &refs,
-        (0.0, 0.0),
-        m * Affine::new(draw.matrix),
-        fill,
-        draw.opacity,
-        draw.blur * scale,
-    );
-}
-
-// Pick the same precision for the entire layer, including units with
-// zero opacity. The first visible unit supplies each bucket's exact weights.
-fn paint_buckets<'a, G>(
-    target: (u32, u32),
-    animators: &[AnimatorState],
-    glyphs: impl Iterator<Item = (G, Option<&'a Unit>, bool)> + Clone,
-    mut paint: impl FnMut(&mut TextScene, G),
-) -> Vec<(Vec<f64>, TextScene)> {
-    let weights = |unit: Option<&'a Unit>| {
-        animators
-            .iter()
-            .map(move |animator| unit.map_or(0.0, |u| animator_weight_for_unit(animator, u)))
-    };
-    let mut key = Vec::with_capacity(animators.len());
-    let mut indices = HashMap::new();
-    let mut step = 1000.0;
-    let quantize = |key: &mut Vec<i64>, unit, step: f64| {
-        key.clear();
-        key.extend(weights(unit).map(|w| {
-            if w.is_finite() {
-                (w * step).round() as i64
-            } else {
-                0
-            }
-        }));
-    };
-    for (_, unit, _) in glyphs.clone() {
-        quantize(&mut key, unit, step);
-        if !indices.contains_key(&key) {
-            indices.insert(key.clone(), 0);
-            if indices.len() > 48 {
-                step = 32.0;
-                break;
-            }
-        }
-    }
-    indices.clear();
-    let mut buckets = Vec::with_capacity(indices.capacity());
-    for (glyph, unit, visible) in glyphs {
-        if !visible {
-            continue;
-        }
-        quantize(&mut key, unit, step);
-        let index = match indices.get(&key) {
-            Some(&i) => i,
-            None => {
-                let i = buckets.len();
-                indices.insert(key.clone(), i);
-                buckets.push((
-                    weights(unit).collect(),
-                    TextScene {
-                        width: target.0,
-                        height: target.1,
-                        items: Vec::new(),
-                    },
-                ));
-                i
-            }
-        };
-        paint(&mut buckets[index].1, glyph);
-    }
-    buckets
-}
-
-/// A text layer's drawable units when effect control is per-unit: animator
-/// state, and one or more quads with the values that modulate them.
-type TextLayerEffectBuckets = Option<(Vec<AnimatorState>, Vec<(Vec<f64>, TextQuad)>)>;
-
 impl TextContext {
     /// Filled glyph contours in anchored layer pixels, from the same full-face
     /// layout, style ranges and character animators used by the flat renderer.
     /// Color bitmap glyphs fail explicitly: their rectangular image is not an
     /// outline. Native hosts supply their existing render-thread font broker.
-    pub fn extrusion_outlines<'d>(
-        &mut self,
-        scope: &mut Scope<'_, 'd>,
-        layer: &'d Node,
-        time: f64,
-        tolerance: f64,
-    ) -> Result<Vec<pm_geom3d::extrusion::Outline>, String> {
-        if !self.has_fonts() {
-            return Err("Text extrusion needs the native font service".into());
-        }
-        let quad = self
-            .text_layer(scope, layer, time, 1.)
-            .map_err(|e| e.message)?;
-        let failures = self.take_unsupported();
-        if !failures.is_empty() {
-            return Err(failures.join("; "));
-        }
-        let Some(quad) = quad else { return Ok(vec![]) };
-        let crop = quad.plan.crop;
-        let sx = quad.w / f64::from(crop[2] - crop[0]);
-        let sy = quad.h / f64::from(crop[3] - crop[1]);
-        let transform = Affine::translate((
-            -quad.ax - f64::from(crop[0]) * sx,
-            -quad.ay - f64::from(crop[1]) * sy,
-        )) * Affine::scale_non_uniform(sx, sy);
-        let mut outlines = vec![];
+    pub fn extrusion_outlines<'d>(&mut self,scope:&mut Scope<'_, 'd>,layer:&'d Node,time:f64,tolerance:f64)->Result<Vec<pm_geom3d::extrusion::Outline>,String>{
+        if !self.has_fonts(){return Err("Text extrusion needs the native font service".into());}
+        let quad=self.text_layer(scope,layer,time,1.).map_err(|e|e.message)?;
+        let failures=self.take_unsupported();
+        if !failures.is_empty(){return Err(failures.join("; "));}
+        let Some(quad)=quad else{return Ok(vec![])};
+        let crop=quad.plan.crop;
+        let sx=quad.w/f64::from(crop[2]-crop[0]);let sy=quad.h/f64::from(crop[3]-crop[1]);
+        let transform=Affine::translate((-quad.ax-f64::from(crop[0])*sx,-quad.ay-f64::from(crop[1])*sy))*Affine::scale_non_uniform(sx,sy);
+        let mut outlines=vec![];
         for item in &quad.plan.scene.items {
-            if item.opacity <= 0. || item.color[3] <= 0. {
-                continue;
-            }
-            let ItemContent::Coverage { paths } = &item.content else {
-                return Err("Bitmap/color image glyphs have no extrusion outline".into());
-            };
+            if item.opacity<=0. || item.color[3]<=0. {continue;}
+            let ItemContent::Coverage{paths}=&item.content else{return Err("Bitmap/color image glyphs have no extrusion outline".into())};
             // The geometry has no raster shadow/blur surface.
-            if item.blur > 0. {
-                continue;
-            }
-            let mut color = item.color.map(|x| x as f32);
-            color[3] *= item.opacity as f32;
-            for path in paths {
-                for mut shape in pm_text::render::scene::filled_contours(path, transform, tolerance)
-                {
-                    if shape.is_empty() {
-                        continue;
-                    }
-                    outlines.push(pm_geom3d::extrusion::Outline {
-                        outer: shape.remove(0),
-                        holes: shape,
-                        color,
-                    });
+            if item.blur>0. {continue;}
+            let mut color=item.color.map(|x|x as f32);color[3]*=item.opacity as f32;
+            // Extruded text has no outline: it would share the letters' faces.
+            for path in paths.iter().filter(|p| p.style == PathStyle::Fill) {
+                for mut shape in pm_text::render::scene::filled_contours(path,transform,tolerance) {
+                    if shape.is_empty(){continue;}
+                    outlines.push(pm_geom3d::extrusion::Outline{outer:shape.remove(0),holes:shape,color});
                 }
             }
         }
@@ -1417,6 +1223,24 @@ impl TextContext {
             items: Vec::new(),
         };
         let (mut painter, _, unsupported) = self.painter();
+        let layout = &cache.layout;
+        if let Some(outline) = &layout.outline {
+            let mut outlines = TextOutlines::default();
+            for ((runs, origin), faces) in layout.lines.iter().zip(faces) {
+                let refs = run_refs(runs, faces);
+                outline.draw(
+                    &mut painter,
+                    &mut outlines,
+                    &refs,
+                    *origin,
+                    m,
+                    layout.fill,
+                    1.0,
+                    0.0,
+                );
+            }
+            scene.items = outlines.behind(Vec::new());
+        }
         for ((runs, origin), faces) in cache.layout.lines.iter().zip(faces) {
             let refs = run_refs(runs, faces);
             if let Some(rows) = deferred.as_deref_mut() {
@@ -1458,8 +1282,7 @@ impl TextContext {
             let fonts = self.fonts.as_deref_mut().expect("checked by the caller");
             let layout = fonts.measure().glyph_layout(&tc);
             let state = scope.text_animation_state(layer, time, &layout)?;
-            let animated =
-                scope.animated_raster_glyphs(&glyph_style(&d), &layout, &state, fonts.measure());
+            let animated = scope.animated_raster_glyphs(&d, &layout, &state, fonts.measure());
             if let Some(a) = animated {
                 let mut scene = TextScene {
                     width: target.0,
@@ -1467,21 +1290,56 @@ impl TextContext {
                     items: Vec::new(),
                 };
                 let (mut painter, fonts, unsupported) = self.painter();
-                let matrix = m * Affine::translate((-a.x0, -a.y0));
-                let scale = affine_max_scale(m);
-                for (glyph, baseline) in a.glyphs.iter().zip(&a.baselines) {
-                    if glyph.opacity > 0.0 {
-                        paint_animated_glyph(
+                let outline = TextOutline::of(&d, &mut painter.unsupported);
+                let (mut outlines, mut fills) = (TextOutlines::default(), Vec::new());
+                for (g, baseline) in a.glyphs.iter().zip(&a.baselines) {
+                    if g.opacity.is_nan() || g.opacity <= 0.0 {
+                        continue;
+                    }
+                    let glyph_m = animated_canvas_matrix(
+                        m * Affine::translate((-a.x0, -a.y0)),
+                        (g.unit.x, *baseline),
+                        Affine::new(g.matrix),
+                    );
+                    let fill = match &g.color {
+                        Some(c) => JsValue::String(c.clone()),
+                        None => get(&g.style, "color").clone(),
+                    };
+                    // Each glyph draws between `save()` and `restore()`: a
+                    // rejected color leaves the canvas default, black.
+                    let style_color = fill_style(&fill, color::BLACK, &mut painter.unsupported);
+                    let blur = if g.blur > 0.01 {
+                        g.blur * affine_max_scale(m)
+                    } else {
+                        0.0
+                    };
+                    let style = text_content(&g.style);
+                    let runs = fonts.text_runs(&style, &g.unit.text, 0.0);
+                    let faces = run_faces(fonts, &runs, glyph_m);
+                    let refs = run_refs(&runs, &faces);
+                    if let Some(outline) = &outline {
+                        outline.draw(
                             &mut painter,
-                            fonts,
-                            &mut scene,
-                            matrix,
-                            scale,
-                            glyph,
-                            *baseline,
+                            &mut outlines,
+                            &refs,
+                            (0.0, 0.0),
+                            glyph_m,
+                            style_color,
+                            g.opacity,
+                            blur,
                         );
                     }
+                    painter.fill_text(
+                        &mut fills,
+                        &refs,
+                        (0.0, 0.0),
+                        glyph_m,
+                        style_color,
+                        g.opacity,
+                        blur,
+                    );
                 }
+                scene.items = outlines.behind(fills);
                 unsupported.append(&mut painter.unsupported);
                 return Ok(scene);
             }
@@ -1513,6 +1371,7 @@ impl TextContext {
         };
         let mut unsupported = Vec::new();
         let fill = fill_style(&fill, color::BLACK, &mut unsupported);
+        let outline = TextOutline::of(d, &mut unsupported);
         let lines = fonts
             .line_runs(&tc)
             .iter()
@@ -1531,6 +1390,7 @@ impl TextContext {
         Level1Layout {
             lines,
             fill,
+            outline,
             unsupported,
         }
     }
@@ -1543,11 +1403,25 @@ impl TextContext {
             items: Vec::new(),
         };
         let (mut painter, fonts, unsupported) = self.painter();
+        let (mut outlines, mut fills) = (TextOutlines::default(), Vec::new());
         for (runs, origin) in &layout.lines {
             let faces = run_faces(fonts, runs, m);
             let refs = run_refs(runs, &faces);
-            painter.fill_text(&mut scene.items, &refs, *origin, m, layout.fill, 1.0, 0.0);
+            if let Some(outline) = &layout.outline {
+                outline.draw(
+                    &mut painter,
+                    &mut outlines,
+                    &refs,
+                    *origin,
+                    m,
+                    layout.fill,
+                    1.0,
+                    0.0,
+                );
+            }
+            painter.fill_text(&mut fills, &refs, *origin, m, layout.fill, 1.0, 0.0);
         }
+        scene.items = outlines.behind(fills);
         unsupported.append(&mut painter.unsupported);
         scene
     }
@@ -1571,7 +1445,11 @@ impl TextContext {
             scope.level2_text(layer, time, fonts.measure(), true, true)?
         };
         let m = m * Affine::translate((frame.offset.x, frame.offset.y));
-        let scale = affine_max_scale(m);
+        let [a, b, c, d, _, _] = m.as_coeffs();
+        let aa = a * a + b * b;
+        let cc = c * c + d * d;
+        let bb = a * c + b * d;
+        let scale = ((aa + cc + ((aa - cc) * (aa - cc) + 4.0 * bb * bb).sqrt()) / 2.0).sqrt();
         let mut scene = TextScene {
             width: target.0,
             height: target.1,
@@ -1584,11 +1462,46 @@ impl TextContext {
             // Level 2: the macOS look (CoreText with font smoothing).
             smoothing: self.smoothing.level2(),
         };
+        let outline = TextOutline::of(&frame.content, &mut painter.unsupported);
+        let (mut outlines, mut fills) = (TextOutlines::default(), Vec::new());
         for draw in &frame.draws {
-            if draw.opacity.is_finite() && draw.opacity > 0.0 {
-                paint_level2_draw(&mut painter, &mut scene, draw, m, scale);
+            if !draw.opacity.is_finite() || draw.opacity <= 0.0 {
+                continue;
             }
+            let run = &draw.run;
+            let face = pm_text::render::outline::FaceRef {
+                data: draw.data.as_slice(),
+                index: 0,
+                id: draw.data.id(),
+            };
+            let refs = [pm_text::render::scene::Run {
+                face,
+                size: run.size,
+                coords: pm_text::render::outline::Coords::Normalized(&run.coords),
+                synthetic_bold: run.synthetic_bold,
+                synthetic_italic: false,
+                oblique: f64::from(run.skew),
+                glyphs: &run.glyphs,
+                bitmap_size: None,
+            }];
+            let fill = fill_style(&draw.color, color::BLACK, &mut painter.unsupported);
+            let (at, blur) = (m * Affine::new(draw.matrix), draw.blur * scale);
+            if let Some(outline) = &outline {
+                let out = &mut outlines;
+                outline.draw(
+                    &mut painter,
+                    out,
+                    &refs,
+                    (0.0, 0.0),
+                    at,
+                    fill,
+                    draw.opacity,
+                    blur,
+                );
+            }
+            painter.fill_text(&mut fills, &refs, (0.0, 0.0), at, fill, draw.opacity, blur);
         }
+        scene.items = outlines.behind(fills);
         self.unsupported.append(&mut painter.unsupported);
         Ok(self.finish(scene))
     }
@@ -1596,6 +1509,7 @@ impl TextContext {
     /// Render a text layer partitioned into per-unit effect-control buckets when
     /// any enabled text animator targets an active effect on `layer`.
     /// Returns `Ok(None)` when no animator targets an active effect.
+    #[allow(clippy::type_complexity)]
     pub(crate) fn text_layer_effect_buckets<'d>(
         &mut self,
         scope: &mut Scope<'_, 'd>,
@@ -1603,12 +1517,41 @@ impl TextContext {
         time: f64,
         scale: f64,
         active_fx: &dyn Fn(&str) -> bool,
-    ) -> JsResult<TextLayerEffectBuckets> {
-        let targets_effect = |a: &AnimatorState| {
-            a.values.keys().any(|k| {
-                pm_eval::text_anim::parse_effect_channel(&k.to_string_lossy())
-                    .is_some_and(|(fx_id, _)| active_fx(fx_id))
-            })
+    ) -> JsResult<
+        Option<(
+            Vec<pm_eval::text_anim::AnimatorState>,
+            Vec<(Vec<f64>, TextQuad)>,
+        )>,
+    > {
+        use std::collections::{HashMap, HashSet};
+        let filter_animators = |animators: &[pm_eval::text_anim::AnimatorState]| {
+            animators
+                .iter()
+                .filter(|a| {
+                    a.values.keys().any(|k| {
+                        pm_eval::text_anim::parse_effect_channel(&k.to_string_lossy())
+                            .is_some_and(|(fx_id, _)| active_fx(fx_id))
+                    })
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let quantize = |weights: &[f64], step: f64| -> Vec<i64> {
+            weights
+                .iter()
+                .map(|w| {
+                    if w.is_finite() {
+                        (w * step).round() as i64
+                    } else {
+                        0
+                    }
+                })
+                .collect()
+        };
+        let choose_step = |all_weights: &[Vec<f64>]| -> f64 {
+            let unique: HashSet<Vec<i64>> =
+                all_weights.iter().map(|w| quantize(w, 1000.0)).collect();
+            if unique.len() <= 48 { 1000.0 } else { 32.0 }
         };
 
         if pm_eval::text_level2::is_level2(layer) {
@@ -1619,7 +1562,7 @@ impl TextContext {
             };
             let controls = scope.text_controls(layer, time)?;
             let state = scope.text_animation_weights(layer, time, controls, &frame.layout.units);
-            let fx_animators: Vec<_> = state.animators.into_iter().filter(targets_effect).collect();
+            let fx_animators = filter_animators(&state.animators);
             if fx_animators.is_empty() {
                 return Ok(None);
             }
@@ -1630,7 +1573,13 @@ impl TextContext {
             let target = (canvas_px(w, density), canvas_px(h, density));
             let m = Affine::scale(density)
                 * Affine::translate((ax + frame.offset.x, ay + frame.offset.y));
-            let scale = affine_max_scale(m);
+            let [a, b, c, d, _, _] = m.as_coeffs();
+            let aa = a * a + b * b;
+            let cc = c * c + d * d;
+            let bb = a * c + b * d;
+            let m_scale =
+                ((aa + cc + ((aa - cc) * (aa - cc) + 4.0 * bb * bb).sqrt()) / 2.0).sqrt();
+
             let units: HashMap<usize, &pm_text::compat::Unit> = frame
                 .layout
                 .units
@@ -1638,23 +1587,87 @@ impl TextContext {
                 .iter()
                 .map(|u| (u.source_start, u))
                 .collect();
-            let glyphs = frame.draws.iter().map(|draw| {
-                let unit = draw.run.sources.first().and_then(|s| units.get(s).copied());
-                (draw, unit, draw.opacity.is_finite() && draw.opacity > 0.0)
-            });
+            let draw_weights: Vec<Vec<f64>> = frame
+                .draws
+                .iter()
+                .map(|draw| {
+                    let unit = draw.run.sources.first().and_then(|s| units.get(s).copied());
+                    fx_animators
+                        .iter()
+                        .map(|anim| {
+                            unit.map_or(0.0, |u| {
+                                pm_eval::text_anim::animator_weight_for_unit(anim, u)
+                            })
+                        })
+                        .collect()
+                })
+                .collect();
+            let q_step = choose_step(&draw_weights);
+            let mut bucket_index: HashMap<Vec<i64>, usize> = HashMap::new();
+            let mut buckets: Vec<(Vec<f64>, TextScene, TextOutlines)> = Vec::new();
             let mut painter = Painter {
                 outlines: &mut self.outlines,
                 bitmaps: &mut self.bitmaps,
                 unsupported: Vec::new(),
                 smoothing: self.smoothing.level2(),
             };
-            let buckets = paint_buckets(target, &fx_animators, glyphs, |scene, draw| {
-                paint_level2_draw(&mut painter, scene, draw, m, scale);
-            });
+            let outline = TextOutline::of(&frame.content, &mut painter.unsupported);
+            for (draw, weights) in frame.draws.iter().zip(draw_weights) {
+                if !draw.opacity.is_finite() || draw.opacity <= 0.0 {
+                    continue;
+                }
+                let key = quantize(&weights, q_step);
+                let idx = *bucket_index.entry(key).or_insert_with(|| {
+                    let i = buckets.len();
+                    buckets.push((
+                        weights,
+                        TextScene {
+                            width: target.0,
+                            height: target.1,
+                            items: Vec::new(),
+                        },
+                        TextOutlines::default(),
+                    ));
+                    i
+                });
+                let run = &draw.run;
+                let face = pm_text::render::outline::FaceRef {
+                    data: draw.data.as_slice(),
+                    index: 0,
+                    id: draw.data.id(),
+                };
+                let refs = [pm_text::render::scene::Run {
+                    face,
+                    size: run.size,
+                    coords: pm_text::render::outline::Coords::Normalized(&run.coords),
+                    synthetic_bold: run.synthetic_bold,
+                    synthetic_italic: false,
+                    oblique: f64::from(run.skew),
+                    glyphs: &run.glyphs,
+                    bitmap_size: None,
+                }];
+                let fill = fill_style(&draw.color, color::BLACK, &mut painter.unsupported);
+                let (_, TextScene { items, .. }, outlines) = &mut buckets[idx];
+                let (at, blur) = (m * Affine::new(draw.matrix), draw.blur * m_scale);
+                if let Some(outline) = &outline {
+                    outline.draw(
+                        &mut painter,
+                        outlines,
+                        &refs,
+                        (0.0, 0.0),
+                        at,
+                        fill,
+                        draw.opacity,
+                        blur,
+                    );
+                }
+                painter.fill_text(items, &refs, (0.0, 0.0), at, fill, draw.opacity, blur);
+            }
             self.unsupported.append(&mut painter.unsupported);
             let quads = buckets
                 .into_iter()
-                .filter_map(|(weights, scene)| {
+                .filter_map(|(weights, mut scene, outlines)| {
+                    scene.items = outlines.behind(scene.items);
                     self.finish(scene)
                         .map(|plan| (weights, Self::quad(plan, w, h, ax, ay)))
                 })
@@ -1673,35 +1686,100 @@ impl TextContext {
             (layout, raster)
         };
         let state = scope.text_animation_state(layer, time, &layout)?;
-        if !state.animators.iter().any(&targets_effect) {
+        let fx_animators = filter_animators(&state.animators);
+        if fx_animators.is_empty() {
             return Ok(None);
         }
         let animated = {
             let fonts = self.fonts.as_deref_mut().expect("checked by the caller");
-            scope.animated_raster_glyphs(&glyph_style(&d), &layout, &state, fonts.measure())
+            scope.animated_raster_glyphs(&d, &layout, &state, fonts.measure())
         };
-        let fx_animators: Vec<_> = state.animators.into_iter().filter(targets_effect).collect();
         let Some(a) = animated else {
             return Ok(Some((fx_animators, Vec::new())));
         };
         let density = js_min(js_min(scale, 8192.0 / raster.w), 8192.0 / raster.h);
         let target = (canvas_px(raster.w, density), canvas_px(raster.h, density));
         let m = Affine::scale(density) * Affine::translate((raster.anchor_x, raster.anchor_y));
-        let matrix = m * Affine::translate((-a.x0, -a.y0));
-        let scale = affine_max_scale(m);
-        let glyphs = a
+        let glyph_weights: Vec<Vec<f64>> = a
             .glyphs
             .iter()
-            .zip(&a.baselines)
-            .map(|(g, baseline)| ((g, *baseline), Some(&g.unit), g.opacity > 0.0));
+            .map(|g| {
+                fx_animators
+                    .iter()
+                    .map(|anim| pm_eval::text_anim::animator_weight_for_unit(anim, &g.unit))
+                    .collect()
+            })
+            .collect();
+        let q_step = choose_step(&glyph_weights);
+        let mut bucket_index: HashMap<Vec<i64>, usize> = HashMap::new();
+        let mut buckets: Vec<(Vec<f64>, TextScene, TextOutlines)> = Vec::new();
         let (mut painter, fonts, unsupported) = self.painter();
-        let buckets = paint_buckets(target, &fx_animators, glyphs, |scene, (glyph, baseline)| {
-            paint_animated_glyph(&mut painter, fonts, scene, matrix, scale, glyph, baseline);
-        });
+        let outline = TextOutline::of(&d, &mut painter.unsupported);
+        for ((g, baseline), weights) in a.glyphs.iter().zip(&a.baselines).zip(glyph_weights) {
+            if g.opacity.is_nan() || g.opacity <= 0.0 {
+                continue;
+            }
+            let key = quantize(&weights, q_step);
+            let idx = *bucket_index.entry(key).or_insert_with(|| {
+                let i = buckets.len();
+                buckets.push((
+                    weights,
+                    TextScene {
+                        width: target.0,
+                        height: target.1,
+                        items: Vec::new(),
+                    },
+                    TextOutlines::default(),
+                ));
+                i
+            });
+            let glyph_m = animated_canvas_matrix(
+                m * Affine::translate((-a.x0, -a.y0)),
+                (g.unit.x, *baseline),
+                Affine::new(g.matrix),
+            );
+            let fill = match &g.color {
+                Some(c) => JsValue::String(c.clone()),
+                None => get(&g.style, "color").clone(),
+            };
+            let style_color = fill_style(&fill, color::BLACK, &mut painter.unsupported);
+            let blur = if g.blur > 0.01 {
+                g.blur * affine_max_scale(m)
+            } else {
+                0.0
+            };
+            let style = text_content(&g.style);
+            let runs = fonts.text_runs(&style, &g.unit.text, 0.0);
+            let faces = run_faces(fonts, &runs, glyph_m);
+            let refs = run_refs(&runs, &faces);
+            let (_, TextScene { items, .. }, outlines) = &mut buckets[idx];
+            if let Some(outline) = &outline {
+                outline.draw(
+                    &mut painter,
+                    outlines,
+                    &refs,
+                    (0.0, 0.0),
+                    glyph_m,
+                    style_color,
+                    g.opacity,
+                    blur,
+                );
+            }
+            painter.fill_text(
+                items,
+                &refs,
+                (0.0, 0.0),
+                glyph_m,
+                style_color,
+                g.opacity,
+                blur,
+            );
+        }
         unsupported.append(&mut painter.unsupported);
         let quads = buckets
             .into_iter()
-            .filter_map(|(weights, scene)| {
+            .filter_map(|(weights, mut scene, outlines)| {
+                scene.items = outlines.behind(scene.items);
                 self.finish(scene)
                     .map(|plan| (weights, Self::local_quad(plan, raster)))
             })
@@ -1709,8 +1787,10 @@ impl TextContext {
         Ok(Some((fx_animators, quads)))
     }
 
-    /// Both compatibility levels paint the same caption layout in device space.
-    pub(crate) fn captions_device<'d>(
+    /// A `compat` level 2 captions layer at output resolution: the same
+    /// frame (layout, word states, box) drawn with exact outlines at
+    /// exact positions through `m` (layer pixels to target pixels).
+    pub(crate) fn captions_layer_level2<'d>(
         &mut self,
         scope: &mut Scope<'_, 'd>,
         layer: &'d Node,
@@ -1733,6 +1813,35 @@ impl TextContext {
             items: Vec::new(),
         };
         self.caption_items(&frame, base, &mut scene);
+        Ok(self.finish(scene))
+    }
+
+    pub(crate) fn captions_layer_level1_device<'d>(
+        &mut self,
+        scope: &mut Scope<'_, 'd>,
+        layer: &'d Node,
+        time: f64,
+        world: Affine,
+        target: (u32, u32),
+    ) -> JsResult<Option<TextPlan>> {
+        self.sync_fonts();
+        let frame = {
+            let fonts = self.fonts.as_deref_mut().expect("checked by the caller");
+            scope.caption_frame(layer, time, fonts.measure())?
+        };
+        let Some(frame) = frame else {
+            return Ok(None);
+        };
+        let mut scene = TextScene {
+            width: target.0,
+            height: target.1,
+            items: Vec::new(),
+        };
+        self.caption_items(
+            &frame,
+            world * Affine::translate((frame.block.x0, frame.block.y0)),
+            &mut scene,
+        );
         Ok(self.finish(scene))
     }
 
@@ -1848,17 +1957,13 @@ impl TextContext {
         };
         for line in &layout.lines {
             // The gaps hold while a word is scaled up (w221: "MOSTIMPORTANT").
-            let shifts = if f.states.is_empty() {
-                Vec::new()
-            } else {
-                pm_eval::captions::word_shifts(line, &f.states, stroke)
-            };
+            let shifts = pm_eval::captions::word_shifts(line, &f.states, stroke);
             for (i, word) in line.words.iter().enumerate() {
                 let state = state_of(word.index);
                 if state.alpha <= 0.0 {
                     continue;
                 }
-                let x = pad + word.x + shifts.get(i).copied().unwrap_or_default();
+                let x = pad + word.x + shifts[i];
                 let y = pad + line.y + ascent;
                 let mut m = m0;
                 if state.scale != 1.0 {
@@ -1984,43 +2089,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hidden_units_count_toward_precision_but_do_not_supply_the_bucket_weight() {
-        use pm_eval::text_anim::{Mode, UnitKind};
-        let animator = AnimatorState {
-            id: "fx".into(),
-            mode: Mode::Range,
-            unit: UnitKind::Characters,
-            values: Content::new(),
-            weights: (0..49).map(|i| f64::from(i) / 1000.).collect(),
-        };
-        let units: Vec<_> = (0..49)
-            .map(|index| Unit {
-                index,
-                line: 0,
-                line_unit: None,
-                word: None,
-                source_start: index,
-                x: 0.,
-                y: 0.,
-                w: 1.,
-                text: "a".into(),
-            })
-            .collect();
-        let group = |count| {
-            let glyphs = units
-                .iter()
-                .take(count)
-                .map(|u| ((), Some(u), matches!(u.index, 1 | 2 | 40)));
-            paint_buckets((1, 1), std::slice::from_ref(&animator), glyphs, |_, _| {})
-                .into_iter()
-                .map(|(weights, _)| weights[0])
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(group(48), [0.001, 0.002, 0.040]);
-        assert_eq!(group(49), [0.001, 0.040]);
-    }
-
-    #[test]
     fn animated_canvas_calls_keep_float_rounding_before_glyph_snapping() {
         // Synthetic 42px text with a fractional animator displacement.
         // Canvas's float translate/concat produces the float immediately
@@ -2036,110 +2104,6 @@ mod tests {
         assert_eq!(actual.as_coeffs()[5], 34.499_996_185_302_734);
         assert_eq!((actual.as_coeffs()[5] + 0.5).floor(), 34.0);
         assert_eq!((double.as_coeffs()[5] + 0.5).floor(), 35.0);
-    }
-
-    /// The faces a document's text lays out with are asked for once per
-    /// edition, in one round trip: every family of each text layer's canvas
-    /// font and the standard font at its description, nested compositions'
-    /// layers included, each query once.
-    #[test]
-    fn a_documents_text_fonts_are_asked_for_ahead_once_per_edition() {
-        use pm_text::answers::Query;
-        use pm_text::font::FontDesc;
-        use pm_text::served::{FontServer, Served};
-        use std::sync::Mutex;
-        #[derive(Default)]
-        struct Asked(Mutex<Vec<Vec<Query>>>);
-        impl FontServer for Asked {
-            fn serve(&self, queries: &[Query]) -> Result<Served, String> {
-                self.0.lock().unwrap().push(queries.to_vec());
-                Err("no registry".into())
-            }
-            fn generation(&self) -> u64 {
-                0
-            }
-        }
-        let asked = Arc::new(Asked::default());
-        let mut cx = TextContext::default();
-        cx.set_fonts(Some(Box::new(served::ServedFonts::new(
-            asked.clone(),
-            Arc::new(served::NoSeeds),
-        ))));
-        let doc = |edition: u64| {
-            pm_model::Document::new(
-                Some(
-                    pm_model::json::parse(
-                        r#"{"compId":"C1","comps":{
-                            "C1":{"layers":[
-                              {"type":"text","d":{"text":"a ✓","font":"Avenir","weight":600,"italic":true,"size":40}},
-                              {"type":"shape","d":{"font":"Ignored"}},
-                              {"type":"text","d":{"text":"b","font":"Avenir","weight":600,"italic":true,"size":40}}]},
-                            "C2":{"layers":[{"type":"text","d":{"text":"c","size":20.5}}]}}}"#,
-                    )
-                    .unwrap(),
-                ),
-                edition,
-            )
-        };
-        let first = doc(1);
-        cx.prefetch_fonts(&first);
-        cx.prefetch_fonts(&first);
-        let asked_once = asked.0.lock().unwrap().clone();
-        assert_eq!(asked_once.len(), 1, "one round trip");
-        // The registry did not answer: no layer built next is refused for it.
-        assert_eq!(cx.take_unsupported(), Vec::<String>::new());
-        let queries = &asked_once[0];
-        let avenir = FontDesc {
-            weight: 600.0,
-            italic: true,
-            size: 40.0,
-        };
-        let nested = FontDesc {
-            weight: 500.0,
-            italic: false,
-            size: 20.5,
-        };
-        for want in [
-            Query::family("Avenir", &avenir),
-            Query::family("SF Pro Display", &avenir),
-            Query::family("-apple-system", &avenir),
-            Query::family(
-                pm_text::blink::measure::generic_family("sans-serif"),
-                &avenir,
-            ),
-            Query::standard(&avenir),
-            Query::family("SF Pro Display", &nested),
-            Query::standard(&nested),
-        ] {
-            assert!(queries.contains(&want), "{want:?} in {queries:?}");
-        }
-        assert!(
-            !queries
-                .iter()
-                .any(|q| matches!(q, Query::Family { name, .. } if name == "Ignored"))
-        );
-        let unique: std::collections::HashSet<String> =
-            queries.iter().map(|q| format!("{q:?}")).collect();
-        assert_eq!(unique.len(), queries.len(), "each query once");
-        // Another edition asks again.
-        cx.prefetch_fonts(&doc(2));
-        assert_eq!(asked.0.lock().unwrap().len(), 2);
-        // The stored form keeps the open composition's layers at the top.
-        let stored = pm_model::Document::new(
-            Some(
-                pm_model::json::parse(
-                    r#"{"layers":[{"type":"text","d":{"font":"Avenir","size":12}}]}"#,
-                )
-                .unwrap(),
-            ),
-            1,
-        );
-        let queries = document_font_queries(stored.root().unwrap());
-        assert!(
-            queries
-                .iter()
-                .any(|q| matches!(q, Query::Family { name, .. } if name == "Avenir"))
-        );
     }
 
     #[test]
@@ -2630,7 +2594,6 @@ mod tests {
         #[test]
         fn a_served_measurer_moves_on_every_ask_and_replacement() {
             use pm_text::answers::Query;
-            use pm_text::font::FontDesc;
             use pm_text::served::{FontServer, Served};
             struct Server(AtomicU64);
             impl FontServer for Server {
@@ -2655,22 +2618,17 @@ mod tests {
             assert!(!pm_text::compat::app_ui_font_cache_seeds(&[2.0]).is_empty());
             let server = Arc::new(Server(AtomicU64::new(0)));
             let mut fonts = served::ServedFonts::new(server.clone(), Arc::new(PerPort));
-            let desc = FontDesc {
-                weight: 400.0,
-                italic: false,
-                size: 12.0,
-            };
             let mut seen = vec![fonts.measurer().unwrap()];
             fonts.sync();
             assert_eq!(fonts.measurer(), seen.last().copied(), "nothing changed");
             // An ask (here one that failed, so the next one asks again).
-            TextFonts::prefetch(&mut fonts, &[Query::standard(&desc)]);
+            let _ = fonts.text_runs(&TextContent::default(), "a", 0.0);
             seen.push(fonts.measurer().unwrap());
             // A new server generation: a new measurer.
             server.0.store(1, Ordering::SeqCst);
             fonts.sync();
             seen.push(fonts.measurer().unwrap());
-            TextFonts::prefetch(&mut fonts, &[Query::standard(&desc)]);
+            let _ = fonts.text_runs(&TextContent::default(), "a", 0.0);
             seen.push(fonts.measurer().unwrap());
             // Another window's seeds (another measurer).
             fonts.set_seed_scope(served::SeedScope::port(7));

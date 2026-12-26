@@ -53,13 +53,6 @@ enum Decoder {
 }
 
 impl Decoder {
-    fn packets_decoded(&self) -> u64 {
-        match self {
-            Decoder::Ffmpeg(d) => d.packets_decoded(),
-            Decoder::Mp3(_, n) | Decoder::Chromium(_, n) => *n,
-        }
-    }
-
     fn seek_anchored(&mut self, index: u64) -> Result<()> {
         match self {
             Decoder::Ffmpeg(d) => Ok(d.seek_anchored(index)?),
@@ -120,11 +113,6 @@ impl Source {
     pub fn end_seconds(&self) -> Option<f64> {
         self.length()
             .map(|n| n as f64 / f64::from(self.sample_rate()))
-    }
-    /// Packets its decoder has sent to the codec (diagnostics: what the
-    /// blocks decoded so far cost).
-    pub fn packets_decoded(&self) -> u64 {
-        lock(&self.decoder).packets_decoded()
     }
 }
 
@@ -421,12 +409,6 @@ impl SourceCache {
         }
     }
 
-    /// Whether background decode workers run. Playback starts one if the
-    /// cache was created without any; offline reads may decode inline.
-    pub fn has_workers(&self) -> bool {
-        !lock(&self.workers).is_empty()
-    }
-
     /// Injects decoder latency for loaded-machine diagnostics. Applies to
     /// cache misses only, on both the calling thread and decode workers.
     #[cfg(feature = "test-hooks")]
@@ -489,7 +471,7 @@ impl SourceCache {
 
     /// Exports wait for today's decoded length of an AAC or Opus file when
     /// they open it (a job, off any interactive path); playback counts it in
-    /// the background ([`crate::chromium::count_length`]).
+    /// the background.
     pub fn set_blocking_lengths(&self, blocking: bool) {
         self.blocking_lengths.store(blocking, Ordering::Relaxed);
     }
@@ -613,31 +595,6 @@ impl SourceCache {
         }
         sources.insert(key, Arc::downgrade(&source));
         Ok(source)
-    }
-
-    /// Forgets open sources whose files changed or that no mix uses.
-    pub fn close(&self, path: &Path) {
-        let mut sources = lock(&self.sources);
-        let gone: Vec<u64> = sources
-            .iter()
-            .filter(|((p, _, _), _)| p == path)
-            .filter_map(|(_, s)| s.upgrade().map(|s| s.id))
-            .collect();
-        sources.retain(|(p, _, _), _| p != path);
-        lock(&self.source_ids).retain(|(p, _, _), _| p != path);
-        drop(sources);
-        let mut blocks = lock(&self.blocks);
-        let keys: Vec<BlockKey> = blocks
-            .map
-            .keys()
-            .filter(|k| gone.contains(&k.0))
-            .copied()
-            .collect();
-        for k in keys {
-            if let Some(e) = blocks.map.remove(&k) {
-                blocks.bytes -= e.block.bytes();
-            }
-        }
     }
 
     /// Release inactive decoded samples on host memory pressure. Blocks in

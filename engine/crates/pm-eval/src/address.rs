@@ -88,6 +88,8 @@ pub fn content_fields(layer_type: &[u8]) -> &'static [&'static str] {
             "italic",
             "boxWidth",
             "boxHeight",
+            "stroke",
+            "strokeColor",
         ],
         b"solid" => &["color", "w", "h", "radius"],
         b"shape" => &[
@@ -209,6 +211,9 @@ pub fn channel_label(key: &[u8]) -> Option<&'static str> {
 
 /// `textAnimatorLabel(key)`.
 pub fn text_animator_label(key: &JsString) -> JsValue {
+    if let Some(control) = key.as_str().and_then(crate::text_anim::stagger_control) {
+        return JsValue::from(control.label);
+    }
     let name = match key.as_bytes() {
         b"opacity" => "Opacity",
         b"x" => "Position X",
@@ -623,6 +628,7 @@ pub fn layer3d_properties(layer: &Node) -> JsResult<Vec<PropEntry<'_>>> {
                 ("terrain", "Terrain"),
                 ("scatter", "Scatter"),
                 ("materialOptions", "Material Options"),
+                ("code", "Controls"),
             ] {
                 collect_kf(
                     &mut out,

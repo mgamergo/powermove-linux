@@ -6,6 +6,7 @@
 //! call [`transcribe`] off the main thread.
 use pm_transcribe::{
     pipeline::{self, Audio, Recognizer, Segment, Timing},
+    priority::{self, Class, adopt},
     runtime::{Model, RunResult, Runtime},
     store::{Source, Store, catalog_with_aligner},
 };
@@ -17,6 +18,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
+    time::{Duration, Instant},
 };
 
 /// Opens the profile's model store once per process and hands it to Settings.
@@ -117,10 +119,11 @@ pub struct Request {
     pub background: Option<Gate>,
 }
 /// Holds a background job between audio blocks for as long as it should
-/// wait (playback, an export, a person's job first); it returns when the job
+/// may go on or the cancel flag it is given is set. With it, the job whose
+/// threads rise while a call waits on it.
 /// may go on or the cancel flag it is given is set.
 #[derive(Clone)]
-pub struct Gate(pub Arc<dyn Fn(&AtomicBool) + Send + Sync>);
+pub struct Gate(pub Arc<dyn Fn(&AtomicBool) + Send + Sync>, pub Arc<priority::Job>);
 impl std::fmt::Debug for Gate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Gate")
@@ -136,6 +139,10 @@ pub struct Transcript {
     pub duration: f64,
     pub segments: Vec<Segment>,
     pub timing: String,
+    /// The second ear's words of a whole file ([`pm_transcribe::ear`]), heard
+    /// on the way, so reading the dialogue doesn't hear the file again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ear: Option<Vec<pipeline::Word>>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Failure {
@@ -211,6 +218,8 @@ struct Job {
     aligner: Option<PathBuf>,
     language: Option<String>,
     cancel: Arc<AtomicBool>,
+    /// Set as the worker takes the job up.
+    begun: Arc<AtomicBool>,
     progress: Box<dyn FnMut(f64) + Send>,
     reply: mpsc::Sender<Result<pipeline::Heard, Failure>>,
     /// 16 kHz mono samples to hear instead of the request's file (the
@@ -235,6 +244,7 @@ fn worker() -> &'static Mutex<mpsc::Sender<Ask>> {
                 while let Ok(ask) = rx.recv() {
                     match ask {
                         Ask::Job(mut job) => {
+                            job.begun.store(true, Ordering::Release);
                             let result = run(&runtime, &mut loaded, &mut job);
                             let _ = job.reply.send(result);
                         }
@@ -264,12 +274,13 @@ extern "C" fn release_at_exit() {
         let _ = freed.recv_timeout(std::time::Duration::from_secs(2));
     }
 }
+/// The model runs on the GPU here, and its helper threads only spin beside
+/// it: with six, a 90 s clip took up to 13 s on a busy Mac, with one 2.4 s.
 fn threads() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .saturating_sub(2)
-        .clamp(1, 6)
+    if cfg!(target_os = "macos") {
+        return 1;
+    }
+    std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(2).clamp(1, 6)
 }
 fn run<'r>(
     runtime: &'r std::cell::OnceCell<Runtime>,
@@ -308,7 +319,7 @@ fn run<'r>(
             language: tag,
             cancel: job.cancel.clone(),
         };
-        set_qos(false);
+        adopt(Class::Waited);
         return pipeline::transcribe_aligned(
             &mut recognizer,
             &mut Samples(Some(samples)),
@@ -332,7 +343,13 @@ fn run<'r>(
         .background
         .clone()
         .map(|gate| (gate, job.cancel.clone()));
-    set_qos(job.request.background.is_some());
+    let _in = match &job.request.background {
+        Some(gate) => Some(gate.1.enter()),
+        None => {
+            adopt(Class::Waited);
+            None
+        }
+    };
     let seconds = audio
         .duration
         .map(|d| span.end.unwrap_or(d).min(d) - span.start)
@@ -742,23 +759,6 @@ fn fell_back(why: &str) {
     eprintln!("[transcription] cloud fell back to local transcription: {why}");
     pm_builtins::speech::set_note(Some(format!("{why} The last transcription ran on this computer.")));
 }
-/// The worker's QoS class for the job it starts: utility for a background
-/// job, background class on battery (efficiency cores); default otherwise.
-fn set_qos(background: bool) {
-    #[cfg(target_os = "macos")]
-    {
-        use libc::qos_class_t::*;
-        let class = match (background, background && crate::transcripts::on_battery()) {
-            (false, _) => QOS_CLASS_USER_INITIATED,
-            (true, false) => QOS_CLASS_UTILITY,
-            (true, true) => QOS_CLASS_BACKGROUND,
-        };
-        // SAFETY: sets the calling thread's QoS class; no pointers involved.
-        unsafe { libc::pthread_set_qos_class_self_np(class, 0) };
-    }
-    #[cfg(not(target_os = "macos"))]
-    let _ = background;
-}
 /// A file's audio as 16 kHz mono: `spans` of source seconds (all of it when
 /// empty), one after another. `None`: the file has no audio stream.
 pub fn listen(path: &Path, spans: &[(f64, f64)]) -> Result<Option<Vec<f32>>, String> {
@@ -870,6 +870,7 @@ fn transcribe_locally(
             aligner,
             language,
             cancel,
+            begun: Arc::default(),
             progress: Box::new(progress),
             reply,
             pcm: None,
@@ -889,6 +890,7 @@ fn transcribe_locally(
         duration: heard.duration,
         segments: heard.segments,
         timing: model.timing.clone(),
+        ear: heard.ear,
     })
 }
 
@@ -896,6 +898,67 @@ fn transcribe_locally(
 /// worker, whatever the cloud setting: the speech model's own word times,
 /// in seconds from the first sample, for the caller to align.
 pub fn hear(samples: Vec<f32>, cancel: Arc<AtomicBool>) -> Result<Vec<pipeline::Word>, Failure> {
+    let heard = ask_to_hear(samples, cancel, Arc::default())?
+        .recv()
+        .map_err(|_| Failure::Failed("The transcription process stopped. Try again.".into()))??;
+    Ok(heard.segments.into_iter().flat_map(|s| s.words).collect())
+}
+/// [`hear`] for a caller others wait on: a background clip gives up the
+/// worker, any other job ahead is waited for at most `turn` (then `None`),
+/// and `cancel` ends the wait at once wherever the job is.
+pub fn hear_in_turn(
+    samples: Vec<f32>,
+    cancel: &AtomicBool,
+    turn: Duration,
+) -> Result<Option<Vec<pipeline::Word>>, Failure> {
+    let (stop, begun) = (Arc::<AtomicBool>::default(), Arc::<AtomicBool>::default());
+    let answer = ask_to_hear(samples, stop.clone(), begun.clone())?;
+    let heard = await_turn(&answer, &begun, cancel, turn, || {
+        if let Some(transcripts) = crate::transcripts::get() {
+            transcripts.yield_background();
+        }
+    });
+    // Answered, or given up: then the worker drops the job, now or when it
+    // gets to it.
+    stop.store(true, Ordering::Release);
+    Ok(heard?.map(|h| h.segments.into_iter().flat_map(|s| s.words).collect()))
+}
+/// Waits for a job's `answer` until `cancel` is set, or for `turn` if the
+/// job hasn't `begun` by then (`None`); one that has takes as long as it
+/// needs. `behind` is called again and again while it hasn't.
+fn await_turn(
+    answer: &mpsc::Receiver<Result<pipeline::Heard, Failure>>,
+    begun: &AtomicBool,
+    cancel: &AtomicBool,
+    turn: Duration,
+    behind: impl Fn(),
+) -> Result<Option<pipeline::Heard>, Failure> {
+    let asked = Instant::now();
+    loop {
+        match answer.recv_timeout(Duration::from_millis(50)) {
+            Ok(heard) => return heard.map(Some),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(Failure::Failed("The transcription process stopped. Try again.".into()));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(Failure::Cancelled);
+        }
+        if !begun.load(Ordering::Acquire) {
+            if asked.elapsed() >= turn {
+                return Ok(None);
+            }
+            behind();
+        }
+    }
+}
+/// Puts `samples` on the worker for [`hear`].
+fn ask_to_hear(
+    samples: Vec<f32>,
+    cancel: Arc<AtomicBool>,
+    begun: Arc<AtomicBool>,
+) -> Result<mpsc::Receiver<Result<pipeline::Heard, Failure>>, Failure> {
     let store = store()
         .ok_or_else(|| Failure::ModelMissing("Transcription isn’t available here.".into()))?;
     let (model, dir) = store.model_for(true).ok_or_else(|| {
@@ -928,15 +991,13 @@ pub fn hear(samples: Vec<f32>, cancel: Arc<AtomicBool>) -> Result<Vec<pipeline::
             aligner: None,
             language,
             cancel,
+            begun,
             progress: Box::new(|_| {}),
             reply,
             pcm: Some(samples),
         })))
         .map_err(|_| Failure::Failed("The transcription process stopped. Try again.".into()))?;
-    let heard = answer
-        .recv()
-        .map_err(|_| Failure::Failed("The transcription process stopped. Try again.".into()))??;
-    Ok(heard.segments.into_iter().flat_map(|s| s.words).collect())
+    Ok(answer)
 }
 /// The word aligner, when it is downloaded (loaded once, kept).
 pub fn word_aligner() -> Option<Arc<pm_transcribe::align::Aligner>> {
@@ -1006,12 +1067,12 @@ fn transcribe_in_cloud(
             match pm_transcribe::cloud::powermove(&session.origin, &session.token, &samples, language.as_deref(), &scratch, cancel) {
                 Ok(heard) => heard,
                 Err(Refusal::Cancelled) => return Err(Failure::Cancelled.into()),
-                Err(refusal @ (Refusal::Unreachable(_) | Refusal::Billing(_))) => {
+                Err(refusal @ (Refusal::Unreachable(_) | Refusal::Unavailable(_) | Refusal::Billing(_))) => {
                     return Err(CloudFailure::Fallback(refusal.to_string()));
                 }
                 Err(Refusal::SignedOut) => {
                     if let Some(account) = &account {
-                        account.ended(session);
+                        account.ended_for(&session);
                     }
                     return Err(CloudFailure::Fallback(Refusal::SignedOut.to_string()));
                 }
@@ -1041,6 +1102,7 @@ fn transcribe_in_cloud(
         duration: ((span.start + seconds).min(span.keep_to) - span.keep_from).max(0.),
         segments: pipeline::words_to_segments(words),
         timing: "word".into(),
+        ear: None,
     })
 }
 
@@ -1050,6 +1112,42 @@ mod tests {
     use pm_transcribe::store::catalog;
     fn model(id: &str) -> pm_transcribe::store::Model {
         catalog().into_iter().find(|m| m.id == id).unwrap()
+    }
+    #[test]
+    fn a_cancel_ends_the_wait_behind_another_job_and_during_its_own() {
+        for begun in [false, true] {
+            // The worker never answers.
+            let (_reply, answer) = mpsc::channel();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = mpsc::channel();
+            let flag = cancel.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(await_turn(&answer, &AtomicBool::new(begun), &flag, Duration::from_secs(600), || {}));
+            });
+            assert!(rx.recv_timeout(Duration::from_millis(150)).is_err(), "still waiting");
+            cancel.store(true, Ordering::Release);
+            assert!(matches!(rx.recv_timeout(Duration::from_secs(5)), Ok(Err(Failure::Cancelled))));
+        }
+    }
+    #[test]
+    fn only_the_wait_for_a_turn_is_limited_and_asks_the_clip_ahead_to_yield() {
+        let never = AtomicBool::new(false);
+        let asked = std::cell::Cell::new(0);
+        let behind = || asked.set(asked.get() + 1);
+        let (_reply, answer) = mpsc::channel();
+        assert!(matches!(await_turn(&answer, &never, &never, Duration::from_millis(400), behind), Ok(None)));
+        assert!(asked.replace(0) > 0);
+        // One the worker took up runs past the limit to its answer.
+        let (reply, answer) = mpsc::channel();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            let _ = reply.send(Err(Failure::Failed("heard".into())));
+        });
+        assert!(matches!(
+            await_turn(&answer, &AtomicBool::new(true), &never, Duration::from_millis(60), behind),
+            Err(Failure::Failed(m)) if m == "heard"
+        ));
+        assert_eq!(asked.get(), 0, "nothing is ahead of a job that has begun");
     }
     /// An aligned transcript is named apart from the model's own, so turning
     /// the aligner on never answers with words it didn't time.

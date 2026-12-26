@@ -7,12 +7,14 @@
 import { Component, createContext, type ComponentChildren } from "preact";
 import { useContext, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { citationLabel, quoteSelection, type Citation } from "./citations";
+import { ChangesCard, placeChanges } from "./changes";
 import * as UI from "../../src/components";
 import { json, type Json, type SurfaceEvent } from "../../src/protocol";
 import type {
   Access,
   Action,
   AgentModel,
+  InterruptedRun,
   NativeFacts,
   Publication,
   ReviewCut,
@@ -24,16 +26,23 @@ import {
   cutGroups,
   cutLabel,
   FAMILY_SYMBOL,
+  foldedMessage,
+  latestWork,
+  replyText,
   breakable,
   activity,
   effortLabel,
+  effortShort,
   entries,
   messages,
+  workDuration,
   markdown,
   plain,
   presentError,
+  keptBefore,
   SIGN_IN_TITLE,
   providerName,
+  mentionAt,
   slashCopy,
   str,
   suggestions,
@@ -51,6 +60,7 @@ import {
   type ToolsRow,
   modelDisplayName,
 } from "./present";
+import { SHOW_AFTER_MS, StatusPill, quietProvider, turnPhase, useTurnClock } from "./pill";
 
 /** Pure view memoization using native Preact. Importing preact/compat installs
  * DOM event normalization globally, which changes native field event plans. */
@@ -140,50 +150,44 @@ export function attachmentKind(a: Record<string, unknown>) {
   if (a.screenPick || /^Frame .*selection\.png$/i.test(name)) return "pick";
   if (type.startsWith("image/") || /\.(png|jpe?g|heic|webp|gif)$/.test(name))
     return "image";
-  if (type.startsWith("video/") || /\.(mov|mp4|webm|m4v)$/.test(name))
+  if (type.startsWith("video/") || /\.(mov|mp4|webm|m4v|mkv|avi|mxf)$/.test(name))
     return "video";
-  if (type.startsWith("audio/") || /\.(mp3|wav|m4a|aiff|flac)$/.test(name))
+  if (type.startsWith("audio/") || /\.(mp3|wav|m4a|aiff?|flac|ogg|aac)$/.test(name))
     return "audio";
   return "document";
 }
+/** The shape a preview is drawn in: its media's own, within reason. */
+function previewShape(a: Record<string, any>): number {
+  const [width, height] = [Number(a.width), Number(a.height)];
+  return width > 0 && height > 0 ? Math.min(2.2, Math.max(0.8, width / height)) : 1;
+}
+/** What a message carries, as a picture of it: an image, a clip's frame with
+ * its length, a sound's waveform, a page, or else the file's name. Pressed,
+ * it opens whole (Quick Look). */
 export function AttachmentTile({
   a,
   armed = false,
-  small = false,
+  shown = "draft",
   send,
 }: {
   key?: string | number;
   a: Record<string, any>;
   armed?: boolean;
-  small?: boolean;
+  /** Where it stands: the composer (it can be taken away there), a message,
+   * a message it is the only file of (larger), or a queued message's row. */
+  shown?: "draft" | "sent" | "alone" | "queued";
   send: Send;
 }) {
-  const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
-  const focusEpoch = useRef(0);
-  const focus = () => {
-    focusEpoch.current++;
-    setFocused(true);
-  };
-  const blur = () => {
-    const epoch = ++focusEpoch.current;
-    // Let focus move from the tile to its remove control before hiding it.
-    setTimeout(() => {
-      if (focusEpoch.current === epoch) setFocused(false);
-    }, 0);
-  };
   const kind = attachmentKind(a);
-  const visual = ["image", "video", "pick"].includes(kind);
-  const pill = kind === "pick" && !small;
-  const side = t(
-    small || pill ? "metrics.agent_attachment_sent" : "metrics.agent_attachment",
+  const pictured = Boolean(a.thumbnail) && kind !== "audio";
+  const small = shown === "queued";
+  const visual = small || pictured || ["image", "video", "pick"].includes(kind);
+  const height = t(
+    small ? "metrics.row" : shown === "alone" && visual ? "metrics.thumbnail_min" : "metrics.agent_preview",
   );
-  const [title, ...details] = pill
-    ? String(a.caption || a.name).split(" · ")
-    : [];
-  const thumbnailRadius = t(
-    pill ? "metrics.media_small_radius" : "metrics.inner_radius",
-  );
+  const radius = t(small ? "radius.xs" : "radius.md");
+  const extension = String(a.name).split(".").at(-1)?.toUpperCase();
   const symbol =
     kind === "pick"
       ? "rectangle.dashed"
@@ -205,195 +209,168 @@ export function AttachmentTile({
       role="group"
       label={`${a.name}, attachment`}
       metadata={{ armed, kind }}
-      onPointerEnter={() => setHovered(true)}
-      onPointerLeave={() => setHovered(false)}
       style={{ ...column, flexShrink: 1, position: "relative" }}
     >
       <UI.ToolbarItem
         role="button"
         label={`Open ${a.name}`}
-        title={a.name}
+        title={kind === "pick" ? String(a.caption || a.name) : a.name}
         tabIndex={0}
-        metadata={{ focusOnClick: true }}
+        metadata={{ focusOnClick: true, ...(visual && !pictured ? { symbol } : {}) }}
         preventDefault={{ keydown: ["Enter", " "] }}
         onClick={() => send({ type: "openAttachment", id: a.id })}
         onKeyDown={(e) => {
           if (e.key === "Enter" || e.key === " ")
             send({ type: "openAttachment", id: a.id });
         }}
-        onFocus={focus}
-        onBlur={blur}
+        onFocus={() => setFocused(true)}
+        onBlur={() => setFocused(false)}
         style={{
-          ...row,
           ...target,
-          gap: t("metrics.gap"),
-          width: pill ? null : visual ? side : t("metrics.thumbnail_min"),
-          height: pill ? null : side,
+          height,
+          ...(visual
+            ? { ...row, justifyContent: "center", aspectRatio: previewShape(a) }
+            : { width: t("metrics.thumbnail_min") }),
+          color: t("colors.secondary"),
+          symbolSize: t("metrics.symbol_panel"),
           background: t(armed ? "colors.selected_fill" : "colors.fill"),
-          borderRadius: t("metrics.inner_radius"),
+          borderRadius: radius,
+          borderWidth: t("metrics.border"),
+          borderColor: t(focused ? "colors.focus" : "colors.hairline"),
           position: "relative",
           overflow: "hidden",
-          padding: pill
-            ? t("metrics.pill_inset")
-            : visual
-              ? null
-              : t("metrics.gap"),
-          ...(pill && {
-            borderWidth: t("metrics.border"),
-            borderColor: t("colors.hairline"),
-            paddingRight: t("metrics.gap"),
-          }),
-          ...(focused && {
-            borderWidth: t("metrics.border"),
-            borderColor: t("colors.focus"),
-          }),
         }}
       >
-        <div
-          metadata={a.thumbnail ? undefined : { symbol }}
-          style={{
-            ...row,
-            justifyContent: "center",
-            width: visual ? side : t("metrics.hit"),
-            height: visual ? side : t("metrics.hit"),
-            flexShrink: 0,
-            color: t("colors.secondary"),
-            symbolSize: t("metrics.symbol_panel"),
-            position: "relative",
-            overflow: "hidden",
-            borderRadius: thumbnailRadius,
-          }}
-        >
-          {a.thumbnail && (
-            <img
-              resource={a.thumbnail}
-              alt={a.name}
-              metadata={{ pmKit: { presence: true } }}
-              style={{
-                position: "absolute",
-                inset: "fill",
-                borderRadius: thumbnailRadius,
-              }}
-            />
-          )}
-          {a.thumbnail && armed && (
+        {pictured && (
+          <img
+            resource={a.thumbnail}
+            alt={a.name}
+            metadata={{ pmKit: { presence: true } }}
+            style={{ position: "absolute", inset: "fill", borderRadius: radius }}
+          />
+        )}
+        {pictured && armed && (
+          <div
+            style={{
+              position: "absolute",
+              inset: "fill",
+              borderRadius: radius,
+              background: t("colors.selected_fill"),
+              opacity: t("metrics.drag_opacity"),
+            }}
+          />
+        )}
+        {kind === "video" && !small && (
+          <div
+            style={{
+              ...row,
+              gap: t("space.hair"),
+              position: "absolute",
+              left: t("space.xs"),
+              bottom: t("space.xs"),
+              height: t("metrics.media_badge_height"),
+              paddingLeft: t("space.xs"),
+              paddingRight: t("space.xs"),
+              background: t("colors.media_badge"),
+              borderRadius: t("radius.xs"),
+            }}
+          >
             <div
-              style={{
-                position: "absolute",
-                inset: "fill",
-                borderRadius: thumbnailRadius,
-                background: t("colors.selected_fill"),
-                opacity: t("metrics.drag_opacity"),
-              }}
+              metadata={{ symbol: "play.fill" }}
+              style={{ color: t("colors.white"), symbolSize: t("metrics.symbol_inline"), flexShrink: 0 }}
             />
-          )}
-          {kind === "pick" && (
+            {a.duration && (
+              <text
+                style={{
+                  color: t("colors.white"),
+                  fontSize: t("typography.minimum"),
+                  fontVariantNumeric: "tabular-nums",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {a.duration}
+              </text>
+            )}
+          </div>
+        )}
+        {!visual && (
+          <div
+            style={{
+              ...column,
+              position: "absolute",
+              inset: "fill",
+              justifyContent: "space-between",
+              padding: t("space.sm"),
+            }}
+          >
             <div
-              metadata={{ symbol: "rectangle.dashed" }}
+              metadata={kind === "audio" && a.thumbnail ? undefined : { symbol }}
               style={{
-                position: "absolute",
-                right: t("metrics.pill_inset"),
-                bottom: t("metrics.pill_inset"),
-                color: t("colors.text"),
-                background: t("colors.floating"),
-                borderRadius: t("metrics.pill_inset"),
-                symbolSize: t("metrics.symbol_inline"),
-                width: t("metrics.symbol_inline"),
-                height: t("metrics.symbol_inline"),
+                ...row,
+                height: t("metrics.hit"),
+                width: a.thumbnail ? null : t("metrics.hit"),
+                // The waveform ends before the button that removes it.
+                marginRight: shown === "draft" ? t("metrics.hit") : null,
+                position: "relative",
               }}
-            />
-          )}
-        </div>
-        {pill && (
-          <>
-            <div
-              style={{ ...column, ...shrink, maxWidth: t("metrics.thumbnail_min") }}
             >
+              {kind === "audio" && a.thumbnail && (
+                <img
+                  resource={a.thumbnail}
+                  alt={a.name}
+                  metadata={{ fit: "contain" }}
+                  style={{ position: "absolute", inset: "fill" }}
+                />
+              )}
+            </div>
+            <div style={{ ...row, gap: t("metrics.gap") }}>
               <text
                 style={{
                   ...quiet,
                   color: t("colors.text"),
                   whiteSpace: "nowrap",
                   textOverflow: "ellipsis",
+                  flexGrow: 1,
                   ...shrink,
                 }}
               >
-                {title}
+                {a.name}
               </text>
-              <text
-                style={{
-                  ...faint,
-                  fontSize: t("typography.minimum"),
-                  whiteSpace: "nowrap",
-                  textOverflow: "ellipsis",
-                  ...shrink,
-                }}
-              >
-                {details.join(" · ") || "Region"}
+              <text style={{ ...faint, flexShrink: 0, fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }}>
+                {a.duration || (kind === "audio" ? "" : extension)}
               </text>
             </div>
-            {/* Keep the pill the same width as the remove button comes and goes. */}
-            <div style={{ width: t("metrics.hit"), flexShrink: 0 }} />
-          </>
-        )}
-        {!visual && (
-          <div style={{ ...column, ...shrink }}>
-            <text
-              style={{
-                ...quiet,
-                color: t("colors.text"),
-                whiteSpace: "nowrap",
-                textOverflow: "middle",
-                ...shrink,
-              }}
-            >
-              {a.name}
-            </text>
-            <text style={faint}>
-              {a.duration ||
-                (kind === "audio"
-                  ? "Audio"
-                  : String(a.name).split(".").at(-1)?.toUpperCase() || "File")}
-            </text>
           </div>
         )}
-        {kind === "video" && (
-          <text
-            style={{
-              ...faint,
-              fontSize: t("typography.minimum"),
-              position: "absolute",
-              bottom: t("metrics.pill_inset"),
-              right: t("metrics.pill_inset"),
-              background: t("colors.floating"),
-              borderRadius: t("radius.xs"),
-            }}
-          >
-            {a.duration || "Video"}
-          </text>
-        )}
       </UI.ToolbarItem>
-      {!small && (hovered || focused || armed) && (
+      {shown === "draft" && (
         <UI.ToolbarItem
           label={`Remove ${a.name}`}
           title={`Remove ${a.name}`}
-          onFocus={focus}
-          onBlur={blur}
-          metadata={{ symbol: "xmark.circle.fill" }}
           style={{
+            ...target,
+            ...row,
+            justifyContent: "center",
             position: "absolute",
-            right: t(pill ? "metrics.gap" : "metrics.pill_inset"),
-            top: t("metrics.pill_inset"),
-            ...(pill
-              ? { bottom: t("metrics.pill_inset") }
-              : {
-                  background: t("colors.floating"),
-                  borderRadius: t("metrics.media_small_radius"),
-                }),
-            symbolSize: t("metrics.symbol_inline"),
+            right: t("space.hair"),
+            top: t("space.hair"),
           }}
           onClick={() => send({ type: "removeAttachment", id: a.id })}
-        />
+        >
+          <div
+            metadata={{ symbol: "xmark" }}
+            style={{
+              ...row,
+              justifyContent: "center",
+              width: t("metrics.media_badge_height"),
+              height: t("metrics.media_badge_height"),
+              color: t("colors.white"),
+              background: t("colors.media_badge"),
+              borderRadius: t("radius.xs"),
+              symbolSize: t("metrics.symbol_inline"),
+            }}
+          />
+        </UI.ToolbarItem>
       )}
     </div>
   );
@@ -426,6 +403,8 @@ const CitationContext = createContext<{
   reveal: (q: Citation) => void;
 } | null>(null);
 const ProseSendContext = createContext<Send | null>(null);
+/** The colour the conversation stands on: a wide table fades into it. */
+const GroundContext = createContext("colors.panel");
 function QuoteSource({
   id,
   text,
@@ -606,7 +585,7 @@ function CitationChips({ s, send }: { key?: string; s: Snapshot; send: Send }) {
 /** A paragraph of styled runs, wrapped natively as one text. */
 function Para({ runs, style }: { runs: Run[]; style?: Style }) {
   const text = runs.map((r) => r.t).join("");
-  const styled = runs.some((r) => r.b || r.i || r.c || r.a);
+  const styled = runs.some((r) => r.b || r.i || r.c || r.a || r.at);
   // Long unbroken tokens (paths, links, JSON) get places to wrap.
   const shown = runs.map((r) => ({
     ...r,
@@ -647,7 +626,8 @@ const Prose = memo(function Prose({
 }) {
   // As v1 reads: paragraphs apart, a list's items close together.
   const groups: Block[][] = [];
-  for (const block of markdown(text)) {
+  const literal = code || source?.metadata.userMessage === true;
+  for (const block of literal ? [] : markdown(text)) {
     const last = groups.at(-1);
     if (block.kind === "li" && last?.[0]?.kind === "li") last.push(block);
     else groups.push([block]);
@@ -660,12 +640,14 @@ const Prose = memo(function Prose({
         ...shrink,
         gap: t("metrics.inset"),
         ...(source ? { ...target, position: "relative" } : {}),
+        // Center single-line prompts within the minimum text selection target.
+        ...(source?.metadata.userMessage === true ? { justifyContent: "center" } : {}),
       }}
     >
-      {code ? (
+      {literal ? (
         <text
           metadata={{ quoteText: text }}
-          data-pm-variant="code"
+          data-pm-variant={code ? "code" : undefined}
           style={style}
         >
           {breakable(text)}
@@ -690,6 +672,19 @@ const Prose = memo(function Prose({
     </div>
   );
 });
+
+/** Space between a table's columns. */
+const CELL_GAP = 14;
+/** What a table's column asks for, from its cells' words: room in proportion
+ * to its longest cell, and never less than its longest word. A character of
+ * reading text is about 7 pt; prose wraps past a comfortable measure. */
+function columnWidth(cells: string[]) {
+  const longest = (parts: string[]) => Math.max(3, ...parts.map((p) => p.length));
+  return {
+    wants: Math.min(longest(cells), 36),
+    least: Math.min(longest(cells.flatMap((c) => c.split(/\s+/))), 18) * 7.5,
+  };
+}
 
 function ProseBlock({
   block: b,
@@ -720,7 +715,7 @@ function ProseBlock({
           }}
         >
           <text
-            style={{ ...style, color: t("colors.secondary"), flexShrink: 0 }}
+            style={{ ...style, color: t("colors.secondary"), flexShrink: 0, fontVariantNumeric: "tabular-nums" }}
           >
             {b.marker}
           </text>
@@ -826,18 +821,29 @@ function ProseBlock({
         </div>
       );
     }
-    case "table":
+    case "table": {
+      const ground = useContext(GroundContext);
+      const rows = [b.headers, ...b.rows];
+      const widths = b.headers.map((_, col) =>
+        columnWidth(rows.map((cells) => cells[col]!.map((r) => r.t).join(""))),
+      );
       return (
         <div
           role="table"
           label="Table"
-          style={{ ...column, overflow: "scroll" }}
+          style={{ ...column, overflowX: "scroll" }}
+          metadata={{ scrollEdge: ground }}
         >
-          {[b.headers, ...b.rows].map((cells, index) => (
+          {rows.map((cells, index) => (
             <div
               key={index}
               role="row"
-              style={{ ...row, alignItems: "start", gap: t("metrics.gap") }}
+              style={{
+                ...row,
+                alignItems: "start",
+                minWidth: widths.reduce((sum, w) => sum + w.least + CELL_GAP, -CELL_GAP),
+                gap: CELL_GAP,
+              }}
             >
               {cells.map((runs, col) => (
                 <div
@@ -845,9 +851,10 @@ function ProseBlock({
                   role={index === 0 ? "columnheader" : "cell"}
                   style={{
                     ...shrink,
-                    flexGrow: 1,
-                    minWidth: t("metrics.value_column"),
-                    padding: t("metrics.gap"),
+                    flexGrow: widths[col]!.wants,
+                    minWidth: widths[col]!.least,
+                    paddingTop: t("metrics.gap"),
+                    paddingBottom: t("metrics.gap"),
                   }}
                 >
                   <Para
@@ -865,6 +872,7 @@ function ProseBlock({
           ))}
         </div>
       );
+    }
     case "rule":
       return <div style={hairline} />;
   }
@@ -1006,6 +1014,7 @@ export interface MenuOption {
   icon?: string;
   /** Shown greyed, never chosen. */
   disabled?: boolean;
+  /** The row's hover trashcan answers this value (the thread picker's). */
   deleteValue?: string;
 }
 /** Opens the field menu at `anchor` (a node id); answers the chosen
@@ -1018,6 +1027,10 @@ export type Menu = (request: {
    * `chooser`: one of the pill's own menus (the model picker, or with
    * `menu: "effort"` the reasoning menu). */
   picker?: "model" | "access" | "add" | "chooser" | "threads";
+  /** Asked for by typing in the composer, which gets the keyboard back.
+   * `names`: the window lists what the project holds (layers, compositions,
+   * media) and answers with a name. */
+  typed?: "commands" | "names";
   /** Which of the pill's menus a `chooser` request opens. */
   menu?: "effort";
   /** The model picker's usage monitor (Aero's credits, plan, reset day). */
@@ -1038,7 +1051,7 @@ function Trigger({
   open,
   tone = "colors.secondary",
   fixed,
-  compact = false,
+  inset = "metrics.gap",
 }: {
   id: string;
   label: string;
@@ -1048,7 +1061,8 @@ function Trigger({
   tone?: string;
   /** A short label (an effort) keeps its width; the model's name gives way. */
   fixed?: boolean;
-  compact?: boolean;
+  /** The words' distance from the pill's edge. */
+  inset?: string;
 }) {
   return (
     <UI.ToolbarItem
@@ -1063,8 +1077,8 @@ function Trigger({
         ...row,
         ...(fixed ? { flexShrink: 0 } : shrink),
         gap: t("metrics.pill_inset"),
-        paddingLeft: t(compact ? "metrics.pill_inset" : "metrics.gap"),
-        paddingRight: t(compact ? "metrics.pill_inset" : "metrics.gap"),
+        paddingLeft: t(inset),
+        paddingRight: t(inset),
         borderRadius: t("metrics.inner_radius"),
         color: t(tone),
       }}
@@ -1104,17 +1118,21 @@ function ModelChooser({
   mark,
   model,
   effort,
+  effortText = effort,
   disabled,
   opened,
   openModels,
   openEffort,
   signedOut = false,
+  narrowest = false,
 }: {
   /** The provider mark before the name; none while signed out. */
   mark: string | null;
   model: string;
   /** Null for a model with no effort levels. */
   effort: string | null;
+  /** The effort as shown: its short name at the narrowest dock. */
+  effortText?: string | null;
   disabled: boolean;
   opened: string | null;
   openModels: (anchor: number) => void;
@@ -1123,6 +1141,9 @@ function ModelChooser({
    * Powermove" (or "Connect a provider") and its menu leads to Settings ›
    * Providers. */
   signedOut?: boolean;
+  /** The narrowest dock: past the effort's room the name ends in an
+   * ellipsis instead of being cut. */
+  narrowest?: boolean;
 }) {
   const ink = t(disabled ? "colors.faint" : "colors.secondary");
   const quietInk = t(disabled ? "colors.faint" : "colors.muted");
@@ -1170,7 +1191,12 @@ function ModelChooser({
       style={{
         ...target,
         ...row,
-        ...(flexible ? shrink : { flexShrink: 0 }),
+        // A part that keeps its width still clips: the hidden chevron
+        // folds into it rather than showing past the name. At the
+        // narrowest dock the effort gives way before the model's name does.
+        ...(flexible
+          ? { ...shrink, ...(narrowest && which === "effort" ? { flexShrink: 8 } : {}) }
+          : { flexShrink: 0, overflow: "hidden" }),
         height: t("metrics.hit"),
         paddingLeft: t("space.sm"),
         paddingRight: t("space.sm"),
@@ -1186,7 +1212,9 @@ function ModelChooser({
         "model",
         signedOut ? model : `Model, ${model}`,
         openModels,
-        true,
+        // The model's name gives way last: Approvals, then the effort, do;
+        // at the narrowest dock it ends in an ellipsis rather than a cut.
+        narrowest,
         <>
           {mark !== null && (
             <div
@@ -1220,22 +1248,39 @@ function ModelChooser({
           "effort",
           `Reasoning effort, ${effort}`,
           openEffort,
-          false,
+          true,
           <>
             <text
               style={{
-                flexShrink: 0,
+                ...shrink,
                 fontSize: t("typography.body"),
                 color: quietInk,
                 whiteSpace: "nowrap",
+                textOverflow: "ellipsis",
               }}
             >
-              {effort}
+              {effortText}
             </text>
             {chevron(opened === "effort", false)}
           </>,
         )}
     </div>
+  );
+}
+/** Threads by what they're doing: each top-level thread with its
+ * subthreads, working ones (any of them busy) first, each section in the
+ * list's own order. */
+export function threadSections<T extends { thread: { busy: boolean }; depth: number }>(
+  rows: T[],
+): (T & { working: boolean })[] {
+  const families: T[][] = [];
+  for (const r of rows) {
+    if (r.depth === 0 || !families.length) families.push([r]);
+    else families.at(-1)!.push(r);
+  }
+  const marked = families.map((f) => ({ f, working: f.some((r) => r.thread.busy) }));
+  return [...marked.filter((m) => m.working), ...marked.filter((m) => !m.working)].flatMap(
+    ({ f, working }) => f.map((r) => ({ ...r, working })),
   );
 }
 function Header({
@@ -1254,22 +1299,22 @@ function Header({
   // Switching while a change is applied would leave it half done.
   const blocked = s.composerDisabled;
   return (
-    // The header slot: the popover draws it on its own ground; docked, it
-    // shares the dock's tab row.
+    // The popover shows it as the window's header. Docked, it is the panel's
+    // own first row: a thread's name in the dock's tab row takes its width
+    // from the tabs.
     <div
       id="agent-header"
-      data-pm-slot="header"
+      {...(popover ? { "data-pm-slot": "header" } : {})}
       role="group"
       label="Agent threads"
       style={{
         ...row,
         flexShrink: 0,
         gap: t("metrics.pill_inset"),
-        height: t("metrics.header"),
-        ...(popover ? {
-          paddingLeft: t("metrics.gap"),
-          paddingRight: t("metrics.gap"),
-        } : {}),
+        height: t(popover ? "metrics.header" : "metrics.control"),
+        // Docked, the name starts where the messages' words do.
+        paddingLeft: t(popover ? "metrics.gap" : "metrics.text_padding"),
+        paddingRight: t(popover ? "metrics.gap" : "metrics.text_padding"),
       }}
     >
       <Trigger
@@ -1279,39 +1324,31 @@ function Header({
             ? "Finish applying the current change to switch threads"
             : `Switch thread, ${title}`
         }
-        // Docked, the trigger names the list and the tab keeps its name.
-        text={popover ? title : "Threads"}
-        compact={!popover}
-        fixed={!popover}
-        tone="colors.text"
+        // The trigger names the thread it shows.
+        text={title}
+        inset={popover ? "metrics.gap" : "metrics.text_padding"}
+        tone={popover ? "colors.text" : "colors.secondary"}
         disabled={!menu || blocked}
         open={(anchor) => {
           const threads = s.threads ?? [];
-          const current = threads.find((t) => t.id === s.threadId);
           void menu?.({
             anchor,
-            placeholder: "Search threads…",
+            // The composer's own picker: searchable, each row with its
+            // hover trashcan (the host asks before it deletes).
             picker: "threads",
             search: true,
+            placeholder: "Search threads…",
             options: [
               ...(blocked ? [] : [{ label: "New Thread", value: "new" }]),
-              ...nestedThreads(threads).map(({ thread: t, depth }) => ({
+              // What's working first, then the rest; a thread keeps its
+              // subthreads under it, in its section.
+              ...threadSections(nestedThreads(threads)).map(({ thread: t, depth, working }) => ({
                 label: `${"  ".repeat(depth)}${depth ? "↳ " : ""}${threadName(t.title)}${t.busy ? " · Working…" : ""}`,
                 value: `thread:${t.id}`,
                 checked: t.id === s.threadId,
-                category: "Threads",
+                category: working ? "Working" : "Earlier",
                 deleteValue: `delete:${t.id}`,
               })),
-              // Apart from the list, last: the one destructive row.
-              ...(current
-                ? [
-                    {
-                      label: "Delete Thread…",
-                      value: `delete:${current.id}`,
-                      category: "This Thread",
-                    },
-                  ]
-                : []),
             ],
           }).then((choice) => {
             if (typeof choice !== "string") return;
@@ -1325,7 +1362,7 @@ function Header({
           });
         }}
       />
-      {popover && <div style={{ flexGrow: 1 }} />}
+      <div style={{ flexGrow: 1 }} />
       <UI.ToolbarItem
         id="agent-new"
         label="New Thread"
@@ -1425,7 +1462,8 @@ function Welcome({
         gap: t(compact ? "space.hair" : "metrics.inset"),
       }}
     >
-      <div style={{ ...column, gap: t("metrics.gap") }}>
+      {/* The heading's words start where the rows' words do. */}
+      <div style={{ ...column, gap: t("metrics.gap"), paddingLeft: t("metrics.text_padding") }}>
         <text
           id="agent-welcome-title"
           style={{
@@ -1483,24 +1521,18 @@ function Welcome({
                   base: s.draft.text,
                 })
               }
-              // A raised neutral button with a hairline edge, legible on
-              // the popover's floating fill and on the docked panel alike;
-              // the label in body text, the chevron in secondary. Hover
-              // and press wash it (the host's control washes).
+              // A quiet row: the words on the panel's own ground, washed
+              // under the pointer; the chevron says it fills the composer.
+              metadata={{ hoverGroup: true, hoverStyle: { background: t("colors.hover") } }}
               style={{
                 ...target,
                 ...row,
                 gap: t("metrics.gap"),
                 flexShrink: 0,
-                minHeight: t(compact ? "metrics.hit" : "metrics.control"),
-                paddingTop: t(compact ? "space.hair" : "metrics.gap"),
-                paddingBottom: t(compact ? "space.hair" : "metrics.gap"),
+                minHeight: t("metrics.hit"),
                 paddingLeft: t("metrics.text_padding"),
                 paddingRight: t("metrics.text_padding"),
-                background: t("colors.raised"),
-                borderWidth: t("metrics.border"),
-                borderColor: t("colors.hairline"),
-                borderRadius: t("metrics.control_radius"),
+                borderRadius: t("metrics.inner_radius"),
               }}
             >
               <text
@@ -1517,7 +1549,7 @@ function Welcome({
                 metadata={{ symbol: "chevron.right" }}
                 style={{
                   flexShrink: 0,
-                  color: t("colors.secondary"),
+                  color: t("colors.muted"),
                   symbolSize: t("metrics.symbol_inline"),
                 }}
               />
@@ -1556,6 +1588,7 @@ function Gate({
   const body = checking
     ? `Checking your ${name} connection.`
     : (!n.signedOut && n.reason) ||
+      n.signInFailure ||
       (local
         ? "Run a model on this Mac with Ollama or LM Studio, or use an API key from OpenRouter, OpenAI, Anthropic, Google and others."
         : `Use your ${name} subscription to power the Powermove agent.`);
@@ -1615,6 +1648,30 @@ function Gate({
                 send(local ? { type: "openSettings" } : { type: "connect" })
               }
             />
+            {waiting && n.signInCode && (
+              <UI.PushButton
+                id="agent-connect-enter-code"
+                style={cardControl}
+                label="Enter Code…"
+                onClick={() => send({ type: "enterSignInCode" })}
+              />
+            )}
+            {waiting && n.signInPage && (
+              <UI.PushButton
+                id="agent-connect-open-page"
+                style={cardControl}
+                label="Open Sign-In Page"
+                onClick={() => send({ type: "openSignInPage" })}
+              />
+            )}
+            {waiting && (
+              <UI.PushButton
+                id="agent-connect-cancel"
+                style={cardControl}
+                label="Cancel"
+                onClick={() => send({ type: "cancelSignIn" })}
+              />
+            )}
           </div>
         </div>
       )}
@@ -1649,6 +1706,83 @@ function Gate({
 
 // ── Errors ───────────────────────────────────────────────────────────────
 
+/** What an interrupted run's saved checkpoint says it did, in a person's
+ * words (the host words it for the agent that resumes it). */
+export function interruptedSummary(summary: string): string {
+  const saved = /^Last saved completed edit operations: (.+?)\. Later or unfinished edits/s.exec(summary);
+  return saved
+    ? `Saved before it stopped: ${saved[1]}. Its edits stay in the project.`
+    : "Its edits so far stay in the project.";
+}
+/** The thread's last run stopped with the app (it quit or crashed): Resume
+ * asks its saved request again, with the directions it was given on the
+ * way; Dismiss keeps its work in the thread and closes the notice. */
+function InterruptedNotice({ run, send }: { run: InterruptedRun; send: Send }) {
+  const dropped = run.directionsDropped ?? 0;
+  const reason = !run.requestAvailable
+    ? run.unavailableReason ?? "Its request wasn’t saved."
+    : run.requiresComputerConsent && run.canResume !== true
+      ? "Approve Full Access again to resume it."
+      : "";
+  const message = [
+    interruptedSummary(run.appliedSummary),
+    dropped > 0
+      ? `${dropped === 1 ? "One earlier direction wasn’t" : `${dropped} earlier directions weren’t`} kept.`
+      : "",
+    reason,
+  ]
+    .filter(Boolean)
+    .join(" ");
+  const title = "This run stopped when Powermove closed";
+  return (
+    <div id="agent-interrupted" role="status" label={`${title}. ${message}`} style={card}>
+      <div style={{ ...row, gap: t("metrics.text_padding") }}>
+        <div
+          metadata={{ symbol: "arrow.clockwise.circle" }}
+          style={{
+            color: t("colors.muted"),
+            symbolSize: t("metrics.symbol_panel"),
+            flexShrink: 0,
+          }}
+        />
+        <text style={{ ...strong, ...shrink }}>{title}</text>
+      </div>
+      <div style={{ ...column, gap: t("metrics.text_padding"), paddingLeft: t("metrics.hit") }}>
+        <text style={{ ...quiet, ...shrink }}>{message}</text>
+        {(run.canResume === true || run.canDismiss === true) && (
+          <div style={{ ...row, gap: t("metrics.text_padding") }}>
+            {run.canResume === true && (
+              <UI.PushButton
+                id="agent-interrupted-resume"
+                style={cardControl}
+                role="default"
+                label="Resume"
+                onClick={() => send({ type: "resumeInterrupted", runId: run.runId })}
+              />
+            )}
+            {run.canDismiss === true && (
+              <UI.PushButton
+                id="agent-interrupted-dismiss"
+                style={cardControl}
+                label="Dismiss"
+                onClick={() => send({ type: "dismissInterrupted", runId: run.runId })}
+              />
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+/** What a failed turn left in the project, in words: the person reads
+ * whether their project changed before deciding to try again. */
+function keptLine({ edits, steps, label }: ReturnType<typeof keptBefore>): string | undefined {
+  if (edits === 1 && label) return `Kept from before it stopped: ${label}.`;
+  if (edits === 1) return "The edit it made before stopping is kept.";
+  if (edits > 1) return `The ${edits} edits it made before stopping are kept.`;
+  if (steps > 0) return "Nothing in the project changed.";
+  return undefined;
+}
 function ErrorNotice({
   raw,
   retry,
@@ -1656,8 +1790,14 @@ function ErrorNotice({
   fallbackTitle,
   signIn,
   id,
+  who,
+  kept,
 }: {
   raw: string;
+  /** The provider that failed, named in the title. */
+  who?: string;
+  /** What the failed turn left in the project, in a line of its own. */
+  kept?: string;
   retry?: () => void;
   retryDisabled?: boolean;
   fallbackTitle?: string;
@@ -1666,7 +1806,7 @@ function ErrorNotice({
   id: string;
 }) {
   const [open, setOpen] = useState(false);
-  const p = presentError(raw);
+  const p = presentError(raw, who);
   const reconnect = p.title === SIGN_IN_TITLE ? signIn : undefined;
   const title =
     fallbackTitle && p.title === "Something needs attention"
@@ -1675,17 +1815,19 @@ function ErrorNotice({
   // When nothing was translated the message already is the raw text.
   const details = p.details !== p.message ? p.details : "";
   return (
-    <div id={id} role="alert" label={`${title}. ${p.message}`} style={card}>
-      <div style={{ ...row, gap: t("metrics.text_padding") }}>
-        <div
-          metadata={{ symbol: "exclamationmark.circle.fill" }}
-          style={{
-            color: t("colors.danger"),
-            symbolSize: t("metrics.symbol_panel"),
-            flexShrink: 0,
-          }}
-        />
-        <text style={{ ...strong, ...shrink }}>{title}</text>
+    <div id={id} role="alert" label={`${title}. ${p.message}`} style={{ ...column, gap: t("space.xs") }}>
+      <div style={row}>
+        <div style={glyphColumn}>
+          <div
+            metadata={{ symbol: "exclamationmark.triangle" }}
+            style={{
+              color: t("colors.danger"),
+              symbolSize: t("metrics.symbol_inline"),
+              flexShrink: 0,
+            }}
+          />
+        </div>
+        <text style={{ ...strong, ...shrink, fontSize: t("typography.body") }}>{title}</text>
       </div>
       <div
         style={{
@@ -1695,6 +1837,7 @@ function ErrorNotice({
         }}
       >
         <text style={{ ...quiet, ...shrink }}>{p.message}</text>
+        {kept && <text style={{ ...quiet, ...shrink, color: t("colors.text") }}>{kept}</text>}
         {(retry || reconnect || details) && (
           <div style={{ ...row, gap: t("metrics.text_padding") }}>
             {reconnect && (
@@ -1780,30 +1923,79 @@ interface Local {
   type: (key: string, text: string) => void;
 }
 
+/** Copies a message's words; a check answers for a moment. */
+function CopyButton({ text, label, send }: { text: string; label: string; send: Send }) {
+  const [copied, setCopied] = useState(false);
+  useLayoutEffect(() => {
+    if (!copied) return;
+    const timer = setTimeout(() => setCopied(false), 1200);
+    return () => clearTimeout(timer);
+  }, [copied]);
+  return (
+    <button
+      role="button"
+      label={label}
+      title={copied ? "Copied" : "Copy"}
+      tabIndex={0}
+      onClick={() => {
+        send({ type: "copy", text });
+        setCopied(true);
+      }}
+      metadata={{
+        symbol: copied ? "checkmark" : "doc.on.doc",
+        hoverGroup: true,
+        hoverStyle: { background: t("colors.hover") },
+      }}
+      style={{
+        ...target,
+        ...row,
+        flexShrink: 0,
+        justifyContent: "center",
+        width: t("metrics.hit"),
+        height: t("metrics.hit"),
+        borderRadius: t("metrics.inner_radius"),
+        color: t("colors.muted"),
+        symbolSize: t("metrics.symbol_inline"),
+      }}
+    />
+  );
+}
+
 function UserMessageView({
   m,
   send,
   pending,
   retry,
   told,
+  divided,
+  whole,
+  onWhole,
 }: {
   key?: string | number;
   m: Message;
   send: Send;
+  /** A long message stands open (else its first lines). */
+  whole?: boolean;
+  onWhole: (whole: boolean) => void;
   pending?: boolean;
   retry?: () => void;
   /** Its failure is the error card right after it, which has Try Again. */
   told?: boolean;
+  /** Leave a little space between turns. */
+  divided?: boolean;
 }) {
   const text = str(m.value.text);
+  const first = foldedMessage(text);
   const files = Array.isArray(m.value.attachments) ? m.value.attachments : [];
   const citations = Array.isArray(m.value.citations) ? m.value.citations : [];
   const delivery =
-    m.value.delivery === "steering"
-      ? "Steering"
-      : m.value.delivery === "failed" && !told
-        ? "Couldn’t send"
+    m.value.delivery === "failed" && !told
+      ? "Couldn’t send"
+      : m.value.delivery === "resent"
+        ? "Sent again"
         : null;
+  const steering = !delivery && (pending || m.value.delivery === "steering");
+  const status = delivery ?? (steering ? "Steering" : null);
   const shown =
     text ||
     (files.length
@@ -1812,44 +2004,58 @@ function UserMessageView({
   return (
     <div
       role="listitem"
-      label={delivery ? `You said: ${shown} (${delivery})` : `You said: ${shown}`}
-      metadata={{ rowId: m.rowId }}
-      // The bubble keeps a reply's width of room on its leading side.
+      label={status ? `You said: ${shown} (${status})` : `You said: ${shown}`}
+      metadata={{ rowId: m.rowId, hoverGroup: true }}
       style={{
         ...row,
         justifyContent: "end",
-        paddingLeft: t("metrics.section_gap"),
+        gap: t("space.xs"),
+        paddingLeft: t("space.md"),
+        ...(divided ? { paddingTop: t("metrics.gap") } : {}),
       }}
     >
+      {/* Copy stands in the bubble's gutter, only under the pointer. */}
+      <div style={{ ...row, width: t("metrics.hit"), height: t("metrics.hit"), flexShrink: 0 }}>
+        {text && (
+          <div metadata={{ hoverOnly: true }} style={row}>
+            <CopyButton text={text} label="Copy message" send={send} />
+          </div>
+        )}
+      </div>
       <div
-        style={{ ...column, ...shrink, alignItems: "end", gap: t("metrics.gap") }}
+        style={{
+          ...column,
+          ...shrink,
+          alignItems: "end",
+          gap: t("metrics.gap"),
+        }}
       >
         {files.length > 0 && (
           <div
             style={{
               ...row,
-              justifyContent: "end",
               flexWrap: "wrap",
+              justifyContent: "end",
               gap: t("metrics.gap"),
             }}
           >
             {files.map((f, i) => (
-              <AttachmentTile key={i} a={obj(f)} small send={send} />
+              <AttachmentTile key={i} a={obj(f)} shown={files.length === 1 ? "alone" : "sent"} send={send} />
             ))}
           </div>
         )}
-        {(citations.length > 0 || text || pending || delivery) && (
+        {(citations.length > 0 || text || steering || delivery) && (
           <div
             style={{
               ...column,
               ...shrink,
-              gap: t("metrics.gap"),
               background: t("colors.field"),
               borderRadius: t("metrics.panel_radius"),
-              paddingTop: t("metrics.text_padding"),
-              paddingBottom: t("metrics.text_padding"),
-              paddingLeft: t("metrics.inset"),
-              paddingRight: t("metrics.inset"),
+              paddingLeft: t("space.xl"),
+              paddingRight: t("space.xl"),
+              paddingTop: t("space.lg"),
+              paddingBottom: t("space.lg"),
+              gap: t("space.xs"),
             }}
           >
             {citations.map((value, i) => {
@@ -1868,17 +2074,29 @@ function UserMessageView({
                 </div>
               );
             })}
-            {text && <QuoteSource id={m.rowId} text={text} userMessage />}
-            {pending && (
-              <text role="status" label="Steering" style={faint}>
-                Steering
+            {text && <QuoteSource id={m.rowId} text={first === null || whole ? text : first} userMessage />}
+            {first !== null && (
+              <button
+                role="button"
+                label={whole ? "Show less" : "Show whole message"}
+                aria-expanded={whole === true}
+                tabIndex={0}
+                onClick={() => onWhole(!whole)}
+                style={{ ...target, ...row, height: t("metrics.hit") }}
+              >
+                <text style={quiet}>{whole ? "Show Less" : "Show More"}</text>
+              </button>
+            )}
+            {steering && (
+              <text role="status" label="Not read yet" style={faint}>
+                Not read yet
               </text>
             )}
             {delivery &&
               (retry ? (
                 <div style={{ ...row, gap: t("metrics.gap") }}>
                   <text style={{ ...faint, whiteSpace: "nowrap" }}>{delivery}</text>
-                  <QueueAction label="Retry" title="Send it again" onClick={retry} />
+                  <QueueAction label="Send Again" title="Send it again" onClick={retry} />
                 </div>
               ) : (
                 <text style={quiet}>{delivery}</text>
@@ -1892,7 +2110,7 @@ function UserMessageView({
 const UserMessage = memo(
   UserMessageView,
   (a, b) =>
-    a.pending === b.pending && a.retry === b.retry && a.told === b.told &&
+    a.pending === b.pending && a.retry === b.retry && a.told === b.told && a.divided === b.divided && a.whole === b.whole &&
     JSON.stringify(a.m) === JSON.stringify(b.m),
 );
 const MEDIA_KIND: Record<string, string> = {
@@ -1944,6 +2162,8 @@ function AssistantMessageView({
         <ErrorNotice
           id={`error-${m.key}`}
           raw={text}
+          who={named(s.catalog.providers, s.settings.provider) || undefined}
+          kept={keptLine(keptBefore(s.rows.items, m.rowId))}
           // Only the thread's latest outcome offers Try Again.
           {...(latest ? { retry: () => send({ type: "retry", id: m.rowId }) } : {})}
           retryDisabled={working}
@@ -1951,7 +2171,7 @@ function AssistantMessageView({
             send(
               s.settings.provider === "compatible"
                 ? { type: "openSettings" }
-                : { type: "connect" },
+                : { type: "connect", again: true },
             )
           }
         />
@@ -2042,8 +2262,8 @@ function Finder({
     <button
       id={id}
       role="button"
-      title="Show in Folder"
-      label={`Show ${name} in Folder`}
+      title="Show in Finder"
+      label={`Show ${name} in Finder`}
       tabIndex={0}
       metadata={{ ...hoverFile, symbol: "finder" }}
       style={{
@@ -2227,7 +2447,7 @@ function FolderRow({
     count && files.every((f) => f.kind === "video") ? "video" : "media file";
   const summary = count
     ? `${count}${item.more ? "+" : ""} ${noun}${count === 1 ? "" : "s"}`
-    : "Show in Folder";
+    : "Show in Finder";
   return (
     <div style={fileGroup}>
       <div style={{ ...fileRow, paddingRight: t("metrics.gap") }}>
@@ -2304,7 +2524,12 @@ function ReplyFiles({
     const p = str(it.path);
     return (
       it.kind !== "folder" &&
-      !(it.kind === "image" && p.includes("/captures/capture_"))
+      !(
+        it.kind === "image" &&
+        (p.startsWith("/tmp/") ||
+          p.startsWith("/private/tmp/") ||
+          p.includes("/captures/capture_"))
+      )
     );
   });
   return (
@@ -2690,7 +2915,7 @@ function Trail({
 }) {
   const rows = activity(m.steps);
   const running = s.runId !== null && m.live;
-  if (!rows.length && running && s.activity)
+  if (!rows.length && running && s.activity && !s.stalled)
     return (
       <div
         role="status"
@@ -2718,6 +2943,7 @@ function Trail({
           send={send}
           local={local}
           live={running && i === rows.length - 1}
+          aside={r.kind === "text" && rows.slice(i + 1).some((later) => later.kind === "tools")}
         />
       ))}
     </div>
@@ -2729,6 +2955,8 @@ function Step({
   send,
   local,
   live,
+  aside = false,
+  only,
 }: {
   key?: string | number;
   r: Activity;
@@ -2736,6 +2964,11 @@ function Step({
   send: Send;
   local: Local;
   live: boolean;
+  /** Words between the turn's steps ("Clip 4 is fine; moving on."): a note
+   * in the steps' voice, quieter than the reply. */
+  aside?: boolean;
+  /** Which of a run of tool calls to show (a running turn's latest). */
+  only?: Set<number>;
 }) {
   switch (r.kind) {
     case "text":
@@ -2746,7 +2979,7 @@ function Step({
           metadata={{ rowId: r.key }}
         >
           <div style={{ ...column, gap: t("metrics.text_padding") }}>
-            <QuoteSource id={r.row.id} text={r.text} />
+            <QuoteSource id={r.row.id} text={r.text} {...(aside ? { style: quiet } : {})} />
             <ReplyCards
               value={r.row.value as Obj}
               rowId={r.row.id}
@@ -2769,7 +3002,7 @@ function Step({
     case "question":
       return <Question row={r.row} send={send} local={local} />;
     case "tools":
-      return <Tools r={r} s={s} send={send} local={local} live={live} />;
+      return <Tools r={r} s={s} send={send} local={local} live={live} {...(only ? { only } : {})} />;
   }
 }
 const STATUS_WORD: Record<string, string> = {
@@ -2806,12 +3039,14 @@ function Tools({
   send,
   local,
   live,
+  only,
 }: {
   r: ToolsRow;
   s: Snapshot;
   send: Send;
   local: Local;
   live: boolean;
+  only?: Set<number>;
 }) {
   // A live group stays open while the run works; it settles closed once the
   // run moves on. A person's own toggle wins.
@@ -2819,8 +3054,13 @@ function Tools({
     live ||
     r.details.some((d) => (d.task && d.status === "error") || d.needsModel);
   const open = local.open[r.key] ?? auto;
-  const headerless = r.toolCount === 0;
+  // While the turn runs its steps stand flat, one list in the order they
+  // happen; the running one is the live line's at the transcript's end
+  // (`LiveLine`), so it isn't said twice. The group folds once done.
+  const headerless = r.toolCount === 0 || live;
   const running = r.status === "running";
+  const shown = r.details.flatMap((d, i) =>
+    (only ? only.has(i) : !live || d.status !== "running" || !!d.task) ? [{ d, i }] : []);
   const details = (
     <div
       role="list"
@@ -2839,7 +3079,7 @@ function Tools({
             }
       }
     >
-      {r.details.map((d, i) => (
+      {shown.map(({ d, i }) => (
         <ToolLine
           key={`${d.id}-${i}`}
           d={d}
@@ -2850,8 +3090,14 @@ function Tools({
       ))}
     </div>
   );
-  if (headerless) return details;
-  const word = r.meta;
+  if (headerless) return shown.length ? details : null;
+  // What a folded group says on the right: only what went wrong.
+  const word =
+    r.status === "error"
+      ? "Didn’t finish"
+      : r.status === "partial"
+        ? `${r.failedCount} didn’t finish`
+        : "";
   const heading = running && r.toolCount ? `${r.title}…` : r.title;
   return (
     <div role="group" label={r.label} style={column}>
@@ -2881,7 +3127,7 @@ function Tools({
             ...shrink,
             whiteSpace: "nowrap",
             textOverflow: "ellipsis",
-            color: t(running ? "colors.text" : "colors.secondary"),
+            color: t("colors.secondary"),
           }}
         >
           {heading}
@@ -2950,9 +3196,13 @@ function ToolLine({
         : failed
           ? "circle.dashed"
           : "checkmark"
-      : failed
+      : recovered
         ? "circle.dashed"
-        : FAMILY_SYMBOL[d.family];
+        : failed
+          ? "exclamationmark.circle"
+          : thought
+            ? FAMILY_SYMBOL[d.family]
+            : "checkmark";
   const exit = failed && !recovered && d.exitCode !== undefined && d.exitCode !== 0
     ? `exit ${d.exitCode}`
     : "";
@@ -2963,9 +3213,7 @@ function ToolLine({
         ? "Stopped"
         : d.task?.status === "waiting"
           ? "Waiting"
-          : running
-            ? ""
-            : d.span);
+          : "");
   const status = [word, exit].filter(Boolean).join(" · ");
   const code = !thought && !d.task && !failed && ["run", "read", "edit", "search"].includes(d.family);
   const line = (
@@ -2993,9 +3241,9 @@ function ToolLine({
               ? "colors.faint"
               : failed
                 ? "colors.muted"
-                : thought
-                  ? "colors.secondary"
-                  : "colors.text",
+                : running
+                  ? "colors.text"
+                  : "colors.secondary",
           ),
           flexShrink: 0,
           paddingRight: t("space.xs"),
@@ -3049,7 +3297,7 @@ function ToolLine({
   };
   const traceCount = d.failure
     ? d.failure.calls
-    : (d.trace?.steps.length ?? 0);
+    : (d.trace?.count ?? d.trace?.steps.length ?? 0);
   return (
     <div
       role="listitem"
@@ -3224,6 +3472,11 @@ function ScriptTraceLines({ trace }: { trace: ScriptTrace }) {
           )}
         </div>
       ))}
+      {trace.count !== undefined && trace.count > trace.steps.length && (
+        <text style={{ ...faint, color: t("colors.faint"), ...shrink }}>
+          {`and ${trace.count - trace.steps.length} more ${trace.count - trace.steps.length === 1 ? "call" : "calls"}`}
+        </text>
+      )}
       {trace.undo && (
         <text style={{ ...faint, color: t("colors.faint"), ...shrink }}>
           {`Undo: ${trace.undo}`}
@@ -3249,6 +3502,11 @@ function Question({
   const open = status === "open";
   const questions = (Array.isArray(v.questions) ? v.questions : []).map(obj);
   const answers = obj(v.answers);
+  // One question with one answer: pressing an option answers it.
+  const quick = questions.length === 1 && questions[0]!.multiSelect !== true;
+  // Then Answer is only for one typed instead.
+  const typed = !quick || questions[0]!.allowOther !== false;
+  const [sent, setSent] = useState(false);
   const typedKey = (q: string) => `${r.id}:${q}`;
   const answered =
     Object.values(r.chosen).some((a) => a.length > 0) ||
@@ -3259,9 +3517,9 @@ function Question({
       label={`Question from the agent: ${plain(str(questions[0]?.question))}`}
       metadata={{ rowId: r.id }}
       style={{
-        ...card,
+        // Open, its options stand on the panel itself; settled, it is a card.
+        ...(open ? column : { ...card, background: t("colors.fill") }),
         gap: t("metrics.inset"),
-        ...(open ? {} : { background: t("colors.fill") }),
       }}
     >
       {questions.map((q) => {
@@ -3293,7 +3551,7 @@ function Question({
                   <div
                     role="radiogroup"
                     label={plain(str(q.question))}
-                    style={{ ...column, gap: t("metrics.pill_inset") }}
+                    style={{ ...column, gap: t("metrics.gap") }}
                   >
                     {options.map((o) => {
                       const label = str(o.label);
@@ -3306,14 +3564,20 @@ function Question({
                           label={plain(label)}
                           aria-pressed={on}
                           tabIndex={0}
-                          onClick={() =>
-                            send({
-                              type: "chooseAnswer",
-                              step: r.commandId,
-                              question: id,
-                              option: label,
-                            })
-                          }
+                          onClick={() => {
+                            if (sent) return;
+                            if (!quick || !on)
+                              send({
+                                type: "chooseAnswer",
+                                step: r.commandId,
+                                question: id,
+                                option: label,
+                              });
+                            if (!quick) return;
+                            setSent(true);
+                            send({ type: "answer", step: r.commandId, skip: false });
+                          }}
+                          metadata={{ hoverStyle: { background: t("colors.fill_strong") } }}
                           style={{
                             ...target,
                             ...row,
@@ -3324,37 +3588,41 @@ function Question({
                             paddingBottom: t("metrics.gap"),
                             paddingLeft: t("metrics.text_padding"),
                             paddingRight: t("metrics.text_padding"),
-                            borderRadius: t("radius.xs"),
+                            borderRadius: t("metrics.inner_radius"),
                             ...(on
                               ? { background: t("colors.fill_strong") }
-                              : {}),
+                              : quick
+                                ? { background: t("colors.field") }
+                                : {}),
                           }}
                         >
-                          <div
-                            metadata={{
-                              symbol: multiple
-                                ? on
-                                  ? "checkmark.square.fill"
-                                  : "square"
-                                : on
-                                  ? "largecircle.fill.circle"
-                                  : "circle",
-                            }}
-                            style={{
-                              color: t(
-                                on ? "colors.accent_text" : "colors.muted",
-                              ),
-                              symbolSize: t("metrics.symbol_panel"),
-                              flexShrink: 0,
-                            }}
-                          />
+                          {!quick && (
+                            <div
+                              metadata={{
+                                symbol: multiple
+                                  ? on
+                                    ? "checkmark.square.fill"
+                                    : "square"
+                                  : on
+                                    ? "largecircle.fill.circle"
+                                    : "circle",
+                              }}
+                              style={{
+                                color: t(
+                                  on ? "colors.accent_text" : "colors.muted",
+                                ),
+                                symbolSize: t("metrics.symbol_panel"),
+                                flexShrink: 0,
+                              }}
+                            />
+                          )}
                           <div style={{ ...column, ...shrink, flexGrow: 1 }}>
                             <Para
                               runs={[{ t: plain(label) }]}
                               style={{
                                 ...reading,
                                 color: t(
-                                  on ? "colors.text" : "colors.secondary",
+                                  on || quick ? "colors.text" : "colors.secondary",
                                 ),
                               }}
                             />
@@ -3451,7 +3719,7 @@ function Question({
           </div>
         );
       })}
-      {open && (
+      {open && (typed || v.transport === "reply") && (
         <div
           style={{
             ...row,
@@ -3469,18 +3737,20 @@ function Question({
               }
             />
           )}
-          <UI.PushButton
-            id={`${r.id}-answer`}
-            style={cardControl}
-            role="default"
-            label="Answer"
-            disabled={!answered}
-            onClick={
-              answered
-                ? () => send({ type: "answer", step: r.commandId, skip: false })
-                : undefined
-            }
-          />
+          {typed && (
+            <UI.PushButton
+              id={`${r.id}-answer`}
+              style={cardControl}
+              role="default"
+              label="Answer"
+              disabled={!answered}
+              onClick={
+                answered
+                  ? () => send({ type: "answer", step: r.commandId, skip: false })
+                  : undefined
+              }
+            />
+          )}
         </div>
       )}
     </div>
@@ -3489,18 +3759,42 @@ function Question({
 
 function Conversation({
   s,
+  n,
   send,
   local,
   starting,
   retryLocal,
+  resend,
+  resume,
+  room,
+  children,
 }: {
   s: Snapshot;
+  n: NativeFacts;
   send: Send;
   local: Local;
+  /** The room the turn just sent takes, so its message stands at the top of
+   * the panel and the answer grows in the space under it. */
+  room: number | null;
+  /** What follows the last turn (a plan to approve, cuts to review). */
+  children?: ComponentChildren;
   starting: "waiting" | "delayed" | null;
   retryLocal?: { id: string; run: () => void };
+  /** Send a direction the run refused again, as a message of its own
+   * (queued while a turn runs); absent while the composer holds a draft. */
+  resend?: (from: string, text: string) => void;
+  /** Send words of the person's own as the next message (an empty
+   * composer only); absent while the composer holds a draft. */
+  resume?: (text: string) => void;
 }) {
   const list = entries(s);
+  // A direction sent mid-turn starts nothing: the turn already under way
+  // keeps its words and its clock.
+  const opening = starting !== null && !turnUnderway(s);
+  const turnMs = useTurnClock(s, opening);
+  const liveLine = (counted: boolean) => (
+    <LiveLine s={s} n={n} send={send} starting={starting} opening={opening} turnMs={turnMs} counted={counted} />
+  );
   // An error card after a failed send tells its failure (with Try Again),
   // so the bubble doesn't say it again; only the latest outcome retries.
   const said = messages(s).filter((m) => m.value.delivery !== "queued");
@@ -3513,37 +3807,31 @@ function Conversation({
     if (m.role === "user" && next?.role === "assistant" && next.value.error === true)
       told.add(m.rowId);
   });
+  const lastWork = list.filter((e) => e.kind === "work").at(-1)?.key;
+  // Leave space above follow-up prompts.
+  const firstPrompt = list.find(
+    (e) => e.kind === "message" && e.message.role === "user" && !e.message.steering,
+  )?.key;
   const render = (e: Entry): ComponentChildren => {
-    if (e.kind === "working") {
-      if (starting === "waiting") return null;
-      const label = starting === "delayed" ? "Starting…" : e.label;
-      return (
-        // Where the turn's "Worked for" will stand once it's done.
-        <div
-          key={e.key}
-          role="status"
-          label={label}
-          style={{ ...row, height: t("metrics.hit") }}
-        >
-          <div style={glyphColumn}>
-            <UI.ProgressRow label={label}>{[]}</UI.ProgressRow>
-          </div>
-          <text style={{ ...quiet, fontVariantNumeric: "tabular-nums" }}>
-            {label}
-          </text>
-        </div>
-      );
-    }
     if (e.kind === "work") {
-      // A finished turn's work, folded behind how long it took and what it
-      // did; pressed, the whole history opens in place.
+      // A turn's work, folded behind how long it took and what it did;
+      // pressed, the whole history opens in place. While the turn runs the
+      // row counts and its latest steps roll by under it; when it ends the
+      // row stays where it is and the answer takes their place.
       const open = local.open[e.key] ?? false;
+      const latest = e.live && !open ? latestWork(e.items) : [];
+      const begun = !e.live || e.items.some((m) => m.steps.length > 0);
+      const label = !e.live
+        ? e.label
+        : turnMs === null || turnMs < 1000
+          ? "Working"
+          : `Working for ${workDuration(turnMs)}`;
       return (
-        <div key={e.key} style={{ ...column, gap: t("metrics.agent_gap") }}>
-          <button
+        <div key={e.key} style={{ ...column, ...(e.live ? {} : { gap: t("metrics.agent_gap") }) }}>
+          {begun && <button
             id={e.key}
             role="button"
-            label={e.summary ? `${e.label}, ${e.summary}` : e.label}
+            label={e.summary ? `${label}, ${e.summary}` : label}
             aria-expanded={open}
             tabIndex={0}
             onClick={() => local.toggle(e.key, !open)}
@@ -3566,7 +3854,7 @@ function Conversation({
                 fontVariantNumeric: "tabular-nums",
               }}
             >
-              {e.label}
+              {label}
             </text>
             {e.summary && (
               <text
@@ -3581,50 +3869,296 @@ function Conversation({
                 {e.summary}
               </text>
             )}
-          </button>
+          </button>}
           {open ? (
             <div
               metadata={{ reveal: true }}
-              style={{ ...column, gap: t("metrics.agent_gap") }}
+              style={{
+                ...column,
+                gap: t("metrics.agent_gap"),
+                ...(e.live ? { paddingTop: t("metrics.gap"), paddingBottom: t("metrics.gap") } : {}),
+              }}
             >
-              {e.items.map((m) => item(m))}
+              {e.items.map((m) => item(m, e.live?.unanswered.has(m.key)))}
+            </div>
+          ) : e.live ? (
+            latest.length > 0 && <div key="latest" style={column}>
+              {latest.map((part) => part.kind === "message" ? (
+                <div key={part.message.key} style={{ ...column, paddingTop: t("metrics.gap"), paddingBottom: t("metrics.gap") }}>
+                  {item(part.message, e.live!.unanswered.has(part.message.key))}
+                </div>
+              ) : part.row.kind === "tools" ? (
+                <Step key={part.row.key} r={part.row} s={s} send={send} local={local} live only={part.only} />
+              ) : (
+                <div key={part.row.key} style={{ ...column, paddingTop: t("metrics.gap"), paddingBottom: t("metrics.gap") }}>
+                  <Step r={part.row} s={s} send={send} local={local} live aside={part.aside} />
+                </div>
+              ))}
             </div>
           ) : (
             // Folded, the work goes; what the person said stays, in order.
             e.said.map((m) => item(m))
           )}
+          {e.live && liveLine(begun)}
+          {e.stopped && e.key === lastWork && s.runId === null && resume && (
+            // The turn the person stopped picks up where it stopped, in
+            // their own words; what Up next holds waits for its Send Now.
+            <div style={{ ...row, paddingLeft: t("metrics.hit"), gap: t("space.xs") }}>
+              <QueueAction
+                label="Resume"
+                title="Ask the agent to carry on from where it stopped"
+                onClick={() => resume("Carry on from where you stopped.")}
+              />
+            </div>
+          )}
         </div>
       );
     }
-    return item(e.message, e.pending === true);
+    return item(e.message, e.pending === true, e.key !== firstPrompt);
   };
-  const item = (m: Message, pending = false) =>
+  const item = (m: Message, pending = false, divided = false) =>
     m.role === "user" ? (
       <UserMessage key={m.key} m={m} send={send} pending={pending}
-        told={told.has(m.rowId)}
-        retry={m.value.delivery !== "failed" || s.runId !== null || told.has(m.rowId)
+        told={told.has(m.rowId)} divided={divided}
+        whole={local.open[`said-${m.rowId}`] ?? false}
+        onWhole={(whole) => local.toggle(`said-${m.rowId}`, whole)}
+        retry={m.value.delivery !== "failed" || told.has(m.rowId)
           ? undefined
-          : retryLocal?.id === m.rowId
-            ? retryLocal.run
-            : () => send({ type: "retry", id: m.rowId })}
+          : m.steering
+            // A direction the run refused: its words go again, as a message
+            // of their own, even while the turn still runs.
+            ? resend && (str(m.value.text).trim() || Array.isArray(m.value.attachments) && m.value.attachments.length)
+              ? () => resend(m.rowId, str(m.value.text))
+              : undefined
+            : s.runId !== null
+              ? undefined
+              : retryLocal?.id === m.rowId
+                ? retryLocal.run
+                : () => send({ type: "retry", id: m.rowId })}
       />
     ) : m.role === "assistant" ? (
       <AssistantMessage key={m.key} m={m} s={s} send={send} latest={m.rowId === latestError} />
     ) : (
       <Trail key={m.key} m={m} s={s} send={send} local={local} />
     );
-  return <>{list.map(render)}</>;
+  // Each turn that changed the project ends with its Changes card.
+  const changes = placeChanges(list, s);
+  // Each turn is one block, from the person's message on.
+  const turns: { key: string; list: Entry[] }[] = [];
+  for (const e of list) {
+    const asks = e.kind === "message" && e.message.role === "user" && !e.message.steering;
+    if (asks || !turns.length) turns.push({ key: `turn-${e.key}`, list: [] });
+    turns.at(-1)!.list.push(e);
+  }
+  const live = list.some((e) => e.kind === "work" && e.live);
+  if (!turns.length) return <>{liveLine(false)}{children}</>;
+  return <>
+    {turns.map((turn, i) => {
+      const last = i === turns.length - 1;
+      const words = last && s.runId !== null ? "" : replyText(turn.list);
+      return (
+        <div
+          key={turn.key}
+          metadata={{ hoverGroup: true }}
+          style={{
+            ...column,
+            flexShrink: 0,
+            ...(last && room !== null ? { minHeight: room } : {}),
+          }}
+        >
+          <div style={{ ...column, flexShrink: 0, gap: t("metrics.agent_gap") }}>
+            {turn.list.map((e) => [
+              render(e),
+              ...(changes.get(e.key) ?? []).map((placed) =>
+                <ChangesCard key={`changes-${placed.card.runId}`} placed={placed} send={send} />),
+            ])}
+            {last && !live && liveLine(false)}
+            {last && children}
+          </div>
+          {/* Copy stands in the space a finished turn leaves under it. */}
+          {words !== "" && (
+            <div style={{ ...row, height: t("metrics.hit") }}>
+              <div metadata={{ hoverOnly: true }} style={row}>
+                <CopyButton text={words} label="Copy reply" send={send} />
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    })}
+  </>;
+}
+
+/** What the running turn is doing, in a few words: the step in flight (the
+ * agent's own label, "Checking clip 5 of 12"), else its phase. */
+function liveLabel(s: Snapshot, n: NativeFacts, starting: boolean, underway: boolean): string {
+  const live = messages(s).filter((m) => m.live).at(-1);
+  const last = live ? activity(live.steps).at(-1) : undefined;
+  const step = last?.kind === "tools"
+    ? last.details.filter((d) => d.status === "running" && !d.task).at(-1)
+    : undefined;
+  if (step && !starting && !s.stopping && !n.needsAnswer)
+    // A command or file the step works on is what it is doing: "Running ls -la".
+    return step.target && !step.task && ["run", "read", "edit", "search"].includes(step.family)
+      ? `${step.verb} ${step.target}`
+      : step.verb;
+  const phase = turnPhase(s, n, starting);
+  // A turn that has already worked, picking up again after a direction,
+  // is working, not starting.
+  return underway && phase === "Starting…" ? "Working" : phase;
+}
+
+/** Whether the turn since the person's last request has already worked:
+ * a direction sent mid-turn starts nothing new. */
+function turnUnderway(s: Snapshot): boolean {
+  const list = messages(s);
+  let asked = list.length - 1;
+  while (asked >= 0 && !(list[asked]!.role === "user" && !list[asked]!.steering)) asked--;
+  return list.slice(asked + 1).some((m) => m.role === "trace" && m.steps.length > 0);
+}
+
+/**
+ * The running turn, at the end of its work: what it is doing now, and the
+ * turn's clock until its own row under the message counts. Shown after a moment, so a quick turn never
+ * flashes it. A provider gone quiet turns it into a notice that says so,
+ * with Keep Waiting and Restart Turn.
+ */
+function LiveLine({
+  s,
+  n,
+  send,
+  starting,
+  opening,
+  turnMs,
+  counted,
+}: {
+  s: Snapshot;
+  n: NativeFacts;
+  send: Send;
+  starting: "waiting" | "delayed" | null;
+  /** The turn hasn't shown anything yet. */
+  opening: boolean;
+  turnMs: number | null;
+  /** The turn's own row counts already ("Working for 12s"). */
+  counted: boolean;
+}) {
+  const running = s.runId !== null || opening;
+  const key = running ? s.threadId : null;
+  const [armed, setArmed] = useState<string | null>(null);
+  useLayoutEffect(() => {
+    if (key === null) {
+      setArmed(null);
+      return;
+    }
+    const timer = setTimeout(() => setArmed(key), SHOW_AFTER_MS);
+    return () => clearTimeout(timer);
+  }, [key]);
+  if (!running) return null;
+  if (s.stalled) {
+    const title = `No reply from ${quietProvider(s)} for ${workDuration(s.stalled.silentMs)}`;
+    return (
+      <div
+        id="agent-stalled"
+        role="alert"
+        label={`${title}. The connection may have dropped. Your edits so far are safe.`}
+        style={{ ...column, gap: t("space.xs") }}
+      >
+        <div style={row}>
+          <div style={glyphColumn}>
+            <div
+              metadata={{ symbol: "clock" }}
+              style={{ color: t("colors.warning"), symbolSize: t("metrics.symbol_inline"), flexShrink: 0 }}
+            />
+          </div>
+          <text
+            style={{
+              ...quiet,
+              ...shrink,
+              color: t("colors.warning"),
+              fontWeight: t("typography.semibold_weight"),
+              fontVariantNumeric: "tabular-nums",
+            }}
+          >
+            {title}
+          </text>
+        </div>
+        <div style={{ ...column, gap: t("metrics.text_padding"), paddingLeft: t("metrics.hit") }}>
+          <text style={{ ...quiet, ...shrink }}>
+            The connection may have dropped. Your edits so far are safe.
+          </text>
+          <div style={{ ...row, gap: t("metrics.text_padding") }}>
+            <UI.PushButton
+              id="agent-keep-waiting"
+              style={cardControl}
+              label="Keep Waiting"
+              onClick={() => send({ type: "keepWaiting" })}
+            />
+            <UI.PushButton
+              id="agent-restart-turn"
+              style={cardControl}
+              label="Restart Turn"
+              onClick={() => send({ type: "restartTurn" })}
+            />
+          </div>
+        </div>
+      </div>
+    );
+  }
+  if (opening && starting === "waiting") return null;
+  if (armed !== key && (turnMs ?? 0) < SHOW_AFTER_MS) return null;
+  const label = liveLabel(s, n, opening, turnUnderway(s));
+  const phrase = label.endsWith("…");
+  // A phase still opening ("Starting…") takes the clock too once it has
+  // taken a few seconds, so a slow start never reads as a frozen one.
+  const clock =
+    counted || turnMs === null || s.stopping || (phrase && turnMs < 3000) ? "" : workDuration(turnMs);
+  const said = clock && phrase ? label.slice(0, -1) : label;
+  return (
+    <div
+      id="agent-live"
+      role="status"
+      label={clock ? `${said}, ${clock}` : said}
+      style={{ ...row, minHeight: t("metrics.hit"), paddingRight: t("metrics.gap") }}
+    >
+      <div style={glyphColumn}>
+        <UI.ProgressRow label={label}>{[]}</UI.ProgressRow>
+      </div>
+      <text
+        style={{
+          ...quiet,
+          ...shrink,
+          color: t("colors.text"),
+          fontWeight: t("typography.medium_weight"),
+          whiteSpace: "nowrap",
+          textOverflow: "ellipsis",
+        }}
+      >
+        {said}
+      </text>
+      <div style={{ flexGrow: 1, minWidth: t("metrics.gap") }} />
+      {clock && (
+        <text style={{ ...faint, flexShrink: 0, fontVariantNumeric: "tabular-nums" }}>{clock}</text>
+      )}
+    </div>
+  );
 }
 
 // ── Queue ────────────────────────────────────────────────────────────────
 
-/** What Return does with the words in the composer while a turn runs. */
-export function returnHint(s: Snapshot, n: NativeFacts): string | null {
-  if (s.queue?.some((q) => q.editing)) return "Return saves this queued message";
-  if (s.runId === null || s.stopping || n.needsAnswer) return null;
-  if (steersNow(s, n)) return "Return steers this turn";
-  return "Return queues it for after this turn";
+/** What Send does with the words in the composer, and says it does. */
+export function sendAs(s: Snapshot, n: NativeFacts): { does: "save" | "send" | "steer" | "queue"; label: string; title: string } {
+  if (s.queue?.some((q) => q.editing))
+    return { does: "save", label: "Save queued message", title: "Save this queued message · Return" };
+  if (s.runId === null) return { does: "send", label: "Send", title: "Send · Return" };
+  if (steersNow(s, n))
+    return {
+      does: "steer",
+      label: "Steer",
+      title: "Steer this turn · Return\nSend after this turn · ⌘Return\nStop · ⌘.",
+    };
+  return { does: "queue", label: "Up next", title: "Send after this turn · Return\nStop · ⌘." };
 }
+const SEND_SYMBOL = { save: "composer.send", send: "composer.send", steer: "arrow.turn.down.right", queue: "text.append" };
 /** Return reaches the running turn now (else it joins the queue). */
 const steersNow = (s: Snapshot, n: NativeFacts) =>
   s.runId !== null && n.steering === "live" && !s.queue?.length;
@@ -3708,26 +4242,16 @@ function QueueIcon({
   );
 }
 /**
- * Messages waiting for the turn to end, in the order they'll go, just above
- * the composer. Each can be sent now (into the running turn where its
- * harness takes a word mid-turn: Steer; else Send now, which restarts the
- * turn with it), edited in the composer (it keeps its place) or removed.
+ * Up next: messages waiting for the turn to end, in the order they'll go,
+ * as the top band of the composer itself (one unit, one corner). Each can
+ * be sent now (into the running turn where its harness takes a word
+ * mid-turn: Steer; else Send Now, which restarts the turn with it), edited
+ * in the composer (it keeps its place) or removed. After a stop they wait
+ * for Send Now. Each shows its words whole.
  */
-function Queue({
-  s,
-  n,
-  send,
-  submit,
-}: {
-  s: Snapshot;
-  n: NativeFacts;
-  send: Send;
-  submit: (action: Action) => void;
-}) {
+function UpNext({ s, n, send }: { s: Snapshot; n: NativeFacts; send: Send }) {
   const queue = s.queue ?? [];
-  const hint = returnHint(s, n);
-  if (!queue.length && !(hint && (s.draft.text.trim() || s.attachments.length)))
-    return null;
+  if (!queue.length) return null;
   const editing = queue.some((q) => q.editing);
   const draftEmpty = !s.draft.text && !s.attachments.length;
   const working = s.runId !== null;
@@ -3735,163 +4259,136 @@ function Queue({
   return (
     <div
       id="agent-queue"
-      role="group"
-      label="Queued messages"
+      role="list"
+      label={`Up next, ${queue.length} ${queue.length === 1 ? "message" : "messages"}`}
+      metadata={{ reveal: true }}
       style={{
         ...column,
-        flexShrink: 0,
-        marginLeft: t("metrics.text_padding"),
-        marginRight: t("metrics.text_padding"),
-        marginBottom: t("metrics.gap"),
+        paddingTop: t("space.xs"),
+        paddingBottom: t("space.xs"),
+        paddingLeft: t("space.xs"),
+        paddingRight: t("space.xs"),
+        gap: t("metrics.border"),
+        borderBottomWidth: t("metrics.border"),
+        borderColor: t("colors.hairline"),
       }}
     >
-      {queue.length > 0 && (
-        <div
-          role="list"
-          label={`${queue.length} queued`}
-          metadata={{ reveal: true }}
-          style={{
-            ...column,
-            paddingTop: t("space.xs"),
-            paddingBottom: t("space.xs"),
-            background: t(n.presentation === "popover" ? "colors.raised" : "colors.floating"),
-            borderWidth: t("metrics.border"),
-            borderColor: t("colors.hairline"),
-            borderRadius: t("metrics.inner_radius"),
-          }}
-        >
-          {queue.map((q, i) => {
-            const first = q.text.split("\n")[0] ?? "";
-            const files = q.attachments
-              ? `${q.attachments} ${q.attachments === 1 ? "file" : "files"}`
-              : "";
-            return (
-              <div
-                key={q.id}
-                role="listitem"
-                label={`Queued ${i + 1}: ${first}${files ? `, ${files}` : ""}`}
-                style={{
-                  ...row,
-                  minHeight: t("metrics.row"),
-                  paddingLeft: t("metrics.gap"),
-                  paddingRight: t("space.xs"),
-                  gap: t("space.xs"),
-                }}
-              >
-                <text
-                  style={{
-                    ...faint,
-                    flexShrink: 0,
-                    width: t("metrics.symbol_panel"),
-                    fontVariantNumeric: "tabular-nums",
-                  }}
-                >
-                  {String(i + 1)}
-                </text>
+      {queue.map((q, i) => {
+        const words = q.text.trim();
+        const count = q.attachments.length;
+        const files = count ? `${count} ${count === 1 ? "file" : "files"}` : "";
+        return (
+          <div
+            key={q.id}
+            role="listitem"
+            label={`Up next ${i + 1}: ${words.split("\n")[0] ?? ""}${files ? `, ${files}` : ""}`}
+            metadata={{ hoverGroup: true, hoverStyle: { background: t("colors.hover") } }}
+            style={{
+              ...row,
+              alignItems: "start",
+              minHeight: t("metrics.row"),
+              paddingLeft: t("space.sm"),
+              borderRadius: t("metrics.inner_radius"),
+              gap: t("space.xs"),
+            }}
+          >
+            <div
+              style={{
+                ...column,
+                ...shrink,
+                flexGrow: 1,
+                paddingTop: t("space.xs"),
+                paddingBottom: t("space.xs"),
+                minHeight: t("metrics.row"),
+                justifyContent: "center",
+              }}
+            >
+              <div style={{ ...row, alignItems: "start", gap: t("metrics.gap") }}>
+                {i === 0 && !q.editing && (
+                  <text style={{ ...faint, flexShrink: 0, whiteSpace: "nowrap" }}>Up next</text>
+                )}
                 <text
                   style={{
                     ...quiet,
                     ...shrink,
-                    flexGrow: 1,
-                    whiteSpace: "nowrap",
-                    textOverflow: "ellipsis",
                     color: t(q.editing ? "colors.muted" : "colors.text"),
                   }}
                 >
-                  {q.editing ? "Editing in the composer…" : first}
+                  {q.editing ? "Editing in the composer…" : words.replace(/\s*\n\s*/g, " ")}
                 </text>
-                {files && !q.editing && (
-                  <text style={{ ...faint, flexShrink: 0 }}>{files}</text>
-                )}
-                {q.editing ? (
-                  <>
-                    <QueueAction
-                      label="Cancel"
-                      title="Keep the queued message as it was"
-                      onClick={() => send({ type: "queueCancel" })}
-                    />
-                    <QueueAction
-                      label="Save"
-                      title="Save the composer's words in its place"
-                      strong
-                      onClick={() => send({ type: "queueSave" })}
-                    />
-                  </>
-                ) : (
-                  <>
-                    {!editing && draftEmpty && (
-                      <QueueIcon
-                        label="Edit"
-                        title="Edit in the composer"
-                        symbol="pencil"
-                        onClick={() => send({ type: "queueEdit", id: q.id })}
-                      />
-                    )}
-                    <QueueIcon
-                      label="Remove"
-                      title="Remove from the queue"
-                      symbol="xmark"
-                      onClick={() => send({ type: "queueRemove", id: q.id })}
-                    />
-                    {!editing && !n.needsAnswer && !s.stopping && (
-                      <QueueAction
-                        label={live ? "Steer" : "Send now"}
-                        title={
-                          live
-                            ? "Send to the agent now, in this turn"
-                            : working
-                              ? "Stop this turn and start again with it"
-                              : "Send it now"
-                        }
-                        strong
-                        onClick={() => send({ type: "queueSend", id: q.id })}
-                      />
-                    )}
-                  </>
-                )}
               </div>
-            );
-          })}
-        </div>
-      )}
-      {hint && (s.draft.text.trim() || s.attachments.length > 0 || editing) && (
-        <div
-          style={{
-            ...row,
-            gap: t("space.xs"),
-            paddingTop: queue.length ? t("space.xs") : null,
-            paddingLeft: t("metrics.gap"),
-          }}
-        >
-          <text
-            role="status"
-            style={{ ...faint, ...shrink, fontSize: t("typography.minimum") }}
-          >
-            {hint}
-          </text>
-          {steersNow(s, n) && (
-            // Or wait: the words go after this turn instead.
-            <QueueAction
-              label="Queue"
-              title="Send it after this turn instead"
-              onClick={() =>
-                submit({
-                  type: "submit",
-                  text: s.draft.text,
-                  queue: true,
-                  ...(s.draft.sent === undefined ? {} : { composerEpoch: s.draft.sent }),
-                })
-              }
-            />
-          )}
-        </div>
-      )}
+              {count > 0 && !q.editing && (
+                <div style={{ ...row, flexWrap: "wrap", gap: t("space.xs"), paddingTop: t("space.hair") }}>
+                  {q.attachments.map((a, k) => (
+                    <AttachmentTile key={k} a={a} shown="queued" send={send} />
+                  ))}
+                </div>
+              )}
+            </div>
+            <div style={{ ...row, flexShrink: 0, minHeight: t("metrics.row") }}>
+              {q.editing ? (
+                <>
+                  <QueueAction
+                    label="Cancel"
+                    title="Keep the message as it was"
+                    onClick={() => send({ type: "queueCancel" })}
+                  />
+                  <QueueAction
+                    label="Save"
+                    title="Save the composer's words in its place"
+                    strong
+                    onClick={() => send({ type: "queueSave" })}
+                  />
+                </>
+              ) : (
+                <>
+                  {!editing && draftEmpty && (
+                    <QueueIcon
+                      label="Edit"
+                      title="Edit in the composer"
+                      symbol="pencil"
+                      onClick={() => send({ type: "queueEdit", id: q.id })}
+                    />
+                  )}
+                  <QueueIcon
+                    label="Remove"
+                    title="Remove from Up next"
+                    symbol="xmark"
+                    onClick={() => send({ type: "queueRemove", id: q.id })}
+                  />
+                  {!editing && !n.needsAnswer && !s.stopping && (
+                    <QueueAction
+                      label={live ? "Steer" : "Send Now"}
+                      title={
+                        live
+                          ? "Send to the agent now, in this turn"
+                          : working
+                            ? "Stop this turn and start again with it"
+                            : "Send it now"
+                      }
+                      strong
+                      onClick={() => send({ type: "queueSend", id: q.id })}
+                    />
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        );
+      })}
     </div>
   );
 }
 
 // ── Composer ─────────────────────────────────────────────────────────────
-
+/** Below this panel width Approvals steps out of the composer's row. */
+export const NARROW = 400;
+/** Below this the effort takes its short name ("Med"): the host's
+ *  `atMinimumDockWidth` (builtins' `AGENT_FULL_ROW`). */
+export const NARROWEST = 340;
+/** Below this (the dock goes to 200 pt) the effort steps out too, so the
+ *  model's name keeps its room. */
+export const TIGHTEST = 260;
 /** The catalog's name for a value (the value itself when unlisted). The
  *  model already names the provider's default model for "no choice"; only
  *  before a provider lists its models is there none, and then the picker
@@ -3930,8 +4427,11 @@ function Composer({
   optimistic,
   menu,
   shown,
+  width = null,
 }: {
   key?: string;
+  /** The panel's measured width (10 pt steps), null until the host says. */
+  width?: number | null;
   s: Snapshot;
   n: NativeFacts;
   send: Send;
@@ -3945,6 +4445,15 @@ function Composer({
 }) {
   const [dragging, setDragging] = useState(false);
   const working = s.runId !== null;
+  // The row fits its real width, never clipping a control part-way:
+  // Approvals steps out first, then the effort takes its short name, then
+  // the effort steps out.
+  const fit =
+    n.atMinimumDockWidth || (width !== null && width < NARROWEST)
+      ? "narrowest"
+      : width !== null && width < NARROW
+        ? "narrow"
+        : "wide";
   const harness = harnessMode(s);
   const available = n.connection === "connected" || working;
   const disabled = !available || s.composerDisabled;
@@ -3961,6 +4470,8 @@ function Composer({
       ? "Add direction…"
       : "Ask, edit, build anything.";
   const hasDraft = s.draft.text.trim().length > 0 || s.attachments.length > 0;
+  const editingQueue = s.queue?.some((q) => q.editing) ?? false;
+  const sending = sendAs(s, n);
   // The composer's one surface: lifted off the panel; in the popover, whose
   // ground is the floating surface, a step more. Drops add only the
   // selected-fill wash. The draft is written on it (the field takes the
@@ -4059,19 +4570,31 @@ function Composer({
     const fault = !harnessSignedOut(s, n) && n.connection === "unavailable" && s.runId === null;
     if (harnessSignedOut(s, n) || !listed.length || fault) {
       // The compact card says it once: what's wrong, then its one button.
+      // A sign-in waiting on the browser, or a saved one whose runtime is
+      // coming back, is no sign-out.
+      const waiting = n.connection === "waiting" && s.runId === null;
       const status = fault
         ? `${harnessName} couldn’t start.`
-        : n.findingModels && !harnessSignedOut(s, n)
-          ? "Finding models…"
-          : signInCopy(harness);
+        : waiting
+          ? `Finish signing in to ${providerName(harness)} in your browser.`
+          : n.connection === "checking"
+            ? `Checking your ${providerName(harness)} sign-in…`
+            : n.findingModels && !harnessSignedOut(s, n)
+              ? "Finding models…"
+              : signInCopy(harness);
       options.push({ kind: "status", label: status, value: "" });
       options.push(
         fault
           ? { kind: "action", label: "Try Again", value: "retry:" }
+          : waiting && n.signInPage
+            ? { kind: "action", label: "Open Sign-In Page", value: "signInPage:" }
           : harness === "aero"
             ? { kind: "action", label: "Sign In to Powermove…", value: "providers:" }
             : { kind: "action", label: "Connect a provider…", value: "providers:" },
       );
+      // Its page may show a code instead of coming back to Powermove.
+      if (waiting && n.signInCode)
+        options.push({ kind: "action", label: "Enter Code…", value: "signInCode:" });
       return { options };
     }
     const shown = harnessModel(s, n);
@@ -4172,6 +4695,12 @@ function Composer({
       } else if (kind === "retry") {
         setOpenPicker(null);
         send({ type: "retryConnection" });
+      } else if (kind === "signInPage") {
+        setOpenPicker(null);
+        send({ type: "openSignInPage" });
+      } else if (kind === "signInCode") {
+        setOpenPicker(null);
+        send({ type: "enterSignInCode" });
       } else if (kind === "provider") {
         if (value === now.settings.provider) return modelMenu(anchor, true);
         awaiting.current = { anchor, provider: value, epoch };
@@ -4242,20 +4771,45 @@ function Composer({
     n.modelGroups,
     n.connectedModelName,
   ]);
-  const sendLabel = s.queue?.some((q) => q.editing)
-    ? "Save queued message"
-    : working && (s.queue?.length || n.steering !== "live")
-      ? "Queue message"
-      : working
-        ? "Send direction"
-        : "Send";
   // The shortcuts menu hangs from the composer, once per draft that asks
   // for it (the window's searchable menu); closing it unchosen leaves the
   // draft as typed.
   const composerNode = useRef<number | null>(null);
+  const seen = useRef(s.draft.text);
+  /** Writes in the draft for the person, the caret after what was written. */
+  const put = (text: string, base: string, caret = text.length) =>
+    send({
+      type: "draft",
+      text,
+      selection: [caret, caret],
+      base,
+      put: true,
+      ...(s.draft.sent === undefined ? {} : { composerEpoch: s.draft.sent }),
+    });
+  // "@" at the start of a word names something in the project: the menu
+  // lists it, and the name chosen goes after the "@".
+  const mention = (before: string, text: string) => {
+    // The first letter after a send, or after words put here, follows the
+    // draft the host has.
+    const at = Math.max(mentionAt(before, text), mentionAt(s.draft.text, text));
+    if (at < 0 || !menu || composerNode.current === null) return;
+    void menu({
+      anchor: composerNode.current,
+      typed: "names",
+      placeholder: "Search layers and media",
+      options: [],
+    }).then((name) => {
+      if (typeof name !== "string") return;
+      const until = at + 1 + name.length + 1;
+      put(`${text.slice(0, at + 1)}${name} ${text.slice(at + 1).trimStart()}`, text, until);
+    });
+  };
   const edit = (event: SurfaceEvent) => {
+    composerNode.current = Number(event.currentTarget);
     const text = event.value;
     if (optimistic !== undefined || event.composing || typeof text !== "string") return;
+    const before = seen.current;
+    seen.current = text;
     if (event.type === "change" && text === s.draft.text) return;
     const composerEpoch = event.composerEpoch ?? s.draft.sent;
     send({
@@ -4265,6 +4819,7 @@ function Composer({
       base: s.draft.text,
       ...(composerEpoch === undefined ? {} : { composerEpoch }),
     });
+    mention(before, text);
   };
   const focused = useRef(false);
   const opened = useRef<string | null>(null);
@@ -4280,6 +4835,7 @@ function Composer({
     opened.current = slashDraft;
     void menu({
       anchor: composerNode.current,
+      typed: "commands",
       placeholder: "Search commands",
       options: s.slash.choices.map((c) => {
         const copy = n.slashCopy[c.id] ?? slashCopy(c.id, c.value, s);
@@ -4289,9 +4845,10 @@ function Composer({
       if (typeof id === "string") send({ type: "chooseSlash", id });
     });
   }, [slashDraft]);
-  // The "+" menu: what can go with the draft (files or a screen region).
+  // The "+" menu: what can go with the draft (files).
   const full = s.attachments.length >= 6;
   const canAttach = !disabled;
+  const approvalsInRow = fit === "wide";
   const canApprove = !!menu && !working && !s.composerDisabled;
   const openAdd = (anchor: number) => {
     awaiting.current = null;
@@ -4303,10 +4860,14 @@ function Composer({
     else if (canAttach)
       // Capturing the window has its own button in the bar (after Approvals).
       options.push({ label: "Add Files…", value: "attach" });
+    // Approvals has its own button where the row has room for it.
+    if (canApprove && !approvalsInRow)
+      options.push({ label: `Approvals: ${ACCESS[s.settings.access].label}…`, value: "access" });
     void menu?.({ anchor, picker: "add", search: false, placeholder: "", options }).then((choice) => {
       if (menuEpoch.current !== epoch) return;
       setOpenPicker(null);
       if (choice === "attach") send({ type: "attach" });
+      if (choice === "access") openAccess(anchor);
     });
   };
   // Approvals / access mode: how far the agent may go on its own.
@@ -4391,7 +4952,7 @@ function Composer({
       role="group"
       label="Message composer"
       // The chooser stands clear of the composer: its bounds are measured.
-      metadata={{ menuAnchor: true }}
+      metadata={{ menuAnchor: true, dropMedia: true }}
       state={{ dropTarget }}
       data-pm-drop="files"
       onDragOver={() => {
@@ -4404,6 +4965,7 @@ function Composer({
           send({
             type: "attachInput",
             paths: (e.drag?.data["public.file-url"] ?? []) as string[],
+            ...(e.drag?.types.includes("app.powermove.media") ? { media: true as const } : {}),
           });
       }}
       // One surface: the draft written straight on it, then under it one
@@ -4425,6 +4987,7 @@ function Composer({
         marginBottom: t("metrics.text_padding"),
       }}
     >
+      <UpNext s={s} n={n} send={send} />
       {(s.attachments.length > 0 || dropTarget || (s.draft.citations?.length ?? 0) > 0) && (
         <div
           style={{
@@ -4469,12 +5032,13 @@ function Composer({
         multiline
         id="agent-composer-text"
         label="Message Powermove agent"
-        title="Return to send · Shift-Return for a new line · / for shortcuts"
+        title="Return to send · Shift-Return for a new line · @ for layers and media · / for shortcuts"
         value={s.draft.text}
         disabled={fieldDisabled}
         metadata={{
           placeholder,
           submitOnReturn: true,
+          ...(s.draft.put ? { hostValue: s.draft.put, hostCaret: s.draft.selection[1] } : {}),
           ...(s.draft.sent === undefined ? {} : { composerEpoch: s.draft.sent }),
           ...(optimistic === undefined ? {} : { composerSending: optimistic }),
           attachmentProject: s.projectId,
@@ -4484,7 +5048,6 @@ function Composer({
         tabIndex={0}
         onInput={(event) => {
           edit(event);
-          composerNode.current = Number(event.currentTarget);
           if (!focused.current) {
             focused.current = true;
             send({ type: "focus", focused: true });
@@ -4494,7 +5057,26 @@ function Composer({
         onKeyDown={(event) => {
           event.stopPropagation();
           const action = composerKey(event, s.draft.sent);
-          if (event.key === "Enter" && !event.shiftKey && !event.composing) {
+          if (event.key === "ArrowUp") {
+            // Up in an empty composer brings the last message back to edit.
+            const said = messages(s).findLast((m) => m.role === "user" && str(m.value.text).trim());
+            const text = said && str(said.value.text);
+            if (text && !hasDraft && !s.queue?.length && optimistic === undefined)
+              put(text, s.draft.text);
+          } else if (working && event.metaKey && event.key === "." && !event.repeat) {
+            if (!s.stopping) stop();
+          } else if (
+            working && event.metaKey && event.key === "Enter" && !event.shiftKey &&
+            !event.composing && !s.queue?.some((q) => q.editing)
+          ) {
+            if (!event.repeat && !disabled && hasDraft)
+              submit({
+                type: "submit",
+                ...(typeof event.value === "string" ? { text: event.value } : {}),
+                queue: true,
+                ...(s.draft.sent === undefined ? {} : { composerEpoch: s.draft.sent }),
+              });
+          } else if (event.key === "Enter" && !event.shiftKey && !event.composing) {
             if (!event.repeat && !disabled) submit(action);
           } else {
             send(action);
@@ -4528,8 +5110,8 @@ function Composer({
           role="button"
           tabIndex={0}
           label="Add"
-          title="Add files"
-          disabled={!menu || !canAttach}
+          title={approvalsInRow || working ? "Add files" : "Add files, Approvals"}
+          disabled={!menu || (!canAttach && !(canApprove && !approvalsInRow))}
           open={openPicker === "add"}
           aria-haspopup="menu"
           aria-expanded={openPicker === "add"}
@@ -4570,19 +5152,30 @@ function Composer({
                   )
                 : modelName
           }
-          effort={!signedOut && efforts.length > 0 ? effortName : null}
+          effort={
+            !signedOut &&
+            efforts.length > 0 &&
+            !(width !== null && width < TIGHTEST)
+              ? effortName
+              : null
+          }
+          effortText={!signedOut && efforts.length > 0 ? (fit === "narrowest" && effortNow ? effortShort(effortNow) : effortName) : null}
           disabled={!menu || choicesLocked}
           opened={openPicker}
           openModels={openModels}
           openEffort={openEffort}
           signedOut={signedOut}
+          narrowest={fit === "narrowest"}
         />
-        <button
+        {/* Approvals can't change while a turn runs: it steps out of the
+            row then, so the model's name keeps its room. In a narrow panel
+            it is in the "+" menu, and Full access still shows as its shield. */}
+        {!working && (approvalsInRow || s.settings.access === "full") && <button
           id="agent-access"
           role="button"
           tabIndex={0}
           label={`Approvals, ${ACCESS[s.settings.access].label}`}
-          title="Approvals"
+          title={`Approvals: ${ACCESS[s.settings.access].label}`}
           disabled={!canApprove}
           open={openPicker === "access"}
           aria-haspopup="menu"
@@ -4600,6 +5193,7 @@ function Composer({
             ...target,
             ...row,
             ...shrink,
+            flexShrink: 8,
             height: t("metrics.hit"),
             paddingLeft: t("space.sm"),
             paddingRight: t("space.sm"),
@@ -4607,6 +5201,7 @@ function Composer({
             ...(openPicker === "access" ? { background: t("colors.selected_fill") } : {}),
           }}
         >
+          {approvalsInRow ? <>
           <text
             style={{
               ...shrink,
@@ -4641,30 +5236,41 @@ function Composer({
               ),
             }}
           />
-        </button>
-        {/* v1's Select Part of the Screen: click for the whole window or
-            drag a box; then draw on it to mark it up before it's attached. */}
+          </> : (
+            <div
+              metadata={{ symbol: "shield.fill" }}
+              style={{ color: t(canApprove ? "colors.warning" : "colors.faint"), symbolSize: t("metrics.composer_symbol") }}
+            />
+          )}
+        </button>}
+        {/* The viewer's Comment tool: a click or a drag there opens a
+            comment to write, draw, attach and record on; posted, it is
+            attached to this message. It is the project's either way, so it
+            needs no agent signed in and no room in the message. */}
         <button
-          id="agent-capture"
+          id="agent-comment"
           role="button"
           tabIndex={0}
-          label="Capture Window"
-          title="Capture the window or drag over part of it, then mark it up"
-          disabled={!canAttach || full}
+          label="Comment"
+          title={
+            n.commenting
+              ? "Commenting is on. Click to turn it off"
+              : "Click or drag on the picture to comment, draw or record (⇧C)"
+          }
+          aria-pressed={n.commenting === true}
           preventDefault={{ keydown: ["Enter", " "] }}
-          onClick={() => {
-            if (canAttach && !full) send({ type: "pickRegion" });
-          }}
+          onClick={() => send({ type: "comment" })}
           onKeyDown={(e) => {
-            if (!canAttach || full || e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
-            if (e.key === "Enter" || e.key === " ") send({ type: "pickRegion" });
+            if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
+            if (e.key === "Enter" || e.key === " ") send({ type: "comment" });
           }}
-          // The agent can't press it: it captures the person's screen.
-          metadata={{ symbol: "composer.capture", userGestureOnly: true }}
+          metadata={{ symbol: "composer.comment" }}
           style={{
             ...hitBox,
             flexShrink: 0,
-            color: t(!canAttach || full ? "colors.faint" : "colors.muted"),
+            // On, it looks held down, in the accent of the comment pins.
+            ...(n.commenting ? { background: t("colors.selected_fill") } : {}),
+            color: t(n.commenting ? "colors.accent_text" : "colors.muted"),
             symbolSize: t("metrics.composer_symbol"),
           }}
         />
@@ -4694,41 +5300,44 @@ function Composer({
           </button>
         )}
         <div style={{ flexGrow: 1, minWidth: t("space.xs") }} />
-        {working && (
+        {/* One slot, one size: Stop while a turn runs, and with words
+            written, what Return does with them. */}
+        {working && !hasDraft && !editingQueue ? (
           <button
             id="agent-stop"
             role="button"
             label="Stop current run"
-            title="Stop current run"
+            title="Stop · ⌘."
             tabIndex={0}
             disabled={s.stopping}
             onClick={stop}
             style={hitBox}
           >
-            <div metadata={{ symbol: "composer.stop" }} style={sendFace(!hasDraft && !s.stopping)} />
+            <div metadata={{ symbol: "composer.stop" }} style={sendFace(!s.stopping)} />
           </button>
-        )}
-        {(!working || hasDraft) && (
+        ) : (
           <button
             id="agent-send"
             role="button"
-            label={sendLabel}
-            title={sendLabel}
+            label={sending.label}
+            title={sending.title}
             tabIndex={0}
             disabled={disabled || submitting || !s.sendable}
             onClick={(event) => {
               const text = event.value;
               const composerEpoch = event.composerEpoch ?? s.draft.sent;
+              const queue = sending.does === "queue" || (sending.does === "steer" && event.metaKey === true);
               if (!event.composing && !disabled && s.sendable)
                 submit({
                   type: "submit",
                   ...(typeof text === "string" ? { text } : {}),
+                  ...(queue ? { queue: true } : {}),
                   ...(composerEpoch === undefined ? {} : { composerEpoch }),
                 });
             }}
             style={hitBox}
           >
-            <div metadata={{ symbol: "composer.send" }} style={sendFace(ready)} />
+            <div metadata={{ symbol: SEND_SYMBOL[sending.does] }} style={sendFace(ready)} />
           </button>
         )}
       </div>
@@ -4741,6 +5350,9 @@ function Composer({
 
 type LocalSend = { thread: string; row: Row; baseDraft: string; failed: boolean };
 
+/** What the transcript keeps clear above a sent turn and under it. */
+const TURN_INSET = 20;
+
 export function AgentView({
   publication: { snapshot: published, native: n },
   send,
@@ -4752,6 +5364,7 @@ export function AgentView({
   menu?: Menu;
 }) {
   const pending = useRef(false);
+  const [holds, setHolds] = useState(0);
   const requestedStop = useRef<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [submission, setSubmission] = useState<LocalSend>();
@@ -4868,6 +5481,8 @@ export function AgentView({
   const [typed, setTyped] = useState<Record<string, string>>({});
   const [away, setAway] = useState(false);
   const [compactWelcome, setCompactWelcome] = useState(false);
+  const [panelWidth, setPanelWidth] = useState<number | null>(null);
+  const [panelHeight, setPanelHeight] = useState<number | null>(null);
   useLayoutEffect(() => setAway(false), [s.threadId]);
   const [jumps, setJumps] = useState(0);
   const newestUser = s.rows.items.reduce<string | undefined>(
@@ -4886,6 +5501,17 @@ export function AgentView({
     followed.current.user = newestUser;
     followed.current.sends++;
   }
+  // A turn sent here gets the panel's height to itself: its message stands
+  // at the top and the answer grows under it, following only once it
+  // outgrows the view. A thread opened again shows its end as it is.
+  const prompt = s.rows.items.findLast(
+    (item) => item.value.role === "user" && item.value.steering !== true && item.value.delivery !== "queued",
+  )?.id;
+  const sentHere = useRef({ thread: s.threadId, prompt, fresh: false });
+  if (sentHere.current.thread !== s.threadId)
+    sentHere.current = { thread: s.threadId, prompt, fresh: false };
+  else if (prompt !== sentHere.current.prompt)
+    sentHere.current = { ...sentHere.current, prompt, fresh: s.runId !== null };
   // Each change of where the panel is shown (the popover opening, a dock)
   // counts as a new showing.
   const presentation = useRef({ at: n.presentation, count: 0 });
@@ -4922,6 +5548,7 @@ export function AgentView({
               message.steps.some((row) => row.id === q.messageId))
           )
             expanded[entry.key] = true;
+          if (message.rowId === q.messageId) expanded[`said-${message.rowId}`] = true;
           for (const part of activity(message.steps))
             if (part.kind === "tools") {
               part.details.forEach((detail, i) => {
@@ -4943,7 +5570,12 @@ export function AgentView({
   if (!n.visible) return null;
   const local: Local = {
     open,
-    toggle: (key, value) => setOpen({ ...open, [key]: value }),
+    toggle: (key, value) => {
+      // Opening something to read holds the transcript where it is: the
+      // end no longer pulls it down as the opened rows grow it.
+      if (value) setHolds((n) => n + 1);
+      setOpen({ ...open, [key]: value });
+    },
     typed,
     type: (key, text) => setTyped({ ...typed, [key]: text }),
   };
@@ -4963,6 +5595,46 @@ export function AgentView({
   const setup = gate && !harness && empty && !s.draft.text && !s.attachments.length;
   const popover = n.presentation === "popover";
   const welcome = empty && !setup;
+  const after = (
+    <>
+            {!setup && s.runId === null && s.interruptedRun && (
+              <InterruptedNotice run={s.interruptedRun} send={send} />
+            )}
+            {/* Any agent's cuts, this panel's runs or one connected from
+                outside (an empty thread), wait here for review. */}
+            {!setup && s.runId === null && s.cutReview && s.cutReview.cuts.length > 0 && (
+              <CutReview cuts={s.cutReview.cuts} send={send} local={local} />
+            )}
+            {s.stopError && (
+              <div
+                role="status"
+                label="Couldn’t stop this task."
+                style={{
+                  ...row,
+                  gap: t("metrics.gap"),
+                  paddingLeft: t("metrics.agent_gap"),
+                  paddingRight: t("metrics.agent_gap"),
+                  paddingBottom: t("metrics.gap"),
+                }}
+              >
+                <div
+                  metadata={{ symbol: "exclamationmark.triangle.fill" }}
+                  style={{
+                    color: t("colors.danger"),
+                    symbolSize: t("metrics.symbol_inline"),
+                    flexShrink: 0,
+                  }}
+                />
+                <text
+                  style={{ ...quiet, ...shrink, color: t("colors.danger") }}
+                >
+                  Couldn’t stop this task.
+                </text>
+              </div>
+            )}
+            {!setup && <PlanPreview s={s} send={send} />}
+    </>
+  );
   const content = (
     <div
       id="agent-panel"
@@ -4992,9 +5664,11 @@ export function AgentView({
           label={setup ? "Agent setup" : "Agent conversation"}
           tabIndex={0}
           onScroll={(e) => {
-            const { away, compact, top, bottom } = obj(e.value);
+            const { away, compact, top, bottom, width, height } = obj(e.value);
             if (typeof away === "boolean") setAway(away);
             if (typeof compact === "boolean") setCompactWelcome(compact);
+            if (typeof width === "number") setPanelWidth(width);
+            if (typeof height === "number") setPanelHeight(height);
             if (top === true && s.rows.range[0] > 0)
               send({ type: "loadRows", direction: "earlier" });
             if (bottom === true && s.rows.range[1] < s.rows.count)
@@ -5003,6 +5677,9 @@ export function AgentView({
           metadata={{
             count: s.rows.count,
             range: s.rows.range as unknown as Json,
+            // The host reports the scroller's real size: the composer's row
+            // fits its width (`fit`), a sent turn stands in its height.
+            scrollReportSize: true,
             ...(welcome
               ? {
                   scrollAnchor: "start",
@@ -5011,15 +5688,21 @@ export function AgentView({
                   // needs about this much; below it, the compact welcome.
                   scrollCompactBelow: 240,
                 }
-              : { scrollAnchor: "end", scrollToken: `${s.threadId}:${jumps + (s.draft.sent === undefined ? followed.current.sends : s.draft.sent + Number(optimistic))}` }),
+              : {
+                  scrollAnchor: "end",
+                  scrollToken: `${s.threadId}:${jumps + (s.draft.sent === undefined ? followed.current.sends : s.draft.sent + Number(optimistic))}`,
+                  ...(holds ? { scrollHold: holds } : {}),
+                }),
           }}
           style={{
             ...column,
             ...target,
             overflow: "scroll",
             gap: t("metrics.agent_gap"),
-            paddingLeft: t("metrics.agent_gap"),
-            paddingRight: t("metrics.agent_gap"),
+            // The welcome's rows are washed past their words, which start
+            // where a reply's do.
+            paddingLeft: t(welcome ? "metrics.text_padding" : "metrics.agent_gap"),
+            paddingRight: t(welcome ? "metrics.text_padding" : "metrics.agent_gap"),
           }}
         >
           <div
@@ -5083,9 +5766,32 @@ export function AgentView({
               ) : (
                 <Conversation
                   s={s}
+                  n={n}
                   send={send}
                   local={local}
                   starting={waiting ? delayed ? "delayed" : "waiting" : null}
+                  resend={
+                    published.draft.text.trim() === "" && published.attachments.length === 0
+                      ? (from, text) =>
+                          submit({
+                            type: "submit",
+                            from,
+                            text,
+                            ...(published.runId === null ? {} : { queue: true }),
+                            ...(published.draft.sent === undefined ? {} : { composerEpoch: published.draft.sent }),
+                          })
+                      : undefined
+                  }
+                  resume={
+                    published.draft.text.trim() === "" && published.attachments.length === 0
+                      ? (text) =>
+                          submit({
+                            type: "submit",
+                            text,
+                            ...(published.draft.sent === undefined ? {} : { composerEpoch: published.draft.sent }),
+                          })
+                      : undefined
+                  }
                   retryLocal={localSend?.failed ? {
                     id: localSend.row.id,
                     run: () => submit({
@@ -5094,72 +5800,24 @@ export function AgentView({
                       ...(published.draft.sent === undefined ? {} : { composerEpoch: published.draft.sent }),
                     }),
                   } : undefined}
-                />
-              ))}
-            {/* Any agent's cuts, this panel's runs or one connected from
-                outside (an empty thread), wait here for review. */}
-            {!setup && s.runId === null && s.cutReview && s.cutReview.cuts.length > 0 && (
-              <CutReview cuts={s.cutReview.cuts} send={send} local={local} />
-            )}
-            {s.stopError && (
-              <div
-                role="status"
-                label="Couldn’t stop this task."
-                style={{
-                  ...row,
-                  gap: t("metrics.gap"),
-                  paddingLeft: t("metrics.agent_gap"),
-                  paddingRight: t("metrics.agent_gap"),
-                  paddingBottom: t("metrics.gap"),
-                }}
-              >
-                <div
-                  metadata={{ symbol: "exclamationmark.triangle.fill" }}
-                  style={{
-                    color: t("colors.danger"),
-                    symbolSize: t("metrics.symbol_inline"),
-                    flexShrink: 0,
-                  }}
-                />
-                <text
-                  style={{ ...quiet, ...shrink, color: t("colors.danger") }}
+                  room={sentHere.current.fresh && panelHeight !== null ? Math.max(0, panelHeight - TURN_INSET) : null}
                 >
-                  Couldn’t stop this task.
-                </text>
-              </div>
-            )}
-            {!setup && <PlanPreview s={s} send={send} />}
+                  {after}
+                </Conversation>
+              ))}
+            {(setup || empty) && after}
           </div>
         </div>
-        {!empty && !setup && away && (
-          <div
-            style={{
-              ...row,
-              justifyContent: "center",
-              position: "absolute",
-              left: t("metrics.gap"),
-              right: t("metrics.gap"),
-              bottom: t("metrics.gap"),
+        {!setup && (
+          <StatusPill
+            away={!empty && away}
+            onLatest={() => {
+              if (s.rows.range[1] < s.rows.count)
+                send({ type: "loadRows", direction: "latest" });
+              setAway(false);
+              setJumps(jumps + 1);
             }}
-          >
-            <UI.ToolbarItem
-              id="agent-jump"
-              label="Scroll to latest"
-              title="Scroll to latest"
-              metadata={{ symbol: "chevron.down" }}
-              onClick={() => {
-                if (s.rows.range[1] < s.rows.count)
-                  send({ type: "loadRows", direction: "latest" });
-                setAway(false);
-                setJumps(jumps + 1);
-              }}
-              style={{
-                background: t("colors.fill"),
-                borderRadius: t("metrics.popover_radius"),
-                symbolSize: t("metrics.symbol_inline"),
-              }}
-            />
-          </div>
+          />
         )}
       </div>
       {!setup &&
@@ -5200,7 +5858,6 @@ export function AgentView({
             </text>
           </div>
         )}
-      {!setup && <Queue s={s} n={n} send={send} submit={submit} />}
       {!setup && (
         <Composer
           key={s.threadId}
@@ -5213,16 +5870,19 @@ export function AgentView({
           optimistic={optimistic && localSend ? str(localSend.row.value.text) : undefined}
           menu={menu}
           shown={presentation.current.count}
+          width={panelWidth}
         />
       )}
     </div>
   );
   return (
-    <ProseSendContext.Provider value={send}>
-      <CitationContext.Provider value={citationContext}>
-        {content}
-      </CitationContext.Provider>
-    </ProseSendContext.Provider>
+    <GroundContext.Provider value={popover ? "colors.floating" : "colors.panel"}>
+      <ProseSendContext.Provider value={send}>
+        <CitationContext.Provider value={citationContext}>
+          {content}
+        </CitationContext.Provider>
+      </ProseSendContext.Provider>
+    </GroundContext.Provider>
   );
 }
 /** Mounted extension; onError is required so rejected work is never silently lost. */

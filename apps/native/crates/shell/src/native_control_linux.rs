@@ -152,7 +152,11 @@ impl NativeControl {
         false
     }
 
-    pub fn keep(&self, _window: &Window) {}
+    pub fn keep(&self) {}
+
+    pub fn overhang(&self) -> f32 {
+        0.
+    }
 
     /// A search/text control's empty-text hint. The entity update happens at
     /// the next render, matching the underlying GPUI control's context rules.

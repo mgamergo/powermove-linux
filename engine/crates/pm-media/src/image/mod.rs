@@ -12,7 +12,6 @@
 //! TIFF) are converted, by ColorSync through their profile. Orientation is
 //! applied as Chromium shows it (WebP EXIF ignored; AVIF by the consumer).
 
-pub mod animation;
 pub mod avif;
 pub mod exr;
 pub mod icc;
@@ -375,7 +374,7 @@ pub fn animation(path: &Path) -> Result<Option<Animation>> {
     imageio::animation(path)
 }
 
-/// Frame `index` of an animated image, fully composited.
+/// Decodes frame `index` of an animated image file.
 pub fn read_animation_frame(path: &Path, index: usize, pool: &FramePool) -> Result<StillImage> {
     let mut head = [0u8; 64];
     let n = {

@@ -222,7 +222,7 @@ Try these flows in the desktop Store:
    API key and palette size; either field can be left blank. Run “Check Colour Match
    connection” from the command palette to see an HTTP status or an offline
    error toast. The sample does not modify the project.
-3. Install `mara/ease-lab`, open its Ease lab panel, choose a curve, and press
+3. Install `mara/ease-lab`, open its Ease Lab panel, choose a curve, and press
    Apply. The panel remembers the preset. Alt+Shift+E runs the same command.
    Install `mara/wipe-set` to try its three layer transitions.
 4. To make a fork under `jude`, sign in with a fresh `@example.com` account and
@@ -254,7 +254,7 @@ while any development setting is present or a required one is missing
    `TURNSTILE_ENABLED=1`, a live `TURNSTILE_SITE_KEY`, `STRIPE_PRICE_AEROLITE`
    (and `STRIPE_PRICE_AERO`) and `STRIPE_PRICE_EXTRA_USAGE` as the live price ids `stripe:setup --live` printed, the webhook endpoint also
    sending `checkout.session.async_payment_succeeded`, `AERO_GLOBAL_DAILY_USD` (250 in `wrangler.jsonc`, fallback 50) and `EMAIL_DAILY_LIMIT`
-   (default 150, under the 200-message mail quota).
+   (default 190, under the 200-message mail quota; addresses without an account take at most four fifths of it).
    `POSTHOG_KEY` is the desktop app's public PostHog project key
    (`apps/native/crates/telemetry`); set it with `wrangler secret put POSTHOG_KEY`
    (kept out of the repo only because the secret scanner can't tell a public key
@@ -264,7 +264,7 @@ while any development setting is present or a required one is missing
    `AERO_OPENAI_BASE_URL`, `AERO_ANTHROPIC_BASE_URL`. `wrangler secret list`
    must show none of them.
 4. **Bindings**: `AERO_CALLS` (Durable Object, migration `aero-calls`), the rate
-   limits `RL_UPLOAD`, `RL_AUTH`, `RL_ADMIN`, `RL_AERO`, and the cron (it also
+   limits `RL_UPLOAD`, `RL_AUTH`, `RL_ADMIN`, `RL_AERO`, `RL_STORE`, and the cron (it also
    sweeps expired Aero holds into full-hold spends).
 5. **Stripe dashboard** (live mode): business branding **Iterative Computer**;
    **Stripe Tax on** with the registrations in place; the **Customer Portal**
@@ -278,8 +278,12 @@ while any development setting is present or a required one is missing
 6. **Spend alerts**: provider budget alerts on the OpenAI and Anthropic accounts
    (hard limits where offered) at or under `AERO_GLOBAL_DAILY_USD` × 30; alerts
    on the logs `aero global daily ceiling reached`, `aero spend over its hold`
-   (an account blocked for review in `aero_blocks`), `billing: duplicate
-   subscription` and `email ceiling reached`; a Stripe alert on disputes.
+   (an account blocked for review in `aero_blocks`), `billing: to be undone`
+   (a second plan, or a payment for an account that is gone: it is refunded and ended by itself), `billing: not undone yet`
+   (Stripe refused, and the cron tries again; look when it goes on for a day),
+   `billing: a paid plan of a customer the Worker did not make` and `email ceiling reached`; a Stripe alert on disputes.
+   `scripts/lost-payments.ts` lists, reading only, money that was taken for something nobody has. A restricted Stripe key
+   must also be allowed to read customers, Checkout Sessions and disputes, and to write refunds and invoices.
 7. **Migrations** applied to the production database before the Worker deploy.
 8. **Support (Median) after every deploy**: `MEDIAN_KEY` (`median_key_…`) is a Worker secret and
    `MEDIAN_TOOLS_URL` a var. Right after the deploy run `MEDIAN_KEY=… bun run median:check`: it re-syncs Mallo's

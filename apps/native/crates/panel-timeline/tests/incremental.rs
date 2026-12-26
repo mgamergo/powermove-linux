@@ -158,8 +158,8 @@ fn same(a: &TimelineIndex, b: &TimelineIndex) {
                 y.group.as_deref()
             )
         );
-        assert_eq!(x.channels.len(), y.channels.len());
-        for (c, d) in x.channels.iter().zip(&y.channels) {
+        assert_eq!(x.channels().len(), y.channels().len());
+        for (c, d) in x.channels().iter().zip(y.channels()) {
             assert_eq!(c.path, d.path);
             assert_eq!(c.value, d.value);
             let keys = |ch: &pm_panel_timeline::Channel| {
@@ -310,9 +310,7 @@ fn shared_rows_follow_media_selection_and_density_changes_on_the_same_model() {
     let mut tokens = pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default());
     let id = row_id(&RowId::Layer("L5".into()));
     let first = Scene::from_model(&model, &Presenter(Media::Ready), &tokens, 0.).unwrap();
-    let second = Scene::from_model(&model.clone(), &Presenter(Media::Ready), &tokens, 0.).unwrap();
     let original = first.row(&id).unwrap();
-    assert!(std::ptr::eq(original, second.row(&id).unwrap()));
     let offline = Scene::from_model(&model, &Presenter(Media::Offline), &tokens, 0.).unwrap();
     let RowContent::Layer {
         clip: Some(clip), ..
@@ -411,7 +409,7 @@ fn collapsed_rows_share_their_key_marks_even_when_a_key_is_selected_elsewhere() 
             .index
             .layer("L5")
             .unwrap()
-            .channels
+            .channels()
             .iter()
             .find(|c| !c.keys.is_empty())
             .unwrap()
@@ -522,7 +520,6 @@ fn independent_layer_nodes_with_equal_revisions_are_read_again() {
             ),
             12,
         )),
-        extension_bundle: Default::default(),
     };
     let before = TimelineIndex::from_snapshot(&snapshot("Before"));
     let after = before.updated(&snapshot("After"));

@@ -8,14 +8,21 @@ import {
   breakable,
   durationLabel,
   entries,
+  foldedMessage,
   inline,
+  LATEST_STEPS,
+  latestWork,
   markdown,
+  messages,
   presentError,
+  replyText,
+  keptBefore,
   modelDisplayName,
   scriptFailure,
   slashCopy,
   workDuration,
   workSummary,
+  lookedAt,
   threadName,
   nestedThreads,
   threadPath,
@@ -109,7 +116,7 @@ test("consecutive calls share one group; prose and questions break it", () => {
     ["Ran", "ls"],
   ]);
 });
-test("a finished turn folds its work; the running turn stays open under its timer", () => {
+test("a turn's work has one row under its message, counting while it runs and folded when it ends", () => {
   const trace = { id: "t", durationMs: 150_000, steering: false };
   const rows = [
     step("history:u", { role: "user", text: "Go" }),
@@ -129,9 +136,42 @@ test("a finished turn folds its work; the running turn stays open under its time
   ]).snapshot;
   live.runId = "run";
   live.elapsedMs = 12_000;
-  expect(
-    entries(live).map((e) => (e.kind === "working" ? e.label : e.kind)),
-  ).toEqual(["message", "Working for 12s", "message"]);
+  const [said, work, ...rest] = entries(live);
+  expect([said!.kind, rest.length]).toEqual(["message", 0]);
+  if (work!.kind !== "work") throw new Error(work!.kind);
+  // The same row, so it stands where it is when the turn ends.
+  expect(work.key).toBe(done[1]!.key);
+  expect([work.label, work.items.length, !!work.live]).toEqual(["Working for 12s", 1, true]);
+});
+test("a running turn keeps its latest steps in view, and everything said to it since", () => {
+  const items = messages(withRows([
+    step("history:u", { role: "user", text: "Go" }),
+    ...Array.from({ length: 7 }, (_, i) =>
+      step(`live:c${i}`, { id: `c${i}`, kind: "tool", toolName: "read", label: `Read ${i}`, status: "done" })),
+  ]).snapshot).slice(1);
+  const shown = latestWork(items).flatMap((part) =>
+    part.kind === "row" && part.row.kind === "tools" ? part.row.details.filter((_, i) => !part.only || part.only.has(i)) : []);
+  expect(shown).toHaveLength(LATEST_STEPS);
+  expect(latestWork([])).toEqual([]);
+});
+test("Copy takes the reply's words, never its work, an error or what the person said", () => {
+  const trace = { id: "t", durationMs: 1_000, steering: false };
+  const list = entries(withRows([
+    step("history:u", { role: "user", text: "Go" }),
+    step("history:t/step-0:a", { id: "a", kind: "tool", toolName: "bash", label: "Run", status: "done" }, trace),
+    step("history:t/step-1:b", { id: "b", kind: "text", text: "Done." }, trace),
+  ]).snapshot);
+  expect(replyText(list)).toBe("Done.");
+  expect(replyText(list.slice(0, 2))).toBe("");
+});
+test("only a long message folds, to whole lines", () => {
+  expect(foldedMessage("Make it blue")).toBeNull();
+  expect(foldedMessage(Array.from({ length: 12 }, () => "line").join("\n"))).toBeNull();
+  const long = Array.from({ length: 30 }, (_, i) => `line ${i}`).join("\n");
+  expect(foldedMessage(long)!.split("\n")).toEqual(Array.from({ length: 8 }, (_, i) => `line ${i}`));
+  const paragraph = foldedMessage("word ".repeat(300))!;
+  expect(paragraph.length).toBeLessThanOrEqual(8 * 44);
+  expect(paragraph).toEndWith("word");
 });
 test("a steer stays in the same turn and reads Steering until the agent answers it", () => {
   const prompt = step("history:u", { role: "user", text: "Go" });
@@ -144,17 +184,19 @@ test("a steer stays in the same turn and reads Steering until the agent answers 
     return entries(snap);
   };
   const flags = (list: ReturnType<typeof entries>) =>
-    list.map((e) =>
-      e.kind === "message" ? (e.pending ? "pending" : "message") : e.kind,
+    list.flatMap((e) =>
+      e.kind === "work" && e.live
+        ? ["work", ...e.items.map((m) => (e.live!.unanswered.has(m.key) ? "pending" : "message"))]
+        : [e.kind],
     );
   // One steer: no second prompt, the timer keeps the run's own elapsed time.
   const one = run([prompt, steer("s1", "no, do it at 15:26")]);
-  expect(flags(one)).toEqual(["message", "working", "pending"]);
-  expect(one[1]!.kind === "working" && one[1]!.label).toBe("Working for 13s");
+  expect(flags(one)).toEqual(["message", "work", "pending"]);
+  expect(one[1]!.kind === "work" && one[1]!.label).toBe("Working for 13s");
   // Rapid double steer: both wait for the agent.
   expect(flags(run([prompt, steer("s1", "a"), steer("s2", "b")]))).toEqual([
     "message",
-    "working",
+    "work",
     "pending",
     "pending",
   ]);
@@ -167,7 +209,7 @@ test("a steer stays in the same turn and reads Steering until the agent answers 
         step("live:t", { id: "t", kind: "tool", status: "running" }),
       ]),
     ),
-  ).toEqual(["message", "working", "message", "message"]);
+  ).toEqual(["message", "work", "message", "message"]);
   // A finished run never shows it.
   const idle = withRows([prompt, steer("s1", "a")]).snapshot;
   expect(entries(idle).some((e) => e.kind === "message" && e.pending)).toBe(
@@ -233,6 +275,17 @@ test("Markdown tables keep headers, inline emphasis, escaped pipes and missing c
   expect(blocks[0].rows[0]?.[0]).toEqual([{ t: "Clip", b: true }]);
   expect(blocks[0].rows[0]?.[1]).toEqual([{ t: "a|b" }]);
   expect(markdown("not a table | text\nplain text")[0]?.kind).toBe("p");
+});
+test("times in a reply name a moment; frame shapes, clock times and links do not", () => {
+  const times = (text: string) => inline(text).filter((r) => r.at).map((r) => r.href);
+  expect(times("Cut 0:06–0:09, then 1:02:03.5 and `00:00:12:05`.")).toEqual([
+    "timeline:0:06", "timeline:0:09", "timeline:1:02:03.5", "timeline:00:00:12:05",
+  ]);
+  expect(times("Exported 9:16 and 16:10 at 3:20 pm, take 4:75, v1:20a")).toEqual([]);
+  expect(times("[the 0:12 mark](https://example.com/0:12) https://example.com/1:20")).toEqual([]);
+  expect(inline("**at 0:12**").map((r) => [r.t, !!r.b, !!r.at])).toEqual([
+    ["at ", true, false], ["0:12", true, true],
+  ]);
 });
 test("adjacent Markdown links retain distinct destinations", () => {
   expect(
@@ -376,7 +429,172 @@ test("model ids read as names, never with a pm/ or provider prefix", () => {
   const error = presentError("model pm/anthropic/claude-opus-5-5 is not available on your plan");
   expect(error.message.includes("pm/")).toBe(false);
 });
-test("a stopped turn folds whole behind “Stopped after”", () => {
+test("a turn shows one reply: its last message; one a repair replaced folds into the work (PMV-3)", () => {
+  const trace = { id: "t", durationMs: 64_000, steering: false };
+  const rows = [
+    step("history:u", { role: "user", text: "Trim the tail" }),
+    step("history:t/step-0:a", { id: "a", kind: "tool", toolName: "run_script", label: "Run script", status: "done" }, trace),
+    step("history:t/step-1:b", { id: "b", kind: "text", text: "**Total runtime is now 25.8 seconds.** Verified the cut." }, trace),
+    step("history:t/step-2:c", { id: "c", kind: "text", text: "**New runtime: 23.67 seconds.**\n\nTrimmed 2.13 seconds." }, trace),
+  ];
+  const list = entries(withRows(rows).snapshot);
+  expect(list.map((e) => e.kind)).toEqual(["message", "work", "message"]);
+  const work = list[1]!;
+  if (work.kind !== "work") throw new Error("work");
+  expect(work.items.flatMap((m) => m.steps.map((s) => s.value.text ?? s.value.label))).toEqual([
+    "Run script",
+    "**Total runtime is now 25.8 seconds.** Verified the cut.",
+  ]);
+  const reply = list[2]!;
+  if (reply.kind !== "message") throw new Error("reply");
+  expect(reply.message.steps.map((s) => s.value.text)).toEqual([
+    "**New runtime: 23.67 seconds.**\n\nTrimmed 2.13 seconds.",
+  ]);
+});
+test("the answer a run settled on is its reply; a status after it, or a note before an answer of its own, is work", () => {
+  const trace = { id: "t", durationMs: 9_000, steering: false };
+  const prompt = step("history:u", { role: "user", text: "Title the cut" });
+  const script = step("history:t/step-0:a", { id: "a", kind: "tool", toolName: "run_script", label: "Run script", status: "done" }, trace);
+  const said = (list: ReturnType<typeof entries>) =>
+    list.map((e) =>
+      e.kind === "work"
+        ? e.items.flatMap((m) => m.steps.map((s) => s.value.text ?? s.value.label))
+        : e.kind === "message"
+          ? e.message.steps.length
+            ? e.message.steps.map((s) => s.value.text)
+            : e.message.value.text
+          : e.kind,
+    );
+  const settled = [
+    prompt,
+    script,
+    step("history:t/step-1:b", { id: "b", kind: "text", text: "Titled it “Harbour”.", reply: true }, trace),
+    step("history:t/step-2:c", { id: "c", kind: "text", text: "Still checking the render." }, trace),
+  ];
+  expect(said(entries(withRows(settled).snapshot))).toEqual([
+    "Title the cut",
+    ["Run script", "Still checking the render."],
+    ["Titled it “Harbour”."],
+  ]);
+  const answered = [
+    prompt,
+    script,
+    step("history:t/step-1:b", { id: "b", kind: "text", text: "Checking the cut." }, trace),
+    step("history:r", { role: "assistant", text: "Titled it “Harbour”." }),
+  ];
+  expect(said(entries(withRows(answered).snapshot))).toEqual([
+    "Title the cut",
+    ["Run script", "Checking the cut."],
+    "Titled it “Harbour”.",
+  ]);
+  const failed = [...answered.slice(0, 3), step("history:r", { role: "assistant", text: "Rate limited.", error: true })];
+  expect(said(entries(withRows(failed).snapshot))).toEqual([
+    "Title the cut",
+    ["Run script"],
+    ["Checking the cut."],
+    "Rate limited.",
+  ]);
+  // An answer streamed in two messages is the reply in both.
+  const split = [
+    prompt,
+    script,
+    step("history:t/step-1:b", { id: "b", kind: "text", text: "Titled it “Harbour”.", reply: true }, trace),
+    step("history:t/step-2:c", { id: "c", kind: "text", text: "The render is next.", reply: true }, trace),
+    step("history:t/step-3:d", { id: "d", kind: "text", text: "Still checking the render." }, trace),
+  ];
+  expect(said(entries(withRows(split).snapshot))).toEqual([
+    "Title the cut",
+    ["Run script", "Still checking the render."],
+    ["Titled it “Harbour”.", "The render is next."],
+  ]);
+});
+test("a read-only watch turn with a types lookup never says it edited (PMV-7's Astra turn)", () => {
+  const trace = { id: "t", durationMs: 60_000, steering: false };
+  const run = (id: string, effects: Record<string, unknown>) =>
+    step(`history:t/step-${id}:${id}`, {
+      id,
+      kind: "tool",
+      toolName: "run_script",
+      label: "Run script",
+      status: "done",
+      output: "{\"declarations\":\"Powermove `pm` API (strict TypeScript; err",
+      effects,
+    }, trace);
+  const lookup = { ok: true, changed: false, memory: [], trace: [], count: 0, lookup: true };
+  const watch = { ok: true, changed: false, memory: [], count: 2, trace: [
+    { op: "get_timeline", tool: "get_timeline", label: "Read timeline", ok: true },
+    { op: "script.watch", tool: "script.watch", label: "Watch the composition", ok: true },
+  ] };
+  const rows = [
+    step("history:u", { role: "user", text: "Watch and listen to the cut. Don't change anything yet." }),
+    run("a", lookup),
+    run("b", watch),
+    step("history:t/step-c:c", { id: "c", kind: "text", text: "Nothing was changed." }, trace),
+  ];
+  const list = entries(withRows(rows).snapshot);
+  expect(list[1]!.summary).not.toMatch(/edited/i);
+  expect(workSummary(rows.map((r) => r.value as Record<string, never>))).not.toMatch(/edited/i);
+  const group = activity(rows.slice(1, 3))[0]!;
+  if (group.kind !== "tools") throw new Error("tools");
+  expect(JSON.stringify(group)).not.toContain("Edited the composition");
+  expect(JSON.stringify(group)).toContain("Read the pm API");
+});
+test("a script whose output was cut reads as what it did: a watch, its steps, its failure", () => {
+  // A watch returns frames and sound, so its output is always cut (PMV-7).
+  const cut = `{"ok":true,"value":{"frames":"${"x".repeat(580)}…`;
+  const watch = "Watched IMG_6475.MOV 0:00–0:10 · 31 frames · with sound";
+  const run = (effects: Record<string, unknown>, status = "done") =>
+    step("s", { kind: "tool", toolName: "mcp__powermove__run_script", label: "Run script", detail: "const w = await pm.watch({ clip });", output: cut, status, effects });
+  const watched = activity([
+    run({
+      ok: true,
+      changed: false,
+      memory: [],
+      count: 30,
+      trace: [
+        { label: watch, op: "script.watch", tool: "script.watch", durationMs: 7200, ok: true },
+        { label: "Read timeline", op: "get_timeline", ok: true },
+      ],
+    }),
+  ])[0]!;
+  if (watched.kind !== "tools") throw new Error("tools");
+  expect(watched.summary).toBe("Watched footage");
+  expect(watched.details[0]).toMatchObject({ verb: watch, target: "30 calls" });
+  expect(watched.details[0]!.trace).toEqual({
+    changed: false,
+    undo: "",
+    count: 30,
+    steps: [
+      { label: watch, op: "script.watch", durationMs: 7200, ok: true },
+      { label: "Read timeline", op: "get_timeline", ok: true },
+    ],
+  });
+  // A failed one reads as its error and the call that failed.
+  const failed = activity([
+    run(
+      {
+        ok: false,
+        changed: false,
+        memory: [],
+        count: 2,
+        error: 'Line 2: Error: No layer "l9" in this composition.',
+        failedCall: { label: "Watch l9", op: "script.watch", argsShape: { clip: "l9" }, error: 'No layer "l9" in this composition.' },
+        trace: [{ label: watch, op: "script.watch", ok: true }, { label: "Watch l9", op: "script.watch", ok: false }],
+      },
+      "error",
+    ),
+  ])[0]!;
+  if (failed.kind !== "tools") throw new Error("tools");
+  expect(failed.details[0]!.failure).toEqual({
+    error: 'No layer "l9" in this composition.',
+    line: "Line 2",
+    call: "Watch l9",
+    op: "script.watch",
+    args: '{"clip":"l9"}',
+    calls: 2,
+  });
+});
+test("a stopped turn folds whole behind “You stopped after”", () => {
   const trace = { id: "t", durationMs: 8_000, steering: false, stopped: true };
   const rows = [
     step("history:u", { role: "user", text: "Go" }),
@@ -386,13 +604,13 @@ test("a stopped turn folds whole behind “Stopped after”", () => {
   expect(list.map((e) => e.kind)).toEqual(["message", "work"]);
   const work = list[1]!;
   if (work.kind !== "work") throw new Error("work");
-  expect(work.label).toBe("Stopped after 8s");
+  expect(work.label).toBe("You stopped after 8s");
   expect(work.summary).toBe("Ran 1 command");
   // An error after it (a later send that failed) doesn't unsay the stop.
   const after = entries(
     withRows([...rows, step("history:e", { role: "assistant", error: true, text: "Overloaded" })]).snapshot,
   );
-  expect(after.find((e) => e.kind === "work")).toMatchObject({ label: "Stopped after 8s" });
+  expect(after.find((e) => e.kind === "work")).toMatchObject({ label: "You stopped after 8s", stopped: true });
 });
 test("folded, a turn keeps the person's steers in view, in order", () => {
   const trace = (id: string) => ({ id, durationMs: 9_000, steering: id !== "t3" });
@@ -547,7 +765,7 @@ test("recovered tool retries stay out of failure counts and run_script hides raw
   expect(group.details[1]!.target).toBe("");
   expect(group.details[1]!.call).toBe("");
   expect(group.details[2]!.verb).toBe("Raise captions");
-  expect(group.details[2]!.target).toBe("2 steps");
+  expect(group.details[2]!.target).toBe("2 calls");
   expect(group.details[2]!.trace).toEqual({
     changed: true,
     undo: "Raise captions",
@@ -692,4 +910,87 @@ describe("markdown images", () => {
       },
     ]);
   });
+});
+test("a script still running reads as what it does: a watch watches (PMV-7 Astra)", () => {
+  const running = (scriptIntent?: string) =>
+    activity([step("s", { kind: "tool", toolName: "mcp__powermove__run_script", label: "Run script", status: "running", ...(scriptIntent ? { scriptIntent } : {}) })])[0]!;
+  const watching = running("watch");
+  if (watching.kind !== "tools") throw new Error("tools");
+  expect(watching.title).toBe("Watching footage");
+  expect(watching.details[0]!.verb).toBe("Watching footage");
+  const editing = running();
+  if (editing.kind !== "tools") throw new Error("tools");
+  // A script with no label and nothing to read says only that it works.
+  expect(editing.title).toBe("Working in the project");
+  const labelled = activity([step("s", { kind: "tool", toolName: "run_script", label: "Run script", detail: "Duck the guitar bed", status: "running" })])[0]!;
+  if (labelled.kind !== "tools") throw new Error("tools");
+  expect(labelled.title).toBe("Duck the guitar bed");
+});
+test("a script that changed nothing never reads as an edit, done or failed (PMV-11)", () => {
+  const looked = activity([step("s", { kind: "tool", toolName: "run_script", label: "Run script", status: "done", effects: { ok: true, changed: false, trace: [] } })])[0]!;
+  if (looked.kind !== "tools") throw new Error("tools");
+  expect(looked.details[0]!.verb).toBe("Inspected the project");
+  const failed = { kind: "tool", toolName: "run_script", label: "Run script", status: "error", output: FAILED_SCRIPT };
+  const row = activity([step("f", failed)])[0]!;
+  if (row.kind !== "tools") throw new Error("tools");
+  expect(row.details[0]!.verb).toBe("Couldn’t sample source frames");
+  expect(row.summary).toBe("Changed nothing");
+  expect(workSummary([failed])).toBe("Changed nothing · 1 didn’t finish");
+  expect(workSummary([{ kind: "tool", toolName: "apply_commands", status: "done", output: JSON.stringify({ changedLayerIds: ["a"] }) }, failed])).toBe("Edited 1 layer · 1 didn’t finish");
+});
+test("a list marker still waiting for its words is never an empty item (PMV-11)", () => {
+  expect(markdown("1. **Trim** it\n2. ").map((b) => b.kind)).toEqual(["li"]);
+  expect(markdown("Here:\n\n- one\n-").map((b) => b.kind)).toEqual(["p", "li"]);
+  expect(markdown("1. one\n2. two").length).toBe(2);
+});
+test("an error names who failed, and what the turn left in the project (PMV-11)", () => {
+  expect(presentError("stream disconnected before completion", "ChatGPT").title).toBe("ChatGPT stopped responding");
+  expect(presentError("stream disconnected before completion").title).toBe("Connection interrupted");
+  const tool = (id: string, detail: string, changed: boolean) => ({
+    id, commandId: id, chosen: {}, open: false,
+    value: { kind: "tool", toolName: "run_script", label: "Run script", detail, status: "done", effects: { ok: true, changed, trace: [] } },
+  }) as Row;
+  const rows: Row[] = [
+    { id: "u0", commandId: "", chosen: {}, open: false, value: { role: "user", text: "Earlier" } },
+    tool("old", "Graded the intro", true),
+    { id: "u1", commandId: "", chosen: {}, open: false, value: { role: "user", text: "Tighten it" } },
+    tool("a", "Read the timeline", false),
+    tool("b", "Trimmed the second attempt", true),
+    { id: "err", commandId: "", chosen: {}, open: false, value: { role: "assistant", error: true, text: "x" } },
+  ];
+  expect(keptBefore(rows, "err")).toEqual({ edits: 1, steps: 2, label: "Trimmed the second attempt" });
+  expect(keptBefore(rows.slice(0, 4).concat(rows.slice(5)), "err")).toEqual({ edits: 0, steps: 1, label: "" });
+  // The receipt says the edit in its own words.
+  expect(workSummary(rows.slice(3, 5).map((r) => r.value))).toBe("Read the timeline · trimmed the second attempt");
+});
+test("a fold of read-only scripts says what they looked at, in their own words (PMV-11)", () => {
+  const look = (detail: string) => ({ kind: "tool", toolName: "run_script", label: "Run script", detail, status: "done", effects: { ok: true, changed: false, trace: [] } });
+  const clips = [1, 2, 3, 4].map((n) => look(`Check clip ${n} of 12`));
+  expect(workSummary(clips)).toBe("Checked clips 1–4 of 12");
+  expect(workSummary([look("Check clip 5 of 12"), look("Check clip 8 of 12")])).toBe("Checked clips 5, 8 of 12");
+  expect(lookedAt(["Sample frame 3", "Sample frame 4"])).toBe("Sampled frames 3–4");
+  expect(lookedAt(["Clip 1 of 3", "Clip 2 of 3"])).toBe("Clips 1–2 of 3");
+  expect(workSummary([look("Read the timeline"), look("Find the handoff")])).toBe("Read the timeline · found the handoff");
+  expect(workSummary([look("Read the timeline"), look("Find the handoff"), look("Measure the music")])).toBe("Read the timeline and 2 more");
+  // An unlabelled look still says it inspected the project.
+  expect(workSummary([look("")])).toBe("Inspected the project");
+  // Done is done: one look, or a mixed few, read in the past as well.
+  expect(lookedAt(["Check clip 1 of 12", "Check clip 1 of 12"])).toBe("Checked clip 1 of 12");
+  expect(workSummary([look("Check clip 3 of 12")])).toBe("Checked clip 3 of 12");
+  expect(lookedAt(["Check clip 1 of 12", "Measure the music", "Sample frame 4"])).toBe("Checked clip 1 of 12 and 2 more");
+});
+test("a provider under high demand reads as busy, by name (PMV-11)", () => {
+  const p = presentError("We’re currently experiencing high demand, which may cause temporary errors. (request id req_7f3a91)", "ChatGPT");
+  expect(p.title).toBe("ChatGPT is busy right now");
+});
+
+test("a turn's edits, counted or named, are not said again as editing the composition", () => {
+  const edit = (id: string, detail: string) =>
+    ({ id, kind: "tool", toolName: "run_script", label: "Run script", detail, status: "done", output: "{}",
+      effects: { ok: true, changed: true, trace: [], count: 1 } }) as Record<string, never>;
+  const plain = { id: "c", kind: "tool", toolName: "apply_commands", label: "Apply commands", status: "done", output: "{}" } as Record<string, never>;
+  expect(workSummary([edit("a", "Added the warm wash"), edit("b", "Added the end card"), plain])).toBe("Made 2 edits");
+  const script = { ...edit("s", ""), id: "s" } as Record<string, never>;
+  expect(workSummary([edit("a", "Added the warm wash"), edit("b", "Added the end card"), script])).toBe("Made 2 edits");
+  expect(workSummary([plain])).toBe("Edited the composition");
 });

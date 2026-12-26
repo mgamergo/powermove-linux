@@ -4,6 +4,14 @@
 
 The agent lives in the agent panel (View › Agent). You describe what you want, and it works in your project: it can edit layers, keyframes and effects, add an effect, or build a new panel or extension. Its edits go through the same undo history as yours, so ⌘Z takes them back. Undo Extension Change rolls back an extension edit in one step.
 
+## How do I edit one part of an agent’s design?
+
+By default, agents create an **Agent Group** for each new timeline element, even when it has just one layer. You can ask for ungrouped layers instead. When you ask for a revision, the agent reuses the existing group. A product demo might have separate groups for the cursor, the notification and the background. When several elements play as one sequence, such as typing a word, selecting it and sending a prompt, the agent nests their groups in one Agent Group for that sequence. Each starts as one timeline row. Select it to edit the properties the agent exposed under **Group Controls** in the Inspector. Expand the row to see those controls above the original layers. Press **U** to reveal the controls without opening the child layers. Press **P** to see the group’s own position.
+
+To make your own, select related layers, right-click and choose **Create Agent Group**. For an existing group, choose **Convert to Agent Group**. Right-click a supported property in a child’s Inspector and choose **Add to Agent Group Controls**. To remove it, right-click the exposed control and choose **Remove from Agent Group Controls**. Its value and animation stay on the original layer.
+
+Drag the group to move everything together. To change the pace, right-click it and choose **Stretch Agent Group**. For example, 150% turns a four-second animation into six seconds. This scales child offsets, key times and caption cues, and adjusts constant-speed media to keep the same source interval. Clips with animated speed or time remapping need separate timing edits.
+
 ## Which agents can I use?
 
 The agent panel has three choices:
@@ -23,6 +31,15 @@ Aero is Powermove's built-in agent. It runs on Powermove's own AI service (Power
 Aero lets you pick a model and an effort level. The model picker lists the models Powermove offers, from OpenAI and Anthropic. Bigger models and higher effort use more credits.
 
 Note: the plan is called Aerolite, and the agent is called Aero. There is no separate "Aero" plan for sale.
+
+## Can the agent listen to audio and watch clips?
+
+Yes. Every agent watches footage: it sees frames of the span in order, each with its time. To have it hear the sound itself, choose **GPT-6.3 Astra**, in Codex or in Aero. Other models get what was said and where speech, music and silence fall instead, and say so. Attach a recording or name an imported clip, then ask something like “Find the first drum hit after the speaker stops and check whether the picture cuts on it.”
+
+- **Codex and Claude Code** watch your edit as it plays, a clip where it sits, an imported file or an attached recording, up to 48 frames and two minutes of sound a watch. With GPT-6.3 Astra in Codex, they hear the finished mix too.
+- **Aero with GPT-6.3 Astra** reads source clips and attached recordings with OpenAI’s native video reader. It picks the time range, frame rate, crop and resolution, up to 16 frames and 30 seconds of sound per read. To check your edit as it plays it watches the timeline, which in Aero gives it frames and what was said, not the mix.
+
+A brief visual event can fall between frames, so ask for a closer look around a specific time when precision matters.
 
 ## How do I connect Claude Code or Codex?
 

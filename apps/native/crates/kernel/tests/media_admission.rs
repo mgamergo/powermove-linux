@@ -460,42 +460,146 @@ fn ordinary_save_during_retention_does_not_stale_identical_bytes_and_legacy_undo
 }
 
 #[test]
-fn cache_copies_are_exclusive_bounded_and_check_every_supplied_digest() {
-    use sha2::{Digest, Sha256};
-    use std::fs;
+fn replacing_embedded_media_keeps_undo_when_the_project_path_was_replaced() {
+    let mut f = Fixture::new();
+    let path = f.dir.path("working.pmv");
+    common::save_as(f.kernel.project_mut("P").unwrap().store_mut(), &path).unwrap();
+    let other = f.dir.path("incoming.pmv");
+    std::fs::write(&other, b"another writer").unwrap();
+    std::fs::rename(other, &path).unwrap();
 
-    let dir = TempDir::new("cache-copy");
-    let source = dir.path("source");
-    let dest = dir.path("copy");
-    for size in [0, 7, (1 << 20) + 3] {
-        let bytes = vec![42u8; size];
-        fs::write(&source, &bytes).unwrap();
-        let file = |sha256| MediaSource::File {
-            path: source.clone(),
-            length: size as u64,
-            sha256,
+    let original = f.original(b"new original");
+    let mut request = f.request(original);
+    request.caller = Caller::realm(7, 1, pm_kernel::Origin::Mcp);
+    let ack = f.kernel.handle("P", request).unwrap().reply.unwrap();
+    assert!(
+        matches!(ack.reply, Reply::Applied { changed: true, .. }),
+        "{ack:?}"
+    );
+    assert_eq!(f.bytes(), b"new original");
+    let store = f.kernel.project_mut("P").unwrap().store_mut();
+    assert!(matches!(
+        common::run_save(store, pm_kernel::SaveTarget::InPlace, Default::default()),
+        Err(pm_kernel::ProjectIoError::ChangedOnDisk)
+    ));
+    assert!(store.is_dirty());
+    f.call(HistoryCall::Undo);
+    assert_eq!(f.bytes(), b"old original");
+    f.call(HistoryCall::Redo);
+    assert_eq!(f.bytes(), b"new original");
+    assert_eq!(common::read(&path), b"another writer");
+}
+
+#[test]
+fn repeated_saves_rebind_retained_versions_to_the_latest_embedded_ranges() {
+    let mut f = Fixture::new();
+    f.replace(b"new original");
+    let store = f.kernel.project_mut("P").unwrap().store_mut();
+    common::save_as(store, &f.dir.path("first.pmv")).unwrap();
+    let second = f.dir.path("second.pmv");
+    common::save_as(store, &second).unwrap();
+    store.set_workspace(Some(parse(r#"{"layout":"new"}"#).unwrap()));
+    common::save(store, pm_kernel::SaveTarget::InPlace, Default::default()).unwrap();
+    for entry in store.media().iter() {
+        let MediaSource::Embedded { file, .. } = &entry.source else {
+            panic!()
         };
-        let entry = |source| MediaEntry {
-            id: "a".into(),
-            media_type: "audio/wav".into(),
-            revision: "1".into(),
-            source,
-        };
-        for input in [
-            MediaSource::Memory(Arc::from(bytes.as_slice())),
-            file(None),
-            file(Some(format!("{:x}", Sha256::digest(&bytes)))),
-        ] {
-            let item = entry(input);
-            item.copy_to(&dest).unwrap();
-            assert!(item.copy_to(&dest).is_err());
-            assert_eq!(fs::read(&dest).unwrap(), bytes);
-            fs::remove_file(&dest).unwrap();
-        }
-        assert!(entry(file(Some("0".repeat(64)))).copy_to(&dest).is_err());
-        assert!(!dest.exists());
-        fs::write(&source, b"changed length").unwrap();
-        assert!(entry(file(None)).copy_to(&dest).is_err());
-        assert!(!dest.exists());
+        assert_eq!(file.path, second, "{}", entry.id.to_string_lossy());
+        assert_eq!(Some(file), store.file().version.as_ref());
     }
+    f.call(HistoryCall::Undo);
+    assert_eq!(f.bytes(), b"old original");
+    f.call(HistoryCall::Redo);
+    assert_eq!(f.bytes(), b"new original");
+}
+
+#[test]
+fn save_as_recovers_relocated_archived_ranges_without_adopting_the_external_document() {
+    let mut f = Fixture::new();
+    f.replace(b"new original");
+    let path = f.dir.path("working.pmv");
+    let store = f.kernel.project_mut("P").unwrap().store_mut();
+    common::save_as(store, &path).unwrap();
+    let mut other = common::open_store(&path);
+    other.set_workspace(Some(
+        parse(r#"{"outside":"different document length"}"#).unwrap(),
+    ));
+    other.media_mut().insert(MediaEntry {
+        id: "extra".into(),
+        media_type: "application/octet-stream".into(),
+        revision: "another".into(),
+        source: MediaSource::Memory(Arc::from(b"external".as_slice())),
+    });
+    let rewritten = f.dir.path("rewritten.pmv");
+    common::save_as(&mut other, &rewritten).unwrap();
+    let archived_offset = |path: &std::path::Path| {
+        let file = std::fs::File::open(path).unwrap();
+        let container = pm_model::container::read_container(&file, Default::default()).unwrap();
+        container
+            .archived_media
+            .iter()
+            .find(|entry| entry.id.to_string_lossy().starts_with("retained-original"))
+            .unwrap()
+            .offset
+    };
+    assert_ne!(archived_offset(&path), archived_offset(&rewritten));
+    let external = common::read(&rewritten);
+    std::fs::write(&path, &external).unwrap();
+    assert!(matches!(
+        common::run_save(store, pm_kernel::SaveTarget::InPlace, Default::default()),
+        Err(pm_kernel::ProjectIoError::ChangedOnDisk)
+    ));
+    let copy = f.dir.path("copy.pmv");
+    common::save_as(store, &copy).unwrap();
+    let mut reopened = common::open_store(&copy);
+    assert!(reopened.media().get("extra").is_none());
+    reopened.undo().unwrap();
+    let old = f.dir.path("undo");
+    reopened
+        .media()
+        .get("asset")
+        .unwrap()
+        .copy_to(&old)
+        .unwrap();
+    assert_eq!(common::read(&old), b"old original");
+    assert_eq!(common::read(&path), external);
+}
+
+#[test]
+fn a_truncated_project_can_still_relink_an_original_verified_in_the_archive() {
+    let mut f = Fixture::new();
+    f.replace(b"imported");
+    let path = f.dir.path("working.pmv");
+    common::save_as(f.kernel.project_mut("P").unwrap().store_mut(), &path).unwrap();
+    std::fs::write(&path, b"truncated").unwrap();
+    let ack = f.replace(b"another original");
+    assert!(
+        matches!(ack.reply, Reply::Applied { changed: true, .. }),
+        "{ack:?}"
+    );
+    assert_eq!(f.bytes(), b"another original");
+    f.call(HistoryCall::Undo);
+    assert_eq!(f.bytes(), b"imported");
+    assert_eq!(common::read(&path), b"truncated");
+}
+
+#[test]
+fn an_index_claiming_the_same_original_cannot_certify_changed_bytes() {
+    let mut f = Fixture::new();
+    let path = f.dir.path("working.pmv");
+    let store = f.kernel.project_mut("P").unwrap().store_mut();
+    common::save_as(store, &path).unwrap();
+    let entry = store.media().get("asset").unwrap();
+    let MediaSource::Embedded { offset, .. } = &entry.source else {
+        panic!()
+    };
+    let mut corrupt = common::read(&path);
+    corrupt[*offset as usize] ^= 1;
+    std::fs::write(&path, &corrupt).unwrap();
+    assert!(f.archive.retain_entry(entry).is_err());
+    let copy = f.dir.path("copy.pmv");
+    assert!(common::save_as(store, &copy).is_err());
+    assert!(!copy.exists());
+    assert_eq!(common::read(&path), corrupt);
+    assert_eq!(store.history().len(), 0);
 }

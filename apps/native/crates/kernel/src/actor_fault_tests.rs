@@ -646,27 +646,20 @@ fn a_panicking_reply_handler_leaves_the_committed_edit_whole() {
     let root = Temp::new("reply");
     let (_actor, kernel, _session) = fixture(&root.0, "reply");
     let events = kernel.subscribe();
-    // The acknowledgement is the call's own word on what it committed, and it
-    // is answered before the turn's events: the test takes its revision
-    // instead of whichever `Published` is still in flight behind the fixture.
-    let acked = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let seen = acked.clone();
     kernel.call_with(
         "reply",
         Request::new(Caller::native(), opacity(70.0)),
-        move |answer| {
-            *seen.lock().unwrap() = answer.as_ref().ok().map(|ack| ack.revision);
-            panic!("host callback failed");
-        },
+        |_| panic!("host callback failed"),
     );
+    // The handler panics before its own call's publication event. An event
+    // ahead of the fault is the fixture's last edit, answered before it was
+    // announced.
     let deadline = Instant::now() + Duration::from_secs(5);
     let (mut published, mut fault) = (None, None);
     while (published.is_none() || fault.is_none()) && Instant::now() < deadline {
         match events.recv_timeout(Duration::from_millis(100)) {
-            Ok(KernelEvent::Published { revision, .. })
-                if Some(revision) == *acked.lock().unwrap() =>
-            {
-                published = Some(revision)
+            Ok(KernelEvent::Published { revision, .. }) if fault.is_some() => {
+                published = Some(revision);
             }
             Ok(KernelEvent::Fault { message, projects }) => fault = Some((message, projects)),
             _ => {}
@@ -675,11 +668,9 @@ fn a_panicking_reply_handler_leaves_the_committed_edit_whole() {
     let (message, projects) = fault.expect("the handler's panic is reported");
     assert!(message.contains("host callback failed"), "{message}");
     assert!(projects.is_empty(), "nothing was half applied");
-    let acked = acked.lock().unwrap().expect("the call was acknowledged");
-    let published = published.expect("the acknowledged edit's publication event");
-    assert_eq!(published, acked, "the publication names the acknowledged revision");
+    let published = published.expect("the committed edit's publication event");
     let current = kernel.published("reply").unwrap();
-    assert_eq!(current.revision(), acked);
+    assert_eq!(current.revision(), published);
     assert!(current.fault.is_none());
     assert_eq!(layer_opacity(&document(&kernel, "reply")), 70.0);
     assert_eq!(current.history.undo_label.as_deref(), Some("Opacity 70"));

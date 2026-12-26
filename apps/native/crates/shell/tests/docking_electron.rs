@@ -39,13 +39,7 @@ fn a_body_docks_above_in_its_top_30_below_in_its_bottom_30_and_tabs_between() {
             .target
     };
     assert_eq!(at(0.25), DropTarget::Split { dock: d, group: gi });
-    assert_eq!(
-        at(0.75),
-        DropTarget::Split {
-            dock: d,
-            group: gi + 1
-        }
-    );
+    assert_eq!(at(0.75), DropTarget::Split { dock: d, group: gi + 1 });
     assert_eq!(
         at(0.5),
         DropTarget::Tab {
@@ -63,36 +57,29 @@ fn no_side_by_side_column_from_a_panel_edge() {
     for id in ["viewer", "inspector", "timeline"] {
         let (.., r) = placed(&l, &g, id);
         for x in [r.x + r.w * 0.05, r.x + r.w * 0.95] {
-            let p = l
-                .drop_target(&g, BOUNDS, x, body_at(r, &t, 0.5), &t)
-                .unwrap();
-            assert!(
-                !matches!(p.target, DropTarget::Beside { .. }),
-                "{id}: {:?}",
-                p.target
-            );
+            for f in [0.1, 0.5, 0.9] {
+                let p = l.drop_target(&g, BOUNDS, x, body_at(r, &t, f), &t);
+                assert!(
+                    !p.is_some_and(|p| matches!(p.target, DropTarget::Beside { .. })),
+                    "{id}: {p:?}"
+                );
+            }
         }
     }
 }
 
 #[test]
-fn the_viewer_splits_at_its_middle() {
+fn the_viewer_splits_at_its_edges_and_not_in_its_middle() {
     let (l, t) = (Layout::preset("design"), tokens());
     let g = l.geometry(BOUNDS, &t);
     let (d, gi, r) = placed(&l, &g, "viewer");
     let at = |f: f32| {
-        l.drop_target(&g, BOUNDS, r.x + r.w / 2., body_at(r, &t, f), &t)
-            .unwrap()
-            .target
+        l.drop_target(&g, BOUNDS, r.x + r.w / 2., body_at(r, &t, f), &t).map(|p| p.target)
     };
-    assert_eq!(at(0.45), DropTarget::Split { dock: d, group: gi });
-    assert_eq!(
-        at(0.55),
-        DropTarget::Split {
-            dock: d,
-            group: gi + 1
-        }
-    );
+    assert_eq!(at(0.25), Some(DropTarget::Split { dock: d, group: gi }));
+    assert_eq!(at(0.45), None);
+    assert_eq!(at(0.55), None);
+    assert_eq!(at(0.75), Some(DropTarget::Split { dock: d, group: gi + 1 }));
 }
 
 #[test]
@@ -104,8 +91,7 @@ fn a_header_tab_lands_before_the_tab_whose_middle_is_right_of_the_pointer() {
     assert_eq!(n, 2, "Project and Effect Controls share the left stack");
     // Tabs of different widths, as drawn.
     let x0 = r.x;
-    g.tabs
-        .insert((d, gi), vec![(0, x0, x0 + 60.), (1, x0 + 62., x0 + 150.)]);
+    g.tabs.insert((d, gi), vec![(0, x0, x0 + 60.), (1, x0 + 62., x0 + 150.)]);
     let y = r.y + t.metrics.header / 2.;
     let index = |x: f32| match l.drop_target(&g, BOUNDS, x, y, &t).unwrap().target {
         DropTarget::Tab { index, .. } => index,
@@ -125,18 +111,13 @@ fn edge_strips_only_where_a_dock_is_missing_and_no_top_band() {
     // A left dock stands: just outside it, the panel goes into it.
     let p = l.drop_target(&g, BOUNDS, BOUNDS.x - 10., mid, &t).unwrap();
     let left = l.docks.iter().position(|d| d.id == "left").unwrap();
-    assert!(
-        matches!(p.target, DropTarget::Split { dock, .. } if dock == left),
-        "{p:?}"
-    );
+    assert!(matches!(p.target, DropTarget::Split { dock, .. } if dock == left), "{p:?}");
     // Without a left dock the strip makes one.
     let mut bare = l.clone();
     bare.close_panel("assets").unwrap();
     bare.close_panel("layer-effects").unwrap();
     let g2 = bare.geometry(BOUNDS, &t);
-    let p = bare
-        .drop_target(&g2, BOUNDS, BOUNDS.x - 10., mid, &t)
-        .unwrap();
+    let p = bare.drop_target(&g2, BOUNDS, BOUNDS.x - 10., mid, &t).unwrap();
     assert_eq!(p.target, DropTarget::Edge(Edge::Left));
     // Never a top band from the pointer (the menu still offers one).
     let (.., viewer) = placed(&l, &g, "viewer");
@@ -148,10 +129,7 @@ fn edge_strips_only_where_a_dock_is_missing_and_no_top_band() {
         );
     }
     // Far outside every dock: no drop zone.
-    assert!(
-        l.drop_target(&g, BOUNDS, BOUNDS.x - 200., mid, &t)
-            .is_none()
-    );
+    assert!(l.drop_target(&g, BOUNDS, BOUNDS.x - 200., mid, &t).is_none());
 }
 
 #[test]
@@ -170,14 +148,7 @@ fn a_drop_on_itself_is_already_here_and_off_every_zone_is_nowhere() {
     );
     // A real move previews where it lands and names what it lands by.
     let (.., v) = placed(&l, &g, "viewer");
-    match l.drop_outcome(
-        &g,
-        BOUNDS,
-        (v.x + v.w / 2., body_at(v, &t, 0.9)),
-        &t,
-        "inspector",
-        false,
-    ) {
+    match l.drop_outcome(&g, BOUNDS, (v.x + v.w / 2., body_at(v, &t, 0.9)), &t, "inspector", false) {
         DropOutcome::Drop(p) => assert!(matches!(p.near, Near::Below(..)), "{p:?}"),
         other => panic!("{other:?}"),
     }
@@ -206,7 +177,7 @@ fn a_header_double_click_folds_a_panel_to_its_header_and_it_is_remembered() {
         .find(|d| d.group.is_some() && l.docks[d.dock].id == "right")
         .unwrap()
         .clone();
-    assert!(l.expand_beside(&divider));
+    assert!(l.expand_beside(&divider, divider.group.map(|i| i + 1)));
     assert!(!l.docks[divider.dock].groups.iter().any(|g| g.collapsed));
 }
 
@@ -245,32 +216,18 @@ fn a_floating_panel_docks_only_at_side_column_edges_and_seams() {
     let (l, t) = (Layout::preset("design"), tokens());
     let g = l.geometry(BOUNDS, &t);
     let (.., viewer) = placed(&l, &g, "viewer");
-    assert!(
-        l.floating_drop_target(
-            &g,
-            BOUNDS,
-            viewer.x + viewer.w / 2.,
-            viewer.y + viewer.h / 2.,
-            &t
-        )
-        .is_none()
-    );
+    assert!(l
+        .floating_drop_target(&g, BOUNDS, viewer.x + viewer.w / 2., viewer.y + viewer.h / 2., &t)
+        .is_none());
     let (.., fx) = placed(&l, &g, "fxbrowser");
     // On the seam above Effects (between Properties and Effects).
     let p = l
-        .floating_drop_target(
-            &g,
-            BOUNDS,
-            fx.x + fx.w / 2.,
-            fx.y - t.metrics.dock_gap / 2.,
-            &t,
-        )
+        .floating_drop_target(&g, BOUNDS, fx.x + fx.w / 2., fx.y - t.metrics.dock_gap / 2., &t)
         .unwrap();
     assert!(matches!(p.target, DropTarget::Split { .. }), "{p:?}");
     // Deep inside the right column's panel, away from its edges: floating.
     assert!(fx.h / 2. > FLOATING_SEAM && fx.w / 2. > FLOATING_EDGE);
-    assert!(
-        l.floating_drop_target(&g, BOUNDS, fx.x + fx.w / 2., fx.y + fx.h / 2., &t)
-            .is_none()
-    );
+    assert!(l
+        .floating_drop_target(&g, BOUNDS, fx.x + fx.w / 2., fx.y + fx.h / 2., &t)
+        .is_none());
 }

@@ -9,11 +9,16 @@
 //! equal three.js's (checked against recorded draws by `tests/scene3d.rs`).
 //! Matrices are column-major (`elements`).
 
-pub use pm_geom3d::math::{
-    IDENTITY, Mat4, Vec3, compose, determinant, invert, multiply, quaternion_from_rotation,
-};
+use pm_geom3d::gltf::math::{compose, quaternion_from_rotation};
+use pm_geom3d::query::{make_orthographic, make_perspective};
 
+pub type Mat4 = [f64; 16];
 pub type Mat3 = [f64; 9];
+pub type Vec3 = [f64; 3];
+
+pub const IDENTITY: Mat4 = [
+    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+];
 
 fn length_sq(v: Vec3) -> f64 {
     v[0] * v[0] + v[1] * v[1] + v[2] * v[2]
@@ -110,39 +115,6 @@ pub fn transform_direction(v: Vec3, e: &Mat4) -> Vec3 {
     ])
 }
 
-/// `Matrix4.makePerspective` (WebGL clip space).
-pub fn make_perspective(left: f64, right: f64, top: f64, bottom: f64, near: f64, far: f64) -> Mat4 {
-    let x = 2.0 * near / (right - left);
-    let y = 2.0 * near / (top - bottom);
-    let a = (right + left) / (right - left);
-    let b = (top + bottom) / (top - bottom);
-    let c = -(far + near) / (far - near);
-    let d = (-2.0 * far * near) / (far - near);
-    [
-        x, 0.0, 0.0, 0.0, 0.0, y, 0.0, 0.0, a, b, c, -1.0, 0.0, 0.0, d, 0.0,
-    ]
-}
-
-/// `Matrix4.makeOrthographic` (WebGL clip space).
-pub fn make_orthographic(
-    left: f64,
-    right: f64,
-    top: f64,
-    bottom: f64,
-    near: f64,
-    far: f64,
-) -> Mat4 {
-    let x = 2.0 / (right - left);
-    let y = 2.0 / (top - bottom);
-    let a = -(right + left) / (right - left);
-    let b = -(top + bottom) / (top - bottom);
-    let c = -2.0 / (far - near);
-    let d = -(far + near) / (far - near);
-    [
-        x, 0.0, 0.0, 0.0, 0.0, y, 0.0, 0.0, 0.0, 0.0, c, 0.0, a, b, d, 1.0,
-    ]
-}
-
 /// `PerspectiveCamera.updateProjectionMatrix()` without a view offset or
 /// film offset.
 pub fn perspective(fov: f64, aspect: f64, zoom: f64, near: f64, far: f64) -> Mat4 {
@@ -212,6 +184,7 @@ pub fn camera_world(position: Vec3, target: Vec3, up: Vec3) -> Mat4 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pm_geom3d::gltf::math::{determinant, invert, multiply};
 
     #[test]
     fn invert_round_trips() {

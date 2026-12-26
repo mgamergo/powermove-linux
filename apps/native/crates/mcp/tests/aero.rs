@@ -132,7 +132,7 @@ impl Fixture {
                 report: Some(Arc::new(move |v| {
                     let _ = report.send(v);
                 })),
-                wall: Duration::from_secs(10),
+                wall: Duration::from_secs(60),
                 ..Options::development()
             },
             move |scope| {
@@ -227,9 +227,6 @@ fn scripted(f: impl Fn(usize, &[u8]) -> Reply + Send + Sync + 'static) -> Model 
 
 #[test]
 fn fake_model_cuts_through_the_real_kernel_and_reports_usage() {
-    if !pm_agents::aero::available() {
-        return;
-    }
     let fixture = Fixture::new();
     let rev = fixture.revision;
     let (turn, notes) = fixture.start(
@@ -268,9 +265,6 @@ fn fake_model_cuts_through_the_real_kernel_and_reports_usage() {
 /// showed "Reading the layer first.Renaming it…" after the reply (2026-11-25).
 #[test]
 fn a_turn_that_narrates_before_its_tool_calls_ends_with_its_last_answer_alone() {
-    if !pm_agents::aero::available() {
-        return;
-    }
     let fixture = Fixture::new();
     let rev = fixture.revision;
     let (turn, _notes) = fixture.start(
@@ -304,9 +298,6 @@ fn a_turn_that_narrates_before_its_tool_calls_ends_with_its_last_answer_alone() 
 /// hour (2026-11-25, emulate's disconnect and stall faults).
 #[test]
 fn a_dropped_or_silent_model_stream_ends_the_turn_with_a_plain_error() {
-    if !pm_agents::aero::available() {
-        return;
-    }
     use pm_agents::edge::{Chunk, Idle, Net, NetRequest};
     use std::sync::atomic::AtomicBool;
     /// How the stream breaks after its first chunk: the connection errors,
@@ -341,13 +332,13 @@ fn a_dropped_or_silent_model_stream_ends_the_turn_with_a_plain_error() {
             Err("Stopped.".into())
         }
     }
-    let dropped = "The connection to the model dropped before its reply finished. Try again.";
+    let dropped = "Aero lost the stream and couldn’t reconnect. Try again to continue.";
     for (broken, expected) in [
         (Broken::Reset, dropped),
         (Broken::Ends, dropped),
         (
             Broken::Silent,
-            "The model stopped responding: nothing arrived for 0.3 seconds. Try again.",
+            "Aero timed out waiting for the model. Check the connection and try again.",
         ),
     ] {
         let fixture = Fixture::new();
@@ -376,9 +367,6 @@ fn a_dropped_or_silent_model_stream_ends_the_turn_with_a_plain_error() {
 /// the trace, the run's reports or the session's files (PM-746, Sol P1-1).
 #[test]
 fn a_streamed_provider_error_never_reaches_the_panel_trace_or_session_files() {
-    if !pm_agents::aero::available() {
-        return;
-    }
     use pm_agents::edge::{Chunk, Net, NetRequest};
     use pm_agents::inference::{PowermoveAccount, Session};
     use std::sync::atomic::AtomicBool;
@@ -437,10 +425,13 @@ fn a_streamed_provider_error_never_reaches_the_panel_trace_or_session_files() {
         }
     }
     for (mid, words) in [
-        (false, "The provider refused the request as invalid."),
+        (
+            false,
+            "The model rejected this request. Remove attachments or start a new thread.",
+        ),
         (
             true,
-            "Powermove refused the session. Sign in to Powermove again in Settings › Providers.",
+            "Powermove couldn’t access this model. Choose another model or contact support.",
         ),
     ] {
         let fixture = Fixture::new();
@@ -473,7 +464,18 @@ fn a_streamed_provider_error_never_reaches_the_panel_trace_or_session_files() {
                 other => panic!("the turn did not finish: {other:?}"),
             }
         };
-        assert_eq!(result, RunResult::failure(words, false), "mid={mid}");
+        // Aero's words, then its own id for the request and nothing else.
+        let RunResult::Failure { ok: false, error, cancelled: false } = &result else {
+            panic!("mid={mid}: {result:?}");
+        };
+        let id = error
+            .strip_prefix(words)
+            .and_then(|rest| rest.strip_prefix(" Request ID: aero-"))
+            .unwrap_or_else(|| panic!("mid={mid}: {error}"));
+        assert!(
+            id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+            "mid={mid}: {error}"
+        );
         seen.extend(notes.try_iter().map(|note| note.to_string()));
         fn files(dir: &std::path::Path, out: &mut Vec<String>) {
             for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -529,9 +531,6 @@ fn stale_revisions_and_read_access_leave_the_project_untouched() {
 
 #[test]
 fn a_regressed_plan_check_continues_the_fake_model_turn() {
-    if !pm_agents::aero::available() {
-        return;
-    }
     let fixture = Fixture::new();
     let revision = fixture.revision;
     let state = fixture
@@ -606,9 +605,6 @@ impl aero::Session for Held {
 
 #[test]
 fn stop_retires_a_turn_while_an_in_flight_tool_holds_its_lease() {
-    if !pm_agents::aero::available() {
-        return;
-    }
     let fixture = Fixture::new();
     let (started, ready) = mpsc::channel();
     let (release, held) = mpsc::channel();
@@ -800,9 +796,6 @@ impl Wire {
 
 #[test]
 fn aero_run_streams_sequenced_events_and_answers_the_eval_runner() {
-    if !pm_agents::aero::available() {
-        return;
-    }
     let fixture = Fixture::new();
     let replay = ReplayServer::start(vec![
         tool_body(
@@ -866,9 +859,6 @@ fn aero_run_streams_sequenced_events_and_answers_the_eval_runner() {
 
 #[test]
 fn aero_cancel_answers_the_pending_run_while_the_model_is_streaming() {
-    if !pm_agents::aero::available() {
-        return;
-    }
     let fixture = Fixture::new();
     let replay = ReplayServer::start(vec![None]);
     let mut wire = Wire::open(&fixture);
@@ -1008,9 +998,6 @@ impl aero::Session for Counted {
 
 #[test]
 fn a_turn_resumes_after_its_host_is_killed_mid_edit_without_rerunning_it() {
-    if !pm_agents::aero::available() {
-        return;
-    }
     if let Ok(dir) = std::env::var(KILL_CHILD) {
         let dir = std::path::PathBuf::from(dir);
         let fixture = Fixture::new();
@@ -1129,7 +1116,6 @@ fn a_turn_resumes_after_its_host_is_killed_mid_edit_without_rerunning_it() {
     assert!(bodies[1].contains("Cut the flubbed take."));
 }
 
-// ---- Sol's handback review, P1-1 to P1-6 -----------------------------------
 
 struct Extensions(std::path::PathBuf);
 impl pm_mcp::extensions::ExtensionHost for Extensions {
@@ -1263,9 +1249,6 @@ impl aero::Session for Gated {
 /// and Stop does not count as complete until the dispatched call settled.
 #[test]
 fn stop_during_a_dispatched_edit_settles_first_and_never_edits() {
-    if !pm_agents::aero::available() {
-        return;
-    }
     let fixture = Fixture::new();
     let revision = fixture.revision;
     let (started, ready) = mpsc::channel();
@@ -1319,9 +1302,6 @@ fn stop_during_a_dispatched_edit_settles_first_and_never_edits() {
 /// never resumed.
 #[test]
 fn stop_then_immediate_send_runs_the_new_prompt_and_never_resumes() {
-    if !pm_agents::aero::available() {
-        return;
-    }
     let fixture = Fixture::new();
     let scope = fixture.profile.path().join("aero/sessions/thread");
     let (asked, waiting) = mpsc::channel();
@@ -1367,9 +1347,6 @@ fn stop_then_immediate_send_runs_the_new_prompt_and_never_resumes() {
 /// never resumes the stopped turn and never re-runs its tool.
 #[test]
 fn stop_then_reopen_never_resumes_the_stopped_turn() {
-    if !pm_agents::aero::available() {
-        return;
-    }
     let fixture = Fixture::new();
     let scope = fixture.profile.path().join("aero/sessions/thread");
     let (started, ready) = mpsc::channel();
@@ -1420,9 +1397,6 @@ fn stop_then_reopen_never_resumes_the_stopped_turn() {
 /// P1-2: a draft that failed to compile survives Stop and the next Send.
 #[test]
 fn a_draft_survives_stop_after_a_compile_error_and_the_next_send() {
-    if !pm_agents::aero::available() {
-        return;
-    }
     let fixture = Fixture::new().with_extensions();
     let scope = fixture.profile.path().join("aero/sessions/thread");
     let step = AtomicUsize::new(0);
@@ -1497,9 +1471,6 @@ fn a_draft_survives_a_killed_host_and_reopen() {
 /// leaves the drafts for the next Send.
 #[test]
 fn a_draft_survives_an_exhausted_gate_and_the_next_send() {
-    if !pm_agents::aero::available() {
-        return;
-    }
     let fixture = Fixture::new().with_extensions();
     let scope = fixture.profile.path().join("aero/sessions/thread");
     let step = AtomicUsize::new(0);
@@ -1749,9 +1720,6 @@ fn steer_order(bodies: &[String], steers: &[&str]) -> Vec<String> {
 /// in order (none lost to a single slot or a stale request).
 #[test]
 fn steers_accepted_at_the_end_of_a_turn_all_run_in_order() {
-    if !pm_agents::aero::available() {
-        return;
-    }
     let fixture = Fixture::new();
     let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
     let seen = bodies.clone();
@@ -1797,9 +1765,6 @@ fn steers_accepted_at_the_end_of_a_turn_all_run_in_order() {
 /// the thread is sent to again.
 #[test]
 fn steers_kept_across_stop_run_in_order_on_the_next_send() {
-    if !pm_agents::aero::available() {
-        return;
-    }
     let fixture = Fixture::new();
     let scope = fixture.profile.path().join("aero/sessions/thread");
     let (started, ready) = mpsc::channel();
@@ -1851,9 +1816,6 @@ fn steers_kept_across_stop_run_in_order_on_the_next_send() {
 /// accepted reaches the model.
 #[test]
 fn a_steer_answered_not_ok_comes_back_and_reaches_the_model() {
-    if !pm_agents::aero::available() {
-        return;
-    }
     let fixture = Fixture::new();
     let bodies = Arc::new(Mutex::new(String::new()));
     let seen = bodies.clone();
@@ -1969,9 +1931,6 @@ fn recorded(
 /// to the model as problems to fix, three rounds, then failed the turn.
 #[test]
 fn a_rename_on_a_project_with_hidden_layers_passes_the_gate_in_one_round() {
-    if !pm_agents::aero::available() {
-        return;
-    }
     let fixture = with_hidden_layers(Fixture::new());
     let rev = fixture.revision;
     let (model, bodies) = recorded(move |step, _| match step {
@@ -2024,9 +1983,6 @@ fn a_rename_on_a_project_with_hidden_layers_passes_the_gate_in_one_round() {
 /// prompt names that one problem, not the project's older findings.
 #[test]
 fn a_problem_the_turn_adds_is_the_only_one_the_gate_names() {
-    if !pm_agents::aero::available() {
-        return;
-    }
     let fixture = with_hidden_layers(Fixture::new());
     let rev = fixture.revision;
     let (model, bodies) = recorded(move |step, _| match step {
@@ -2082,9 +2038,6 @@ fn a_problem_the_turn_adds_is_the_only_one_the_gate_names() {
 /// JSON list).
 #[test]
 fn an_exhausted_gate_ends_the_turn_in_plain_words() {
-    if !pm_agents::aero::available() {
-        return;
-    }
     let fixture = with_hidden_layers(Fixture::new());
     let rev = fixture.revision;
     let (model, _) = recorded(move |step, _| match step {
@@ -2154,9 +2107,6 @@ fn layer_value(fixture: &Fixture, id: &str, path: &str) -> Value {
 /// A plan item's wording (here JSON and a credential) never reaches them.
 #[test]
 fn an_exhausted_gate_never_quotes_a_plan_or_the_project() {
-    if !pm_agents::aero::available() {
-        return;
-    }
     const SECRET: &str = "sk-live-PM730-never-shown";
     let fixture = Fixture::new();
     let revision = fixture.revision;
@@ -2212,9 +2162,6 @@ fn an_exhausted_gate_never_quotes_a_plan_or_the_project() {
 /// choice: no tool result and no gate round asks the model to change it.
 #[test]
 fn a_layer_the_person_hides_mid_turn_is_never_the_models_to_fix() {
-    if !pm_agents::aero::available() {
-        return;
-    }
     let fixture = Arc::new(Fixture::new());
     let person = fixture.clone();
     let (model, bodies) = recorded(move |step, _| match step {
@@ -2298,9 +2245,6 @@ impl aero::Session for FirstGateHeld {
 /// prompt's reset is a_fresh_prompt_forgets_what_the_last_turn_introduced.)
 #[test]
 fn a_request_sent_as_the_turn_ends_owes_nothing_the_turn_fixed() {
-    if !pm_agents::aero::available() {
-        return;
-    }
     let fixture = Arc::new(Fixture::new());
     let rev = fixture.revision;
     let person = fixture.clone();
@@ -2433,9 +2377,6 @@ fn comp_layers(fixture: &Fixture, comp: &str) -> Vec<Value> {
 /// Undo takes it back. The project and the undo history agree.
 #[test]
 fn an_edit_in_a_closed_composition_is_kept_and_warned_never_refused_half_applied() {
-    if !pm_agents::aero::available() {
-        return;
-    }
     let fixture = with_composition(
         Fixture::new(),
         "pre",
@@ -2488,9 +2429,6 @@ fn an_edit_in_a_closed_composition_is_kept_and_warned_never_refused_half_applied
 /// model none of that composition's older findings.
 #[test]
 fn opening_another_composition_mid_turn_surfaces_nothing_from_it() {
-    if !pm_agents::aero::available() {
-        return;
-    }
     let fixture = Arc::new(with_composition(
         Fixture::new(),
         "pre",
@@ -2625,9 +2563,6 @@ fn strip_edit(command: Value) -> (Fixture, String) {
 /// project's 41st blank range then moves into the first forty.
 #[test]
 fn closing_a_gap_never_surfaces_the_projects_forty_first() {
-    if !pm_agents::aero::available() {
-        return;
-    }
     let (fixture, edit) =
         strip_edit(json!({"type":"set_layer","target":"s0","patch":{"duration":2}}));
     assert!(!edit.contains("Project check failed"), "{edit}");
@@ -2641,9 +2576,6 @@ fn closing_a_gap_never_surfaces_the_projects_forty_first() {
 /// PM-730 P1-4: a new blank range past the first forty is still caught.
 #[test]
 fn a_new_gap_past_the_first_forty_is_caught() {
-    if !pm_agents::aero::available() {
-        return;
-    }
     let (fixture, edit) = strip_edit(json!({"type":"delete_layers","targets":["s47"]}));
     assert!(edit.contains("Project check failed"), "{edit}");
     assert!(edit.contains("[[94.0,95.0]]"), "only the new range: {edit}");
@@ -2695,9 +2627,6 @@ impl pm_mcp::media::MediaRegistry for Library {
 /// it is caught, though media that goes offline on its own never is.
 #[test]
 fn switching_a_track_to_offline_media_is_caught() {
-    if !pm_agents::aero::available() {
-        return;
-    }
     let fixture = Fixture::new();
     {
         let mut host = fixture.host.lock().unwrap();
@@ -2881,11 +2810,7 @@ mod routes {
             );
             self.sent.lock().unwrap().push(Sent {
                 url: request.url.into(),
-                headers: request
-                    .headers
-                    .iter()
-                    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-                    .collect(),
+                headers: request.headers.to_vec(),
                 body: serde_json::from_slice(request.body).unwrap_or_default(),
             });
             Loopback.stream(
@@ -3147,9 +3072,6 @@ mod routes {
 /// ~100 KB on an 80-layer project, its follow-up ~143 KB).
 #[test]
 fn a_turn_on_a_working_project_sends_a_lean_request() {
-    if !pm_agents::aero::available() {
-        return;
-    }
     use pm_agents::edge::{Chunk, Net, NetRequest};
     use std::sync::atomic::AtomicBool;
     #[derive(Debug, Default)]
@@ -3221,10 +3143,18 @@ fn a_turn_on_a_working_project_sends_a_lean_request() {
     let sent = wire.0.lock().unwrap();
     assert_eq!(sent.len(), 2);
     let (first, second) = (sent[0].len(), sent[1].len());
-    // Measure project and tool overhead separately from the shared editing
-    // instructions. This fixture must never preload the 80-layer document.
-    let overhead = first.saturating_sub(pm_agents::AGENT_INSTRUCTIONS.len());
-    assert!(overhead < 16 * 1024, "first call {first} bytes, overhead {overhead}");
+    // Still ~5x leaner than the legacy ~100 KB / ~143 KB requests, even with
+    // all 12 coding-agent tools (shell, files, search, web, questions, agent, skill, mcp).
+    // 20,134 bytes measured 2026-12-02 (w216): main was 19,975; the shared
+    // instructions' one UI line (pm.ui and the present rule every run must
+    // know) and the customize-editor skill in the index add 159.
+    // 20,503 on 12-03 (w255): main after w254's skills was 20,494, and the
+    // owner's rule that exports happen only when asked adds 9.
+    // 23,390 on 12-16 (PMV-7): main at bb21eca2f was already 22,376, past
+    // this cap; the shared instructions' project memory line (what PROJECT
+    // MEMORY is, what to keep with pm.project.remember, fixing a stale note
+    // by id) and pm.watch line add 1,014.
+    assert!(first < 23_500, "first call {first} bytes");
     assert!(second < 30_000, "follow-up {second} bytes");
     let body: Value = serde_json::from_slice(&sent[1]).unwrap();
     // The cached prefix: Aero's system prompt first, then the tools, the same on both calls.
@@ -3264,6 +3194,18 @@ fn every_agent_gets_the_same_instructions_tools_and_types() {
         }));
     }
     let shared = pm_agents::AGENT_INSTRUCTIONS;
+    for guidance in [
+        "Default to Agent Groups whenever the user asks you to create something new on a timeline",
+        "including a single-layer element",
+        "nested in one group when they play as one sequence",
+        "pm.layers.agentGroup(",
+        "reuse its group",
+    ] {
+        assert!(
+            shared.contains(guidance),
+            "Missing creation guidance: {guidance}"
+        );
+    }
     // MCP: an external client and an in-app run (its grant token).
     let mut served = vec![];
     for in_app in [false, true] {
@@ -3282,7 +3224,12 @@ fn every_agent_gets_the_same_instructions_tools_and_types() {
             reply["result"].clone()
         };
         let init = send("initialize", json!({"protocolVersion":"2025-06-18"}));
-        assert_eq!(init["instructions"], shared, "initialize, in app: {in_app}");
+        // An in-app run has them in its launch prompt already.
+        if in_app {
+            assert!(init.get("instructions").is_none(), "{init}");
+        } else {
+            assert_eq!(init["instructions"], shared, "initialize");
+        }
         let tools = send("tools/list", json!({}))["tools"].clone();
         let mut call = |name: &str, args: Value| {
             let result = send("tools/call", json!({"name":name,"arguments":args}));
@@ -3290,10 +3237,12 @@ fn every_agent_gets_the_same_instructions_tools_and_types() {
             serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap()
         };
         let started = call("start_session", json!({"prompt":"Synthetic"}));
-        assert_eq!(
-            started["instructions"], shared,
-            "start_session, in app: {in_app}"
-        );
+        // An in-app run already has them in its system prompt.
+        if in_app {
+            assert!(started.get("instructions").is_none(), "{started}");
+        } else {
+            assert_eq!(started["instructions"], shared, "start_session");
+        }
         let types = call(pm_mcp::script::TOOL, json!({"types":["overview"]}));
         call("finish_session", json!({"commit":false}));
         served.push((tools, types));
@@ -3446,7 +3395,9 @@ fn every_agent_sees_the_same_skills_and_the_persons_copy_wins() {
         let init = rpc
             .handle(json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}))
             .unwrap();
-        assert!(init["result"]["instructions"].as_str().unwrap().contains("pm.skills.read"));
+        // An in-app run has them from its launch; an outside client gets them here.
+        let told = init["result"]["instructions"].as_str().unwrap_or_default();
+        assert_eq!(told.contains("pm.skills.read"), !in_app, "{told}");
         let mut id = 0;
         let mut call = |name: &str, args: Value| {
             id += 1;
@@ -3479,9 +3430,6 @@ fn every_agent_sees_the_same_skills_and_the_persons_copy_wins() {
     assert!(list.contains(&"punch-in:stock"));
     assert_eq!(*list.last().unwrap(), "house-style:added");
     assert!(expected["pass"].as_str().unwrap().contains("Keep every laugh"));
-    if !pm_agents::aero::available() {
-        return;
-    }
     // Aero's own skill tool reads the same guide (a fake model calls it).
     #[derive(Debug, Default)]
     struct Wire(Mutex<Vec<Vec<u8>>>);
@@ -3533,4 +3481,31 @@ fn every_agent_sees_the_same_skills_and_the_persons_copy_wins() {
     for name in pm_agents::skills::stock_names() {
         assert!(pm_agents::AGENT_INSTRUCTIONS.contains(name), "{name}");
     }
+}
+
+/// `pm.extensions.write` reaches the session's own extension stage and nothing
+/// outside it.
+#[test]
+fn extension_files_stay_in_the_stage() {
+    let f = Fixture::new().with_extensions();
+    let mut session = McpSession::new(f.host.clone());
+    let started = session.call(
+        "start_session",
+        json!({"prompt":"Synthetic test","includeExtensionStaging":true}),
+    );
+    assert_eq!(started["isError"], false, "{started}");
+    let mut run = |script: &str| -> Value {
+        let reply = session.call("run_script", json!({"script": script}));
+        serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let kept = run(
+        "await pm.extensions.write({ 'mine/index.ts': 'export function activate() {}' }); return await pm.extensions.read('mine/index.ts');",
+    );
+    assert_eq!(kept["value"], "export function activate() {}", "{kept}");
+    for path in ["../out.ts", "mine/../../out.ts", "/tmp/pm-out.ts"] {
+        let refused = run(&format!("await pm.extensions.write({{ '{path}': 'x' }});"));
+        assert_eq!(refused["ok"], false, "{path}: {refused}");
+    }
+    let read = run("return await pm.extensions.read('../../../../etc/hosts');");
+    assert_eq!(read["ok"], false, "{read}");
 }

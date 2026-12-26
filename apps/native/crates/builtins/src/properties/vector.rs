@@ -1175,6 +1175,8 @@ fn animator_parameters(kind: &str) -> Vec<(&'static str, &'static str, Input, Va
             ("y", "Offset Y", num("px", 1.), json!(0)),
             ("rotation", "Rotation", num("°", 1.), json!(0)),
             ("scale", "Scale", positive("%", 1., 0.), json!(100)),
+            ("centerX", "Centre X", num("px", 1.), json!(0)),
+            ("centerY", "Centre Y", num("px", 1.), json!(0)),
             ("fadeStart", "Fade start", PERCENT, json!(100)),
             ("fadeEnd", "Fade end", PERCENT, json!(100)),
             ("delayFrames", "Delay", num("fr", 1.), json!(0)),
@@ -1540,7 +1542,7 @@ impl Properties {
                     layer_id,
                     path_id: context.path.id.clone(),
                     time: context.layer_start + from.t.unwrap_or_default(),
-                    edit: PathEdit::SetMorph { morph },
+                    edit: PathEdit::SetMorph { morph, ease: None },
                 }
             }
             "menu" => {
@@ -1768,7 +1770,7 @@ impl Properties {
                 layer_id,
                 path_id,
                 time: context.layer_start + from.t.unwrap_or_default(),
-                edit: PathEdit::SetMorph { morph },
+                edit: PathEdit::SetMorph { morph, ease: None },
             }
         } else if matches!(control, "dash" | "gap") {
             let mut dashes = record::<VectorStroke>(context.path.node.get("strokeStyle"))

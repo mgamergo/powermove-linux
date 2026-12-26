@@ -10,7 +10,6 @@ mod colour_ops;
 mod command_matrix;
 mod cut_review;
 mod dialogue;
-mod first_run_mash;
 mod headless_input;
 mod insets;
 mod intent;
@@ -45,6 +44,11 @@ include!("main_macos.rs");
 
 #[cfg(target_os = "linux")]
 include!("linux_modules.rs");
+#[cfg(target_os = "linux")]
+pub(crate) fn node_string(node: &pm_model::Node) -> Option<&str> {
+    node.as_str()
+}
+
 #[cfg(target_os = "linux")]
 fn main() -> anyhow::Result<()> {
     entry::run()

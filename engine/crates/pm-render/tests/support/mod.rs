@@ -2,6 +2,7 @@
 
 pub mod colr_reference;
 pub mod doc;
+pub mod effect_reference;
 pub mod mask_reference;
 pub mod pending;
 pub mod quality;
@@ -690,4 +691,24 @@ pub fn routing_forbidden(feature: &pm_render::Feature) -> bool {
         Feature::Text(why) => why.contains("compat level 2"),
         _ => false,
     }
+}
+
+/// Pixels whose 8 neighbours are all set.
+#[cfg(target_os = "macos")]
+pub fn erode(mask: &[bool], w: usize, h: usize) -> Vec<bool> {
+    let mut out = vec![false; mask.len()];
+    for y in 1..h.saturating_sub(1) {
+        for x in 1..w.saturating_sub(1) {
+            out[y * w + x] = (0..9).all(|k| mask[(y + k / 3 - 1) * w + x + k % 3 - 1]);
+        }
+    }
+    out
+}
+
+pub fn lut_resolver(dir: &tempfile::TempDir, text: &str) -> pm_render::MapResolver {
+    let path = dir.path().join("grade.cube");
+    std::fs::write(&path, text).unwrap();
+    let mut resolver = pm_render::MapResolver::default();
+    resolver.paths.insert("grade".into(), path);
+    resolver
 }

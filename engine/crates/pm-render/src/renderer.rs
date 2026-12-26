@@ -7,7 +7,6 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-mod chrome;
 mod footage;
 #[cfg(test)]
 mod image_budget_tests;
@@ -16,7 +15,6 @@ mod material_capture;
 pub(crate) mod media_prepare;
 pub use material_capture::{MaterialCaptureRequest, MaterialCaptureStats, MaterialPixels};
 mod source;
-mod source_video;
 pub use footage::FrameFootage;
 #[cfg(test)]
 mod still_wait_tests;
@@ -286,7 +284,10 @@ fn quads_of(draw: &plan::Draw, out: &mut Vec<LayerQuad>) {
 
 /// Commands recorded around each frame's own commands, in the frame's
 /// command buffer: the job engine's GPU timestamps (contract 13), which must
-/// not count the time the GPU waits for the frame to be encoded.
+/// not count the time the GPU waits for the frame to be encoded. A frame of
+/// more passes than one submission holds is submitted in pieces
+/// (`slices::relieve`): `begin` is in its first piece and `end` in its last,
+/// so what lies between them then includes any wait for the later pieces.
 pub trait CommandBracket: Send + Sync {
     /// Recorded first.
     fn begin(&self, encoder: &mut wgpu::CommandEncoder);
@@ -537,6 +538,12 @@ pub struct Renderer {
     material: material_capture::State,
     /// Bind groups kept across frames (`crate::binds`).
     binds: crate::binds::BindCache,
+    /// Per-composition time interval index for O(log N) playback look-ahead
+    /// (`media_prepare::UpcomingCache`).
+    upcoming: media_prepare::UpcomingCache,
+    /// Whether `render_into` populates `Rendered::quads` (`LayerQuad::of_plan`).
+    /// Skipped automatically by `Renderer::render` and export renders.
+    collect_quads: bool,
 }
 
 /// See [`Renderer::read_rgba_reusing`] and [`Renderer::recycle`].
@@ -570,6 +577,8 @@ impl Renderer {
                 "PM_RENDER new pipelines_ms={pipelines_ms:.3} media_ms={media_ms:.3} text_ms={text_ms:.3}"
             );
         }
+        let pool = TargetPool::new();
+        let vector = crate::vector::cache::VectorCache::new().with_blocks(pool.blocks());
         Renderer {
             text: crate::text::TextContext::default(),
             text_gpu,
@@ -577,10 +586,10 @@ impl Renderer {
             prewarm_workers: Default::default(),
             prewarmed_formats: Default::default(),
             media,
-            pool: TargetPool::new(),
+            pool,
             scene3d: Scene3dRenderer::default(),
             options3d: crate::scene3d::Options3d::default(),
-            vector: crate::vector::cache::VectorCache::new(),
+            vector,
             vector_batching: true,
             pyramids: crate::sampling::gpu::PyramidCache::new(),
             playback_targets: None,
@@ -611,7 +620,16 @@ impl Renderer {
             source_reuse: source::SourceReuse::default(),
             material: Default::default(),
             binds: crate::binds::BindCache::default(),
+            upcoming: Default::default(),
+            collect_quads: true,
         }
+    }
+
+    /// Whether [`Renderer::render_into`] computes top-level [`Rendered::quads`].
+    /// Callers that do not read `Rendered::quads` can disable this to avoid
+    /// per-frame quad projection and layer-id string cloning.
+    pub fn set_collect_quads(&mut self, collect: bool) {
+        self.collect_quads = collect;
     }
 
     /// The compatibility rasters frames draw from (`crate::compat`): with a
@@ -898,6 +916,16 @@ impl Renderer {
             .as_ref()
             .map_or_else(Default::default, |p| p.counters())
     }
+    /// See [`crate::scene3d::provider::Backend::expect_motion`].
+    pub fn expect_studio_motion(&mut self, width: u32, height: u32, moving: bool) -> bool {
+        self.scene3d.provider.as_mut().is_none_or(|p| p.expect_motion(width, height, moving))
+    }
+    pub fn studio_focus_grid(
+        &mut self, request: &crate::scene3d::provider::SceneRequest,
+    ) -> Option<crate::scene3d::provider::FocusGrid> {
+        self.scene3d.provider.as_mut()?.focus_grid(request)
+    }
+
     /// Worker-only query against the attached Studio scene. No frame render,
     /// path-tracing samples or image readback is needed.
     pub fn pick_studio_surface(
@@ -932,18 +960,6 @@ impl Renderer {
         set: &pm_protocol::definitions::DefinitionSetSnapshot,
     ) -> Result<Vec<pm_protocol::error::EngineError>, pm_protocol::definitions::UpdateError> {
         let out = self.effects.set_snapshot(set);
-        self.reuse.geometry.clear_membership();
-        self.refresh_meshes();
-        out
-    }
-
-    /// Applies a kernel update (`pushDefinitions`); the failures are
-    /// `DefinitionsApplied.failures`. In force for every later frame.
-    pub fn apply_definitions(
-        &mut self,
-        update: &pm_protocol::definitions::DefinitionsUpdate,
-    ) -> Result<Vec<pm_protocol::error::EngineError>, pm_protocol::definitions::UpdateError> {
-        let out = self.effects.apply(update);
         self.reuse.geometry.clear_membership();
         self.refresh_meshes();
         out
@@ -1058,24 +1074,6 @@ impl Renderer {
         self.effects.fallback.textures(key)
     }
 
-    /// What the shader UI is told about the shader and extension layers of
-    /// `composition` and the compositions it nests, at the document's
-    /// revision (`crate::shader_layers::reports`): shader layers whose code
-    /// does not compile and extension layers whose definition is missing.
-    pub fn layer_reports(
-        &self,
-        document: &pm_model::Document,
-        composition: &str,
-    ) -> Vec<pm_protocol::error::EngineError> {
-        let meshes = self.options3d.mesh_definitions.clone();
-        crate::shader_layers::layer_reports(
-            document,
-            composition,
-            effect_host(&self.effect_host, &self.effects).and_then(|e| e.layer_definitions()),
-            &|id| meshes.contains_key(id),
-        )
-    }
-
     /// Shader-layer programs built and fallback pixels held.
     pub fn shader_state(&self) -> &crate::shader_layers::exec::ShaderState {
         &self.shaders
@@ -1121,6 +1119,7 @@ impl Renderer {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
+        self.effects.recorded.reset();
         let mut taken = Vec::new();
         let mut unsupported = Vec::new();
         let out = {
@@ -1409,32 +1408,20 @@ impl Renderer {
             .collect(&self.device, &self.queue, true);
     }
 
-    /// [`Self::wait_idle`] for the commands up to `index` only: later
-    /// submissions (the next export frame) keep running. Completed frames
-    /// are judged as far as their timestamps allow; a later wait or
-    /// `wait_idle` judges the rest.
-    pub fn wait_submission(&mut self, index: wgpu::SubmissionIndex) {
-        loop {
-            let done = self.device.poll(wgpu::PollType::Wait {
-                submission_index: Some(index.clone()),
-                timeout: Some(std::time::Duration::from_millis(100)),
-            });
-            match done {
-                Err(wgpu::PollError::Timeout) => self.watchdog_watch(),
-                _ => break,
-            }
-        }
-        self.effects
-            .watchdog
-            .collect(&self.device, &self.queue, false);
-    }
-
     /// Draws the following frames in time slices (`crate::slices`): a
     /// renderer drawing behind interactive ones never holds the GPU for
     /// longer than a slice, and gives way when its gate says so. `None`:
     /// each frame is one submission.
     pub fn set_slices(&mut self, slices: Option<crate::slices::Slices>) {
         self.effects.slices = slices;
+    }
+
+    /// Calls `on_piece` on the rendering thread after each submission of a
+    /// frame that takes several: one of many passes does
+    /// (`crate::slices`), and the GPU starts on the first while the rest is
+    /// recorded. A frame of one submission calls nothing.
+    pub fn set_on_piece(&mut self, on_piece: Option<crate::slices::OnPiece>) {
+        self.effects.recorded.on_piece = on_piece;
     }
 
     /// The slices of the frames drawn since they were set.
@@ -1481,15 +1468,6 @@ impl Renderer {
         self.clear_draw_reuse();
         self.text.set_fonts(fonts);
         self.text_gpu.clear();
-    }
-
-    /// The window the next frames are drawn for: text measures with that
-    /// renderer's font cache seeds (`text::served::SeedScope`).
-    pub fn set_text_seed_scope(&mut self, scope: crate::text::served::SeedScope) {
-        if let Some(fonts) = self.text.fonts.as_deref_mut() {
-            fonts.set_seed_scope(scope);
-        }
-        self.clear_draw_reuse();
     }
 
     /// Text layout and rendering state (profiles, the captions switch).
@@ -1566,11 +1544,6 @@ impl Renderer {
                 .orphaned_bytes(|texture| self.media.holds_image(texture))
     }
 
-    /// Nominal texel bytes of still and converted-video textures.
-    pub fn media_texture_bytes(&self) -> u64 {
-        self.media.bytes
-    }
-
     pub fn image_cache_bytes(&self) -> u64 {
         self.media.image_bytes()
     }
@@ -1600,6 +1573,30 @@ impl Renderer {
         let media = &self.media;
         self.pyramids
             .retain_own(|texture| media.holds_image(texture));
+    }
+    /// Defer still-image cache eviction across a batch of sibling renders
+    /// (such as capturing multiple live material sources for one Studio frame)
+    /// so an earlier capture never evicts a later sibling's stills.
+    pub fn begin_material_capture_batch(&mut self) {
+        self.media.begin_image_batch();
+    }
+    /// Finish a batch started by [`Self::begin_material_capture_batch`] and
+    /// evict only stills unused by the batch.
+    pub fn end_material_capture_batch(&mut self) {
+        self.media.end_image_batch();
+        let media = &self.media;
+        self.pyramids
+            .retain_own(|texture| media.holds_image(texture));
+    }
+    /// What the stills of a cut coming up may take past their part of the
+    /// decoded frame allowance: none unless the host has memory to spare.
+    pub fn set_still_room(&mut self, bytes: u64) {
+        self.media.set_still_room(bytes as usize);
+    }
+    /// Drops the stills decoded ahead and not asked for since `at`: the
+    /// playhead was moved, or an edit took them from what is coming.
+    pub fn keep_stills_since(&mut self, at: std::time::Instant) {
+        self.media.keep_stills_since(at);
     }
     /// Critical memory pressure: after each frame is submitted, its stills
     /// too go down to the image budget.
@@ -1637,32 +1634,21 @@ impl Renderer {
     fn update_playback_target_budget(&mut self) {
         if let Some((total, pool)) = self.playback_targets {
             let remaining = total - total / 32;
-            // Leave at least a third for working targets. A single large
-            // source can need a deeper tail than several working targets.
-            let pyramids = self
-                .pyramids
-                .playback_demand()
-                .min(remaining - remaining / 3);
+            // Keep at least two-thirds of the target allowance for working
+            // targets so multi-pass playback frames reuse pooled textures
+            // instead of allocating and immediately evicting textures each frame.
+            let pyramids = self.pyramids.playback_demand().min(remaining / 3);
             self.pyramids.set_budget(pyramids);
-            let pool = pool.min(remaining - pyramids).min(96 << 20);
+            let pool = pool.min(remaining - pyramids);
             if self.pool.playback_budget().unwrap_or(0) != pool {
                 self.pool.set_playback_budget(pool);
             }
         }
     }
 
-    /// Bytes the pooled targets, kept pyramids and kept bindings hold now
-    /// (bindings with their compatibility uploads).
-    pub fn target_store_bytes(&self) -> (u64, u64, u64) {
-        (
-            self.target_pool_bytes(),
-            self.pyramids.bytes(),
-            self.binding_cache_bytes(),
-        )
-    }
-
-    /// Visible play shares a 128 MiB ceiling across both kinds of retention.
-    /// Charge the whole playback pool, even if the ordinary pool was empty.
+    /// What visible play keeps between frames: working targets, and the
+    /// output of shader layers. `pool` is all of the pool's, not only what
+    /// playing adds to it.
     pub fn set_playback_retention(&mut self, pool: u64, shader: u64) {
         self.playback_targets = None;
         if (pool > 0) != self.pool.playback_retention() {
@@ -1675,7 +1661,7 @@ impl Renderer {
         self.shaders.output.set_budget(shader);
         // Reserve all 32 MiB for shader generations, including retired ones
         // after a grant change. Pool generations have their own fence ledger.
-        self.pool.set_playback_budget(pool.min(96 << 20));
+        self.pool.set_playback_budget(pool);
     }
 
     pub fn shader_output_cache_bytes(&self) -> u64 {
@@ -1685,11 +1671,6 @@ impl Renderer {
     /// Hits, admissions, skipped admissions and evictions.
     pub fn shader_output_cache_stats(&self) -> (u64, u64, u64, u64) {
         self.shaders.output.stats()
-    }
-
-    /// Assigned, charged, high-water, evicted and aged-out pool bytes.
-    pub fn playback_pool_stats(&self) -> (u64, u64, u64, u64, u64) {
-        self.pool.playback_stats()
     }
 
     pub fn retired_playback_target_bytes(&self) -> u64 {
@@ -1884,11 +1865,6 @@ impl Renderer {
         self.media.scrub_stats()
     }
 
-    /// Exact Export-purpose source decoder counters.
-    pub fn source_scrub_stats(&self) -> pm_media::decode::scrub::ScrubStats {
-        self.media.source_scrub_stats()
-    }
-
     /// Applies this renderer's shares of the engine's lease to its decode
     /// service (the viewer's renderer: docs/engine/scrub.md, "Memory").
     /// Renderers that never get a share keep
@@ -1919,6 +1895,19 @@ impl Renderer {
         self.source_reuse.trim(bytes);
     }
 
+    /// Interactive (scrub/seek/drag) trim that bounds each cache independently
+    /// without clearing warm GPU bind groups or letting the target pool starve
+    /// the vector raster cache down to zero.
+    pub fn trim_interactive(&mut self, targets: u64, vectors: u64, aux: u64) {
+        self.material.trim(aux.min(32 * 1024 * 1024));
+        let aux_rem = aux.saturating_sub(self.material.stats.retained_bytes);
+        self.source_reuse.trim(aux_rem);
+        let (target_share, _, _) = target_shares(targets);
+        let retained = self.prefix.bytes() + self.groups.bytes();
+        self.pool.trim(target_share.saturating_sub(retained));
+        self.vector.trim(vectors);
+    }
+
     /// Frees idle intermediate targets and cached vector textures so that
     /// together they hold at most `bytes` (lease pressure): the pool trims
     /// first, and the vector cache gets what the pool leaves. The text
@@ -1930,8 +1919,16 @@ impl Renderer {
         if bytes == 0 {
             self.text.forget_glyphs();
             self.set_playback_retention(0, 0);
+            self.evaluator.reset();
+            self.reuse.clear();
+            self.effects.clear_translation_cache();
+            self.effects.uniforms = Default::default();
+            self.shaders.shutdown_idle_prewarm();
+            self.media.clear_idle_images();
+            self.pipelines.ops.path_masks.clear_scratch();
+            self.upcoming.clear();
         }
-        self.material.trim(bytes.min(128 * 1024 * 1024));
+        self.material.trim(bytes.min(32 * 1024 * 1024));
         let bytes = bytes.saturating_sub(self.material.stats.retained_bytes);
         // Kept bind groups hold their views (and textures) alive.
         self.binds.clear();
@@ -1958,7 +1955,12 @@ impl Renderer {
         }
         self.vector
             .trim(bytes.saturating_sub(pool_bytes + self.pyramids.bytes()));
-        self.text_gpu.trim(bytes);
+        if bytes == 0 {
+            self.text_gpu.clear();
+            let _ = self.device.poll(wgpu::PollType::Poll);
+        } else {
+            self.text_gpu.trim(bytes);
+        }
     }
 
     /// Frees idle intermediate targets, kept mip pyramids, and CPU glyph/font
@@ -1966,6 +1968,9 @@ impl Renderer {
     /// Targets in use, such as the kept bottom of the last frame
     /// (`crate::frame_prefix`), stay valid.
     pub fn release_idle_targets(&mut self) -> u64 {
+        if let Some(studio) = &mut self.scene3d.provider {
+            studio.release_at_rest();
+        }
         self.text.forget_glyphs();
         self.media.retire_cold_sessions();
         let before = self.pool.bytes() + self.pyramids.bytes();
@@ -2012,7 +2017,7 @@ impl Renderer {
         self.clear_draw_reuse();
         self.trim(0);
         self.media = MediaCache::new(&self.device);
-        self.vector = crate::vector::cache::VectorCache::new();
+        self.vector = crate::vector::cache::VectorCache::new().with_blocks(self.pool.blocks());
         self.vector.set_batching(self.vector_batching);
         self.scene3d = Scene3dRenderer::default();
         self.options3d.studio = None;
@@ -2034,13 +2039,6 @@ impl Renderer {
         self.missing_effects.clear();
     }
 
-    /// Native SVG fallback diagnostic for the most recently resolved SVG.
-    /// The reason names the unsupported feature or resource/device limit;
-    /// it never requires an editor window or host raster request.
-    pub fn svg_fallback_reason(&self) -> Option<&str> {
-        self.vector.svg_fallback_reason()
-    }
-
     /// The vector cache's standing bound, enforced while frames render
     /// (default: today's raster cache, 192 MiB and 4096 entries).
     pub fn set_vector_cache_budget(&mut self, max_bytes: u64, max_entries: usize) {
@@ -2055,7 +2053,7 @@ impl Renderer {
     /// Bytes of cached vector textures (shape rasters and level 2 scenes):
     /// the render cache category of the lease.
     pub fn vector_cache_bytes(&self) -> u64 {
-        self.vector.bytes()
+        self.vector.bytes() + self.vector.kept_bytes()
     }
 
     fn supports_precision(&self, precision: Precision) -> bool {
@@ -2114,40 +2112,6 @@ impl Renderer {
             });
     }
 
-    /// Prewarms Studio's Fast raster pipelines and material-capture renderer
-    /// pipelines for `document` so the first frame entering a 3D section does
-    /// not stall compiling shaders.
-    pub fn prewarm_studio(&mut self, document: &Document, composition: &str, ticks: i64) {
-        let Some(settings) = self.options3d.studio else {
-            return;
-        };
-        let Some(pass) = self.scene3d.provider.as_mut() else {
-            return;
-        };
-        let request = crate::scene3d::provider::SceneRequest {
-            composition: composition.to_owned(),
-            revision: document.revision(),
-            ticks,
-            width: 1,
-            height: 1,
-        };
-        pass.prewarm(
-            &self.device,
-            &self.queue,
-            document,
-            &request,
-            settings.preview,
-        );
-    }
-
-    /// Asks the font registry for the faces `document`'s text layers lay out
-    /// with ([`crate::text::TextContext::prefetch_fonts`]): the presenter
-    /// calls this at rest, so the first seek to a text layer does not wait
-    /// for them.
-    pub fn prefetch_fonts(&mut self, document: &Document) {
-        self.text.prefetch_fonts(document);
-    }
-
     /// Renders `composition` at `time` into a new texture.
     pub fn render(
         &mut self,
@@ -2188,6 +2152,8 @@ impl Renderer {
                     | wgpu::TextureUsages::COPY_SRC,
             )
         });
+        let prev_collect = self.collect_quads;
+        self.collect_quads = false;
         let r = self.render_into(
             document,
             composition,
@@ -2196,7 +2162,9 @@ impl Renderer {
             assets,
             &target,
             depth_id.as_ref(),
-        )?;
+        );
+        self.collect_quads = prev_collect;
+        let r = r?;
         Ok(Frame {
             scene3d_meta: r.scene3d_meta,
             color: target,
@@ -2482,6 +2450,7 @@ impl Renderer {
             .and_then(|id| Comp::resolve(document, id).ok())
             .unwrap_or_else(|| comp.clone());
         let seconds = comp.seconds_at(time.get());
+        let _ = crate::shader_layers::plan::prewarm_active_shaders(document, composition, seconds);
         let (w, h) = (request.output_size.width, request.output_size.height);
         let scale = request
             .scale
@@ -2583,6 +2552,10 @@ impl Renderer {
             .and_then(|id| Comp::resolve(document, id).ok())
             .unwrap_or_else(|| comp.clone());
         let seconds = comp.seconds_at(time.get());
+        let active_shaders =
+            crate::shader_layers::plan::prewarm_active_shaders(document, composition, seconds);
+        self.shaders
+            .build_missing_parallel(&self.device, target.format(), &active_shaders);
         let (w, h) = (request.output_size.width, request.output_size.height);
         let scale = self
             .material
@@ -2638,7 +2611,11 @@ impl Renderer {
         if !request.background {
             plan.background = Background::Transparent;
         }
-        let quads = LayerQuad::of_plan(&plan);
+        let quads = if self.collect_quads && !request.export {
+            LayerQuad::of_plan(&plan)
+        } else {
+            Vec::new()
+        };
         // Preserve an unchanged GPU accumulator prefix underneath animated
         // layers (viewer gestures and export-scoped frames; depth/id, sliced,
         // and banded export regions draw every layer directly).
@@ -2650,8 +2627,9 @@ impl Renderer {
         let mut failures = build.failures;
         let svg_layers = build.svg_layers;
         let mut planned_unsupported = build.unsupported;
+        let job = self.effects.watchdog.policy() == crate::effects::watchdog::Policy::Job;
         if self.isolate_layers {
-            layer_failures(&mut planned_unsupported, &mut failures);
+            layer_failures(&mut planned_unsupported, &mut failures, job);
         }
         if !planned_unsupported.is_empty() {
             return Err(RenderError::Unsupported(planned_unsupported));
@@ -2688,6 +2666,7 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("pm frame"),
             });
+        self.effects.recorded.begin_frame();
         if let Some(bracket) = &self.bracket {
             bracket.begin(&mut encoder);
         }
@@ -2713,10 +2692,11 @@ impl Renderer {
         if let Some(slices) = &mut self.effects.slices {
             slices.begin_frame();
         }
+        static SHADER_OUTPUT_CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let shader_output_cache = *SHADER_OUTPUT_CACHE
+            .get_or_init(|| std::env::var_os("PM_SHADER_OUTPUT_CACHE").is_none_or(|v| v != "0"));
         self.shaders.output.begin_frame(
-            !request.export
-                && self.effects.slices.is_none()
-                && std::env::var_os("PM_SHADER_OUTPUT_CACHE").is_none_or(|v| v != "0"),
+            !request.export && self.effects.slices.is_none() && shader_output_cache,
         );
         let prefix_key = prefix.then(|| crate::frame_prefix::PrefixKey {
             composition: composition.to_owned(),
@@ -2760,13 +2740,13 @@ impl Renderer {
                 shaders: &mut self.shaders,
                 fallback_pending: Vec::new(),
                 text: &mut self.text_gpu,
+                texts: crate::exec::text_plans(&plan),
                 precision,
                 working: color.working,
                 blend_domain: color.blend_domain,
                 export: request.export,
                 final_frame: request.export
                     || matches!(request.output_kind, crate::request::OutputKind::Final),
-                exact_region: request.exact_region(),
                 depth_id: depth_id.is_some(),
                 vector_trim: vector_trim_limits
                     .filter(|_| {
@@ -2790,24 +2770,11 @@ impl Renderer {
                 comps: Vec::new(),
                 groups: prefix.then_some(&mut self.groups),
             };
-            let media = (prefix_key.is_none()
-                && rows == SnapshotRows::TopDown
-                && region.is_none()
-                && depth_id.is_none()
-                && pre_tone.is_none()
-                && request.output_tone.is_none()
-                && color.working == WorkingEncoding::Standard
-                && target.format() == working_format(precision)
-                && target.format() != wgpu::TextureFormat::Rgba8Unorm)
-                .then(|| exec.full_frame_media(&mut encoder, &plan))
-                .flatten();
-            let direct = media.as_ref().is_some_and(|(_, direct)| *direct);
             // Generic renders flip GL rows into the caller's top-down target.
             // Standard snapshots draw directly into their readback target.
-            let pooled_gl_rows = (!direct
-                && (rows == SnapshotRows::TopDown
-                    || target.format() != working_format(precision)
-                    || request.output_tone.is_some()))
+            let pooled_gl_rows = (rows == SnapshotRows::TopDown
+                || target.format() != working_format(precision)
+                || request.output_tone.is_some())
             .then(|| {
                 exec.pool.take(
                     exec.device,
@@ -2820,12 +2787,7 @@ impl Renderer {
             let gl_rows = pooled_gl_rows.as_ref().unwrap_or(target);
             // The viewer's frames draw from the kept bottom of the last one
             // when they start with the same draws (`crate::frame_prefix`).
-            let (resolved, kept_legend) = if let Some((resolved, _)) = media {
-                if !direct {
-                    exec.draw_pass(&mut encoder, &plan, &resolved, None, gl_rows, true);
-                }
-                (resolved, Vec::new())
-            } else if let Some(key) = prefix_key {
+            let (resolved, kept_legend) = if let Some(key) = prefix_key {
                 if crate::composite::has_nodes(&plan) {
                     exec.render_comp_nodes(
                         &mut encoder,
@@ -2870,7 +2832,7 @@ impl Renderer {
             // keeps drawing the rest of the frame instead.
             if self.isolate_layers {
                 let mut unsupported = std::mem::take(&mut exec.unsupported);
-                layer_failures(&mut unsupported, &mut exec.failures);
+                layer_failures(&mut unsupported, &mut exec.failures, job);
                 exec.unsupported = unsupported;
             }
             let held = exec.effects.watchdog.take_held();
@@ -2883,9 +2845,7 @@ impl Renderer {
                 && exec.effects.fallback.fatal.is_none()
                 && !held
                 && !abandoned;
-            if complete && direct {
-                exec.draw_pass(&mut encoder, &plan, &resolved, None, target, true);
-            } else if complete && pooled_gl_rows.is_some() {
+            if complete && pooled_gl_rows.is_some() {
                 if let Some(pre_tone) = pre_tone {
                     exec.finish_color(
                         &mut encoder,
@@ -2944,6 +2904,7 @@ impl Renderer {
                 (pending, held),
             )
         };
+        self.effects.reduced = None;
         let (pending, held) = pending;
         if let Some(timer) = timer {
             self.effects.watchdog.finish(&mut encoder, timer);
@@ -2960,7 +2921,10 @@ impl Renderer {
         if let Some(slices) = &mut self.effects.slices {
             slices.admit();
         }
-        let last = self.queue.submit([encoder.finish()]);
+        let last = encoder.finish();
+        let started = std::time::Instant::now();
+        let last = self.queue.submit([last]);
+        self.effects.recorded.frame_submitted(started);
         self.effects.watchdog.submitted(&self.queue);
         let abandoned = if let Some(slices) = &mut self.effects.slices {
             let (device, queue, watchdog) = (&self.device, &self.queue, &mut self.effects.watchdog);
@@ -3144,17 +3108,6 @@ impl Renderer {
         }
     }
 
-    /// Bytes [`Self::read_rgba_reusing`], [`Self::give_rgba`] and
-    /// [`Self::recycle`] keep for the next frame: the staging buffer, the
-    /// frame target and the pixels.
-    pub fn frame_reuse_bytes(&self) -> u64 {
-        let r = &self.frame_reuse;
-        r.readback.capacity_bytes()
-            + r.target.as_ref().map_or(0, |t| t.bytes())
-            + r.rgba.as_ref().map_or(0, |v| (v.capacity() * 4) as u64)
-            + self.source_reuse.bytes()
-    }
-
     /// Drops what [`Self::read_rgba_reusing`], [`Self::give_rgba`] and
     /// [`Self::recycle`] kept (at the end of an export, after a one-off
     /// frame, and on [`Self::trim`]).
@@ -3173,28 +3126,6 @@ impl Renderer {
             .map(|t| pm_gpu::readback::read_f32(&self.device, &self.queue, &t.texture))
             .transpose()
             .map_err(Into::into)
-    }
-
-    /// Section 9's pass-through candidate: when the frame is one video
-    /// source drawn 1:1 over the whole output (no transform, crop,
-    /// resampling, or opacity), the source, its time, and the frame facts
-    /// `pm_color::chroma::pass_through` needs. The exporter then compares
-    /// the source's format, range, subsampling, and siting with the output
-    /// and copies its Y′CbCr planes when they match. `None` for any other
-    /// frame.
-    pub fn pass_through(
-        &mut self,
-        document: &Document,
-        composition: &str,
-        time: Ticks,
-        request: &RenderRequest,
-        assets: &dyn AssetResolver,
-    ) -> Result<Option<PassThrough>, RenderError> {
-        let footage = self.footage(document, composition, time, request, assets)?;
-        Ok(footage.candidate.map(|mut candidate| {
-            candidate.facts.untransformed &= request.region.is_none();
-            candidate
-        }))
     }
 
     /// The canvas raster of one text or captions layer at composition time
@@ -3341,6 +3272,7 @@ impl Renderer {
             .and_then(|id| Comp::resolve(document, id).ok())
             .unwrap_or_else(|| comp.clone());
         let seconds = comp.seconds_at(time.get());
+        let _ = crate::shader_layers::plan::prewarm_active_shaders(document, composition, seconds);
         let (w, h) = (request.output_size.width, request.output_size.height);
         let scale = request
             .scale
@@ -3406,38 +3338,42 @@ fn project_settings(root: &pm_model::Node) -> Result<ColorSettings, RenderError>
 /// Why the pinned built-in programs can't draw: one sentence a person can
 /// read, then a blank line and every program's own message.
 fn pinned_failure(pinned: &[pm_protocol::error::EngineError]) -> String {
-    let process = pm_glsl::FailureStage::CompilerProcess.name();
-    let summary = if pinned.iter().any(|f| f.message.contains(process)) {
-        "Effects can't draw: the shader compiler (pm-glsl-compiler) didn't start.".to_owned()
-    } else {
-        let mut names: Vec<String> = Vec::new();
-        for f in pinned {
-            if let pm_protocol::error::ErrorScope::Definition { definition } = &f.scope {
-                let id = definition.as_str();
-                let id = id.strip_prefix("pm.history.main.").unwrap_or(id);
-                let id = id
-                    .rsplit_once('.')
-                    .filter(|(_, v)| v.parse::<u32>().is_ok())
-                    .map_or(id, |(id, _)| id);
-                if !names.iter().any(|n| n == id) {
-                    names.push(id.to_owned());
-                }
+    let mut names: Vec<String> = Vec::new();
+    for f in pinned {
+        if let pm_protocol::error::ErrorScope::Definition { definition } = &f.scope {
+            let id = definition.as_str();
+            let id = id.strip_prefix("pm.history.main.").unwrap_or(id);
+            let id = id
+                .rsplit_once('.')
+                .filter(|(_, v)| v.parse::<u32>().is_ok())
+                .map_or(id, |(id, _)| id);
+            if !names.iter().any(|n| n == id) {
+                names.push(id.to_owned());
             }
         }
-        let more = match names.len().saturating_sub(3) {
-            0 => String::new(),
-            n => format!(" and {n} more"),
-        };
-        names.truncate(3);
-        format!("Built-in effects can't draw: {}{more}.", names.join(", "))
+    }
+    let more = match names.len().saturating_sub(3) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
     };
+    names.truncate(3);
+    let summary = format!("Built-in effects can't draw: {}{more}.", names.join(", "));
     let details: Vec<_> = pinned.iter().map(|f| f.message.as_str()).collect();
     format!("{summary}\n\n{}", details.join("\n"))
 }
 
-/// Moves layer-scoped refusals into per-layer failures.
-fn layer_failures(unsupported: &mut Vec<Unsupported>, failures: &mut Vec<LayerFailure>) {
+/// Moves layer-scoped refusals into per-layer failures. A `job` keeps those
+/// that only say a compiler failed this time: its picture stands for the
+/// project, which draws them.
+fn layer_failures(
+    unsupported: &mut Vec<Unsupported>,
+    failures: &mut Vec<LayerFailure>,
+    job: bool,
+) {
     unsupported.retain(|u| {
+        if job && matches!(u.feature, Feature::ShaderUnbuilt(_)) {
+            return true;
+        }
         let Some(layer) = &u.layer else { return true };
         failures.push(LayerFailure {
             composition: u.composition.clone().unwrap_or_default(),
@@ -3593,6 +3529,70 @@ mod vector_trim_tests {
             after.get(Counter::VectorCacheMisses)
         );
     }
+
+    /// The frames of playback draw large rasters, coverage and targets into
+    /// memory the frames before them left as it was.
+    #[test]
+    fn playback_in_reused_memory_keeps_every_bit() {
+        let gpu = pm_gpu::Gpu::new("reused playback memory").unwrap();
+        let (w, h) = (1280, 720);
+        let document = |frame: u32| {
+            let star = |id, x, y, w: u32, h: u32, color| {
+                let star = json!({
+                    "shape": "star", "color": color, "w": w, "h": h, "points": 7, "stroke": 0,
+                });
+                layer(id, "shape", star, x, y, 2.)
+            };
+            let mut soft = star("soft", 650., 350., 1070 + 7 * frame, 650, "#de8832a0");
+            soft["fx"] = json!([{
+                "id": "soften", "type": "blur", "version": 1, "on": true,
+                "p": { "amount": ch(json!(18.)) },
+            }]);
+            let front = star("front", 610., 370., 905 - 11 * frame, 640 - 3 * frame, "#407db5a0");
+            let mut p = project(w, h, 2., solid_fill("#434c54"), vec![front, soft]);
+            p["colorDepth"] = json!(32);
+            load(&p)
+        };
+        let request = RenderRequest::at_scale(Size::new(2 * w, 2 * h), 1., Precision::Float32);
+        let draw = |renderer: &mut Renderer, frame| {
+            let doc = document(frame);
+            renderer.set_main_effects_for_document(&doc).unwrap();
+            let frame = renderer
+                .render(&doc, "Ptest-root", Ticks::ZERO, &request, &crate::MapResolver::default())
+                .unwrap();
+            assert!(frame.failures.is_empty(), "{:?}", frame.failures);
+            pm_gpu::readback::read_raw(renderer.device(), renderer.queue(), &frame.color.texture)
+                .unwrap()
+        };
+        let renderer = || Renderer::new(gpu.device.clone(), gpu.queue.clone());
+        let mut playing = renderer();
+        playing.set_playback_retention(256 << 20, 0);
+        // Each frame's rasters are gone once the next is drawn.
+        playing.set_vector_cache_budget(1 << 20, 4096);
+        for frame in 0..6 {
+            #[cfg(target_os = "macos")]
+            {
+                let kept = playing.pool.blocks().idle_bytes();
+                assert!(frame < 2 || kept > 0, "frame {frame} reuses memory");
+            }
+            assert!(draw(&mut playing, frame) == draw(&mut renderer(), frame), "frame {frame}");
+        }
+        // Counted with the pool's targets, and freed with them (Metal heap
+        // block pooling is macOS-only; Linux still verifies bit-exact frames above).
+        #[cfg(target_os = "macos")]
+        {
+            let idle = |r: &Renderer| r.pool.blocks().idle_bytes();
+            let (kept, total) = (idle(&playing), playing.target_pool_bytes());
+            assert!(kept > 0 && total >= kept);
+            playing.pool.blocks().trim(kept / 2);
+            assert!(idle(&playing) <= kept / 2);
+            assert_eq!(playing.target_pool_bytes(), total - kept + idle(&playing));
+            playing.set_playback_target_budget(24 << 20, 24 << 20, 0);
+            assert!(idle(&playing) <= 36 << 20, "a smaller grant");
+            playing.trim(0);
+            assert_eq!(idle(&playing), 0, "memory pressure, or playback stopped");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3639,16 +3639,6 @@ mod pinned_failure_tests {
     }
     #[test]
     fn the_status_reads_as_one_sentence_with_every_message_after_it() {
-        let missing = super::pinned_failure(&[failure(
-            "pm.history.main.blur.2",
-            "The shader of pm.history.main.blur.2 compiles in WebGL but not in the native engine's pipeline (compiler-process: cannot start pm-glsl-compiler).",
-        )]);
-        let (first, rest) = missing.split_once("\n\n").unwrap();
-        assert_eq!(
-            first,
-            "Effects can't draw: the shader compiler (pm-glsl-compiler) didn't start."
-        );
-        assert!(rest.contains("pm.history.main.blur.2"));
         let named = super::pinned_failure(&[
             failure("pm.history.main.blur.2", "a (naga-msl: x)."),
             failure("blur", "b (naga-msl: x)."),

@@ -71,7 +71,7 @@ impl KeyMove {
         let mut tracks = Vec::new();
         let mut limits = (f64::NEG_INFINITY, f64::INFINITY);
         for (i, layer) in index.layers.iter().enumerate() {
-            for (j, channel) in layer.channels.iter().enumerate() {
+            for (j, channel) in layer.channels().iter().enumerate() {
                 let mut affected = false;
                 for key in channel
                     .keys
@@ -111,7 +111,7 @@ impl KeyMove {
             let ids: HashSet<_> = ids.iter().map(String::as_str).collect();
             for &(i, j) in &self.tracks {
                 let layer = &index.layers[i];
-                let keys = &layer.channels[j].keys;
+                let keys = &layer.channels()[j].keys;
                 let changes = preview.layers.entry(layer.id.clone()).or_default();
                 let mut destination = HashSet::new();
                 for key in keys.iter().filter(|key| ids.contains(key.id.as_str())) {
@@ -138,6 +138,11 @@ struct LayerPreview {
     serial: u64,
     sample: Option<(DragSample, u64)>,
 }
+/// A publication as the client's window shows it: a native host lays its
+/// extensions' v4 `timeline.chrome` over the stored workspace
+/// (`pm_builtins::Builtins::timeline_published`).
+pub type PublicationView =
+    Arc<dyn Fn(Arc<pm_kernel::Published>) -> Arc<pm_kernel::Published> + Send + Sync>;
 /// Awaitable kernel adapter. No wait(), call_blocking(), platform or JS calls.
 /// Caller identity is injected so agent/MCP lock protections are retained.
 pub struct TimelineClient {
@@ -149,7 +154,9 @@ pub struct TimelineClient {
     active_revision: Option<u64>,
     switch_gesture: Option<u64>,
     preview: Option<LayerPreview>,
-    adopted: Option<pm_model::Value>,
+    adopted: Option<Arc<pm_model::Value>>,
+    /// How the model reads publications; absent, as the kernel stores them.
+    view: Option<PublicationView>,
     /// The snapping setting as this client last applied or wrote it
     /// (`SNAP_UNSEEN` before the first sync). A model that differs from it
     /// was toggled here; a setting that differs was changed elsewhere.
@@ -183,16 +190,27 @@ impl TimelineClient {
             switch_gesture: None,
             preview: None,
             adopted: None,
+            view: None,
             snap_seen: SNAP_UNSEEN.into(),
         };
         this.sync()?;
         Ok(this)
     }
+    /// The model reads publications through `view` from now on (its chrome
+    /// with the window's `timeline.chrome` over the stored workspace's).
+    pub fn set_view(&mut self, view: PublicationView) {
+        self.view = Some(view);
+    }
+    /// The open project's publication as the model reads it.
+    pub fn published(&self) -> Option<Arc<pm_kernel::Published>> {
+        let p = self.kernel.published(&self.project)?;
+        Some(match &self.view {
+            Some(view) => view(p),
+            None => p,
+        })
+    }
     pub fn sync(&mut self) -> Result<(), ClientError> {
-        let p = self
-            .kernel
-            .published(&self.project)
-            .ok_or(ClientError::Closed)?;
+        let p = self.published().ok_or(ClientError::Closed)?;
         self.model.sync(&p);
         self.follow_snapping();
         if self.preview.as_ref().is_some_and(|preview| {
@@ -285,25 +303,6 @@ impl TimelineClient {
             self.call_document(call, document).await?;
         }
         Ok(plan.effects)
-    }
-    /// Explicit idempotency supplied by an agent's per-writer sequence.
-    pub async fn transact_idempotent(
-        &mut self,
-        commands: Vec<pm_kernel::Command>,
-        txid: u64,
-    ) -> Result<Ack, ClientError> {
-        let request = self.model.transact(self.caller, commands, txid);
-        let ack = self
-            .kernel
-            .call(&self.project, request)
-            .await
-            .ok_or(ClientError::Closed)?
-            .map_err(|e| ClientError::Kernel(e.to_string()))?;
-        self.sync()?;
-        if let Reply::Throw(e) = &ack.reply {
-            return Err(ClientError::Rejected(e.to_string()));
-        }
-        Ok(ack)
     }
     pub async fn begin_drag(&mut self, kind: DragKind) -> Result<(), ClientError> {
         if self.active.is_some() || self.preview.is_some() {
@@ -478,10 +477,7 @@ impl TimelineClient {
     }
     fn preview_sample(&mut self, sample: DragSample) -> Result<Ack, ClientError> {
         use pm_model::{Document, Op, Patch};
-        let p = self
-            .kernel
-            .published(&self.project)
-            .ok_or(ClientError::Closed)?;
+        let p = self.published().ok_or(ClientError::Closed)?;
         if !self.model.follows_snapshot(&p.snapshot) {
             self.model.sync(&p);
         }
@@ -547,7 +543,6 @@ impl TimelineClient {
                     doc_id: p.snapshot.doc_id,
                     revision: document.revision(),
                     document: std::sync::Arc::new(document),
-                    extension_bundle: p.snapshot.extension_bundle.clone(),
                 },
                 gain_commands: preview.gain.then(|| commands.clone().into()),
                 trimmed,
@@ -569,11 +564,7 @@ impl TimelineClient {
         let root = p.snapshot.root().ok_or(ClientError::Closed)?;
         let mut ops = Vec::with_capacity(starts.len());
         for command in &commands {
-            let pm_kernel::Command::Layer(pm_kernel::LayerCommand::Set {
-                layer_id: id,
-                patch,
-            }) = command
-            else {
+            let pm_kernel::Command::Layer(pm_kernel::LayerCommand::Set { layer_id: id, patch }) = command else {
                 continue;
             };
             let Some(from) = patch.from else { continue };
@@ -590,10 +581,7 @@ impl TimelineClient {
             if let Some(duration) = patch.duration {
                 let mut duration_path = path.clone();
                 duration_path.push("dur".into());
-                ops.push(Op::Leaf(Patch::set(
-                    duration_path,
-                    pm_model::Value::Number(duration),
-                )));
+                ops.push(Op::Leaf(Patch::set(duration_path, pm_model::Value::Number(duration))));
             }
             path.push("from".into());
             ops.push(Op::Leaf(Patch::set(path, pm_model::Value::Number(from))));
@@ -614,7 +602,6 @@ impl TimelineClient {
                 doc_id: p.snapshot.doc_id,
                 revision,
                 document: std::sync::Arc::new(document),
-                extension_bundle: p.snapshot.extension_bundle.clone(),
             },
         });
         Ok(preview_ack(p.revision()))
@@ -729,7 +716,9 @@ impl TimelineClient {
             let _ = self.call(GestureCall::Commit { gesture: old }.into()).await;
         }
         self.sync()?;
-        let ack = self.call(GestureCall::Begin { label }.into()).await?;
+        let ack = self
+            .call(GestureCall::Begin { label }.into())
+            .await?;
         let Reply::Gesture(id) = ack.reply else {
             return Err(ClientError::Rejected("gesture acknowledgement".into()));
         };
@@ -787,12 +776,13 @@ impl TimelineClient {
     /// Adopt view facts another client of this project persisted. Rows depend
     /// on them, so a native surface and the panel worker must agree.
     pub fn adopt_view(&mut self) -> Result<bool, ClientError> {
-        let p = self
-            .kernel
-            .published(&self.project)
-            .ok_or(ClientError::Closed)?;
+        let p = self.published().ok_or(ClientError::Closed)?;
         let view = p.ui_state.timeline.clone();
-        if self.adopted.as_ref() == Some(&view) {
+        if self
+            .adopted
+            .as_ref()
+            .is_some_and(|a| Arc::ptr_eq(a, &view) || a == &view)
+        {
             return Ok(false);
         }
         self.adopted = Some(view);
@@ -810,74 +800,49 @@ impl TimelineClient {
             self.model.track_snap_disabled = !on;
         }
     }
-    /// [`publish_view`](Self::publish_view) when the view differs from the
-    /// one published: every view the panel draws from (the mode, the graph,
-    /// reveals) follows whatever changed the model, menu, key or control.
-    pub async fn publish_view_if_changed(&self) -> Result<(), ClientError> {
-        self.publish_view().await
-    }
-    pub async fn publish_view(&self) -> Result<(), ClientError> {
-        self.publish_view_from(self.kernel.state()).await
-    }
-    /// [`Self::publish_view`], patching `state` first. The view facts are a
-    /// patch on the project's UI entry as read: when another write moved the
-    /// state on meanwhile (the editor writes it on most changes), the patch
-    /// is made again on the state as it is now, so nothing either wrote is
-    /// lost (PM-476: a fast run of text boxes left the stale write's raw
-    /// error in the status line).
-    pub async fn publish_view_from(
-        &self,
-        mut state: std::sync::Arc<pm_kernel::state::StateSnapshot>,
-    ) -> Result<(), ClientError> {
-        use pm_kernel::state::{STATE_CHANGED, StateOp, StateTransaction};
-        const TRIES: usize = 8;
-        for attempt in 1..=TRIES {
-            let old = state.ui.get(&self.project).cloned().unwrap_or_default();
-            let next = self.model.patch_ui(&old);
-            // A toggle made here becomes the person's setting, for every
-            // project and the next launch.
-            let snapping = !self.model.track_snap_disabled;
-            let toggled = self.snap_seen.load(std::sync::atomic::Ordering::Relaxed)
-                != snap_code(snapping)
-                && snapping_setting(&state) != snapping;
-            if next == old && !toggled && self.kernel.state().revision == state.revision {
-                return Ok(());
-            }
-            let mut ops = vec![StateOp::Ui {
-                project: self.project.clone(),
-                next,
-            }];
-            if toggled {
-                ops.push(StateOp::Setting {
-                    key: crate::SNAPPING_SETTING.into(),
-                    value: Some(pm_model::Value::Bool(snapping)),
-                });
-            }
-            let written = self
-                .kernel
-                .state_transaction(StateTransaction {
-                    expected_revision: Some(state.revision),
-                    ops,
-                })
-                .await
-                .ok_or(ClientError::Closed)?;
-            match written {
-                Ok(_) => {
-                    if toggled {
-                        self.snap_seen
-                            .store(snap_code(snapping), std::sync::atomic::Ordering::Relaxed);
-                    }
-                    return Ok(());
-                }
-                Err(pm_kernel::KernelFailure::Storage(m))
-                    if m == STATE_CHANGED && attempt < TRIES =>
-                {
-                    state = self.kernel.state();
-                }
-                Err(e) => return Err(ClientError::Kernel(e.to_string())),
-            }
+    /// Writes what this client changed in the view (the mode, the graph,
+    /// reveals), whether a menu, key or control changed it, then follows the
+    /// view as stored. Only its own changes are written: the canvas, the
+    /// header and the editor all write the project's view, and none of them
+    /// puts back what another chose meanwhile.
+    pub async fn publish_view(&mut self) -> Result<(), ClientError> {
+        use pm_kernel::state::{StateOp, StateTransaction};
+        let base = self.model.ui_read();
+        let next = self.model.patch_ui(&base);
+        // A toggle made here becomes the person's setting, for every
+        // project and the next launch.
+        let snapping = !self.model.track_snap_disabled;
+        let toggled = self.snap_seen.load(std::sync::atomic::Ordering::Relaxed)
+            != snap_code(snapping)
+            && snapping_setting(&self.kernel.state()) != snapping;
+        if next == base && !toggled {
+            return Ok(());
         }
-        unreachable!("the last try returns")
+        let mut ops = vec![StateOp::UiMerge {
+            project: self.project.clone(),
+            base,
+            next,
+        }];
+        if toggled {
+            ops.push(StateOp::Setting {
+                key: crate::SNAPPING_SETTING.into(),
+                value: Some(pm_model::Value::Bool(snapping)),
+            });
+        }
+        self.kernel
+            .state_transaction(StateTransaction {
+                ops,
+                ..Default::default()
+            })
+            .await
+            .ok_or(ClientError::Closed)?
+            .map_err(|e| ClientError::Kernel(e.to_string()))?;
+        if toggled {
+            self.snap_seen
+                .store(snap_code(snapping), std::sync::atomic::Ordering::Relaxed);
+        }
+        self.model.reread_ui();
+        self.sync()
     }
     /// The host awaits disposal before retiring/replacing a panel. Drop never
     /// blocks the main thread and cannot silently cancel a kernel lease.

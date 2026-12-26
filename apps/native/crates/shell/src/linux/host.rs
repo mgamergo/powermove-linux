@@ -81,7 +81,7 @@ pub struct Host {
     frame: [f64; 4],
     restore_frame: [f64; 4],
     maximized: bool,
-    window: Option<AnyWindowHandle>,
+    pub window: Option<AnyWindowHandle>,
     scale_factor: f32,
     mouse: Cell<(f32, f32)>,
     fullscreen: bool,
@@ -461,6 +461,10 @@ impl Host {
         if *self.menu_state.borrow() != *state {
             self.menu_state.replace(state.clone());
         }
+    }
+
+    pub(crate) fn shortcut_chord(&self, _token: u64) -> Option<String> {
+        None
     }
 
     pub fn focus_canvas(&mut self) {

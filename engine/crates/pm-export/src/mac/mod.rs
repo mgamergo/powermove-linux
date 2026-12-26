@@ -2,6 +2,7 @@
 
 mod alpha;
 mod cf;
+pub mod cutout;
 pub mod pixbuf;
 pub mod reader;
 mod vt;
@@ -159,31 +160,6 @@ fn keep_failed(temp: &std::path::Path, problems: &[String]) {
     if std::fs::create_dir_all(&folder).is_ok() && std::fs::copy(temp, &kept).is_ok() {
         let _ = std::fs::write(kept.with_extension("txt"), problems.join("\n"));
         eprintln!("kept the failed file at {}", kept.display());
-    }
-}
-
-/// Holds a written QuickTime-family file to what the export asked for and
-/// to the `evidence` of the frames its encoder was handed: the container,
-/// the tags, the sound, the timecode, and every frame's picture.
-pub fn verify_file(
-    path: &std::path::Path,
-    spec: &ExportSpec,
-    evidence: Evidence,
-    audio_frames: u64,
-    cancel: Option<&AtomicBool>,
-) -> Result<verify::VerifyReport, Error> {
-    let (report, problems) = examine(
-        path,
-        spec,
-        evidence,
-        audio_frames,
-        cancel,
-        &AtomicU64::new(0),
-    )?;
-    if problems.is_empty() {
-        Ok(report)
-    } else {
-        Err(Error::Verify(problems.join("; ")))
     }
 }
 

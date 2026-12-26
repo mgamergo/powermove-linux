@@ -33,6 +33,18 @@ pub trait EngineHook: Send + Sync {
         Ok(())
     }
     fn capture(&self, request: &CaptureRequest) -> Result<Value>;
+    /// The box each layer draws in at its time (composition pixels, as
+    /// placed): `[left, top, right, bottom]`, or null when it draws nothing.
+    fn layer_boxes(
+        &self,
+        _project: &str,
+        _document: u64,
+        _revision: u64,
+        _comp: &str,
+        _layers: &[(String, f64)],
+    ) -> Result<Vec<Option<[f64; 4]>>> {
+        Err(Error::unavailable("native layer bounds"))
+    }
     fn extension_probe(
         &self, _project: &str, _document: u64, _revision: u64, _ids: &[String],
     ) -> Result<Value> {
@@ -59,6 +71,16 @@ pub trait EngineHook: Send + Sync {
     ) -> Result<Value> {
         self.capture(request)
     }
+    /// [`Self::capture_snapshot`] that stops drawing when `stop` says so
+    /// (pm.watch: the script's Stop, its time running out, the run ending).
+    fn capture_snapshot_until(
+        &self,
+        request: &CaptureRequest,
+        snapshot: &crate::services::FrozenProject,
+        _stop: &crate::media_tools::Stop,
+    ) -> Result<Value> {
+        self.capture_snapshot(request, snapshot)
+    }
     fn scene3d_assets(
         &self,
         _snapshot: &crate::services::FrozenProject,
@@ -72,6 +94,20 @@ pub trait EngineHook: Send + Sync {
         Err(Error::unavailable(
             "engine original media resolver and evaluated source timing",
         ))
+    }
+    /// Writes a movie to `out` with only the subject of the source left, from
+    /// `range.0` to `range.1` seconds of it, at the source's own times.
+    /// `subject`: "person", "object" or "auto".
+    fn cut_out(
+        &self,
+        _: &crate::services::MediaRequest,
+        _out: &std::path::Path,
+        _range: (f64, f64),
+        _subject: &str,
+        _progress: &dyn Fn(f64),
+        _stop: &crate::media_tools::Stop,
+    ) -> Result<crate::services::Cutout> {
+        Err(Error::unavailable("engine subject cutout"))
     }
     fn probe(
         &self,
@@ -148,14 +184,20 @@ pub trait EngineHook: Send + Sync {
             "engine labelled contact-sheet assembler",
         ))
     }
-    fn composition_sheet(
+    /// The sheets in order. One may come back with a finished prefix of its
+    /// cells, and the sheets after it not at all: the time ran out there.
+    fn composition_sheets(
         &self,
-        request: &crate::media_tools::SheetRequest,
-    ) -> Result<crate::media_tools::SheetOutput> {
-        Ok(crate::media_tools::SheetOutput {
-            image: self.sheet(request)?,
-            completed: request.cells.len(),
-        })
+        sheets: &[crate::media_tools::SheetRequest],
+    ) -> Result<Vec<crate::media_tools::SheetOutput>> {
+        let whole = |request: &crate::media_tools::SheetRequest| {
+            Ok(crate::media_tools::SheetOutput {
+                image: self.sheet(request)?,
+                completed: request.cells.len(),
+                left_out: vec![],
+            })
+        };
+        sheets.iter().map(whole).collect()
     }
     fn waveform(
         &self,
@@ -182,6 +224,11 @@ pub trait EngineHook: Send + Sync {
     fn beats(&self, _: &crate::media_tools::BeatsRequest) -> Result<Value> {
         Err(Error::unavailable("engine beat reading"))
     }
+    /// What a span sounds like, mono at the rate asked, with where it holds
+    /// speech, music and silence and how loud it is (`pm.watch`).
+    fn sound(&self, _: &crate::media_tools::SoundRequest) -> Result<crate::media_tools::Sound> {
+        Err(Error::unavailable("engine span sound"))
+    }
 }
 /// The running app's panels and workspace (open_panel, get_panel_state,
 /// interact_panel, capture_panel, computer_use_panel, set_panel_layout and the
@@ -191,6 +238,8 @@ pub type AgentGrants = Arc<dyn Fn(&str) -> Option<(String, String)> + Send + Syn
 pub type AgentWorkspace = Arc<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>;
 /// The project a grant token's run was started from (none for an app thread).
 pub type AgentProjects = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+/// Where the person was as they last told a grant token's run something.
+pub type AgentAsked = Arc<dyn Fn(&str) -> Option<pm_agents::launch::Asked> + Send + Sync>;
 pub trait SurfaceHook: Send + Sync {
     fn call(&self, tool: &str, project: Option<&str>, args: &Value) -> Result<Value>;
 }
@@ -284,6 +333,7 @@ pub struct Automation {
     pub agent_grants: Option<AgentGrants>,
     pub agent_workspace: Option<AgentWorkspace>,
     pub agent_projects: Option<AgentProjects>,
+    pub agent_asked: Option<AgentAsked>,
     pub media_registry: Option<Arc<dyn crate::media::MediaRegistry>>,
     pub media_importer: Option<Arc<dyn crate::services::MediaImporter>>,
     pub speech: Option<Arc<dyn crate::services::Speech>>,
@@ -365,6 +415,7 @@ impl Automation {
             agent_grants: None,
             agent_workspace: None,
             agent_projects: None,
+            agent_asked: None,
             media_registry: None,
             media_importer: None,
             speech: None,
@@ -416,7 +467,7 @@ impl Automation {
         }
     }
     /// The script API's live registry for `project` (the app's when none).
-    pub fn script_registry(&self, project: Option<&str>) -> Arc<crate::script::Registry> {
+    pub fn script_registry(&self, project: Option<&str>) -> crate::script::Registry {
         crate::script::registry(&self.state(), project)
     }
     /// The headless binary's own kernel; none when attached to the app's actor.
@@ -674,33 +725,6 @@ impl Automation {
         }
         Ok(identity)
     }
-    pub fn project_memory(
-        &mut self,
-        id: &str,
-        args: &Value,
-        writer: u32,
-    ) -> Result<pm_model::Value> {
-        let view = self.view(id)?;
-        let document = view.document;
-        let prepared = crate::memory_admission::prepare(
-            view.snapshot
-                .root()
-                .ok_or_else(|| Error::invalid("Missing document"))?,
-            args,
-        )?;
-        match prepared {
-            crate::memory_admission::Prepared::Read(value) => Ok(value),
-            crate::memory_admission::Prepared::Write(call) => {
-                let ack = self.call(
-                    id,
-                    Request::new(Caller::realm(writer, 1, Origin::Mcp), call)
-                        .with_document(document),
-                )?;
-                crate::memory_admission::result(ack)
-            }
-        }
-    }
-
     pub fn read_document(&self, id: &str) -> Result<Value> {
         document_json(&self.view(id)?.snapshot)
     }
@@ -872,10 +896,27 @@ impl Automation {
                 scratch
                     .transact(label, origin, &commands)
                     .map_err(Error::kernel)?;
-                WriteBody::Ops(pm_model::ops::diff_node_ops(
-                    snapshot.root(),
-                    scratch.snapshot().root(),
-                ))
+                let planned = scratch.snapshot();
+                let mut ops =
+                    pm_model::ops::diff_node_ops(snapshot.root(), planned.root());
+                // Opening the targeted composition changes nothing in its own
+                // tree, but it does in the project.
+                let opens = commands.iter().any(|c| {
+                    matches!(
+                        c,
+                        pm_kernel::Command::Comp(pm_kernel::CompCommand::Open { .. })
+                    )
+                });
+                if opens
+                    && planned.open_comp() == snapshot.open_comp()
+                    && let Some(comp) = planned.open_comp()
+                {
+                    ops.push(pm_model::Op::Leaf(pm_model::patch::Patch::set(
+                        vec!["compId".into()],
+                        pm_model::Value::from(comp.as_str()),
+                    )));
+                }
+                WriteBody::Ops(ops)
             }
             (_, body) => body,
         };
@@ -1110,31 +1151,28 @@ impl Automation {
             .map_err(|e| Error::conflict(e.message))?;
         Ok(ack.revision)
     }
-    /// A human edit can arrive between grouping the script and undoing it.
-    /// Check both ownership since the mark and the entry at the point of undo.
-    pub(crate) fn undo_since(&mut self, id: &str, mark: &ActorHistoryMark) -> Result<u64> {
-        let conflict = || Error::conflict("History changed during the script. Review the edits before undoing.");
-        let entry = self.squash(id, mark, "Agent · Script")?.ok_or_else(conflict)?;
-        let writer = mark.writer();
-        let ack = self.call(
-            id,
-            Request::new(
-                Caller::realm(writer.realm, writer.generation, Origin::Mcp),
-                pm_kernel::HistoryCall::UndoIfTop { entry },
-            ),
-        )?;
-        match ack.reply {
-            Reply::Bool(true) => Ok(ack.revision),
-            Reply::Bool(false) => Err(conflict()),
-            other => Err(Error::kernel(other)),
-        }
-    }
     pub fn undo(&mut self, id: &str, origin: Origin, writer: u32) -> Result<Ack> {
         self.call(
             id,
             Request::new(
                 Caller::realm(writer, 1, origin),
                 pm_kernel::HistoryCall::Undo,
+            ),
+        )
+    }
+    /// Takes back what `mark`'s writer changed since it, around the edits
+    /// others made meanwhile. Its answer is a [`Reply::Workspace`] when some of
+    /// it is still there, under an edit someone made to the same thing.
+    pub fn undo_since(&mut self, id: &str, mark: &ActorHistoryMark, label: &str) -> Result<Ack> {
+        let writer = mark.writer();
+        self.call(
+            id,
+            Request::new(
+                Caller::realm(writer.realm, writer.generation, Origin::Mcp),
+                pm_kernel::HistoryCall::UndoSince {
+                    mark: mark.clone(),
+                    label: label.into(),
+                },
             ),
         )
     }
@@ -1246,7 +1284,7 @@ impl Automation {
                 .ok_or_else(|| Error::invalid("output must be sdr, pq or hlg"))?,
         };
         let peak = args["masteringPeak"].as_f64().unwrap_or(1000.0);
-        let mut value = json!({"id":id,"compId":pm_kernel::new_id("C"),"compName":"Main","comps":{},"name":name,"w":w,"h":h,"fps":fps,"dur":dur,"work":[0,dur],"bg":"#000000","layers":[],"assets":{},"params":{},"markers":[]});
+        let mut value = json!({"id":id,"compId":pm_kernel::new_id("C"),"compName":"Main","comps":{},"name":name,"w":w,"h":h,"fps":fps,"dur":dur,"work":[0,dur],"bg":"#000000","layers":[],"assets":{},"params":{}});
         pm_kernel::model::set_new_project_output(&mut value, output, peak)
             .map_err(Error::invalid)?;
         if let Some(host) = self.app() {
@@ -1689,7 +1727,7 @@ impl Automation {
         #[cfg(target_os = "linux")]
         let (bundle, readable) = {
             let mut bundle = bundle;
-            let readable = bundle.preserve_project_records(&view.snapshot);
+            let readable = bundle.preserve_project_records(&plan.extension_bundle());
             (bundle, readable)
         };
         bundle.add_to(&mut plan).map_err(Error::invalid)?;
@@ -1699,6 +1737,7 @@ impl Automation {
                 "original media unavailable for complete portable project export",
             ));
         }
+        bundle.trust_all(&self.profile);
         let mut result = json!({"path":path,"projectId":id});
         #[cfg(target_os = "linux")]
         if !readable {
@@ -1753,7 +1792,7 @@ mod tests {
                 .unwrap();
             }
         }
-        let mut writer = crate::Automation::new(source, exports.clone()).unwrap();
+        let mut writer = crate::Automation::new(source.clone(), exports.clone()).unwrap();
         let reply = writer
             .library_action(pm_kernel::session::ShellCall::PrepareOpen {
                 id: "demo".into(),
@@ -1786,6 +1825,7 @@ mod tests {
         );
         assert!(bundle.files("store-demo").is_none());
         assert!(bundle.files("toy").unwrap().contains_key("index.ts"));
+        assert!(bundle.trusted("toy", &source), "one's own project asks");
 
         let mut reader = crate::Automation::new(recipient.clone(), exports).unwrap();
         let opened = reader.open_file("received", path).unwrap();
@@ -1798,11 +1838,25 @@ mod tests {
             let copy = pm_kernel::project_io::open_project(
                 std::path::Path::new(copied["path"].as_str().unwrap()),
                 Default::default(),
-            ).unwrap();
+            )
+            .unwrap();
             let preserved = Bundle::read(&copy.file.envelope.extra).unwrap();
             assert_eq!(copied["requiredExtensions"], json!(preserved.entries));
             assert_eq!(preserved.files("toy"), bundle.files("toy"));
             assert!(!recipient.join("extensions").exists());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            // No tool answers for the person: not opening it, not exporting it.
+            let again = reader.export_project("received").unwrap();
+            let again = pm_kernel::project_io::open_project(
+                &PathBuf::from(again["path"].as_str().unwrap()),
+                Default::default(),
+            )
+            .unwrap();
+            let again = Bundle::read(&again.file.envelope.extra).unwrap();
+            assert!(again.files("toy").is_none());
+            assert!(!bundle.trusted("toy", &recipient));
         }
         let document = reader.read_document("received").unwrap();
         assert_eq!(document["layers"][0]["fx"][0]["type"], "toy.tint");
@@ -2102,7 +2156,6 @@ mod retired_archive_projection_tests {
             doc_id: 0,
             revision: 0,
             document: std::sync::Arc::new(pm_model::Document::new(Some(value), 0)),
-            extension_bundle: Default::default(),
         };
         let p = super::document_json(&snapshot).unwrap();
         assert!(p.get("native3dHistoryArchive").is_none());

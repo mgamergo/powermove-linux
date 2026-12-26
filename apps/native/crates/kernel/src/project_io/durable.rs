@@ -307,13 +307,41 @@ impl Eq for FileVersion {}
 pub struct HeldFile {
     file: File,
     proven: std::sync::Mutex<Option<FileStat>>,
+    /// The media ranges this file's index listed, and the state it was read
+    /// in. Only locates ranges: their bytes are still hashed as they are read.
+    ranges: std::sync::Mutex<Option<(FileStat, Arc<[MediaRange]>)>>,
+}
+/// Where one item's bytes sit in a PMV4 file, by its index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MediaRange {
+    pub offset: u64,
+    pub length: u64,
+    pub sha256: String,
 }
 impl HeldFile {
     pub(crate) fn new(file: File) -> Arc<Self> {
         Arc::new(Self {
             file,
             proven: std::sync::Mutex::new(None),
+            ranges: std::sync::Mutex::new(None),
         })
+    }
+    /// The ranges of this file in state `now`, read with `read` once per
+    /// state. `None` when they cannot be read.
+    pub(crate) fn ranges(
+        &self,
+        now: &FileStat,
+        read: impl FnOnce() -> Option<Vec<MediaRange>>,
+    ) -> Option<Arc<[MediaRange]>> {
+        let mut ranges = self.ranges.lock().unwrap();
+        if let Some((at, ranges)) = ranges.as_ref()
+            && at == now
+        {
+            return Some(ranges.clone());
+        }
+        let read: Arc<[MediaRange]> = read()?.into();
+        *ranges = Some((now.clone(), read.clone()));
+        Some(read)
     }
     pub(crate) fn file(&self) -> &File {
         &self.file
@@ -2133,7 +2161,14 @@ fn judged_for_retirement(mut version: FileVersion) -> FileVersion {
 /// file with exactly the bytes the session read holds nothing it did not
 /// read.
 fn judged(displaced: &Path, expected: &FileVersion, same_file: bool) -> Option<FileVersion> {
-    FileVersion::read(displaced)
+    // A sync client can change ctime (e.g. by setting an extended attribute)
+    // while we hash the displaced file. Discard that unstable read and try
+    // once more. Only a stable, complete read can retire the previous copy.
+    let version = match FileVersion::read(displaced) {
+        Err(ProjectIoError::ChangedOnDisk) => FileVersion::read(displaced),
+        result => result,
+    };
+    version
         .ok()
         .flatten()
         .filter(|d| {

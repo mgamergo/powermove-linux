@@ -16,7 +16,7 @@
 //! hex digits are exact `n / 255`, functional channels are clamped and kept
 //! as floats.
 
-use pm_color::css::{hex, named};
+use pm_color::css::named;
 
 /// A straight-alpha sRGB color, components in 0..1.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -30,7 +30,6 @@ pub struct CanvasColor {
 impl CanvasColor {
     /// Canvas2D's initial `fillStyle` and `strokeStyle`.
     pub const BLACK: Self = Self::rgba8(0, 0, 0, 255);
-    pub const WHITE: Self = Self::rgba8(255, 255, 255, 255);
     pub const TRANSPARENT: Self = Self::rgba8(0, 0, 0, 0);
 
     pub const fn rgba8(r: u8, g: u8, b: u8, a: u8) -> Self {
@@ -70,8 +69,8 @@ pub fn parse(input: &str) -> Option<CanvasColor> {
     if s.is_empty() {
         return None;
     }
-    if let Some(digits) = s.strip_prefix('#') {
-        return hex(digits).map(|[r, g, b, a]| CanvasColor::rgba8(r, g, b, a));
+    if let Some(hex) = s.strip_prefix('#') {
+        return parse_hex(hex);
     }
     let lower = s.to_ascii_lowercase();
     if let Some(open) = lower.find('(') {
@@ -92,6 +91,30 @@ pub fn parse(input: &str) -> Option<CanvasColor> {
         // A canvas that is not in a document resolves currentcolor to black.
         "currentcolor" => Some(CanvasColor::BLACK),
         name => named(name).map(|[r, g, b]| CanvasColor::rgba8(r, g, b, 255)),
+    }
+}
+
+fn hex_digit(c: u8) -> Option<u8> {
+    (c as char).to_digit(16).map(|d| d as u8)
+}
+
+fn parse_hex(hex: &str) -> Option<CanvasColor> {
+    let b = hex.as_bytes();
+    let digits: Option<Vec<u8>> = b.iter().map(|&c| hex_digit(c)).collect();
+    let d = digits?;
+    let pair = |i: usize| d[i] * 16 + d[i + 1];
+    let single = |i: usize| d[i] * 17;
+    match d.len() {
+        3 => Some(CanvasColor::rgba8(single(0), single(1), single(2), 255)),
+        4 => Some(CanvasColor::rgba8(
+            single(0),
+            single(1),
+            single(2),
+            single(3),
+        )),
+        6 => Some(CanvasColor::rgba8(pair(0), pair(2), pair(4), 255)),
+        8 => Some(CanvasColor::rgba8(pair(0), pair(2), pair(4), pair(6))),
+        _ => None,
     }
 }
 
@@ -374,12 +397,5 @@ mod tests {
         assert_eq!(slot.0.to_rgba8(), [232, 226, 207, 255]);
         slot.set("");
         assert_eq!(slot.0.to_rgba8(), [232, 226, 207, 255]);
-    }
-
-    #[test]
-    fn named_table_is_sorted() {
-        // `named` binary-searches the table.
-        assert!(named("aliceblue").is_some() && named("yellowgreen").is_some());
-        assert_eq!(named("grey"), Some([128, 128, 128]));
     }
 }

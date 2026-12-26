@@ -241,6 +241,42 @@ pub enum PastedMedia {
     Image { data: Vec<u8>, png: bool },
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) type AttachmentPaste = PastedMedia;
+
+#[cfg(target_os = "linux")]
+pub(crate) fn comment_pasteboard(item: &gpui::ClipboardItem) -> Option<AttachmentPaste> {
+    use gpui::ClipboardEntry;
+    let files: Vec<_> = item
+        .entries()
+        .iter()
+        .filter_map(|entry| match entry {
+            ClipboardEntry::ExternalPaths(paths) => Some(paths.paths()),
+            _ => None,
+        })
+        .flatten()
+        .cloned()
+        .collect();
+    if !files.is_empty() {
+        return Some(PastedMedia::Files(files));
+    }
+    for entry in item.entries() {
+        if let ClipboardEntry::Image(image) = entry {
+            return Some(PastedMedia::Image {
+                data: image.bytes.clone(),
+                png: image.format == gpui::ImageFormat::Png,
+            });
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn tiff_to_png(data: &[u8]) -> Option<Vec<u8>> {
+    let rgba = image::load_from_memory(data).ok()?.to_rgba8();
+    crate::comment_attach::encode_png(rgba.width(), rgba.height(), rgba.as_raw()).ok()
+}
+
 
 /// Process-activity token on Linux. GPUI/desktop portals expose no direct
 /// equivalent of AppKit's activity token in this compile closure; the value
@@ -489,10 +525,11 @@ pub(crate) fn is_bundle_or_executable(path: &std::path::Path, metadata: &std::fs
 }
 
 /// Safely opens a local file or folder linked from agent prose.
+/// A `.pmv` project is returned (`Ok(Some(path))`) for the app to open directly.
 /// Safe regular documents/media open in their registered viewer (never as an app),
 /// plain directories open in the file manager, and executables/bundles/unknown types are
 /// revealed without executing. Run off the main thread.
-pub fn open_local_link(raw: &str) -> Result<(), &'static str> {
+pub fn open_local_link(raw: &str) -> Result<Option<PathBuf>, &'static str> {
     if lane_launch() {
         eprintln!("Powermove (lane build) would open local link: {raw}");
         if let Some(log) = std::env::var_os("PM_FAKE_URL_LOG") {
@@ -505,7 +542,7 @@ pub fn open_local_link(raw: &str) -> Result<(), &'static str> {
                 let _ = writeln!(file, "{raw}");
             }
         }
-        return Ok(());
+        return Ok(None);
     }
     const MOVED: &str = "That file couldn’t be found. It may have moved.";
     let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -514,7 +551,15 @@ pub fn open_local_link(raw: &str) -> Result<(), &'static str> {
     let metadata = std::fs::symlink_metadata(&resolved).map_err(|_| MOVED)?;
     if is_bundle_or_executable(&resolved, &metadata) {
         reveal(&resolved);
-        return Ok(());
+        return Ok(None);
+    }
+    if metadata.is_file()
+        && resolved
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pmv"))
+    {
+        return Ok(Some(resolved));
     }
     #[cfg(target_os = "linux")]
     {
@@ -522,7 +567,7 @@ pub fn open_local_link(raw: &str) -> Result<(), &'static str> {
         // Reveal an unknown type instead of letting a desktop handler run it.
         let document = resolved.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| {
             matches!(ext.to_ascii_lowercase().as_str(),
-                "pmv" | "pdf" | "txt" | "md" | "csv" | "json" | "srt" | "vtt"
+                "pdf" | "txt" | "md" | "csv" | "json" | "srt" | "vtt"
                 | "png" | "jpg" | "jpeg" | "gif" | "bmp" | "tiff" | "tif" | "svg"
                 | "webp" | "heic" | "avif" | "exr" | "mp4" | "mov" | "mkv" | "m4v"
                 | "webm" | "avi" | "wav" | "aac" | "flac" | "ogg" | "mp3" | "m4a")
@@ -537,7 +582,7 @@ pub fn open_local_link(raw: &str) -> Result<(), &'static str> {
                 .status()
                 .is_ok_and(|status| status.success())
             {
-                return Ok(());
+                return Ok(None);
             }
         }
         reveal(&resolved);
@@ -551,13 +596,13 @@ pub fn open_local_link(raw: &str) -> Result<(), &'static str> {
                 }
             }
         });
-        return Ok(());
+        return Ok(None);
     }
     #[cfg(target_os = "macos")]
     if !open_document(&resolved) {
         reveal(&resolved);
     }
-    Ok(())
+    Ok(None)
 }
 
 #[cfg(test)]

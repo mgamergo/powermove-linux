@@ -4,10 +4,15 @@
 //! Keep cuts, or Restore one as its own Undo step. Keep and Restore are
 //! `edit_video` plans (pm-mcp `cut_review`) written through the kernel;
 //! Before plays the restore inside a gesture that is cancelled when the
-//! passage ends, so it never reaches history or the saved project.
-use crate::session::Controller;
+//! passage ends, or before anything that would seal it (a save, Undo, an
+//! edit: `Controller::end_before_preview`), so it never reaches history or
+//! the saved project.
+use crate::{
+    agent_changes::{Held, hold, release_before},
+    session::Controller,
+};
 use gpui::{AppContext, Context};
-use pm_kernel::{Call, Caller, GestureCall, KernelHandle, Published, Reply, Request, WriteBody};
+use pm_kernel::{Call, Caller, KernelHandle, Published, Reply, Request, WriteBody};
 use pm_protocol::clock::TransportCommand;
 use serde_json::{Value, json};
 
@@ -18,51 +23,24 @@ pub const AROUND: f64 = 1.0;
 /// playhead goes back to when it ends.
 #[derive(Default)]
 pub struct Preview {
-    pending: Option<std::rc::Rc<()>>,
-    gesture: Option<HeldCut>,
+    gesture: Option<Held>,
     back_to: f64,
-    /// Set by the first tick that sees the run going, so a run that
+    /// Cleared by the first tick that sees the run going, so a run that
     /// has not started yet is not taken for one that ended.
     started: bool,
-}
-
-impl Preview {
-    fn accept(&mut self, pending: &std::rc::Rc<()>) -> bool {
-        self.pending
-            .take_if(|p| std::rc::Rc::ptr_eq(p, pending))
-            .is_some()
-    }
-}
-
-/// A preview may finish opening after a tab is closed or a different cut
-/// is chosen. Its temporary restore must also be cancelled in those cases.
-struct HeldCut {
-    kernel: KernelHandle,
-    project: String,
-    document: u64,
-    gesture: u64,
-}
-impl Drop for HeldCut {
-    fn drop(&mut self) {
-        drop(
-            self.kernel.call(
-                &self.project,
-                Request::new(
-                    Caller::native(),
-                    Call::Gesture(GestureCall::Cancel {
-                        gesture: self.gesture,
-                    }),
-                )
-                .with_document(self.document),
-            ),
-        );
-    }
+    /// The gesture is being opened (off the main thread).
+    opening: bool,
+    /// Something that would seal it came meanwhile: cancelled as it opens.
+    abandoned: bool,
 }
 
 /// The open composition as MCP plans edits on it.
 pub fn realized(p: &Published) -> Option<Value> {
     let value = p.snapshot.document.to_value()?;
-    pm_model::json::to_serde(&pm_model::canonical::realize_project(value)).ok()
+    serde_json::from_str(&pm_model::json::to_canonical_string(
+        &pm_model::canonical::realize_project(value),
+    ))
+    .ok()
 }
 /// The cut `id` as listed: its join time and length.
 pub fn find(p: &Value, id: &str) -> Option<Value> {
@@ -80,20 +58,17 @@ pub fn plan(p: &Published, project: &str, args: &Value) -> Result<WriteBody, Str
 fn write(
     kernel: &KernelHandle,
     project: &str,
-    published: &Published,
+    revision: u64,
     label: &str,
     body: WriteBody,
 ) -> Result<(), String> {
     let call = Call::Transact {
         label: Some(label.into()),
-        expected_revision: Some(published.revision()),
+        expected_revision: Some(revision),
         body,
     };
     match kernel
-        .call(
-            project,
-            Request::new(Caller::native(), call).with_document(published.snapshot.doc_id),
-        )
+        .call(project, Request::new(Caller::native(), call))
         .wait()
     {
         Some(Ok(ack)) => match ack.reply {
@@ -112,58 +87,18 @@ pub fn keep(
     ids: &[String],
 ) -> Result<(), String> {
     let body = plan(p, project, &json!({"operation":"keep_cuts","cutIds":ids}))?;
-    let label = if ids.len() == 1 {
-        "Keep Cut"
-    } else {
-        "Keep Cuts"
-    };
-    write(kernel, project, p, label, body)
+    let label = if ids.len() == 1 { "Keep Cut" } else { "Keep Cuts" };
+    write(kernel, project, p.revision(), label, body)
 }
 /// Restore `id` (one Undo step, "Restore Cut").
-pub fn restore(
-    kernel: &KernelHandle,
-    p: &Published,
-    project: &str,
-    id: &str,
-) -> Result<(), String> {
+pub fn restore(kernel: &KernelHandle, p: &Published, project: &str, id: &str) -> Result<(), String> {
     let body = plan(p, project, &json!({"operation":"restore_cut","cutId":id}))?;
-    write(kernel, project, p, "Restore Cut", body)
+    write(kernel, project, p.revision(), "Restore Cut", body)
 }
-/// Opens a gesture holding the cut `id` restored; its id.
-fn hold_restored(
-    kernel: &KernelHandle,
-    p: &Published,
-    project: &str,
-    id: &str,
-) -> Result<u64, String> {
+/// Opens a gesture holding the cut `id` restored.
+pub(crate) fn hold_restored(kernel: &KernelHandle, p: &Published, project: &str, id: &str) -> Result<Held, String> {
     let body = plan(p, project, &json!({"operation":"restore_cut","cutId":id}))?;
-    let call = |call: Call| {
-        kernel
-            .call(
-                project,
-                Request::new(Caller::native(), call).with_document(p.snapshot.doc_id),
-            )
-            .wait()
-    };
-    let Some(Ok(ack)) = call(Call::Gesture(GestureCall::Begin {
-        label: "Before".into(),
-    })) else {
-        return Err("The project is busy.".into());
-    };
-    let Reply::Gesture(gesture) = ack.reply else {
-        return Err("The project is busy.".into());
-    };
-    match call(Call::Gesture(GestureCall::Step {
-        gesture,
-        body,
-        replace: true,
-    })) {
-        Some(Ok(ack)) if !matches!(ack.reply, Reply::Throw(_)) => Ok(gesture),
-        _ => {
-            call(Call::Gesture(GestureCall::Cancel { gesture }));
-            Err("This cut can't be heard as it was.".into())
-        }
-    }
+    hold(kernel, project, body, "This cut can't be heard as it was.")
 }
 
 impl Controller {
@@ -173,28 +108,6 @@ impl Controller {
             return;
         };
         let project = session.project.clone();
-        // During Before the cut itself is absent. Cancel that provisional
-        // restore before looking up the next action or planning its write.
-        if self.cut_preview.gesture.is_some() {
-            self.end_cut_preview();
-            let pending = std::rc::Rc::new(());
-            self.cut_preview.pending = Some(pending.clone());
-            let sync = self.kernel.sync();
-            let settled = cx.background_spawn(async move { sync.wait() });
-            let action = action.clone();
-            cx.spawn(async move |this, cx| {
-                if settled.await.is_some() {
-                    let _ = this.update(cx, |v, cx| {
-                        if v.cut_preview.accept(&pending) {
-                            v.refresh(cx);
-                            v.cut_action(&action, cx);
-                        }
-                    });
-                }
-            })
-            .detach();
-            return;
-        }
         let id = action["id"].as_str().unwrap_or_default().to_owned();
         match action["type"].as_str().unwrap_or_default() {
             "cutOpen" => {
@@ -212,43 +125,29 @@ impl Controller {
                 self.end_cut_preview();
                 if action["side"] == "before" {
                     let kernel = self.kernel.clone();
-                    let pending = std::rc::Rc::new(());
-                    self.cut_preview.pending = Some(pending.clone());
-                    let held = cx.background_spawn(async move {
-                        let gesture = hold_restored(&kernel, &p, &project, &id)?;
-                        Ok::<_, String>(HeldCut {
-                            kernel,
-                            project,
-                            gesture,
-                            document: p.snapshot.doc_id,
-                        })
-                    });
+                    self.cut_preview.opening = true;
+                    self.cut_preview.abandoned = false;
+                    let held = cx.background_spawn(async move { hold_restored(&kernel, &p, &project, &id) });
                     cx.spawn(async move |this, cx| {
                         let held = held.await;
-                        let _ = this.update(cx, |v, cx| {
-                            if !v.cut_preview.accept(&pending) {
-                                return;
+                        let _ = this.update(cx, |v, cx| match held {
+                            Ok(held) if std::mem::take(&mut v.cut_preview.abandoned) => {
+                                v.cut_preview.opening = false;
+                                release_before(&v.kernel, held);
                             }
-                            match held {
-                                Ok(gesture) => {
-                                    // A completed kernel step can reach us before the publication
-                                    // listener. Start playback against the restored document.
-                                    v.refresh(cx);
-                                    if !v.published.as_ref().is_some_and(|p| {
-                                        p.snapshot.doc_id == gesture.document
-                                            && p.project == gesture.project
-                                    }) {
-                                        return;
-                                    }
-                                    v.cut_preview.gesture = Some(gesture);
-                                    v.cut_preview.back_to = t;
-                                    v.play_passage(t - AROUND, t + len + AROUND);
-                                    cx.notify();
-                                }
-                                Err(e) => {
-                                    v.message = e;
-                                    cx.notify();
-                                }
+                            Ok(held) => {
+                                v.cut_preview = Preview {
+                                    gesture: Some(held),
+                                    back_to: t,
+                                    ..Default::default()
+                                };
+                                v.play_passage(t - AROUND, t + len + AROUND);
+                                cx.notify();
+                            }
+                            Err(e) => {
+                                v.cut_preview.opening = false;
+                                v.message = e;
+                                cx.notify();
                             }
                         });
                     })
@@ -267,9 +166,9 @@ impl Controller {
                 if ids.is_empty() {
                     return;
                 }
-                self.end_cut_preview();
                 let kernel = self.kernel.clone();
-                let work = cx.background_spawn(async move { keep(&kernel, &p, &project, &ids) });
+                let work =
+                    cx.background_spawn(async move { keep(&kernel, &p, &project, &ids) });
                 self.after_cut_write(work, cx);
             }
             "cutRestore" => {
@@ -308,10 +207,26 @@ impl Controller {
     }
     /// Cancels a Before's gesture (nothing of it stays).
     pub fn end_cut_preview(&mut self) {
-        if self.cut_preview.gesture.is_some() && self.running() {
-            self.transport(TransportCommand::Pause);
+        if let Some(held) = self.cut_preview.gesture.take() {
+            if self.running() {
+                self.transport(TransportCommand::Pause);
+            }
+            release_before(&self.kernel, held);
         }
-        self.cut_preview = Preview::default();
+        let (opening, abandoned) = (self.cut_preview.opening, self.cut_preview.abandoned);
+        self.cut_preview = Preview { opening, abandoned, ..Default::default() };
+    }
+    /// Before is ended ahead of anything that would seal its gesture
+    /// (`Controller::end_before_preview`), or abandoned while it opens.
+    pub(crate) fn end_cut_before(&mut self) {
+        if self.cut_preview.opening {
+            self.cut_preview.abandoned = true;
+        }
+        if self.cut_preview.gesture.is_some() {
+            let back = self.cut_preview.back_to;
+            self.end_cut_preview();
+            self.seek(back);
+        }
     }
 }
 

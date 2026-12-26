@@ -169,58 +169,73 @@ fn first_mip_bilinear(uv: vec2<f32>) -> vec4<f32> {
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
-struct LanczosTaps {
-    color: vec4<f32>,
-    weight: f32,
-    low: vec4<f32>,
-    high: vec4<f32>,
-}
+// The most taps along an axis: ±3 · MAX_KERNEL_SCALE texels and rounding.
+const MAX_TAPS: i32 = 28;
 
-fn new_taps() -> LanczosTaps {
-    return LanczosTaps(vec4<f32>(0.0), 0.0, vec4<f32>(1e30), vec4<f32>(-1e30));
-}
-
-fn add_tap(taps: ptr<function, LanczosTaps>, c: vec4<f32>, w: f32, k: vec2<f32>) {
-    (*taps).color += c * w;
-    (*taps).weight += w;
-    if (all(abs(k) < vec2<f32>(1.0))) {
-        (*taps).low = min((*taps).low, c);
-        (*taps).high = max((*taps).high, c);
+// `lanczos` where the kernel's axes are the texel axes (every mapping but a
+// skewed or unevenly scaled rotated one). A tap's weight is then its
+// column's times its row's, so the kernel is evaluated once per column and
+// row instead of twice per tap, and the taps the clamp reads are a
+// rectangle. The same products are summed in the same order, so the result
+// is `lanczos`'s bit for bit. `scale`: texels per kernel unit.
+fn lanczos_axes(t: vec2<f32>, lo: vec2<i32>, hi: vec2<i32>, last: vec2<i32>, level: i32, scale: vec2<f32>) -> vec4<f32> {
+    var wx: array<f32, MAX_TAPS>;
+    var wy: array<f32, MAX_TAPS>;
+    // The taps within the support (under 3 units away) and the central ones
+    // (under 1), both ends included.
+    var tap_lo = hi;
+    var tap_hi = lo - vec2<i32>(1);
+    var core_lo = hi;
+    var core_hi = lo - vec2<i32>(1);
+    for (var i = 0; i <= hi.x - lo.x; i++) {
+        let k = (f32(lo.x + i) + 0.5 - t.x) / scale.x;
+        wx[i] = lanczos3(k);
+        if (abs(k) < 3.0) { tap_lo.x = min(tap_lo.x, lo.x + i); tap_hi.x = lo.x + i; }
+        if (abs(k) < 1.0) { core_lo.x = min(core_lo.x, lo.x + i); core_hi.x = lo.x + i; }
     }
-}
-
-fn filtered_color(taps: LanczosTaps) -> vec4<f32> {
-    let c = taps.color / taps.weight;
-    if (taps.high.x >= taps.low.x) {
-        return clamp(c, taps.low, taps.high);
+    for (var i = 0; i <= hi.y - lo.y; i++) {
+        let k = (f32(lo.y + i) + 0.5 - t.y) / scale.y;
+        wy[i] = lanczos3(k);
+        if (abs(k) < 3.0) { tap_lo.y = min(tap_lo.y, lo.y + i); tap_hi.y = lo.y + i; }
+        if (abs(k) < 1.0) { core_lo.y = min(core_lo.y, lo.y + i); core_hi.y = lo.y + i; }
     }
-    return c;
-}
-
-// At unit kernel scale the support is six texels wide. For aligned axes
-// we can reuse the weights across rows without changing the order of the
-// 36 contributions. Filtering in two passes would round between them.
-fn magnified_lanczos(t: vec2<f32>, last: vec2<i32>) -> vec4<f32> {
-    var taps = new_taps();
-    let first = vec2<i32>(floor(t - vec2<f32>(0.5))) - vec2<i32>(2);
-    var weights: array<f32, 6>;
-    for (var i = 0; i < 6; i++) {
-        weights[i] = lanczos3(f32(first.x + i) + 0.5 - t.x);
-    }
-    for (var j = 0; j < 6; j++) {
-        let y = first.y + j;
-        let dy = f32(y) + 0.5 - t.y;
-        if (abs(dy) >= 3.0) { continue; }
-        let wy = lanczos3(dy);
-        for (var i = 0; i < 6; i++) {
-            let x = first.x + i;
-            let dx = f32(x) + 0.5 - t.x;
-            if (abs(dx) >= 3.0) { continue; }
-            let c = textureLoad(src, clamp(vec2<i32>(x, y), vec2<i32>(0), last), 0);
-            add_tap(&taps, c, weights[i] * wy, vec2<f32>(dx, dy));
+    var sum = vec4<f32>(0.0);
+    var wsum = 0.0;
+    for (var y = tap_lo.y; y <= tap_hi.y; y++) {
+        let row = wy[y - lo.y];
+        let at = clamp(y, 0, last.y);
+        if (level == 0) {
+            for (var x = tap_lo.x; x <= tap_hi.x; x++) {
+                let w = wx[x - lo.x] * row;
+                sum += textureLoad(src, vec2<i32>(clamp(x, 0, last.x), at), 0) * w;
+                wsum += w;
+            }
+        } else {
+            for (var x = tap_lo.x; x <= tap_hi.x; x++) {
+                let w = wx[x - lo.x] * row;
+                sum += mip_texel(vec2<i32>(clamp(x, 0, last.x), at), level) * w;
+                wsum += w;
+            }
         }
     }
-    return filtered_color(taps);
+    var mn = vec4<f32>(1e30);
+    var mx = vec4<f32>(-1e30);
+    for (var y = core_lo.y; y <= core_hi.y; y++) {
+        for (var x = core_lo.x; x <= core_hi.x; x++) {
+            let c = mip_texel(clamp(vec2<i32>(x, y), vec2<i32>(0), last), level);
+            mn = min(mn, c);
+            mx = max(mx, c);
+        }
+    }
+    return anti_ring(sum / wsum, mn, mx);
+}
+
+// The clamp to the central taps' range, when there are any.
+fn anti_ring(c: vec4<f32>, mn: vec4<f32>, mx: vec4<f32>) -> vec4<f32> {
+    if (mx.x >= mn.x) {
+        return clamp(c, mn, mx);
+    }
+    return c;
 }
 
 // Lanczos-3 in the principal axes of the mapping (`j` = texels per output
@@ -256,15 +271,18 @@ fn lanczos(t0: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
     let a2 = max(1.0, s2 / k);
     // The sample position at this level, in texel units (centers at +0.5).
     let t = t0 * size / r.tex.xy;
-    let last = vec2<i32>(size) - vec2<i32>(1, 1);
-    if (m01 == 0.0 && s1 == 1.0) {
-        return magnified_lanczos(t, last);
-    }
-    // Only texels whose centers (index + 0.5) lie in the support contribute.
     let extent = 3.0 * (abs(u1) * a1 + abs(u2) * a2);
     let lo = vec2<i32>(floor(t - extent));
-    let hi = vec2<i32>(floor(t + extent));
-    var taps = new_taps();
+    let hi = vec2<i32>(ceil(t + extent));
+    let last = vec2<i32>(size) - vec2<i32>(1, 1);
+    if ((u1.x == 1.0 || u1.y == 1.0) && all(hi - lo < vec2<i32>(MAX_TAPS))) {
+        let scale = select(vec2<f32>(a2, a1), vec2<f32>(a1, a2), u1.x == 1.0);
+        return lanczos_axes(t, lo, hi, last, i32(level), scale);
+    }
+    var sum = vec4<f32>(0.0);
+    var wsum = 0.0;
+    var mn = vec4<f32>(1e30);
+    var mx = vec4<f32>(-1e30);
     for (var y = lo.y; y <= hi.y; y++) {
         for (var x = lo.x; x <= hi.x; x++) {
             let d = vec2<f32>(f32(x), f32(y)) + vec2<f32>(0.5) - t;
@@ -275,10 +293,15 @@ fn lanczos(t0: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
             }
             let c = mip_texel(clamp(vec2<i32>(x, y), vec2<i32>(0), last), i32(level));
             let w = lanczos3(kx) * lanczos3(ky);
-            add_tap(&taps, c, w, vec2<f32>(kx, ky));
+            sum += c * w;
+            wsum += w;
+            if (abs(kx) < 1.0 && abs(ky) < 1.0) {
+                mn = min(mn, c);
+                mx = max(mx, c);
+            }
         }
     }
-    return filtered_color(taps);
+    return anti_ring(sum / wsum, mn, mx);
 }
 
 fn resample_value(in: VsOut) -> vec4<f32> {

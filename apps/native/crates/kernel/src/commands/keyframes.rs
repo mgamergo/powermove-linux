@@ -23,7 +23,7 @@ use pm_model::{Map, Value};
 use super::channels::{self, Step};
 use super::{Cx, new_id, properties, track, values};
 use crate::error::CommandError;
-use crate::model::{LayerLoc, layer_entries};
+use crate::model::LayerLoc;
 
 /// Where each numeric key's direction handles sit, as `[in, out]` points in
 /// layer-local seconds and value units: the points `SetHandle` takes back.
@@ -53,6 +53,15 @@ pub enum EaseSpec {
 }
 
 impl EaseSpec {
+    // New keys start with per-key handles. A segment curve needs both final
+    // neighbours, so it is applied after snapping, merging and sorting.
+    pub(super) fn initial_preset(&self) -> &str {
+        match self {
+            Self::Preset(name) => name,
+            Self::Curve(_) => "linear",
+        }
+    }
+
     pub fn linear() -> EaseSpec {
         EaseSpec::Preset("linear".into())
     }
@@ -112,7 +121,8 @@ pub struct KeyframeSpec {
     /// Layer-local seconds, bounded by the composition start for delayed layers.
     pub time: f64,
     pub value: Value,
-    /// Named ease (default linear); ignored when `temporal` is given.
+    /// Named preset (default linear) or a cubic to the next key.
+    /// Explicit native temporal fields or per-key handles take precedence.
     pub ease: Option<EaseSpec>,
     pub hold: bool,
     /// Keep this key id (native edits keep identities); unique per track and
@@ -484,94 +494,89 @@ pub(crate) fn value_at(prop: &Value, t: f64, channel: &str) -> Value {
 
 // ── finding keys ────────────────────────────────────────────────────────────
 
-/// Keep the locations in stack order so a drag and its write agree on
-/// the first composition's frame rate and on ids shared by several layers.
-struct KeySelection<'a> {
-    ids: &'a HashSet<&'a str>,
-    layers: Vec<LayerLoc>,
+/// The layers holding a key whose id is `wanted`, in [`Cx::all_layers`]
+/// order, found on the tree: only these are converted and searched.
+fn holding(
+    cx: &Cx<'_>,
+    wanted: &(dyn Fn(&str) -> bool + Sync),
+) -> Result<Vec<LayerLoc>, CommandError> {
+    let locs = cx.all_layers();
+    let held = {
+        let nodes = locs
+            .iter()
+            .map(|loc| cx.layer_node(loc))
+            .collect::<Result<Vec<_>, _>>()?;
+        crate::model::holding_keys(&nodes, wanted)
+    };
+    Ok(locs
+        .into_iter()
+        .zip(held)
+        .filter(|(_, held)| *held > 0)
+        .map(|(loc, _)| loc)
+        .collect())
 }
 
-impl<'a> KeySelection<'a> {
-    fn new(cx: &Cx<'_>, ids: &'a HashSet<&'a str>) -> Self {
-        if ids.is_empty() {
-            return Self {
-                ids,
-                layers: Vec::new(),
-            };
-        }
-        let (locations, nodes): (Vec<_>, Vec<_>) = layer_entries(cx.root()).unzip();
-        let held = crate::model::animation::holding_keys(&nodes, ids);
-        let layers = locations
-            .into_iter()
-            .zip(held)
-            .filter(|(_, count)| *count > 0)
-            .map(|(slot, _)| slot.location())
-            .collect();
-        Self { ids, layers }
-    }
+#[cfg(test)]
+thread_local! {
+    static COPIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
-    fn tracks(&self, layer: &Value) -> Vec<(String, Vec<Step>)> {
-        let mut tracks = channels::keyed(layer);
-        tracks.retain(|(_, path)| {
-            channels::get(layer, path).is_some_and(|p| {
-                track::keys_of(p).iter().any(|k| {
-                    k.get("i")
-                        .and_then(Value::as_str)
-                        .is_some_and(|id| self.ids.contains(id))
+/// A layer as a value, to search its channels for keys.
+fn copy_of(cx: &Cx<'_>, loc: &LayerLoc) -> Result<Value, CommandError> {
+    #[cfg(test)]
+    COPIES.with(|c| c.set(c.get() + 1));
+    Ok(cx.layer_node(loc)?.to_value())
+}
+
+/// Runs `f` on every channel holding one of `ids` (layers refusing when
+/// locked), then writes each touched layer back.
+fn edit_tracks(
+    cx: &mut Cx<'_>,
+    ids: &HashSet<&str>,
+    f: impl FnMut(&Value, &mut Value, &str) -> Result<(), CommandError>,
+) -> Result<(), CommandError> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let holders = holding(cx, &|i| ids.contains(i))?;
+    edit_layers(cx, holders, ids, f)
+}
+
+/// [`edit_tracks`] over the layers already found to hold the keys.
+fn edit_layers(
+    cx: &mut Cx<'_>,
+    holders: Vec<LayerLoc>,
+    ids: &HashSet<&str>,
+    mut f: impl FnMut(&Value, &mut Value, &str) -> Result<(), CommandError>,
+) -> Result<(), CommandError> {
+    for loc in holders {
+        let layer = copy_of(cx, &loc)?;
+        let hits: Vec<(String, Vec<Step>)> = channels::keyed(&layer)
+            .into_iter()
+            .filter(|(_, path)| {
+                channels::get(&layer, path).is_some_and(|p| {
+                    track::keys_of(p).iter().any(|k| {
+                        k.get("i")
+                            .and_then(Value::as_str)
+                            .is_some_and(|i| ids.contains(i))
+                    })
                 })
             })
-        });
-        tracks
-    }
-
-    fn edit(
-        self,
-        cx: &mut Cx<'_>,
-        mut f: impl FnMut(&Value, &mut Value, &str) -> Result<(), CommandError>,
-    ) -> Result<(), CommandError> {
-        for loc in &self.layers {
-            let layer = cx.layer_node(loc)?.to_value();
-            let hits = self.tracks(&layer);
-            if hits.is_empty() {
-                continue;
-            }
-            let layer_id = values::text(&layer, "id").unwrap_or_default().to_owned();
-            cx.check_lock(loc, &layer_id)?;
-            let snapshot = layer.clone();
-            let mut layer = layer;
-            for (channel, path) in hits {
-                let prop = channels::get_mut(&mut layer, &path).expect("found");
-                f(&snapshot, prop, &channel)?;
-                // A key this command moved or removed makes the channel data, not
-                // what the open derived: the save writes it.
-                if let Some(prop) = prop.as_object_mut() {
-                    prop.remove("legacyVertices");
-                    prop.remove("legacyShape");
-                }
-                // An animator field's marker lives on its record, not on the field:
-                // the record is the person's from now on, and the stack with it.
-                if let Some(Step::Index(i)) = path
-                    .iter()
-                    .rev()
-                    .nth(1)
-                    .filter(|_| channel.starts_with("sa."))
-                    && let Some(d) = layer
-                        .as_object_mut()
-                        .and_then(|l| l.get_mut("d"))
-                        .and_then(Value::as_object_mut)
-                {
-                    if let Some(Value::Array(records)) = d.get_mut("shapeAnimators")
-                        && let Some(Value::Object(record)) = records.get_mut(*i)
-                    {
-                        record.remove("legacyNative");
-                    }
-                    d.insert("shapeStackEdited", Value::Bool(true));
-                }
-            }
-            cx.put_layer(loc, layer)?;
+            .collect();
+        if hits.is_empty() {
+            continue;
         }
-        Ok(())
+        let layer_id = values::text(&layer, "id").unwrap_or_default().to_owned();
+        cx.check_lock(&loc, &layer_id)?;
+        let snapshot = layer.clone();
+        let mut layer = layer;
+        for (channel, path) in hits {
+            let prop = channels::get_mut(&mut layer, &path).expect("found");
+            f(&snapshot, prop, &channel)?;
+        }
+        cx.put_layer(&loc, layer)?;
     }
+    Ok(())
 }
 
 /// Runs `f(keys, index)` on each selected key, after `temporalKeys` when
@@ -584,7 +589,7 @@ fn per_key(
 ) -> Result<(), CommandError> {
     let ids: HashSet<&str> = key_ids.iter().map(String::as_str).collect();
     let mut found = false;
-    KeySelection::new(cx, &ids).edit(cx, |_, prop, _| {
+    edit_tracks(cx, &ids, |_, prop, _| {
         let keys = track::keys_mut(prop);
         if adopt {
             track::temporal_keys(keys);
@@ -612,7 +617,7 @@ fn per_key(
 // ── commands ────────────────────────────────────────────────────────────────
 
 /// `easingCurve(value)`: a preset or four handles, clamped.
-fn easing_curve(curve: &EaseSpec) -> Result<[f64; 4], CommandError> {
+pub(super) fn easing_curve(curve: &EaseSpec) -> Result<[f64; 4], CommandError> {
     let mut c = match curve {
         EaseSpec::Preset(name) => pm_eval::easing::PRESETS
             .iter()
@@ -693,6 +698,33 @@ fn set_unit_handles_sides(
     track::write_ease(&mut keys[index], &e);
 }
 
+/// A tuple describes one segment, unlike a preset applied to a whole key.
+/// Use the same speed/influence conversion as set_easing, leaving both
+/// outer sides alone. A hold takes precedence over an outgoing curve.
+pub(super) fn apply_segment_curve(
+    segment: &mut [Value],
+    [x1, y1, x2, y2]: [f64; 4],
+    edit_incoming: bool,
+) {
+    if segment[0].get("hold").and_then(Value::as_bool) == Some(true)
+        || segment[0].get("outInterp").and_then(Value::as_str) == Some("hold")
+        || segment[1].get("inInterp").and_then(Value::as_str) == Some("hold")
+    {
+        return;
+    }
+    if x1 == y1 && x2 == y2 && track::numeric(segment[0].get("v")) {
+        track::set_interpolation(segment, 0, EaseSide::Out, Interpolation::Linear);
+        if edit_incoming {
+            track::set_interpolation(segment, 1, EaseSide::In, Interpolation::Linear);
+        }
+        return;
+    }
+    set_unit_handles_sides(segment, 0, [x1, y1], [x2, y2], false, true);
+    if edit_incoming {
+        set_unit_handles_sides(segment, 1, [x1, y1], [x2, y2], true, false);
+    }
+}
+
 /// The named ease preset key `index` has, as [`set_easing`] wrote it (v1's
 /// `Ease.nameOf(eo, ei)` of its unit handles): `None` for a hold key, a
 /// custom curve, or a numeric key on a flat segment (whose handles keep no
@@ -705,8 +737,7 @@ pub fn ease_preset(keys: &[Value], index: usize) -> Option<&'static str> {
     let named = |name: &'static str| (name != "custom").then_some(name);
     // v1's own handles: a non-numeric track's, or a key not yet adopted
     // into the AE model (no interpolation of its own).
-    let legacy =
-        key.get("outInterp").is_none() && (key.get("eo").is_some() || key.get("ei").is_some());
+    let legacy = key.get("outInterp").is_none() && (key.get("eo").is_some() || key.get("ei").is_some());
     if legacy || !keys.iter().all(|k| track::numeric(k.get("v"))) {
         let handle = |field: &str, default: [f64; 2]| {
             key.get(field)
@@ -745,20 +776,8 @@ pub fn ease_preset(keys: &[Value], index: usize) -> Option<&'static str> {
             pm_eval::temporal::unit_handle_from_ease(ease, dt, dv, side)
         }
     };
-    let eo = handle(
-        e.out_interp,
-        e.out_ease,
-        span(other(1).or_else(|| other(-1))),
-        Side::Out,
-        [0., 0.],
-    )?;
-    let ei = handle(
-        e.in_interp,
-        e.in_ease,
-        span(other(-1).or_else(|| other(1))),
-        Side::In,
-        [1., 1.],
-    )?;
+    let eo = handle(e.out_interp, e.out_ease, span(other(1).or_else(|| other(-1))), Side::Out, [0., 0.])?;
+    let ei = handle(e.in_interp, e.in_ease, span(other(-1).or_else(|| other(1))), Side::In, [1., 1.])?;
     named(pm_eval::easing::name_of(eo, ei))
 }
 
@@ -785,7 +804,7 @@ fn set_easing(cx: &mut Cx<'_>, key_ids: &[String], curve: &EaseSpec) -> Result<(
     }
     let curve = easing_curve(curve)?;
     let mut found = false;
-    KeySelection::new(cx, &ids).edit(cx, |_, prop, _| {
+    edit_tracks(cx, &ids, |_, prop, _| {
         let keys = track::keys_mut(prop);
         track::temporal_keys(keys);
         let selected: Vec<bool> = keys
@@ -829,32 +848,6 @@ fn set_easing(cx: &mut Cx<'_>, key_ids: &[String], curve: &EaseSpec) -> Result<(
         return Err(CommandError::KeyframeNotFound(String::new()));
     }
     Ok(())
-}
-
-/// Write at a snapped layer-local time, including frames before a delayed layer.
-fn set_snapped_key(
-    prop: &mut Value,
-    time: f64,
-    value: Value,
-    ease: &str,
-    fps: f64,
-    new_id: impl FnOnce() -> String,
-) -> (String, bool) {
-    if time >= 0.0 {
-        return track::set_key_on(prop, time, value, ease, fps, false, new_id);
-    }
-    let keys = track::keys_mut(prop);
-    if let Some(key) = keys.iter_mut().find(|key| {
-        key.get("t")
-            .is_some_and(|t| (track::js_number(t) - time).abs() < 0.5 / fps)
-    }) {
-        values::obj(key).insert("v", value);
-        return (track::key_id(key), false);
-    }
-    let id = new_id();
-    keys.push(track::legacy_key(time, value, ease, id.clone()));
-    track::sort_keys(keys);
-    (id, true)
 }
 
 /// Inserts a new keyframe at `snapped` while preserving an existing enclosing
@@ -975,24 +968,23 @@ fn insert_preserving_segment(
         return None;
     }
 
-    let handle_to_ease =
-        |key_pt: TimeValue, ctrl_pt: TimeValue, dt: f64, side: Side, fallback_speed: f64| {
-            let reach = match side {
-                Side::Out => ctrl_pt.t - key_pt.t,
-                Side::In => key_pt.t - ctrl_pt.t,
-            };
-            let rise = match side {
-                Side::Out => ctrl_pt.v - key_pt.v,
-                Side::In => key_pt.v - ctrl_pt.v,
-            };
-            let influence = clamp_influence((reach.max(0.0) / dt) * 100.0);
-            let speed = if reach.abs() > EPSILON {
-                rise / reach
-            } else {
-                fallback_speed
-            };
-            make_ease(speed, influence)
+    let handle_to_ease = |key_pt: TimeValue, ctrl_pt: TimeValue, dt: f64, side: Side, fallback_speed: f64| {
+        let reach = match side {
+            Side::Out => ctrl_pt.t - key_pt.t,
+            Side::In => key_pt.t - ctrl_pt.t,
         };
+        let rise = match side {
+            Side::Out => ctrl_pt.v - key_pt.v,
+            Side::In => key_pt.v - ctrl_pt.v,
+        };
+        let influence = clamp_influence((reach.max(0.0) / dt) * 100.0);
+        let speed = if reach.abs() > EPSILON {
+            rise / reach
+        } else {
+            fallback_speed
+        };
+        make_ease(speed, influence)
+    };
 
     let a_out_fallback = pm_eval::temporal::resolved_out_ease(&a, &b).speed;
     let b_in_fallback = pm_eval::temporal::resolved_in_ease(&a, &b).speed;
@@ -1047,14 +1039,13 @@ fn add_key(
     value: Option<&Value>,
     toggle: bool,
 ) -> Result<(), CommandError> {
-    let (loc, mut layer, channel, path) = properties::resolve(cx, layer_id, channel)?;
+    let (loc, mut layer, channel, path) =
+        properties::resolve(cx, layer_id, channel)?;
     let fps = track::safe_fps(cx.fps(loc.comp_id.as_deref()));
-    let min_time = track::local_time(&layer, 0.0).min(0.0);
-    let local = track::local_time(&layer, values::finite(time, "time")?.max(0.0));
-    let snapped = values::snap(local, fps).max(min_time);
+    let snapped = track::playhead_key_time(&layer, values::finite(time, "time")?, fps);
     let prop = channels::get_mut(&mut layer, &path).expect("resolved");
     let existing = track::keys_of(prop).iter().position(|k| {
-        (track::js_number(k.get("t").unwrap_or(&Value::Null)) - local).abs() < 0.5 / fps
+        (track::js_number(k.get("t").unwrap_or(&Value::Null)) - snapped).abs() < 0.5 / fps
     });
     match existing {
         Some(i) if toggle => {
@@ -1070,9 +1061,11 @@ fn add_key(
                     None => value_at(prop, snapped, &channel),
                 };
                 let (id, created) =
-                    set_snapped_key(prop, snapped, v, "linear", fps, || key_id.to_owned());
+                    track::set_snapped_key(prop, snapped, v, "linear", fps, false, || {
+                        key_id.to_owned()
+                    });
                 if created {
-                    track::apply_presets(track::keys_mut(prop), &[(id, "linear".into(), None)]);
+                    track::apply_easing(track::keys_mut(prop), &[(id, EaseSpec::linear(), None)])?;
                 } else {
                     track::temporal_keys(track::keys_mut(prop));
                 }
@@ -1091,7 +1084,7 @@ fn delete_keys(cx: &mut Cx<'_>, key_ids: &[String], time: Option<f64>) -> Result
         None => None,
     };
     let ids: HashSet<&str> = key_ids.iter().map(String::as_str).collect();
-    KeySelection::new(cx, &ids).edit(cx, |layer, prop, channel| {
+    edit_tracks(cx, &ids, |layer, prop, channel| {
         let all_removed = !track::keys_of(prop).is_empty()
             && track::keys_of(prop).iter().all(|k| {
                 k.get("i")
@@ -1119,7 +1112,8 @@ fn clear_all(
     channel: &str,
     time: f64,
 ) -> Result<(), CommandError> {
-    let (loc, mut layer, channel, path) = properties::resolve(cx, layer_id, channel)?;
+    let (loc, mut layer, channel, path) =
+        properties::resolve(cx, layer_id, channel)?;
     let local = track::local_time(&layer, values::finite(time, "time")?);
     let prop = channels::get_mut(&mut layer, &path).expect("resolved");
     if track::keys_of(prop).is_empty() {
@@ -1138,13 +1132,13 @@ fn clear_all(
 fn move_keys(cx: &mut Cx<'_>, key_ids: &[String], delta: f64) -> Result<(), CommandError> {
     let delta = values::finite(delta, "delta")?;
     let ids: HashSet<&str> = key_ids.iter().map(String::as_str).collect();
+    let holders = holding(cx, &|i| ids.contains(i))?;
     // Pass 1: the clamp over every selected key.
     let mut fps = None;
     let mut min_delta = f64::NEG_INFINITY;
     let mut max_delta = f64::INFINITY;
-    let selection = KeySelection::new(cx, &ids);
-    for loc in &selection.layers {
-        let layer = cx.layer_node(loc)?.to_value();
+    for loc in &holders {
+        let layer = copy_of(cx, loc)?;
         let from = values::num(&layer, "from").unwrap_or(0.0);
         let dur = cx.duration(loc.comp_id.as_deref());
         for (_, path) in channels::keyed(&layer) {
@@ -1177,7 +1171,7 @@ fn move_keys(cx: &mut Cx<'_>, key_ids: &[String], delta: f64) -> Result<(), Comm
     if delta.abs() <= 1e-12 {
         return Ok(());
     }
-    selection.edit(cx, |_, prop, _| {
+    edit_layers(cx, holders, &ids, |_, prop, _| {
         let keys = track::keys_mut(prop);
         let selected = |k: &Value| {
             k.get("i")
@@ -1185,12 +1179,12 @@ fn move_keys(cx: &mut Cx<'_>, key_ids: &[String], delta: f64) -> Result<(), Comm
                 .is_some_and(|i| ids.contains(i))
         };
         let t_of = |k: &Value| track::js_number(k.get("t").unwrap_or(&Value::Null));
-        let frames: Vec<f64> = keys
-            .iter()
-            .filter(|k| selected(k))
-            .map(|k| values::js_round((t_of(k) + delta) * rate))
-            .collect();
-        keys.retain(|k| selected(k) || !frames.contains(&values::js_round(t_of(k) * rate)));
+        let frames = Frames::new(
+            keys.iter()
+                .filter(|k| selected(k))
+                .map(|k| values::js_round((t_of(k) + delta) * rate)),
+        );
+        keys.retain(|k| selected(k) || !frames.contains(values::js_round(t_of(k) * rate)));
         for k in keys.iter_mut() {
             if selected(k) {
                 let t = t_of(k);
@@ -1201,6 +1195,23 @@ fn move_keys(cx: &mut Cx<'_>, key_ids: &[String], delta: f64) -> Result<(), Comm
         track::temporal_keys(keys);
         Ok(())
     })
+}
+
+/// Frame numbers looked up as numbers compare: -0 is 0, and NaN is no frame.
+struct Frames(HashSet<u64>);
+
+impl Frames {
+    fn new(frames: impl Iterator<Item = f64>) -> Frames {
+        Frames(frames.filter_map(Self::key).collect())
+    }
+
+    fn key(frame: f64) -> Option<u64> {
+        (!frame.is_nan()).then(|| (frame + 0.0).to_bits())
+    }
+
+    fn contains(&self, frame: f64) -> bool {
+        Self::key(frame).is_some_and(|key| self.0.contains(&key))
+    }
 }
 
 /// The keyframe value dialog.
@@ -1226,19 +1237,25 @@ fn edit_key(
     }
     let ids: HashSet<&str> = [key_id].into_iter().collect();
     let mut found = false;
-    let mut info = HashMap::new();
-    if time.is_some() {
-        for (slot, node) in layer_entries(cx.root()) {
-            if let Some(id) = node.get("id").and_then(pm_model::Node::as_str) {
-                let comp = slot.comp_id;
-                info.insert(
-                    id.to_owned(),
-                    (track::safe_fps(cx.fps(comp)), cx.duration(comp)),
-                );
-            }
-        }
-    }
-    KeySelection::new(cx, &ids).edit(cx, |layer, prop, _| {
+    let info: std::collections::HashMap<String, (f64, f64)> = cx
+        .all_layers()
+        .into_iter()
+        .filter_map(|loc| {
+            let id = cx
+                .layer_node(&loc)
+                .ok()?
+                .get("id")
+                .and_then(crate::model::str_of)?
+                .to_owned();
+            let c = loc.comp_id.as_deref();
+            Some((id, (track::safe_fps(cx.fps(c)), cx.duration(c))))
+        })
+        .collect();
+    edit_tracks(cx, &ids, |layer, prop, _| {
+        let (fps, dur) = values::text(layer, "id")
+            .and_then(|id| info.get(id).copied())
+            .unwrap_or((30.0, 0.0));
+        let from = values::num(layer, "from").unwrap_or(0.0);
         let keys = track::keys_mut(prop);
         let Some(index) = track::index_of(keys, key_id) else {
             return Ok(());
@@ -1248,10 +1265,6 @@ fn edit_key(
             values::obj(&mut keys[index]).insert("v", v.clone());
         }
         if let Some(t) = time {
-            let (fps, dur) = values::text(layer, "id")
-                .and_then(|id| info.get(id).copied())
-                .unwrap_or((30.0, 0.0));
-            let from = values::num(layer, "from").unwrap_or(0.0);
             let current = track::js_number(keys[index].get("t").unwrap_or(&Value::Null));
             let next = values::snap(t - from, fps);
             let min = current.min(-from);
@@ -1310,7 +1323,8 @@ fn paste(
     if copied.len() != new_ids.len() {
         return Err(CommandError::Invalid("new_ids must pair with keys".into()));
     }
-    let (loc, mut layer, _, path) = properties::resolve(cx, layer_id, channel)?;
+    let (loc, mut layer, _, path) =
+        properties::resolve(cx, layer_id, channel)?;
     let comp = loc.comp_id.clone();
     let fps = cx.fps(comp.as_deref()).max(1.0);
     let duration = cx.duration(comp.as_deref()).max(0.0);
@@ -1331,15 +1345,12 @@ fn paste(
         .iter()
         .zip(new_ids)
         .filter_map(|(c, id)| {
-            let at = values::js_round((c.at + time) * fps) / fps;
+            let at = values::snap(c.at + time, fps);
             (at >= -1e-9 && at <= duration + 1e-9).then(|| {
                 let mut k = c.key.clone();
                 let m = values::obj(&mut k);
                 m.insert("i", values::s(id));
-                m.insert(
-                    "t",
-                    Value::Number(values::js_round((at - from) * fps) / fps),
-                );
+                m.insert("t", Value::Number(at - from));
                 k
             })
         })
@@ -1347,11 +1358,13 @@ fn paste(
     if keys.is_empty() {
         return Ok(());
     }
-    let frame =
-        |k: &Value| values::js_round(track::js_number(k.get("t").unwrap_or(&Value::Null)) * fps);
-    let frames: Vec<f64> = keys.iter().map(frame).collect();
+    let frame = |k: &Value| {
+        let local = track::js_number(k.get("t").unwrap_or(&Value::Null));
+        values::js_round((from + local) * fps)
+    };
+    let frames = Frames::new(keys.iter().map(frame));
     let list = track::keys_mut(prop);
-    list.retain(|k| !frames.contains(&frame(k)));
+    list.retain(|k| !frames.contains(frame(k)));
     list.extend(keys);
     track::sort_keys(list);
     track::temporal_keys(list);
@@ -1360,8 +1373,9 @@ fn paste(
 
 /// `replaceKeyframes(command)`.
 fn replace_keyframes(cx: &mut Cx<'_>, c: &ReplaceKeyframes) -> Result<(), CommandError> {
-    let (loc, mut layer, channel, path) = properties::resolve(cx, &c.layer_id, &c.channel)?;
-    if properties::preserves(cx, c.preserve_hand_edits)
+    let (loc, mut layer, channel, path) =
+        properties::resolve(cx, &c.layer_id, &c.channel)?;
+    if cx.origin().preserves_hand_edits(c.preserve_hand_edits)
         && properties::locked_intent(&layer, &channel)
     {
         return Err(CommandError::PreservedHandEdit {
@@ -1394,10 +1408,12 @@ fn replace_keyframes(cx: &mut Cx<'_>, c: &ReplaceKeyframes) -> Result<(), Comman
     }
     let native = next
         .iter()
-        .any(|(_, _, k)| k.temporal.is_some() || k.id.is_some());
+        .any(|(_, _, k)| k.temporal.is_some() || k.id.is_some() || k.handles.is_some());
     if native {
         let existing: Vec<Value> = track::keys_of(prop).to_vec();
         let mut out = Vec::with_capacity(next.len());
+        let mut curves = HashMap::new();
+        let mut explicit = HashSet::new();
         for (time, value, key) in &next {
             let old = key.id.as_deref().and_then(|id| {
                 existing
@@ -1413,10 +1429,13 @@ fn replace_keyframes(cx: &mut Cx<'_>, c: &ReplaceKeyframes) -> Result<(), Comman
             }
             m.insert("t", Value::Number(*time));
             m.insert("v", value.clone());
-            m.insert(
-                "i",
-                values::s(&key.id.clone().unwrap_or_else(|| new_id("k"))),
-            );
+            let id = key.id.clone().unwrap_or_else(|| new_id("k"));
+            m.insert("i", values::s(&id));
+            if key.temporal.is_some() || key.handles.is_some() {
+                explicit.insert(id);
+            } else if let Some(curve @ EaseSpec::Curve(_)) = &key.ease {
+                curves.insert(id, easing_curve(curve)?);
+            }
             match &key.spring {
                 Some(None) => {
                     m.remove("spring");
@@ -1432,8 +1451,7 @@ fn replace_keyframes(cx: &mut Cx<'_>, c: &ReplaceKeyframes) -> Result<(), Comman
                 }
                 let (eo, ei) = match (key.handles, &key.ease) {
                     (Some(h), _) => ([h[0], h[1]], [h[2], h[3]]),
-                    (None, Some(EaseSpec::Curve(c))) => ([c[0], c[1]], [c[2], c[3]]),
-                    (None, Some(EaseSpec::Preset(p))) => pm_eval::easing::handles(p),
+                    (None, Some(ease)) => pm_eval::easing::handles(ease.initial_preset()),
                     (None, None) => pm_eval::easing::handles("linear"),
                 };
                 m.insert("eo", pair(eo));
@@ -1450,10 +1468,16 @@ fn replace_keyframes(cx: &mut Cx<'_>, c: &ReplaceKeyframes) -> Result<(), Comman
                 ));
             }
         }
-        // Ids may not belong to another property.
+        // Ids may not belong to another property. A key without an id reads
+        // as "" here, which the search of the tree does not match.
         let this = (loc.clone(), path.clone());
-        for other in cx.all_layers() {
-            let node = cx.layer_node(&other)?.to_value();
+        let others = if seen.contains("") {
+            cx.all_layers()
+        } else {
+            holding(cx, &|i| seen.contains(i))?
+        };
+        for other in others {
+            let node = copy_of(cx, &other)?;
             for (_, p) in channels::keyed(&node) {
                 if other == this.0 && p == this.1 {
                     continue;
@@ -1490,7 +1514,16 @@ fn replace_keyframes(cx: &mut Cx<'_>, c: &ReplaceKeyframes) -> Result<(), Comman
         // before composition start.
         let list = normalize_keyframes_from(list, &fallback, f64::NEG_INFINITY);
         values::obj(prop).insert("kf", Value::Array(list));
-        track::temporal_keys(track::keys_mut(prop));
+        let keys = track::keys_mut(prop);
+        track::temporal_keys(keys);
+        if !curves.is_empty() {
+            for i in 1..keys.len() {
+                if let Some(&curve) = curves.get(&track::key_id(&keys[i - 1])) {
+                    let incoming = !explicit.contains(&track::key_id(&keys[i]));
+                    apply_segment_curve(&mut keys[i - 1..=i], curve, incoming);
+                }
+            }
+        }
     } else {
         if c.replace {
             if !track::keys_of(prop).is_empty() && next.is_empty() {
@@ -1501,15 +1534,20 @@ fn replace_keyframes(cx: &mut Cx<'_>, c: &ReplaceKeyframes) -> Result<(), Comman
         }
         let mut edits = Vec::new();
         for (time, value, key) in &next {
-            let ease = match &key.ease {
-                Some(EaseSpec::Preset(p)) => p.clone(),
-                _ => "linear".to_owned(),
-            };
+            let ease = key.ease.clone().unwrap_or_else(EaseSpec::linear);
             let time = values::snap(*time, fps).max(min_time);
-            let (id, _) = set_snapped_key(prop, time, value.clone(), &ease, fps, || new_id("k"));
+            let (id, _) = track::set_snapped_key(
+                prop,
+                time,
+                value.clone(),
+                ease.initial_preset(),
+                fps,
+                false,
+                || new_id("k"),
+            );
             edits.push((id, ease, Some(key.hold)));
         }
-        track::apply_presets(track::keys_mut(prop), &edits);
+        track::apply_easing(track::keys_mut(prop), &edits)?;
     }
     if let Some(e) = &c.expression {
         let e = e.as_deref().filter(|e| !e.is_empty());
@@ -1690,14 +1728,22 @@ fn graph_edit(cx: &mut Cx<'_>, key_ids: &[String], edit: GraphEdit) -> Result<()
     let mut items: Vec<GraphItem> = Vec::new();
     let mut properties = 0usize;
     let mut fps = None;
-    let selection = KeySelection::new(cx, &ids);
-    for loc in &selection.layers {
-        let layer = cx.layer_node(loc)?.to_value();
+    for loc in holding(cx, &|i| ids.contains(i))? {
+        let layer = copy_of(cx, &loc)?;
         let from = values::num(&layer, "from").unwrap_or(0.0);
         let dur = cx.duration(loc.comp_id.as_deref());
-        for (_, path) in selection.tracks(&layer) {
-            let prop = channels::get(&layer, &path).expect("selected track");
+        for (_, path) in channels::keyed(&layer) {
+            let Some(prop) = channels::get(&layer, &path) else {
+                continue;
+            };
             let keys = track::keys_of(prop);
+            if !keys.iter().any(|k| {
+                k.get("i")
+                    .and_then(Value::as_str)
+                    .is_some_and(|i| ids.contains(i))
+            }) {
+                continue;
+            }
             fps.get_or_insert_with(|| track::safe_fps(cx.fps(loc.comp_id.as_deref())));
             for k in keys {
                 let t = track::js_number(k.get("t").unwrap_or(&Value::Null));
@@ -1726,7 +1772,7 @@ fn graph_edit(cx: &mut Cx<'_>, key_ids: &[String], edit: GraphEdit) -> Result<()
         .filter(|i| i.selected && i.time.is_finite())
         .collect();
     // id → (time, value)
-    let mut moves = HashMap::with_capacity(selected.len());
+    let mut moves: Vec<(String, f64, Option<f64>)> = Vec::new();
     let mut speed_ratio = 1.0;
     match edit {
         GraphEdit::Move { delta, value_delta } => {
@@ -1756,7 +1802,7 @@ fn graph_edit(cx: &mut Cx<'_>, key_ids: &[String], edit: GraphEdit) -> Result<()
             let dv = values::finite(value_delta, "value delta")?;
             for m in &selected {
                 let v = m.value.map(|v| track::round3(v + dv));
-                moves.entry(m.id.as_str()).or_insert((m.time + d, v));
+                moves.push((m.id.clone(), m.time + d, v));
             }
         }
         GraphEdit::Scale {
@@ -1811,19 +1857,17 @@ fn graph_edit(cx: &mut Cx<'_>, key_ids: &[String], edit: GraphEdit) -> Result<()
                     .map(|v| anchor_value + (v - anchor_value) * vs)
                     .filter(|v| v.is_finite())
                     .map(track::round3);
-                moves
-                    .entry(m.id.as_str())
-                    .or_insert((if t == 0.0 { 0.0 } else { t }, v));
+                moves.push((m.id.clone(), if t == 0.0 { 0.0 } else { t }, v));
             }
             speed_ratio = if ts > 1e-6 { vs / ts } else { 1.0 };
         }
     }
     let scaled = matches!(edit, GraphEdit::Scale { .. });
-    selection.edit(cx, |_, prop, _| {
+    edit_tracks(cx, &ids, |_, prop, _| {
         let keys = track::keys_mut(prop);
         for k in keys.iter_mut() {
-            let id = k.get("i").and_then(Value::as_str).unwrap_or_default();
-            let Some((t, v)) = moves.get(id) else {
+            let id = track::key_id(k);
+            let Some((_, t, v)) = moves.iter().find(|(m, _, _)| *m == id) else {
                 continue;
             };
             let m = values::obj(k);
@@ -2050,62 +2094,62 @@ fn simplify_track(source: &[Value], o: &SimplifyOptions) -> Option<Vec<Value>> {
 /// rules (an expression anywhere, nested or time-mapped layers, rigs) read
 /// the tree; only the layers in scope are converted.
 fn simplify(cx: &mut Cx<'_>, scope: &SimplifyScope) -> Result<(), CommandError> {
-    use crate::model::{columns, truthy};
-    let mut targets: HashMap<&str, Option<usize>> = match scope {
-        SimplifyScope::All => HashMap::new(),
-        SimplifyScope::Layers(ids) => ids.iter().map(|id| (id.as_str(), None)).collect(),
-        SimplifyScope::Properties(list) => list.iter().map(|(id, _)| (id.as_str(), None)).collect(),
-    };
-    let mut nodes = Vec::new();
-    let mut layers = Vec::new();
-    {
-        let mut read = columns(["id"]);
-        for (slot, node) in layer_entries(cx.root()) {
-            nodes.push(node);
-            if !matches!(scope, SimplifyScope::All) {
-                let Some(index) = read(node)[0]
-                    .and_then(pm_model::Node::as_str)
-                    .and_then(|id| targets.get_mut(id))
-                else {
-                    continue;
-                };
-                // Explicit properties resolve to the first layer with this id.
-                // A layer selection includes every occurrence in stack order.
-                if index.is_some() && matches!(scope, SimplifyScope::Properties(_)) {
-                    continue;
-                }
-                *index = Some(layers.len());
+    use crate::model::{str_of, truthy};
+    let locs = cx.all_layers();
+    let nodes = locs
+        .iter()
+        .map(|loc| cx.layer_node(loc))
+        .collect::<Result<Vec<_>, _>>()?;
+    let ids: Vec<Option<&str>> = nodes.iter().map(|n| n.get("id").and_then(str_of)).collect();
+    let find = |id: &str| ids.iter().position(|i| *i == Some(id));
+    let in_scope: Vec<usize> = match scope {
+        SimplifyScope::All => (0..nodes.len()).collect(),
+        SimplifyScope::Layers(wanted) => {
+            if wanted.iter().any(|id| find(id).is_none()) {
+                return Err(CommandError::Invalid(
+                    "Simplification layer not found".into(),
+                ));
             }
-            layers.push((slot.location(), node.to_value()));
+            (0..nodes.len())
+                .filter(|&i| ids[i].is_some_and(|id| wanted.iter().any(|w| w == id)))
+                .collect()
         }
+        SimplifyScope::Properties(list) => {
+            let mut at: Vec<usize> = list.iter().filter_map(|(id, _)| find(id)).collect();
+            at.sort_unstable();
+            at.dedup();
+            at
+        }
+    };
+    let mut layers: Vec<Option<Value>> = vec![None; nodes.len()];
+    for &i in &in_scope {
+        layers[i] = Some(nodes[i].to_value());
     }
-
-    let mut refs = Vec::new();
-    if let SimplifyScope::Properties(list) = scope {
-        for (id, path) in list {
-            let key = values::channel_key(path);
-            let i = targets[id.as_str()]
-                .filter(|&i| channels::find(&layers[i].1, key).is_some())
-                .ok_or_else(|| CommandError::Invalid("Simplification property not found".into()))?;
-            refs.push((i, key.to_owned()));
+    let layer = |i: usize| layers[i].as_ref().expect("in scope");
+    let mut refs: Vec<(usize, String)> = Vec::new();
+    match scope {
+        SimplifyScope::All | SimplifyScope::Layers(_) => {
+            for &i in &in_scope {
+                for (key, _) in channels::all(layer(i)) {
+                    refs.push((i, key));
+                }
+            }
         }
-    } else {
-        if targets.values().any(Option::is_none) {
-            return Err(CommandError::Invalid(
-                "Simplification layer not found".into(),
-            ));
-        }
-        for (i, (_, layer)) in layers.iter().enumerate() {
-            refs.extend(channels::all(layer).into_iter().map(|(key, _)| (i, key)));
+        SimplifyScope::Properties(list) => {
+            for (id, path) in list {
+                let i = find(id)
+                    .filter(|&i| channels::find(layer(i), values::channel_key(path)).is_some())
+                    .ok_or_else(|| {
+                        CommandError::Invalid("Simplification property not found".into())
+                    })?;
+                refs.push((i, values::channel_key(path).to_owned()));
+            }
         }
     }
     refs.dedup();
-    if refs.is_empty() {
-        return Ok(());
-    }
     // Any expression in the project stops it. Only layers whose tree holds
     // a truthy `expr` are converted to check their properties exactly.
-    let maybe = crate::model::animation::expressions(&nodes);
+    let maybe = pm_model::parallel::map(nodes.len(), |i| crate::model::holds_expression(nodes[i]));
     let expression_consumer = (0..nodes.len()).filter(|&i| maybe[i]).any(|i| {
         let l = nodes[i].to_value();
         channels::all(&l).iter().any(|(_, p)| {
@@ -2123,7 +2167,7 @@ fn simplify(cx: &mut Cx<'_>, scope: &SimplifyScope) -> Result<(), CommandError> 
     };
     let nested_or_mapped = comp_count > 1
         || nodes.iter().any(|l| {
-            l.get("type").and_then(pm_model::Node::as_str) == Some("precomp")
+            l.get("type").and_then(str_of) == Some("precomp")
                 || l.get("d")
                     .and_then(|d| d.get("timeRemap"))
                     .is_some_and(truthy)
@@ -2134,23 +2178,22 @@ fn simplify(cx: &mut Cx<'_>, scope: &SimplifyScope) -> Result<(), CommandError> 
                     .is_some_and(|v| !matches!(v.kind(), pm_model::NodeKind::Null))
         });
     // A layer others parent to, group under or matte from (its composition).
-    let mut rigs = HashSet::new();
-    if !nested_or_mapped {
-        // Trimming is enabled only when there is one composition.
-        let mut links = columns(["parent", "group", "matteSource"]);
-        for node in &nodes {
-            rigs.extend(
-                links(node)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(pm_model::Node::as_str),
-            );
-        }
-    }
-    let mut touched = Vec::new();
-    let mut edited = vec![false; layers.len()];
+    let rigged = |at: usize, id: &str| {
+        nodes.iter().zip(&locs).any(|(o, loc)| {
+            loc.comp_id == locs[at].comp_id
+                && ["parent", "group", "matteSource"]
+                    .iter()
+                    .any(|f| o.get(f).and_then(str_of) == Some(id))
+        })
+    };
+    let mut touched: Vec<usize> = Vec::new();
+    let mut edited: Vec<(usize, Value)> = Vec::new();
     for (i, path) in refs {
-        let (loc, layer) = &mut layers[i];
+        let loc = &locs[i];
+        let layer = edited
+            .iter()
+            .find(|(at, _)| *at == i)
+            .map_or_else(|| layer(i), |(_, l)| l);
         let id = values::text(layer, "id").unwrap_or_default().to_owned();
         if cx.check_lock(loc, &id).is_err() {
             continue;
@@ -2178,9 +2221,9 @@ fn simplify(cx: &mut Cx<'_>, scope: &SimplifyScope) -> Result<(), CommandError> 
         if !supported || prop.get("expr").is_some_and(Value::is_truthy) {
             continue;
         }
-        let parent_rig = t == "group" || rigs.contains(id.as_str());
+        let parent_rig = t == "group" || rigged(i, &id);
         let comp = cx.comp_node(loc.comp_id.as_deref())?;
-        let comp_num = |k: &str| comp.get(k).and_then(pm_model::Node::as_f64);
+        let comp_num = |k: &str| comp.get(k).and_then(crate::model::number_of);
         let options = SimplifyOptions {
             fps: comp_num("fps").unwrap_or(30.0),
             from: values::num(layer, "from").unwrap_or(0.0),
@@ -2196,17 +2239,80 @@ fn simplify(cx: &mut Cx<'_>, scope: &SimplifyScope) -> Result<(), CommandError> 
                     .is_some_and(Value::is_truthy),
         };
         if let Some(next) = simplify_track(track::keys_of(&prop), &options) {
-            if !std::mem::replace(&mut edited[i], true) {
+            if !touched.contains(&i) {
                 touched.push(i);
+                edited.push((i, layer.clone()));
             }
+            let (_, layer) = edited.iter_mut().find(|(at, _)| *at == i).expect("edited");
             let slot = channels::get_mut(layer, &steps).expect("found");
             values::obj(slot).insert("kf", Value::Array(next));
         }
     }
     drop(nodes);
-    for i in touched {
-        let (loc, layer) = &mut layers[i];
-        cx.put_layer(loc, std::mem::take(layer))?;
+    for (i, layer) in edited {
+        cx.put_layer(&locs[i], layer)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::{Command, Origin};
+
+    /// A layer holding the keys `k1` and `k2`, then `padding` keyed layers.
+    fn padded(padding: usize) -> crate::DocumentStore {
+        let layer = |id: &str, key: &str| {
+            format!(
+                r#"{{"id":"{id}","type":"solid","from":0,"dur":9,"d":{{}},"p":{{"opacity":{{"v":100,"kf":[{{"t":1,"v":0,"i":"{key}1"}},{{"t":3,"v":100,"i":"{key}2"}}],"expr":null}}}}}}"#
+            )
+        };
+        let mut layers = layer("a", "k");
+        for n in 0..padding {
+            layers += &format!(",{}", layer(&format!("x{n}"), &format!("x{n}k")));
+        }
+        let project = pm_model::json::parse(&format!(
+            r#"{{"id":"p","name":"Keys","compId":"c","fps":30,"w":200,"h":100,"dur":9,"layers":[{layers}]}}"#
+        ))
+        .unwrap();
+        crate::DocumentStore::new_untitled(project)
+    }
+
+    #[test]
+    fn moving_a_key_copies_only_the_layer_that_holds_it() {
+        let moved = |padding: usize| {
+            let store = padded(padding);
+            let snapshot = store.snapshot();
+            let before = COPIES.with(std::cell::Cell::get);
+            let ops = Command::from(KeyframeCommand::Move {
+                key_ids: vec!["k1".into()],
+                delta: 1.0,
+            })
+            .plan(snapshot.document.root().unwrap(), Origin::Interface)
+            .unwrap();
+            (COPIES.with(std::cell::Cell::get) - before, ops)
+        };
+        let (alone, ops) = moved(0);
+        assert!(!ops.is_empty());
+        // Once to clamp the move and once to write it.
+        assert_eq!(alone, 2);
+        assert_eq!(moved(10_000), (alone, ops));
+    }
+
+    #[test]
+    fn frames_are_found_as_numbers_compare() {
+        let frames = Frames::new([3.0, -0.0, f64::NAN, f64::INFINITY].into_iter());
+        for (frame, held) in [
+            (3.0, true),
+            (0.0, true),
+            (-0.0, true),
+            (f64::INFINITY, true),
+            (f64::NAN, false),
+            (4.0, false),
+            (f64::NEG_INFINITY, false),
+        ] {
+            assert_eq!(frames.contains(frame), held, "{frame}");
+            assert_eq!([3.0, -0.0, f64::NAN, f64::INFINITY].contains(&frame), held);
+        }
+    }
 }

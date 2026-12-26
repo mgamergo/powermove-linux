@@ -12,7 +12,7 @@ use pm_kernel::{
 };
 use pm_model::Value;
 use pm_panel_studio3d::viewport::Scene;
-use pm_panel_viewerchrome::{ZOOM_MAX, ZOOM_MIN};
+use pm_panel_viewerchrome::{Navigation, Point as NavPoint, wheel_zoom_factor};
 use std::{
     cell::Cell,
     collections::VecDeque,
@@ -53,6 +53,8 @@ pub enum Tool {
     Bend,
     Cut,
     Text,
+    /// Marks a point or an area to comment on.
+    Comment,
     Other,
 }
 impl Tool {
@@ -114,8 +116,11 @@ impl ZoomInput {
         if !dy.is_finite() || dy == 0. || event.touch_phase == TouchPhase::Cancelled {
             return None;
         }
+        let Ok(factor) = wheel_zoom_factor(-dy) else {
+            return None;
+        };
         Some(Navigate::Zoom {
-            factor: (dy * 0.006).exp().clamp(0.5, 2.),
+            factor,
             at: event.position,
         })
     }
@@ -141,6 +146,8 @@ pub struct ViewPlacement {
     pub scale: Cell<f64>,
     /// The viewer body the composition fits in, points.
     pub stage: [f64; 2],
+    /// The room left around a composition that fits it, points.
+    pub margin: f32,
     /// Looking through a 3D composition's Free View: the image covers the
     /// whole viewer body, centred, whatever the zoom and pan (3d-studio.md §4).
     pub fill: Cell<bool>,
@@ -153,6 +160,7 @@ impl Default for ViewPlacement {
             pan: [0., 0.],
             scale: Cell::new(1.),
             stage: [640., 360.],
+            margin: 0.,
             fill: Cell::new(false),
             local: false,
         }
@@ -185,6 +193,17 @@ impl ViewPlacement {
     pub fn written(&mut self) {
         self.local = false;
     }
+    /// The scale a composition of `size` is shown at: the zoom, or its fit;
+    /// the editor view covers the body.
+    pub fn shown_scale(&self, size: [f64; 2], limit: f64) -> f64 {
+        let [w, h] = self.stage.map(|v| v as f32);
+        if self.fill.get() {
+            return crate::panels::cover_scale(w, h, size);
+        }
+        self.zoom
+            .unwrap_or_else(|| crate::panels::fit_scale(w, h, size, self.margin))
+            .min(limit)
+    }
     /// The pan as shown: none while the editor view fills the body.
     pub fn shown_pan(&self) -> [f64; 2] {
         if self.fill.get() { [0., 0.] } else { self.pan }
@@ -199,28 +218,31 @@ pub fn navigated(
     center: Point<Pixels>,
     limit: f64,
 ) -> (f64, [f64; 2]) {
-    match change {
-        Navigate::Pan(by) => (
-            zoom,
-            [
-                pan[0] + f32::from(by.x) as f64,
-                pan[1] + f32::from(by.y) as f64,
-            ],
+    let nav = Navigation {
+        fit: false,
+        zoom,
+        pan: NavPoint {
+            x: pan[0],
+            y: pan[1],
+        },
+    };
+    let next = match change {
+        Navigate::Pan(by) => nav.pan_offset(NavPoint {
+            x: f32::from(by.x) as f64,
+            y: f32::from(by.y) as f64,
+        }),
+        Navigate::Zoom { factor, at } => nav.zoom_at_offset(
+            NavPoint {
+                x: f32::from(at.x) as f64 - f32::from(center.x) as f64,
+                y: f32::from(at.y) as f64 - f32::from(center.y) as f64,
+            },
+            factor,
+            limit,
         ),
-        Navigate::Zoom { factor, at } => {
-            let next = (zoom * factor).clamp(ZOOM_MIN, ZOOM_MAX.min(limit).max(ZOOM_MIN));
-            let kept = 1. - next / zoom;
-            let offset = |at: Pixels, center: Pixels, pan: f64| {
-                pan + (f32::from(at) as f64 - f32::from(center) as f64 - pan) * kept
-            };
-            (
-                next,
-                [
-                    offset(at.x, center.x, pan[0]),
-                    offset(at.y, center.y, pan[1]),
-                ],
-            )
-        }
+    };
+    match next {
+        Ok(next) => (next.zoom, [next.pan.x, next.pan.y]),
+        Err(_) => (zoom, pan),
     }
 }
 /// The composition's placement inside the viewer, in window points.
@@ -230,6 +252,8 @@ pub struct ViewFrame {
     pub scale: f64,
     pub size: [f64; 2],
 }
+/// Reads one frame (`Host::still`). Blocking: off the main thread.
+pub type Still = Arc<dyn Fn() -> Option<image::RgbaImage> + Send + Sync>;
 pub trait Host: 'static {
     fn sample_color(&self, _: &App) -> Option<crate::colour_picker::SampleSource> {
         None
@@ -318,6 +342,40 @@ pub trait Host: 'static {
     fn shape_variant(&self, _: &App) -> String {
         "rect".into()
     }
+    /// The Comment tool marked an area, `[x, y, w, h]` in composition pixels
+    /// (0 by 0 for a click).
+    fn comment(&self, _area: [f64; 4], _: &mut App) {}
+    /// The area the Comment tool is dragging out, `None` once it is let go.
+    fn comment_area(&self, _area: Option<[f64; 4]>, _: &mut App) {}
+    /// The composition's frame at `time` as the viewer shows it, read off
+    /// the main thread; `None` while the viewer has not settled on it.
+    fn still(&self, _time: f64, _: &App) -> Option<Still> {
+        None
+    }
+    /// Where the files of comment `id` are kept.
+    fn comment_folder(&self, _id: &str, _: &App) -> Option<std::path::PathBuf> {
+        None
+    }
+    /// The system's file picker; empty when it was cancelled.
+    fn choose_files(&self, _: &mut App) -> Option<async_channel::Receiver<Vec<std::path::PathBuf>>> {
+        None
+    }
+    /// Asks before something is lost, `confirm` its button's words; `None`
+    /// when there is nobody to ask.
+    fn confirm(
+        &self,
+        _question: &str,
+        _confirm: &'static str,
+        _: &mut App,
+    ) -> Option<async_channel::Receiver<Option<bool>>> {
+        None
+    }
+    /// The project saved a new comment.
+    fn comment_posted(&self, _: &mut App) {}
+    /// Whether the viewer shows the 3D free view rather than the shot.
+    fn free_view(&self, _: &App) -> bool {
+        false
+    }
     /// Editing tools stop playback first.
     fn pause(&self, _: &mut App) {}
     /// A shell command (the tool returning to Select).
@@ -342,11 +400,16 @@ pub trait Host: 'static {
     fn focus_part(&self, _: &str, _: Option<u64>, _: &mut App) {}
     /// The viewer's Free View for Studio 3D layers; `None` is the shot.
     fn studio_view(&self, _: Option<pm_engine_service::studio::FreeView>, _: &mut App) {}
+    /// Whether the view about to be sent (`studio_view`) fills the viewer's
+    /// body. The viewer takes that shape first, so the view is not drawn once
+    /// in the old shape and again in its own.
+    fn studio_shape(&self, _free: bool, _: &mut App) {}
     /// The engine's surface pick at normalized composition coordinates, on
     /// the frame on screen. `None` when there's no viewer frame to ask.
     fn pick_surface(
         &self,
         _: [f32; 2],
+        _: pm_engine_service::SurfaceQueryKind,
         _: &App,
     ) -> Option<async_channel::Receiver<Result<pm_engine_service::SurfaceReply, String>>> {
         None
@@ -572,13 +635,66 @@ impl FrameGeometry {
     }
 }
 
+/// Single-flight background read gate: at most one task runs at a time,
+/// newer triggers coalesce into one follow-up, and a monotonic ticket fences
+/// stale completions.
+pub(super) struct SingleFlight<Req = ()> {
+    ticket: u64,
+    in_flight: bool,
+    pending: Option<Req>,
+}
+impl<Req> Default for SingleFlight<Req> {
+    fn default() -> Self {
+        Self {
+            ticket: 0,
+            in_flight: false,
+            pending: None,
+        }
+    }
+}
+impl<Req> SingleFlight<Req> {
+    pub(super) fn bump(&mut self) -> u64 {
+        self.ticket += 1;
+        self.pending = None;
+        self.ticket
+    }
+    pub(super) fn clear_pending(&mut self) {
+        self.pending = None;
+    }
+    pub(super) fn start(&mut self, req: Req) -> Option<u64> {
+        if self.in_flight {
+            self.pending = Some(req);
+            None
+        } else {
+            self.in_flight = true;
+            self.pending = None;
+            Some(self.ticket)
+        }
+    }
+    pub(super) fn end(&mut self) {
+        self.in_flight = false;
+    }
+    pub(super) fn take_pending(&mut self) -> Option<Req> {
+        self.pending.take()
+    }
+    pub(super) fn is_current(&self, ticket: u64) -> bool {
+        self.ticket == ticket
+    }
+    #[cfg(test)]
+    pub(super) fn ticket(&self) -> u64 {
+        self.ticket
+    }
+    #[cfg(test)]
+    pub(super) fn in_flight(&self) -> bool {
+        self.in_flight
+    }
+}
+
 pub struct GizmoSurface {
     zoom_input: ZoomInput,
     effect_controls: Vec<effect_handles::Control>,
     effect_index: Option<Arc<effect_handles::EffectIndex>>,
-    effect_read: u64,
-    effect_out: bool,
-    effect_again: bool,
+    effect_read: SingleFlight,
     effect_drag: Option<effect_handles::Drag>,
     effect_stop: Option<(usize, usize)>,
     effect_picker: Option<(usize, usize)>,
@@ -594,8 +710,7 @@ pub struct GizmoSurface {
     /// (viewer.ts hoverTargetId): its id and composition corners.
     hover_box: Option<(String, [[f64; 2]; 4])>,
     /// A hover pick is out; the latest pointer waits here meanwhile.
-    hover_out: bool,
-    hover_next: Option<HoverAsk>,
+    hover_read: SingleFlight<HoverAsk>,
     /// The layer whose timeline row the pointer is over: outlined as a
     /// viewer hover is, following the time while it skims.
     timeline_row: Option<String>,
@@ -626,11 +741,9 @@ pub struct GizmoSurface {
     /// outline belongs to while a move or a turn drags.
     steps: u64,
     drawn_step: Option<u64>,
-    latest: u64,
     /// Single-flight guard for background `reread` tasks so rapid ticks/clicks
     /// never pile up concurrent reads on the GCD thread pool.
-    reread_out: bool,
-    reread_again: bool,
+    reread: SingleFlight,
     #[cfg(test)]
     completed_read: u64,
     /// Press waiting on a pick; the drag starts on its answer if still held.
@@ -664,12 +777,8 @@ pub struct GizmoSurface {
     text: Option<text::TextSession>,
     /// The Pen tool's view of the selected layer's paths.
     pen: Option<pen::PenPose>,
-    pen_reading: u64,
-    pen_read_out: bool,
-    pen_read_again: bool,
-    text_reading: u64,
-    text_read_out: bool,
-    text_read_again: bool,
+    pen_read: SingleFlight,
+    text_read: SingleFlight,
     /// The layer and open path new clicks extend.
     pen_active: Option<pen::Drawing>,
     /// A pen read that includes the Pen's own last press has landed.
@@ -702,6 +811,17 @@ struct Sketch {
     origin: Point<Pixels>,
     start: [f64; 2],
     shape: Option<crate::shape_tool::ShapeBox>,
+}
+/// What the Comment tool marked, kept to the picture: a dragged area, or the
+/// point clicked.
+fn marked(at: [f64; 2], drawn: Option<crate::shape_tool::ShapeBox>, size: [f64; 2]) -> [f64; 4] {
+    let keep = |x: f64, y: f64| [x.clamp(0., size[0]).round(), y.clamp(0., size[1]).round()];
+    let (a, b) = match drawn {
+        Some(s) => (keep(s.x0, s.y0), keep(s.x1, s.y1)),
+        None => (keep(at[0], at[1]), keep(at[0], at[1])),
+    };
+    let (w, h) = (b[0] - a[0], b[1] - a[1]);
+    if w < 1. || h < 1. { [a[0], a[1], 0., 0.] } else { [a[0], a[1], w, h] }
 }
 const HANDLES: [(f64, f64); 8] = [
     (0., 0.),
@@ -833,10 +953,36 @@ fn group_descendants(list: &[pm_kernel::model::LayerInfo], group_id: &str) -> Ve
     out
 }
 
+/// Where a group member's box shows in the frame, and whether the member is 3D.
+fn member_corners(
+    p: &pm_kernel::Published,
+    mirror: &mut QueryMirror,
+    id: &str,
+    time: f64,
+) -> Option<([[f64; 2]; 4], bool)> {
+    let b = geometry_query(p, mirror, |q| q.bounds_with_boxes(None, id, time)).ok()??;
+    // A 3D object's bounds are already where it shows.
+    if is_studio(p, id) {
+        let corners = [[b.x0, b.y0], [b.x1, b.y0], [b.x1, b.y1], [b.x0, b.y1]];
+        return Some((corners, true));
+    }
+    project_box(mirror.queries(), id, time, b).map(|(corners, plane)| (corners, plane.is_some()))
+}
+
 /// Project a 2D box `[x0, y0, x1, y1]` through `plane_matrix` for 2.5D 3D
 /// layers or 2D `world_matrix` for flat layers.
 pub(crate) fn project_box(
     q: &mut pm_kernel::QueryContext,
+    id: &str,
+    time: f64,
+    bounds: pm_kernel::Bounds,
+) -> Option<([[f64; 2]; 4], Option<[f64; 9]>)> {
+    project_box_in(q, None, id, time, bounds)
+}
+/// [`project_box`] in composition `comp` (`None`: the open one).
+pub(crate) fn project_box_in(
+    q: &mut pm_kernel::QueryContext,
+    comp: Option<&str>,
     id: &str,
     time: f64,
     bounds: pm_kernel::Bounds,
@@ -847,8 +993,8 @@ pub(crate) fn project_box(
         [bounds.x1, bounds.y1],
         [bounds.x0, bounds.y1],
     ];
-    if q.is_3d_layer(None, id, time).unwrap_or(false) {
-        let plane = q.plane_matrix(None, id, time, false).ok()?;
+    if q.is_3d_layer(comp, id, time).unwrap_or(false) {
+        let plane = q.plane_matrix(comp, id, time, false).ok()?;
         let corners = [
             project_plane(&plane, local[0])?,
             project_plane(&plane, local[1])?,
@@ -857,7 +1003,7 @@ pub(crate) fn project_box(
         ];
         Some((corners, Some(plane)))
     } else {
-        let world = q.world_matrix(None, id, time).ok()?;
+        let world = q.world_matrix(comp, id, time).ok()?;
         Some((
             [
                 transform(&world, local[0]),
@@ -1012,7 +1158,7 @@ fn read_poses(
             continue;
         }
         let bounds = if matches!(kind, "text" | "captions" | "group") {
-            crate::text_host::query(p, |q| q.bounds(None, id, time))
+            crate::text_host::query(p, |q| q.bounds_with_boxes(None, id, time))
         } else {
             q.bounds(None, id, time)
         };
@@ -1173,7 +1319,7 @@ fn read_poses(
                 );
                 let descendants = group_descendants(list, id);
                 let child_has_depth = descendants.iter().any(|child| {
-                    layer_node(child)
+                    is_studio(p, child) || layer_node(child)
                         .and_then(|layer| layer.get("threeD"))
                         .and_then(pm_model::Node::as_bool)
                         == Some(true)
@@ -1205,6 +1351,14 @@ fn read_poses(
                 {
                     for child in descendants {
                         if !mirror.queries().active(None, &child, time).unwrap_or(false) {
+                            continue;
+                        }
+                        if is_studio(p, &child) {
+                            let corners = member_corners(p, mirror, &child, time);
+                            for [x, y] in corners.into_iter().flat_map(|(corners, _)| corners) {
+                                lo = [lo[0].min(x), lo[1].min(y)];
+                                hi = [hi[0].max(x), hi[1].max(y)];
+                            }
                             continue;
                         }
                         let Ok(Some(bounds)) =
@@ -1281,14 +1435,8 @@ fn read_poses(
                     {
                         continue;
                     }
-                    let cb_res = geometry_query(p, mirror, |q| q.bounds(None, &child_id, time));
-                    let Ok(Some(cb)) = cb_res else {
-                        continue;
-                    };
-                    if let Some((cc, child_plane)) =
-                        project_box(mirror.queries(), &child_id, time, cb)
-                    {
-                        any_3d_child |= child_plane.is_some();
+                    if let Some((cc, child_3d)) = member_corners(p, mirror, &child_id, time) {
+                        any_3d_child |= child_3d;
                         for pt in cc {
                             lo[0] = lo[0].min(pt[0]);
                             lo[1] = lo[1].min(pt[1]);
@@ -1358,9 +1506,7 @@ impl GizmoSurface {
             zoom_input: ZoomInput::default(),
             effect_controls: vec![],
             effect_index: None,
-            effect_read: 0,
-            effect_out: false,
-            effect_again: false,
+            effect_read: SingleFlight::default(),
             effect_drag: None,
             effect_stop: None,
             effect_picker: None,
@@ -1369,8 +1515,7 @@ impl GizmoSurface {
             pending_effect_press: None,
             effect_colour_kernel_open: false,
             hover_box: None,
-            hover_out: false,
-            hover_next: None,
+            hover_read: SingleFlight::default(),
             timeline_row: None,
             hover_deep: false,
             hover_alt: false,
@@ -1392,9 +1537,7 @@ impl GizmoSurface {
             depicts: None,
             steps: 0,
             drawn_step: None,
-            latest: 0,
-            reread_out: false,
-            reread_again: false,
+            reread: SingleFlight::default(),
             #[cfg(test)]
             completed_read: 0,
             picking: None,
@@ -1427,12 +1570,8 @@ impl GizmoSurface {
             text_sketch: None,
             text: None,
             pen: None,
-            pen_reading: 0,
-            pen_read_out: false,
-            pen_read_again: false,
-            text_reading: 0,
-            text_read_out: false,
-            text_read_again: false,
+            pen_read: SingleFlight::default(),
+            text_read: SingleFlight::default(),
             pen_active: None,
             pen_ready: false,
             pen_editing: false,
@@ -1551,23 +1690,26 @@ impl GizmoSurface {
     /// frame and gizmos stay down. Single-flight: at most one read runs on the
     /// background pool at a time; newer triggers coalesce into one follow-up.
     fn reread(&mut self, cx: &mut Context<Self>) {
-        if self.host.playing(cx) {
-            self.latest += 1;
-            self.reread_again = false;
-            self.poses = Default::default();
-            self.host.overlay(vec![], None, cx);
-            return;
-        }
-        self.latest += 1;
-        if self.reread_out {
-            self.reread_again = true;
-            return;
-        }
-        self.reread_out = true;
-        self.reread_again = false;
-        let ticket = self.latest;
+        self.reread.bump();
+        // Before the publication is taken, which then has every finished write.
+        let settled = self.studio.settled();
         // Use the same publication for the scene, poses, and part selection.
         let published = self.kernel.published(&self.project);
+        if self.host.playing(cx) {
+            self.poses = Default::default();
+            self.host.overlay(vec![], None, cx);
+            // The picture still follows Camera / Viewport.
+            let look = published.as_ref().is_some_and(|p| {
+                p.ui_state.viewer.get("studioLook").and_then(pm_model::Value::as_str) == Some("free")
+            });
+            let look = self.studio.look_pending.filter(|_| settled.is_none()).unwrap_or(look);
+            if !self.studio.active() || self.studio.busy() || look == self.studio.free_look {
+                return;
+            }
+        }
+        let Some(ticket) = self.reread.start(()) else {
+            return;
+        };
         let assets = published
             .as_ref()
             .filter(|p| pm_panel_studio3d::properties::active_part(&p.selection).is_some())
@@ -1718,8 +1860,8 @@ impl GizmoSurface {
         cx.spawn(async move |this, cx| {
             let read = read.await;
             let _ = this.update(cx, |s, cx| {
-                s.reread_out = false;
-                if s.latest == ticket && !s.draws_live_outline() {
+                s.reread.end();
+                if s.reread.is_current(ticket) && !s.draws_live_outline() {
                     let (
                         poses,
                         scene,
@@ -1752,7 +1894,8 @@ impl GizmoSurface {
                         .as_ref()
                         .is_some_and(|d| d.active && d.draws_own_outline())
                     {
-                        s.poses = Arc::new(poses);
+                        // Read for Camera / Viewport alone while playing.
+                        s.poses = if s.host.playing(cx) { Arc::default() } else { Arc::new(poses) };
                         s.drawn_step = None;
                         s.depicts = read_revision;
                     }
@@ -1763,14 +1906,12 @@ impl GizmoSurface {
                         s.studio_fly_end(false, cx);
                     }
                     let published = look.as_deref() == Some("free");
-                    // A look this viewer wrote holds until it is published.
-                    let mut free_look = match s.studio.look_pending {
-                        Some(mine) if mine != published => mine,
-                        _ => {
-                            s.studio.look_pending = None;
-                            published
-                        }
-                    };
+                    // A look this viewer chose holds until its write is over.
+                    // Every publication before that may be of an earlier choice.
+                    if settled.is_some() && settled == s.studio.settled() {
+                        s.studio.look_pending = None;
+                    }
+                    let mut free_look = s.studio.look_pending.unwrap_or(published);
                     // Another composition: its own 2D/3D choice (2D unless it
                     // was left in 3D), from its own shot.
                     let mut adopt = None;
@@ -1800,11 +1941,12 @@ impl GizmoSurface {
                     {
                         Arc::make_mut(sc).shot = end;
                     }
+                    s.sync_focus(scene.as_deref(), cx);
                     s.studio.scene = scene;
+                    if free_look && s.studio.free.is_none() {
+                        s.studio.free = s.studio.scene.as_ref().map(|sc| sc.editor_pose());
+                    }
                     if let Some(want) = adopt {
-                        if want && s.studio.free.is_none() {
-                            s.studio.free = s.studio.scene.as_ref().map(|sc| sc.shot);
-                        }
                         s.studio_ui("studioLook", if want { "free" } else { "camera" }, cx);
                     }
                     s.studio.selected = selected;
@@ -1824,8 +1966,7 @@ impl GizmoSurface {
                         s.completed_read = ticket;
                     }
                 }
-                if s.reread_again {
-                    s.reread_again = false;
+                if s.reread.take_pending().is_some() {
                     s.reread(cx);
                 }
             });
@@ -1874,24 +2015,44 @@ impl GizmoSurface {
                 ));
             }
         }
-        let drawn = self.sketch.as_ref().and_then(|s| s.shape);
+        // (A comment's area is the comments' own to draw.)
+        let drawn = self
+            .sketch
+            .as_ref()
+            .and_then(|s| s.shape)
+            .filter(|_| self.host.tool(cx) != Tool::Comment);
         if let Some(shape) = drawn.or(self.text_sketch.as_ref().and_then(|s| s.shape)) {
             let [w, h] = frame.size;
             // The Ellipse variant previews its outline; the others their box.
-            let c = if drawn.is_some() && self.host.shape_variant(cx) == "ellipse" {
+            let ellipse = drawn.is_some()
+                && self.host.shape_variant(cx) == "ellipse";
+            let c = if ellipse {
                 crate::shape_tool::ellipse_outline(shape, 32)
             } else {
                 shape.corners().to_vec()
             };
             for i in 0..c.len() {
                 let (a, b) = (c[i], c[(i + 1) % c.len()]);
-                lines.push(OverlayLine {
-                    ends: [a[0] / w, a[1] / h, b[0] / w, b[1] / h].map(|v| v as f32),
-                    color: [1., 1., 1., 1.],
-                });
+                let ends = [a[0] / w, a[1] / h, b[0] / w, b[1] / h].map(|v| v as f32);
+                if drawn.is_some() {
+                    marks.push(Mark {
+                        shape: Shape::InvertTo([ends[2], ends[3]]),
+                        at: [ends[0], ends[1]],
+                        size: 0.,
+                        fill: None,
+                        stroke: Some([1.; 4]),
+                        width: 1.,
+                        under: false,
+                        halo: None,
+                    });
+                } else {
+                    lines.push(OverlayLine { ends, color: [1.; 4] });
+                }
             }
         }
-        if self.controls && !editing {
+        // Playing, the handles are where they were at the start: only a move
+        // under way shows any.
+        if self.controls && !editing && (self.studio.busy() || !self.host.playing(cx)) {
             let (studio, studio_marks) = self.studio_lines(frame);
             lines.extend(studio);
             marks.extend(studio_marks);
@@ -2085,6 +2246,7 @@ impl GizmoSurface {
         // viewer.ts updateStageCursor: each tool's own cursor; with Select,
         // a handle's resize or rotate cursor, and move inside the selection.
         let cursor = match tool {
+            _ if self.studio.focus_pick.is_some() => CursorStyle::Crosshair,
             _ if ruler.is_some() => ruler.unwrap_or(CursorStyle::Arrow),
             _ if in_text => CursorStyle::IBeam,
             Tool::Hand => CursorStyle::OpenHand,
@@ -2092,7 +2254,7 @@ impl GizmoSurface {
             Tool::Zoom if self.hover_alt => CursorStyle::ZoomOut,
             Tool::Zoom => CursorStyle::ZoomIn,
             Tool::Rotate => rotate_cursor(-45.),
-            Tool::Anchor | Tool::Shape => CursorStyle::Crosshair,
+            Tool::Anchor | Tool::Shape | Tool::Comment => CursorStyle::Crosshair,
             Tool::Pen => self.pen_cursor_style(at, frame.scale),
             Tool::EditPoints | Tool::Bend | Tool::Cut => self.point_cursor(at, frame.scale, tool),
             Tool::Select if self.over_morph_control(at, frame.scale) => CursorStyle::PointingHand,
@@ -2137,19 +2299,8 @@ impl GizmoSurface {
             self.hover(at, cx);
         }
     }
-    /// Drops the hover outline: the pointer went where the viewer cannot
-    /// follow it (a pick overlay over the editor takes every move).
-    pub fn clear_hover(&mut self, cx: &mut Context<Self>) {
-        self.hover_at = None;
-        if self.hot.take().is_some() {
-            self.draw(cx);
-        }
-        self.pen_pointer = None;
-        self.unhover(cx);
-        cx.notify();
-    }
     fn unhover(&mut self, cx: &mut Context<Self>) {
-        self.hover_next = None;
+        self.hover_read.clear_pending();
         if self.hover_box.take().is_some() {
             self.draw(cx);
         }
@@ -2177,11 +2328,9 @@ impl GizmoSurface {
     /// outlined unless it is already selected. One query at a time; the
     /// latest ask goes next.
     fn hover_pick(&mut self, ask: HoverAsk, cx: &mut Context<Self>) {
-        if self.hover_out {
-            self.hover_next = Some(ask);
+        if self.hover_read.start(ask.clone()).is_none() {
             return;
         }
-        self.hover_out = true;
         self.picks += 1;
         let (kernel, project) = (self.kernel.clone(), self.project.clone());
         cx.spawn(async move |this, cx| {
@@ -2202,12 +2351,12 @@ impl GizmoSurface {
                 .await;
             let _ = this.update(cx, |s, cx| {
                 s.picks -= 1;
-                s.hover_out = false;
+                s.hover_read.end();
                 if s.hover_box != found {
                     s.hover_box = found;
                     s.draw(cx);
                 }
-                if let Some(next) = s.hover_next.take() {
+                if let Some(next) = s.hover_read.take_pending() {
                     s.hover_pick(next, cx);
                 }
             });
@@ -2313,6 +2462,11 @@ impl GizmoSurface {
             return;
         }
         let at = self.to_comp(event.position, frame);
+        if self.studio.focus_pick.is_some() && event.button == MouseButton::Left && !event.modifiers.alt {
+            self.host.focus_canvas(window, cx);
+            self.pick_focus(at, frame, cx);
+            return;
+        }
         let time = self.host.time(cx);
         let mut tool = self.host.tool(cx);
         // An open text edit owns presses on its text; any other press commits
@@ -2413,7 +2567,14 @@ impl GizmoSurface {
                 self.panning = Some((event.position, event.position));
                 return;
             }
-            Tool::Shape => {
+            Tool::Comment if self.studio.free_look => {
+                self.host.report("Return to the shot to comment on it".into(), cx);
+                return;
+            }
+            Tool::Shape | Tool::Comment => {
+                if tool == Tool::Comment {
+                    self.host.pause(cx);
+                }
                 self.sketch = Some(Sketch {
                     origin: event.position,
                     start: at,
@@ -2440,7 +2601,9 @@ impl GizmoSurface {
                 _ => None,
             },
             Tool::Select if event.click_count == 2 => {
-                self.double_click(press, window, cx);
+                if !self.studio_pick(press, frame, true, cx) {
+                    self.double_click(press, window, cx);
+                }
                 None
             }
             Tool::Select => {
@@ -2459,7 +2622,7 @@ impl GizmoSurface {
                             ..press
                         }),
                     ))
-                } else if inside_selection {
+                } else if self.studio_pick(press, frame, false, cx) || inside_selection {
                     None
                 } else {
                     self.picking = Some(event.position);
@@ -2471,7 +2634,7 @@ impl GizmoSurface {
         self.drag = drag;
     }
     /// Select-tool double-click: edit text, descend into a group, or open a
-    /// precomp (viewer.ts). Studio 3D layers took theirs in `studio_down`.
+    /// precomp (viewer.ts). Studio 3D layers took theirs in `studio_pick`.
     fn double_click(&mut self, press: Press, window: &mut Window, cx: &mut Context<Self>) {
         let (kernel, project) = (self.kernel.clone(), self.project.clone());
         let handle = window.window_handle();
@@ -3134,7 +3297,12 @@ impl GizmoSurface {
             return;
         }
         if let Some(sketch) = self.sketch.take() {
-            if let Some(shape) = sketch.shape.filter(|_| commit) {
+            self.host.comment_area(None, cx);
+            if self.host.tool(cx) == Tool::Comment {
+                if let (true, Some(frame)) = (commit, self.host.frame(self.bounds, cx)) {
+                    self.host.comment(marked(sketch.start, sketch.shape, frame.size), cx);
+                }
+            } else if let Some(shape) = sketch.shape.filter(|_| commit) {
                 self.create_shape(shape, cx);
             }
             self.draw(cx);
@@ -3156,6 +3324,14 @@ impl GizmoSurface {
             self.queue.push_back(Job::Finish(commit));
             self.pump(cx);
         } else if let Some(press) = drag.click.filter(|_| commit) {
+            // This was a click through the selection, not a move. Let an
+            // overlapping model take it just as it would outside the box.
+            if self.studio.active()
+                && let Some(frame) = self.host.frame(self.bounds, cx)
+                && self.studio_pick(press, frame, false, cx)
+            {
+                return;
+            }
             self.pick(press, cx);
         }
     }
@@ -3200,11 +3376,17 @@ impl GizmoSurface {
             || self.marquee.is_some()
             || self.studio.busy()
             || self.studio.part_pick.is_some()
+            || self.studio.focus_pick.is_some()
             || self.drag.is_some()
             || self.sketch.is_some()
             || self.text_sketch.is_some()
     }
     pub fn cancel(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.studio.focus_pick.take().is_some() {
+            self.cursor = CursorStyle::Arrow;
+            self.redraw(cx);
+            return true;
+        }
         if self.studio.part_pick.take().is_some() {
             self.studio.hovered_part = None;
             self.studio.hovered_part_seq = self.studio.hovered_part_seq.wrapping_add(1);
@@ -3264,9 +3446,11 @@ impl GizmoSurface {
         if shape.is_none() && f32::from(moved.x).hypot(f32::from(moved.y)) < threshold {
             return;
         }
-        *shape = Some(crate::shape_tool::ShapeBox::from_drag(
-            start, at, m.alt, square,
-        ));
+        let drawn = crate::shape_tool::ShapeBox::from_drag(start, at, m.alt, square);
+        *shape = Some(drawn);
+        if self.sketch.is_some() && self.host.tool(cx) == Tool::Comment {
+            self.host.comment_area(Some(marked(start, Some(drawn), frame.size)), cx);
+        }
         self.draw(cx);
     }
     /// One undo step, planned and written off the main thread; a new shape
@@ -3561,9 +3745,9 @@ impl GizmoSurface {
     #[cfg(test)]
     pub fn refresh_complete(&self) -> bool {
         !self.refreshing
-            && !self.effect_out
-            && !self.pen_read_out
-            && self.completed_read == self.latest
+            && !self.effect_read.in_flight()
+            && !self.pen_read.in_flight()
+            && self.completed_read == self.reread.ticket()
     }
     #[cfg(test)]
     pub fn idle(&self) -> bool {
@@ -4264,7 +4448,14 @@ fn outline(p: &pm_kernel::Published, id: &str, time: f64) -> Option<[[f64; 2]; 4
             {
                 continue;
             }
-            if let Ok(true) = mirror.queries().is_3d_layer(None, child_id, time)
+            if is_studio(p, child_id) {
+                let corners = member_corners(p, &mut mirror, child_id, time);
+                for pt in corners.into_iter().flat_map(|(corners, _)| corners) {
+                    any_3d_child = true;
+                    lo = [lo[0].min(pt[0]), lo[1].min(pt[1])];
+                    hi = [hi[0].max(pt[0]), hi[1].max(pt[1])];
+                }
+            } else if let Ok(true) = mirror.queries().is_3d_layer(None, child_id, time)
                 && let Ok(cp) = mirror.queries().plane_matrix(None, child_id, time, false)
                 && let Ok(Some(cb)) =
                     geometry_query(p, &mut mirror, |q| q.bounds(None, child_id, time))
@@ -4294,7 +4485,7 @@ fn outline(p: &pm_kernel::Published, id: &str, time: f64) -> Option<[[f64; 2]; 4
             ]);
         }
     }
-    let b = geometry_query(p, &mut mirror, |q| q.bounds(None, id, time)).ok()??;
+    let b = geometry_query(p, &mut mirror, |q| q.bounds_with_boxes(None, id, time)).ok()??;
     project_box(mirror.queries(), id, time, b).map(|(corners, _)| corners)
 }
 /// What a Select-tool double-click does, in viewer.ts order (onDown's
@@ -5165,12 +5356,12 @@ mod layer_drag_profile {
             }
             surface.update(cx, |g, cx| {
                 g.poses = Arc::new(poses);
-                g.reread_out = true;
+                g.reread.in_flight = true;
                 g.refresh(cx);
             });
             cx.run_until_parked();
             surface.read_with(cx, |g, _| {
-                assert!(g.reread_out);
+                assert!(g.reread.in_flight());
                 assert!(g.poses.is_empty());
                 assert_eq!(viewer.lines.get(), 0);
             });
@@ -5248,7 +5439,7 @@ mod layer_drag_profile {
             cx.run_until_parked();
             gizmos.read_with(cx, |gizmos, _| {
                 assert!(gizmos.draws_live_outline());
-                assert_eq!(gizmos.latest, 0, "a live outline needs no pose job");
+                assert_eq!(gizmos.reread.ticket(), 0, "a live outline needs no pose job");
             });
             let gizmo = start.elapsed();
 

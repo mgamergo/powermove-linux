@@ -1,32 +1,19 @@
-//! OIDN-owned Metal allocations. Ordinary Rust Vec pointers are never bound.
+//! Metal buffers that the denoiser shares. Ordinary Rust Vec pointers are never bound.
 use super::*;
-type Buffer = *mut c_void;
-unsafe extern "C" {
-    fn oidnNewBufferWithStorage(device: Device, bytes: usize, storage: i32) -> Buffer;
-    fn oidnReleaseBuffer(buffer: Buffer);
-    fn oidnWriteBuffer(buffer: Buffer, offset: usize, bytes: usize, source: *const c_void);
-    fn oidnReadBuffer(buffer: Buffer, offset: usize, bytes: usize, target: *mut c_void);
-    fn oidnSetFilterImage(
-        filter: Filter,
-        name: *const c_char,
-        buffer: Buffer,
-        format: i32,
-        width: usize,
-        height: usize,
-        offset: usize,
-        pixel_stride: usize,
-        row_stride: usize,
-    );
-    fn oidnGetDeviceInt(device: Device, name: *const c_char) -> i32;
-}
+use crate::denoise::{self, Buffer, Work};
+use objc2::{rc::Retained, runtime::ProtocolObject};
+use objc2_metal::{MTLBuffer, MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice, MTLResourceOptions};
+
 struct Owned {
     raw: Buffer,
+    metal: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
     bytes: usize,
 }
 impl Default for Owned {
     fn default() -> Self {
         Self {
             raw: std::ptr::null_mut(),
+            metal: None,
             bytes: 0,
         }
     }
@@ -34,10 +21,11 @@ impl Default for Owned {
 impl Owned {
     fn release(&mut self) {
         if !self.raw.is_null() {
-            unsafe { oidnReleaseBuffer(self.raw) };
+            unsafe { denoise::studioReleaseDenoiseBuffer(self.raw) };
             self.raw = std::ptr::null_mut();
-            self.bytes = 0;
         }
+        self.metal = None;
+        self.bytes = 0;
     }
 }
 impl Drop for Owned {
@@ -45,50 +33,73 @@ impl Drop for Owned {
         self.release();
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Committed {
+    Guide {
+        src: Buffer,
+        dst: Buffer,
+        dims: (usize, usize),
+        stride: usize,
+        quality: i32,
+    },
+    Beauty {
+        color: Buffer,
+        albedo: Buffer,
+        normal: Buffer,
+        output: Buffer,
+        dims: (usize, usize),
+        offset: usize,
+        stride: usize,
+        w: usize,
+        quality: i32,
+    },
+}
+
 pub(super) struct Metal {
     device: Device,
+    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     filters: Vec<Filter>,
-    buffers: [Owned; 6],
+    committed: Vec<Option<Committed>>,
+    // Filters execute serially. The next input can overwrite the
+    // previous one only after execute() returns. Keep the cleaned guides
+    // independent until the last beauty layer has consumed them.
+    buffers: [Owned; 4],
 }
 impl Drop for Metal {
     fn drop(&mut self) {
         for &f in &self.filters {
             if !f.is_null() {
-                unsafe { oidnReleaseFilter(f) };
+                unsafe { denoise::studioReleaseDenoiseFilter(f) };
             }
         }
         for b in &mut self.buffers {
             b.release();
         }
-        unsafe { oidnReleaseDevice(self.device) };
+        unsafe { denoise::studioReleaseDenoiseDevice(self.device) };
     }
 }
 impl Metal {
     pub(super) fn new() -> Result<Self, String> {
-        let device = unsafe { oidnNewDevice(5) };
-        if device.is_null() {
-            let mut message = std::ptr::null();
-            unsafe { oidnGetDeviceError(device, &mut message) };
-            return Err("Open Image Denoise Metal device unavailable".into());
-        }
+        let queue = MTLCreateSystemDefaultDevice()
+            .and_then(|d| d.newCommandQueue())
+            .ok_or("Open Image Denoise Metal device unavailable")?;
+        let device = denoise::device(Retained::as_ptr(&queue) as *mut c_void)?;
         let mut this = Self {
             device,
+            queue,
             filters: Vec::new(),
+            committed: Vec::new(),
             buffers: Default::default(),
         };
-        unsafe { oidnCommitDevice(device) };
-        this.check()?;
-        if unsafe { oidnGetDeviceInt(device, name("type").as_ptr()) } != 5 {
-            return Err("Open Image Denoise did not select Metal".into());
-        }
         for _ in 0..3 {
             this.add_filter()?;
         }
         Ok(this)
     }
     fn add_filter(&mut self) -> Result<(), String> {
-        let filter = unsafe { oidnNewFilter(self.device, name("RT").as_ptr()) };
+        let filter = unsafe { denoise::studioNewDenoiseFilter(self.device, false) };
         self.filters.push(filter);
+        self.committed.push(None);
         self.check()?;
         if filter.is_null() {
             return Err("Open Image Denoise Metal filter unavailable".into());
@@ -110,57 +121,42 @@ impl Metal {
         Ok(index)
     }
     fn check(&self) -> Result<(), String> {
-        let mut message = std::ptr::null();
-        let code = unsafe { oidnGetDeviceError(self.device, &mut message) };
-        if code == 0 {
-            return Ok(());
-        }
-        let text = if message.is_null() {
-            String::new()
-        } else {
-            unsafe { CStr::from_ptr(message) }
-                .to_string_lossy()
-                .into_owned()
-        };
-        Err(format!("Open Image Denoise error {code}: {text}"))
+        denoise::check(self.device)
     }
     fn ensure(&mut self, slot: usize, floats: usize) -> Result<(), String> {
         let bytes = floats.checked_mul(4).ok_or("OIDN Metal buffer overflow")?;
         if self.buffers[slot].bytes < bytes {
-            let raw = unsafe { oidnNewBufferWithStorage(self.device, bytes, 2) };
-            let owned = Owned { raw, bytes };
+            self.buffers[slot].release();
+            self.committed.fill(None);
+            let metal = self.queue.device()
+                .newBufferWithLength_options(bytes.max(16), MTLResourceOptions::StorageModeShared)
+                .ok_or("OIDN Metal allocation failed")?;
+            let raw = unsafe { denoise::studioNewDenoiseBuffer(self.device, Retained::as_ptr(&metal) as *mut c_void) };
+            let owned = Owned { raw, metal: Some(metal), bytes };
             self.check()?;
             if owned.raw.is_null() {
                 return Err("OIDN Metal allocation failed".into());
             }
-            self.buffers[slot].release();
             self.buffers[slot] = owned;
         }
         Ok(())
     }
     fn upload(&mut self, slot: usize, values: &[f32]) -> Result<(), String> {
         self.ensure(slot, values.len())?;
+        // SAFETY: Every run is waited for, so nothing on the GPU reads this. The
+        // buffer holds at least this many bytes.
         unsafe {
-            oidnWriteBuffer(
-                self.buffers[slot].raw,
-                0,
-                values.len() * 4,
-                values.as_ptr().cast(),
-            )
-        };
-        self.check()
+            std::ptr::copy_nonoverlapping(values.as_ptr(), self.contents(slot), values.len());
+        }
+        Ok(())
+    }
+    fn contents(&self, slot: usize) -> *mut f32 {
+        self.buffers[slot].metal.as_ref().expect("allocated").contents().as_ptr().cast()
     }
     fn download(&self, slot: usize, floats: usize) -> Result<Vec<f32>, String> {
-        let mut out = vec![0f32; floats];
-        unsafe {
-            oidnReadBuffer(
-                self.buffers[slot].raw,
-                0,
-                floats * 4,
-                out.as_mut_ptr().cast(),
-            )
-        };
-        self.check()?;
+        assert!(floats * 4 <= self.buffers[slot].bytes);
+        // SAFETY: The filter that wrote this was waited for.
+        let out = unsafe { std::slice::from_raw_parts(self.contents(slot), floats) }.to_vec();
         if out.iter().any(|v| !v.is_finite()) {
             return Err("Open Image Denoise Metal produced non-finite output".into());
         }
@@ -177,11 +173,10 @@ impl Metal {
         row: usize,
     ) {
         unsafe {
-            oidnSetFilterImage(
+            denoise::studioSetDenoiseImage(
                 self.filters[filter],
                 name(param).as_ptr(),
                 self.buffers[slot].raw,
-                FORMAT_FLOAT3,
                 dims.0,
                 dims.1,
                 offset * 4,
@@ -190,21 +185,128 @@ impl Metal {
             )
         };
     }
+    fn bind_guide(
+        &self,
+        filter: usize,
+        param: &str,
+        clean: usize,
+        dims: (usize, usize),
+        stride: usize,
+    ) {
+        self.bind(filter, param, 0, dims, 0, stride, dims.0);
+        self.bind(filter, "output", clean, dims, 0, 3, dims.0);
+    }
+
+    fn bind_beauty(
+        &self,
+        filter: usize,
+        dims: (usize, usize),
+        offset: usize,
+        stride: usize,
+        w: usize,
+    ) {
+        self.bind(filter, "color", 0, dims, offset * stride, stride, w);
+        self.bind(filter, "albedo", 1, dims, offset * 3, 3, w);
+        self.bind(filter, "normal", 2, dims, offset * 3, 3, w);
+        self.bind(filter, "output", 3, dims, 0, 3, dims.0);
+    }
+
+    fn commit_guide(
+        &mut self,
+        filter: usize,
+        param: &str,
+        clean: usize,
+        dims: (usize, usize),
+        stride: usize,
+        quality: i32,
+    ) -> Result<(), String> {
+        let state = Committed::Guide {
+            src: self.buffers[0].raw,
+            dst: self.buffers[clean].raw,
+            dims,
+            stride,
+            quality,
+        };
+        if self.committed[filter] == Some(state) {
+            return Ok(());
+        }
+        self.committed[filter] = None;
+        self.bind_guide(filter, param, clean, dims, stride);
+        unsafe { denoise::commit(self.filters[filter], Work::Alone, quality, None) };
+        self.check()?;
+        self.committed[filter] = Some(state);
+        Ok(())
+    }
+
+    fn commit_beauty(
+        &mut self,
+        filter: usize,
+        quality: i32,
+        dims: (usize, usize),
+        offset: usize,
+        stride: usize,
+        w: usize,
+    ) -> Result<(), String> {
+        let state = Committed::Beauty {
+            color: self.buffers[0].raw,
+            albedo: self.buffers[1].raw,
+            normal: self.buffers[2].raw,
+            output: self.buffers[3].raw,
+            dims,
+            offset,
+            stride,
+            w,
+            quality,
+        };
+        if self.committed[filter] == Some(state) {
+            return Ok(());
+        }
+        self.committed[filter] = None;
+        self.bind_beauty(filter, dims, offset, stride, w);
+        unsafe { denoise::commit(self.filters[filter], Work::Beauty(true), quality, None) };
+        self.check()?;
+        self.committed[filter] = Some(state);
+        Ok(())
+    }
+
+    // Committing the neural graphs can take longer than executing them.
+    // Bind the same owned buffers as run(), without uploading dummy inputs
+    // or scheduling any inference. Only the full-size High path is fixed.
+    pub(super) fn prepare_full(
+        &mut self,
+        width: usize,
+        height: usize,
+    ) -> Result<(), String> {
+        let pixels = width.checked_mul(height).ok_or("OIDN image overflow")?;
+        let dims = (width, height);
+        for slot in 0..self.buffers.len() {
+            self.ensure(
+                slot,
+                pixels
+                    .checked_mul(if slot == 0 { 4 } else { 3 })
+                    .ok_or("OIDN image overflow")?,
+            )?;
+        }
+        for (filter, param, clean) in [(1, "albedo", 1), (2, "normal", 2)] {
+            self.commit_guide(filter, param, clean, dims, 4, QUALITY_HIGH)?;
+        }
+        self.commit_beauty(0, QUALITY_HIGH, dims, 0, 4, width)
+    }
+
     fn execute(&self, index: usize, cancel: Option<(&AtomicU64, u64)>) -> Result<(), String> {
         let filter = self.filters[index];
         let mut monitor = cancel;
-        unsafe { oidnCommitFilter(filter) };
-        self.check()?;
         unsafe {
             if let Some(state) = monitor.as_mut() {
-                oidnSetFilterProgressMonitorFunction(
+                denoise::studioSetDenoiseMonitor(
                     filter,
                     Some(progress),
                     (state as *mut (&AtomicU64, u64)).cast(),
                 );
             }
-            oidnExecuteFilter(filter);
-            oidnSetFilterProgressMonitorFunction(filter, None, std::ptr::null_mut());
+            denoise::studioExecuteDenoise(filter);
+            denoise::studioSyncDenoise(self.device);
+            denoise::studioSetDenoiseMonitor(filter, None, std::ptr::null_mut());
         }
         self.check()
     }
@@ -257,17 +359,15 @@ impl Metal {
             |(a, n)| (a.as_slice(), n.as_slice()),
         );
         let guide_stride = if half { 3 } else { stride };
-        for (filter, param, raw, clean, input, is_normal) in
-            [(1, "albedo", 1, 3, a, false), (2, "normal", 2, 4, n, true)]
+        for (filter, param, clean, input, is_normal) in
+            [(1, "albedo", 1, a, false), (2, "normal", 2, n, true)]
         {
             let t = std::time::Instant::now();
-            self.upload(raw, input)?;
+            self.upload(0, input)?;
             times.upload_ms += t.elapsed().as_secs_f64() * 1000.;
             self.ensure(clean, pixels * 3)?;
-            self.bind(filter, param, raw, dims, 0, guide_stride, dims.0);
-            self.bind(filter, "output", clean, dims, 0, 3, dims.0);
-            unsafe { oidnSetFilterInt(self.filters[filter], name("quality").as_ptr(), quality) };
             let t = std::time::Instant::now();
+            self.commit_guide(filter, param, clean, dims, guide_stride, quality)?;
             self.execute(filter, cancel)?;
             let elapsed = t.elapsed().as_secs_f64() * 1000.;
             if is_normal {
@@ -297,28 +397,21 @@ impl Metal {
             } else {
                 (0, 0, w, h)
             };
-            let filter = self.beauty_filter(index)?;
-            unsafe {
-                oidnSetFilterBool(self.filters[filter], name("hdr").as_ptr(), true);
-                oidnSetFilterBool(self.filters[filter], name("cleanAux").as_ptr(), true);
-                oidnSetFilterInt(self.filters[filter], name("quality").as_ptr(), quality);
-                oidnSetFilterFloat(self.filters[filter], name("inputScale").as_ptr(), f32::NAN);
-            }
+            // High runs every layer sequentially at identical dimensions
+            // and strides. Reuse the graph after downloading each result.
+            let filter = if quality == QUALITY_HIGH { 0 } else { self.beauty_filter(index)? };
             let offset = y * w + x;
             let t = std::time::Instant::now();
             self.upload(0, &color[..pixels * stride])?;
             times.upload_ms += t.elapsed().as_secs_f64() * 1000.;
-            self.ensure(5, rw * rh * 3)?;
-            self.bind(filter, "color", 0, (rw, rh), offset * stride, stride, w);
-            self.bind(filter, "albedo", 3, (rw, rh), offset * 3, 3, w);
-            self.bind(filter, "normal", 4, (rw, rh), offset * 3, 3, w);
-            self.bind(filter, "output", 5, (rw, rh), 0, 3, rw);
+            self.ensure(3, rw * rh * 3)?;
             let t = std::time::Instant::now();
+            self.commit_beauty(filter, quality, (rw, rh), offset, stride, w)?;
             self.execute(filter, cancel)?;
             times.beauty_ms += t.elapsed().as_secs_f64() * 1000.;
             times.beauty_pixels += (rw * rh) as u64;
             let t = std::time::Instant::now();
-            let output = self.download(5, rw * rh * 3)?;
+            let output = self.download(3, rw * rh * 3)?;
             times.download_ms += t.elapsed().as_secs_f64() * 1000.;
             pending.push((index, (x, y, rw, rh), output));
         }

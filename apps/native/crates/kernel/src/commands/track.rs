@@ -20,7 +20,9 @@ use pm_eval::temporal::{
 };
 use pm_model::{Map, Value};
 
+use super::keyframes::{self, EaseSpec};
 use super::values::{js_round, num, s, snap};
+use crate::error::CommandError;
 
 /// `typeof v === 'number' && Number.isFinite(v)`.
 pub(crate) fn numeric(v: Option<&Value>) -> bool {
@@ -298,12 +300,17 @@ pub(crate) fn safe_fps(fps: f64) -> f64 {
     }
 }
 
-/// `setKeyOn(p, tLocal, value, ease, fps, prepare)`: updates the key within
-/// half a frame of the snapped time or inserts a new one. Returns the key's
-/// id and whether it was created.
-pub(crate) fn set_key_on(
+/// Snap on the composition grid before converting to layer time. A playhead
+/// before the layer's in point has a valid negative local time.
+pub(crate) fn playhead_key_time(layer: &Value, time: f64, fps: f64) -> f64 {
+    local_time(layer, snap(time.max(0.0), safe_fps(fps)))
+}
+
+/// Update a key within half a frame or insert one at the supplied, already
+/// snapped layer-local time. Returns the key's id and whether it was created.
+pub(crate) fn set_snapped_key(
     prop: &mut Value,
-    t_local: f64,
+    t: f64,
     value: Value,
     ease: &str,
     fps: f64,
@@ -311,7 +318,6 @@ pub(crate) fn set_key_on(
     new_id: impl FnOnce() -> String,
 ) -> (String, bool) {
     let fps = safe_fps(fps);
-    let t = snap(if t_local.is_finite() { t_local } else { 0.0 }, fps).max(0.0);
     let keys = keys_mut(prop);
     let found = keys.iter().position(|k| (key_t(k) - t).abs() < 0.5 / fps);
     let (id, created) = match found {
@@ -344,25 +350,52 @@ pub(crate) fn index_of(keys: &[Value], id: &str) -> Option<usize> {
         .position(|k| k.get("i").and_then(Value::as_str) == Some(id))
 }
 
-/// The finishing pass of `setKeysOn` for keys written with a named ease:
-/// hold flags, then `applyUnitCurve` (numeric) or the legacy handles.
-pub(crate) fn apply_presets(keys: &mut [Value], edits: &[(String, String, Option<bool>)]) {
+/// Resolve per-key presets and holds first. Custom curves then own only
+/// the two facing handles, even when the next key has its own preset.
+pub(crate) fn apply_easing(
+    keys: &mut [Value],
+    edits: &[(String, EaseSpec, Option<bool>)],
+) -> Result<(), CommandError> {
     temporal_keys(keys);
-    for (id, ease, hold) in edits {
-        let Some(index) = index_of(keys, id) else {
+    // Resolve duplicates before writing either side. Several input times
+    // can snap to the same key, and only the final edit should survive.
+    let by_id: std::collections::HashMap<_, _> = edits
+        .iter()
+        .map(|(id, ease, hold)| (id.as_str(), (ease, *hold)))
+        .collect();
+    let mut curves = Vec::new();
+    for index in 0..keys.len() {
+        let Some(&(ease, hold)) = keys[index]
+            .get("i")
+            .and_then(Value::as_str)
+            .and_then(|id| by_id.get(id))
+        else {
             continue;
         };
         if let Some(h) = hold {
-            set_hold_flag(keys, index, *h);
+            set_hold_flag(keys, index, h);
         }
-        let (eo, ei) = pm_eval::easing::handles(ease);
-        if numeric(keys[index].get("v")) {
-            apply_unit_curve(keys, index, [eo[0], eo[1], ei[0], ei[1]]);
-        } else {
-            let m = super::values::obj(&mut keys[index]);
-            m.insert("eo", pair(eo));
-            m.insert("ei", pair(ei));
+        match ease {
+            EaseSpec::Preset(name) => apply_preset(keys, index, name),
+            EaseSpec::Curve(_) => curves.push((index, keyframes::easing_curve(ease)?)),
         }
+    }
+    for (i, curve) in curves {
+        if let Some(segment) = keys.get_mut(i..=i + 1) {
+            keyframes::apply_segment_curve(segment, curve, true);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn apply_preset(keys: &mut [Value], index: usize, name: &str) {
+    if numeric(keys[index].get("v")) {
+        apply_unit_curve(keys, index, pm_eval::easing::preset(name));
+    } else {
+        let (eo, ei) = pm_eval::easing::handles(name);
+        let m = super::values::obj(&mut keys[index]);
+        m.insert("eo", pair(eo));
+        m.insert("ei", pair(ei));
     }
 }
 

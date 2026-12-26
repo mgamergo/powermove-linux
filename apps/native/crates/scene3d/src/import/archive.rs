@@ -2,7 +2,6 @@
 //! a kernel command. The store never overwrites or collects an existing object.
 use super::{Model, Prepared};
 use crate::{Error, Result, fail};
-use pm_model::hash::{sha256_hex, to_hex as hex};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -119,7 +118,7 @@ impl Archive {
                 return fail("A retained 3D object is missing or changed");
             }
             let bytes = std::fs::read(&path).map_err(io)?;
-            if sha256_hex(&bytes) != hash {
+            if format!("{:x}", Sha256::digest(&bytes)) != hash {
                 return fail("A retained 3D object failed checksum verification");
             }
             Ok(Blob {
@@ -175,7 +174,7 @@ impl Archive {
         })
     }
     fn put(&self, name: &str, mime: &str, bytes: &[u8]) -> Result<Blob> {
-        let hash = sha256_hex(bytes);
+        let hash = format!("{:x}", Sha256::digest(bytes));
         let destination = self.root.join(&hash);
         let verify = || -> Result<()> {
             let meta = std::fs::symlink_metadata(&destination).map_err(io)?;
@@ -194,7 +193,7 @@ impl Archive {
                 }
                 h.update(&buf[..n]);
             }
-            if hex(&h.finalize()) != hash {
+            if format!("{:x}", h.finalize()) != hash {
                 return fail(
                     "A retained 3D object conflicts with its content hash; it was preserved",
                 );

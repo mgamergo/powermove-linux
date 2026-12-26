@@ -132,19 +132,11 @@ fn every_drop_lands_where_its_preview_showed() {
                         match preview.near {
                             Near::Above(d, g) => {
                                 let (nd, ng, _) = named(d, g);
-                                assert!(
-                                    nd == sd && ng == sg + 1,
-                                    "{what}: not above {:?}",
-                                    preview.near
-                                );
+                                assert!(nd == sd && ng == sg + 1, "{what}: not above {:?}", preview.near);
                             }
                             Near::Below(d, g) => {
                                 let (nd, ng, _) = named(d, g);
-                                assert!(
-                                    nd == sd && ng + 1 == sg,
-                                    "{what}: not below {:?}",
-                                    preview.near
-                                );
+                                assert!(nd == sd && ng + 1 == sg, "{what}: not below {:?}", preview.near);
                             }
                             Near::Tab(d, g) => {
                                 let (nd, ng, _) = named(d, g);
@@ -166,55 +158,47 @@ fn every_drop_lands_where_its_preview_showed() {
     }
 }
 
-/// The original app's zones (owner request, 2026-11-14): over a body, its
-/// top and bottom 30% dock above and below, its middle joins its tabs; the
-/// viewer (no tabs) splits at its middle; a panel's left and right edges
-/// never make a new column.
+/// Over a body, its top and bottom 30% dock above and below, its middle joins
+/// its tabs, or in the viewer (no tabs) does nothing, so a hand crossing it
+/// moves nothing; a panel's left and right edges never make a new column.
 #[test]
-fn zones_follow_the_original_app() {
+fn a_panels_parts_dock_above_it_join_it_and_dock_below_it() {
     let t = tokens();
     let bounds = SIZES[1];
     let l = Layout::preset("design");
     let g = l.geometry(bounds, &t);
     let viewer = rect_of(&l, bounds, "viewer");
     let at = |zone: &str| {
-        let (_, x, y) = spots(viewer, &t).into_iter().find(|s| s.0 == zone).unwrap();
-        l.drop_target_for(&g, bounds, (x, y), &t, "inspector", false)
-            .unwrap()
-            .target
+        let (_, x, y) = spots(viewer, &t)
+            .into_iter()
+            .find(|s| s.0 == zone)
+            .unwrap();
+        l.drop_target_for(&g, bounds, (x, y), &t, "inspector", false).map(|p| p.target)
     };
     let (vd, vg, _) = l.find("viewer").unwrap();
     for zone in ["left", "right", "middle"] {
-        assert!(!matches!(at(zone), DropTarget::Beside { .. }), "{zone}");
+        assert_eq!(at(zone), None, "{zone}");
     }
     assert_eq!(
         at("top"),
-        DropTarget::Split {
-            dock: vd,
-            group: vg
-        }
+        Some(DropTarget::Split { dock: vd, group: vg })
     );
     assert_eq!(
         at("bottom"),
-        DropTarget::Split {
-            dock: vd,
-            group: vg + 1
-        }
+        Some(DropTarget::Split { dock: vd, group: vg + 1 })
     );
-    // A stackable panel's middle and header join its stack.
+    // A stackable panel's middle joins its stack; its header, off the tabs,
+    // is its top.
     let effects = rect_of(&l, bounds, "fxbrowser");
     let (ed, eg, _) = l.find("fxbrowser").unwrap();
     for (zone, x, y) in spots(effects, &t) {
-        if zone == "middle" || zone == "header" {
-            assert!(
-                matches!(
-                    l.drop_target_for(&g, bounds, (x, y), &t, "assets", false)
-                        .unwrap()
-                        .target,
-                    DropTarget::Tab { dock, group, .. } if (dock, group) == (ed, eg)
-                ),
-                "{zone}"
-            );
+        let target = || l.drop_target_for(&g, bounds, (x, y), &t, "assets", false).unwrap().target;
+        match zone {
+            "middle" => assert!(
+                matches!(target(), DropTarget::Tab { dock, group, .. } if (dock, group) == (ed, eg))
+            ),
+            "header" => assert_eq!(target(), DropTarget::Split { dock: ed, group: eg }),
+            _ => {}
         }
     }
 }
@@ -248,7 +232,7 @@ fn a_panel_moved_down_its_own_dock_stays_in_it() {
                 .unwrap();
             assert_eq!(p.target, DropTarget::Split { dock: ed, group: 2 }, "{y}");
             let mut next = l.clone();
-            next.move_stack_to("inspector", p.target).unwrap();
+            next.move_to("inspector", p.target, true).unwrap();
             let (d, _, _) = next.find("inspector").unwrap();
             assert_eq!(next.docks[d].id, "right");
             assert!(rect_of(&next, bounds, "inspector").y > rect_of(&next, bounds, "fxbrowser").y);
@@ -267,7 +251,9 @@ fn window_edges_dock_where_no_dock_stands_and_overshooting_still_counts() {
         l.close_panel(id).unwrap();
     }
     let g = l.geometry(bounds, &t);
-    let edge = |x: f32, y: f32| l.drop_target(&g, bounds, x, y, &t).map(|p| p.target);
+    let edge = |x: f32, y: f32| {
+        l.drop_target(&g, bounds, x, y, &t).map(|p| p.target)
+    };
     let mid = bounds.y + bounds.h / 3.;
     assert_eq!(edge(bounds.x - 6., mid), Some(DropTarget::Edge(Edge::Left)));
     assert_eq!(
@@ -284,8 +270,7 @@ fn window_edges_dock_where_no_dock_stands_and_overshooting_still_counts() {
     let full = Layout::preset("design");
     let g = full.geometry(bounds, &t);
     assert!(!matches!(
-        full.drop_target(&g, bounds, bounds.x - 6., mid, &t)
-            .map(|p| p.target),
+        full.drop_target(&g, bounds, bounds.x - 6., mid, &t).map(|p| p.target),
         Some(DropTarget::Edge(_))
     ));
 }
@@ -349,8 +334,7 @@ fn resizing_never_jumps_breaks_or_rescales_and_dragging_back_restores() {
                 .collect();
             assert_eq!(before.len(), after.len());
             for (a, b) in before.iter().zip(&after) {
-                let moved =
-                    (a.x - b.x).abs() + (a.y - b.y).abs() + (a.w - b.w).abs() + (a.h - b.h).abs();
+                let moved = (a.x - b.x).abs() + (a.y - b.y).abs() + (a.w - b.w).abs() + (a.h - b.h).abs();
                 assert!(moved <= 2.01, "{what}: {a:?} jumped to {b:?}");
             }
             for delta in [-5000., -120., 120., 5000.] {
@@ -390,10 +374,7 @@ fn a_short_window_shrinks_the_timeline_too() {
         sound(&l, bounds, "short");
         let viewer = rect_of(&l, bounds, "viewer");
         // The original app leaves `band_room` above the timeline's dock.
-        assert!(
-            viewer.h >= t.metrics.band_room - 0.5,
-            "{h}: viewer {viewer:?}"
-        );
+        assert!(viewer.h >= t.metrics.band_room - 0.5, "{h}: viewer {viewer:?}");
         let timeline = rect_of(&l, bounds, "timeline");
         assert!(timeline.h >= least_height(&["timeline".to_owned()], &t) - 0.5 || h < 520.);
     }
@@ -428,10 +409,7 @@ fn the_top_edge_docks_a_band_above_the_columns() {
     let timeline = rect_of(&top, bounds, "timeline");
     assert_eq!(band.y, bounds.y);
     assert!(viewer.y > band.y + band.h, "the columns start below it");
-    assert!(
-        (band.w - timeline.w).abs() < 0.5,
-        "it spans the timeline's row"
-    );
+    assert!((band.w - timeline.w).abs() < 0.5, "it spans the timeline's row");
     // Its divider and every other resize and drop behave in this layout too.
     let g = top.geometry(bounds, &t);
     for divider in &g.dividers {
@@ -444,11 +422,7 @@ fn the_top_edge_docks_a_band_above_the_columns() {
         let mut back = top.clone();
         back.resize(divider, 0., bounds, &t);
         for (a, b) in before.iter().zip(back.geometry(bounds, &t).panels.iter()) {
-            assert!(
-                close(*a, b.rect),
-                "{divider:?}: {a:?} came back as {:?}",
-                b.rect
-            );
+            assert!(close(*a, b.rect), "{divider:?}: {a:?} came back as {:?}", b.rect);
         }
     }
     for target in &g.panels {
@@ -489,7 +463,8 @@ fn a_double_click_puts_two_panels_back_at_their_heights() {
             if heights(&l) == heights(&start) {
                 continue;
             }
-            assert!(l.reset_split(d, bounds, &t), "{d:?}");
+            let shown = l.geometry(bounds, &t);
+            assert!(l.reset_split(d, bounds, &t, &shown, None), "{d:?}");
             let (a, b) = heights(&l);
             let (a0, b0) = heights(&start);
             assert!(
@@ -502,4 +477,36 @@ fn a_double_click_puts_two_panels_back_at_their_heights() {
         }
     }
     assert!(checked >= 3, "{checked} splits reset");
+}
+
+/// What the drag showed is what the release keeps: put beside a panel of
+/// another column it takes half of that one, and no other panel there moves;
+/// moved within its column every panel keeps its height.
+#[test]
+fn a_drop_changes_only_the_panel_it_was_aimed_at() {
+    let t = tokens();
+    let bounds = SIZES[1];
+    let l = Layout::preset("design");
+    let g = l.geometry(bounds, &t);
+    let height = |l: &Layout, id: &str| rect_of(l, bounds, id).h;
+    let aim = |id: &str, below: bool| {
+        let r = rect_of(&l, bounds, id);
+        (r.x + r.w / 2., if below { r.y + r.h - 4. } else { r.y + t.metrics.header + 4. })
+    };
+    let drop = |id: &str, at: (f32, f32)| {
+        let preview = l.drop_target_for(&g, bounds, at, &t, id, false).unwrap();
+        let mut next = l.clone();
+        next.drop_in(id, &preview, false, &g, &t).unwrap();
+        next
+    };
+    let next = drop("assets", aim("fxbrowser", true));
+    let half = (height(&l, "fxbrowser") - t.metrics.dock_gap) / 2.;
+    for id in ["fxbrowser", "assets"] {
+        assert!((height(&next, id) - half).abs() < 1., "{id}: {} of {half}", height(&next, id));
+    }
+    assert!((height(&next, "agent") - height(&l, "agent")).abs() < 1.);
+    let next = drop("agent", aim("fxbrowser", false));
+    for id in ["fxbrowser", "agent"] {
+        assert!((height(&next, id) - height(&l, id)).abs() < 1., "{id} keeps its height");
+    }
 }

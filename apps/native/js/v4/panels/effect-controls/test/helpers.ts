@@ -1,5 +1,5 @@
-import { inspectPanel } from "../../../eval/native-wire";
 import { expect } from "bun:test";
+import { replay } from "../../../eval/native-wire";
 import {
   HostClient,
   createRoot,
@@ -93,11 +93,10 @@ export async function event(
   await root.flush();
 }
 export function wire(commits: Commit[]) {
-  const results = inspectPanel(commits);
-  for (const result of results) expect(result.wireDiagnostics).toEqual([]);
-  const { ax, ...row } = results.at(-1)!;
-  return {
-    ...row,
-    accessibility: ax.map(({ actions, help, rowCount, ...node }) => node),
-  };
+  const results = replay(commits);
+  for (const result of results) {
+    expect(result.accepted).toBe(true);
+    expect(result.wireDiagnostics).toEqual([]);
+  }
+  return results.at(-1);
 }

@@ -488,8 +488,6 @@ mod audible_tests {
                 dur
             );
             crate::Snapshot {
-                #[cfg(feature = "kernel")]
-                extension_bundle: Default::default(),
                 doc_id: 1,
                 revision: 2,
                 document: std::sync::Arc::new(Document::new(Some(parse(&text).unwrap()), 2)),

@@ -5,20 +5,15 @@
 //! window. Sidebar: search, Recents and Trash with counts, Store, the account
 //! at the foot. Main: the section with its count, grid/list, sort, Open File… and
 //! New Project; cards and rows read name, Active/Open tag and v1's facts line.
-use crate::project_library_shared::{
-    PosterCapability, exact_time, fit_title, numbers, view_options,
-};
-pub use crate::project_library_shared::{current_format, default_format};
 use crate::{
     library_surface::{
         appkit::new_project_sheet,
         controller::{Content, HostEffect, LibraryController},
+        form::Format,
         kernel::KernelLibraryPort,
         model::*,
     },
-    seams::sheet::{SheetEvent, SizeEditDecision, size_edit_decision},
     sheets::OpenSheet,
-    surfaces::new_project::Format,
 };
 use gpui::{prelude::*, *};
 use pm_design::{Elevation, Text, Tokens, motion::Preset};
@@ -36,12 +31,13 @@ use serde_json::{Value, json};
 pub struct ThumbnailSource {
     /// `<profile>/caches/thumbnails`: `<project>.png` and its `.stamp`.
     pub dir: PathBuf,
-    /// The platform's poster frame rendering capability. On Linux this is an
-    /// honest unavailable capability until the engine runtime seam lands.
-    pub capability: PosterCapability,
+    /// One frame of the open project as PNG, through the engine's frame path.
+    pub renderer: Option<pm_compat_runner::FrameRenderer>,
     /// The profile whose library holds the projects (posters drawn at idle
     /// read their stored version from it, `idle_poster`).
     pub profile: PathBuf,
+    /// A frame renderer for any project, given a publication of it.
+    pub factory: Option<Rc<dyn Fn(&str) -> Option<pm_compat_runner::FrameRenderer>>>,
     /// The open project as it stood when Home showed: its poster says
     /// whether it has a layer that can show.
     pub published: Option<Arc<pm_kernel::Published>>,
@@ -178,8 +174,6 @@ pub struct ProjectLibrary {
     /// Every shown card's title (`fit_title` tells apart those a cut makes alike).
     titles: Vec<String>,
     search: Option<Entity<NativeControl>>,
-    section_label: pm_shell::motion::RollingLabel,
-    count_label: pm_shell::motion::RollingLabel,
     /// Open File and New Project, the system's plain push buttons (no
     /// glass). The rest of the header is drawn.
     open_file: Option<Entity<NativeControl>>,
@@ -193,12 +187,13 @@ pub struct ProjectLibrary {
     /// A failure Home reports in its header (the editor's status line is
     /// hidden under Home), until the next action.
     notice: Option<String>,
+    /// The files the project being created is made from.
+    from_media: Option<crate::new_from_media::Media>,
     /// v1's Home settings (`projectsSection`, `projectsSort`, `projectsView`)
     /// are written through the kernel, the only writer.
     kernel: KernelHandle,
 }
 impl ProjectLibrary {
-    pub(crate) fn library_controller(&self) -> &LibraryController<KernelLibraryPort> { &self.controller }
     /// The window's tokens now (Settings › Appearance switched while Home
     /// was made): Home's grid, cards and sidebar rows follow, as every panel
     /// does (`SurfaceView::retheme`).
@@ -294,19 +289,41 @@ impl ProjectLibrary {
             repeated: Default::default(),
             titles: Vec::new(),
             search: None,
-            section_label: Default::default(),
-            count_label: Default::default(),
             open_file: None,
             new_project: None,
             active: None,
             announced_open: None,
             columns: 1,
             notice: None,
+            from_media: None,
             kernel,
         }
     }
     pub fn focus_handle(&self) -> FocusHandle {
         self.focus.clone()
+    }
+    /// Home's status line.
+    pub(crate) fn say(&mut self, notice: Option<String>, cx: &mut Context<Self>) {
+        self.notice = notice;
+        cx.notify();
+    }
+    /// Creates `project` for `media`, which its window imports once it shows.
+    pub(crate) fn create_from(
+        &mut self,
+        project: crate::library_surface::form::NewProject,
+        media: crate::new_from_media::Media,
+        cx: &mut Context<Self>,
+    ) {
+        match self.controller.create_named(project) {
+            Ok(()) => self.from_media = Some(media),
+            Err(Failure::Busy) => {
+                self.notice = Some("Finish what’s under way here, then drop the files again.".into())
+            }
+            Err(_) => self.notice = Some("The project couldn’t be created.".into()),
+        }
+        // The window asking is mid-update, and a pump may call back into it.
+        let this = cx.entity();
+        cx.defer(move |cx| this.update(cx, |v, cx| v.pump(cx)));
     }
     /// Takes finished work and turns the controller's effects into platform calls.
     pub fn pump(&mut self, cx: &mut Context<Self>) {
@@ -354,6 +371,10 @@ impl ProjectLibrary {
         for effect in self.controller.take_effects() {
             self.effect(effect, cx);
         }
+        // Their project was made, or wasn't.
+        if !self.controller.busy() && self.from_media.take().is_some() {
+            self.notice = None;
+        }
         if self.controller.opening().is_none()
             && !self.idle_running
             && !self.idle_posters.is_empty()
@@ -381,21 +402,12 @@ impl ProjectLibrary {
             }
             HostEffect::Rename { id } => self.show_rename(id, cx),
             HostEffect::Alert { serial, alert, .. } => {
-                use crate::seams::alert::AlertHost;
-
                 let Some(window) = self.parent() else {
                     return;
                 };
-                let owner = crate::seams::window::WindowRef::from_ns_window(&window);
-                let mut alerts = crate::alert::MacAlertHost;
-                let rx = alerts.show(&owner, alert, cx).answer;
+                let rx = alert.sheet(&window);
                 cx.spawn(async move |this, cx| {
-                    let answer = rx
-                        .recv()
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(|outcome| outcome.action);
+                    let answer = rx.recv().await.ok().flatten();
                     let _ = this.update(cx, |v, cx| {
                         let _ = v.controller.answer(serial, answer);
                         v.pump(cx);
@@ -413,6 +425,13 @@ impl ProjectLibrary {
             } => {
                 if let Some(sheet) = self.sheet.borrow_mut().take() {
                     sheet.close();
+                }
+                if created
+                    && let ShellReply::Opened { session, .. } = &reply
+                    && let Some(media) = self.from_media.take()
+                {
+                    self.notice = None;
+                    crate::new_from_media::wait_for(&session.project, media);
                 }
                 (self.sink)(
                     Outbound::Opened {
@@ -450,12 +469,12 @@ impl ProjectLibrary {
         };
         let mtm = objc2::MainThreadMarker::new().unwrap();
         let sheet = new_project_sheet(&form, &self.tokens, mtm);
-        let open = OpenSheet::present_typed((sheet, Default::default()), &window, Some("name"));
-        let events = open.events.clone();
+        let open = OpenSheet::present((sheet, Default::default()), &window, Some("name"));
+        let actions = open.actions.clone();
         *self.sheet.borrow_mut() = Some(open);
         cx.spawn(async move |this, cx| {
-            while let Ok(event) = events.recv().await {
-                let done = this.update(cx, |v, cx| v.new_project_action(&event, cx));
+            while let Ok(action) = actions.recv().await {
+                let done = this.update(cx, |v, cx| v.new_project_action(&action, cx));
                 if !matches!(done, Ok(false)) {
                     break;
                 }
@@ -464,7 +483,7 @@ impl ProjectLibrary {
         .detach();
     }
     /// Reads the sheet back into the form. Returns true once the sheet has ended.
-    fn new_project_action(&mut self, event: &SheetEvent, cx: &mut Context<Self>) -> bool {
+    fn new_project_action(&mut self, action: &str, cx: &mut Context<Self>) -> bool {
         let sheet = self.sheet.clone();
         let sheet = sheet.borrow();
         let Some(open) = sheet.as_ref() else {
@@ -478,44 +497,32 @@ impl ProjectLibrary {
                 form.background = colour;
             }
             let (width, height) = (open.text("width"), open.text("height"));
-            let decision = size_edit_decision(
-                event,
-                form.linked == Some(true),
-                &width,
-                &height,
-                &form.width,
-                &form.height,
-                "create",
-            );
-            match event {
+            match action {
                 // The end of a size edit: a locked aspect moves the other side.
-                SheetEvent::Committed { id, .. } if id == "width" || id == "height" => {
-                    match decision {
-                        SizeEditDecision::Rebalance { width, draft } => {
-                            let _ = form.edit_dimension(width, draft);
-                        }
-                        SizeEditDecision::AcceptPair { width, height } => {
-                            let _ = form.edit_size(width, height);
-                        }
-                        SizeEditDecision::None => {}
+                "width" | "height" => {
+                    let is_width = action == "width";
+                    let draft = if is_width { width } else { height };
+                    let current = if is_width { &form.width } else { &form.height };
+                    if draft != *current {
+                        let _ = form.edit_dimension(is_width, draft);
                     }
                     open.set_text("width", &form.width);
                     open.set_text("height", &form.height);
                 }
-                SheetEvent::Action(id) if id == "link" => {
+                "link" => {
                     form.linked = form.linked.map(|linked| !linked);
                     if let Some(link) = open.sheet.buttons.get("link") {
                         crate::library_surface::appkit::show_link(link, form);
                     }
                 }
-                SheetEvent::Action(id) if id == "output" || id == "masteringPeak" => {
+                "output" | "masteringPeak" => {
                     let picked = open.popup("output").zip(open.popup("masteringPeak"));
                     if let Some((output, peak)) = picked {
                         let _ = form.choose_output(output, peak);
                     }
                     open.sheet.show_row("masteringPeak", form.output.hdr());
                 }
-                SheetEvent::Action(id) if id == "resolution" => {
+                "resolution" => {
                     let _ =
                         form.choose_preset(open.popup("resolution").filter(|i| *i < PRESET_COUNT));
                     open.set_text("width", &form.width);
@@ -524,37 +531,38 @@ impl ProjectLibrary {
                 // Mid-edit, a locked size waits for the edit to end; an unlocked
                 // one is taken as typed so Create tracks it. Create takes what
                 // the fields show, even if Return beat the end of an edit.
-                _ => {
-                    if let SizeEditDecision::AcceptPair { width, height } = decision {
-                        let _ = form.edit_size(width, height);
-                    }
+                _ if (form.linked != Some(true) || action == "create")
+                    && (width != form.width || height != form.height) =>
+                {
+                    let _ = form.edit_size(width, height);
                 }
+                _ => {}
             }
             open.enable("create", form.can_create());
         }
-        if matches!(event, SheetEvent::Cancelled)
-            || matches!(event, SheetEvent::Action(id) if id == "cancel")
-        {
-            drop(sheet);
-            self.controller.escape();
-            if let Some(open) = self.sheet.borrow_mut().take() {
-                open.close();
+        match action {
+            "cancel" => {
+                drop(sheet);
+                self.controller.escape();
+                if let Some(open) = self.sheet.borrow_mut().take() {
+                    open.close();
+                }
+                self.pump(cx);
+                true
             }
-            self.pump(cx);
-            true
-        } else if matches!(event, SheetEvent::Action(id) if id == "create") {
-            drop(sheet);
-            if self.controller.create().is_err() {
-                self.notice = Some("The project couldn’t be created.".into());
+            "create" => {
+                drop(sheet);
+                if self.controller.create().is_err() {
+                    self.notice = Some("The project couldn’t be created.".into());
+                }
+                self.pump(cx);
+                false
             }
-            self.pump(cx);
-            false
-        } else {
-            false
+            _ => false,
         }
     }
     fn show_rename(&mut self, id: String, cx: &mut Context<Self>) {
-        use crate::surfaces::dialog_model::{DialogId, Field, NativePiece, Surface, WindowId};
+        use crate::dialogs::{DialogId, Field, NativePiece, Surface, WindowId};
         let (Some(draft), Some(window)) = (self.controller.rename.clone(), self.parent()) else {
             return;
         };
@@ -793,14 +801,14 @@ impl ProjectLibrary {
 const PRESET_COUNT: usize = pm_builtins::RESOLUTIONS.len();
 /// Space either side of Home's sheet content: the title, the controls and
 /// the cards share this one inset.
-const INSET: f32 = 24.;
+pub(crate) const INSET: f32 = 24.;
 /// The header row, and the height of what stands in it: the search pill and
 /// the icon actions, with their glyph.
-const HEADER: f32 = 48.;
+pub(crate) const HEADER: f32 = 48.;
 /// The search pill is at most this wide, and leaves this much of the sheet
 /// to the title and the actions.
-const SEARCH_MAX: f32 = 360.;
-const SEARCH_ROOM: f32 = 320.;
+pub(crate) const SEARCH_MAX: f32 = 360.;
+pub(crate) const SEARCH_ROOM: f32 = 320.;
 /// A cell of the grid/list switch.
 const VIEW_CELL: (f32, f32) = (30., 24.);
 /// Cards are this wide when four or more fit, and never narrower than the
@@ -808,7 +816,128 @@ const VIEW_CELL: (f32, f32) = (30., 24.);
 const CARD: f32 = 240.;
 /// A card's round "more" button.
 const MORE: f32 = 24.;
-const CARD_LEAST: f32 = 160.;
+pub(crate) const CARD_LEAST: f32 = 160.;
+/// Each project whose name another shares, numbered among them from 2 in the
+/// order of their ids (which never change, so an edit renumbers nothing);
+/// the first keeps its name as it is.
+fn numbers(rows: &[Row]) -> std::collections::HashMap<String, usize> {
+    let mut alike: std::collections::HashMap<String, Vec<&str>> = Default::default();
+    for row in rows {
+        alike.entry(row.title()).or_default().push(&row.id);
+    }
+    let mut numbers = std::collections::HashMap::new();
+    for mut ids in alike.into_values().filter(|ids| ids.len() > 1) {
+        ids.sort_unstable();
+        for (n, id) in ids.into_iter().enumerate().skip(1) {
+            numbers.insert(id.to_owned(), n + 1);
+        }
+    }
+    numbers
+}
+/// A card's title, `fits` characters at most. Cut at its end it would read
+/// like another title cut there ("Accept — Recovered — …" six times), so it
+/// keeps its start and its end and drops the middle, which the others share.
+fn fit_title(title: &str, titles: &[String], fits: usize) -> String {
+    let chars: Vec<char> = title.chars().collect();
+    if chars.len() <= fits {
+        return title.to_owned();
+    }
+    let head: String = chars[..fits - 1].iter().collect();
+    let alike = titles
+        .iter()
+        .any(|other| other != title && other.starts_with(&head));
+    if !alike {
+        return title.to_owned();
+    }
+    let keep = fits - 1;
+    // The end tells them apart: most of the room goes to it.
+    let start = keep / 4;
+    let end = keep - start;
+    format!(
+        "{}…{}",
+        chars[..start].iter().collect::<String>(),
+        chars[chars.len() - end..].iter().collect::<String>()
+    )
+}
+#[cfg(test)]
+mod number_tests {
+    use super::{Row, numbers};
+    fn row(id: &str, name: &str) -> Row {
+        Row {
+            id: id.into(),
+            name: name.into(),
+            modified_ms: None,
+            deleted_ms: None,
+            trashed: false,
+            summary: None,
+            file: None,
+            edited: false,
+            open: false,
+        }
+    }
+    /// Acceptance run 20: four cards read "Run6 — Native". Each alike name
+    /// after the first is numbered, by id, so an edit renumbers nothing.
+    #[test]
+    fn alike_names_are_numbered_and_others_are_not() {
+        let rows = [
+            row("Pd", "Run6 — Native"),
+            row("Pb", "Run6 — Native — Native"),
+            row("Pa", "Paper"),
+            row("Pc", "Run6 — Native"),
+            row("Pe", "Run6 — Native"),
+        ];
+        let n = numbers(&rows);
+        // "— Native — Native" reads as "Run6 — Native" too (original_name).
+        assert_eq!(n.get("Pb"), None, "the first by id keeps its name");
+        assert_eq!(
+            (n.get("Pc"), n.get("Pd"), n.get("Pe")),
+            (Some(&2), Some(&3), Some(&4))
+        );
+        assert_eq!(n.get("Pa"), None);
+        let mut edited = rows.clone();
+        edited.reverse();
+        assert_eq!(numbers(&edited), n, "the order cards stand in changes nothing");
+    }
+}
+#[cfg(test)]
+mod fit_title_tests {
+    #[test]
+    fn titles_a_cut_makes_alike_keep_their_ends() {
+        let titles: Vec<String> = [
+            "Accept — Recovered — Native",
+            "Accept — Recovered — Native — Native 3",
+            "Accept — Recovered — Native 2",
+            "Paper",
+        ]
+        .map(String::from)
+        .to_vec();
+        let a = super::fit_title(&titles[1], &titles, 20);
+        let b = super::fit_title(&titles[2], &titles, 20);
+        assert_ne!(a, b);
+        assert!(a.ends_with("Native 3") && a.contains('…'), "{a}");
+        assert!(b.ends_with("Native 2"), "{b}");
+        // Short or alone: as it is (the card cuts its end if it must).
+        assert_eq!(super::fit_title("Paper", &titles, 20), "Paper");
+        let alone = ["A long title nobody else shares at all".to_owned()];
+        assert_eq!(super::fit_title(&alone[0], &alone, 20), alone[0]);
+    }
+}
+/// A moment as the system writes a short day and time ("Nov 14, 11:12 PM").
+fn exact_time(at_ms: i64) -> String {
+    use objc2_foundation::{NSDate, NSDateFormatter, NSString};
+    let formatter = NSDateFormatter::new();
+    formatter.setLocalizedDateFormatFromTemplate(&NSString::from_str("MMMdjmm"));
+    formatter
+        .stringFromDate(&NSDate::dateWithTimeIntervalSince1970(at_ms as f64 / 1000.))
+        .to_string()
+}
+/// The grid/list switch's segments: a symbol each, the name as its tip.
+fn view_options() -> Vec<Value> {
+    vec![
+        json!({"label": "Grid", "symbol": "square.grid.2x2"}),
+        json!({"label": "List", "symbol": "list.bullet"}),
+    ]
+}
 impl ProjectLibrary {
     fn motion(&mut self) -> &mut pm_shell::motion::Motion<u64> {
         &mut self.motion
@@ -1106,7 +1235,7 @@ impl ProjectLibrary {
         let (id, stamp) = (row.id.clone(), row.modified_ms.unwrap_or(0));
         let (file, stamp_file) = crate::poster::files(&source.dir, &id);
         // What a poster render needs, so drawing one at idle can borrow the view.
-        let (renderer, dir) = (source.capability.renderer(), source.dir.clone());
+        let (renderer, dir) = (source.renderer.clone(), source.dir.clone());
         let published = source.published.clone();
         if !self.posters_read.contains(&id) {
             if self.posters_started.insert((id.clone(), i64::MIN)) {
@@ -1241,7 +1370,7 @@ impl ProjectLibrary {
         let Some(source) = &self.thumbnails else {
             return;
         };
-        let Some(factory) = source.capability.factory() else {
+        let Some(factory) = source.factory.clone() else {
             return;
         };
         let Some(job) = self.idle_posters.pop_front() else {
@@ -1293,7 +1422,7 @@ impl ProjectLibrary {
                         }
                         other => {
                             let from_file = file.as_deref().and_then(|path| {
-                                let opened = pm_kernel::project_io::open_project(
+                                let opened = pm_kernel::project_io::open_project_deferred(
                                     path,
                                     pm_kernel::project_io::OpenOptions { verify_media: false },
                                 )
@@ -1656,7 +1785,7 @@ impl ProjectLibrary {
                 // No picture: while its poster is on its way, a faint
                 // picture glyph (never a bare grey page); once none could
                 // be drawn, say so.
-                None => page.bg(rgb(c.panel)).child(
+                None => page.bg(rgb(c.fill)).child(
                     div()
                         .text_role(t, Text::Caption)
                         .text_color(ink(c.text, tr.faint))
@@ -1979,14 +2108,6 @@ impl Render for ProjectLibrary {
             "{shown} {}",
             if shown == 1 { "project" } else { "projects" }
         );
-        let section_label = self.section_label.render(
-            section.title(),
-            &t,
-            Text::Headline,
-            c.text,
-            window,
-        );
-        let count_label = self.count_label.render(&count, &t, Text::Body, c.muted, window);
         let sort = self.controller.query.sort;
         let opening = self
             .controller
@@ -1996,7 +2117,7 @@ impl Render for ProjectLibrary {
         // Newer work in the original app: one quiet line, never in the way.
         let recent = opening.is_none() && crate::recent_work::newer();
         if self.new_project.is_none() && pm_shell::text::available(window) {
-            let mut push = |identifier: &'static str, label: &'static str, symbol: &'static str, cx: &mut Context<Self>| {
+            let push = |identifier: &'static str, label: &'static str, symbol: &'static str, cx: &mut Context<Self>| {
                 let tokens = t.clone();
                 cx.new(|cx| {
                     NativeControl::new(
@@ -2069,7 +2190,7 @@ impl Render for ProjectLibrary {
                             .role(Role::Heading)
                             .aria_label(format!("{}, {count}", section.title()))
                             .text_role(&t, Text::Headline)
-                            .child(section_label),
+                            .child(section.title()),
                     ),
                 )
                 .child(search)
@@ -2164,8 +2285,8 @@ impl Render for ProjectLibrary {
                     .font_features(kit::tabular())
                     .text_color(rgb(c.muted))
                     .id("home-count")
-                    .aria_label(count)
-                    .child(count_label),
+                    .aria_label(count.clone())
+                    .child(count),
             )
             // A real project can take seconds to read: say so here until it
             // shows in the window.
@@ -2508,8 +2629,41 @@ impl Render for ProjectLibrary {
         } else {
             body
         };
+        // Files from Finder held over Home: what letting go does.
+        let dropping = cx
+            .active_drag()
+            .and_then(|drag| drag.value.downcast_ref::<ExternalPaths>())
+            .map(|paths| drop_label(paths.paths()))
+            .map(|label| {
+                div()
+                    .debug_selector(|| "home-drop-target".into())
+                    .absolute()
+                    .inset_0()
+                    .corner(&t, m.panel_radius)
+                    .border(px(m.border * 2.))
+                    .border_color(rgb(c.accent))
+                    // Home dims so the label reads over cards and text.
+                    .bg(gpui::rgba(pm_design::settings::with_alpha(c.panel, 0.85)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p(px(t.space.xl))
+                    .child(
+                        div()
+                            .max_w_full()
+                            .truncate()
+                            .px(px(t.space.xl))
+                            .py(px(t.space.lg))
+                            .bg(rgb(c.floating))
+                            .corner(&t, t.radius.lg)
+                            .elevated(&t, Elevation::Menu)
+                            .text_role(&t, Text::Title)
+                            .child(label),
+                    )
+            });
         // One inset sheet on the window ground, as Settings.
         let content = div()
+            .relative()
             .flex_1()
             .min_w(px(0.))
             .mr(px(m.dock_gap))
@@ -2523,7 +2677,8 @@ impl Render for ProjectLibrary {
             .child(header)
             .children(top_slots)
             .child(body)
-            .children(bottom_slots);
+            .children(bottom_slots)
+            .children(dropping);
         div()
             .id("home")
             .relative()
@@ -2797,6 +2952,45 @@ impl ProjectLibrary {
             .into_any_element()
     }
 }
+/// What dropping `paths` on Home does.
+fn drop_label(paths: &[PathBuf]) -> String {
+    use crate::new_from_media::{files_label, is_project};
+    match paths.iter().find(|p| is_project(p)) {
+        Some(project) => format!("Drop to open {}", files_label(std::slice::from_ref(project))),
+        None => format!("Drop to start a project with {}", files_label(paths)),
+    }
+}
+/// The defaults of `createNewProjectForm`, for a window with no project.
+pub fn default_format() -> Format {
+    Format {
+        width: 1920,
+        height: 1080,
+        fps: 30.,
+        duration: 10.,
+        background: "#09090A".into(),
+    }
+}
+/// S018's `Current` seed: the open composition's format. A key the composition
+/// doesn't author comes from the project, and a missing background from the
+/// shipped default.
+pub fn current_format(published: Option<&pm_kernel::Published>) -> Option<Format> {
+    let snapshot = &published?.snapshot;
+    let root = snapshot.root()?;
+    let open = snapshot.open_comp();
+    let comp = pm_kernel::model::comp_node(root, open.as_deref()).unwrap_or(root);
+    let get = |key: &str| comp.get(key).or_else(|| root.get(key));
+    let number = |key: &str| get(key).and_then(crate::node_number);
+    Some(Format {
+        width: number("w")? as u32,
+        height: number("h")? as u32,
+        fps: number("fps")?,
+        duration: number("dur")?,
+        background: get("bg")
+            .and_then(crate::node_string)
+            .map_or_else(|| default_format().background, str::to_owned),
+    })
+}
+
 #[cfg(test)]
 #[path = "project_library_tests.rs"]
 mod tests;

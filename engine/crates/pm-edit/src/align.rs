@@ -164,7 +164,7 @@ fn world_box<'d>(
     if s.is_3d_layer(layer)? {
         return Ok(None);
     }
-    let Some(b) = s.editor_bounds(layer, time, measure, host)? else {
+    let Some(b) = s.bounds(layer, time, measure, host)? else {
         return Ok(None);
     };
     let m = s.world_matrix(layer, time)?;

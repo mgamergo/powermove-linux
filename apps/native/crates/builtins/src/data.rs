@@ -100,8 +100,12 @@ pub(crate) struct Backend {
     pub(crate) native: super::models::Models,
     pub(crate) panel_id: String,
     pub(crate) service_revision: u64,
-    last_effects: BTreeMap<String, Value>,
+    last_effects_hash: Option<u64>,
     pub(crate) last_publication: Option<super::publication::Inputs>,
+    /// When a panel skipped republishing across unchanged revisions, this
+    /// temporarily records the panel's last published revision while an
+    /// incoming command/edit is validated against the current revision.
+    pub(crate) promoted_from_revision: Option<u64>,
     pub(crate) properties_reads_time: bool,
     effects_read_time: bool,
     pub(crate) presets: Vec<Value>,
@@ -168,7 +172,15 @@ impl Backend {
             application,
             document,
             caller: Caller::realm(realm, 1, Origin::Interface),
-            model: published.map(|p| Inspector::new(p, EffectClipboard::default())),
+            // Only panels that inspect/edit effect & layer properties need an
+            // Inspector + EffectCatalog eagerly; all other panels lazily
+            // instantiate one on first use via `ensure_model()`, avoiding
+            // ~6 MB × N panels of duplicated GLSL effect catalogs.
+            model: if matches!(panel, "inspector" | "layer-effects" | "color") {
+                published.map(|p| Inspector::new(p, EffectClipboard::default()))
+            } else {
+                None
+            },
             // Effect Controls folds a grade's wheels and curve points into
             // summary rows; the Color panel draws them itself.
             panel: EffectsPanel::new(
@@ -182,8 +194,9 @@ impl Backend {
             native,
             panel_id: panel.into(),
             service_revision: 0,
-            last_effects: BTreeMap::new(),
+            last_effects_hash: None,
             last_publication: None,
+            promoted_from_revision: None,
             properties_reads_time: true,
             effects_read_time: true,
             presets: Vec::new(),
@@ -229,6 +242,54 @@ impl Backend {
             "defaults": defaults,
         })
     }
+    /// Every comment thread as Properties lists it with the Comment tool:
+    /// the open composition's first, each composition in playing order.
+    pub(crate) fn comments_snapshot(published: Option<&Arc<Published>>) -> Value {
+        let threads = published.and_then(|p| {
+            let root = p.snapshot.root()?;
+            let all = wire(&root.get("comments")?.to_value());
+            let open = p.snapshot.open_comp();
+            let name = |node: Option<&pm_model::Node>| {
+                node.and_then(|n| n.get("name"))
+                    .map(|n| wire(&n.to_value()))
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_default()
+            };
+            let mut rows: Vec<(bool, String, f64, Value)> = vec![];
+            for (i, t) in all.as_array()?.iter().enumerate() {
+                let comp_id = t["comp"].as_str();
+                let Some(comp) = pm_kernel::model::comp_node(root, comp_id) else { continue };
+                let elsewhere = comp_id != open.as_deref();
+                let time = t["t"].as_f64().unwrap_or(0.);
+                let layer = t["layer"].as_str().and_then(|id| {
+                    pm_kernel::model::layers_of(comp).find(|l| {
+                        l.get("id").is_some_and(|v| wire(&v.to_value()) == json!(id))
+                    })
+                });
+                let messages = t["messages"].as_array().map_or(&[][..], Vec::as_slice);
+                // The newest message tells where the thread stands; its first
+                // is what was asked.
+                let answered = messages.len() > 1
+                    && messages.last().is_some_and(|m| m["author"] == "agent");
+                rows.push((elsewhere, comp_id.unwrap_or_default().to_owned(), time, json!({
+                    "id": t["id"],
+                    "number": i + 1,
+                    "resolved": t["status"] == "resolved",
+                    "time": time,
+                    "text": messages.first().map_or(json!(""), |m| m["text"].clone()),
+                    "layer": name(layer),
+                    "composition": if elsewhere { name(Some(comp)) } else { String::new() },
+                    "replies": messages.len().saturating_sub(1),
+                    "answered": answered,
+                })));
+            }
+            rows.sort_by(|a, b| {
+                (a.0, &a.1).cmp(&(b.0, &b.1)).then(a.2.total_cmp(&b.2))
+            });
+            Some(rows.into_iter().map(|r| r.3).collect::<Vec<_>>())
+        });
+        json!({"threads": threads.unwrap_or_default()})
+    }
     /// pm.edit's typed commands as kernel commands, planned on the
     /// published document with its selection and the playhead.
     pub(crate) fn plan_typed(&self, typed: &[Value]) -> Result<Vec<pm_kernel::Command>, String> {
@@ -253,13 +314,25 @@ impl Backend {
                 .map(|p| self.native.timeline_chrome.published(p))
         }
     }
+    /// Lazily create and synchronize `self.model` (`Inspector` + `EffectCatalog`)
+    /// on first demand for panels that do not allocate one at startup.
+    pub(crate) fn ensure_model(&mut self) -> Result<&mut Inspector, String> {
+        if self.model.is_none() {
+            let published = self.published().ok_or("No open project")?;
+            self.model = Some(Inspector::new(published.clone(), EffectClipboard::default()));
+            self.last_registries = None;
+            self.last_effects_hash = None;
+            self.sync_model(published)?;
+        }
+        self.model.as_mut().ok_or_else(|| "No open project".into())
+    }
     pub(crate) fn sync(&mut self) -> Result<(), String> {
         // A sign-in or sign-out of the Powermove account: Aero reads its plan again.
         self.native
             .agent_link
             .follow_account(self.native.facts["cloud"]["revision"].as_u64().unwrap_or(0));
         let published = self.published();
-        if self.model.is_none() {
+        if self.application || self.document.is_none() {
             let accounts = self.native.agent_link.accounts_revision();
             // Where the Agent panel is shown (popover or dock) is part of
             // its publication too: its header and width follow it.
@@ -274,6 +347,7 @@ impl Backend {
                 self.native.facts["agentPopover"],
                 self.native.facts["interfaceMods"]["revision"]
             );
+            let stamp = format!("{stamp}:{}", self.native.facts["agentAtMinimumDockWidth"]);
             if self.native.stamp != stamp {
                 self.native.stamp = stamp;
                 self.native.settings_sequence += 1;
@@ -299,8 +373,13 @@ impl Backend {
                 self.native.facts["agentPopover"],
                 self.native.facts["interfaceMods"]["revision"]
             );
-            // A page's own Agent suggestions change with the page.
-            let stamp = format!("{stamp}:{}", self.native.facts["agentStarters"]);
+            // A page's own Agent suggestions change with the page; a turn's
+            // Changes card with what it changed, undid or plays.
+            let stamp = format!(
+                "{stamp}:{}:{}:{}",
+                self.native.facts["agentStarters"], self.native.facts["agentChanges"]["revision"],
+                self.native.facts["agentAtMinimumDockWidth"]
+            );
             // A finished encoder check is news for the Export sheet.
             let stamp = format!(
                 "{stamp}:{}",
@@ -312,6 +391,9 @@ impl Backend {
                     .as_ref()
                     .map_or("", |(key, _)| key.as_str())
             );
+            // The composer's Comment button shows whether the tool is on.
+            let commenting = self.native.facts["tool"]["tool"] == "comment";
+            let stamp = format!("{stamp}:{commenting}");
             if self.native.stamp != stamp {
                 self.native.stamp = stamp;
                 self.native.agent_link.touch();
@@ -322,6 +404,12 @@ impl Backend {
                 }
             }
         }
+        if self.model.is_some() {
+            self.sync_model(published)?;
+        }
+        Ok(())
+    }
+    fn sync_model(&mut self, published: Arc<Published>) -> Result<(), String> {
         self.model
             .as_mut()
             .ok_or("No open project")?
@@ -368,11 +456,20 @@ impl Backend {
         {
             latest.insert(registration.id.clone(), wire(&registration.definition));
         }
-        if self.last_effects == latest {
+        let next_hash = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            latest.len().hash(&mut h);
+            for (k, v) in &latest {
+                k.hash(&mut h);
+                v.to_string().hash(&mut h);
+            }
+            h.finish()
+        };
+        if self.last_effects_hash == Some(next_hash) {
             self.last_registries = Some(registries);
             return Ok(());
         }
-        let next_effects = latest.clone();
         // Rendering owns its own provider snapshots. This catalog carries
         // complete program definitions only; display-only descriptors retain
         // the existing Inspector registration path below.
@@ -475,13 +572,14 @@ impl Backend {
             .install_effect_catalog(catalog)
             .map_err(|e| e.to_string())?;
         self.native.properties.effect_params = self.panel.presentation.parameters.clone();
-        self.last_effects = next_effects;
+        self.last_effects_hash = Some(next_hash);
         // Only now: a failed conversion must fail every sync, not just the first.
         self.last_registries = Some(registries);
         Ok(())
     }
     pub(crate) fn projection(&mut self) -> Result<Value, String> {
         self.sync()?;
+        self.ensure_model()?;
         let model = self.model.as_mut().ok_or("No open project")?;
         model.begin_readout();
         let projection = self
@@ -504,6 +602,7 @@ impl Backend {
             || !self.states.is_empty()
             || self.timeline_waiter.is_some()
             || !self.native.platform.is_empty()
+            || !self.native.typed_platform.is_empty()
     }
     pub fn registry(&self) -> Value {
         let state = self.kernel.state();
@@ -544,7 +643,7 @@ impl Backend {
         json!({"items":items,"groups":groups})
     }
     pub(crate) fn transition_commands(
-        &self,
+        &mut self,
         definition: &str,
         target: &str,
         time: f64,
@@ -578,9 +677,7 @@ impl Backend {
         let publication = self.published().ok_or("No open project")?;
         let root = publication.snapshot.root().ok_or("No document")?;
         let clip = self
-            .model
-            .as_ref()
-            .ok_or("No open project")?
+            .ensure_model()?
             .layer(target)
             .map_err(|e| e.to_string())?;
         let start = clip
@@ -617,24 +714,47 @@ impl Backend {
     }
     pub fn target(&mut self) -> Result<Value, String> {
         self.sync()?;
-        let Some(id) = self.model.as_ref().ok_or("No open project")?.primary() else {
+        let published = self.published().ok_or("No open project")?;
+        let Some(id) = published.selection.primary() else {
             return Ok(Value::Null);
         };
-        if !self.model.as_ref().ok_or("No open project")?.editable(id) {
+        let Some(root) = published.snapshot.root() else {
             return Ok(Value::Null);
-        }
+        };
+        let Some(loc) = pm_kernel::model::find_layer(root, id) else {
+            return Ok(Value::Null);
+        };
+        let Some(layer) = pm_kernel::model::layer_at(root, &loc) else {
+            return Ok(Value::Null);
+        };
         use pm_model::{Node, NodeKind};
-        let layer = self
-            .model
-            .as_ref()
-            .ok_or("No open project")?
-            .layer_node(id)
-            .map_err(|e| e.to_string())?;
         fn text(node: Option<&Node>) -> Option<&str> {
             pm_eval::node::string(node).and_then(pm_model::JsString::as_str)
         }
         if text(layer.get("type")) == Some("audio") {
             return Ok(Value::Null);
+        }
+        // Check lock status (layer or ancestor group) without instantiating Inspector.
+        if matches!(layer.get("lock").map(Node::kind), Some(NodeKind::Bool(true))) {
+            return Ok(Value::Null);
+        }
+        let mut group_id = text(layer.get("group"));
+        let mut hops = 0;
+        while let Some(gid) = group_id {
+            hops += 1;
+            if hops > 64 {
+                break;
+            }
+            let Some(gloc) = pm_kernel::model::find_layer(root, gid) else {
+                break;
+            };
+            let Some(group) = pm_kernel::model::layer_at(root, &gloc) else {
+                break;
+            };
+            if matches!(group.get("lock").map(Node::kind), Some(NodeKind::Bool(true))) {
+                return Ok(Value::Null);
+            }
+            group_id = text(group.get("group"));
         }
         let fx = match layer.get("fx").map(Node::kind) {
             Some(NodeKind::Array(effects)) => effects
@@ -771,10 +891,16 @@ impl Backend {
                     && let Some(p) = self.published()
                     && p.revision() == ack.revision
                 {
-                    self.native.platform.push(("project.effect".into(), serde_json::to_value(pm_panel_media::HostRequest {
-                        owner: pm_panel_media::Stamp { project: p.project.clone(), document: p.snapshot.doc_id, revision: ack.revision },
-                        effect: pm_panel_media::Effect::Deleted { message },
-                    }).map_err(|e| e.to_string())?));
+                    self.native
+                        .typed_platform
+                        .push(crate::PlatformAction::Project(pm_panel_media::HostRequest {
+                            owner: pm_panel_media::Stamp {
+                                project: p.project.clone(),
+                                document: p.snapshot.doc_id,
+                                revision: ack.revision,
+                            },
+                            effect: pm_panel_media::Effect::Deleted { message },
+                        }));
                 }
                 if let Some(plan) = item.plan {
                     self.panel
@@ -870,6 +996,10 @@ impl KernelData for Data {
         let revision = p.as_ref().map_or(0, |p| p.revision());
         let value = if channels == Some(&["tool".into()][..]) {
             b.tool_snapshot(p.as_ref())
+        } else if channels == Some(&["comments".into()][..])
+            && crate::builtin_panel(&b.panel_id).is_some()
+        {
+            Backend::comments_snapshot(p.as_ref())
         } else if let Some(value) = b.extra_query(query, channels)? {
             value
         } else {
@@ -886,29 +1016,47 @@ impl KernelData for Data {
                         .get("chrome")
                         .and_then(|c| c.get("timeline"))
                         .map(wire);
-                    let composition = b.extension_composition_snapshot(p);
-                    let compositions = b.extension_compositions_list(p);
-                    let layers = b.extension_layers_snapshot(p);
-                    let media = b.extension_media_snapshot(p);
                     let tool = b.native.facts["tool"]["tool"]
                         .as_str()
                         .unwrap_or("toolSelect");
-                    json!({
-                        "project": p.project,
-                        "document": p.snapshot.doc_id.to_string(),
-                        "revision": p.revision(),
-                        "layerNumbers": crate::models::layer_numbers(p),
-                        "timelineView": timeline_view(p),
-                        "timelineChrome": timeline_chrome,
-                        "composition": composition.clone(),
-                        "activeComposition": composition,
-                        "compositions": compositions,
-                        "layers": layers,
-                        "media": media,
-                        "tool": tool,
-                        "time": b.time(),
-                        "playing": b.native.facts["playing"].as_bool().unwrap_or(false),
-                    })
+                    // Built-in panels read their own structured endpoints and never
+                    // consume the full extension layer/media/composition JSON dumps.
+                    // Omitting those multi-megabyte arrays for built-ins saves
+                    // hundreds of MB of transient allocations and V8 heap per panel.
+                    if crate::builtin_panel(&b.panel_id).is_some() {
+                        json!({
+                            "project": p.project,
+                            "document": p.snapshot.doc_id.to_string(),
+                            "revision": p.revision(),
+                            "layerNumbers": crate::models::layer_numbers(p),
+                            "timelineView": timeline_view(p),
+                            "timelineChrome": timeline_chrome,
+                            "tool": tool,
+                            "time": b.time(),
+                            "playing": b.native.facts["playing"].as_bool().unwrap_or(false),
+                        })
+                    } else {
+                        let composition = b.extension_composition_snapshot(p);
+                        let compositions = b.extension_compositions_list(p);
+                        let layers = b.extension_layers_snapshot(p);
+                        let media = b.extension_media_snapshot(p);
+                        json!({
+                            "project": p.project,
+                            "document": p.snapshot.doc_id.to_string(),
+                            "revision": p.revision(),
+                            "layerNumbers": crate::models::layer_numbers(p),
+                            "timelineView": timeline_view(p),
+                            "timelineChrome": timeline_chrome,
+                            "composition": composition.clone(),
+                            "activeComposition": composition,
+                            "compositions": compositions,
+                            "layers": layers,
+                            "media": media,
+                            "tool": tool,
+                            "time": b.time(),
+                            "playing": b.native.facts["playing"].as_bool().unwrap_or(false),
+                        })
+                    }
                 }
                 Query::Selection => {
                     let p = p.as_ref().ok_or("No open project")?;
@@ -932,14 +1080,29 @@ impl KernelData for Data {
         b.service_revision = revision;
         Ok(QuerySnapshot { revision, value })
     }
+    fn current_revision(&mut self, identity: &Identity) -> Result<u64, String> {
+        let mut b = self.0.shared();
+        if b.retired || identity != &b.identity {
+            return Err("retired/foreign data service".into());
+        }
+        b.sync()?;
+        let revision = b.published().as_ref().map_or(0, |p| p.revision());
+        b.service_revision = revision;
+        Ok(revision)
+    }
     fn enqueue(&mut self, request: HostRequest, reply: SyncSender<HostAck>) -> Result<(), String> {
         let mut b = self.0.shared();
-        if matches!(
+        let skipped_last = if matches!(
             &request.operation,
-            HostOperation::Command { .. } | HostOperation::Edit { .. } | HostOperation::Gesture { .. }
+            HostOperation::Command { .. }
+                | HostOperation::Edit { .. }
+                | HostOperation::Gesture { .. }
+                | HostOperation::SetSetting { .. }
         ) {
-            b.last_publication = None;
-        }
+            b.last_publication.take()
+        } else {
+            None
+        };
         if b.retired {
             return Err("built-in retired".into());
         }
@@ -950,6 +1113,20 @@ impl KernelData for Data {
             );
         }
         let revision = b.published().as_ref().map_or(0, |p| p.revision());
+        let state_revision = b.kernel.state().revision;
+        let unchanged_from_last = skipped_last
+            .as_ref()
+            .filter(|last| {
+                (last.revision() != revision || last.state_revision() != state_revision)
+                    && super::publication::Inputs::read(&b)
+                        .is_some_and(|current| last.unchanged(&current, &b.panel_id, b.reads_time()))
+            })
+            .map(|last| (last.revision(), last.state_revision()));
+        let effective_revision = if unchanged_from_last.map(|(r, _)| r) == Some(request.expected_revision) {
+            revision
+        } else {
+            request.expected_revision
+        };
         let needs_current = match &request.operation {
             HostOperation::Edit { .. } => true,
             // The Export sheet's commands edit no document (Cancel, above
@@ -968,13 +1145,14 @@ impl KernelData for Data {
             }
             _ => false,
         };
-        if needs_current && request.expected_revision != revision {
+        if needs_current && effective_revision != revision {
             return b.reply(
                 request,
                 reply,
                 Err("Kernel changed; retry from its latest publication".into()),
             );
         }
+        b.promoted_from_revision = unchanged_from_last.map(|(r, _)| r);
         let mut plan = None;
         let mut kernel = None;
         let mut asynchronous = false;
@@ -1022,7 +1200,10 @@ impl KernelData for Data {
                 }
                 HostOperation::SetSetting { key, value } => {
                     let state = b.kernel.state();
-                    if request.expected_state_revision != Some(state.revision) {
+                    let promoted_state = unchanged_from_last
+                        .map(|(_, s)| s)
+                        .is_some_and(|s| request.expected_state_revision == Some(s));
+                    if request.expected_state_revision != Some(state.revision) && !promoted_state {
                         return Err("Kernel settings changed".into());
                     }
                     let mut storage = state
@@ -1097,7 +1278,7 @@ impl KernelData for Data {
                             let saved = model(&saved)?;
                             let caller = b.caller;
                             let time = b.native.facts["time"].as_f64().unwrap_or(0.);
-                            let m = b.model.as_mut().ok_or("No open project")?;
+                            let m = b.ensure_model()?;
                             let targets = m.selected_layers().to_vec();
                             let next = m
                                 .apply_preset(caller, &saved, &targets, time)
@@ -1115,7 +1296,7 @@ impl KernelData for Data {
                             return Err("Unregistered built-in edit".into());
                         }
                         let target = command.args["target"].as_str().ok_or("effect target")?;
-                        if b.model.as_ref().ok_or("No open project")?.primary() != Some(target) {
+                        if b.ensure_model()?.primary() != Some(target) {
                             return Err("Effect target selection changed".into());
                         }
                         let definition = command.args["definition"]
@@ -1127,7 +1308,7 @@ impl KernelData for Data {
                             all.extend(b.transition_commands(definition, target, time, false)?);
                             continue;
                         }
-                        let model = b.model.as_mut().ok_or("No open project")?;
+                        let model = b.ensure_model()?;
                         let targets = model.selected_layers().to_vec();
                         for layer in targets {
                             if !model.editable(&layer)
@@ -1155,13 +1336,28 @@ impl KernelData for Data {
                         pm_kernel::Call::Transact {
                             label: Some(label.clone()),
                             body: pm_kernel::WriteBody::Commands(all),
-                            expected_revision: Some(request.expected_revision),
+                            expected_revision: Some(effective_revision),
                         },
                     ));
                 }
                 HostOperation::Command { command, args } if command == "panel.effect-controls" => {
                     let caller = b.caller;
                     let time = b.time();
+                    b.ensure_model()?;
+                    let promoted_args;
+                    let plan_args = if unchanged_from_last
+                        .map(|(r, _)| r)
+                        .is_some_and(|r| args.get("revision").and_then(Value::as_u64) == Some(r))
+                    {
+                        let mut updated = args.clone();
+                        if let Some(obj) = updated.as_object_mut() {
+                            obj.insert("revision".into(), json!(revision));
+                        }
+                        promoted_args = updated;
+                        &promoted_args
+                    } else {
+                        args
+                    };
                     let Backend {
                         panel, model: m, ..
                     } = &mut *b;
@@ -1169,7 +1365,7 @@ impl KernelData for Data {
                         .plan(
                             m.as_mut().ok_or("No open project")?,
                             caller,
-                            &model(args)?,
+                            &model(plan_args)?,
                             time,
                         )
                         .map_err(|e| e.to_string())?;
@@ -1269,6 +1465,7 @@ impl KernelData for Data {
             }
             Ok(Value::Null)
         })();
+        b.promoted_from_revision = None;
         if let Some(mut next) = kernel {
             if let Some(published) = b.published() {
                 let view = b.native.timeline_view.shared().clone();
@@ -1281,7 +1478,10 @@ impl KernelData for Data {
                 expected_revision, ..
             } = &mut next.call
             {
-                *expected_revision = Some(request.expected_revision);
+                // The revision the plan was checked against: the latest one
+                // when the panel skipped publications that showed it nothing
+                // new, so its own older revision is still current for it.
+                *expected_revision = Some(effective_revision);
             }
             let pending = b.kernel.call(&b.identity.project, next);
             let delete_message = if matches!(&request.operation, HostOperation::Command { command, .. } if command == "panel.project")
@@ -1405,10 +1605,14 @@ fn media_stamp(facts: &Value) -> u64 {
     facts["storageSettings"].to_string().hash(&mut hash);
     // Settings › General › Timeline › Hover to Scrub follows View ▸ Skimming.
     facts["skimming"].as_bool().hash(&mut hash);
+    // Settings › General › Interface › Reduce Interface Motion.
+    facts["reduceInterfaceMotion"].as_bool().hash(&mut hash);
     // Settings › Shortcuts: its page is rebuilt with a new stamp.
     facts["shortcuts"]["stamp"].as_u64().hash(&mut hash);
     // Settings › Project's header: the poster, the path, the open projects.
     facts["settingsHeader"].to_string().hash(&mut hash);
+    // Settings › Extensions: the History an extension's page asked for.
+    facts["extensionHistory"].to_string().hash(&mut hash);
     hash.finish()
 }
 
@@ -1485,6 +1689,128 @@ mod tests {
         actor.shutdown();
     }
 
+    /// A panel that skipped a publication because it showed nothing new still
+    /// edits from the revision it last saw: the edit lands on the latest one.
+    #[test]
+    fn an_edit_after_a_skipped_publication_lands() {
+        use pm_kernel::Call;
+        use pm_surface::host_api::{EditCommand, HostOperation, HostRequest};
+        use pm_surface::host_data::KernelData;
+        use std::sync::mpsc;
+
+        let actor = KernelActor::spawn(KernelConfig::default());
+        let kernel = actor.handle();
+        let layer = |id: &str| {
+            format!(
+                r##"{{"id":"{id}","type":"solid","name":"{id}","from":0,"dur":6,"on":true,"lock":false,"p":{{"opacity":{{"v":100,"kf":[]}}}},"d":{{"w":10,"h":10,"color":"#112233"}},"fx":[]}}"##
+            )
+        };
+        let project = pm_model::json::parse(&format!(
+            r##"{{"id":"synthetic","name":"Skip test","compId":"c","w":640,"h":360,"fps":30,"dur":6,"bg":"#000000","assets":{{}},"comps":{{}},"layers":[{},{}]}}"##,
+            layer("a"),
+            layer("b")
+        ))
+        .unwrap();
+        kernel.open("synthetic", OpenSource::Untitled(project)).wait().unwrap().unwrap();
+        kernel
+            .call(
+                "synthetic",
+                Request::new(
+                    Caller::native(),
+                    SelectionCall::Layers { ids: vec!["a".into()], add: false },
+                ),
+            )
+            .wait()
+            .unwrap()
+            .unwrap();
+        let identity = pm_surface::host_api::Identity {
+            realm: "test-skip".into(),
+            generation: 1,
+            project: "synthetic".into(),
+        };
+        let mut data = super::Data(std::sync::Arc::new(std::sync::Mutex::new(
+            super::Backend::new(kernel.clone(), identity.clone(), "layer-effects", false).unwrap(),
+        )));
+        // The Layer Effects panel's last publication, at the revision it saw.
+        let seen = {
+            let mut b = data.0.lock().unwrap();
+            b.sync().unwrap();
+            b.last_publication = crate::publication::Inputs::read(&b);
+            b.published().unwrap().revision()
+        };
+        // Renaming a layer the panel doesn't show skips its publication.
+        let ack = kernel
+            .call(
+                "synthetic",
+                Request::new(
+                    Caller::native(),
+                    Call::Transact {
+                        label: Some("Rename".into()),
+                        expected_revision: Some(seen),
+                        body: vec![pm_kernel::Command::SetLayerName {
+                            layer_id: "b".into(),
+                            name: "renamed".into(),
+                        }]
+                        .into(),
+                    },
+                ),
+            )
+            .wait()
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(ack.reply, pm_kernel::Reply::Applied { changed: true, .. }),
+            "{:?}",
+            ack.reply
+        );
+        {
+            let mut b = data.0.lock().unwrap();
+            b.sync().unwrap();
+            assert!(b.published().unwrap().revision() > seen);
+            let now = crate::publication::Inputs::read(&b).unwrap();
+            assert!(
+                b.last_publication.as_ref().unwrap().unchanged(&now, "layer-effects", false),
+                "the rename must be one the panel skips"
+            );
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        data.enqueue(
+            HostRequest {
+                version: 1,
+                realm: identity.realm.clone(),
+                generation: identity.generation,
+                project: identity.project.clone(),
+                request_id: 1,
+                expected_revision: seen,
+                expected_state_revision: None,
+                operation: HostOperation::Edit {
+                    label: "Add Blur".into(),
+                    commands: vec![EditCommand {
+                        command: "effect.add".into(),
+                        args: serde_json::json!({"target": "a", "definition": "blur"}),
+                    }],
+                },
+            },
+            tx,
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let ack = loop {
+            data.0.lock().unwrap().tick().unwrap();
+            if let Ok(ack) = rx.try_recv() {
+                break ack;
+            }
+            assert!(std::time::Instant::now() < deadline, "the edit timed out");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(ack.accepted, "{:?}", ack.error);
+        let published = kernel.published("synthetic").unwrap();
+        let root = crate::data::wire(&published.snapshot.root().unwrap().to_value());
+        let fx = &root["comps"]["c"]["layers"].as_array().unwrap().iter().find(|l| l["id"] == "a").unwrap()["fx"];
+        assert_eq!(fx.as_array().map(Vec::len), Some(1), "{fx}");
+        actor.shutdown();
+    }
+
     #[test]
     fn tool_query_and_set_defaults_work_and_inspector_tracks_tool_changes() {
         use pm_surface::host_api::{HostOperation, HostRequest, Query};
@@ -1518,6 +1844,57 @@ mod tests {
             .unwrap();
         assert_eq!(snap.value["tool"], "select");
         assert_eq!(snap.value["defaults"]["text"]["font"], "SF Pro Display");
+
+        // The comments channel: every thread, as the sidebar lists it.
+        let comments = |data: &mut super::Data| {
+            data.query(&identity, &Query::Project, Some(&["comments".into()]), None).unwrap().value
+        };
+        assert_eq!(comments(&mut data), serde_json::json!({"threads": []}));
+        let new = pm_kernel::NewComment {
+            id: "one".into(),
+            message_id: "m".into(),
+            comp: None,
+            time: 0.,
+            area: [0., 0., 10., 10.],
+            layer: None,
+            anchor: None,
+            text: "Too dark".into(),
+            author: pm_kernel::CommentAuthor::person(),
+            at: 0.,
+            ink: vec![],
+            files: vec![],
+        };
+        let reply = pm_kernel::CommentCommand::Reply {
+            id: "one".into(),
+            message_id: "r".into(),
+            text: "Lifted it.".into(),
+            author: pm_kernel::CommentAuthor::agent("Claude"),
+            at: 1.,
+        };
+        kernel
+            .call(
+                "synthetic",
+                pm_kernel::Request::new(
+                    pm_kernel::Caller::native(),
+                    pm_kernel::Call::Transact {
+                        label: None,
+                        body: pm_kernel::WriteBody::Commands(vec![
+                            pm_kernel::CommentCommand::Add(Box::new(new)).into(),
+                            reply.into(),
+                        ]),
+                        expected_revision: None,
+                    },
+                ),
+            )
+            .wait()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            comments(&mut data)["threads"],
+            serde_json::json!([{"id": "one", "number": 1, "resolved": false, "time": 0.0,
+                "text": "Too dark", "layer": "", "composition": "", "replies": 1, "answered": true}])
+        );
+        let initial_inputs = crate::publication::Inputs::read(&backend).unwrap_or(initial_inputs);
 
         let (tx, rx) = mpsc::sync_channel(1);
         data.enqueue(

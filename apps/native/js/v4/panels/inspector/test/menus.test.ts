@@ -1,7 +1,29 @@
 import { expect, test } from "bun:test";
+import { rowMenu } from "../property-menu";
 import { InspectorSession } from "../session";
 import { fixture } from "./fixture";
 import type { Json } from "../../../src";
+
+test("Agent Group membership controls appear only on supported rows", () => {
+  const row = {
+    id: "content.text",
+    label: "Headline",
+    control: { kind: "status" as const, value: "Title" },
+  };
+  expect(
+    rowMenu(row).some((item) => item.action === "toggle-smart-control"),
+  ).toBe(false);
+  for (const smartControl of ["add", "remove"] as const) {
+    const item = rowMenu({ ...row, smartControl })[0];
+    expect(item.action).toBe("toggle-smart-control");
+    expect(item.label).toContain(
+      smartControl === "add" ? "Add to" : "Remove from",
+    );
+    expect(rowMenu({ ...row, smartControl, locked: true })[0].enabled).toBe(
+      false,
+    );
+  }
+});
 
 function menuFixture() {
   const f = fixture();
@@ -144,11 +166,6 @@ test("Position menu has Electron dimension and easing labels with lock guards", 
       )
       .every((i) => !i.enabled),
   ).toBe(true);
-});
-
-test("property menu offers Save Animation Preset", async () => {
- const {rowMenu}=await import("../property-menu");
- expect(rowMenu({id:"opacity",label:"Opacity",control:{kind:"readonly",text:"100"}} as any).some(item=>item.action==="save-preset" && item.enabled)).toBe(true);
 });
 
 test("Text Animator Add menu dispatches chosen property or effect control and removable rows offer Remove from Animator", async () => {

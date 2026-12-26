@@ -41,24 +41,52 @@ pub fn catalog() -> &'static Value {
         ] {
             let group: Replacements = serde_json::from_str(source).expect("native tool contracts");
             for replacement in group.tools {
-                let tool = tools.iter_mut()
+                let tool = tools
+                    .iter_mut()
                     .find(|t| t["name"] == replacement["name"])
                     .expect("native replacement must target a pinned tool");
                 *tool = replacement;
             }
         }
-        let mut options: NativeOptions = serde_json::from_str(include_str!("../fixtures/native-options.json"))
-            .expect("native tool options");
+        // The frozen catalog predates the retirement of agent project notes.
+        tools.retain(|tool| tool["name"] != "project_memory");
+        for tool in tools.iter_mut() {
+            let description = tool["description"].as_str().unwrap_or_default();
+            let guidance = match tool["name"].as_str() {
+                Some("get_project_state") => description
+                    .trim_start_matches(
+                        "Honor the project memory index (goal, rules, open items and latest decisions); use project_memory for details. ",
+                    )
+                    .to_owned(),
+                Some("edit_layer_strips") => description.replace(
+                    "Locks and protected hand edits are respected; locked layers must be unlocked in the editor.",
+                    "To unlock a layer, first send a state patch containing only locked: false.",
+                ),
+                _ => continue,
+            };
+            tool["description"] = json!(guidance);
+        }
+        let mut options: NativeOptions =
+            serde_json::from_str(include_str!("../fixtures/native-options.json"))
+                .expect("native tool options");
         for tool in tools {
             let name = tool["name"].as_str().unwrap();
             let composition = COMPOSITION_TOOLS.contains(&name);
             let captions = name == "generate_captions";
+            let is_project_state = name == "get_project_state";
+            let is_apply_commands = name == "apply_commands";
             let overlay = options.overlays.remove(name);
             let properties = tool["inputSchema"]["properties"].as_object_mut().unwrap();
             if composition {
                 properties.insert("compositionId".into(), json!({
                     "type":"string", "minLength":1,
                     "description":"Target composition ID from get_project_state.compositions. Omit for the open composition. Does not navigate the editor."
+                }));
+            }
+            if is_project_state {
+                properties.insert("comments".into(), json!({
+                    "type":"boolean",
+                    "description":"Also return commentThreads: every comment thread of the project, open and resolved, with its messages."
                 }));
             }
             if captions {
@@ -68,20 +96,74 @@ pub fn catalog() -> &'static Value {
             if let Some(overlay) = overlay {
                 properties.extend(overlay.properties);
                 let description = tool["description"].as_str().unwrap();
-                let prefix = overlay.note.map(|note| format!("{note}\n\n")).unwrap_or_default();
-                tool["description"] = Value::String(format!("{prefix}{description}{}", overlay.description_suffix));
+                let prefix = overlay
+                    .note
+                    .map(|note| format!("{note}\n\n"))
+                    .unwrap_or_default();
+                let suffix = if is_apply_commands {
+                    overlay
+                        .description_suffix
+                        .replace(
+                            "neither opens it;",
+                            "neither opens it (open_composition {target} does);",
+                        )
+                        .replace(
+                            " Use add_marker only when requested or when a few sparse structural cues would help.",
+                            "",
+                        )
+                } else {
+                    overlay.description_suffix
+                };
+                tool["description"] = Value::String(format!("{prefix}{description}{suffix}"));
             }
         }
-        assert!(options.overlays.is_empty(), "native options must target pinned tools");
+        assert!(
+            options.overlays.is_empty(),
+            "native options must target pinned tools"
+        );
 
         let commands = value["commandFields"].as_object_mut().unwrap();
         for (command, fields) in options.command_fields {
-            let target = commands.entry(command).or_insert_with(|| json!([])).as_array_mut().unwrap();
-            let Value::Array(fields) = fields else { panic!("command fields must be arrays") };
+            let target = commands
+                .entry(command)
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+                .unwrap();
+            let Value::Array(fields) = fields else {
+                panic!("command fields must be arrays")
+            };
             target.extend(fields);
         }
+        // The frozen catalog predates the removal of composition markers.
+        commands.remove("add_marker");
+        commands.remove("remove_marker");
+        commands.insert(
+            "group_layers".into(),
+            json!(["type", "targets", "name", "smartControls"]),
+        );
+        commands.insert(
+            "set_smart_controls".into(),
+            json!(["type", "target", "controls"]),
+        );
+        commands.insert(
+            "stretch_smart_group".into(),
+            json!(["type", "target", "factor"]),
+        );
+        commands.insert(
+            "add_svg".into(),
+            json!(["type", "svg", "name", "from", "duration", "position", "scale"]),
+        );
+        commands.insert(
+            "reply_comment".into(),
+            json!(["type", "comment", "text"]),
+        );
+        commands.insert(
+            "set_comment_status".into(),
+            json!(["type", "comment", "status"]),
+        );
+        commands.insert("open_composition".into(), json!(["type", "target"]));
         value["app"].as_array_mut().unwrap().extend(
-            ["panel_begin", "panel_build", "export_project"].map(Value::from)
+            ["panel_begin", "panel_build", "export_project"].map(Value::from),
         );
         value
     })
@@ -137,6 +219,11 @@ pub fn permits(subset: &str, name: &str) -> bool {
     if name == "render_effect_lab" {
         return matches!(subset, "app" | "inspection");
     }
+    // An app run changes its window's interface and checks it there; the app
+    // refuses a window with a project open.
+    if subset == "app" && ["panel_begin", "panel_build", "capture_panel"].contains(&name) {
+        return true;
+    }
     catalog()[subset]
         .as_array()
         .unwrap()
@@ -162,7 +249,6 @@ pub fn composition_names() -> Vec<String> {
         "start_session",
         "finish_session",
         "rollback_changes",
-        "project_memory",
         "select_layers",
         "apply_commands",
         "edit_layer_strips",
@@ -352,7 +438,6 @@ fn expected(s: &Value) -> String {
 /// Tools with concrete bodies/adapters. HOST_BACKED tools need an injected
 /// native worker capabilities; without them they still fail explicitly.
 pub const IMPLEMENTED: &[&str] = &[
-    "project_memory",
     "list_projects",
     "create_project",
     "open_project",
@@ -412,41 +497,6 @@ pub const IMPLEMENTED: &[&str] = &[
     "thread_send",
     "thread_cancel",
 ];
-/// Adapter availability is distinct from a working standalone backend.
-pub const HOST_BACKED: &[&str] = &[
-    "transcribe_media",
-    "generate_captions",
-    "thread_list",
-    "thread_read",
-    "import_media",
-    "replace_media",
-    "import_media_to_timeline",
-    "update_svg_from_file",
-    "fork_builtin_extension",
-    "stage_fork_rebase",
-    "publish_extensions",
-    "render_frames",
-    "probe_media",
-    "sample_media_frames",
-    "media_contact_sheet",
-    "media_waveform",
-    "export_video",
-    "store_search",
-    "store_extension",
-    "store_source",
-    "open_panel",
-    "get_panel_state",
-    "interact_panel",
-    "capture_panel",
-    "computer_use_panel",
-    "panel_begin",
-    "panel_build",
-    "set_panel_layout",
-    "get_workspace_state",
-    "thread_launch",
-    "thread_send",
-    "thread_cancel",
-];
 pub fn backing(name: &str) -> &'static str {
     match name {
         "start_session" | "finish_session" | "rollback_changes" => {
@@ -467,9 +517,6 @@ pub fn backing(name: &str) -> &'static str {
         | "media_waveform"
         | "transcribe_media" => "engine-service/media jobs",
         "validate_effect" => "native effect registration checks and pm-glsl compilation",
-        "project_memory" => {
-            "kernel non-revision durable memory metadata admission and application actor binding"
-        }
         "get_panel_layout" => "pm-kernel saved workspace and winning panel registrations",
         "set_panel_layout" => {
             "workspace editing state and external workspace Undo/Redo continuation host"

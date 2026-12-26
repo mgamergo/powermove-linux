@@ -6,11 +6,12 @@
 //! `PM.cloneLayer` and `PM.removeLayers` of `legacy/core/model.ts`, and the
 //! stacking shortcuts of `ui/shortcuts.ts`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use pm_model::patch::PathPart;
-use pm_model::{Map, Node, Op, Value};
+use pm_model::{Map, Op, Value};
 
+use super::hierarchy::Hierarchy;
 use super::properties::{self, SetProperty};
 use super::values::{self, property};
 use super::{Cx, channels, new_id};
@@ -307,15 +308,7 @@ impl LayerCommand {
                 index,
                 time,
                 foreign,
-            } => paste(
-                cx,
-                comp.as_deref(),
-                layers,
-                new_ids,
-                *index,
-                *time,
-                *foreign,
-            ),
+            } => paste(cx, comp.as_deref(), layers, new_ids, *index, *time, *foreign),
             LayerCommand::InsertBlock { layers, .. } => insert_block(cx, layers),
             LayerCommand::Svg(block) => svg_import::apply(cx, block),
             LayerCommand::UseSvgImage { layer, image, time } => {
@@ -420,6 +413,17 @@ fn obj(pairs: &[(&str, Value)]) -> Value {
         m.insert(*k, v.clone());
     }
     Value::Object(m)
+}
+
+/// What a content channel a layer does not store stands at: a clip's own
+/// sound is at unity, and text has no outline until it is given one.
+pub fn content_default(field: &str) -> Option<Value> {
+    match field {
+        "audioGain" => Some(n(1.0)),
+        "stroke" => Some(n(0.0)),
+        "strokeColor" => Some(values::s("#000000")),
+        _ => None,
+    }
 }
 
 /// `PM.mkLayer(type, opts, comp)` for the types the core can build without
@@ -627,104 +631,49 @@ pub(crate) fn safe_patch(m: &Map, label: &str) -> Result<(), CommandError> {
     Ok(())
 }
 
-/// `groupAncestors(layer, layers)` by id over values.
-pub(crate) fn ancestors<'v>(layers: &'v [Value], layer: &'v Value) -> Vec<&'v Value> {
-    let mut out = Vec::new();
-    let mut seen: Vec<&str> = values::text(layer, "id").into_iter().collect();
-    let mut next = values::text(layer, "group").filter(|g| !g.is_empty());
-    while let Some(id) = next {
-        if seen.contains(&id) {
-            break;
-        }
-        seen.push(id);
-        let Some(group) = layers.iter().find(|l| {
-            values::text(l, "id") == Some(id) && values::text(l, "type") == Some("group")
-        }) else {
-            break;
-        };
-        out.push(group);
-        next = values::text(group, "group").filter(|g| !g.is_empty());
-    }
-    out
-}
-
-fn is_locked_in(layers: &[Value], layer: &Value) -> bool {
-    values::flag(layer, "lock")
-        || ancestors(layers, layer)
-            .iter()
-            .any(|g| values::flag(g, "lock"))
-}
-
-/// `PM.expandGroups(ids)`: the layers and every member of the groups among
-/// them, in stack order.
-pub(crate) fn expand_groups(layers: &[Value], ids: &HashSet<&str>) -> Vec<String> {
-    // Only a group can propagate selection. Propagate once per group,
-    // including for a cycle, then emit members in their stored order.
-    let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
-    let mut pending = Vec::new();
-    let mut seen = HashSet::new();
-    for layer in layers {
-        if values::text(layer, "type") == Some("group")
-            && let Some(id) = values::text(layer, "id")
-            && seen.insert(id)
-        {
-            if ids.contains(id) {
-                pending.push(id);
-            }
-            if let Some(parent) = values::text(layer, "group").filter(|s| !s.is_empty()) {
-                children.entry(parent).or_default().push(id);
-            }
-        }
-    }
-    let mut expanded = HashSet::new();
-    while let Some(id) = pending.pop() {
-        if expanded.insert(id)
-            && let Some(members) = children.get(id)
-        {
-            pending.extend(members);
-        }
-    }
-    layers
-        .iter()
-        .filter_map(|layer| {
-            let id = values::text(layer, "id")?;
-            let member = values::text(layer, "group")
-                .is_some_and(|parent| !parent.is_empty() && expanded.contains(parent));
-            (ids.contains(id) || member).then(|| id.to_owned())
-        })
-        .collect()
-}
-
 /// `PM.normalizeGroupStack()`: every group directly above its members.
 pub(crate) fn normalize_group_stack(layers: Vec<Value>) -> Vec<Value> {
-    let mut children: HashMap<Option<&str>, Vec<usize>> = HashMap::new();
-    for (i, layer) in layers.iter().enumerate() {
-        let group = values::text(layer, "group").filter(|g| !g.is_empty());
-        children.entry(group).or_default().push(i);
+    let mut children: std::collections::HashMap<Option<String>, Vec<usize>> =
+        std::collections::HashMap::with_capacity(layers.len() / 4 + 1);
+    for (i, l) in layers.iter().enumerate() {
+        let parent = values::text(l, "group")
+            .filter(|g| !g.is_empty())
+            .map(str::to_owned);
+        children.entry(parent).or_default().push(i);
     }
-    let mut stack = children.remove(&None).unwrap_or_default();
-    stack.reverse();
     let mut seen = HashSet::with_capacity(layers.len());
     let mut order = Vec::with_capacity(layers.len());
-    while let Some(i) = stack.pop() {
-        let layer = &layers[i];
-        let id = values::text(layer, "id").unwrap_or_default();
-        if !seen.insert(id) {
-            continue;
-        }
-        order.push(i);
-        if values::text(layer, "type") == Some("group")
-            && let Some(members) = children.remove(&Some(id))
-        {
-            stack.extend(members.into_iter().rev());
+    fn visit(
+        parent: Option<&str>,
+        layers: &[Value],
+        children: &std::collections::HashMap<Option<String>, Vec<usize>>,
+        seen: &mut HashSet<String>,
+        order: &mut Vec<usize>,
+    ) {
+        let Some(list) = children.get(&parent.map(str::to_owned)) else {
+            return;
+        };
+        for &i in list {
+            let id = values::text(&layers[i], "id")
+                .unwrap_or_default()
+                .to_owned();
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            order.push(i);
+            if values::text(&layers[i], "type") == Some("group") {
+                visit(Some(&id), layers, children, seen, order);
+            }
         }
     }
-    let mut slots: Vec<_> = layers.into_iter().map(Some).collect();
-    let mut out = Vec::with_capacity(slots.len());
+    visit(None, &layers, &children, &mut seen, &mut order);
+    let mut slots: Vec<Option<Value>> = layers.into_iter().map(Some).collect();
+    let mut out: Vec<Value> = Vec::with_capacity(slots.len());
     for i in order {
-        out.push(slots[i].take().expect("visited once"));
+        if let Some(layer) = slots[i].take() {
+            out.push(layer);
+        }
     }
-    // Orphans and cycles are detached, in their original relative order.
     for mut layer in slots.into_iter().flatten() {
         values::obj(&mut layer).insert("group", Value::Null);
         out.push(layer);
@@ -750,11 +699,11 @@ pub(crate) fn write_order(
     comp: Option<&str>,
     layers: &[Value],
 ) -> Result<(), CommandError> {
-    let ids = layers
+    let ids: Vec<String> = layers
         .iter()
-        .filter_map(|l| values::text(l, "id").map(Into::into))
+        .filter_map(|l| values::text(l, "id").map(str::to_owned))
         .collect();
-    cx.order_layer_ids(comp, ids)
+    cx.order_layers(comp, &ids)
 }
 
 /// `layers[index].<field>` of a composition.
@@ -775,13 +724,16 @@ pub(crate) fn would_cycle(layers: &[Value], layer: &Value, parent_id: &str) -> b
     if parent_id == id {
         return true;
     }
-    if ancestors(layers, layer)
-        .iter()
-        .any(|g| values::text(g, "id") == Some(parent_id))
-    {
+    let tree = Hierarchy::of_values(layers);
+    let inside = |l: &Value, group: &str| {
+        tree.ancestors_of(l)
+            .into_iter()
+            .any(|g| tree.id(g) == Some(group))
+    };
+    if inside(layer, parent_id) {
         return true;
     }
-    let find = |pid: &str| layers.iter().find(|l| values::text(l, "id") == Some(pid));
+    let find = |pid: &str| tree.index_of(pid).map(|i| &layers[i]);
     let mut cur = find(parent_id);
     let mut guard = 0;
     let is_group = values::text(layer, "type") == Some("group");
@@ -793,11 +745,7 @@ pub(crate) fn would_cycle(layers: &[Value], layer: &Value, parent_id: &str) -> b
         if values::text(c, "id") == Some(id) {
             return true;
         }
-        if is_group
-            && ancestors(layers, c)
-                .iter()
-                .any(|g| values::text(g, "id") == Some(id))
-        {
+        if is_group && inside(c, id) {
             return true;
         }
         cur = values::text(c, "parent")
@@ -898,7 +846,7 @@ pub(crate) fn plan_starts(
         let layers: Vec<_> = model::layers_of(comp).collect();
         let mut by_id = HashMap::new();
         for (i, layer) in layers.iter().enumerate() {
-            if let Some(id) = layer.get("id").and_then(Node::as_str) {
+            if let Some(id) = layer.get("id").and_then(model::str_of) {
                 by_id.entry(id).or_insert(i);
             }
         }
@@ -915,25 +863,25 @@ pub(crate) fn plan_starts(
                 }
                 if !seen.insert(i) {
                     inherited |= chain.iter().any(|i: &usize| {
-                        layers[*i].get("lock").and_then(Node::as_bool) == Some(true)
+                        layers[*i].get("lock").and_then(model::bool_of) == Some(true)
                     });
                     break;
                 }
                 chain.push(i);
                 at = layers[i]
                     .get("group")
-                    .and_then(Node::as_str)
+                    .and_then(model::str_of)
                     .and_then(|id| by_id.get(id))
                     .copied()
-                    .filter(|i| layers[*i].get("type").and_then(Node::as_str) == Some("group"));
+                    .filter(|i| layers[*i].get("type").and_then(model::str_of) == Some("group"));
             }
             for i in chain.into_iter().rev() {
-                inherited |= layers[i].get("lock").and_then(Node::as_bool) == Some(true);
+                inherited |= layers[i].get("lock").and_then(model::bool_of) == Some(true);
                 locked[i] = Some(inherited);
             }
         }
         for (index, layer) in layers.iter().enumerate() {
-            if let Some(id) = layer.get("id").and_then(Node::as_str) {
+            if let Some(id) = layer.get("id").and_then(model::str_of) {
                 facts.entry(id).or_insert((
                     model::LayerLoc {
                         comp_id: loc.comp_id.clone(),
@@ -999,7 +947,7 @@ pub(super) fn plan_start(
 /// `setLayer(command)` with `policyCommand`'s lock rule.
 fn set_layer(cx: &mut Cx<'_>, layer_id: &str, p: &LayerPatch) -> Result<(), CommandError> {
     let (loc, layer) = cx.layer(layer_id)?;
-    let unlock_only = cx.origin().is_human()
+    let unlock_only = cx.origin().can_unlock()
         && p.locked == Some(false)
         && *p
             == LayerPatch {
@@ -1184,29 +1132,19 @@ fn set_layer(cx: &mut Cx<'_>, layer_id: &str, p: &LayerPatch) -> Result<(), Comm
                 && static_eq(&layer, "orientation.y", 0.0)
                 && static_eq(&layer, "scale.z", 100.0);
             if untouched_z {
-                let now = cx.layer_stack(comp.as_deref());
-                let members: HashSet<&str> = [layer_id].into_iter().collect();
-                let has_text = expand_groups(&now, &members).iter().any(|id| {
-                    now.iter()
-                        .find(|l| values::text(l, "id") == Some(id.as_str()))
-                        .is_some_and(|l| values::text(l, "type") == Some("text"))
-                });
+                let has_text = super::groups::holds_text(cx, comp.as_deref(), layer_id);
                 if (!has_text || cx.text.is_some())
                     && let Ok((loc_now, _)) = cx.layer(layer_id)
                 {
                     let index = loc_now.index;
                     let mut measure = cx.measure(false)?;
+                    let mut host = cx.group_host();
                     let z_center = cx.kernel(comp.as_deref(), |edit| {
                         edit.read(|s| {
                             let Some(g) = s.layers().get(index) else {
                                 return Ok(None);
                             };
-                            let b = s.group_bounds(
-                                g,
-                                0.0,
-                                &mut *measure,
-                                &mut pm_eval::bounds::NoHost,
-                            )?;
+                            let b = s.group_bounds(g, 0.0, &mut *measure, &mut host)?;
                             Ok(b.and_then(|b| b.z).map(|(z0, z1)| (z0 + z1) / 2.0))
                         })
                     })?;
@@ -1314,10 +1252,14 @@ fn set_parent(cx: &mut Cx<'_>, layer_id: &str, change: &ParentChange) -> Result<
                 changed_p = true;
             }
         }
+        // A null nobody has placed yet becomes a 3D null at the scene's
+        // origin. One that has been moved or already carries layers stays in
+        // pixels, where its gizmo and other children are, and the link
+        // converts (`pose::link`).
         let (w, h) = comp_dimensions(cx, comp.as_deref());
-        if !values::flag(parent_layer, "threeD")
-            && is_untouched_2d_null(parent_layer, &layers, w, h)
-        {
+        let in_scene = pm_eval::parenting::in_scene_units(cx.layer_node(&ploc)?);
+        let unplaced = !in_scene && is_unplaced_null(parent_layer, &layers, w, h);
+        if unplaced {
             set_channel_number(&mut transform, "position.x", 0.0);
             set_channel_number(&mut transform, "position.y", 0.0);
             set_channel_number(&mut transform, "position.z", 0.0);
@@ -1336,22 +1278,22 @@ fn set_parent(cx: &mut Cx<'_>, layer_id: &str, change: &ParentChange) -> Result<
             td_path.push("threeD".into());
             cx.set(td_path, Value::Bool(true))?;
         }
-        if parent_layer
+        let marked = parent_layer
             .get("d")
             .and_then(|d| d.get("studio3d"))
             .and_then(Value::as_bool)
-            != Some(true)
-        {
+            == Some(true);
+        if marked != (in_scene || unplaced) {
             let mut d_path = ploc.path();
             d_path.push("d".into());
             d_path.push("studio3d".into());
-            cx.set(d_path, Value::Bool(true))?;
+            cx.set(d_path, Value::Bool(!marked))?;
         }
     }
     let time = values::finite(change.time, "time")?;
     let index = loc.index;
     cx.kernel(comp.as_deref(), |edit| {
-        pm_edit::pose::reparent(edit, index, parent_index, time)
+        pm_edit::pose::link(edit, index, parent_index, time)
     })?;
     let mut path = loc.path();
     path.push("parent".into());
@@ -1369,8 +1311,14 @@ fn comp_dimensions(cx: &Cx<'_>, comp: Option<&str>) -> (f64, f64) {
     let Ok(node) = cx.comp_node(comp) else {
         return (1920.0, 1080.0);
     };
-    let w = node.get("w").and_then(Node::as_f64).unwrap_or(1920.0);
-    let h = node.get("h").and_then(Node::as_f64).unwrap_or(1080.0);
+    let w = node
+        .get("w")
+        .and_then(|v| v.to_value().as_f64())
+        .unwrap_or(1920.0);
+    let h = node
+        .get("h")
+        .and_then(|v| v.to_value().as_f64())
+        .unwrap_or(1080.0);
     (w, h)
 }
 
@@ -1390,10 +1338,11 @@ fn set_channel_number(transform: &mut Map, key: &str, value: f64) {
     }
 }
 
-/// True when a 2D null still sits at its untouched pixel-space default pose
-/// (`(w/2, h/2, 0)` with anchor `(50, 50, 0)`), has no keyframes or expressions
-/// on position/anchor, and has no parent or children yet.
-fn is_untouched_2d_null(layer: &Value, layers: &[Value], w: f64, h: f64) -> bool {
+/// True when a null still sits where it was made, at the middle of the frame
+/// (`(w/2, h/2, 0)` with anchor `(50, 50, 0)`) or at the scene's origin (all
+/// zero), has no keyframes or expressions on position/anchor, and has no
+/// parent or children yet.
+fn is_unplaced_null(layer: &Value, layers: &[Value], w: f64, h: f64) -> bool {
     let id = values::text(layer, "id").unwrap_or_default();
     if values::text(layer, "parent").is_some_and(|p| !p.is_empty()) {
         return false;
@@ -1422,19 +1371,22 @@ fn is_untouched_2d_null(layer: &Value, layers: &[Value], w: f64, h: f64) -> bool
             .is_some_and(|s| !s.is_empty());
         !has_kf && !has_expr && (val - expected).abs() < 1e-6
     };
-    check("position.x", w / 2.0)
-        && check("position.y", h / 2.0)
-        && check("position.z", 0.0)
-        && check("anchor.x", 50.0)
-        && check("anchor.y", 50.0)
-        && check("anchor.z", 0.0)
+    let at = |x: f64, y: f64, anchor: f64| {
+        check("position.x", x)
+            && check("position.y", y)
+            && check("position.z", 0.0)
+            && check("anchor.x", anchor)
+            && check("anchor.y", anchor)
+            && check("anchor.z", 0.0)
+    };
+    at(w / 2.0, h / 2.0, 50.0) || at(0.0, 0.0, 0.0)
 }
 
 /// `addLayer(command)`.
 fn add_layer(cx: &mut Cx<'_>, c: &AddLayer) -> Result<(), CommandError> {
     let mut layer = build_layer(cx, c)?;
+    let layers = cx.layer_stack(c.comp.as_deref());
     if let Some(pid) = &c.parent {
-        let layers = cx.layer_stack(c.comp.as_deref());
         let parent = layers
             .iter()
             .find(|l| values::text(l, "id") == Some(pid.as_str()));
@@ -1445,13 +1397,25 @@ fn add_layer(cx: &mut Cx<'_>, c: &AddLayer) -> Result<(), CommandError> {
         if !ok || pid == &c.id {
             return Err(CommandError::Invalid("Invalid parent layer".into()));
         }
-        values::obj(&mut layer).insert("parent", values::s(pid));
+        let parent = cx.find(pid)?;
+        let space = pm_eval::parenting::ParentSpace::between(
+            cx.comp_node(c.comp.as_deref())?
+                .get("layers")
+                .and_then(|l| pm_eval::node::array(Some(l)))
+                .unwrap_or_default(),
+            &pm_model::Node::from_value(layer.clone(), 0),
+            cx.layer_node(&parent)?,
+        );
+        let m = values::obj(&mut layer);
+        m.insert("parent", values::s(pid));
+        if let Some(space) = space {
+            m.insert(pm_eval::parenting::ParentSpace::KEY, values::s(space.name()));
+        }
     }
     if let Some(track) = c.track {
         values::obj(&mut layer).insert("track", Value::Number(f64::from(track)));
     }
-    let len = crate::model::layers_of(cx.comp_node(c.comp.as_deref())?).count();
-    let index = c.index.unwrap_or(0).min(len);
+    let index = c.index.unwrap_or(0).min(layers.len());
     let default_text_mid_y = (c.layer_type == "text" && !c.properties.contains_key("anchor.y"))
         .then(|| {
             layer
@@ -1471,10 +1435,9 @@ fn add_layer(cx: &mut Cx<'_>, c: &AddLayer) -> Result<(), CommandError> {
             let mid = cx.kernel(loc.comp_id.as_deref(), |edit| {
                 edit.read(|s| {
                     let l = &s.layers()[idx];
-                    Ok(
-                        s.bounds(l, c.time, &mut *measure, &mut pm_eval::bounds::NoHost)?
-                            .map(|b| (b.y0 + b.y1) / 2.0),
-                    )
+                    Ok(s
+                        .bounds(l, c.time, &mut *measure, &mut pm_eval::bounds::NoHost)?
+                        .map(|b| (b.y0 + b.y1) / 2.0))
                 })
             })?;
             mid.filter(|v| v.is_finite())
@@ -1551,14 +1514,25 @@ fn build_layer(cx: &mut Cx<'_>, c: &AddLayer) -> Result<Value, CommandError> {
             "Audio layers do not support parenting, blend modes, or motion blur".into(),
         ));
     }
-    if cx.find(&c.id).is_ok() {
+    if cx.all_layers().into_iter().any(|loc| {
+        cx.layer_node(&loc)
+            .ok()
+            .and_then(|l| l.get("id"))
+            .and_then(crate::model::str_of)
+            == Some(c.id.as_str())
+    }) {
         return Err(CommandError::Invalid(format!(
             "Layer id already exists: {}",
             c.id
         )));
     }
     let comp_node = cx.comp_node(c.comp.as_deref())?;
-    let dim = |k: &str, d: f64| comp_node.get(k).and_then(Node::as_f64).unwrap_or(d);
+    let dim = |k: &str, d: f64| {
+        comp_node
+            .get(k)
+            .and_then(crate::model::number_of)
+            .unwrap_or(d)
+    };
     let dims = (dim("w", 1920.0), dim("h", 1080.0), dim("dur", 5.0));
     let fps = cx.fps(c.comp.as_deref());
     let comp_dur = cx.duration(c.comp.as_deref());
@@ -1696,30 +1670,38 @@ fn content_audio(layer: &mut Value) -> Result<(), CommandError> {
 /// Resolve IDs per composition, expand groups once, then skip locked items.
 /// Unlike Electron's group-wide rejection, editable targets still delete.
 fn delete_layers(cx: &mut Cx<'_>, layer_ids: &[String], time: f64) -> Result<(), CommandError> {
-    use crate::model;
     let time = values::finite(time, "time")?;
-    let mut by_comp: Vec<(Option<String>, HashSet<&str>)> = Vec::new();
-    let locations = (layer_ids.len() > 1 && cx.layer_index.is_none())
-        .then(|| model::find_layers(cx.root(), layer_ids));
+    let mut by_comp: Vec<(Option<String>, Vec<String>)> = Vec::new();
     for id in layer_ids {
-        let loc = match &locations {
-            Some(found) => found.get(id.as_str()).cloned(),
-            None => cx.find(id).ok(),
-        };
-        let Some(loc) = loc else { continue };
+        let Ok(loc) = cx.find(id) else { continue };
         match by_comp.iter_mut().find(|(c, _)| *c == loc.comp_id) {
-            Some((_, list)) => {
-                list.insert(id);
-            }
-            None => by_comp.push((loc.comp_id, HashSet::from([id.as_str()]))),
+            Some((_, list)) => list.push(id.clone()),
+            None => by_comp.push((loc.comp_id, vec![id.clone()])),
         }
     }
     if by_comp.is_empty() {
         return Err(CommandError::Invalid("No layers to delete".into()));
     }
     for (comp, ids) in by_comp {
-        let stack = cx.comp_node(comp.as_deref())?.clone();
-        let gone = model::deletable_layers(&stack, &ids);
+        let layers = cx.layer_stack(comp.as_deref());
+        let tree = cx.hierarchy(comp.as_deref());
+        let base: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        // Normalize overlapping selections first. A protected selected group
+        // protects its entire subtree, including separately selected children.
+        let roots = (0..layers.len()).filter_map(|l| {
+            tree.id(l)
+                .filter(|id| base.contains(id) && !tree.inside(l, &base))
+        });
+        let mut gone = HashSet::new();
+        for id in roots {
+            let subtree = tree.expand_groups(&HashSet::from([id]));
+            let protected = subtree
+                .iter()
+                .any(|id| tree.index_of(id).is_some_and(|l| tree.locked(l)));
+            if !protected {
+                gone.extend(subtree);
+            }
+        }
         if gone.is_empty() {
             continue;
         }
@@ -1727,23 +1709,27 @@ fn delete_layers(cx: &mut Cx<'_>, layer_ids: &[String], time: f64) -> Result<(),
         // world pose preserved at `time` (their indexes still hold), then each
         // deleted layer goes by id.
         let path = cx.layers_path(comp.as_deref());
-        for (index, l) in model::layers_of(&stack).enumerate() {
-            let id = l.get("id").and_then(Node::as_str);
+        for (index, l) in layers.iter().enumerate() {
+            let id = values::text(l, "id");
             if !id.is_some_and(|i| gone.contains(i))
-                && l.get("parent")
-                    .and_then(Node::as_str)
-                    .is_some_and(|p| gone.contains(p))
+                && values::text(l, "parent").is_some_and(|p| gone.contains(p))
             {
-                let has_pose =
-                    transformable(l.get("type").and_then(Node::as_str).unwrap_or_default())
-                        && l.get("p").is_some_and(|p| {
+                let has_pose = transformable(values::text(l, "type").unwrap_or_default())
+                    && cx
+                        .layer_node(&crate::model::LayerLoc {
+                            comp_id: comp.clone(),
+                            index,
+                        })
+                        .ok()
+                        .and_then(|node| node.get("p"))
+                        .is_some_and(|p| {
                             ["position.x", "position.y", "scale.x", "scale.y", "rotation"]
                                 .iter()
                                 .all(|k| p.get(k).is_some())
                         });
                 if has_pose {
                     cx.kernel(comp.as_deref(), |edit| {
-                        pm_edit::pose::reparent(edit, index, None, time)
+                        pm_edit::pose::link(edit, index, None, time)
                     })?;
                 }
                 let mut at = path.clone();
@@ -1751,15 +1737,15 @@ fn delete_layers(cx: &mut Cx<'_>, layer_ids: &[String], time: f64) -> Result<(),
                 cx.set(at, Value::Null)?;
             }
         }
-        let deletes = model::layers_of(&stack)
-            .filter_map(|l| l.get("id").and_then(Node::as_str))
-            .filter(|id| gone.contains(id))
-            .map(|id| Op::Delete {
-                path: path.clone(),
-                id: id.into(),
-            })
-            .collect();
-        cx.write_batch(deletes)?;
+        for l in &layers {
+            if let Some(id) = values::text(l, "id").filter(|i| gone.contains(*i)) {
+                cx.write(Op::Delete {
+                    path: path.clone(),
+                    id: id.into(),
+                })?;
+            }
+        }
+        super::groups::prune_controls(cx, comp.as_deref())?;
     }
     Ok(())
 }
@@ -1784,7 +1770,10 @@ pub(crate) fn clone_layer(layer: &Value, id: &str, siblings: &[Value]) -> Value 
 pub(crate) fn clone_layer_with_names(layer: &Value, id: &str, sibling_names: &[String]) -> Value {
     let name = values::text(layer, "name").unwrap_or_default();
     let base = strip_number(name, false);
-    let count = sibling_names.iter().filter(|n| n.starts_with(base)).count();
+    let count = sibling_names
+        .iter()
+        .filter(|n| n.starts_with(base))
+        .count();
     clone_layer_numbered(layer, id, count + 1)
 }
 
@@ -1839,38 +1828,29 @@ fn duplicate(
         return Ok(());
     };
     let comp = cx.find(first)?.comp_id;
-    let layers = cx.layers(comp.as_deref());
+    let layers = cx.layer_nodes(comp.as_deref());
+    let tree = cx.hierarchy(comp.as_deref());
     let mut explicit = std::collections::HashMap::with_capacity(layer_ids.len());
     let mut requested = HashSet::with_capacity(layer_ids.len());
-    let mut used: HashSet<String> = layers
-        .iter()
-        .filter_map(|l| values::text(l, "id").map(str::to_owned))
+    let mut used: HashSet<String> = (0..layers.len())
+        .filter_map(|l| tree.id(l).map(str::to_owned))
         .collect();
     for (id, nid) in layer_ids.iter().zip(new_ids) {
-        let l = layers
-            .iter()
-            .find(|l| values::text(l, "id") == Some(id.as_str()))
+        let l = tree
+            .index_of(id)
             .ok_or_else(|| CommandError::LayerNotFound(id.clone()))?;
-        if is_locked_in(&layers, l) {
-            return Err(CommandError::Locked {
-                layer_id: id.clone(),
-                name: values::layer_name(l, id),
-            });
-        }
+        super::spine::check_layer_lock(&layers[l], id, tree.locked(l))?;
         explicit.insert(id.as_str(), nid.as_str());
         requested.insert(id.as_str());
         used.insert(nid.clone());
     }
     // Expanding groups brings every descendant along in stack order, so
     // duplicating a group copies its entire subtree with remapped links.
-    let expanded = expand_groups(&layers, &requested);
+    let expanded = tree.expand_groups(&requested);
     let mut selected = Vec::with_capacity(expanded.len());
     let mut ids = Vec::with_capacity(expanded.len());
     for id in &expanded {
-        let Some(l) = layers
-            .iter()
-            .find(|l| values::text(l, "id") == Some(id.as_str()))
-        else {
+        let Some(l) = tree.index_of(id) else {
             continue;
         };
         let next_id = if let Some(&nid) = explicit.get(id.as_str()) {
@@ -1883,12 +1863,11 @@ fn duplicate(
                 }
             }
         };
-        selected.push(l.clone());
+        selected.push(layers[l].to_value());
         ids.push(next_id);
     }
-    let index = layers
-        .iter()
-        .position(|l| values::text(l, "id").is_some_and(|i| expanded.iter().any(|x| x == i)));
+    // The topmost layer with one of the copied ids.
+    let index = expanded.iter().filter_map(|id| tree.index_of(id)).min();
     paste(cx, comp.as_deref(), &selected, &ids, index, None, false)
 }
 
@@ -1961,6 +1940,7 @@ fn paste(
     let mut pasted = Vec::with_capacity(clipboard.len());
     for (source, id) in clipboard.iter().zip(new_ids) {
         let mut clone = clone_layer(source, id, &layers);
+        super::groups::remap_controls(&mut clone, |target| mapped(Some(target)));
         let from = values::num(source, "from").unwrap_or(0.0) + offset;
         let parent = values::text(source, "parent").filter(|p| !p.is_empty());
         let group = values::text(source, "group").filter(|g| !g.is_empty());
@@ -2023,7 +2003,7 @@ fn reorder(cx: &mut Cx<'_>, layer_id: &str, index: usize, time: f64) -> Result<(
     cx.check_lock(&loc, layer_id)?;
     let comp = loc.comp_id.clone();
     // Stacking reads ids, types, groups and locks only.
-    let mut layers = cx.layer_stack(comp.as_deref());
+    let layers = cx.layer_stack(comp.as_deref());
     if layers.is_empty() {
         return Ok(());
     }
@@ -2032,14 +2012,15 @@ fn reorder(cx: &mut Cx<'_>, layer_id: &str, index: usize, time: f64) -> Result<(
     if from == to {
         return Ok(());
     }
+    let tree = cx.hierarchy(comp.as_deref());
     let ids: HashSet<&str> = [layer_id].into_iter().collect();
-    let block_ids: HashSet<String> = expand_groups(&layers, &ids).into_iter().collect();
+    let block_ids: HashSet<String> = tree.expand_groups(&ids).into_iter().collect();
     let target = &layers[to];
     let target_id = values::text(target, "id").unwrap_or_default().to_owned();
     if block_ids.contains(&target_id) {
         return Ok(());
     }
-    if is_locked_in(&layers, target) {
+    if tree.locked(to) {
         return Err(CommandError::Invalid(
             "Unlock the destination before moving layers".into(),
         ));
@@ -2069,11 +2050,18 @@ fn reorder(cx: &mut Cx<'_>, layer_id: &str, index: usize, time: f64) -> Result<(
             destination.as_deref(),
             time,
         )?;
-        layers = cx.layer_stack(comp.as_deref());
     }
-    let (block, mut remaining): (Vec<_>, Vec<_>) = layers
-        .into_iter()
-        .partition(|l| values::text(l, "id").is_some_and(|i| block_ids.contains(i)));
+    let layers = cx.layer_stack(comp.as_deref());
+    let block: Vec<Value> = layers
+        .iter()
+        .filter(|l| values::text(l, "id").is_some_and(|i| block_ids.contains(i)))
+        .cloned()
+        .collect();
+    let mut remaining: Vec<Value> = layers
+        .iter()
+        .filter(|l| !values::text(l, "id").is_some_and(|i| block_ids.contains(i)))
+        .cloned()
+        .collect();
     let pos = remaining
         .iter()
         .position(|l| values::text(l, "id") == Some(target_id.as_str()))
@@ -2097,7 +2085,8 @@ pub(crate) fn move_into_group(
     let roots = roots.to_vec();
     cx.kernel(comp, |edit| {
         pm_edit::groups::move_to_group(edit, &roots, target, time)
-    })
+    })?;
+    super::groups::prune_controls(cx, comp)
 }
 
 /// `orderLayers(PM, mode)`.
@@ -2106,37 +2095,59 @@ fn restack(cx: &mut Cx<'_>, layer_ids: &[String], to: Restack) -> Result<(), Com
         return Ok(());
     };
     let comp = cx.find(first)?.comp_id;
-    let selected: HashSet<_> = layer_ids.iter().map(String::as_str).collect();
-    let mut rows: Vec<_> = crate::model::layers_of(cx.comp_node(comp.as_deref())?)
-        .filter_map(|layer| {
-            let id = layer.get("id")?.as_js_string()?;
-            let locked = layer.get("lock").and_then(Node::as_bool) == Some(true);
-            let picked = id.as_str().is_some_and(|id| selected.contains(id));
-            Some((id, locked, picked))
+    let mut layers = cx.layers(comp.as_deref());
+    let selected: HashSet<&str> = layer_ids.iter().map(String::as_str).collect();
+    let movable: HashSet<String> = layers
+        .iter()
+        .filter(|l| {
+            values::text(l, "id").is_some_and(|i| selected.contains(i)) && !values::flag(l, "lock")
         })
+        .filter_map(|l| values::text(l, "id").map(str::to_owned))
         .collect();
-    // A locked layer is a barrier. Within each run, a full move is a stable
-    // partition. A one-step move shifts each selected block by one slot.
-    let backwards = matches!(to, Restack::Backward | Restack::Back);
-    for run in rows.split_mut(|&(_, locked, _)| locked) {
-        if matches!(to, Restack::Front | Restack::Back) {
-            run.sort_by_key(|&(_, _, picked)| picked == backwards);
-        } else if backwards {
-            for i in (1..run.len()).rev() {
-                if run[i - 1].2 && !run[i].2 {
-                    run.swap(i - 1, i);
+    if movable.is_empty() {
+        return Ok(());
+    }
+    let step = |layers: &mut Vec<Value>, forward: bool| -> bool {
+        let mut changed = false;
+        let id = |l: &Value| values::text(l, "id").unwrap_or_default().to_owned();
+        if forward {
+            for i in 1..layers.len() {
+                if !movable.contains(&id(&layers[i])) {
+                    continue;
                 }
+                let prev = &layers[i - 1];
+                if selected.contains(id(prev).as_str()) || values::flag(prev, "lock") {
+                    continue;
+                }
+                layers.swap(i - 1, i);
+                changed = true;
             }
         } else {
-            for i in 1..run.len() {
-                if run[i].2 && !run[i - 1].2 {
-                    run.swap(i - 1, i);
+            for i in (0..layers.len().saturating_sub(1)).rev() {
+                if !movable.contains(&id(&layers[i])) {
+                    continue;
                 }
+                let next = &layers[i + 1];
+                if selected.contains(id(next).as_str()) || values::flag(next, "lock") {
+                    continue;
+                }
+                layers.swap(i, i + 1);
+                changed = true;
             }
         }
+        changed
+    };
+    match to {
+        Restack::Forward => {
+            step(&mut layers, true);
+        }
+        Restack::Backward => {
+            step(&mut layers, false);
+        }
+        Restack::Front => while step(&mut layers, true) {},
+        Restack::Back => while step(&mut layers, false) {},
     }
-    let ids = rows.into_iter().map(|(id, _, _)| id.clone()).collect();
-    cx.order_layer_ids(comp.as_deref(), ids)
+    write_layers(cx, comp.as_deref(), layers)
 }
 
 /// The eight named labels or a literal six-digit sRGB colour.

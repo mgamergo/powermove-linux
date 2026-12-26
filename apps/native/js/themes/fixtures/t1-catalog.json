@@ -1,6 +1,6 @@
 {
   "reference": "07ed5fa17ee640659cb075f9cad1af2095011d60",
-  "inventorySha256": "740679c8081e9c3858f054cf7e3aecc1405d40126e78f4f1a84ba59792ffbedb",
+  "inventorySha256": "aa6f28a5f1078012f0f9f3b4145ce78d877a69290fdc4f3379e8e6723bcdf7f0",
   "rows": [
     {"source":"packages/tokens/tokens.css","line":6,"selector":":root","conditions":null,"surface":"All surfaces / token foundation","class":"T","properties":["color-scheme"]},
     {"source":"packages/tokens/tokens.css","line":7,"selector":":root[data-theme=\"dark\"]","conditions":null,"surface":"All surfaces / token foundation","class":"T","properties":["color-scheme"]},

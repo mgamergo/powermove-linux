@@ -18,17 +18,17 @@ use pm_kernel::commands::{
     properties::{KeyMode, SetProperty},
 };
 use pm_kernel::{
-    Command, CompCommand, ContentCommand, DocumentStore, EffectCommand, GroupCommand,
-    KeyframeCommand, LayerCommand, LibraryCommand, MarkerCommand, Origin, PropertyCommand,
+    Command, CommentAuthor, CommentCommand, CompCommand, ContentCommand, DocumentStore,
+    EffectCommand, GroupCommand, KeyframeCommand, LayerCommand, LibraryCommand,
+    Origin, PropertyCommand,
 };
 use pm_kernel::commands::transform::FrameFit;
 use pm_model::{Node, NodeKind};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
-/// Commands accepted beyond the published list (`OPERATIONS` stays the
-/// frozen catalog's): documented in the script types.
-pub const MORE_OPERATIONS: &[&str] = &["set_media_ext"];
+/// Commands accepted beyond the published list, documented in the script types.
+pub const MORE_OPERATIONS: &[&str] = &["add_svg", "set_media_ext", "reply_comment", "set_comment_status"];
 pub const OPERATIONS: &[&str] = &[
     "set_property",
     "replace_keyframes",
@@ -45,10 +45,13 @@ pub const OPERATIONS: &[&str] = &[
     "duplicate_composition",
     "rename_composition",
     "delete_composition",
+    "open_composition",
     "add_layer",
     "delete_layers",
     "reorder_layer",
     "group_layers",
+    "set_smart_controls",
+    "stretch_smart_group",
     "ungroup_layers",
     "move_to_group",
     "add_effect",
@@ -56,8 +59,6 @@ pub const OPERATIONS: &[&str] = &[
     "set_effect",
     "set_transition",
     "set_scene_parameter",
-    "add_marker",
-    "remove_marker",
     "create_section",
     "update_section",
     "transform_layers",
@@ -124,7 +125,7 @@ fn index(v: &Value, k: &str) -> Result<usize> {
         .map(|v| v as usize)
         .ok_or_else(|| Error::invalid(format!("{k} must be a nonnegative integer")))
 }
-fn ease(v: &Value) -> Result<Option<EaseSpec>> {
+pub(crate) fn ease(v: &Value) -> Result<Option<EaseSpec>> {
     if v.is_null() {
         Ok(None)
     } else if let Some(s) = v.as_str() {
@@ -299,7 +300,7 @@ fn comp_patch(v: &Value) -> Result<CompPatch> {
     })
 }
 /// The planning document at one point of a batch, read where the realized
-/// project would be: the open composition's layers (`layers`), markers and
+/// project would be: the open composition's layers (`layers`) and
 /// the project's library. Holding the snapshot keeps it readable after the
 /// scratch store moves on.
 struct Doc(pm_kernel::Snapshot);
@@ -320,30 +321,31 @@ impl Doc {
             .flat_map(pm_kernel::model::layers_of)
     }
     fn layer_node(&self, id: &str) -> Option<&pm_model::Node> {
-        let mut read = pm_kernel::model::columns(["id"]);
-        self.layers().find(|l| text_of(read(l)[0]) == Some(id))
+        self.layers().find(|l| text_of(l.get("id")) == Some(id))
     }
     /// One layer of the open composition as JSON.
     fn layer(&self, id: &str) -> Option<Value> {
-        self.layer_node(id).map(json_value)
+        self.layer_node(id).map(|l| json_value(&l.to_value()))
     }
     fn layer_ids(&self) -> std::collections::HashSet<&str> {
-        let mut read = pm_kernel::model::columns(["id"]);
-        self.layers().filter_map(|l| text_of(read(l)[0])).collect()
+        self.layers().filter_map(|l| text_of(l.get("id"))).collect()
     }
     fn comp_field(&self, key: &str) -> Value {
         self.comp()
             .and_then(|c| c.get(key))
-            .map_or(Value::Null, json_value)
+            .map_or(Value::Null, |v| json_value(&v.to_value()))
     }
     fn root_field(&self, key: &str) -> Value {
         self.root()
             .and_then(|r| r.get(key))
-            .map_or(Value::Null, json_value)
+            .map_or(Value::Null, |v| json_value(&v.to_value()))
     }
 }
 fn text_of(node: Option<&pm_model::Node>) -> Option<&str> {
-    node?.as_str()
+    match node?.kind() {
+        pm_model::NodeKind::String(s) => s.as_str(),
+        _ => None,
+    }
 }
 fn resolve(v: &Value, p: &Doc, selection: &[String]) -> Result<String> {
     if p.comp().is_none() {
@@ -638,7 +640,7 @@ pub(crate) fn plan_cleaned_with_definitions(
 }
 
 /// Plans against the kernel's published snapshot (shared, never copied).
-pub fn plan_snapshot(
+pub(crate) fn plan_snapshot(
     snapshot: &pm_kernel::Snapshot,
     selection: &[String],
     cleaned: &[Value],
@@ -692,6 +694,37 @@ pub(crate) fn plan_edits(
     )
 }
 
+pub(crate) fn plan_edits_on_store(
+    scratch: &mut DocumentStore,
+    gesture: Option<pm_kernel::GestureId>,
+    selection: &[String],
+    cleaned: impl Iterator<Item = Result<Value>>,
+    time: f64,
+    state: Option<&pm_kernel::state::StateSnapshot>,
+    mode: Option<EditMode>,
+) -> Result<Edits> {
+    plan_on_store(scratch, gesture, selection, cleaned, time, state, mode)
+}
+
+/// Signs the comment edits among `edits` with the agent making them; a
+/// caller can't name itself (`agent` is no field of either command).
+pub(crate) fn sign_comments(edits: &mut [Result<Value>], agent: &str) {
+    for c in edits.iter_mut().flatten() {
+        if matches!(c["type"].as_str(), Some("reply_comment" | "set_comment_status")) {
+            c["agent"] = json!(agent);
+        }
+    }
+}
+fn comment_author(c: &Value) -> CommentAuthor {
+    CommentAuthor::agent(c["agent"].as_str().unwrap_or("Agent"))
+}
+fn now_ms() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as f64)
+        .unwrap_or_default()
+}
+
 pub(crate) fn prepare_edits(args: &Value, mode: EditMode) -> Result<Vec<Result<Value>>> {
     let raw = args["commands"].as_array().map(Vec::as_slice).unwrap_or_default();
     if mode.atomic || raw.is_empty() {
@@ -711,10 +744,10 @@ fn plan_on(
     if let Some(state) = state {
         scratch.set_runtime_state(state.clone(), None);
     }
-    plan_edits_on_store(&mut scratch, None, selection, cleaned, time, state, mode)
+    plan_on_store(&mut scratch, None, selection, cleaned, time, state, mode)
 }
 
-pub(crate) fn plan_edits_on_store(
+fn plan_on_store(
     scratch: &mut DocumentStore,
     gesture: Option<pm_kernel::GestureId>,
     selection: &[String],
@@ -1005,7 +1038,21 @@ pub(crate) fn plan_edits_on_store(
             "edit_vector" => {
                 let id = target()?;
                 data = json!({"id":id,"pathId":c["pathId"],"action":c["action"]});
+                if c["action"] == "addAnimator" && c["patch"].is_object() {
+                    if c["patch"]["id"].is_null() {
+                        c["patch"]["id"] = json!(pm_kernel::new_id("sa"));
+                    }
+                    data["animatorId"] = c["patch"]["id"].clone();
+                }
                 crate::vector_commands::plan(&c, id, time)?
+            }
+            "add_svg" => {
+                let at = number(&c, "from", 0.)?;
+                let (w, h) = comp_size(&p);
+                let end = p.comp_field("dur").as_f64().unwrap_or(5.0);
+                let (command, drawn) = crate::vector_commands::draw(&c, at, end, (w, h))?;
+                data = drawn;
+                command
             }
             // Layer masks (w263): add, remove, set (mode, on, inverted,
             // name) and reorder; a mask's shape, feather and the rest are
@@ -1263,6 +1310,11 @@ pub(crate) fn plan_edits_on_store(
                 }
                 .into()
             }
+            // Shown in the editor, in the Undo step of the edit that made it.
+            "open_composition" => CompCommand::Open {
+                comp_id: required(&c, "target")?,
+            }
+            .into(),
             "delete_composition" => {
                 let id = required(&c, "target")?;
                 data = json!({"id":id});
@@ -1335,11 +1387,43 @@ pub(crate) fn plan_edits_on_store(
             "group_layers" => {
                 let group_id = pm_kernel::new_id("L");
                 data = json!({"id":group_id});
-                GroupCommand::Group {
-                    layer_ids: targets(&c, &p, &batch.selection)?,
+                let layer_ids = targets(&c, &p, &batch.selection)?;
+                let name = text(&c, "name");
+                if let Some(controls) = c.get("smartControls") {
+                    GroupCommand::Smart {
+                        group_id,
+                        members: Some(layer_ids),
+                        name,
+                        controls: model(controls),
+                    }
+                    .into()
+                } else {
+                    GroupCommand::Group {
+                        layer_ids,
+                        group_id,
+                        name,
+                        time,
+                    }
+                    .into()
+                }
+            }
+            "set_smart_controls" => {
+                let group_id = target()?;
+                data = json!({"id":group_id});
+                GroupCommand::Smart {
                     group_id,
-                    name: text(&c, "name"),
-                    time,
+                    members: None,
+                    name: None,
+                    controls: model(&c["controls"]),
+                }
+                .into()
+            }
+            "stretch_smart_group" => {
+                let group_id = target()?;
+                data = json!({"id":group_id});
+                GroupCommand::Stretch {
+                    group_id,
+                    factor: number(&c, "factor", 0.)?,
                 }
                 .into()
             }
@@ -1528,29 +1612,28 @@ pub(crate) fn plan_edits_on_store(
                 }
                 .into()
             }
-            "add_marker" => {
-                let id = text(&c, "id").unwrap_or_else(|| pm_kernel::new_id("marker"));
-                data = json!({"id":id});
-                MarkerCommand::Add {
-                    comp: None,
+            "reply_comment" => {
+                let id = required(&c, "comment")?;
+                let message_id = pm_kernel::new_id("message");
+                data = json!({"id":id,"messageId":message_id});
+                CommentCommand::Reply {
                     id,
-                    time: number(&c, "time", time)?,
-                    name: text(&c, "name"),
+                    message_id,
+                    text: required(&c, "text")?,
+                    author: comment_author(&c),
+                    at: now_ms(),
                 }
                 .into()
             }
-            "remove_marker" => {
-                let idx = index(&c, "index")?;
-                data = p
-                    .comp_field("markers")
-                    .get(idx)
-                    .cloned()
-                    .ok_or_else(|| Error::invalid("Marker not found"))?;
-                MarkerCommand::Remove {
-                    comp: None,
-                    index: idx,
-                }
-                .into()
+            "set_comment_status" => {
+                let id = required(&c, "comment")?;
+                let resolved = match c["status"].as_str() {
+                    Some("resolved") => true,
+                    Some("open") => false,
+                    _ => return Err(Error::invalid("status must be \"resolved\" or \"open\"")),
+                };
+                data = json!({"id":id,"status":c["status"]});
+                CommentCommand::SetResolved { id, resolved, author: comment_author(&c), at: now_ms() }.into()
             }
             "create_section" => {
                 data = json!({"id":c["section"]["id"]});
@@ -1616,9 +1699,9 @@ pub(crate) fn plan_edits_on_store(
                 .iter()
                 .filter_map(Value::as_str)
                 .collect();
-            let count = p
-                .root()
-                .map_or(0, |root| pm_kernel::model::count_selected_keys(root, &ids));
+            let count = p.root().map_or(0, |root| {
+                pm_kernel::model::count_layer_keys(root, &|i| ids.contains(i))
+            });
             let curve = if c["curve"].is_string() {
                 crate::catalog::catalog()["easePresets"][c["curve"].as_str().unwrap()].clone()
             } else {
@@ -1626,47 +1709,49 @@ pub(crate) fn plan_edits_on_store(
             };
             data = json!({"keyframes":count,"curve":curve});
         }
-        if let Command::Keyframe(KeyframeCommand::Simplify { scope }) = &cmd {
-            let mut requested = None;
-            let only = match scope {
-                SimplifyScope::All => None,
-                SimplifyScope::Layers(ids) => Some(ids.iter().map(String::as_str).collect()),
-                SimplifyScope::Properties(_) => {
-                    // Report the property names the caller supplied, in wire format.
-                    let paths: HashSet<_> = c["properties"]
-                        .as_array()
+        if kind == "simplify_keyframes" {
+            // The layers in scope only: none, for a whole-project simplify.
+            let scope: Option<HashSet<String>> = match c["scope"].as_str() {
+                Some("layers") => Some(
+                    targets(&c, &p, &batch.selection)
+                        .unwrap_or_default()
                         .into_iter()
-                        .flatten()
-                        .filter_map(|r| Some((r["layerId"].as_str()?, r["path"].as_str()?)))
-                        .collect();
-                    let ids = paths.iter().map(|&(id, _)| id).collect();
-                    requested = Some(paths);
-                    Some(ids)
+                        .collect(),
+                ),
+                Some("properties") => Some(
+                    c["properties"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(|r| r["layerId"].as_str().map(str::to_owned))
+                        .collect(),
+                ),
+                _ => None,
+            };
+            let before = tracks(&p, scope.as_ref())?;
+            let after_tracks = tracks(&after, scope.as_ref())?;
+            let wanted = |id: &str, path: &str| -> bool {
+                match c["scope"].as_str() {
+                    Some("properties") => c["properties"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|r| r["layerId"] == id && r["path"] == path),
+                    _ => scope.as_ref().is_none_or(|s| s.contains(id)),
                 }
             };
-            let before = track_keys(&p, only.as_ref())?;
-            let updated = (p.0.document.edition() != after.0.document.edition())
-                .then(|| track_keys(&after, only.as_ref()))
-                .transpose()?;
-            let current = updated.as_ref().unwrap_or(&before);
-            let mut after_tracks = HashMap::with_capacity(current.len());
-            for (id, path, keys) in current {
-                after_tracks.entry((id, path)).or_insert(keys);
-            }
             let (mut keys_before, mut keys_after, mut changed, mut skipped) = (0, 0, 0, 0);
-            for (id, path, keys) in &before {
-                if requested
-                    .as_ref()
-                    .is_some_and(|paths| !paths.contains(&(id.as_str(), path.as_str())))
-                {
-                    continue;
-                }
-                let next = after_tracks.get(&(id, path)).copied().unwrap_or(keys);
-                let n = keys.as_array().map_or(0, Vec::len);
-                let m = next.as_array().map_or(0, Vec::len);
+            for (id, path, prop) in before.iter().filter(|(id, path, _)| wanted(id, path)) {
+                let n = prop["kf"].as_array().map_or(0, Vec::len);
+                let next = after_tracks
+                    .iter()
+                    .find(|(a, b, _)| a == id && b == path)
+                    .map(|(_, _, p)| p)
+                    .unwrap_or(prop);
+                let m = next["kf"].as_array().map_or(0, Vec::len);
                 keys_before += n;
                 keys_after += m;
-                if keys != next {
+                if prop["kf"] != next["kf"] {
                     changed += 1;
                 } else if n > 2 {
                     skipped += 1;
@@ -1711,16 +1796,6 @@ pub(crate) fn plan_edits_on_store(
                     .unwrap_or(Value::Null);
             }
         }
-        if kind == "add_marker" {
-            data = after
-                .comp_field("markers")
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|m| m["id"] == id)
-                .unwrap()
-                .clone();
-        }
         if kind == "replace_keyframes" {
             let path = c["path"].as_str().unwrap();
             let props = crate::views::properties(layer.unwrap());
@@ -1746,7 +1821,7 @@ pub(crate) fn plan_edits_on_store(
         }
         if mode.is_some() {
             let new_id = match kind.as_str() {
-                "add_marker" | "create_section" | "add_composition" | "duplicate_composition" => {
+                "create_section" | "add_composition" | "duplicate_composition" => {
                     data["id"].as_str()
                 }
                 "add_effect" => data["effectId"].as_str(),
@@ -1808,37 +1883,29 @@ pub(crate) fn plan_edits_on_store(
 }
 
 fn layer_delta(before: &Doc, after: &Doc) -> (Vec<String>, Vec<String>) {
-    fn layers(doc: &Doc) -> impl Iterator<Item = (&str, u64)> {
-        doc.layers()
-            .filter_map(|layer| Some((layer.get("id")?.as_str()?, layer.rev())))
-    }
-    let old: HashMap<_, _> = layers(before).collect();
-    let live = after.layer_ids();
-    let mut survivors = layers(before)
-        .map(|(id, _)| id)
-        .filter(|id| live.contains(id));
+    let ordered = |doc: &Doc| doc.layers()
+        .filter_map(|layer| Some((text_of(layer.get("id"))?.to_owned(), layer.rev())))
+        .collect::<Vec<_>>();
+    let previous = ordered(before);
+    let next = ordered(after);
+    let old: std::collections::HashMap<_, _> = previous.iter().map(|(id, rev)| (id.as_str(), *rev)).collect();
+    let new: HashSet<_> = next.iter().map(|(id, _)| id.as_str()).collect();
     let mut changed = Vec::new();
     let mut added = Vec::new();
-    for (id, rev) in layers(after) {
-        match old.get(id) {
+    let mut old_order = previous.iter().filter(|(id, _)| new.contains(id.as_str())).map(|(id, _)| id);
+    for (id, rev) in &next {
+        match old.get(id.as_str()) {
             None => {
-                added.push(id.to_owned());
-                changed.push(id.to_owned());
+                added.push(id.clone());
+                changed.push(id.clone());
             }
-            Some(previous) if survivors.next() != Some(id) || *previous != rev => {
-                changed.push(id.to_owned());
-            }
-            _ => {}
+            Some(old_rev) if old_order.next() != Some(id) || old_rev != rev => changed.push(id.clone()),
+            _ => (),
         }
     }
-    changed.extend(
-        layers(before)
-            .filter(|(id, _)| !live.contains(id))
-            .map(|(id, _)| id.to_owned()),
-    );
+    changed.extend(previous.into_iter().filter_map(|(id, _)| (!new.contains(id.as_str())).then_some(id)));
     (added, changed)
 }
-
 pub fn describe(c: &Value) -> String {
     let kind = c["type"].as_str().unwrap_or("");
     let label = match kind {
@@ -1849,6 +1916,7 @@ pub fn describe(c: &Value) -> String {
         "set_expression" => "Set expression",
         "set_content" => "Edit content",
         "edit_vector" => "Edit vector",
+        "add_svg" => "Draw SVG",
         "edit_mask" => "Edit mask",
         "edit_timing" => "Edit timing",
         "set_media_ext" => "Change media",
@@ -1860,6 +1928,7 @@ pub fn describe(c: &Value) -> String {
         "duplicate_composition" => "Duplicate Composition",
         "rename_composition" => "Rename Composition",
         "delete_composition" => "Delete Composition",
+        "open_composition" => "Open Composition",
         "add_layer" => "Add layer",
         "delete_layers" => "Delete",
         "reorder_layer" => "Reorder layer",
@@ -1867,8 +1936,8 @@ pub fn describe(c: &Value) -> String {
         "remove_effect" => "Remove effect",
         "set_effect" => "Edit effect",
         "set_scene_parameter" => "Set scene control",
-        "add_marker" => "Add marker",
-        "remove_marker" => "Remove marker",
+        "reply_comment" => "Reply to comment",
+        "set_comment_status" => "Update comment",
         "create_section" => "Create section",
         "update_section" => "Update section",
         _ => kind,
@@ -2178,6 +2247,7 @@ fn check_content_keys(kind: &str, content: &Value) -> Result<()> {
         ("fill", "color"),
         ("fillColor", "color"),
         ("textColor", "color"),
+        ("strokeWidth", "stroke"),
     ];
     const SHAPE: &[(&str, &str)] = &[
         ("width", "w"),
@@ -2189,7 +2259,10 @@ fn check_content_keys(kind: &str, content: &Value) -> Result<()> {
     ];
     let aliases = match kind {
         "text" => TEXT,
-        "shape" => SHAPE,
+        "shape" => {
+            crate::vector_commands::check_shape(content)?;
+            SHAPE
+        }
         _ => return Ok(()),
     };
     let wrong = content
@@ -2321,33 +2394,67 @@ fn effect_parameter(
     Some((definition, key.to_owned()))
 }
 
-/// Read just the key lists needed for the simplification counts.
-fn track_keys(project: &Doc, only: Option<&HashSet<&str>>) -> Result<Vec<(String, String, Value)>> {
+/// Each animatable property of the layers (those in `only`, or all) as
+/// `(layer id, property key, property)`. Only those layers are converted.
+fn tracks(project: &Doc, only: Option<&HashSet<String>>) -> Result<Vec<(String, String, Value)>> {
+    let mut store = DocumentStore::scratch(&project.0);
     let mut out = vec![];
-    let Some(NodeKind::Object(comps)) = project.root().and_then(|r| r.get("comps")).map(Node::kind)
-    else {
-        return Ok(out);
+    let comps = match project.root().and_then(|r| r.get("comps")).map(Node::kind) {
+        Some(NodeKind::Object(comps)) => comps
+            .iter()
+            .filter_map(|(id, comp)| Some((id.as_str()?.to_owned(), comp)))
+            .collect::<Vec<_>>(),
+        _ => vec![],
     };
-    let mut read = pm_kernel::model::columns(["id"]);
-    for (comp, value) in comps.iter() {
-        if comp.as_str().is_none() {
-            continue;
-        }
-        for layer in pm_kernel::model::layers_of(value) {
-            let id = read(layer)[0].and_then(Node::as_js_string);
-            if let Some(only) = only
-                && !id
-                    .and_then(|id| id.as_str())
-                    .is_some_and(|id| only.contains(id))
-            {
+    for (comp, value) in comps {
+        let layers = match value.get("layers").map(Node::kind) {
+            Some(NodeKind::Array(layers)) => layers.as_slice(),
+            _ => &[],
+        };
+        for (index, node) in layers.iter().enumerate() {
+            let id = node.get("id").and_then(|id| match id.kind() {
+                NodeKind::String(s) => s.as_str(),
+                _ => None,
+            });
+            if only.is_some_and(|only| !id.is_some_and(|id| only.contains(id))) {
                 continue;
             }
-            let id = id.map(|id| id.to_string_lossy()).unwrap_or_default();
-            for (key, prop) in pm_kernel::queries::property_nodes(layer).map_err(Error::kernel)? {
-                let keys = prop
-                    .and_then(|p| p.get("kf"))
-                    .map_or(Value::Null, json_value);
-                out.push((id.clone(), key.to_string_lossy(), keys));
+            let layer = &json_value(&node.to_value());
+            let entries = json_value(
+                &store
+                    .queries()
+                    .query(&model(
+                        &json!({"op":"allProps","comp":comp,"layer":index,"t":0}),
+                    ))
+                    .map_err(Error::kernel)?,
+            );
+            for entry in entries.as_array().unwrap_or(&vec![]) {
+                let mut prop = layer;
+                let mut valid = true;
+                if let Some(value) = entry["path"].get("value") {
+                    prop = value;
+                } else {
+                    for part in entry["path"].as_array().unwrap_or(&vec![]) {
+                        let next = if let Some(k) = part.as_str() {
+                            prop.get(k)
+                        } else {
+                            prop.get(part.as_u64().unwrap_or(0) as usize)
+                        };
+                        if let Some(next) = next {
+                            prop = next
+                        } else {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+                if valid {
+                    out.push((
+                        layer["id"].as_str().unwrap_or("").into(),
+                        entry["key"].as_str().unwrap_or("").into(),
+                        prop.clone(),
+                    ));
+                }
             }
         }
     }
@@ -2359,6 +2466,23 @@ mod tests {
     use serde_json::{Value, json};
 
     #[test]
+    fn smart_group_commands_round_trip_through_planner() {
+        let project = json!({"id":"P","name":"Plan","compId":"C","compName":"Main","w":320,"h":180,
+            "fps":30,"dur":4,"bg":"#000000","assets":{},"comps":{},
+            "layers":[{"id":"t","type":"text","name":"Title","from":0,"dur":2,"on":true,
+                "d":{"text":"Headline"},"p":{"opacity":{"v":100,"kf":[],"expr":null}}}]});
+        let commands = super::clean_commands(&[
+            json!({"type":"group_layers","targets":["t"],"name":"Intro","smartControls":[{"layer":"t","path":"c.text","label":"Title"}]}),
+            json!({"type":"set_smart_controls","target":"$selection","controls":[{"layer":"t","path":"opacity","label":"Visibility"}]}),
+            json!({"type":"stretch_smart_group","target":"$selection","factor":1.5}),
+        ]).unwrap();
+        let batch =
+            super::plan_cleaned_with_definitions(&project, &[], &commands, 0., None).unwrap();
+        assert_eq!(batch.commands.len(), 3);
+        assert_eq!(batch.results[0]["data"]["id"], batch.selection[0]);
+    }
+
+    #[test]
     fn label_color_patch_validates_names_hex_and_reset() {
         assert_eq!(super::layer_patch(&json!({"labelColor":"teal"}), 0.).unwrap().label_color,
             Some(Some("teal".into())));
@@ -2368,9 +2492,16 @@ mod tests {
         assert!(super::layer_patch(&json!({"labelColor":"rgb(1,2,3)"}), 0.).is_err());
     }
 
+    #[test]
+    fn retired_marker_commands_are_rejected_before_planning() {
+        for kind in ["add_marker", "remove_marker"] {
+            assert!(super::clean_commands(&[json!({"type":kind})]).is_err());
+        }
+    }
+
     /// Planning on the published snapshot gives what planning on the whole
     /// project's JSON gave: names, indexes and $selection resolve the same
-    /// after each command, and results read the same layers and markers.
+    /// after each command, and results read the same layers.
     #[test]
     fn planning_on_the_snapshot_matches_planning_on_project_json() {
         let layer = |id: &str, name: &str| {
@@ -2379,7 +2510,6 @@ mod tests {
         };
         let project = json!({"id":"P","name":"Plan","compId":"C","compName":"Main","w":320,"h":180,
             "fps":30,"dur":4,"bg":"#000000","assets":{},"comps":{},
-            "markers":[{"id":"m1","t":1,"name":"Beat"}],
             "layers":[layer("a","Title"),layer("b","Logo"),layer("c","Back")]});
         let commands: Vec<Value> = vec![
             json!({"type":"set_property","target":"title","path":"opacity","value":50}),
@@ -2387,7 +2517,6 @@ mod tests {
             json!({"type":"add_layer","id":"n1","layerType":"solid","name":"New"}),
             json!({"type":"set_layer","target":"$selection","patch":{"name":"Picked"}}),
             json!({"type":"delete_layers","targets":["mark"]}),
-            json!({"type":"remove_marker","index":0}),
         ];
         let cleaned = super::clean_commands(&commands).unwrap();
         let store = pm_kernel::DocumentStore::new_untitled(crate::model(&project));
@@ -2406,6 +2535,5 @@ mod tests {
         assert_eq!(data(2)["layer"]["name"], "New", "the added layer as JSON");
         assert_eq!(data(3)["id"], "n1", "$selection follows the add");
         assert_eq!(data(4)["ids"], json!(["b"]), "by the name set earlier");
-        assert_eq!(data(5)["name"], "Beat", "the open composition's marker");
     }
 }

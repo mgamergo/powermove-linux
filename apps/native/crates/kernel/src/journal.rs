@@ -152,7 +152,6 @@ pub struct CheckpointState {
     pub workspace: Value,
 }
 
-// ── background durability ──────────────────────────────────────────────────
 
 struct SyncTarget {
     /// The project whose journal segment this is.
@@ -285,14 +284,9 @@ impl Durability {
                                 shared.report(&t.project, e.to_string());
                             }
                         }
-                        // Forget rotated-away files once synced. A target
-                        // registered after this cycle's snapshot is live by
-                        // definition: it is not in `targets`, so the snapshot
-                        // does not add a strong reference for it, and counting
-                        // alone would mistake it for a rotated-away file.
+                        // Forget rotated-away files once synced.
                         shared.targets.lock().expect("targets").retain(|t| {
-                            let sampled = targets.iter().any(|sample| Arc::ptr_eq(sample, t));
-                            !sampled || Arc::strong_count(t) > 2 || t.dirty.load(Ordering::Acquire)
+                            Arc::strong_count(t) > 2 || t.dirty.load(Ordering::Acquire)
                         });
                         if stop {
                             break;
@@ -521,8 +515,9 @@ fn sync_each(
         .into_iter()
         .zip(results)
         .map(|(project, result)| {
-            let result = result
-                .unwrap_or_else(|| Err(format!("not confirmed within {} ms", bound.as_millis())));
+            let result = result.unwrap_or_else(|| {
+                Err(format!("not confirmed within {} ms", bound.as_millis()))
+            });
             (project, result)
         })
         .collect()
@@ -539,7 +534,8 @@ impl Drop for Durability {
     }
 }
 
-// ── the journal ─────────────────────────────────────────────────────────────
+
+type InitialCheckpoint = Box<dyn FnOnce() -> CheckpointState + Send + Sync>;
 
 /// One session's journal (owned by the kernel actor).
 pub struct Journal {
@@ -554,7 +550,7 @@ pub struct Journal {
     bytes: u64,
     revisions: u64,
     /// Checkpoint 0, held back while the session's state is its base.
-    deferred: Option<Box<CheckpointState>>,
+    deferred: Option<InitialCheckpoint>,
     /// The base and every state a save published since: what a file or slot
     /// may hold that this session's work descends from.
     bases: Vec<Ancestor>,
@@ -861,6 +857,24 @@ impl Journal {
         saved: bool,
         ancestors: Vec<Ancestor>,
     ) -> io::Result<Journal> {
+        Self::create_with(
+            durability, project_dir, project, base, initial.revision, move || initial,
+            supersedes, saved, ancestors,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_with(
+        durability: &Durability,
+        project_dir: &Path,
+        project: &str,
+        base: &str,
+        revision: u64,
+        initial: impl FnOnce() -> CheckpointState + Send + Sync + 'static,
+        supersedes: Vec<PathBuf>,
+        saved: bool,
+        ancestors: Vec<Ancestor>,
+    ) -> io::Result<Journal> {
         // Built under a name recovery never reads, and published under its
         // session name only once its header is durable: a kill in between
         // leaves no empty newest session to hide (and later delete) the
@@ -904,13 +918,13 @@ impl Journal {
                 bases: &bases,
                 start,
                 segment: 0,
-                revision: initial.revision,
+                revision,
             },
         )?;
         fs::rename(&staging, &dir)?;
         sync_dir(project_dir)?;
         let checkpoint_bytes = Arc::new(AtomicU64::new(0));
-        let mut deferred = None;
+        let mut deferred: Option<InitialCheckpoint> = None;
         if saved {
             if !supersedes.is_empty() {
                 durability.submit(Job::Retire(supersedes));
@@ -922,7 +936,7 @@ impl Journal {
                 project: project.to_owned(),
                 base: base.to_owned(),
                 segment: 0,
-                state: Box::new(initial),
+                state: Box::new(initial()),
                 bases: bases.clone(),
                 supersedes,
                 measured: checkpoint_bytes.clone(),
@@ -976,7 +990,7 @@ impl Journal {
                 project: self.project.clone(),
                 base: self.base.clone(),
                 segment: 0,
-                state: initial,
+                state: Box::new(initial()),
                 bases: self.bases.clone(),
                 supersedes: Vec::new(),
                 measured: self.checkpoint_bytes.clone(),
@@ -1378,7 +1392,6 @@ fn encode_tap(tap: &Tap) -> Value {
     Value::Object(m)
 }
 
-// ── checkpoints ─────────────────────────────────────────────────────────────
 
 struct HashingFile<W: Write> {
     out: W,
@@ -1563,7 +1576,6 @@ fn load_checkpoint(
     })
 }
 
-// ── recovery ────────────────────────────────────────────────────────────────
 
 /// Recovered state.
 #[derive(Debug)]
@@ -1690,10 +1702,15 @@ pub fn recover(
     base_document: Option<&Value>,
 ) -> Recovery {
     let document = base_document.map(|v| Document::new(Some(v.clone()), 1));
+    let stored = document
+        .as_ref()
+        .and_then(Document::canonical_hash)
+        .unwrap_or_default();
     recover_from(
         project_dir,
         current_base,
         document.as_ref().map(|document| Base {
+            stored: &stored,
             document,
             history: None,
             workspace: None,
@@ -1704,7 +1721,10 @@ pub fn recover(
 /// What a session's base holds, for replay when no checkpoint landed.
 #[derive(Clone, Copy)]
 pub struct Base<'a> {
-    /// The canonical document (its hash is checked against the session's).
+    /// The canonical hash of what the file or library slot holds.
+    pub stored: &'a str,
+    /// The document a session whose base is `stored` began from. A library
+    /// project's has the upgrades its open makes, which `stored` lacks.
     pub document: &'a Document,
     /// Its undo history and workspace (`None`: none).
     pub history: Option<&'a History>,
@@ -1739,7 +1759,13 @@ pub fn recover_from(
         // Opened (or saved) and never changed: the base holds all of it.
         return Recovery::Nothing;
     }
-    match recover_session(&session, base) {
+    let found = recover_session(&session, base).map(|mut recovered| {
+        if let Some(base) = base.filter(|b| current_base == Some(b.stored)) {
+            name_start(&mut recovered.bases, base);
+        }
+        recovered
+    });
+    match found {
         Err(reason) => Recovery::Unrecoverable { session, reason },
         Ok(mut recovered) => match current_base {
             // A base the session passed through (its start, or one of its
@@ -1763,6 +1789,21 @@ pub fn recover_from(
     }
 }
 
+/// A session that began from what opening made of `base` names that state as
+/// its start; what it descends from is the base as it is stored.
+fn name_start(bases: &mut [Ancestor], base: Base) {
+    if bases.iter().any(|b| b.hash == base.stored) {
+        return;
+    }
+    let began = opened(base).0.canonical_hash();
+    if let Some(start) = bases
+        .iter_mut()
+        .find(|b| b.history.is_none() && Some(&b.hash) == began.as_ref())
+    {
+        start.hash = base.stored.to_owned();
+    }
+}
+
 /// The identity of the undo history a base holds (`None`: no base given).
 fn history_identity(base: Option<Base>) -> Option<String> {
     let base = base?;
@@ -1770,6 +1811,15 @@ fn history_identity(base: Option<Base>) -> Option<String> {
         Some(history) => history.identity(),
         None => History::new().identity(),
     })
+}
+
+/// The state an open makes of `base`: old 3D objects are upgraded, in the
+/// document and in its undo steps.
+fn opened(base: Base) -> (Document, History) {
+    crate::commands::scene3d::upgrade_document_history(
+        base.document.clone(),
+        base.history.cloned().unwrap_or_default(),
+    )
 }
 
 /// The session a session continues while its checkpoint 0 has not landed.
@@ -1933,7 +1983,8 @@ fn recover_session(session: &Path, base: Option<Base>) -> Result<Recovered, Stri
             let revision = head.get("revision").and_then(Value::as_f64).unwrap_or(0.0) as u64;
             // A torn tail the first recovery left behind is fine when what it
             // replays to is exactly what this session adopted.
-            let verified = || crate::model::file_hash(&earlier.document) == session_base;
+            let verified =
+                || earlier.document.canonical_hash().as_deref() == Some(session_base.as_str());
             if earlier.revision != revision || (earlier.truncated && !verified()) {
                 return Err("the session's first checkpoint never landed".into());
             }
@@ -1955,7 +2006,17 @@ fn recover_session(session: &Path, base: Option<Base>) -> Result<Recovered, Stri
         None => {
             let identity = history_identity(base);
             let base = base.ok_or("no checkpoint was written and no base was given")?;
-            let hash = crate::model::file_hash(base.document);
+            let hash = base.stored.to_owned();
+            let mut document = base.document.clone();
+            let mut history = base.history.cloned().unwrap_or_default();
+            let mut start = hash == session_base;
+            if !start {
+                let upgraded = opened(base);
+                if upgraded.0.canonical_hash().as_deref() == Some(session_base.as_str()) {
+                    (document, history) = upgraded;
+                    start = true;
+                }
+            }
             let mut bases = bases_of(&head, &session_base);
             // The base may be a save this session published while edits
             // went on (or that a Quit Now left without a checkpoint): replay
@@ -1963,7 +2024,7 @@ fn recover_session(session: &Path, base: Option<Base>) -> Result<Recovered, Stri
             // that save wrote too (another writer's same document with its
             // own history is not this session's save).
             let mut point = None;
-            if hash != session_base {
+            if !start {
                 for (n, segment) in &lines {
                     for (i, value) in segment.iter().enumerate() {
                         let Some((ancestor, revision)) = value.as_ref().ok().and_then(save_point)
@@ -1984,7 +2045,7 @@ fn recover_session(session: &Path, base: Option<Base>) -> Result<Recovered, Stri
                 None if first != 0 => {
                     return Err("no checkpoint covers the oldest journal segment".into());
                 }
-                None if hash != session_base => {
+                None if !start => {
                     return Err("the given document is not this journal's base".into());
                 }
                 None => (
@@ -1998,8 +2059,8 @@ fn recover_session(session: &Path, base: Option<Base>) -> Result<Recovered, Stri
                     revision,
                     base: hash,
                     bases,
-                    document: base.document.root().cloned(),
-                    history: LoadedHistory::Ready(base.history.cloned().unwrap_or_default()),
+                    document: document.root().cloned(),
+                    history: LoadedHistory::Ready(history),
                     workspace: base.workspace.cloned().unwrap_or(Value::Null),
                 },
             )
@@ -2258,10 +2319,7 @@ mod durability_tests {
         assert_eq!(results[1].0, "Stalled");
         assert!(results[1].1.as_ref().unwrap_err().contains("not confirmed"));
         assert_eq!(results[2], ("Fine".into(), Ok(())));
-        assert!(
-            !fine.dirty.load(Ordering::Acquire),
-            "the fine journal was synced"
-        );
+        assert!(!fine.dirty.load(Ordering::Acquire), "the fine journal was synced");
         drop(hold);
         let _ = std::fs::remove_dir_all(&dir);
     }

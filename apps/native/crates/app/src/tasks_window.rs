@@ -278,7 +278,7 @@ impl Render for TasksWindow {
                 ))
             })
             .children(rows);
-        kit.utility_window(TITLE, None, vec![], body.into_any_element(), vec![])
+        kit.utility_window(TITLE, body.into_any_element(), vec![])
     }
 }
 
@@ -698,7 +698,7 @@ impl Render for LinuxTasksWindow {
                 ))
             })
             .children(rows);
-        kit.utility_window(TITLE, None, vec![], body.into_any_element(), vec![])
+        kit.utility_window(TITLE, body.into_any_element(), vec![])
     }
 }
 

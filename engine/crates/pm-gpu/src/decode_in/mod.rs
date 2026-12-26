@@ -68,11 +68,6 @@ pub enum ImportError {
 
 pub type Result<T, E = ImportError> = std::result::Result<T, E>;
 
-/// Features a device needs for decode import.
-pub fn required_features() -> wgpu::Features {
-    wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
-}
-
 #[cfg(target_os = "macos")]
 fn plane_formats(f: PlaneFormat) -> (MTLPixelFormat, wgpu::TextureFormat) {
     match f {
@@ -243,12 +238,12 @@ pub struct DecodeImporter {
     device_id: u64,
     #[cfg(target_os = "macos")]
     cache: Cf,
-    pipeline: wgpu::ComputePipeline,
-    layout: wgpu::BindGroupLayout,
+    /// Compiled lazily on first video frame normalization (avoids eager
+    /// WGSL→Metal compilation during app startup).
+    pipeline: std::sync::OnceLock<(wgpu::ComputePipeline, wgpu::BindGroupLayout)>,
     /// The same pass writing luma to `R32Float` (frames without alpha, for
     /// readers that only load texels: [`DecodeImporter::normalize_luma_as`]).
-    luma_pipeline: wgpu::ComputePipeline,
-    luma_layout: wgpu::BindGroupLayout,
+    luma_pipeline: std::sync::OnceLock<(wgpu::ComputePipeline, wgpu::BindGroupLayout)>,
     dummy: wgpu::TextureView,
     dummy_out: wgpu::TextureView,
     /// Output textures handed back with [`DecodeImporter::recycle`], reused
@@ -258,8 +253,10 @@ pub struct DecodeImporter {
     free: std::sync::Mutex<Vec<wgpu::Texture>>,
 }
 
-/// Normalized textures kept for reuse.
+/// Normalized textures kept for reuse (count and byte ceiling so UHD
+/// normalization textures cannot hoard hundreds of megabytes).
 const FREE_TEXTURES: usize = 4;
+const FREE_TEXTURE_BYTES: u64 = 128 << 20;
 
 /// An `MTLBuffer` over one pool slot, cached on the slot.
 #[cfg(target_os = "macos")]
@@ -307,72 +304,6 @@ impl DecodeImporter {
             let cache = unsafe { Cf::from_create(cache as CFTypeRef) }.unwrap();
             (mtl, device_id, cache)
         };
-        let tex = |b| wgpu::BindGroupLayoutEntry {
-            binding: b,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        };
-        let out = |b, format| wgpu::BindGroupLayoutEntry {
-            binding: b,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::StorageTexture {
-                access: wgpu::StorageTextureAccess::WriteOnly,
-                format,
-                view_dimension: wgpu::TextureViewDimension::D2,
-            },
-            count: None,
-        };
-        // One program, two luma outputs: the WGSL differs only in out0's
-        // storage format, so every value written is computed alike.
-        let variant = |luma: wgpu::TextureFormat, source: &str| {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("pm-gpu normalize"),
-                source: wgpu::ShaderSource::Wgsl(source.into()),
-            });
-            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("pm-gpu normalize"),
-                entries: &[
-                    tex(0),
-                    tex(1),
-                    tex(2),
-                    tex(3),
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 4,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    out(5, luma),
-                    out(6, wgpu::TextureFormat::Rg32Float),
-                ],
-            });
-            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("pm-gpu normalize"),
-                bind_group_layouts: &[Some(&layout)],
-                immediate_size: 0,
-            });
-            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("pm-gpu normalize"),
-                layout: Some(&pl),
-                module: &module,
-                entry_point: Some("main"),
-                compilation_options: Default::default(),
-                cache: crate::pipeline_cache::for_device(device).as_ref(),
-            });
-            (pipeline, layout)
-        };
-        let (pipeline, layout) = variant(wgpu::TextureFormat::Rgba32Float, SHADER);
-        let (luma_pipeline, luma_layout) =
-            variant(wgpu::TextureFormat::R32Float, luma_only_shader().as_str());
         let small = |format, usage| {
             device
                 .create_texture(&wgpu::TextureDescriptor {
@@ -399,10 +330,8 @@ impl DecodeImporter {
             device_id,
             #[cfg(target_os = "macos")]
             cache,
-            pipeline,
-            layout,
-            luma_pipeline,
-            luma_layout,
+            pipeline: std::sync::OnceLock::new(),
+            luma_pipeline: std::sync::OnceLock::new(),
             dummy: small(
                 wgpu::TextureFormat::R8Unorm,
                 wgpu::TextureUsages::TEXTURE_BINDING,
@@ -413,6 +342,72 @@ impl DecodeImporter {
             ),
             free: std::sync::Mutex::new(Vec::new()),
         })
+    }
+
+    fn build_normalize_pipeline(
+        device: &wgpu::Device,
+        luma: wgpu::TextureFormat,
+        source: &str,
+    ) -> (wgpu::ComputePipeline, wgpu::BindGroupLayout) {
+        let tex = |b| wgpu::BindGroupLayoutEntry {
+            binding: b,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let out = |b, format| wgpu::BindGroupLayoutEntry {
+            binding: b,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::StorageTexture {
+                access: wgpu::StorageTextureAccess::WriteOnly,
+                format,
+                view_dimension: wgpu::TextureViewDimension::D2,
+            },
+            count: None,
+        };
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("pm-gpu normalize"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pm-gpu normalize"),
+            entries: &[
+                tex(0),
+                tex(1),
+                tex(2),
+                tex(3),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                out(5, luma),
+                out(6, wgpu::TextureFormat::Rg32Float),
+            ],
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pm-gpu normalize"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("pm-gpu normalize"),
+            layout: Some(&pl),
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: crate::pipeline_cache::for_device(device).as_ref(),
+        });
+        (pipeline, layout)
     }
 
     #[cfg(target_os = "macos")]
@@ -780,17 +775,23 @@ impl DecodeImporter {
         let rgb = kind >= 4;
         let luma_only = luma_only && !rgb && alpha == 0;
         let (pipeline, layout, out0_format) = if luma_only {
-            (
-                &self.luma_pipeline,
-                &self.luma_layout,
-                wgpu::TextureFormat::R32Float,
-            )
+            let (p, l) = self.luma_pipeline.get_or_init(|| {
+                Self::build_normalize_pipeline(
+                    &self.device,
+                    wgpu::TextureFormat::R32Float,
+                    luma_only_shader().as_str(),
+                )
+            });
+            (p, l, wgpu::TextureFormat::R32Float)
         } else {
-            (
-                &self.pipeline,
-                &self.layout,
-                wgpu::TextureFormat::Rgba32Float,
-            )
+            let (p, l) = self.pipeline.get_or_init(|| {
+                Self::build_normalize_pipeline(
+                    &self.device,
+                    wgpu::TextureFormat::Rgba32Float,
+                    SHADER,
+                )
+            });
+            (p, l, wgpu::TextureFormat::Rgba32Float)
         };
         let out0 = mk(w, h, out0_format, "normalized luma/rgba");
         let out1 = (!rgb).then(|| mk(cw, ch, wgpu::TextureFormat::Rg32Float, "normalized chroma"));
@@ -879,6 +880,18 @@ impl DecodeImporter {
         }
         let excess = free.len().saturating_sub(FREE_TEXTURES);
         free.drain(..excess);
+        while free.len() > 1
+            && free
+                .iter()
+                .map(|t| {
+                    let bpp = t.format().block_copy_size(None).unwrap_or(0) as u64;
+                    t.width() as u64 * t.height() as u64 * bpp
+                })
+                .sum::<u64>()
+                > FREE_TEXTURE_BYTES
+        {
+            free.remove(0);
+        }
     }
 
     /// Releases CoreVideo's texture cache entries no longer in use.
@@ -895,20 +908,6 @@ impl DecodeImporter {
     pub fn release_free(&self) {
         self.free.lock().unwrap().clear();
         self.flush_cache();
-    }
-
-    /// Bytes of the normalization textures kept for reuse. For tests and
-    /// diagnostics.
-    pub fn free_bytes(&self) -> u64 {
-        self.free
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|t| {
-                let bpp = t.format().block_copy_size(None).unwrap_or(0) as u64;
-                t.width() as u64 * t.height() as u64 * bpp
-            })
-            .sum()
     }
 }
 

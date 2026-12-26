@@ -10,30 +10,10 @@ pub struct VertexAttributes {
     pub colors: Arc<Vec<[f32; 4]>>,
     pub secondary_uvs: Arc<Vec<[f32; 2]>>,
 }
-/// A legacy image material uses the same 1024² RGBA8 array as imported
-/// Studio maps. Generated geometry uses Three.js' default flipped image UVs;
-/// imported glTF geometry keeps the image's original row order.
-pub fn material_texture(path: &std::path::Path, flip_y: bool) -> Result<Vec<u8>> {
-    let mut reader = image::ImageReader::open(path)
-        .map_err(|e| Error(format!("Material image: {e}")))?
-        .with_guessed_format()
-        .map_err(|e| Error(format!("Material image: {e}")))?;
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(256 << 20);
-    reader.limits(limits);
-    let source = reader
-        .decode()
-        .map_err(|e| Error(format!("Material image: {e}")))?
-        .into_rgba8();
-    let mut image =
-        image::imageops::resize(&source, 1024, 1024, image::imageops::FilterType::Triangle);
-    if flip_y {
-        image::imageops::flip_vertical_in_place(&mut image);
-    }
-    Ok(image.into_raw())
-}
 
 pub struct Part {
+    /// A skin or morph can change the vertex positions at each sample time.
+    pub deformed: bool,
     pub geometry: Arc<Geometry>,
     pub world: [f64; 16],
     pub material: Option<gltf::Material>,
@@ -46,7 +26,9 @@ pub struct Part {
 pub struct Resource {
     pub model: Model,
     pub key: String,
-    meshes: std::sync::Mutex<HashMap<(usize, u64), Arc<Geometry>>>,
+    // Rigid geometry is shared by mesh index. A skinned/morphed drawable
+    // owns only its latest sample; outstanding frames own their own Arcs.
+    meshes: std::sync::Mutex<HashMap<(usize, bool), (u64, Arc<Geometry>)>>,
     attributes: std::sync::Mutex<HashMap<usize, Arc<VertexAttributes>>>,
     /// The triangle picker (its BVH builds once per resource).
     picker: std::sync::OnceLock<Option<Arc<gltf::pick::Picker>>>,
@@ -135,19 +117,20 @@ impl Resource {
         match &self.model {
             Model::Obj(m) => {
                 let geometry = cache
-                    .entry((0, 0))
+                    .entry((0, false))
                     .or_insert_with(|| {
-                        Arc::new(Geometry {
+                        (0, Arc::new(Geometry {
                             positions: m.positions.clone(),
                             normals: m.normals.clone(),
                             uvs: m.texcoords.clone(),
                             indices: (0..m.vertex_count as u32).collect(),
                             indexed: false,
                             groups: vec![],
-                        })
+                        }))
                     })
-                    .clone();
+                    .1.clone();
                 Ok(vec![Part {
+                    deformed: false,
                     geometry,
                     world: math::IDENTITY,
                     material: None,
@@ -173,12 +156,11 @@ impl Resource {
                     }
                     // Node motion changes only world; deformation changes geometry.
                     let deformed = d.skin.is_some() || g.morph.count() != 0;
-                    let key = if deformed {
-                        (object, time.to_bits())
-                    } else {
-                        (d.geometry, u64::MAX)
-                    };
-                    let geometry = if let Some(geometry) = cache.get(&key) {
+                    let key = (if deformed { object } else { d.geometry }, deformed);
+                    let sample = if deformed { time.to_bits() } else { 0 };
+                    let geometry = if let Some((last, geometry)) = cache.get(&key)
+                        && *last == sample
+                    {
                         geometry.clone()
                     } else {
                         let poser =
@@ -236,11 +218,7 @@ impl Resource {
                             indexed: g.index.is_some(),
                             groups: vec![],
                         });
-                        // Bound worker-derived pose retention without changing pixels.
-                        if cache.len() >= 512 {
-                            cache.retain(|(_, t), _| *t == u64::MAX || *t == 0);
-                        }
-                        cache.insert(key, geometry.clone());
+                        cache.insert(key, (sample, geometry.clone()));
                         geometry
                     };
                     let attributes = {
@@ -290,6 +268,7 @@ impl Resource {
                     if let Some(instances) = &d.instances {
                         for instance in &instances.matrices {
                             parts.push(Part {
+                                deformed,
                                 geometry: geometry.clone(),
                                 world: math::multiply(&worlds[object], &instance.map(f64::from)),
                                 material: material.clone(),
@@ -299,6 +278,7 @@ impl Resource {
                         }
                     } else {
                         parts.push(Part {
+                            deformed,
                             geometry,
                             world: worlds[object],
                             material,
@@ -353,20 +333,32 @@ pub fn texture_rgba(bytes: &[u8]) -> Result<Arc<Vec<u8>>> {
     type Pixels = HashMap<[u8; 32], std::sync::Weak<Vec<u8>>>;
     static CACHE: std::sync::OnceLock<std::sync::Mutex<Pixels>> = std::sync::OnceLock::new();
     let key: [u8; 32] = Sha256::digest(bytes).into();
-    let mut cache = CACHE
-        .get_or_init(Default::default)
-        .lock()
-        .map_err(|_| Error("Map image cache poisoned".into()))?;
-    if let Some(pixels) = cache.get(&key).and_then(std::sync::Weak::upgrade) {
-        return Ok(pixels);
+    {
+        let cache = CACHE
+            .get_or_init(Default::default)
+            .lock()
+            .map_err(|_| Error("Map image cache poisoned".into()))?;
+        if let Some(pixels) = cache.get(&key).and_then(std::sync::Weak::upgrade) {
+            return Ok(pixels);
+        }
     }
     let image = image::load_from_memory(bytes)
         .map_err(|e| Error(format!("Material image: {e}")))?
         .into_rgba8();
-    let pixels = Arc::new(
+    let raw = if image.width() == 1024 && image.height() == 1024 {
+        image.into_raw()
+    } else {
         image::imageops::resize(&image, 1024, 1024, image::imageops::FilterType::Triangle)
-            .into_raw(),
-    );
+            .into_raw()
+    };
+    let pixels = Arc::new(raw);
+    let mut cache = CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .map_err(|_| Error("Map image cache poisoned".into()))?;
+    if let Some(existing) = cache.get(&key).and_then(std::sync::Weak::upgrade) {
+        return Ok(existing);
+    }
     cache.retain(|_, pixels| pixels.strong_count() > 0);
     cache.insert(key, Arc::downgrade(&pixels));
     Ok(pixels)

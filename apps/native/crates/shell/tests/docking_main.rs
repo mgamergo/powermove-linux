@@ -58,17 +58,14 @@ fn viewer_neither_accepts_nor_joins_tabs() {
     let g = l.geometry(BOUNDS, &t);
     for (source, target) in [("assets", "viewer"), ("viewer", "inspector")] {
         let r = panel(&l, target);
-        // On the header (below the window's top-edge zone), the middle and
-        // near the bottom.
+        // On the header (below the window's top-edge zone) and near the
+        // bottom; the middle is no zone.
         let header = r.y + t.metrics.dock_gap + 4.;
-        for y in [header, r.y + r.h / 2., r.y + r.h * 0.9] {
-            assert!(matches!(
-                l.drop_target_for(&g, BOUNDS, (r.x + r.w / 2., y), &t, source, false)
-                    .unwrap()
-                    .target,
-                DropTarget::Split { .. }
-            ));
+        let at = |y: f32| l.drop_target_for(&g, BOUNDS, (r.x + r.w / 2., y), &t, source, false);
+        for y in [header, r.y + r.h * 0.9] {
+            assert!(matches!(at(y).unwrap().target, DropTarget::Split { .. }));
         }
+        assert_eq!(at(r.y + r.h / 2.), None);
     }
     let before = l.clone();
     assert!(l.place_relative("assets", "viewer", "group").is_err());
@@ -84,7 +81,7 @@ fn header_moves_stack_with_order_active_and_size() {
         .into_iter()
         .map(str::to_owned)
         .collect::<std::collections::BTreeSet<_>>();
-    l.move_stack_to("layer-effects", DropTarget::Split { dock: 3, group: 1 })
+    l.move_to("layer-effects", DropTarget::Split { dock: 3, group: 1 }, true)
         .unwrap();
     assert!(l.docks[0].groups.is_empty());
     assert_eq!(l.docks[3].groups[1].tabs, ["assets", "layer-effects"]);
@@ -102,14 +99,11 @@ fn header_moves_stack_with_order_active_and_size() {
 fn stack_group_inserts_in_order_and_selects_its_active_member() {
     let mut l = Layout::preset("design");
     l.docks[0].groups[0].active = 1;
-    l.move_stack_to(
-        "assets",
-        DropTarget::Tab {
+    l.move_to("assets", DropTarget::Tab {
             dock: 3,
             group: 0,
             index: 0,
-        },
-    )
+        }, true)
     .unwrap();
     assert_eq!(
         l.docks[3].groups[0].tabs,
@@ -152,7 +146,7 @@ fn source_stack_has_no_preview_and_self_move_does_nothing() {
         DropTarget::Split { dock: 0, group: 0 },
         DropTarget::Split { dock: 0, group: 1 },
     ] {
-        l.move_stack_to("assets", target).unwrap();
+        l.move_to("assets", target, true).unwrap();
         assert_eq!(l, before);
     }
 }
@@ -176,7 +170,7 @@ fn invalid_stack_targets_are_atomic() {
             index: 0,
         },
     ] {
-        assert!(l.move_stack_to("assets", target).is_err());
+        assert!(l.move_to("assets", target, true).is_err());
         assert_eq!(l, before);
     }
 }
@@ -184,7 +178,7 @@ fn invalid_stack_targets_are_atomic() {
 fn same_dock_stack_move_keeps_original_destination_indices() {
     let mut l = Layout::preset("design");
     l.place_relative("assets", "inspector", "above").unwrap();
-    l.move_stack_to("assets", DropTarget::Split { dock: 3, group: 3 })
+    l.move_to("assets", DropTarget::Split { dock: 3, group: 3 }, true)
         .unwrap();
     assert_eq!(
         l.docks[3]
@@ -210,26 +204,6 @@ fn maximize_tracks_group_across_tab_selection_without_persisting_geometry() {
     let mut restored: Layout = serde_json::from_str(&serde_json::to_string(&l).unwrap()).unwrap();
     restored.docks[0].groups[0].active = 0;
     assert_eq!(restored, original);
-}
-#[test]
-fn dock_tabs_keep_every_tab_in_a_scrollable_track() {
-    let group = Group {
-        tabs: (0..12).map(|i| format!("tab-{i}")).collect(),
-        active: 10,
-        size: None,
-        collapsed: false,
-    };
-    let widths: Vec<f32> = (0..12).map(|i| 40. + 6. * i as f32).collect();
-    for width in [24., 144., 300., 1200.] {
-        let track = group.tab_track(width, &widths);
-        assert_eq!(track.widths.len(), group.tabs.len());
-        assert!(track.widths.iter().all(|w| *w >= 72.));
-        assert_eq!(
-            track.scroll,
-            (72. * (group.tabs.len() - 1) as f32 + widths[10] - width).max(0.)
-        );
-    }
-    assert_eq!(group.tab_track(1200., &widths).widths[10], widths[10]);
 }
 #[test]
 fn main_menu_has_system_show_all_delete_and_one_new_window() {
@@ -273,14 +247,11 @@ fn historical_viewer_stack_is_preserved_but_cannot_join_another_stack() {
     l.validate().unwrap();
     let before = l.clone();
     assert!(
-        l.move_stack_to(
-            "assets",
-            DropTarget::Tab {
+        l.move_to("assets", DropTarget::Tab {
                 dock: 3,
                 group: 0,
                 index: 0
-            }
-        )
+            }, true)
         .is_err()
     );
     assert_eq!(l, before);

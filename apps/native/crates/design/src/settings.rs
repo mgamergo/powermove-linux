@@ -117,9 +117,6 @@ pub struct Settings {
     pub picker_ring: f32,
     pub picker_radius: f32,
     pub picker_window_radius: f32,
-    /// A picker option's column (its tile and its label under it): every
-    /// picker is one left-aligned grid of these, `space.lg` apart.
-    pub picker_column: f32,
     /// Settings › Account's credits: the meter's thickness, the daily
     /// chart's height, a day's bar width (at most) and its caps' corner,
     /// today's marker, the least room between bars (also a quiet day's tick
@@ -131,13 +128,13 @@ pub struct Settings {
     pub credits_today: f32,
     pub credits_bar_gap: f32,
     pub credits_air: f32,
+    /// The glyph in a project's picture until the picture loads.
+    pub poster_symbol: f32,
     /// Settings › Agents' app marks and the space after them.
     pub app_icon: f32,
     pub app_icon_gap: f32,
-    /// The dark sidebar's veil over the system material (Raycast's depth),
-    /// and a hovered row's wash relative to the selection.
+    /// The dark sidebar's veil over the system material (Raycast's depth).
     pub dark_veil: f32,
-    pub hover_opacity: f32,
     /// Weights (CSS numbers): the page header, a sidebar group's name, the
     /// account's name and initial.
     pub header_weight: f32,
@@ -205,7 +202,6 @@ impl Settings {
             picker_ring: 2.,
             picker_radius: 9.,
             picker_window_radius: 4.,
-            picker_column: 120.,
             credits_meter: 6.,
             credits_chart: 52.,
             credits_bar: 6.,
@@ -213,10 +209,10 @@ impl Settings {
             credits_today: 3.,
             credits_bar_gap: 2.,
             credits_air: 8.,
+            poster_symbol: 18.,
             app_icon: 20.,
             app_icon_gap: 10.,
-            dark_veil: 0.37,
-            hover_opacity: 0.5,
+            dark_veil: 0.95,
             header_weight: 700.,
             heading_weight: 600.,
             group_weight: 600.,
@@ -469,6 +465,22 @@ impl Ink {
 /// `rgb` (0xRRGGBB) with `alpha` (0–1) as 0xRRGGBBAA, for GPUI's `rgba`.
 pub fn with_alpha(rgb: u32, alpha: f32) -> u32 {
     (rgb << 8) | (alpha.clamp(0., 1.) * 255.).round() as u32
+}
+
+/// An extension kind's badge in Settings › Extensions: its ground and its
+/// glyph.
+pub fn extension_badge(category: &str) -> (u32, u32) {
+    match category {
+        "Effects" => (0x1f92d3, 0xbde3f8),
+        "Panels" => (0x5b6268, 0xd4d8dc),
+        "Tools" => (0x9a7b12, 0xeee0a8),
+        "Built-in Forks" => (0x1c8a60, 0xb6e0c8),
+        "Transitions" => (0x5c8a2a, 0xd0e4a8),
+        "Themes" => (0xb0339d, 0xefc3e6),
+        "Commands" => (0x2f4558, 0xc2d0dc),
+        "Layers" => (0xc23a18, 0xf8c8b8),
+        _ => (0x5b6268, 0xd4d8dc),
+    }
 }
 
 /// `rgb` as an SVG colour, `#rrggbb`.

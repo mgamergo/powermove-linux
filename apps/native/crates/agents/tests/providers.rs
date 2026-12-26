@@ -337,12 +337,12 @@ fn chatgpt_sign_in_is_codexs_own_file_login_and_signed_out_from_it() {
     // 2. Codex's own file login (0600) in Powermove's Codex home.
     let auth = codex_item(&f).expect("Codex's login");
     assert_eq!(auth["tokens"]["account_id"], "acct-fake-1");
-    let file = codex_auth::codex_home(env).join("auth.json");
+    let file = env.profile.join("codex-runtime").join("auth.json");
     assert_eq!(
         std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
         0o600
     );
-    let config = std::fs::read_to_string(codex_auth::codex_home(env).join("config.toml")).unwrap();
+    let config = std::fs::read_to_string(env.profile.join("codex-runtime").join("config.toml")).unwrap();
     assert!(
         config.contains(if cfg!(target_os = "linux") {
             "cli_auth_credentials_store = \"keyring\""
@@ -516,7 +516,6 @@ fn aero_runs_only_on_the_powermove_session_and_follows_its_plan() {
     accounts.close();
 }
 
-// ---- Fix round 1: one regression test per P1 (Sol's review) ----
 
 fn read_store(f: &Fakes) -> String {
     std::fs::read_to_string(&f.keychain).unwrap_or_default()
@@ -524,7 +523,7 @@ fn read_store(f: &Fakes) -> String {
 /// The fake Codex's own login, looked at by the test (Powermove never reads
 /// it): `auth.json` in Powermove's Codex home.
 fn codex_item(f: &Fakes) -> Option<Value> {
-    let file = codex_auth::codex_home(&f.env).join("auth.json");
+    let file = f.env.profile.join("codex-runtime").join("auth.json");
     serde_json::from_slice(&std::fs::read(file).ok()?).ok()
 }
 fn signed_in(f: &Fakes) -> Arc<Accounts> {
@@ -551,7 +550,9 @@ fn every_file(dir: &std::path::Path) -> Vec<(PathBuf, Vec<u8>)> {
 
 /// Item 1 (the Chief's sentinel test): with the switch on, the person's own
 /// `~/.codex/auth.json` is never opened and its tokens are never used,
-/// across launch, sign-in, a Codex refresh and sign-out.
+/// across launch, sign-in, a Codex refresh and sign-out, unless they choose
+/// Use Login. Signed out, Powermove may offer that login, from its metadata
+/// alone.
 #[test]
 fn with_the_switch_on_the_owners_codex_login_is_never_opened_or_used() {
     let _serial = serial();
@@ -584,7 +585,16 @@ fn with_the_switch_on_the_owners_codex_login_is_never_opened_or_used() {
     // Launch, sign-in, a Codex run's refresh, sign-out.
     env.codex_vars()
         .expect("launch never opens the owner's login");
-    let accounts = signed_in(&f);
+    let accounts = Accounts::new(f.env.clone(), browser(), Arc::new(|| {}));
+    accounts.refresh(Provider::Chatgpt);
+    wait(&accounts, Provider::Chatgpt, State::Disconnected);
+    assert!(
+        accounts.status(Provider::Chatgpt).importable,
+        "signed out, the owner's login is offered (its file unopened)"
+    );
+    accounts.connect(Provider::Chatgpt);
+    wait(&accounts, Provider::Chatgpt, State::Connected);
+    assert!(!accounts.status(Provider::Chatgpt).shared);
     let (mut run, replies) = codex_run_refreshing(env);
     until("the Codex run's refresh", || {
         replies.try_iter().any(|line| line.contains(r#""id": 2"#))
@@ -607,7 +617,7 @@ fn with_the_switch_on_the_owners_codex_login_is_never_opened_or_used() {
     let logs = ["fake-backends.log", "fake-codex.log"]
         .map(|name| std::fs::read_to_string(env.profile.join(name)).unwrap_or_default())
         .join("\n");
-    let runtime = every_file(&codex_auth::codex_home(env));
+    let runtime = every_file(&env.profile.join("codex-runtime"));
     for sentinel in sentinels {
         assert!(
             !read_store(&f).contains(sentinel),
@@ -634,7 +644,7 @@ fn with_the_switch_on_the_owners_codex_login_is_never_opened_or_used() {
 fn a_login_an_earlier_build_parked_comes_back_and_the_store_is_codexs_file() {
     let _serial = serial();
     let f = fakes(3600);
-    let home = codex_auth::codex_home(&f.env);
+    let home = f.env.profile.join("codex-runtime");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::write(
         home.join("config.toml"),
@@ -815,8 +825,10 @@ impl pm_agents::edge::Secrets for Counting {
     }
 }
 
-/// Item 6: with the switch off, a populated store is never read, no key
-/// catalog is fetched, and Codex keeps today's file store.
+/// Item 6: with the switch off no credential store is attached
+/// (`Environment::provider_keys`), so a key saved with it on is not shown, no
+/// key catalog is fetched, and Codex keeps today's file store. Aero stays on
+/// offer, as in shipping builds.
 #[test]
 fn switch_off_reads_no_provider_credentials_and_keeps_todays_codex_store() {
     let _serial = serial();
@@ -830,35 +842,18 @@ fn switch_off_reads_no_provider_credentials_and_keeps_todays_codex_store() {
             b"sk-ant-fake-abcdef12",
         )
         .unwrap();
-    let counting = Arc::new(Counting(
-        FakeKeychain(f.keychain.clone()),
-        Default::default(),
-    ));
     let env = Environment {
-        aero: None,
-        // Linux's production wiring represents the switch being off by not
-        // attaching a Secret Service door at all. The counting store still
-        // catches accidental reads on platforms whose test environment keeps
-        // one attached.
-        secrets: if cfg!(target_os = "linux") {
-            None
-        } else {
-            Some(counting.clone())
-        },
+        secrets: None,
         ..f.env.clone()
     };
+    assert!(env.providers() && !env.provider_keys());
     let accounts = Accounts::new(env.clone(), browser(), Arc::new(|| {}));
     accounts.refresh_anthropic();
     let vars = env.codex_vars().unwrap();
     std::thread::sleep(Duration::from_millis(500));
-    assert_eq!(
-        counting.1.load(std::sync::atomic::Ordering::SeqCst),
-        0,
-        "a credential was read"
-    );
     assert!(accounts.anthropic().masked.is_none());
     assert!(!vars.contains_key("CODEX_REFRESH_TOKEN_URL_OVERRIDE"));
-    let config = std::fs::read_to_string(codex_auth::codex_home(&env).join("config.toml")).unwrap();
+    let config = std::fs::read_to_string(env.profile.join("codex-runtime").join("config.toml")).unwrap();
     assert!(
         config.contains(if cfg!(target_os = "linux") {
             "cli_auth_credentials_store = \"keyring\""

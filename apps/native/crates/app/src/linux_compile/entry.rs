@@ -328,6 +328,20 @@ pub fn open_in_new_tab(pending: Pending, _leader: u64, cx: &mut App) {
     open_in_new_window(pending, cx);
 }
 
+/// Receives `file://` URLs (for example a `.pmv` link clicked in an Agent reply)
+/// and opens each project through the standard Linux open-path router.
+pub fn receive(urls: Vec<String>, cx: &mut App) {
+    for raw in urls {
+        let path = url::Url::parse(&raw)
+            .ok()
+            .and_then(|url| url.to_file_path().ok())
+            .unwrap_or_else(|| PathBuf::from(&raw));
+        if let Err(error) = route_open_path(path, None, cx) {
+            push_open_error(&error, cx);
+        }
+    }
+}
+
 fn activate_handle(handle: &AnyWindowHandle, token: Option<&str>, cx: &mut App) {
     let _ = handle.update(cx, |_, window, _| {
         if token.is_some_and(|token| window.activate_with_token(token)) {

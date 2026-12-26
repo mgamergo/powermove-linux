@@ -19,7 +19,7 @@ use std::{
 };
 
 /// Objects kept beyond those the open project needs, oldest evicted first.
-const OBJECTS: &str = "objects";
+pub(crate) const OBJECTS: &str = "objects";
 /// Desktop cleanup has a shared budget and observes pins from all editors.
 static IDLE_RETENTION: AtomicBool = AtomicBool::new(false);
 
@@ -960,8 +960,9 @@ pub(crate) fn image_signature_extension(bytes: &[u8]) -> Option<&'static str> {
 }
 
 /// The Agent panel's attachment records for chosen files, as main keeps them:
-/// images as data URLs, text as content, anything else as base64. Files over
-/// 20 MB are refused by name.
+/// images as data URLs, text as content, anything else as base64. A video or
+/// sound over 20 MB stays where it is and is named by its path
+/// (`sourcePath`); any other file that large is refused by name.
 pub fn attachment_records(paths: &[std::path::PathBuf]) -> Result<Vec<serde_json::Value>, String> {
     use base64::Engine;
     const LIMIT: u64 = 20 * 1024 * 1024;
@@ -977,16 +978,23 @@ pub fn attachment_records(paths: &[std::path::PathBuf]) -> Result<Vec<serde_json
         let size = std::fs::metadata(path)
             .map_err(|e| format!("“{name}” can’t be read: {e}"))?
             .len();
-        if size > LIMIT {
-            return Err(format!(
-                "“{name}” is larger than 20 MB, too large to attach."
-            ));
-        }
-        let bytes = std::fs::read(path).map_err(|e| format!("“{name}” can’t be read: {e}"))?;
         let extension = path
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
+        let video = matches!(extension.as_str(), "mov" | "mp4" | "webm" | "m4v" | "mkv" | "avi" | "mxf");
+        let audio = matches!(extension.as_str(), "wav" | "mp3" | "m4a" | "aiff" | "aif" | "flac" | "ogg" | "aac");
+        let linked = (video || audio) && size > LIMIT;
+        if size > LIMIT && !linked {
+            return Err(format!(
+                "“{name}” is larger than 20 MB, too large to attach."
+            ));
+        }
+        let bytes = if linked {
+            vec![]
+        } else {
+            std::fs::read(path).map_err(|e| format!("“{name}” can’t be read: {e}"))?
+        };
         let image = match extension.as_str() {
             "png" => Some("image/png"),
             "jpg" | "jpeg" => Some("image/jpeg"),
@@ -1000,6 +1008,7 @@ pub fn attachment_records(paths: &[std::path::PathBuf]) -> Result<Vec<serde_json
             serde_json::json!({"id":pm_kernel::new_id("attachment"),"name":name,"size":size});
         let encoded = || base64::engine::general_purpose::STANDARD.encode(&bytes);
         match (image, std::str::from_utf8(&bytes)) {
+            _ if linked => record["sourcePath"] = path.to_string_lossy().into(),
             (Some(mime), _) => {
                 record["type"] = mime.into();
                 record["dataUrl"] = format!("data:{mime};base64,{}", encoded()).into();
@@ -1015,9 +1024,9 @@ pub fn attachment_records(paths: &[std::path::PathBuf]) -> Result<Vec<serde_json
         }
         let kind = if image.is_some() {
             "image"
-        } else if matches!(extension.as_str(), "mov" | "mp4" | "webm" | "m4v") {
+        } else if video {
             "video"
-        } else if matches!(extension.as_str(), "wav" | "mp3" | "m4a" | "aiff" | "flac") {
+        } else if audio {
             "audio"
         } else {
             "document"
@@ -1026,10 +1035,15 @@ pub fn attachment_records(paths: &[std::path::PathBuf]) -> Result<Vec<serde_json
             "mov" => Some("video/quicktime"),
             "mp4" | "m4v" => Some("video/mp4"),
             "webm" => Some("video/webm"),
+            "mkv" => Some("video/x-matroska"),
+            "mxf" => Some("application/mxf"),
+            "avi" => Some("video/x-msvideo"),
+            "ogg" => Some("audio/ogg"),
+            "aac" => Some("audio/aac"),
             "mp3" => Some("audio/mpeg"),
             "wav" => Some("audio/wav"),
             "m4a" => Some("audio/mp4"),
-            "aiff" => Some("audio/aiff"),
+            "aiff" | "aif" => Some("audio/aiff"),
             "flac" => Some("audio/flac"),
             "pdf" => Some("application/pdf"),
             _ => None,
@@ -1037,25 +1051,70 @@ pub fn attachment_records(paths: &[std::path::PathBuf]) -> Result<Vec<serde_json
         if let Some(mime) = mime {
             record["type"] = mime.into();
         }
-        if matches!(kind, "audio" | "video")
-            && let Some(us) = pm_media::probe::probe(path)
+        if kind == "audio" || kind == "video" {
+            // Short, silent recordings can also be syntactically valid UTF-8.
+            if record["content"].is_string() {
+                record.as_object_mut().unwrap().remove("content");
+                record["dataBase64"] = encoded().into();
+            }
+            if let Some(us) = pm_media::probe::probe(path)
                 .ok()
                 .and_then(|p| p.probe.duration_us)
-        {
-            let seconds = us.max(0) / 1_000_000;
-            record["duration"] = format!("{}:{:02}", seconds / 60, seconds % 60).into();
-        }
-        if kind == "image" || kind == "video" {
-            let tools = (kind == "video").then(crate::pro_media::ffmpeg).flatten();
-            let ffmpeg = tools.as_ref().map(|(p, _)| p.as_path());
-            if let Some((key, file)) =
-                crate::media_thumbs::make_attachment(path, kind == "video", ffmpeg)
             {
-                crate::media_thumbs::register(&key, file);
-                record["thumbnail"] = key.into();
+                let seconds = us.max(0) / 1_000_000;
+                record["duration"] = format!("{}:{:02}", seconds / 60, seconds % 60).into();
+            }
+        }
+        use crate::media_thumbs::PreviewOf;
+        let of = match kind {
+            "image" => Some(PreviewOf::Picture),
+            "video" => Some(PreviewOf::Video),
+            "audio" => Some(PreviewOf::Audio),
+            // A PDF's first page, and the stills a provider takes only as files.
+            _ => matches!(
+                extension.as_str(),
+                "pdf" | "tif" | "tiff" | "heif" | "avif" | "bmp" | "psd" | "exr"
+            )
+            .then_some(PreviewOf::Picture),
+        };
+        if let Some(of) = of {
+            if let Some(preview) = crate::media_thumbs::make_attachment(
+                path,
+                of,
+                crate::pro_media::ffmpeg()
+                    .as_ref()
+                    .map(|(p, _)| p.as_path()),
+            ) {
+                crate::media_thumbs::register(&preview.key, preview.file);
+                record["thumbnail"] = preview.key.into();
+                record["width"] = preview.width.into();
+                record["height"] = preview.height.into();
             }
         }
         records.push(record);
+    }
+    Ok(records)
+}
+
+/// The records of the Project panel's items `assets`, read from the files they
+/// play from (`originals`). Each says which item it is, so the Agent works on
+/// that one and does not import the file again.
+pub fn project_attachment_records(
+    assets: &[String],
+    originals: &std::collections::BTreeMap<String, std::path::PathBuf>,
+) -> Result<Vec<serde_json::Value>, String> {
+    if assets.is_empty() {
+        return Err("Only media files can be attached.".into());
+    }
+    let mut records = vec![];
+    for asset in assets {
+        let path = originals
+            .get(asset)
+            .ok_or("That media is missing. Relink it, then attach it.")?;
+        for mut record in attachment_records(std::slice::from_ref(path))? {
+            record["promptNote"] = format!("In the project already, as asset {asset}.").into();
+            records.push(record);
+        }
     }
     Ok(records)
 }
@@ -1188,7 +1247,7 @@ mod attachment_tests {
     }
     #[test]
     fn agent_clipboard_image_and_file_drop_keep_bytes_and_make_a_thumbnail() {
-        let png = crate::region_attach::encode_png(2, 2, &[255; 16]).unwrap();
+        let png = crate::comment_attach::encode_png(2, 2, &[255; 16]).unwrap();
         let pasted = super::agent_pasted_records(crate::platform::PastedMedia::Image {
             data: png.clone(),
             png: true,
@@ -1200,8 +1259,9 @@ mod attachment_tests {
             .and_then(crate::media_thumbs::resolve)
             .unwrap();
         let (width, height, _) =
-            crate::region_attach::decode_png(&std::fs::read(thumbnail).unwrap()).unwrap();
-        assert_eq!((width, height), (112, 112));
+            crate::comment_attach::decode_png(&std::fs::read(thumbnail).unwrap()).unwrap();
+        assert_eq!((width, height), (2, 2));
+        assert_eq!((&pasted[0]["width"], &pasted[0]["height"]), (&2.into(), &2.into()));
         assert!(
             pasted[0]["thumbnail"]
                 .as_str()
@@ -1214,6 +1274,94 @@ mod attachment_tests {
         let dropped =
             super::agent_pasted_records(crate::platform::PastedMedia::Files(vec![path])).unwrap();
         assert_eq!(dropped[0]["dataUrl"], pasted[0]["dataUrl"]);
+    }
+
+    fn preview_of(record: &serde_json::Value) -> image::RgbaImage {
+        let file = record["thumbnail"]
+            .as_str()
+            .and_then(crate::media_thumbs::resolve)
+            .unwrap_or_else(|| panic!("no preview: {record}"));
+        let picture = image::open(file).unwrap().to_rgba8();
+        assert_eq!(record["width"], picture.width());
+        assert_eq!(record["height"], picture.height());
+        picture
+    }
+
+    #[test]
+    fn a_sound_previews_as_its_waveform() {
+        // Half a second of silence, then half a second of tone.
+        let (rate, samples) = (8000_u32, 8000_u32);
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + samples * 2).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16_u32.to_le_bytes());
+        wav.extend([1, 0, 1, 0]);
+        wav.extend(rate.to_le_bytes());
+        wav.extend((rate * 2).to_le_bytes());
+        wav.extend([2, 0, 16, 0]);
+        wav.extend(b"data");
+        wav.extend((samples * 2).to_le_bytes());
+        for i in 0..samples {
+            let loud = if i < samples / 2 { 0. } else { 12000. };
+            wav.extend((((i as f32 * 0.35).sin() * loud) as i16).to_le_bytes());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tone.wav");
+        std::fs::write(&path, wav).unwrap();
+        let picture = preview_of(&attachment_records(&[path]).unwrap()[0]);
+        let inked = |from: u32, to: u32| {
+            (from..to)
+                .flat_map(|x| (0..picture.height()).map(move |y| (x, y)))
+                .filter(|(x, y)| picture.get_pixel(*x, *y)[3] > 0)
+                .count()
+        };
+        let half = picture.width() / 2;
+        assert!(inked(half, half * 2) > inked(0, half) * 5);
+    }
+
+    #[test]
+    fn a_pdf_previews_as_its_first_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("brief.pdf");
+        std::fs::write(
+            &path,
+            "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n\
+             2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n\
+             3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 400]>>endobj\n\
+             trailer<</Root 1 0 R>>\n%%EOF",
+        )
+        .unwrap();
+        let picture = preview_of(&attachment_records(&[path]).unwrap()[0]);
+        assert_eq!(picture.height(), picture.width() * 2);
+    }
+
+    #[test]
+    fn a_video_previews_in_its_own_shape_and_footage_over_the_limit_is_linked() {
+        let dir = tempfile::tempdir().unwrap();
+        let large = dir.path().join("take.mov");
+        std::fs::File::create(&large).unwrap().set_len(21 * 1024 * 1024).unwrap();
+        let record = &attachment_records(std::slice::from_ref(&large)).unwrap()[0];
+        assert_eq!(record["sourcePath"], large.to_str().unwrap());
+        assert!(record.get("dataBase64").is_none());
+        assert_eq!(record["type"], "video/quicktime");
+        // Anything else that large is refused by name.
+        let data = dir.path().join("dump.bin");
+        std::fs::File::create(&data).unwrap().set_len(21 * 1024 * 1024).unwrap();
+        assert!(attachment_records(&[data]).unwrap_err().contains("dump.bin"));
+
+        let Some((ffmpeg, _)) = crate::pro_media::ffmpeg() else {
+            return;
+        };
+        let clip = dir.path().join("clip.mp4");
+        let made = std::process::Command::new(ffmpeg)
+            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc=size=640x360:rate=24:duration=1"])
+            .arg(&clip)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let record = &attachment_records(&[clip]).unwrap()[0];
+        assert_eq!(preview_of(record).dimensions(), (480, 270));
+        assert_eq!(record["duration"], "0:01");
     }
 
     #[test]

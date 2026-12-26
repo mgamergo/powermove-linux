@@ -407,7 +407,9 @@ def probe(server, capture):
 
 def powermove_from_claude(args):
     at = args.index("--mcp-config")
-    return json.loads(args[at + 1])["mcpServers"]["powermove"]
+    spec = args[at + 1]
+    raw = open(spec).read() if os.path.isfile(spec) else spec
+    return json.loads(raw)["mcpServers"]["powermove"]
 
 args = sys.argv[1:]
 capture = os.environ["CAPTURE"]

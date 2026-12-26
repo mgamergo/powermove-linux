@@ -1,7 +1,12 @@
 // Read the reviewed source revisions without changing the checkout's Git refs.
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
-import { REFERENCES } from '../../../tools/extcheck/references.mjs';
+
+// Immutable paired behavior-reference commits (inlined after tools/extcheck removal).
+const REFERENCES = Object.freeze({
+  current: 'c7f46a05641b23944d3692c9d80f9677c7e1ef1d',
+  legacy: '07ed5fa17ee640659cb075f9cad1af2095011d60',
+});
 
 export const root = path.resolve(import.meta.dirname, '../../..');
 export const legacy = { name: 'v1.2.0', commit: REFERENCES.legacy };

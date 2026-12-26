@@ -10,7 +10,7 @@ use gpui::{prelude::*, *};
 use pm_kernel::{Call, Caller, GestureCall, Reply, Request, WriteBody};
 use pm_services::surfaces::{
     DocumentStamp,
-    shader::{CompileInput, Compiled, Compiler, Diagnostic, Editor, Layer, selected_shader},
+    shader::{CompileInput, Compiled, Diagnostic, Editor, Layer, selected_shader},
 };
 use pm_shell::MenuEntry;
 #[cfg(target_os = "macos")]
@@ -29,8 +29,8 @@ const TICK: Duration = Duration::from_millis(100);
 /// draws (`PM.SHADER_HEADER` + code), its diagnostics in the author's lines,
 /// and the `@param` uniforms the inspector binds.
 pub struct EngineCompiler;
-impl Compiler for EngineCompiler {
-    fn compile(&mut self, input: &CompileInput) -> pm_services::Result<Compiled> {
+impl EngineCompiler {
+    pub fn compile(&mut self, input: &CompileInput) -> pm_services::Result<Compiled> {
         use pm_render::shader_layers::{
             parse_uniforms, shader_layer_program,
             translate::{Verdict, verdict},

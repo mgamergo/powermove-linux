@@ -25,12 +25,13 @@ use crate::aero::Live;
 use crate::edge::{Idle, Loopback, Net, NetRequest, STREAM_IDLE, fetch};
 use crate::launch::Environment;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Where Aero's calls live on the account's API origin.
 pub const PATH: &str = "/v2/aero";
+static FX_HISTORY_ORIGINS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 /// The account's billing state on its API origin.
 pub const BILLING: &str = "/v2/billing";
 /// The development switch's stand-in for Aero's API (debug builds only).
@@ -66,9 +67,14 @@ impl std::fmt::Debug for Session {
 /// time it is asked for (a sign-out or another account is seen at once).
 pub trait PowermoveAccount: Send + Sync + std::fmt::Debug {
     fn session(&self) -> Option<Session>;
-    /// Forget a refused session (401) only if it is still current. The user
-    /// may have switched accounts while the request was in flight.
-    fn ended(&self, _rejected: Session) {}
+    /// Powermove refused this session (401): the app forgets it, as Sign
+    /// Out does, and shows signed out everywhere.
+    fn ended(&self) {}
+    fn ended_for(&self, rejected: &Session) {
+        if self.session().as_ref() == Some(rejected) {
+            self.ended();
+        }
+    }
 }
 
 /// A calendar day (UTC): year, month, day.
@@ -285,11 +291,9 @@ pub fn standing(env: &Environment) -> Standing {
         Ok(found) => found,
         Err(reason) => return Standing::Unreachable(reason),
     };
-    let authorization = format!("Bearer {bearer}");
-    let client = client(env);
     let headers = [
-        ("authorization", authorization.as_str()),
-        (client.0.as_str(), client.1.as_str()),
+        ("authorization".to_owned(), format!("Bearer {bearer}")),
+        client(env),
     ];
     let get = |path: &str| {
         let url = format!("{origin}{path}");
@@ -309,7 +313,7 @@ pub fn standing(env: &Environment) -> Standing {
     };
     let ended = || {
         if let Some(account) = env.powermove.as_ref() {
-            account.ended(session);
+            account.ended_for(&session);
         }
         Standing::SignedOut
     };
@@ -320,7 +324,7 @@ pub fn standing(env: &Environment) -> Standing {
         }
         Ok(BillingAnswer::Billing(billing)) if !billing.subscribed() => Standing::Free(billing),
         Ok(BillingAnswer::Billing(billing)) => match get(&format!("{PATH}/models")) {
-            Ok((200, body)) => match parse_models(&body) {
+            Ok((200, body)) => match catalogue(&body, &origin) {
                 Ok(models) => Standing::Ready { billing, models },
                 Err(_) => {
                     Standing::Unreachable("Aero couldn’t read its models from Powermove.".into())
@@ -496,7 +500,22 @@ fn calendar_day(iso: &str) -> Option<Day> {
 /// optionally with Powermove's `name`, `efforts`, `defaultEffort` and
 /// `context`. Ids come back in the catalogue's namespace (`pm/<id>`).
 pub fn parse_models(body: &[u8]) -> Result<Vec<Model>, String> {
+    models(&serde_json::from_slice(body).map_err(|_| "models is not JSON")?)
+}
+
+fn catalogue(body: &[u8], origin: &str) -> Result<Vec<Model>, String> {
     let value: Value = serde_json::from_slice(body).map_err(|_| "models is not JSON")?;
+    let entries = models(&value)?;
+    let mut origins = FX_HISTORY_ORIGINS.lock().unwrap();
+    if value["fxHistory"] == true {
+        origins.insert(origin.to_owned());
+    } else {
+        origins.remove(origin);
+    }
+    Ok(entries)
+}
+
+fn models(value: &Value) -> Result<Vec<Model>, String> {
     let level = |v: &Value| {
         v.as_str()
             .filter(|l| !l.is_empty() && l.len() <= 16 && l.bytes().all(|b| b.is_ascii_lowercase()))
@@ -666,17 +685,15 @@ pub fn grouped(n: u64) -> String {
 /// The model edge for catalogue model `model` at `effort`, paid by the
 /// Powermove account signed in now, or why it can't run.
 pub fn live(env: &Environment, model: &str, effort: &str) -> Result<Live, String> {
-    live_in(env, model, effort, None)
+    for_thread(env, model, effort, None).map(|(live, _)| live)
 }
-/// [`live`] for Aero session `thread`: every request names it
-/// (`X-Powermove-Thread`, the backend's stable prompt-cache key) and carries
-/// its own id (`X-Powermove-Request-Id`, so a repeat is never billed twice).
-pub fn live_in(
+
+pub(crate) fn for_thread(
     env: &Environment,
     model: &str,
     effort: &str,
     thread: Option<&str>,
-) -> Result<Live, String> {
+) -> Result<(Live, bool), String> {
     let thread = thread
         .filter(|t| request_header_value(t))
         .map(|t| ("x-powermove-thread".to_owned(), t.to_owned()));
@@ -694,7 +711,8 @@ pub fn live_in(
     let client = client(env);
     let watched = account.clone();
     let fence = started.clone();
-    Ok(Live {
+    let fx_history = FX_HISTORY_ORIGINS.lock().unwrap().contains(&api);
+    let live = Live {
         provider: "aero".into(),
         configured: configured(&base, model, effort),
         model: model.into(),
@@ -717,7 +735,7 @@ pub fn live_in(
             // The backend refused this bearer: there is no other to try,
             // and the app forgets it.
             if rejected.is_some_and(|r| r == bearer) {
-                account.ended(session);
+                account.ended_for(&session);
                 return Err(SIGN_IN_AGAIN.into());
             }
             let mut headers = vec![
@@ -728,7 +746,8 @@ pub fn live_in(
             headers.extend(thread.clone());
             Ok((origin.clone(), headers))
         }),
-    })
+    };
+    Ok((live, fx_history))
 }
 /// Why a thread's model can't run: it names none of the catalogue's.
 pub const CHOOSE: &str = "Choose a model for Aero from Powermove’s catalogue.";
@@ -737,8 +756,14 @@ pub const CHANGED: &str = "The Powermove account changed during this turn. Send 
 /// The core's connection to Aero's Chat Completions: the picked level as
 /// `reasoning_effort` (none sent for no level). Tool choice is left to the
 /// model: the catalogue's Claude models refuse a forced one.
-fn configured(base: &str, model: &str, effort: &str) -> String {
-    let mut entry = json!({"supports_tool_use": true, "supports_vision": true});
+pub(crate) fn configured(base: &str, model: &str, effort: &str) -> String {
+    let context = if model.starts_with("openai/") {
+        1_050_000
+    } else {
+        1_000_000
+    };
+    let mut entry = json!({"supports_tool_use": true, "supports_vision": true,
+        "context_window": context, "max_output_tokens": 128_000});
     if !effort.is_empty() {
         entry["reasoning_efforts"] = json!({effort: {"reasoning_effort": effort}});
     }
@@ -1005,7 +1030,7 @@ mod tests {
             ..Environment::default()
         };
         let thread = "4f2a9c0d1e3b5a7c";
-        let live = live_in(&env, "pm/openai/gpt-6.2-sol", "", Some(thread)).unwrap();
+        let (live, _) = for_thread(&env, "pm/openai/gpt-6.2-sol", "", Some(thread)).unwrap();
         let header = |headers: &[(String, String)], name: &str| {
             headers
                 .iter()
@@ -1025,7 +1050,7 @@ mod tests {
         assert_ne!(a, b);
         assert!(request_header_value(&a), "{a}");
         // No thread, or one the contract would refuse: none is named.
-        let bare = live_in(&env, "pm/openai/gpt-6.2-sol", "", Some("bad id!")).unwrap();
+        let (bare, _) = for_thread(&env, "pm/openai/gpt-6.2-sol", "", Some("bad id!")).unwrap();
         let (_, headers) = (bare.credentials)(None).unwrap();
         assert_eq!(header(&headers, "x-powermove-thread"), None);
     }
@@ -1060,6 +1085,27 @@ mod tests {
         };
         assert!(live(&env, "pm/openai/gpt-6-sol", "").is_err());
         assert!(matches!(standing(&env), Standing::Unreachable(_)));
+    }
+
+    #[test]
+    fn only_the_worker_that_advertises_fx_history_uses_the_full_window() {
+        let origin = "http://127.0.0.1:54873";
+        let legacy = br#"{"data":[{"id":"openai/gpt-6.2-sol"}]}"#;
+        let current = br#"{"fxHistory":true,"data":[{"id":"openai/gpt-6.2-sol"}]}"#;
+        let window = || {
+            let model = crate::aero::Model::fake(|_| crate::aero::Reply::Hold);
+            let enabled = FX_HISTORY_ORIGINS.lock().unwrap().contains(origin);
+            crate::aero::Options::for_server(model, enabled).image_window
+        };
+        assert_eq!(window().images, 6);
+        catalogue(current, "http://127.0.0.1:54874").unwrap();
+        assert_eq!(window().images, 6);
+        catalogue(current, origin).unwrap();
+        assert_eq!(window(), Default::default());
+        catalogue(legacy, origin).unwrap();
+        assert_eq!(window().images, 6);
+        assert_eq!(window().bytes, 8 << 20);
+        catalogue(legacy, "http://127.0.0.1:54874").unwrap();
     }
 
     #[test]
@@ -1333,13 +1379,13 @@ mod tests {
                     request
                         .headers
                         .iter()
-                        .any(|(k, v)| *k == "authorization" && *v == "Bearer session-token")
+                        .any(|(k, v)| k == "authorization" && v == "Bearer session-token")
                 );
                 assert!(
                     request
                         .headers
                         .iter()
-                        .any(|(k, v)| *k == "x-powermove-client" && v.starts_with("desktop/"))
+                        .any(|(k, v)| k == "x-powermove-client" && v.starts_with("desktop/"))
                 );
                 self.0
                     .lock()
@@ -1368,14 +1414,9 @@ mod tests {
             Standing::Unreachable("Powermove's network client is unavailable.".into())
         );
         assert_eq!(
-            live_in(
-                &without_net,
-                "pm/openai/gpt-6.2-sol",
-                "medium",
-                Some("thread-12345678")
-            )
-            .err()
-            .as_deref(),
+            for_thread(&without_net, "pm/openai/gpt-6.2-sol", "medium", Some("thread-12345678"))
+                .err()
+                .as_deref(),
             Some("Powermove's network client is unavailable.")
         );
 
@@ -1400,23 +1441,13 @@ mod tests {
         assert_eq!(
             seen,
             vec![
-                (
-                    "GET".into(),
-                    "https://cloud.trypowermove.com/v2/billing".into()
-                ),
-                (
-                    "GET".into(),
-                    "https://cloud.trypowermove.com/v2/aero/models".into()
-                ),
+                ("GET".into(), "https://cloud.trypowermove.com/v2/billing".into()),
+                ("GET".into(), "https://cloud.trypowermove.com/v2/aero/models".into()),
             ]
         );
-        let live = live_in(
-            &with_net,
-            "pm/openai/gpt-6.2-sol",
-            "medium",
-            Some("thread-12345678"),
-        )
-        .unwrap();
+        let (live, _) =
+            for_thread(&with_net, "pm/openai/gpt-6.2-sol", "medium", Some("thread-12345678"))
+                .unwrap();
         assert_eq!(live.provider, "aero");
         assert_eq!(live.model, "openai/gpt-6.2-sol");
         let (origin, headers) = (live.credentials)(None).unwrap();
@@ -1424,7 +1455,7 @@ mod tests {
         assert!(
             headers
                 .iter()
-                .any(|(k, v)| *k == "authorization" && *v == "Bearer session-token")
+                .any(|(k, v)| k == "authorization" && v == "Bearer session-token")
         );
         assert!(
             headers

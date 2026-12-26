@@ -35,6 +35,31 @@ fn trim_start(s: &[u16]) -> &[u16] {
     &s[start..]
 }
 
+/// `paragraph.split(/(\s+)/u).filter(Boolean)`: alternating runs of
+/// non-space and space. Every JS `\s` character is in the BMP, so code-unit
+/// classification equals code-point classification.
+fn tokens(s: &[u16]) -> Vec<&[u16]> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < s.len() {
+        let space = is_js_space(s[start]);
+        let mut end = start + 1;
+        while end < s.len() && is_js_space(s[end]) == space {
+            end += 1;
+        }
+        out.push(&s[start..end]);
+        start = end;
+    }
+    out
+}
+
+fn concat(a: &[u16], b: &[u16]) -> Vec<u16> {
+    let mut v = Vec::with_capacity(a.len() + b.len());
+    v.extend_from_slice(a);
+    v.extend_from_slice(b);
+    v
+}
+
 /// `textSourceLines(d, context, lineHeight)`.
 pub fn text_source_lines(
     d: &TextContent,
@@ -42,7 +67,7 @@ pub fn text_source_lines(
     line_height: f64,
 ) -> Vec<SourceLine> {
     let text = d.utf16();
-    let paragraphs = text.split(|&u| u == 0x0A);
+    let paragraphs: Vec<&[u16]> = text.split(|&u| u == 0x0A).collect();
     let box_width = d.box_width.unwrap_or(f64::NAN);
     let mut lines = Vec::new();
     let mut offset = 0usize;
@@ -59,35 +84,48 @@ pub fn text_source_lines(
     for p in paragraphs {
         let paragraph_start = offset;
         offset += p.len() + 1;
-        // Tokens and wrapped lines are contiguous UTF-16 slices, including
-        // the code-unit splits of a word that is wider than the box.
-        let mut start = 0;
-        let mut end = 0;
-        for token in p.chunk_by(|a, b| is_js_space(*a) == is_js_space(*b)) {
-            let next = end + token.len();
-            if start < end && m.width(&p[start..next]) > box_width {
+        if p.is_empty() {
+            lines.push(SourceLine {
+                text: Vec::new(),
+                start: paragraph_start,
+            });
+            continue;
+        }
+        let mut line: Vec<u16> = Vec::new();
+        let mut line_start = paragraph_start;
+        let mut token_start = paragraph_start;
+        for token in tokens(p) {
+            let candidate = concat(&line, token);
+            if !line.is_empty() && m.width(&candidate) > box_width {
                 lines.push(SourceLine {
-                    text: trim_end(&p[start..end]).to_vec(),
-                    start: paragraph_start + start,
+                    text: trim_end(&line).to_vec(),
+                    start: line_start,
                 });
-                start = next - trim_start(token).len();
+                line = trim_start(token).to_vec();
+                line_start = token_start + (token.len() - line.len());
+            } else {
+                if line.is_empty() {
+                    line_start = token_start;
+                }
+                line = candidate;
             }
-            end = next;
-            while start < end && m.width(&p[start..end]) > box_width {
-                let mut cut = start + 1;
-                while cut < end && m.width(&p[start..=cut]) <= box_width {
+            token_start += token.len();
+            while !line.is_empty() && m.width(&line) > box_width {
+                let mut cut = 1;
+                while cut < line.len() && m.width(&line[..cut + 1]) <= box_width {
                     cut += 1;
                 }
                 lines.push(SourceLine {
-                    text: p[start..cut].to_vec(),
-                    start: paragraph_start + start,
+                    text: line[..cut].to_vec(),
+                    start: line_start,
                 });
-                start = cut;
+                line = line[cut..].to_vec();
+                line_start += cut;
             }
         }
         lines.push(SourceLine {
-            text: trim_end(&p[start..end]).to_vec(),
-            start: paragraph_start + start,
+            text: trim_end(&line).to_vec(),
+            start: line_start,
         });
     }
     let box_height = d.box_height.unwrap_or(f64::NAN);
@@ -193,12 +231,12 @@ pub fn glyph_layout(d: &TextContent, m: &mut dyn Measure) -> GlyphLayout {
             });
             line_index += 1;
         }
+        let mut prefix: Vec<u16> = Vec::new();
         let mut local_word: i64 = -1;
         let mut was_space = true;
         for r in graphemes(line) {
-            let segment = &line[r.clone()];
-            let end_x = start_x + m.width(&line[..r.end]);
-            let width = m.width(segment);
+            let segment = &line[r];
+            let x = start_x + m.width(&concat(&prefix, segment)) - m.width(segment);
             let space = is_all_space(segment);
             if !space && was_space {
                 local_word += 1;
@@ -206,11 +244,11 @@ pub fn glyph_layout(d: &TextContent, m: &mut dyn Measure) -> GlyphLayout {
             if !space {
                 out.characters.push(Unit {
                     text: js_string(segment),
-                    x: end_x - width,
+                    x,
                     y,
-                    w: width,
+                    w: m.width(segment),
                     line: row,
-                    source_start: line_source + r.start,
+                    source_start: line_source + prefix.len(),
                     index: character_index,
                     line_unit: Some(line_unit),
                     word: Some((word_index as i64 + local_word) as usize),
@@ -218,6 +256,7 @@ pub fn glyph_layout(d: &TextContent, m: &mut dyn Measure) -> GlyphLayout {
                 character_index += 1;
             }
             was_space = space;
+            prefix.extend_from_slice(segment);
         }
         source_offset = line_source + line.len();
         // /\S+/gu over code points; every \s is BMP so unit scanning matches.
@@ -232,13 +271,12 @@ pub fn glyph_layout(d: &TextContent, m: &mut dyn Measure) -> GlyphLayout {
                 i += 1;
             }
             let word = &line[start..i];
-            let end_x = start_x + m.width(&line[..i]);
-            let width = m.width(word);
+            let pre = &line[..start];
             out.words.push(Unit {
                 text: js_string(word),
-                x: end_x - width,
+                x: start_x + m.width(&concat(pre, word)) - m.width(word),
                 y,
-                w: width,
+                w: m.width(word),
                 line: row,
                 source_start: line_source + start,
                 index: word_index,
@@ -249,22 +287,6 @@ pub fn glyph_layout(d: &TextContent, m: &mut dyn Measure) -> GlyphLayout {
         }
     }
     out
-}
-
-/// Caret boundaries of `textCaretLayout`: per line, `[sourceIndex, x]` with x
-/// relative to the line's alignment start (`width(prefix)`).
-pub fn caret_boundaries(d: &TextContent, m: &mut dyn Measure) -> Vec<Vec<(usize, f64)>> {
-    let lh = d.line_height();
-    text_source_lines(d, m, lh)
-        .into_iter()
-        .map(|line| {
-            let mut out = vec![(line.start, 0.0)];
-            for r in graphemes(&line.text) {
-                out.push((line.start + r.end, m.width(&line.text[..r.end])));
-            }
-            out
-        })
-        .collect()
 }
 
 #[cfg(test)]

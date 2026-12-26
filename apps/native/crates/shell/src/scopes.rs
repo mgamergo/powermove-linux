@@ -407,10 +407,6 @@ impl ScopesView {
         cx.notify();
     }
 
-    pub fn has_picture(&self) -> bool {
-        self.image.is_some()
-    }
-
     /// The panel header's controls: Scope pop-up and More.
     pub fn header(&self, cx: &mut Context<Self>) -> Div {
         let t = &self.tokens;
@@ -785,7 +781,7 @@ mod tests {
             .unwrap();
         window
             .update(&mut cx, |v, _, cx| {
-                assert!(!v.has_picture());
+                assert!(v.image.is_none());
                 v.show(
                     Raster {
                         width: 2,
@@ -800,9 +796,9 @@ mod tests {
                     },
                     cx,
                 );
-                assert!(v.has_picture());
+                assert!(v.image.is_some());
                 v.fail(INVALID_FRAME, cx);
-                assert!(!v.has_picture());
+                assert!(v.image.is_none());
             })
             .unwrap();
         cx.run_until_parked();

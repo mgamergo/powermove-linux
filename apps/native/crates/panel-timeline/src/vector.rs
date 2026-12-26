@@ -121,7 +121,7 @@ fn path_id<'a>(layer: &'a crate::Layer, channel: &'a str) -> Option<&'a str> {
     // segment names the mask, so the caller must read the nested path ID.
     let address = channel.strip_suffix(".path")?;
     if let Some(mask) = address.strip_prefix("mp.") {
-        layer.mask_path_ids.get(mask).map(String::as_str)
+        layer.mask_path_ids().get(mask).map(String::as_str)
     } else {
         address.strip_prefix("g.").filter(|id| !id.is_empty())
     }
@@ -162,7 +162,6 @@ mod tests {
                 Some(Node::from_value(root, 1)),
                 1,
             )),
-            extension_bundle: Default::default(),
         };
         let mut model = TimelineModel::default();
         model.index = Arc::new(TimelineIndex::from_snapshot(&snapshot));

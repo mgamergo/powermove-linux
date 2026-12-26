@@ -11,7 +11,6 @@ use crate::cloud_human::{self, HumanGate};
 use gpui::{App, AsyncApp, Global};
 use objc2::rc::Retained;
 use objc2_app_kit::NSWindow;
-use pm_agents::edge::SecretStore;
 use pm_agents::inference::{Billing, BillingAnswer};
 use pm_compat_runner::store_install;
 use pm_services::{
@@ -28,10 +27,19 @@ use pm_services::{
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
-include!("cloud_http.rs");
-
-// ---- The session in the Keychain ----
-
+/// Where the session token lives. Implementations never log what they hold.
+pub trait Vault: Send {
+    fn read(&self) -> Result<Option<Vec<u8>>, String>;
+    fn write(&mut self, bytes: &[u8]) -> Result<(), String>;
+    fn delete(&mut self) -> Result<(), String>;
+}
+/// Generic-password items by service and account (the macOS Keychain; a
+/// memory map in tests).
+pub trait Items: Send {
+    fn read(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, String>;
+    fn write(&mut self, service: &str, account: &str, bytes: &[u8]) -> Result<(), String>;
+    fn delete(&mut self, service: &str, account: &str) -> Result<(), String>;
+}
 /// A generic password named after this app's bundle id, so a beta, a
 /// release and each development bundle keep their own session. A release
 /// build's session also reads the items the first launch migrated from the
@@ -43,7 +51,7 @@ pub struct Keychain {
     account: String,
     /// The profile whose registered migrated sessions are read and deleted.
     migrated: Option<PathBuf>,
-    items: Box<dyn SecretStore>,
+    items: Box<dyn Items>,
 }
 impl Keychain {
     #[cfg(target_os = "macos")]
@@ -86,7 +94,7 @@ impl Keychain {
         service: String,
         account: String,
         migrated: Option<PathBuf>,
-        items: Box<dyn SecretStore>,
+        items: Box<dyn Items>,
     ) -> Self {
         Self {
             service,
@@ -147,7 +155,6 @@ impl Vault for Keychain {
 /// owner-only (0600) file per service and account in an owner-only folder,
 /// written whole and renamed into place. For builds whose signature changes
 /// on every build (`profile-session`), where the Keychain would prompt.
-#[derive(Debug)]
 pub struct ProfileItems {
     dir: PathBuf,
 }
@@ -162,7 +169,7 @@ impl ProfileItems {
         self.dir.join(key.to_hex().as_str())
     }
 }
-impl SecretStore for ProfileItems {
+impl Items for ProfileItems {
     fn read(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
         match std::fs::read(self.file(service, account)) {
             Ok(bytes) => Ok(Some(bytes)),
@@ -170,7 +177,7 @@ impl SecretStore for ProfileItems {
             Err(e) => Err(format!("Couldn’t read the saved session ({})", e.kind())),
         }
     }
-    fn write(&self, service: &str, account: &str, bytes: &[u8]) -> Result<(), String> {
+    fn write(&mut self, service: &str, account: &str, bytes: &[u8]) -> Result<(), String> {
         use std::io::Write as _;
         use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
         let failed = |e: std::io::Error| format!("Couldn’t save the session ({})", e.kind());
@@ -200,7 +207,7 @@ impl SecretStore for ProfileItems {
         }
         Ok(())
     }
-    fn delete(&self, service: &str, account: &str) -> Result<(), String> {
+    fn delete(&mut self, service: &str, account: &str) -> Result<(), String> {
         match std::fs::remove_file(self.file(service, account)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 Err(format!("Couldn’t remove the saved session ({})", e.kind()))
@@ -331,21 +338,561 @@ pub(crate) mod keychain {
         }
         Ok(())
     }
-    #[derive(Debug)]
     pub struct Mac;
-    impl pm_agents::edge::SecretStore for Mac {
+    impl super::Items for Mac {
         fn read(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
             read(service, account)
         }
-        fn write(&self, service: &str, account: &str, bytes: &[u8]) -> Result<(), String> {
+        fn write(&mut self, service: &str, account: &str, bytes: &[u8]) -> Result<(), String> {
             write(service, account, bytes)
         }
-        fn delete(&self, service: &str, account: &str) -> Result<(), String> {
+        fn delete(&mut self, service: &str, account: &str) -> Result<(), String> {
             delete(service, account)
         }
     }
 }
-// ---- App state ----
+/// `{origin, token, expiresAt}`, as the shipped app sealed it.
+fn stored_token(vault: &dyn Vault, origin: &str) -> Option<Secret> {
+    let bytes = vault.read().ok()??;
+    session_token(&bytes, origin)
+}
+fn session_token(bytes: &[u8], origin: &str) -> Option<Secret> {
+    let value: Value = serde_json::from_slice(bytes).ok()?;
+    let same = value["origin"].as_str().map(|o| o.trim_end_matches('/'))
+        == Some(origin.trim_end_matches('/'));
+    let live = value["expiresAt"]
+        .as_str()
+        .and_then(unix_seconds)
+        .is_some_and(|expires| expires > now_ms() / 1000);
+    (same && live)
+        .then(|| value["token"].as_str().map(|t| Secret::new(t.to_owned())))
+        .flatten()
+}
+/// Seconds since 1970 of `YYYY-MM-DDTHH:MM:SS…` (UTC).
+fn unix_seconds(iso: &str) -> Option<u64> {
+    let (date, time) = iso.split_once('T')?;
+    let mut d = date.split('-').map(|p| p.parse::<u32>().ok());
+    let day = pm_services::surfaces::store::civil_days((d.next()?? as i32, d.next()??, d.next()??));
+    let mut t = time.get(..8)?.split(':').map(|p| p.parse::<u64>().ok());
+    let seconds = t.next()?? * 3600 + t.next()?? * 60 + t.next()??;
+    u64::try_from(day).ok().map(|d| d * 86_400 + seconds)
+}
+use pm_kernel::locks::now_ms;
+
+/// How long a registry request may take.
+const REQUEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+/// Telling the registry about a sign-out the Mac has already done.
+const REVOKE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The registry for the account: the Store's origin.
+pub struct Http {
+    origin: &'static str,
+    vault: Box<dyn Vault>,
+    aero: SessionSnapshot,
+    profile: PathBuf,
+    /// The browser check a protected route may ask for (`cloud_human`).
+    human: std::sync::Arc<HumanGate>,
+    /// Opens the check's page (the system browser; a lane build logs it).
+    opener: std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>,
+    /// How often the check's result is asked for, and for how long.
+    poll: std::time::Duration,
+    patience: std::time::Duration,
+    /// Told when Powermove refuses the stored session (`session_ended`).
+    ended: Option<async_channel::Sender<()>>,
+}
+impl Http {
+    pub fn new(origin: &'static str, vault: Box<dyn Vault>, profile: PathBuf) -> Self {
+        Self {
+            origin,
+            vault,
+            aero: Default::default(),
+            profile,
+            human: Default::default(),
+            opener: std::sync::Arc::new(crate::platform::open_url),
+            poll: std::time::Duration::from_millis(1500),
+            patience: std::time::Duration::from_secs(180),
+            ended: None,
+        }
+    }
+    fn publish_session(mut self, snapshot: SessionSnapshot) -> Self {
+        self.aero = snapshot;
+        self.signed_in();
+        self
+    }
+    /// Where the app hears that the session ended.
+    pub(crate) fn with_ended(mut self, ended: async_channel::Sender<()>) -> Self {
+        self.ended = Some(ended);
+        self
+    }
+    /// Powermove refused the stored session (401): forgotten, as Sign Out
+    /// does, and the app is told, so every surface shows signed out. Never a
+    /// dead account left on screen.
+    pub(crate) fn session_ended(&mut self) {
+        if !self.signed_in() {
+            return;
+        }
+        let _ = self.forget();
+        if let Some(ended) = &self.ended {
+            let _ = ended.try_send(());
+        }
+    }
+    /// The gate the sign-in sheet watches and cancels.
+    pub(crate) fn with_gate(mut self, gate: std::sync::Arc<HumanGate>) -> Self {
+        self.human = gate;
+        self
+    }
+    /// Tests: the browser stand-in and a quick poll.
+    #[cfg(test)]
+    pub(crate) fn with_browser(
+        mut self,
+        opener: impl Fn(&str) -> bool + Send + Sync + 'static,
+        poll: std::time::Duration,
+        patience: std::time::Duration,
+    ) -> Self {
+        self.opener = std::sync::Arc::new(opener);
+        self.poll = poll;
+        self.patience = patience;
+        self
+    }
+    /// One request; a failure names only the registry's error code
+    /// (`api:handle_taken`) or the transport, never a body or a token.
+    pub(crate) fn call(
+        &mut self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        auth: bool,
+    ) -> pm_services::Result<Value> {
+        let kind = body.as_ref().map(|_| "application/json".to_owned());
+        let bytes = body.map(|b| b.to_string().into_bytes()).unwrap_or_default();
+        self.send(method, path, bytes, kind, auth)
+    }
+    fn send(
+        &mut self,
+        method: &str,
+        path: &str,
+        body: Vec<u8>,
+        kind: Option<String>,
+        auth: bool,
+    ) -> pm_services::Result<Value> {
+        let bearer = if auth {
+            let sealed = self
+                .vault
+                .read()
+                .map_err(|_| ServiceError::message(ServiceErrorCode::Unavailable, "keychain"))?;
+            self.aero.replace(sealed);
+            Some(self.aero.token(self.origin).ok_or_else(|| {
+                ServiceError::message(ServiceErrorCode::PermissionDenied, "api:unauthorized")
+            })?)
+        } else {
+            None
+        };
+        let sent = self.send_as(method, path, body, kind, bearer, REQUEST_DEADLINE);
+        // The stored session refused (Sign Out's own revoke never comes
+        // through here: it sends the token it already forgot).
+        if auth
+            && let Err(error) = &sent
+            && error.code == ServiceErrorCode::PermissionDenied
+            && error.to_string() == "api:unauthorized"
+        {
+            self.session_ended();
+        }
+        sent
+    }
+    /// One request with `bearer` (or none), given up after `deadline`.
+    fn send_as(
+        &mut self,
+        method: &str,
+        path: &str,
+        body: Vec<u8>,
+        kind: Option<String>,
+        bearer: Option<Secret>,
+        deadline: std::time::Duration,
+    ) -> pm_services::Result<Value> {
+        #[cfg(debug_assertions)]
+        if review_cloud() {
+            return review::answer(method, path, &body);
+        }
+        let response = self.fetch(method, path, &body, &kind, bearer.as_ref(), None, deadline)?;
+        // A protected route asks for a human: the browser check once, then
+        // the request once more with its clearance (never a loop).
+        let response = match cloud_human::challenge(response.status, &response.body) {
+            Some(challenge) => {
+                let store = cloud_human::Clearances::new(&self.profile);
+                let clearance = match store.get(self.origin, &challenge.scope, now_ms()) {
+                    Some(clearance) => clearance,
+                    None => {
+                        let clearance = self.verify_human(&challenge.ticket)?;
+                        store.put(self.origin, &challenge.scope, &clearance, now_ms());
+                        clearance
+                    }
+                };
+                let retried = self.fetch(
+                    method,
+                    path,
+                    &body,
+                    &kind,
+                    bearer.as_ref(),
+                    Some(&clearance),
+                    deadline,
+                )?;
+                if retried.status == 403 {
+                    store.forget(self.origin, &challenge.scope);
+                }
+                retried
+            }
+            None => response,
+        };
+        let value: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+        if (200..300).contains(&response.status) {
+            return Ok(value);
+        }
+        let code = value["error"]
+            .as_str()
+            .or_else(|| value["error"]["code"].as_str())
+            .filter(|c| c.len() <= 40 && c.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+            .unwrap_or("unknown");
+        let kind = match response.status {
+            401 | 403 => ServiceErrorCode::PermissionDenied,
+            404 | 410 => ServiceErrorCode::NotFound,
+            408 | 502..=504 => ServiceErrorCode::Offline,
+            400 | 409 | 422 => ServiceErrorCode::InvalidInput,
+            _ => ServiceErrorCode::Unavailable,
+        };
+        Err(ServiceError::message(kind, format!("api:{code}")))
+    }
+    /// One request to the registry's own origin (the only place a bearer or
+    /// a human clearance is ever sent).
+    #[allow(clippy::too_many_arguments)]
+    fn fetch(
+        &self,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        kind: &Option<String>,
+        bearer: Option<&Secret>,
+        human: Option<&str>,
+        deadline: std::time::Duration,
+    ) -> pm_services::Result<pm_runtime_v8::FetchResponse> {
+        let mut headers = vec![(
+            "X-Powermove-Client".to_owned(),
+            format!("desktop/{}", env!("CARGO_PKG_VERSION")),
+        )];
+        if let Some(kind) = kind {
+            headers.push(("Content-Type".into(), kind.clone()));
+        }
+        if let Some(token) = bearer {
+            headers.push(("Authorization".into(), format!("Bearer {}", token.expose())));
+        }
+        if let Some(clearance) = human {
+            headers.push(("X-Powermove-Human".into(), clearance.to_owned()));
+        }
+        pm_compat_runner::net::send(
+            pm_runtime_v8::FetchRequest {
+                url: format!("{}{}", self.origin.trim_end_matches('/'), path),
+                method: method.into(),
+                headers,
+                body: body.to_vec(),
+                max_response_bytes: 1024 * 1024,
+                deadline: std::time::Instant::now() + deadline,
+            },
+            pm_compat_runner::net::Reach::Origin(self.origin),
+        )
+        .map_err(|_| ServiceError::message(ServiceErrorCode::Offline, "network"))
+    }
+    /// The browser check: its page opens with the ticket only, and its result
+    /// is asked for until it passes, fails, the sheet cancels it or three
+    /// minutes go by.
+    fn verify_human(&mut self, ticket: &str) -> pm_services::Result<String> {
+        let unverified =
+            || ServiceError::message(ServiceErrorCode::PermissionDenied, "api:human_unverified");
+        let page = url::Url::parse_with_params(
+            &format!("{}/v1/human", self.origin.trim_end_matches('/')),
+            [("ticket", ticket)],
+        )
+        .map_err(|_| unverified())?;
+        let gate = self.human.clone();
+        gate.start();
+        struct End<'a>(&'a HumanGate);
+        impl Drop for End<'_> {
+            fn drop(&mut self) {
+                self.0.end();
+            }
+        }
+        let _end = End(&gate);
+        if !(self.opener)(page.as_str()) {
+            return Err(unverified());
+        }
+        let ask = json!({ "ticket": ticket }).to_string().into_bytes();
+        let kind = Some("application/json".to_owned());
+        let until = std::time::Instant::now() + self.patience;
+        while std::time::Instant::now() < until {
+            // Wait, a slice at a time, so Cancel stops it at once.
+            let next = std::time::Instant::now() + self.poll;
+            while std::time::Instant::now() < next {
+                if gate.cancelled() {
+                    return Err(ServiceError::message(
+                        ServiceErrorCode::PermissionDenied,
+                        "api:human_cancelled",
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50).min(self.poll));
+            }
+            let Ok(result) = self.fetch(
+                "POST",
+                "/v1/human/result",
+                &ask,
+                &kind,
+                None,
+                None,
+                std::time::Duration::from_secs(10),
+            ) else {
+                continue;
+            };
+            match result.status {
+                204 => continue,
+                200..=299 => {
+                    let value: Value = serde_json::from_slice(&result.body).unwrap_or_default();
+                    return value["clearance"]
+                        .as_str()
+                        .filter(|c| !c.is_empty() && c.len() <= 2048)
+                        .map(str::to_owned)
+                        .ok_or_else(unverified);
+                }
+                _ => break,
+            }
+        }
+        Err(unverified())
+    }
+    /// `POST` of git loose objects as `multipart/form-data`, one part per
+    /// object named by its id (the registry's upload route).
+    pub(crate) fn multipart(
+        &mut self,
+        path: &str,
+        parts: &[(String, Vec<u8>)],
+    ) -> pm_services::Result<Value> {
+        let boundary = format!("powermove-{:016x}", now_ms());
+        let mut body = Vec::new();
+        for (sha, bytes) in parts {
+            body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{sha}\"; filename=\"{sha}\"\r\nContent-Type: application/x-git-loose-object\r\n\r\n").as_bytes());
+            body.extend_from_slice(bytes);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        self.send(
+            "POST",
+            path,
+            body,
+            Some(format!("multipart/form-data; boundary={boundary}")),
+            true,
+        )
+    }
+    fn cache_path(&self) -> PathBuf {
+        self.profile.join("cloud/account.json")
+    }
+    /// Forgets the session on this Mac; a Keychain item that stays is an
+    /// error (`keychain`), never a quiet sign-in on the next launch.
+    fn forget(&mut self) -> pm_services::Result<()> {
+        self.aero.replace(None);
+        let _ = std::fs::remove_file(self.cache_path());
+        self.vault
+            .delete()
+            .map_err(|_| ServiceError::message(ServiceErrorCode::Unavailable, "keychain"))
+    }
+    pub fn signed_in(&self) -> bool {
+        if let Ok(sealed) = self.vault.read() {
+            self.aero.replace(sealed);
+        }
+        self.aero.token(self.origin).is_some()
+    }
+    /// `DELETE /v1/me`, then the session is forgotten.
+    pub fn delete_account(&mut self) -> pm_services::Result<()> {
+        self.call("DELETE", "/v1/me", None, true)?;
+        self.forget()
+    }
+    /// `GET /v2/billing`: the plan, this period's credits and what can be
+    /// bought. A backend without the route says Missing.
+    fn billing(&mut self) -> pm_services::Result<BillingAnswer> {
+        match self.call("GET", pm_agents::inference::BILLING, None, true) {
+            Ok(value) => pm_agents::inference::parse_billing(200, value.to_string().as_bytes())
+                .map_err(|e| ServiceError::message(ServiceErrorCode::InvalidData, e)),
+            Err(error) if error.code == ServiceErrorCode::NotFound => Ok(BillingAnswer::Missing),
+            Err(error) if error.code == ServiceErrorCode::PermissionDenied => {
+                Ok(BillingAnswer::SignedOut)
+            }
+            Err(error) => Err(error),
+        }
+    }
+    /// `POST /v2/billing/checkout` or `/portal`: the Stripe page to open,
+    /// when it is one of Stripe's (or, in a development build, the local
+    /// stack's own page).
+    fn billing_page(&mut self, page: &str, plan: Option<&str>) -> pm_services::Result<String> {
+        let body = plan.map(|plan| json!({ "plan": plan }));
+        let path = format!("{}/{page}", pm_agents::inference::BILLING);
+        let value = self.call("POST", &path, body.or(Some(json!({}))), true)?;
+        value["url"]
+            .as_str()
+            .and_then(billing_url)
+            .ok_or_else(|| ServiceError::message(ServiceErrorCode::InvalidData, "billing_url"))
+    }
+    /// `POST /v1/support/ticket`: a one-time ticket (two minutes, single use) that signs this account in to the
+    /// support page.
+    fn support_ticket(&mut self) -> pm_services::Result<String> {
+        let value = self.call("POST", "/v1/support/ticket", Some(json!({})), true)?;
+        value["ticket"]
+            .as_str()
+            .filter(|t| {
+                t.len() == 43
+                    && t.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            })
+            .map(str::to_owned)
+            .ok_or_else(|| ServiceError::message(ServiceErrorCode::InvalidData, "support_ticket"))
+    }
+    /// Remember Installs: what the Store installed or removed on this Mac.
+    /// Reports an install (`release`) or uninstall of listing `repo`, held to
+    /// this app's API as the Store holds it; the listing's install count as
+    /// the Store answers with it.
+    pub fn record_install(
+        &mut self,
+        repo: &str,
+        release: Option<&str>,
+    ) -> pm_services::Result<Option<u64>> {
+        let api = pm_services::store::EXTENSION_API;
+        let reply = match release {
+            Some(release) => self.call(
+                "POST",
+                &format!("/v1/installs?api={api}"),
+                Some(json!({"repoId":repo,"releaseId":release})),
+                true,
+            ),
+            None => self.call("DELETE", &format!("/v1/installs/{repo}?api={api}"), None, true),
+        }?;
+        Ok(reply["installCount"].as_u64())
+    }
+}
+impl CloudHost for Http {
+    fn origin(&self) -> &str {
+        self.origin
+    }
+    fn exchange(&mut self, exchange: Exchange) -> pm_services::Result<SessionPayload> {
+        let body = json!({"state":exchange.state.expose(),"token":exchange.token.expose(),
+            "verifier":exchange.verifier.expose()});
+        self.call("POST", "/v1/auth/desktop/exchange", Some(body), false)
+            .map(SessionPayload::new)
+    }
+    fn verify_email(&mut self, email: &str, code: &Secret) -> pm_services::Result<SessionPayload> {
+        let body = json!({"email":email,"otp":code.expose()});
+        self.call("POST", "/v1/auth/email/verify", Some(body), false)
+            .map(SessionPayload::new)
+    }
+    fn send_email(&mut self, email: &str) -> pm_services::Result<()> {
+        self.call(
+            "POST",
+            "/v1/auth/email/send",
+            Some(json!({ "email": email })),
+            false,
+        )
+        .map(drop)
+    }
+    fn save_session(&mut self, session: SessionPayload, _: &str) -> pm_services::Result<()> {
+        let session = session.expose();
+        let (Some(token), Some(expires)) =
+            (session["token"].as_str(), session["expiresAt"].as_str())
+        else {
+            return Err(ServiceError::message(
+                ServiceErrorCode::InvalidData,
+                "session",
+            ));
+        };
+        let sealed =
+            json!({"origin":self.origin.trim_end_matches('/'),"token":token,"expiresAt":expires});
+        let bytes = sealed.to_string().into_bytes();
+        self.vault
+            .write(&bytes)
+            .map_err(|e| ServiceError::message(ServiceErrorCode::Unavailable, e))?;
+        self.aero.replace(Some(bytes));
+        Ok(())
+    }
+    fn refresh_account(&mut self) -> pm_services::Result<Option<Account>> {
+        if !self.signed_in() {
+            return Ok(None);
+        }
+        let me = match self.call("GET", "/v1/me", None, true) {
+            Ok(me) => me,
+            // The registry ended the session.
+            Err(error) if error.to_string() == "api:unauthorized" => {
+                self.forget()?;
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        // Telemetry joins this install to the account's others by its
+        // opaque id (never the e-mail).
+        if let Some(id) = me["user"]["id"].as_str() {
+            pm_telemetry::identify(id);
+        }
+        let account = Account {
+            email: me["user"]["email"].as_str().unwrap_or_default().to_owned(),
+            handle: me["publisher"]["handle"].as_str().map(str::to_owned),
+            image: me["user"]["image"].as_str().map(str::to_owned),
+            remember_installs: me["settings"]["rememberInstalls"].as_bool().unwrap_or(true),
+        };
+        let cache = self.cache_path();
+        if let Some(parent) = cache.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(
+            cache,
+            json!({"origin":self.origin,"account":account}).to_string(),
+        );
+        Ok(Some(account))
+    }
+    fn claim_handle(&mut self, handle: &str) -> pm_services::Result<()> {
+        self.call(
+            "POST",
+            "/v1/me/handle",
+            Some(json!({ "handle": handle })),
+            true,
+        )
+        .map(drop)
+    }
+    fn remember_installs(&mut self, remember: bool) -> pm_services::Result<()> {
+        self.call(
+            "PATCH",
+            "/v1/me/settings",
+            Some(json!({ "rememberInstalls": remember })),
+            true,
+        )
+        .map(drop)
+    }
+    /// This Mac forgets the session first, so Sign Out never waits on the
+    /// network; then the registry is told, best effort, with the token it
+    /// held (an env session's too: it is gone for the life of the process).
+    fn sign_out(&mut self) -> pm_services::Result<()> {
+        let token = stored_token(self.vault.as_ref(), self.origin);
+        let forgotten = self.forget();
+        if let Some(token) = token {
+            let _ = self.send_as(
+                "POST",
+                "/v1/auth/sign-out",
+                Vec::new(),
+                None,
+                Some(token),
+                REVOKE_DEADLINE,
+            );
+        }
+        forgotten
+    }
+}
+/// The account cached for offline display, when it belongs to `origin`.
+fn cached(profile: &Path, origin: &str) -> Option<Account> {
+    let value: Value =
+        serde_json::from_slice(&std::fs::read(profile.join("cloud/account.json")).ok()?).ok()?;
+    (value["origin"] == origin)
+        .then(|| serde_json::from_value(value["account"].clone()).ok())
+        .flatten()
+}
 
 /// A sign-in with Google, waiting for its `powermove://auth` return link:
 /// told the account's email, or the error.
@@ -357,6 +904,7 @@ struct Cloud {
     signed_in: bool,
     revision: u64,
     worker: ServiceWorker<Http>,
+    aero: AeroAccount,
     browser: BrowserAuth,
     google: Option<Google>,
     busy: bool,
@@ -371,6 +919,20 @@ struct Cloud {
 }
 impl Global for Cloud {}
 /// The account's billing, as Settings › Account shows it.
+#[derive(Default)]
+struct Billed {
+    state: Option<Result<Option<Billing>, ()>>,
+    /// Checkout or the Portal is open in the browser.
+    waiting: Option<&'static str>,
+    /// The page that is open: a repeat click opens it again, never a second
+    /// Checkout.
+    page: Option<String>,
+    /// The last Subscribe or Manage Billing that failed, in words.
+    error: Option<String>,
+    read_at: Option<std::time::Instant>,
+    reading: bool,
+}
+
 /// Starts the account service for this profile and refreshes a stored session.
 pub fn init(profile: PathBuf, cx: &mut App) {
     let origin = store_install::origin();
@@ -403,6 +965,19 @@ pub fn init(profile: PathBuf, cx: &mut App) {
         cx,
     );
 }
+/// The account's client for publishing to the Store: a local development
+/// stack's session (`PM_CLOUD_SESSION`) in memory, as the account service
+/// has it, otherwise the Keychain's.
+pub(crate) fn account_http(profile: &Path) -> Http {
+    let origin = store_install::origin();
+    let vault: Box<dyn Vault> = match local_session(origin) {
+        Some(sealed) => Box::new(Memory(Some(sealed))),
+        // A test never reads the login Keychain: signed out.
+        None if cfg!(test) => Box::new(Memory(None)),
+        None => Box::new(Keychain::for_app(profile)),
+    };
+    Http::new(origin, vault, profile.to_owned())
+}
 /// `init` on the host `host` makes (on the worker) for `origin`.
 pub(crate) fn init_with(
     profile: PathBuf,
@@ -416,7 +991,7 @@ pub(crate) fn init_with(
     let human = std::sync::Arc::new(HumanGate::default());
     let gate = human.clone();
     let (ended_tx, ended_rx) = async_channel::unbounded::<()>();
-    let Ok(worker) = ServiceWorker::start(move || Ok(host().with_gate(gate).with_ended(ended_tx)))
+    let Ok(aero) = AeroAccount::start(origin, move || host().with_gate(gate).with_ended(ended_tx))
     else {
         return;
     };
@@ -426,7 +1001,8 @@ pub(crate) fn init_with(
         origin,
         signed_in: false,
         revision: 1,
-        worker,
+        worker: aero.worker.clone(),
+        aero: aero.clone(),
         browser: BrowserAuth::default(),
         google: None,
         busy: false,
@@ -435,9 +1011,7 @@ pub(crate) fn init_with(
         ended: false,
         checked: false,
     });
-    crate::transcription::set_account(std::sync::Arc::new(AeroAccount(
-        cx.global::<Cloud>().worker.clone(),
-    )));
+    crate::transcription::set_account(std::sync::Arc::new(aero));
     follow_activation(cx);
     // Any account call that finds the session refused (the account, billing,
     // Aero, the Store) lands here: one place says signed out, everywhere.
@@ -448,7 +1022,37 @@ pub(crate) fn init_with(
     })
     .detach();
     // Whether a session is stored, and who it is, off the main thread.
-    if let Ok(pending) = cx.global::<Cloud>().worker.submit(|host| {
+    read_account(cx);
+    // A stored session whose account couldn't be read (offline, the
+    // registry down) on a Mac with none cached: read again until it is, so
+    // no surface says Sign In while the session is there.
+    cx.spawn(async move |cx| {
+        let mut wait_for = ACCOUNT_RETRY;
+        loop {
+            cx.background_executor().timer(wait_for).await;
+            match cx.update(|cx| account_unknown(cx)) {
+                Some(true) => {
+                    cx.update(read_account);
+                    wait_for = (wait_for * 2).min(ACCOUNT_RETRY * 8);
+                }
+                Some(false) => wait_for = ACCOUNT_RETRY,
+                None => return,
+            }
+        }
+    })
+    .detach();
+}
+/// How soon an account that couldn't be read is read again (doubling, to
+/// eight times this).
+const ACCOUNT_RETRY: std::time::Duration = std::time::Duration::from_secs(15);
+/// Signed in with an account not yet read: `None` before the first check.
+fn account_unknown(cx: &App) -> Option<bool> {
+    let cloud = cx.try_global::<Cloud>()?;
+    Some(cloud.checked && cloud.signed_in && cloud.account.is_none() && !cloud.busy)
+}
+/// Reads whether a session is stored, and who it is, on the worker.
+fn read_account(cx: &mut App) {
+    let Ok(pending) = cx.global::<Cloud>().worker.submit(|host| {
         let account = if host.signed_in() {
             host.refresh_account()
         } else {
@@ -456,30 +1060,31 @@ pub(crate) fn init_with(
         };
         // Read after the refresh: a session the registry refused is gone.
         Ok((host.signed_in(), account))
-    }) {
-        cx.spawn(async move |cx| {
-            let Some((signed, account)) = wait(pending, cx).await else {
-                return;
-            };
-            cx.update(|cx| {
-                let cloud = cx.global_mut::<Cloud>();
-                cloud.signed_in = signed;
-                cloud.checked = true;
-                // Offline: the cached account stays for display.
-                if let Ok(account) = account {
-                    cloud.account = account.or(cloud.account.take().filter(|_| signed));
-                }
-                if !signed {
-                    cloud.account = None;
-                }
-                changed(cx);
-                if signed {
-                    refresh_billing(cx);
-                }
-            });
-        })
-        .detach();
-    }
+    }) else {
+        return;
+    };
+    cx.spawn(async move |cx| {
+        let Some((signed, account)) = wait(pending, cx).await else {
+            return;
+        };
+        cx.update(|cx| {
+            let cloud = cx.global_mut::<Cloud>();
+            cloud.signed_in = signed;
+            cloud.checked = true;
+            // Offline: the cached account stays for display.
+            if let Ok(account) = account {
+                cloud.account = account.or(cloud.account.take().filter(|_| signed));
+            }
+            if !signed {
+                cloud.account = None;
+            }
+            changed(cx);
+            if signed {
+                refresh_billing(cx);
+            }
+        });
+    })
+    .detach();
 }
 /// Powermove refused the stored session (already forgotten on the worker):
 /// signed out on every surface, with the quiet notice in Settings ›
@@ -530,17 +1135,128 @@ pub(crate) fn local_session_from(origin: &str, token: Option<String>) -> Option<
             .into_bytes(),
     )
 }
-async fn wait<T>(pending: pm_services::worker::Pending<T>, cx: &mut AsyncApp) -> Option<T> {
-    loop {
-        match pending.try_take() {
-            Ok(Some(value)) => return Some(value),
-            Ok(None) => {}
-            Err(_) => return None,
-        }
-        cx.background_executor()
-            .timer(std::time::Duration::from_millis(16))
-            .await;
+async fn wait<T: Send + 'static>(
+    pending: pm_services::worker::Pending<T>,
+    cx: &mut AsyncApp,
+) -> Option<T> {
+    cx.background_executor()
+        .spawn(async move { pending.wait().ok() })
+        .await
+}
+#[derive(Clone, Default)]
+struct SessionSnapshot(std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>);
+impl SessionSnapshot {
+    fn replace(&self, sealed: Option<Vec<u8>>) {
+        *self.0.lock().unwrap() = sealed;
     }
+    fn token(&self, origin: &str) -> Option<Secret> {
+        session_token(self.0.lock().unwrap().as_deref()?, origin)
+    }
+    fn session(&self, origin: &str) -> Option<pm_agents::inference::Session> {
+        let token = self.token(origin)?;
+        #[cfg(debug_assertions)]
+        let origin = if review_cloud() { "review" } else { origin };
+        Some(pm_agents::inference::Session {
+            origin: origin.into(),
+            token: token.expose().to_owned(),
+        })
+    }
+}
+#[derive(Clone)]
+pub struct AeroAccount {
+    origin: &'static str,
+    worker: ServiceWorker<Http>,
+    snapshot: SessionSnapshot,
+}
+impl AeroAccount {
+    fn start(
+        origin: &'static str,
+        host: impl FnOnce() -> Http + Send + 'static,
+    ) -> pm_services::Result<Self> {
+        let snapshot = SessionSnapshot::default();
+        let published = snapshot.clone();
+        let worker = ServiceWorker::start(move || Ok(host().publish_session(published)))?;
+        Ok(Self {
+            origin,
+            worker,
+            snapshot,
+        })
+    }
+}
+impl std::fmt::Debug for AeroAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AeroAccount")
+    }
+}
+impl pm_agents::inference::PowermoveAccount for AeroAccount {
+    fn ended(&self) {
+        if let Some(session) = self.session() {
+            self.ended_for(&session);
+        }
+    }
+    fn ended_for(&self, rejected: &pm_agents::inference::Session) {
+        let rejected = rejected.clone();
+        let _ = self.worker.submit(move |host| {
+            if host.aero.session(host.origin).as_ref() == Some(&rejected) {
+                host.session_ended();
+            }
+            Ok(())
+        });
+    }
+    fn session(&self) -> Option<pm_agents::inference::Session> {
+        self.snapshot.session(self.origin)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn aero_session_is_independent_of_a_busy_service_and_rejects_only_the_matching_sign_in() {
+    use pm_agents::inference::PowermoveAccount;
+    use std::{sync::mpsc, time::Duration};
+    const ORIGIN: &str = "http://127.0.0.1:8787";
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().to_owned();
+    let sealed = |token: &str| local_session_from(ORIGIN, Some(token.into())).unwrap();
+    let first = sealed("first");
+    let account = AeroAccount::start(ORIGIN, move || {
+        Http::new(ORIGIN, Box::new(Memory(Some(first))), path)
+    })
+    .unwrap();
+    let (ready, entered) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let next = sealed("next");
+    let _busy = account
+        .worker
+        .submit(move |host| {
+            ready.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+            host.vault.write(&next).unwrap();
+            assert!(host.signed_in());
+            Ok(())
+        })
+        .unwrap();
+    entered.recv_timeout(Duration::from_secs(2)).unwrap();
+    let start = std::time::Instant::now();
+    let old = account.session().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(1));
+    account.ended_for(&old);
+    release.send(()).unwrap();
+    let (sent, done) = mpsc::channel();
+    let _settled = account
+        .worker
+        .submit(move |host| {
+            sent.send(host.aero.session(ORIGIN)).unwrap();
+            host.forget()?;
+            sent.send(host.aero.session(ORIGIN)).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        done.recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .is_some_and(|s| s.token == "next")
+    );
+    assert!(done.recv_timeout(Duration::from_secs(2)).unwrap().is_none());
 }
 /// A headless eval host (`--listen`) on a local development stack: the
 /// account `PM_CLOUD_SESSION` names (memory only, never the Keychain) for
@@ -551,23 +1267,20 @@ pub fn headless_account(profile: PathBuf) {
     let Some(sealed) = local_session(origin) else {
         return;
     };
-    let Ok(worker) = ServiceWorker::start(move || Ok(Http::new(origin, Box::new(Memory(Some(sealed))), profile))) else {
+    let Ok(aero) = AeroAccount::start(origin, move || {
+        Http::new(origin, Box::new(Memory(Some(sealed))), profile)
+    }) else {
         return;
     };
-    crate::transcription::set_account(std::sync::Arc::new(AeroAccount(worker.clone())));
+    let worker = aero.worker.clone();
+    crate::transcription::set_account(std::sync::Arc::new(aero));
     let Ok(pending) = worker.submit(|host| host.billing()) else {
         return;
     };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    let answer = loop {
-        match pending.try_take() {
-            Ok(Some(answer)) => break Some(answer),
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            _ => break None,
-        }
-    };
+    let answer = pending
+        .wait_timeout(std::time::Duration::from_secs(10))
+        .ok()
+        .flatten();
     let aerolite = matches!(answer, Some(BillingAnswer::Billing(ref b))
         if b.subscribed() && b.status == Some(pm_agents::inference::Status::Active));
     pm_builtins::speech::set_plan(pm_builtins::speech::Plan { signed_in: true, aerolite });
@@ -579,7 +1292,7 @@ pub fn aero_account(
     cx: &App,
 ) -> Option<std::sync::Arc<dyn pm_agents::inference::PowermoveAccount>> {
     let cloud = cx.try_global::<Cloud>()?;
-    Some(std::sync::Arc::new(AeroAccount(cloud.worker.clone())))
+    Some(std::sync::Arc::new(cloud.aero.clone()))
 }
 /// Settings › Account reads this through the built-in facts.
 pub fn fact(cx: &App) -> Value {
@@ -592,6 +1305,44 @@ pub fn fact(cx: &App) -> Value {
         "rememberInstalls":account.map(|a| a.remember_installs),"busy":cloud.busy,
         "sessionEnded":account.is_none() && cloud.ended,
         "billing":account.map(|_| billing_fact(&cloud.billing))})
+}
+/// Settings › Account's plan card and credits (`pm_builtins` builds the rows).
+fn billing_fact(billed: &Billed) -> Value {
+    use pm_agents::inference::{Status, short_day};
+    let billing = match &billed.state {
+        None => return json!({"state":"loading"}),
+        Some(Err(())) => return json!({"state":"error"}),
+        Some(Ok(None)) => return json!({"state":"missing"}),
+        Some(Ok(Some(billing))) => billing,
+    };
+    json!({"state":"ready","subscribed":billing.subscribed(),
+        "plan":billing.plan.as_ref().map(|p| json!({"id":p.id,"name":p.name,"priceCents":p.price_cents})),
+        "status":billing.status.map(|s| match s {
+            Status::Active => "active",
+            Status::PastDue => "past_due",
+            Status::Canceled => "canceled",
+        }),
+        "cancelAtPeriodEnd":billing.cancel_at_period_end,
+        "credits":{"included":billing.included,"used":billing.used,"remaining":billing.remaining},
+        // One pool: what transcription used of it, beside inference.
+        "usage":{"inference":billing.used.saturating_sub(billing.transcription),"transcription":billing.transcription.min(billing.used)},
+        "resets":billing.resets().map(short_day),
+        // The period's length in days: the daily chart's slots.
+        "periodDays":billing.period.map(|(start, end)| {
+            let days = |d: pm_agents::inference::Day| pm_services::surfaces::store::civil_days(d);
+            (days(end) - days(start)).max(0)
+        }),
+        "daily":billing.daily.iter().map(|(day, credits)| json!([short_day(*day), credits])).collect::<Vec<_>>(),
+        "plans":billing.plans.iter().map(|p| json!({"id":p.id,"name":p.name,"priceCents":p.price_cents,"credits":p.credits})).collect::<Vec<_>>(),
+        "upgrade":billing.upgrade().map(|p| json!({"id":p.id,"name":p.name,"credits":p.credits})),
+        // Extra usage: what is left (it never expires), whether Aero can
+        // spend it now, and the pack Add Extra Usage… buys (only on an active
+        // plan, the only one that can buy it).
+        "extra":billing.extra.map(|e| json!({"remaining":e.remaining,"usable":e.usable,"paused":e.paused})),
+        "extraPack":billing.extra_pack.filter(|_| billing.status == Some(Status::Active)
+            && !billing.extra.is_some_and(|e| e.paused))
+            .map(|p| json!({"credits":p.credits,"priceCents":p.price_cents,"maxQuantity":p.max_quantity})),
+        "waiting":billed.waiting,"error":billed.error})
 }
 /// Transcription's view of the account: signed in, and on an active paid
 /// plan (Powermove Cloud spends its credits; unset, Cloud is the default).
@@ -680,14 +1431,7 @@ fn run_code(
             .unwrap_or_else(|| Err("unavailable".into()));
         cx.update(|cx| {
             if let Ok(CloudReply::Account(account)) = &result {
-                let cloud = cx.global_mut::<Cloud>();
-                cloud.signed_in = account.is_some();
-                cloud.account = account.clone();
-                if account.is_some() {
-                    cloud.ended = false;
-                }
-                changed(cx);
-                refresh_billing(cx);
+                apply_account(account.clone(), cx);
             }
             done(result, cx);
         });
@@ -706,6 +1450,21 @@ pub(crate) fn cancel_human(cx: &App) {
     if let Some(cloud) = cx.try_global::<Cloud>() {
         cloud.human.cancel();
     }
+}
+pub(crate) fn code_error(code: &str, verifying: bool) -> String {
+    if matches!(code, "api:human_unverified" | "api:human_cancelled") {
+        return "Verification wasn’t completed. Try again.".into();
+    }
+    let error = match (verifying, code) {
+        (_, "api:rate_limited") => AuthError::RateLimited,
+        (_, "api:client_too_old") => AuthError::OldClient,
+        (_, "network") => AuthError::Offline,
+        (false, _) => AuthError::EmailRejected,
+        (true, "api:unauthorized" | "api:bad_request") => AuthError::WrongCode,
+        (true, "api:gone") => AuthError::ExpiredCode,
+        (true, _) => AuthError::CheckCode,
+    };
+    copy::auth_error(error, "", "")
 }
 /// Development builds: the account step against a review backend
 /// (`PM_NATIVE_REVIEW_CLOUD=1`): no network, no Keychain; signed in from the
@@ -1051,29 +1810,32 @@ fn submit(work: CloudWork, cx: &mut App) {
     })
     .detach();
 }
-fn complete(done: pm_services::surfaces::agent_auth::CloudCompletion, cx: &mut App) {
+fn apply_account(account: Option<Account>, cx: &mut App) {
     let cloud = cx.global_mut::<Cloud>();
-    cloud.busy = false;
-    match &done.result {
-        Ok(CloudReply::Account(account)) => {
-            cloud.signed_in = account.is_some();
-            cloud.account = account.clone();
-            if account.is_some() {
-                cloud.ended = false;
-            }
-        }
-        Ok(CloudReply::SignedOut) => {
-            cloud.signed_in = false;
-            cloud.account = None;
-            cloud.ended = false;
-        }
-        _ => {}
+    cloud.signed_in = account.is_some();
+    if account.is_some() {
+        cloud.ended = false;
     }
-    if let Err(error) = &done.result {
-        crate::alert::note(&explain_settings(&error.to_string()), "");
-    }
+    cloud.account = account;
     changed(cx);
     refresh_billing(cx);
+}
+fn complete(done: pm_services::surfaces::agent_auth::CloudCompletion, cx: &mut App) {
+    cx.global_mut::<Cloud>().busy = false;
+    match &done.result {
+        Ok(CloudReply::Account(account)) => apply_account(account.clone(), cx),
+        Ok(CloudReply::SignedOut) => {
+            cx.global_mut::<Cloud>().ended = false;
+            apply_account(None, cx);
+        }
+        _ => {
+            if let Err(error) = &done.result {
+                crate::alert::note(&explain_settings(&error.to_string()), "");
+            }
+            changed(cx);
+            refresh_billing(cx);
+        }
+    }
 }
 fn explain_settings(code: &str) -> String {
     if code == "network" {
@@ -1084,8 +1846,6 @@ fn explain_settings(code: &str) -> String {
         "Your account couldn’t be updated. Try again.".into()
     }
 }
-
-// ---- Billing (Settings › Account) ----
 
 /// Reads the account's billing on the worker; Settings › Account and Aero
 /// follow the answer. Signed out: forgotten.
@@ -1284,6 +2044,27 @@ pub fn cancel_checkout(cx: &mut App) {
         changed(cx);
     }
 }
+/// The Stripe page a billing call may open: Checkout or the Portal on
+/// Stripe's own hosts over https, or a local stack's page in a build that
+/// may use one. Kept canonical; nothing else is ever opened.
+fn billing_url(raw: &str) -> Option<String> {
+    let url = url::Url::parse(raw).ok()?;
+    // Stripe's own Checkout links carry a `#…` fragment the page needs, so a
+    // fragment is allowed on Stripe's hosts only.
+    let plain = url.username().is_empty() && url.password().is_none();
+    let stripe = url.scheme() == "https"
+        && url.port().is_none()
+        && matches!(
+            url.host_str(),
+            Some("checkout.stripe.com" | "billing.stripe.com")
+        );
+    let local = pm_agents::inference::LOCAL_ORIGINS
+        && url.fragment().is_none()
+        && url.scheme() == "http"
+        && matches!(url.host_str(), Some("127.0.0.1" | "localhost"))
+        && url.port().is_some();
+    (plain && (stripe || local)).then(|| url.to_string())
+}
 /// `powermove://billing/return?status=success|cancel|portal|extra`:
 /// Checkout paid or cancelled, the Portal closed, or extra usage bought,
 /// when the link is exactly that.
@@ -1368,7 +2149,9 @@ fn follow_activation(cx: &mut App) {
                     .billing
                     .read_at
                     .is_none_or(|at| at.elapsed() > std::time::Duration::from_secs(300));
-                if cloud.billing.waiting.is_some() || stale {
+                if account_unknown(cx) == Some(true) {
+                    read_account(cx);
+                } else if cloud.billing.waiting.is_some() || stale {
                     refresh_billing(cx);
                 }
             });
@@ -1465,16 +2248,47 @@ pub fn delete_account(owner: Retained<NSWindow>, cx: &mut App) {
 }
 /// A Store install or uninstall on an account that remembers installs (v1
 /// `addInstall`/`deleteInstall`). Worker threads only; quiet on failure.
-pub fn remember_install(profile: &Path, repo: &str, release: Option<&str>) {
-    let mut http = Http::new(
-        store_install::origin(),
-        Box::new(Keychain::for_app(profile)),
-        profile.to_owned(),
-    );
-    let remember = cached(profile, store_install::origin()).is_some_and(|a| a.remember_installs);
-    if remember && http.signed_in() {
-        let _ = http.record_install(repo, release);
+/// Signed in as the account service is (`account_http`). The listing's
+/// install count once the Store has it.
+pub fn remember_install(profile: &Path, repo: &str, release: Option<&str>) -> Option<u64> {
+    let mut http = account_http(profile);
+    if !remembers_installs(profile, store_install::origin()) || !http.signed_in() {
+        return None;
     }
+    http.record_install(repo, release).ok().flatten()
+}
+/// Installs are remembered (and counted) unless the person said no: the
+/// registry applies their choice too, so an account this Mac hasn't read
+/// yet still counts.
+fn remembers_installs(profile: &Path, origin: &str) -> bool {
+    cached(profile, origin).is_none_or(|a| a.remember_installs)
+}
+
+#[cfg(test)]
+#[test]
+fn an_install_counts_unless_the_person_said_no() {
+    let profile = tempfile::tempdir().unwrap();
+    let origin = "https://store.example";
+    // Not read on this Mac yet: counted (the registry applies the choice).
+    assert!(remembers_installs(profile.path(), origin));
+    std::fs::create_dir_all(profile.path().join("cloud")).unwrap();
+    let write = |remember: bool| {
+        let account = Account {
+            email: "person@example.com".into(),
+            handle: None,
+            image: None,
+            remember_installs: remember,
+        };
+        std::fs::write(
+            profile.path().join("cloud/account.json"),
+            serde_json::to_vec(&json!({"origin":origin,"account":account})).unwrap(),
+        )
+        .unwrap();
+    };
+    write(false);
+    assert!(!remembers_installs(profile.path(), origin));
+    write(true);
+    assert!(remembers_installs(profile.path(), origin));
 }
 
 #[cfg(test)]
@@ -1539,8 +2353,7 @@ mod billing_tests {
 
 #[cfg(test)]
 mod profile_session_tests {
-    use super::{Keychain, ProfileItems, Vault as _};
-    use pm_agents::edge::SecretStore as _;
+    use super::{Items as _, Keychain, ProfileItems, Vault as _};
     use std::os::unix::fs::PermissionsExt as _;
 
     /// The profile store keeps the session owner-only, reads back what it

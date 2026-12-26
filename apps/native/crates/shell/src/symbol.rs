@@ -38,25 +38,6 @@ fn cached<K: std::hash::Hash + Eq>(
     image
 }
 
-/// SF Symbol for a layer kind (language §8: kind badges use symbols, not letters).
-pub fn kind_symbol(kind: &str) -> &'static str {
-    match kind {
-        "text" => "textformat",
-        "shape" => "square.on.circle",
-        "video" | "precompVideo" => "film",
-        "image" => "photo",
-        "sequence" => "photo.stack",
-        "audio" => "waveform",
-        "adjustment" | "effect" => "slider.horizontal.3",
-        "null" => "circle.dashed",
-        "camera" => "camera",
-        "group" | "precomp" => "square.stack",
-        "solid" => "square.fill",
-        "light" => "lightbulb",
-        _ => "square.dashed",
-    }
-}
-
 /// Renders `name` at `points` in `color` (0xRRGGBB) at `scale` pixels per point.
 /// `None` when the symbol does not exist on this system.
 pub fn rasterize(
@@ -172,7 +153,7 @@ fn draw(
         NSSize::new(dw, dh),
     );
     symbol.drawInRect(r);
-    crate::native::native_color(color).set();
+    crate::appkit::native_color(color).set();
     NSRectFillUsingOperation(
         NSRect::new(NSPoint::ZERO, NSSize::new(canvas, canvas)),
         NSCompositingOperation::SourceAtop,
@@ -308,162 +289,4 @@ pub fn picture(width: u32, height: u32, mut rgba: Vec<u8>) -> Option<Arc<RenderI
 fn from_bgra(width: u32, height: u32, pixels: Vec<u8>) -> Option<Arc<RenderImage>> {
     let buffer = image::RgbaImage::from_raw(width, height, pixels)?;
     Some(Arc::new(RenderImage::new([image::Frame::new(buffer)])))
-}
-
-/// An app installed on this Mac, found by its file name's start and its
-/// bundle id's (`"Adobe After Effects|com.adobe.AfterEffects"`): in
-/// /Applications, a folder inside it (Resolve's, Adobe's) or ~/Applications,
-/// the newest by name.
-#[cfg(target_os = "macos")]
-fn installed_app(spec: &str) -> Option<String> {
-    let (name, bundle) = spec.split_once('|')?;
-    let mut roots = vec![std::path::PathBuf::from("/Applications")];
-    if let Some(home) = std::env::var_os("HOME") {
-        roots.push(std::path::Path::new(&home).join("Applications"));
-    }
-    let mut found: Vec<std::path::PathBuf> = vec![];
-    let mut look = |dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>, deeper: bool| {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return vec![];
-        };
-        let mut folders = vec![];
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let file = entry.file_name().to_string_lossy().into_owned();
-            if file.ends_with(".app") {
-                if file.starts_with(name) {
-                    found.push(path);
-                }
-            } else if deeper && path.is_dir() {
-                folders.push(path);
-            }
-        }
-        folders
-    };
-    for root in &roots {
-        for folder in look(root, &mut found, true) {
-            look(&folder, &mut found, false);
-        }
-    }
-    found.sort();
-    found.into_iter().rev().find_map(|path| {
-        let path = path.to_string_lossy().into_owned();
-        let id = objc2_foundation::NSBundle::bundleWithPath(&NSString::from_str(&path))?
-            .bundleIdentifier()?
-            .to_string();
-        id.starts_with(bundle).then_some(path)
-    })
-}
-
-/// The app's own icon `points` square at the window's scale, its squircle
-/// (824 of the icon's 1024-point canvas) filling the square; `None` when the
-/// app isn't installed. Cached per app and size.
-#[cfg(target_os = "macos")]
-pub fn app_icon_image(spec: &str, points: f32, scale: f32) -> Option<Arc<RenderImage>> {
-    thread_local! {
-        static ICONS: IconCache<u32> = RefCell::default();
-    }
-    let side = (points * scale).ceil().max(1.) as isize;
-    let draw = || -> Option<Arc<RenderImage>> {
-        let path = installed_app(spec)?;
-        let icon = NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(&path));
-        let rep = unsafe {
-            NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
-                NSBitmapImageRep::alloc(),
-                std::ptr::null_mut(),
-                side,
-                side,
-                8,
-                4,
-                true,
-                false,
-                NSDeviceRGBColorSpace,
-                side * 4,
-                32,
-            )?
-        };
-        let rep = rep.bitmapImageRepByRetaggingWithColorSpace(&NSColorSpace::sRGBColorSpace())?;
-        let ctx = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep)?;
-        NSGraphicsContext::saveGraphicsState_class();
-        NSGraphicsContext::setCurrentContext(Some(&ctx));
-        ctx.setImageInterpolation(NSImageInterpolation::High);
-        let canvas = side as f64;
-        let grown = canvas * 1024. / 824.;
-        let at = (canvas - grown) / 2.;
-        icon.drawInRect(NSRect::new(NSPoint::new(at, at), NSSize::new(grown, grown)));
-        ctx.flushGraphics();
-        NSGraphicsContext::restoreGraphicsState_class();
-        let data = rep.bitmapData();
-        if data.is_null() {
-            return None;
-        }
-        let len = (side * side * 4) as usize;
-        let mut pixels = unsafe { std::slice::from_raw_parts(data, len) }.to_vec();
-        crate::icons::straight_bgra(&mut pixels);
-        from_bgra(side as u32, side as u32, pixels)
-    };
-    ICONS.with(|cache| cached(cache, spec, side as u32, draw))
-}
-
-/// A mark that may be an installed app's icon: `"app:<name>|<bundle id>|<symbol>"`
-/// is that app's icon, else (not installed) the copy bundled in
-/// `assets/editors`, else its symbol. Returns the icon
-/// element, or the symbol to draw instead.
-pub fn app_mark(mark: &str, points: f32, window: &Window) -> Result<AnyElement, String> {
-    let Some(spec) = mark.strip_prefix("app:") else {
-        return Err(mark.to_owned());
-    };
-    let (app, fallback) = spec.rsplit_once('|').unwrap_or((spec, "app"));
-    let scale = window.scale_factor();
-    #[cfg(target_os = "macos")]
-    let installed = app_icon_image(app, points, scale);
-    #[cfg(target_os = "linux")]
-    let installed = None;
-    match installed.or_else(|| bundled_icon_image(app, points, scale)) {
-        Some(image) => Ok(img(ImageSource::Render(image))
-            .flex_none()
-            .size(px(points))
-            .into_any_element()),
-        None => Err(fallback.to_owned()),
-    }
-}
-
-/// A picture the repository may not ship (third-party app icons and window
-/// pictures whose licences are still being cleared): read once from the
-/// crate's `assets/` folder when it is there (a checkout that has them),
-/// `None` otherwise, so builds never depend on it.
-pub(crate) fn optional_asset(rel: &str) -> Option<Vec<u8>> {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("assets")
-        .join(rel);
-    std::fs::read(path).ok()
-}
-/// The copy of an editor's icon bundled in `assets/editors` (see its
-/// ATTRIBUTION.md), for when the editor isn't installed: its squircle filling
-/// the square, resampled once to `points` at the window's scale.
-fn bundled_icon_image(spec: &str, points: f32, scale: f32) -> Option<Arc<RenderImage>> {
-    thread_local! {
-        static ICONS: IconCache<u32> = RefCell::default();
-    }
-    let bundle = spec.split_once('|').map_or(spec, |(_, id)| id);
-    let asset = match bundle {
-        "com.blackmagic-design.DaVinciResolve" => "editors/davinci-resolve.png",
-        "com.adobe.AfterEffects" => "editors/after-effects.png",
-        "com.adobe.PremierePro" => "editors/premiere-pro.png",
-        "com.apple.FinalCut" => "editors/final-cut-pro.png",
-        "com.lemon.lvoverseas" => "editors/capcut.png",
-        "org.blenderfoundation.blender" => "editors/blender.png",
-        _ => return None,
-    };
-    let side = (points * scale).ceil().max(1.) as u32;
-    let decode = || -> Option<Arc<RenderImage>> {
-        let rgba =
-            image::load_from_memory_with_format(&optional_asset(asset)?, image::ImageFormat::Png)
-                .ok()?
-                .into_rgba8();
-        let fitted =
-            image::imageops::resize(&rgba, side, side, image::imageops::FilterType::Lanczos3);
-        picture(side, side, fitted.into_raw())
-    };
-    ICONS.with(|cache| cached(cache, asset, side, decode))
 }

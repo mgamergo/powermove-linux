@@ -126,32 +126,92 @@ impl Scene {
         Ok(s)
     }
 }
-// The three loops below transpose a 4×4 matrix into rows of three: each
-// index reads the same column of every row, which an iterator over one row
-// would not express.
-#[allow(clippy::needless_range_loop)]
 pub fn prepare(s: &Scene) -> Prepared {
     let transforms: Vec<_> = s.instances.iter().map(matrix).collect();
     let local_bounds: Vec<_> = s.objects.iter().map(|o| o.mesh.bounds()).collect();
-    let boxes = s.instances.iter().zip(&transforms).map(|(i, m)| {
-        let (a, b) = transformed_bounds(local_bounds[i.object], *m);
-        [a, b, a]
-    });
-    let (top, order) = bvh::build_iter(boxes);
-    let mut out = s.prepare_buffers();
-    out.nodes = bvh::widen(&top);
-    let top_nodes = out.nodes.len();
-    let mut roots = Vec::with_capacity(s.objects.len());
-    let mut geometries = Vec::with_capacity(s.objects.len());
-    for index in 0..s.objects.len() {
-        let first_vertex = out.positions.len() as u32;
-        roots.push(out.nodes.len() as u32);
-        s.append_blas(&mut out, index..index + 1);
-        geometries.push(RtGeometry {
-            first_vertex,
-            vertex_count: out.positions.len() as u32 - first_vertex,
-        });
+    let boxes: Vec<_> = s
+        .instances
+        .iter()
+        .zip(&transforms)
+        .map(|(i, m)| {
+            let (a, b) = transformed_bounds(local_bounds[i.object], *m);
+            [a, b, a]
+        })
+        .collect();
+    let (top, order) = bvh::build(&boxes);
+    let mut top = bvh::widen(&top);
+    let top_nodes = top.len();
+    // Moving an instance can change the number of internal nodes. Placement
+    // updates upload only the live prefix, so the resident mesh trees after
+    // it must start at a stable offset. A binary tree with N nonempty leaves
+    // has N-1 internal nodes. widen also stores a single-leaf root.
+    let capacity = s.instances.len().saturating_sub(1).max(1);
+    debug_assert!(top_nodes <= capacity);
+    top.resize(capacity, bvh::WideNode::default());
+    let mut metadata = s.clone();
+    metadata.objects.clear();
+    metadata.instances.clear();
+    metadata.terrains.clear();
+    metadata.scatters.clear();
+    metadata.displacements.clear();
+    // The actual world is packed exactly once, after all placements.
+    let world = std::mem::take(&mut metadata.world);
+    let mut out = metadata.prepare();
+    for o in &s.objects {
+        if !o.mesh.colors.is_empty() {
+            out.materials[o.material].policy[1] =
+                (out.materials[o.material].policy[1] as u32 | 16) as f32;
+            for &m in &o.mesh.triangle_materials {
+                out.materials[m].policy[1] = (out.materials[m].policy[1] as u32 | 16) as f32;
+            }
+        }
     }
+    out.positions.clear();
+    out.tris.clear();
+    out.nodes = top;
+    let mut roots = Vec::new();
+    let mut geometries = Vec::new();
+    for (index, o) in s.objects.iter().enumerate() {
+        let mut one = metadata.clone();
+        one.objects = vec![o.clone()];
+        one.layers = Some(vec![
+            s.layers
+                .as_ref()
+                .and_then(|l| l.get(index).copied())
+                .unwrap_or(index as u32),
+        ]);
+        let p = one.prepare();
+        let tri_offset = out.tris.len() as u32;
+        let root = out.nodes.len() as u32;
+        roots.push(root);
+        geometries.push(RtGeometry {
+            first_vertex: tri_offset * 3,
+            vertex_count: p.positions.len() as u32,
+        });
+        out.positions.extend(p.positions);
+        out.tris.extend(p.tris);
+        for mut n in p.nodes.into_iter().skip(1) {
+            for (child, count) in [(&mut n.left, n.lcount), (&mut n.right, n.rcount)] {
+                if count != u32::MAX {
+                    *child = if count == 0 {
+                        *child - 1 + root
+                    } else {
+                        *child + tri_offset
+                    };
+                }
+            }
+            out.nodes.push(n);
+        }
+    }
+    // Restore the sun omitted from the temporary metadata's world.
+    if let Some(sun) = world.sun() {
+        out.lights.push(sun);
+    }
+    out.sdata = out
+        .lights
+        .iter()
+        .flat_map(|l| [l.pos, l.u, l.v, l.radiance])
+        .collect();
     let mut placements = Vec::with_capacity(order.len());
     for i in order.into_iter().map(|i| i as usize) {
         let inst = &s.instances[i];
@@ -160,31 +220,24 @@ pub fn prepare(s: &Scene) -> Prepared {
         let normal = inv.transpose().to_cols_array_2d();
         let iv = inv.to_cols_array_2d();
         let mw = m.to_cols_array_2d();
-        for r in 0..3 {
-            out.sdata.push([iv[0][r], iv[1][r], iv[2][r], iv[3][r]]);
-        }
-        for r in 0..3 {
-            out.sdata.push([
-                normal[0][r],
-                normal[1][r],
-                normal[2][r],
-                match r {
-                    0 => roots[inst.object] as f32,
-                    1 => inst.layer.map_or(0., |l| ((l + 1) * 2) as f32),
-                    _ => 0.,
-                },
-            ]);
-        }
-        for r in 0..3 {
-            out.sdata.push([mw[0][r], mw[1][r], mw[2][r], 0.]);
-        }
+        out.sdata.extend([
+            [iv[0][0], iv[1][0], iv[2][0], iv[3][0]],
+            [iv[0][1], iv[1][1], iv[2][1], iv[3][1]],
+            [iv[0][2], iv[1][2], iv[2][2], iv[3][2]],
+            [normal[0][0], normal[1][0], normal[2][0], roots[inst.object] as f32],
+            [normal[0][1], normal[1][1], normal[2][1], inst.layer.map_or(0., |l| ((l + 1) * 2) as f32)],
+            [normal[0][2], normal[1][2], normal[2][2], 0.],
+            [mw[0][0], mw[1][0], mw[2][0], 0.],
+            [mw[0][1], mw[1][1], mw[2][1], 0.],
+            [mw[0][2], mw[1][2], mw[2][2], 0.],
+        ]);
         placements.push(RtPlacement {
             geometry: inst.object,
             triangle_offset: geometries[inst.object].first_vertex / 3,
-            transform: std::array::from_fn(|i| mw[i % 4][i / 4]),
+            transform: inst.matrix(),
         });
     }
-    out.sdata.extend(s.world.pack(&out.lights));
+    out.sdata.extend(world.pack(&out.lights));
     out.instancing = Some(Instancing {
         geometries,
         placements,
@@ -197,29 +250,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prototypes_keep_their_layers_and_per_face_materials() {
-        let mut s = crate::scene::preset("hero", "blue", 0.).unwrap();
-        s.objects.truncate(2);
-        s.layers = Some(vec![73]);
-        s.objects[0].material = 0;
-        s.objects[1].material = 2;
-        let mesh = &mut s.objects[0].mesh;
-        mesh.colors = vec![v3(1., 0., 0.); mesh.positions.len()];
-        mesh.triangle_materials = vec![1; mesh.indices.len()];
-        let split = mesh.indices.len();
-        s.instances = vec![
-            Instance::default(),
-            Instance {
-                object: 1,
-                ..Default::default()
-            },
-        ];
-        let p = s.prepare();
-        assert!(p.tris[..split].iter().all(|t| t.uv2m[2..] == [1., 73.]));
-        assert!(p.tris[split..].iter().all(|t| t.uv2m[2..] == [2., 1.]));
-        assert_eq!(p.materials[0].policy[1], 23.);
-        assert_eq!(p.materials[1].policy[1], 23.);
-        assert_eq!(p.materials[2].policy[1], 7.);
+    fn moving_instances_keeps_mesh_roots_stable_across_tree_rebuilds() {
+        let mut scene = crate::scene::preset("hero", "blue", 0.).unwrap();
+        scene.objects.truncate(1);
+        scene.instances = vec![Instance::default(); 16];
+        let clustered = scene.prepare();
+        for (i, instance) in scene.instances.iter_mut().enumerate() {
+            instance.position.x = i as f32 * 500.;
+        }
+        let spread = scene.prepare();
+        let root = |p: &Prepared| p.sdata[p.lights.len() * 4 + 3][3] as usize;
+        let live = |p: &Prepared| p.instancing.as_ref().unwrap().top_nodes;
+        assert!(live(&clustered) < live(&spread));
+        assert!(live(&spread) <= root(&clustered));
+        assert_eq!(root(&clustered), root(&spread));
+        assert_eq!(clustered.nodes.len(), spread.nodes.len());
     }
 
     #[test]
