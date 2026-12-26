@@ -678,7 +678,7 @@ function syncToolOverlay() {
   }
 }
 
-const toolsApi: Tools = {
+const toolsApi: Pick<Tools, "register" | "activate"> = {
   register(tool) {
     if (!tool || typeof tool.id !== "string" || !tool.id || typeof tool.title !== "string")
       throw new Error("A tool needs an id and a title");
@@ -738,6 +738,8 @@ function slotsFor(env: { rootOptions: any }): Slots {
     contribute,
     inspector: (c, position = "bottom") =>
       contribute(position === "top" ? "inspector.top" : "inspector.bottom", c),
+    inspectorSection: (section, c) =>
+      contribute(builtin.normalizeInspectorSectionSlot(section), c),
     timelineToolbar: (c) => contribute("timeline.toolbar", c),
     timelineFooter: (c) => contribute("timeline.footer", c),
     viewerHud: (c) => contribute("viewer.hud", c),
@@ -921,7 +923,7 @@ async function mountExtension(
     ui: uiApi,
     panelHeader: panelHeaderApi,
     menuBar: menuBarApi,
-    tools: toolsApi,
+    tools: { ...toolsApi, ...builtin.createToolClient(baseEnv.host) },
     slots,
     events: eventsApi,
     workspace: workspaceApi,
@@ -999,7 +1001,7 @@ async function mountExtension(
     ui: uiApi,
     panelHeader: panelHeaderApi,
     menuBar: menuBarApi,
-    tools: toolsApi,
+    tools: { ...toolsApi, ...builtin.createToolClient(baseEnv.host) },
     slots,
     events: eventsApi,
     workspace: workspaceApi,

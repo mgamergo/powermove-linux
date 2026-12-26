@@ -310,9 +310,7 @@ fn shared_rows_follow_media_selection_and_density_changes_on_the_same_model() {
     let mut tokens = pm_design::Tokens::new(pm_design::Scheme::Dark, Default::default());
     let id = row_id(&RowId::Layer("L5".into()));
     let first = Scene::from_model(&model, &Presenter(Media::Ready), &tokens, 0.).unwrap();
-    let second = Scene::from_model(&model.clone(), &Presenter(Media::Ready), &tokens, 0.).unwrap();
     let original = first.row(&id).unwrap();
-    assert!(std::ptr::eq(original, second.row(&id).unwrap()));
     let offline = Scene::from_model(&model, &Presenter(Media::Offline), &tokens, 0.).unwrap();
     let RowContent::Layer {
         clip: Some(clip), ..

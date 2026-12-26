@@ -261,7 +261,7 @@ impl PlaybackQuality {
         self.clock += step;
         self.auto.record_play(
             policy::PlayCost {
-                cpu_ms: cost_ms,
+                cpu_ms: (cost_ms - gpu_ms).max(0.),
                 gpu_ms,
             },
             content_ms,
@@ -1128,7 +1128,7 @@ mod tests {
     fn a_new_run_starts_the_warm_up_over() {
         let content = 1000. / 24.;
         let mut quality = PlaybackQuality::new(policy::Quality::Auto);
-        for _ in 0..12 {
+        for _ in 0..4 {
             quality.measure_play(120., content, 1);
         }
         quality.measure_play(120., content, 1);
@@ -1138,7 +1138,7 @@ mod tests {
             1.,
             "two late frames are a pace, not a drop"
         );
-        for _ in 0..12 {
+        for _ in 0..4 {
             quality.measure_play(120., content, 2);
         }
         assert_eq!(
@@ -1146,7 +1146,9 @@ mod tests {
             1.,
             "a new run's first frames are not judged"
         );
-        quality.measure_play(120., content, 2);
+        for _ in 0..3 {
+            quality.measure_play(120., content, 2);
+        }
         assert_eq!(
             quality.scale(Moment::Playing),
             policy::AUTO_FLOOR,
@@ -1160,7 +1162,7 @@ mod tests {
     fn an_unmeasurable_sample_leaves_the_clock_alone() {
         let content = 1000. / 24.;
         let mut quality = PlaybackQuality::new(policy::Quality::Auto);
-        for _ in 0..12 {
+        for _ in 0..4 {
             quality.measure_play(120., content, 1);
         }
         quality.measure_play(120., content, 1);

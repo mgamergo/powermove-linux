@@ -537,7 +537,7 @@ impl TimelineModel {
                     }
                 }
             }
-            let disclosure_changed = closed_empty_strip || !added.is_empty() || !removed.is_empty();
+            let mut disclosure_changed = closed_empty_strip || !removed.is_empty();
             // Keep the final diamond's row under the pointer without opening
             // anything on deletion. A later animated-only refresh replaces it.
             for (layer, path) in removed {
@@ -573,6 +573,12 @@ impl TimelineModel {
                 if entry.is_some() && !self.reveal.revealed_in_entry.insert((layer.clone(), path.clone())) {
                     continue;
                 }
+                // A second key on an already visible channel still scrolls
+                // to it, but does not change any row positions.
+                disclosure_changed |= !self.row_positions.contains_key(&RowId::Property {
+                    layer_id: layer.clone(),
+                    channel: path.clone(),
+                });
                 if self
                     .reveal
                     .layers

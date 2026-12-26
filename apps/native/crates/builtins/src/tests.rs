@@ -5697,14 +5697,11 @@ for line in sys.stdin:
     accounts.connect(pm_agents::Provider::Chatgpt);
     let read = || accounts.status(pm_agents::Provider::Chatgpt);
     let deadline = Instant::now() + Duration::from_secs(10);
-    while matches!(
-        read().state,
-        pm_agents::account::State::Checking | pm_agents::account::State::Connecting
-    ) {
+    while read().sign_in_url.is_none() {
         let held = read();
         assert!(
             Instant::now() < deadline,
-            "the sign-in never settled: {held:?}"
+            "the sign-in never offered its page: {held:?}"
         );
         thread::sleep(Duration::from_millis(20));
     }
@@ -5712,22 +5709,28 @@ for line in sys.stdin:
     let status = read();
     assert_eq!(
         status.state,
-        pm_agents::account::State::Unavailable,
+        pm_agents::account::State::Connecting,
         "{status:?}"
     );
-    assert_eq!(status.detail.as_deref(), Some("no browser is installed"));
+    assert_eq!(
+        status.sign_in_url.as_deref(),
+        Some("https://chatgpt.com/auth")
+    );
+    assert_eq!(
+        status.detail.as_deref(),
+        Some("Your browser didn’t open. Open the sign-in page from here.")
+    );
     let rows = backend.account_rows();
     let row = rows
         .iter()
         .find(|row| row["id"] == "providers.openai")
         .unwrap();
-    assert_eq!(row["detail"], "no browser is installed");
-    assert_eq!(row["action"], "providers.openai.sign-in");
-    let publication = serde_json::to_string(&rows).unwrap();
-    assert!(
-        publication.contains("no browser is installed"),
-        "{publication}"
+    assert_eq!(
+        row["detail"],
+        "Your browser didn’t open. Open the sign-in page from here."
     );
+    assert_eq!(row["secondaryAction"], "providers.openai.open-sign-in");
+    let publication = serde_json::to_string(&rows).unwrap();
     assert!(!publication.contains("sk-ant"), "{publication}");
     backend.native.agent_link.close();
 }
@@ -8309,11 +8312,11 @@ fn confirmed_project_delete_returns_the_undo_message_with_its_acknowledgement() 
         let backend = panels.backend(PROJECT_PANEL).unwrap();
         let mut backend = backend.lock().unwrap();
         backend.native_command("panel.project", &args).unwrap();
-        std::mem::take(&mut backend.native.platform)
+        std::mem::take(&mut backend.native.typed_platform)
             .into_iter()
-            .filter(|(op, _)| op == "project.effect")
-            .filter_map(|(_, value)| {
-                serde_json::from_value::<pm_panel_media::HostRequest>(value).ok()
+            .filter_map(|action| match action {
+                PlatformAction::Project(request) => Some(request),
+                _ => None,
             })
             .find_map(|request| match request.effect {
                 pm_panel_media::Effect::ConfirmDelete { token, .. } => Some(token),
@@ -10776,6 +10779,7 @@ const REFUSED_ENGINE: &[&str] = &[
     "chrome.panelHeader.commit",
     "chrome.panelHeaders",
     "chrome.statusBar",
+    "color.capabilities",
     "easing.state",
     "effects.bindings",
     "effects.registry",

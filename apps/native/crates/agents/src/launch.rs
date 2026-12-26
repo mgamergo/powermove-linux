@@ -328,17 +328,15 @@ impl Environment {
             .flatten()
             .filter(|path| executable(path))
     }
-    /// The run's tool server: the running app, given the run's grant token so
-    /// its tools act as that run (main's per-run tool session).
-    fn mcp(&self, token: &str) -> (String, Vec<String>) {
+    /// The run's tool server: the running app. Its per-run grant travels in
+    /// the provider environment, never in this argv.
+    fn mcp(&self) -> (String, Vec<String>) {
         (
             self.executable.to_string_lossy().into_owned(),
             vec![
                 "--powermove-mcp".into(),
                 "--profile".into(),
                 self.profile.to_string_lossy().into_owned(),
-                "--agent-run".into(),
-                token.into(),
             ],
         )
     }
@@ -891,7 +889,7 @@ fn compatible(env: &Environment, request: Request, token: &str) -> Result<Handle
         .clone()
         .filter(|host| host.saved().is_some())
         .ok_or("Connect an API or local model in Settings to start chatting.")?;
-    let (command, args) = env.mcp(token);
+    let (command, args) = env.mcp();
     let mut tool_env = env.vars.clone();
     tool_env.insert(crate::MCP_GRANT_ENV.into(), token.into());
     let allowed = if request.access == Access::Editor {
@@ -965,14 +963,14 @@ fn claude(
     automated: bool,
     keep: bool,
 ) -> Result<Handle, String> {
-    let spec = claude_spec(env, request.workspace.clone())?;
-    let vars = &spec.env;
+    let mut spec = claude_spec(env, request.workspace.clone())?;
     let workspace = request.workspace.clone();
     let run = request.run.clone();
     // `--resume` of a session Claude Code no longer has fails the run:
     // without its transcript the run starts a new session.
     let resume = resume.filter(|r| {
-        vars.get("CLAUDE_CONFIG_DIR")
+        spec.env
+            .get("CLAUDE_CONFIG_DIR")
             .is_some_and(|home| claude_session_saved(Path::new(home), &workspace, &r.session))
     });
     let warm = (keep && request.access != Access::Editor)
@@ -987,13 +985,15 @@ fn claude(
             )
         })
         .transpose()?;
-    let token = warm.as_ref().map_or(token, |w| w.connection());
+    let mcp_token = warm.as_ref().map_or(token, |w| w.connection());
+    spec.env
+        .insert(crate::MCP_GRANT_ENV.into(), mcp_token.into());
     let fallback = resume.as_ref().map(|resume| {
-        let mut fresh = claude_options(env, request.clone(), token, user_mcp, None);
+        let mut fresh = claude_options(env, request.clone(), user_mcp, None);
         fresh.automated = automated;
         (fresh, resume.fence(env, Provider::Claude))
     });
-    let mut options = claude_options(env, request, token, user_mcp, resume);
+    let mut options = claude_options(env, request, user_mcp, resume);
     options.automated = automated;
     options.launch_fenced(spec, run, authority, fallback, warm)
 }
@@ -1067,11 +1067,10 @@ fn claude_session_saved(home: &Path, workspace: &Path, session: &str) -> bool {
 fn claude_options(
     env: &Environment,
     request: Request,
-    token: &str,
     user_mcp: &crate::user_mcp::Loaded,
     resume: Option<Resume>,
 ) -> claude_launch::Options {
-    let (command, args) = env.mcp(token);
+    let (command, args) = env.mcp();
     let additional = request.additional();
     let prefix = |tools: &[String]| {
         tools
@@ -1118,7 +1117,7 @@ pub fn system_prompts(
     request: &Request,
 ) -> Result<Vec<(&'static str, String)>, String> {
     let authority = Authority::new(request.access, request.approval, request.computer_consent)?;
-    let claude = claude_options(env, request.clone(), "synthetic", &Default::default(), None)
+    let claude = claude_options(env, request.clone(), &Default::default(), None)
         .system_prompt(&authority);
     Ok(vec![
         ("claude", claude),
@@ -1153,7 +1152,7 @@ fn codex_app(
     let executable = env
         .binary(Runtime::Codex)
         .ok_or_else(|| missing("ChatGPT"))?;
-    let (command, args) = env.mcp(token);
+    let (command, args) = env.mcp();
     let mut vars = env.codex_vars()?;
     vars.insert(crate::MCP_GRANT_ENV.into(), token.into());
     let spec = ProcessSpec {
@@ -1209,10 +1208,10 @@ fn codex_spec(env: &Environment, request: &Request) -> Result<ProcessSpec, Strin
     })
 }
 
-fn native_server(env: &Environment, token: &str) -> Value {
-    let (command, args) = env.mcp(token);
+fn native_server(env: &Environment) -> Value {
+    let (command, args) = env.mcp();
     json!({
-        "command":command,"args":args,"required":true,"startup_timeout_sec":30,
+        "command":command,"args":args,"env_vars":[crate::MCP_GRANT_ENV],"required":true,"startup_timeout_sec":30,
         "tool_timeout_sec":TOOL_TIMEOUT_SECONDS,"default_tools_approval_mode":"approve"
     })
 }
@@ -1286,6 +1285,8 @@ pub fn prewarm(
     };
     let mut warm =
         transport::Warm::new(env, &request, &spec, &servers.servers, resume.as_ref(), "")?;
+    spec.env
+        .insert(crate::MCP_GRANT_ENV.into(), warm.connection().into());
     let run = if request.provider == Provider::Claude {
         let authority = Authority::new(request.access, request.approval, false)?;
         if let Some(saved) = &resume
@@ -1297,7 +1298,7 @@ pub fn prewarm(
         {
             return Ok(());
         }
-        let options = claude_options(env, request, warm.connection(), &servers, resume);
+        let options = claude_options(env, request, &servers, resume);
         let files = RunFiles::new(&spec.cwd).map_err(|e| e.to_string())?;
         spec.args = options.argv(&authority, &files)?;
         warm.files = Some(files);
@@ -1306,7 +1307,7 @@ pub fn prewarm(
         Some(project_run(
             &request,
             "",
-            native_server(env, warm.connection()),
+            native_server(env),
             &servers,
             resume,
             false,
@@ -1327,7 +1328,7 @@ fn codex_project(
     automated: bool,
     keep: bool,
 ) -> Result<Handle, String> {
-    let spec = codex_spec(env, &request)?;
+    let mut spec = codex_spec(env, &request)?;
     let warm = keep
         .then(|| {
             transport::Warm::new(
@@ -1340,6 +1341,13 @@ fn codex_project(
             )
         })
         .transpose()?;
+    let mut exec_spec = spec.clone();
+    exec_spec
+        .env
+        .insert(crate::MCP_GRANT_ENV.into(), token.into());
+    let mcp_token = warm.as_ref().map_or(token, |w| w.connection());
+    spec.env
+        .insert(crate::MCP_GRANT_ENV.into(), mcp_token.into());
     let instructions = codex_instructions(&request);
     let before_spawn = resume.as_ref().map(|resume| {
         let fence = resume.fence(env, Provider::Chatgpt);
@@ -1353,7 +1361,7 @@ fn codex_project(
             },
         ) as transport::BeforeSpawn
     });
-    let powermove = native_server(env, warm.as_ref().map_or(token, |w| w.connection()));
+    let powermove = native_server(env);
     let run = project_run(
         &request,
         &instructions,
@@ -1362,7 +1370,7 @@ fn codex_project(
         resume,
         automated,
     );
-    let mcp_config = native_server(env, token)
+    let mcp_config = native_server(env)
         .as_object()
         .unwrap()
         .iter()
@@ -1374,7 +1382,6 @@ fn codex_project(
         })
         .collect::<Vec<_>>();
     let user_servers = user_mcp.codex_table();
-    let exec_spec = spec.clone();
     let mut accepted = Vec::<transport::Direction>::new();
     let profile = env.profile.clone();
     let mut sign_in = crate::workspace::sign_in_mark(&profile, Provider::Chatgpt);
