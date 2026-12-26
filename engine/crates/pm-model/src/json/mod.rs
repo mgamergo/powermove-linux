@@ -357,3 +357,16 @@ impl From<Map> for Value {
         Value::Object(map)
     }
 }
+
+#[macro_export]
+macro_rules! json {
+    (null) => { $crate::json::Value::Null };
+    ([ $($item:tt),* $(,)? ]) => { $crate::json::Value::Array(vec![ $( $crate::json!($item) ),* ]) };
+    ({ $($key:literal : $value:tt),* $(,)? }) => {{
+        #[allow(unused_mut)]
+        let mut map = $crate::json::Map::new();
+        $( map.insert($key, $crate::json!($value)); )*
+        $crate::json::Value::Object(map)
+    }};
+    ($other:expr) => { $crate::json::Value::from($other) };
+}

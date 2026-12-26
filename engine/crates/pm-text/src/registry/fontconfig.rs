@@ -71,6 +71,7 @@ fn unique_font_bytes<'a>(fonts: impl IntoIterator<Item = &'a FontBytes>) -> u64 
 struct InstalledFace {
     family: String,
     aliases: Vec<String>,
+    #[allow(dead_code)]
     style: String,
     file: PathBuf,
     index: u32,

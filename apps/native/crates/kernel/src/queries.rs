@@ -1023,7 +1023,7 @@ mod tests {
         };
         let ops = [order];
         current.apply_ops_at(&ops, 2).unwrap();
-        queries.apply(&ops, 1, &current);
+        queries.apply(&ops, 1, 2, &current);
         let containers = |doc: &Document| {
             let pm_model::NodeKind::Object(map) = doc.root().unwrap().kind() else {
                 unreachable!();
@@ -1040,7 +1040,7 @@ mod tests {
         )
         .unwrap();
         // A missed revision must replace the mirror and invalidate the old index.
-        queries.apply(&[], 3, &Document::new(Some(replacement), 4));
+        queries.apply(&[], 3, 4, &Document::new(Some(replacement), 4));
         assert_eq!(position(&mut queries), Some(56.));
     }
 }

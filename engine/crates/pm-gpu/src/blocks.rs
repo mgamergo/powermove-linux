@@ -27,6 +27,7 @@ const SMALLEST: u64 = 4 << 20;
 const IDLE_FRAMES: u64 = 8;
 
 struct Block<M> {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     memory: M,
     bytes: u64,
     /// The frame it was last given back in.

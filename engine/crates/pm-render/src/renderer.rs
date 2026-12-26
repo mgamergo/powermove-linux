@@ -3570,21 +3570,28 @@ mod vector_trim_tests {
         // Each frame's rasters are gone once the next is drawn.
         playing.set_vector_cache_budget(1 << 20, 4096);
         for frame in 0..6 {
-            let kept = playing.pool.blocks().idle_bytes();
-            assert!(frame < 2 || kept > 0, "frame {frame} reuses memory");
+            #[cfg(target_os = "macos")]
+            {
+                let kept = playing.pool.blocks().idle_bytes();
+                assert!(frame < 2 || kept > 0, "frame {frame} reuses memory");
+            }
             assert!(draw(&mut playing, frame) == draw(&mut renderer(), frame), "frame {frame}");
         }
-        // Counted with the pool's targets, and freed with them.
-        let idle = |r: &Renderer| r.pool.blocks().idle_bytes();
-        let (kept, total) = (idle(&playing), playing.target_pool_bytes());
-        assert!(kept > 0 && total >= kept);
-        playing.pool.blocks().trim(kept / 2);
-        assert!(idle(&playing) <= kept / 2);
-        assert_eq!(playing.target_pool_bytes(), total - kept + idle(&playing));
-        playing.set_playback_target_budget(24 << 20, 24 << 20, 0);
-        assert!(idle(&playing) <= 36 << 20, "a smaller grant");
-        playing.trim(0);
-        assert_eq!(idle(&playing), 0, "memory pressure, or playback stopped");
+        // Counted with the pool's targets, and freed with them (Metal heap
+        // block pooling is macOS-only; Linux still verifies bit-exact frames above).
+        #[cfg(target_os = "macos")]
+        {
+            let idle = |r: &Renderer| r.pool.blocks().idle_bytes();
+            let (kept, total) = (idle(&playing), playing.target_pool_bytes());
+            assert!(kept > 0 && total >= kept);
+            playing.pool.blocks().trim(kept / 2);
+            assert!(idle(&playing) <= kept / 2);
+            assert_eq!(playing.target_pool_bytes(), total - kept + idle(&playing));
+            playing.set_playback_target_budget(24 << 20, 24 << 20, 0);
+            assert!(idle(&playing) <= 36 << 20, "a smaller grant");
+            playing.trim(0);
+            assert_eq!(idle(&playing), 0, "memory pressure, or playback stopped");
+        }
     }
 }
 

@@ -920,7 +920,8 @@ impl TimelineIndex {
             ]
             .into_iter()
             .any(|key| field(key).is_some_and(animated))
-                || matches!(remap.map(Node::kind), Some(NodeKind::Number(_) | NodeKind::Bool(true))),
+                || number(remap).unwrap_or(0.) != 0.
+                || boolean(remap),
             collapsed: string(layer.get("type")).as_deref() == Some("group")
                 || !matches!(
                     layer.get("collapsed").map(Node::kind),
