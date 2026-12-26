@@ -186,10 +186,14 @@ impl TimelineModel {
                 continue;
             }
             let mut ancestor = l.group.as_deref();
+            let mut seen = HashSet::from([l.id.as_str()]);
             let mut nested = false;
             while let Some(gid) = ancestor {
                 if base.contains(gid) {
                     nested = true;
+                    break;
+                }
+                if !seen.insert(gid) {
                     break;
                 }
                 ancestor = self.index.layer(gid).and_then(|g| g.group.as_deref());
@@ -215,32 +219,54 @@ impl TimelineModel {
         let mut occupied_end = f64::NEG_INFINITY;
         for l in clips {
             let (from, duration) = self.index.strip_span(l);
+            let to = from + duration;
             if deleted.contains(l.id.as_str()) {
                 let start = from.max(occupied_end);
-                let end = from + duration;
-                if end > start {
-                    if let Some(last) = removed.last_mut()
-                        && start <= last.1
-                    {
-                        last.1 = last.1.max(end);
-                    } else {
-                        removed.push((start, end));
+                if to > start {
+                    // Merge into sorted disjoint intervals (a prior surviving
+                    // clip may have split an interval past `start`).
+                    removed.push((start, to));
+                    removed.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(removed.len());
+                    for (s, e) in removed.drain(..) {
+                        if let Some(last) = merged.last_mut()
+                            && s <= last.1
+                        {
+                            last.1 = last.1.max(e);
+                        } else {
+                            merged.push((s, e));
+                        }
                     }
+                    removed = merged;
                 }
             } else {
-                // Only time vacated outside surviving clips ripples; transition
-                // overlap covered by `l` was never vacated.
-                for (_, end) in &mut removed {
-                    *end = end.min(from);
+                // Subtract this surviving clip's occupied span from vacated
+                // ranges while keeping any vacated portion after `to` for later
+                // clips.
+                let mut next = Vec::with_capacity(removed.len() + 1);
+                for (s, e) in removed.drain(..) {
+                    if e <= from || s >= to {
+                        next.push((s, e));
+                    } else {
+                        if s < from {
+                            next.push((s, from));
+                        }
+                        if e > to {
+                            next.push((to, e));
+                        }
+                    }
                 }
-                removed.retain(|(start, end)| end > start);
-                occupied_end = occupied_end.max(from + duration);
-                let shift: f64 = removed.iter().map(|(s, e)| e - s).sum();
+                removed = next;
+                occupied_end = occupied_end.max(to);
+                let shift: f64 = removed
+                    .iter()
+                    .map(|&(s, e)| (e.min(from) - s).max(0.))
+                    .sum();
                 if shift > 0. {
                     // A locked clip is a barrier. A deletion farther along may
                     // start a fresh ripple, but this one cannot cross the lock.
                     if !self.can_move_strip(l) {
-                        removed.clear();
+                        removed.retain(|&(s, _)| s >= to);
                         continue;
                     }
                     let members = self.index.expanded_ids(std::slice::from_ref(&l.id));
@@ -273,7 +299,7 @@ impl TimelineModel {
                         connected.push(audio.id.as_str());
                     }
                     if blocked {
-                        removed.clear();
+                        removed.retain(|&(s, _)| s >= to);
                     } else {
                         shifts.extend(connected.into_iter().map(|id| (id, shift)));
                     }
