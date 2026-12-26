@@ -245,7 +245,13 @@ impl PlaybackQuality {
         // The policy drops a sample it cannot use, and this clock must not move
         // for one: six of them would step past the run gap and restart the
         // warm-up in the middle of a run.
-        if !cost_ms.is_finite() || !content_ms.is_finite() {
+        if !cost_ms.is_finite()
+            || cost_ms < 0.
+            || !gpu_ms.is_finite()
+            || gpu_ms < 0.
+            || !content_ms.is_finite()
+            || content_ms <= 0.
+        {
             return false;
         }
         let before = self.scale(policy::Moment::Playing);
@@ -259,9 +265,10 @@ impl PlaybackQuality {
             step += policy::NEW_RUN_S;
         }
         self.clock += step;
-        self.auto.record_play(
+        let gpu_ms = gpu_ms.min(cost_ms);
+        self.auto.record_play_serial(
             policy::PlayCost {
-                cpu_ms: cost_ms,
+                cpu_ms: (cost_ms - gpu_ms).max(0.),
                 gpu_ms,
             },
             content_ms,

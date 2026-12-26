@@ -609,8 +609,36 @@ impl AutoPlay {
         self.behind[stage] >= if steady { 1. } else { BEHIND_PLAYS } * frame_ms
     }
     /// The resolution to go to for a stage that is behind, if one helps.
-    fn relief(&self, cost: PlayCost, frame_ms: f64) -> Option<usize> {
+    fn relief(&self, cost: PlayCost, frame_ms: f64, serial: bool) -> Option<usize> {
         let lower = self.level + 1..PLAY_SCALES.len();
+        if serial {
+            let total = cost.cpu_ms + cost.gpu_ms;
+            let predicted = |l: usize| {
+                let there = self.cost_at(l, cost);
+                there.cpu_ms + there.gpu_ms
+            };
+            if let Some(level) = lower
+                .clone()
+                .find(|&l| predicted(l) < PLAY_FITS * frame_ms)
+            {
+                return Some(level);
+            }
+            if let Some(lowest) = lower.clone().last()
+                && predicted(lowest) < CPU_HELPED * total
+            {
+                return Some(lowest);
+            }
+            let here = self.cpu_at[self.level]?;
+            return lower
+                .into_iter()
+                .find(|l| self.cpu_at[*l].is_none_or(|there| there < CPU_HELPED * here))
+                .or_else(|| {
+                    (0..self.level).find(|&l| {
+                        self.cpu_at[l].is_some_and(|there| here >= CPU_HELPED * there)
+                            && predicted(l) < PLAY_FITS * frame_ms
+                    })
+                });
+        }
         if self.slow(1, frame_ms) {
             return lower
                 .clone()
@@ -630,7 +658,7 @@ impl AutoPlay {
                 })
             })
     }
-    fn record(&mut self, cost: PlayCost, frame_ms: f64, at_s: f64) {
+    fn record(&mut self, cost: PlayCost, frame_ms: f64, at_s: f64, serial: bool) {
         if self
             .last
             .is_none_or(|last| !(at_s - last).is_finite() || at_s - last > NEW_RUN_S)
@@ -653,13 +681,19 @@ impl AutoPlay {
                 .map_or(cost.gpu_ms, |ms| ms + (cost.gpu_ms - ms) / 4.),
         );
         let mask = (1u32 << QUICK_PLAYS) - 1;
-        for (stage, took) in [cost.cpu_ms, cost.gpu_ms].into_iter().enumerate() {
+        let stages = if serial {
+            let total = cost.cpu_ms + cost.gpu_ms;
+            [total, total]
+        } else {
+            [cost.cpu_ms, cost.gpu_ms]
+        };
+        for (stage, took) in stages.into_iter().enumerate() {
             let behind = &mut self.behind[stage];
             *behind = (*behind + (took - frame_ms).min(frame_ms)).max(0.);
             self.missed[stage] = ((self.missed[stage] << 1) | u32::from(took > frame_ms)) & mask;
         }
         if self.slow(0, frame_ms) || self.slow(1, frame_ms) {
-            match self.relief(cost, frame_ms) {
+            match self.relief(cost, frame_ms, serial) {
                 Some(level) => self.go(level),
                 // Nowhere helps: the frames that miss are dropped.
                 None => (self.behind, self.missed) = ([0.; 2], [0; 2]),
@@ -668,7 +702,12 @@ impl AutoPlay {
         }
         for level in 0..self.level {
             let there = self.cost_at(level, cost);
-            let fits = there.cpu_ms.max(there.gpu_ms) < PLAY_FITS * frame_ms;
+            let took = if serial {
+                there.cpu_ms + there.gpu_ms
+            } else {
+                there.cpu_ms.max(there.gpu_ms)
+            };
+            let fits = took < PLAY_FITS * frame_ms;
             self.fitting[level] = ((self.fitting[level] << 1) | u32::from(fits)) & mask;
         }
         self.plays = (self.plays + 1).min(QUICK_PLAYS);
@@ -769,6 +808,23 @@ impl AutoQuality {
     /// `frame_ms`; drawn at `at_s` (seconds). One drawn at a resolution Auto
     /// has left since (or never chose: a fixed quality) is not judged.
     pub fn record_play(&mut self, cost: PlayCost, frame_ms: f64, scale: f64, at_s: f64) {
+        self.record_play_mode(cost, frame_ms, scale, at_s, false);
+    }
+    /// [`Self::record_play`] for a synchronous viewer whose frames wait for
+    /// render and display work in series: total frame time (`cpu_ms + gpu_ms`)
+    /// is judged against `frame_ms`, while `gpu_ms` scales with pixels.
+    #[cfg(target_os = "linux")]
+    pub fn record_play_serial(&mut self, cost: PlayCost, frame_ms: f64, scale: f64, at_s: f64) {
+        self.record_play_mode(cost, frame_ms, scale, at_s, true);
+    }
+    fn record_play_mode(
+        &mut self,
+        cost: PlayCost,
+        frame_ms: f64,
+        scale: f64,
+        at_s: f64,
+        serial: bool,
+    ) {
         let valid = |ms: f64| ms.is_finite() && ms >= 0.;
         if valid(cost.cpu_ms)
             && valid(cost.gpu_ms)
@@ -776,7 +832,7 @@ impl AutoQuality {
             && frame_ms > 0.
             && scale.min(1.) == PLAY_SCALES[self.play.level]
         {
-            self.play.record(cost, frame_ms, at_s);
+            self.play.record(cost, frame_ms, at_s, serial);
         }
     }
 }
