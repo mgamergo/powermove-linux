@@ -115,8 +115,9 @@ fn reads_of_the_history_publish_nothing() {
         )
     };
     assert!(!holds());
-    call(opacity(40.0));
     let events = kernel.subscribe();
+    call(opacity(40.0));
+    assert!(events.recv_timeout(Duration::from_secs(5)).is_ok());
     assert!(holds());
     call(Call::History(HistoryCall::Mark));
     call(Call::History(HistoryCall::TurnBefore {
