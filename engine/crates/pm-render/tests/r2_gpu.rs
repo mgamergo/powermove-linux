@@ -190,13 +190,13 @@ fn shader_cache_ignores_unused_time_and_preserves_animated_output() {
 }
 
 const ADVERSARIAL: &str = r#"
-void mainImage(out vec4 c, in vec2 p) {
-    ivec2 xy = ivec2(floor(p));
+void main() {
+    ivec2 xy = ivec2(gl_FragCoord.xy);
     float alternating = ((xy.x ^ xy.y) & 1) != 0 ? 12.0 : -0.75;
     float marker = xy == ivec2(3, 7) ? 7.0 : 0.0;
     float tiny = uintBitsToFloat(0x33800000u);
     float minusZero = uintBitsToFloat(0x80000000u);
-    c = vec4(alternating, marker, xy.y % 2 == 0 ? tiny : minusZero, 1.0);
+    fragColor = vec4(alternating, marker, xy.y % 2 == 0 ? tiny : minusZero, 1.0);
 }
 "#;
 

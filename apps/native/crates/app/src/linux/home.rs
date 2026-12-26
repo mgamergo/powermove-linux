@@ -401,6 +401,27 @@ impl LinuxHome {
         cx.notify();
     }
 
+    pub(crate) fn create_from(
+        &mut self,
+        project: new_project::NewProject,
+        media: crate::new_from_media::Media,
+        cx: &mut Context<Self>,
+    ) {
+        if self.controller.create_named(project).is_err() {
+            self.notice = Some("The project couldn’t be created.".into());
+            cx.notify();
+            return;
+        }
+        self.import = Some(crate::media_import::HomeImport::from_dropped_paths(media.paths));
+        self.pump(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn say(&mut self, text: Option<String>, cx: &mut Context<Self>) {
+        self.notice = text;
+        cx.notify();
+    }
+
     pub(crate) fn show_notice(&mut self, text: String, cx: &mut Context<Self>) {
         self.notice = Some(text);
         cx.notify();
@@ -1999,7 +2020,7 @@ mod tests {
         seed(cx, &home, vec![row("p1", "Launch Film", None)]);
         vcx.update(|_, cx| {
             let _ = home.update(cx, |home, cx| {
-                let png = crate::region_attach::encode_png(1, 1, &[255, 0, 0, 255]).unwrap();
+                let png = crate::comment_attach::encode_png(1, 1, &[255, 0, 0, 255]).unwrap();
                 let image = Arc::new(Image::from_bytes(ImageFormat::Png, png));
                 home.posters.insert("p1".into(), (None, Some(image)));
                 home.pump(cx);

@@ -12,6 +12,8 @@ tempfile = "3"
 pm-glsl = { path = "../../../../engine/crates/pm-glsl" }
 pm-fx-defs = { path = "../../../../engine/crates/pm-fx-defs" }
 pm-scene3d = { path = "../scene3d" }
+pm-code3d = { path = "../code3d" }
+pm-modeling = { path = "../modeling" }
 pm-panel-studio3d = { path = "../panel-studio3d" }
 pm-kernel = { path = "../kernel" }
 pm-shell = { path = "../shell" }
@@ -20,6 +22,7 @@ pm-builtins = { path = "../builtins" }
 pm-text = { path = "../../../../engine/crates/pm-text", default-features = false, features = ["system"] }
 pm-runtime-v8 = { path = "../runtime-v8" }
 pm-ext-history = { path = "../ext-history" }
+pm-store-host = { path = "../store-host" }
 pm-model = { path = "../../../../engine/crates/pm-model", features = ["serde-json"] }
 pm-captions = { path = "../../../../engine/crates/pm-captions" }
 serde = { version = "1", features = ["derive"] }
@@ -32,12 +35,14 @@ sha2 = "0.10"
 toml_edit = "0.25"
 base64 = "0.22"
 png = "0.18"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 pm-runtime-v8 = { path = "../runtime-v8", features = ["macos-sandbox"] }
 
 [dev-dependencies]
-pm-glsl = { path = "../../../../engine/crates/pm-glsl", features = ["test-admission"] }
+flate2 = "1"
+tar = "0.4"
 
 [features]
 # Synthetic large projects for the scale bench (pm_kernel::synthetic).

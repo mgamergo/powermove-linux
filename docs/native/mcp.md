@@ -58,14 +58,15 @@ window still shows. A windowless host uses slot 0.
   `thread_read` adds a live run's trace (`activity`, last 20,000 units) and open
   questions from the window's Agent panel (`Builtins::agent_thread_live`).
 
-Of the 68 tools, 52 have bodies in the app. The other 16 refuse with
-`not_available_in_this_build` and a reason. `mcp_transport.rs` holds this table to
+The tools below refuse with `not_available_in_this_build` and a reason; every
+other tool has a body in the app. `list_commands` answers without a window too,
+with the commands a script can run. `mcp_transport.rs` holds this table to
 the running binary in both directions.
 
 <!-- refused-tools -->
 | Tools | What is missing |
 |---|---|
-| `capture_panel`, `computer_use_panel`, `get_panel_state`, `get_workspace_state`, `interact_panel`, `list_commands`, `open_panel`, `run_command`, `set_panel_layout` | A window: only the headless `--powermove-mcp` host refuses these. The running app answers them on its main thread (`app/src/panel_bridge.rs`). |
+| `capture_panel`, `computer_use_panel`, `get_panel_state`, `get_workspace_state`, `interact_panel`, `open_panel`, `run_command`, `set_panel_layout` | A window: only the headless `--powermove-mcp` host refuses these. The running app answers them on its main thread (`app/src/panel_bridge.rs`). |
 | `store_install`, `store_library`, `store_publish`, `store_publish_prepare`, `store_uninstall`, `store_update` | Install and update: the Store serves no release signature yet (`GET /v1/store/releases/<id>/signature`, [store-host.md](store-host.md)), and public hashes come over the same channel as the bytes, so nothing can be verified. Library, uninstall and publish: main's provenance, update checks and publish confirmation aren't ported. |
 | `thread_launch`, `thread_send`, `thread_cancel` | A window: only the headless host refuses these. The app runs them on the window's Agent panel (`Builtins::agent_thread_control`). |
 | `orchestrator_capabilities`, `delegate_task`, `task_status`, `task_send`, `task_cancel`, `thread_watch`, `thread_unwatch`, `publish_visual_reply` | A window: only the headless host refuses these. The app runs them for the calling provider run (`--agent-run`) on its window's Agent panel (`builtins/src/agent_tasks.rs`). |
@@ -100,7 +101,7 @@ Schema identity does not mean that every tool body is implemented.
   calls, unknown methods and tool listing. The catalog response came from the
   frozen source; **no live project-tool body was captured**. The stored evidence
   says `projectToolsCaptured: false`. These are transport evidence, not 67
-  behavioral conformance proofs. Do not run the capture script against real data.
+  behavioral conformance proofs.
 * `source-pairs.mjs` executes tagged project-state/timeline bodies using
   synthetic services; `command-pairs.mjs` executes six tagged command bodies.
   Their expected outputs never come from native code. The latter imports the
@@ -209,8 +210,8 @@ and run squash; ordinary composition rollback cannot restore media bytes.
 `edit_video` supports insert, split, trim, move, speed, remove, separate_audio,
 audio and slip. Scratch planning preserves complete layer metadata, masks,
 effects, transitions and keyframe timing. Source-handle limits, embedded-audio
-retiming refusal, animated/remapped timing refusal, inherited group locks and
-protected hand edits are checked before publication. Errors apply no partial
+retiming refusal, animated/remapped timing refusal, and inherited group locks
+are checked before publication. Agents can change previously hand-edited values. Errors apply no partial
 work. The existing document identity, revision, rollback and history-group guards
 also cover these edits.
 
@@ -237,12 +238,11 @@ their respective host coordinators. Store reads and inert built-in fork staging
 now have concrete adapters; generic registry inventory remains insufficient for
 the other contracts.
 
-Acceptance integration: **do not use `edit_video` as W033.unavailable**.
 `render_frames` has an adapter but remains unavailable without EngineHook;
 `get_workspace_state` remains pending in every standalone configuration. Other
 stable pending choices are `import_media`, `replace_media`, `edit_3d`,
 `generate_captions`, `capture_panel`, `computer_use_panel` and the Store/agent
-families. This lane does not edit pm-acceptance.
+families.
 
 ## Wave 3 backing audit and native bindings
 
@@ -383,17 +383,21 @@ returns the full ShellReply so app callers can present recovery-copy decisions.
    timeline read refreshes that observation. If newer work arrived after this
    run edited, the run becomes interleaved; reading never makes foreign work
    eligible for rollback or grouping. No-op batches do not mark the run changed.
-5. `finish_session(commit:true)` groups an uninterrupted run using actor-bound
+5. A client that never calls `start_session` gets a session on its first tool
+   call. Each script is then kept as its own Undo step, also after a disconnect,
+   and leaving takes nothing back. Steps 6 and 7 describe a session the client
+   opened itself.
+6. `finish_session(commit:true)` groups an uninterrupted run using actor-bound
    `HistoryCall::Squash`. Interleaved/folded runs keep normal history entries.
    Kernel::handle owns the journal/publication boundary before acknowledgement;
    MCP does not keep a second history store.
-6. `rollback_changes`, a false finish and disconnect attempt guarded snapshot
+7. `rollback_changes`, a false finish and disconnect attempt guarded snapshot
    restore. The document identity and revision must still match, no foreign
    edits may have been observed, and no kernel entry may be open. Restore uses
    validated `Call::Restore`, adds an undoable restore entry and publishes
    through the kernel's journal boundary. Refusal preserves all work. Disconnect logs a
    refusal; the client is already gone. Undo can recover a successful rollback.
-7. Finish archives extension staging under `mcp-archives/<runId>/extensions`;
+8. Finish archives extension staging under `mcp-archives/<runId>/extensions`;
    false finish/disconnect archives the whole run under
    `mcp-archives/<runId>/workspace`. Committed artifacts/API/input files stay
    in the original run directory. No authored workspace file is deleted.
@@ -528,8 +532,7 @@ because this fresh checkout lacked v1.3.0, then the full run passed after fetchi
 it. No kernel source change was required.
 
 `service-pairs.mjs` executes actual tagged effect-validator and Store gateway
-bodies. `fork-pairs.mjs` executes actual tagged manifest/fork bodies against
-isolated synthetic resources. Expected results never come from native output.
+bodies. Expected results never come from native output.
 Tests cover app/editor access, an unchanged foreign-edit baseline, explicit
 missing hosts, Store errors and byte caps, encoded source routes, manifest
 v1–3 admission, pristine bytes, no overwrite, inert publication and archival on
@@ -569,16 +572,12 @@ explicit synthetic services. `engine-pairs.mjs` executes tagged media orchestrat
 with synthetic decoder/process seams; native Rust plans/results are compared to
 its outputs. Those image bytes prove transport integrity, not Metal/FFmpeg pixel
 correctness. The checked-in PNG/JPEG fixture contains only synthetic flat colour.
-`scene-v1.2.0.json` and `export-v1.2.0.json` are generated by tagged code and the
+`export-v1.2.0.json` was generated by tagged code and the
 tag's Zod 4.6.5, never by native output. The 3D fixtures canonicalize object-key
 ordering before digesting, matching pm-model's documented unordered-object
 semantics; arrays retain their order. No live app/profile/project was captured.
 
-After `bun install --frozen-lockfile` at the repository root, run
-`node apps/native/crates/mcp/scripts/scene-fixtures.mjs` to regenerate both.
-The generators use the registry workspace's pinned Zod 4.6.5. An optional
-`PM_ORACLE_MODULE_ROOT` selects another npm prefix with the same Zod version.
-Ordinary Rust tests consume the committed fixtures and require only Node with
+Rust tests consume the committed fixtures and require only Node with
 `stripTypeScriptTypes`, not npm or Zod. The frozen 67-tool catalog and stored
 installed transport replay remain unchanged.
 
@@ -605,19 +604,10 @@ assertions use `dispatch`; actual `call`/JSON-RPC tests assert the wire content.
 JSON-RPC also treats null tool arguments as `{}`, matching the tag's `?? {}`;
 arrays/nonobjects still receive the protocol-level invalid-arguments response.
 
-`scripts/error-pairs.mjs` executes the actual tagged external-session class and
-bridge admission method. Its committed fixture records **209 refusals**, covering
+`fixtures/error-precedence-v1.2.0.json`, recorded from the actual tagged
+external-session class and bridge admission method, holds **209 refusals**, covering
 all 67 tool names across closed/no-session/planning/app access and competing
-argument errors, plus session parser cases and unknown tools. The oracle uses
-Zod **4.6.5** and the registry workspace's TypeScript compiler for the session
-constructor's parameter properties. Ordinary Rust tests consume the committed
-cases. The generator rejects unexpected TypeError/ReferenceError failures.
-Run the following from the repository root after installing the workspace
-dependencies. Omit `--write` to check the fixture without changing it.
-
-```sh
-node apps/native/crates/mcp/scripts/error-pairs.mjs --write
-```
+argument errors, plus session parser cases and unknown tools.
 
 External session admission now precedes ordinary body/schema validation. The
 publish and direct-timeline-import exceptions retain their tagged gate order;
@@ -936,12 +926,8 @@ Commands below run from the repository root after sourcing the activation script
 | `cargo fmt --manifest-path apps/native/crates/mcp/backends/Cargo.toml -- --check` | Clean. |
 | `node apps/native/crates/mcp/scripts/main-oracle.mjs` | 68 current tool names/descriptions/schemas identical. |
 | `node apps/native/crates/mcp/scripts/tag-oracle.mjs` | 67 historical tool names/descriptions/schemas identical. |
-| `node apps/native/crates/mcp/scripts/main-error-pairs.mjs` | 213 current source gate/parser refusals unchanged. |
-| `node apps/native/crates/mcp/scripts/error-pairs.mjs` | 209 historical source gate/parser refusals unchanged. |
 
-The last two optional fixture checks use the root workspace dependencies.
-Normal Rust regressions run the pinned source probes with Node’s built-in
-TypeScript stripping and use the committed parser fixtures.
+Node 24's TypeScript stripping runs source oracles in tests only.
 No test invokes a real external-client registration or live provider.
 
 Earlier validation exposed an untouched kernel event-order race in the default
@@ -997,7 +983,6 @@ The Settings host must bind the native adapter and existing review/apply APIs to
 its command registry and consent UI. That registry/native shell is outside this
 lane's owned files. Actual installed-client restart, both signed architectures,
 configuration environment selection and descendant drainage remain Mac checks.
-No A02 or other main-delta row is marked fully closed by this component alone.
 
 ### Target any composition
 

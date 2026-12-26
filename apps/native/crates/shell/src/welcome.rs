@@ -170,123 +170,6 @@ pub struct Frame {
     /// under it, sending `choose:<id>`. Tab gives each the keys in turn and
     /// Space presses it; Return stays the default's.
     pub tiles: bool,
-    /// The choices are checkboxes, not radios: every id here shows the
-    /// accent's check, and a press sends `choose:<id>` to toggle it.
-    pub multi: bool,
-    pub picks: Vec<String>,
-    /// A request for the agent, editable, in the picture's place (the
-    /// editor mash): the Agent panel on the stage's other half, its
-    /// composer holding the request.
-    pub request: Option<Request>,
-    /// The agent at work on a request sent earlier in onboarding: its
-    /// button in the window's top-right corner, sending `agent` (back to
-    /// the request and its progress).
-    pub agent: Option<AgentButton>,
-    /// A step of onboarding's "Your interface" section: the field turns
-    /// violet and the section's accent takes the buttons and picks.
-    pub section: bool,
-    /// What a section will ask, in order: a card of numbered rows.
-    pub numbered: Vec<String>,
-    /// Chips under the line, grouped by what they come from (an editor's
-    /// strengths): a press sends `chip:<id>`; a picked one is filled with
-    /// the accent and checked.
-    pub chips: Vec<ChipGroup>,
-    /// The agent's plan for a sent request: its tasks and how far each is.
-    pub tasks: Option<Tasks>,
-}
-/// One line of chips, after its mark.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ChipGroup {
-    /// An app mark (`app:…`) or a symbol, as `Choice::mark`.
-    pub mark: Option<String>,
-    pub chips: Vec<Chip>,
-}
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Chip {
-    pub id: String,
-    pub label: String,
-    pub picked: bool,
-}
-/// A plan as a card of rows: its heading ("Sonnet 5.5’s plan · 2 of 6"),
-/// then each task with its state.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Tasks {
-    pub title: String,
-    pub items: Vec<(String, TaskState)>,
-}
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum TaskState {
-    #[default]
-    Queued,
-    Working,
-    Done,
-}
-/// The agent request on the stage's other half: the Agent panel's composer
-/// alone, one to one with it (its surface, draft and row of "+", the model
-/// and reasoning pill, and Send). Typed edits send `field:request:<text>`,
-/// Send sends `send`. Once sent, the editor preview generates in its place
-/// (`sent`).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Request {
-    /// The composer's name, read by VoiceOver.
-    pub title: String,
-    pub text: String,
-    /// A new revision puts `text` into the field even while it is typed in.
-    pub revision: u64,
-    /// The pill's model part: the model's name and its provider's mark,
-    /// and the models its menu offers (`choose:<id>`), the chosen ticked.
-    pub model: String,
-    pub mark: Option<String>,
-    pub models: Vec<MenuRow>,
-    /// The pill's reasoning part: the level's name, and the model's levels
-    /// (`effort:<id>`). Empty for a model with no levels.
-    pub effort: Option<String>,
-    pub efforts: Vec<MenuRow>,
-    /// Send can run now: the model is connected and there is a request.
-    /// Otherwise its square stays dim and presses nothing.
-    pub can_send: bool,
-    /// The field's hint while it is empty.
-    pub placeholder: String,
-    pub sent: Option<Sent>,
-}
-/// One row of a composer pill's menu.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct MenuRow {
-    /// The action a press sends.
-    pub action: String,
-    pub label: String,
-    pub mark: Option<String>,
-    pub checked: bool,
-}
-/// A sent request: the editor preview (`welcome_view::preview`'s
-/// `mash:<ids>`) generating under the panel-build dots, and the agent's
-/// status over it.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Sent {
-    /// The agent at work on it, as its Agent panel shows the thread: every
-    /// step so far, oldest first. Empty until its window has started it.
-    pub feed: Vec<FeedLine>,
-    /// Its run is still going.
-    pub working: bool,
-    /// The editor's own Agent panel on the thread, as it draws now (its
-    /// window, working unseen behind the steps), at the window's scale.
-    pub live: Option<LiveImage>,
-    pub preview: String,
-    pub status: String,
-    /// A check forms under the dots in the preview's place: what it makes
-    /// shows once Powermove opens.
-    pub check: bool,
-}
-/// The agent's button in the window's top-right corner while it works.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct AgentButton {
-    /// VoiceOver's name and the tooltip ("Agent · Generating your interface").
-    pub label: String,
-    /// Words beside the mark, in the button ("Your interface · queued").
-    pub text: Option<String>,
-    /// What the agent is working through, shown in turn after the words
-    /// while a spinner turns in the mark's place.
-    pub steps: Vec<String>,
 }
 /// A plan's card, as the website draws it: its name, price and period, one
 /// line on who it is for, its features, its button.
@@ -358,25 +241,8 @@ impl Frame {
     }
 }
 
-/// v1.2.0's scene: duration in seconds and 1920 × 1080 stage.
+/// v1.2.0's scene, in seconds, on its 1920 × 1080 stage.
 pub const ANIMATION_SECONDS: f64 = 9.766666666666667;
-const STAGE: [f64; 2] = [1920., 1080.];
-
-/// The Powermove mark: anchors with incoming and outgoing tangents, centred.
-pub const MARK: [[f64; 6]; 12] = [
-    [-37.1115, 48.544, 21.9931, -6.7673, 0., 0.],
-    [-65.30264, 57.218, 0., 0., -3.92762, 1.208],
-    [-69.38743, 50.648, -2.8211, 2.988, 0., 0.],
-    [-42.2946, 21.9531, 0., 0., 14.7007, -15.5703],
-    [-12.4301, -33.6651, -4.8582, 20.8553, 0., 0.],
-    [-7.4817, -54.90751, 0., 0., 0.9693, -4.16062],
-    [0.3251, -54.83898, -0.8961, -4.17699, 0., 0.],
-    [3.6448, -39.3633, 0., 0., 5.2402, 24.4279],
-    [39.924, 24.2092, -18.366, -16.9375, 0., 0.],
-    [68.329, 50.405, 0., 0., 3.089, 2.849],
-    [64.539, 57.198, 4.047, 1.132, 0., 0.],
-    [30.516, 47.677, 0., 0., -22.1595, -6.2013],
-];
 
 #[derive(Clone, Copy)]
 struct Key {
@@ -490,17 +356,6 @@ pub fn mark_at(t: f64) -> Option<MarkState> {
         }
     })
 }
-/// Stage to window: scaled to fit, centred and clipped by the content area.
-pub fn fit_stage(window: [f64; 2]) -> (f64, [f64; 2]) {
-    let scale = (window[0] / STAGE[0]).min(window[1] / STAGE[1]);
-    (
-        scale,
-        [
-            (window[0] - STAGE[0] * scale) / 2.,
-            (window[1] - STAGE[1] * scale) / 2.,
-        ],
-    )
-}
 
 #[cfg(test)]
 mod tests {
@@ -536,13 +391,6 @@ mod tests {
         assert!((last - 1.67152).abs() < 1e-3);
     }
     #[test]
-    fn the_stage_fits_the_window_and_stays_centred() {
-        let (scale, origin) = fit_stage([900., 640.]);
-        assert!((scale - 900. / 1920.).abs() < 1e-9);
-        assert_eq!(origin[0], 0.);
-        assert!((origin[1] - (640. - 1080. * scale) / 2.).abs() < 1e-9);
-    }
-    #[test]
     fn return_never_activates_a_disabled_default() {
         let mut frame = Frame {
             buttons: vec![Button::new("continue", "Continue")],
@@ -569,29 +417,5 @@ mod tests {
         };
         assert_eq!(frame.stepped_choice(true), Some("tracks"));
         assert_eq!(frame.stepped_choice(false), None);
-    }
-}
-
-/// One step of the agent's work in a sent request's feed.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct FeedLine {
-    /// `thought`, `tool`, `answer`, or another step kind.
-    pub kind: String,
-    pub text: String,
-    pub running: bool,
-}
-
-/// A picture that changes as it is shown (a window drawn elsewhere), and
-/// its scale: frames compare by the picture itself, not its pixels.
-#[derive(Clone)]
-pub struct LiveImage(pub std::sync::Arc<gpui::RenderImage>, pub f32);
-impl PartialEq for LiveImage {
-    fn eq(&self, other: &Self) -> bool {
-        std::sync::Arc::ptr_eq(&self.0, &other.0) && self.1 == other.1
-    }
-}
-impl std::fmt::Debug for LiveImage {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("LiveImage")
     }
 }

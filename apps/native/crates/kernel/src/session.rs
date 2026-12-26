@@ -197,7 +197,7 @@ pub enum RecoveryDecision {
 pub struct SessionMetadata {
     pub handle: SessionHandle,
     pub destination: SessionDestination,
-    pub metadata: Value,
+    pub metadata: std::sync::Arc<Value>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionDestination {
@@ -434,7 +434,7 @@ pub(crate) struct Session {
     pub handle: SessionHandle,
     pub destination: Destination,
     pub lock: Option<FileLock>,
-    pub meta: Value,
+    pub meta: std::sync::Arc<Value>,
     pub rejected_history: Option<Value>,
     pub pending_save: Option<PendingSave>,
     /// A save whose file was installed but whose folder did not sync after
@@ -593,52 +593,54 @@ impl OpenJob {
         if (pre.decision != OpenDecision::Writable || pre.settled.unsynced.is_none())
             && path.is_file()
         {
-            pre.opened = Some(project_io::open_project(&path, OpenOptions::default()));
-            if let Some(Ok(opened)) = &pre.opened {
-                // The session holds, journals and recovers the upgraded state,
-                // so the verdict here is computed from it too.
-                let (document, history, upgraded) =
-                    open_upgrade(opened.document.clone(), opened.history.clone());
-                let hash = crate::model::file_hash(&document);
-                if let Some(dir) = self.journal_dir {
-                    let inputs = freshness(journal_inputs(&dir));
-                    if !inputs.is_empty() {
-                        let ws = opened
-                            .file
-                            .envelope
-                            .workspace
-                            .clone()
-                            .unwrap_or(Value::Null);
-                        let result = crate::journal::recover_from(
-                            &dir,
-                            Some(&hash),
-                            Some(crate::journal::Base {
-                                document: &document,
-                                history: Some(&history),
-                                workspace: Some(&ws),
-                            }),
-                        );
-                        if let Recovery::Recovered(found)
-                        | Recovery::Copy {
-                            recovered: found, ..
-                        } = &result
-                        {
-                            // The actor uses this to verify a recovery decision.
-                            found.document.canonical_hash();
-                        }
-                        pre.recovery = Some(FileRecovery {
-                            dir,
-                            inputs,
-                            workspace: ws,
-                            result,
-                        });
+            pre.opened = Some(project_io::open_project_deferred(&path, OpenOptions::default()));
+            if let Some(Ok(opened)) = &mut pre.opened
+                && let Some(dir) = self.journal_dir
+            {
+                let inputs = freshness(journal_inputs(&dir));
+                if !inputs.is_empty() {
+                    opened.ensure_history();
+                    // The session holds, journals and recovers the upgraded state,
+                    // so the verdict here is computed from it too.
+                    let (document, history, upgraded) =
+                        open_upgrade(opened.document.clone(), opened.history.clone());
+                    let hash = crate::model::file_hash(&document);
+                    let ws = opened
+                        .file
+                        .envelope
+                        .workspace
+                        .clone()
+                        .unwrap_or(Value::Null);
+                    let result = crate::journal::recover_from(
+                        &dir,
+                        Some(&hash),
+                        Some(crate::journal::Base {
+                            stored: &hash,
+                            document: &document,
+                            history: Some(&history),
+                            workspace: Some(&ws),
+                        }),
+                    );
+                    if let Recovery::Recovered(found)
+                    | Recovery::Copy {
+                        recovered: found, ..
+                    } = &result
+                    {
+                        // The actor uses this to verify a recovery decision.
+                        found.document.canonical_hash();
                     }
+                    pre.recovery = Some(FileRecovery {
+                        dir,
+                        inputs,
+                        workspace: ws,
+                        result,
+                    });
+                    pre.opened_state = PreludeState::Known(OpenedState {
+                        document,
+                        history,
+                        upgraded,
+                    });
                 }
-                pre.opened_state = PreludeState::Known(OpenedState {
-                    document,
-                    history,
-                    upgraded,
-                });
             }
         }
         pre
@@ -855,23 +857,28 @@ fn with_identity(mut v: Value, id: &str, name: Option<&str>) -> Value {
     }
     v
 }
-/// The opened project's canonical document (the base recovery replays onto).
-/// A file's is shared, not copied.
+/// The opened project's canonical document. A file's is shared, not copied.
 fn source_document(source: &OpenSource) -> pm_model::Document {
     let value = match source {
         OpenSource::File(opened) => return opened.document.clone(),
-        OpenSource::Library(lib) | OpenSource::LibraryWithFile { lib, .. } => lib.project.clone(),
-        OpenSource::Untitled(value) => value.clone(),
-        _ => Value::Null,
+        OpenSource::Library(lib) | OpenSource::LibraryWithFile { lib, .. } => {
+            project_io::canonical_with_vectors(lib.project.clone())
+        }
+        OpenSource::Untitled(value) => crate::model::to_canonical(value.clone()),
+        _ => crate::model::to_canonical(Value::Null),
     };
-    pm_model::Document::new(Some(crate::model::to_canonical(value)), 1)
+    pm_model::Document::new(Some(value), 1)
 }
 // A durable rebase checkpoint after a clean close contains no unsaved work.
 // Compare history and workspace too; document equality alone would hide edits.
-fn saved_state(source: &OpenSource) -> Option<(crate::History, Value)> {
+fn saved_state(source: &mut OpenSource) -> Option<(crate::History, Value)> {
     let workspace = saved_workspace(source)?;
     let history = match source {
-        OpenSource::File(opened) => opened.history.clone().unwrap_or_default(),
+        OpenSource::File(opened) => {
+            // A renamed file can acquire its journal after preflight.
+            opened.ensure_history();
+            opened.history.clone().unwrap_or_default()
+        }
         OpenSource::Library(lib) | OpenSource::LibraryWithFile { lib, .. } => {
             let canonical = crate::model::to_canonical(lib.project.clone());
             lib.history
@@ -932,7 +939,7 @@ fn open_upgrade(
 /// What recovery compares `source` against: the state the open holds, or the
 /// saved history and workspace from the open source.
 fn recovery_inputs(
-    source: &OpenSource,
+    source: &mut OpenSource,
     opened: Option<&OpenedState>,
 ) -> (pm_model::Document, Option<(crate::History, Value)>) {
     let Some(state) = opened else {
@@ -1132,7 +1139,7 @@ impl Kernel {
                 };
                 let rows = std::sync::Arc::make_mut(&mut self.state.ui)
                     .get_mut(&session.project)
-                    .and_then(|ui| ui.session.as_object_mut());
+                    .and_then(|ui| std::sync::Arc::make_mut(&mut ui.session).as_object_mut());
                 if other
                     && let Some(meta) = rows
                     && let Some(Value::Array(mut kept)) = meta.remove(KEPT_BESIDE)
@@ -1494,7 +1501,7 @@ impl Kernel {
                                 .ui
                                 .get(open_id)
                                 .map(|u| u.to_session())
-                                .unwrap_or_else(|| session.meta.clone()),
+                                .unwrap_or_else(|| (*session.meta).clone()),
                         ),
                         journal_applied: 0,
                         journal_skipped: 0,
@@ -2032,7 +2039,7 @@ impl Kernel {
         // A file an open upgrades is held, journaled and recovered as the
         // upgrade leaves it: its journal base is written from that state.
         let mut opened_state: Option<OpenedState> = None;
-        let (source, destination, base) = match source {
+        let (mut source, destination, base) = match source {
             SessionSource::New(value) => {
                 let w = self
                     .library
@@ -2453,6 +2460,7 @@ impl Kernel {
                 let state = match pre.opened_state {
                     PreludeState::Known(state) => state,
                     PreludeState::Unknown => {
+                        opened.ensure_history();
                         let (document, history, upgraded) =
                             open_upgrade(opened.document.clone(), opened.history.clone());
                         OpenedState {
@@ -2489,7 +2497,7 @@ impl Kernel {
             .is_some_and(|dir| !crate::journal::sessions(dir).is_empty());
         let mut recovered = Recovery::Nothing;
         if journaled {
-            let (document, saved) = recovery_inputs(&source, opened_state.as_ref());
+            let (document, saved) = recovery_inputs(&mut source, opened_state.as_ref());
             let cached = pre_recovered.filter(|pre| {
                 journals.as_ref() == Some(&pre.dir)
                     && saved
@@ -2503,6 +2511,7 @@ impl Kernel {
                         recovery_id,
                         Some(&base),
                         Some(crate::journal::Base {
+                            stored: &base,
                             document: &document,
                             history: saved.as_ref().map(|(h, _)| h),
                             workspace: saved.as_ref().map(|(_, w)| w),
@@ -2536,11 +2545,12 @@ impl Kernel {
             && !matches!(mode, RecoveryMode::Legacy)
             && let Some((entry, name)) = maybe_left
         {
-            let (document, saved) = recovery_inputs(&source, opened_state.as_ref());
+            let (document, saved) = recovery_inputs(&mut source, opened_state.as_ref());
             let found = self.recover_from(
                 &entry,
                 Some(&base),
                 Some(crate::journal::Base {
+                    stored: &base,
                     document: &document,
                     history: saved.as_ref().map(|(h, _)| h),
                     workspace: saved.as_ref().map(|(_, w)| w),
@@ -2781,7 +2791,7 @@ impl Kernel {
                 let history = opened
                     .as_ref()
                     .map(|state| state.history.clone())
-                    .or_else(|| saved_state(&source).map(|(saved, _)| saved))
+                    .or_else(|| saved_state(&mut source).map(|(saved, _)| saved))
                     .map(|h| h.identity());
                 let ancestors: Vec<crate::journal::Ancestor> = recovered
                     .bases
@@ -2801,12 +2811,11 @@ impl Kernel {
                     OpenSource::LibraryWithFile { mut file, .. } => {
                         file.envelope.workspace = Some(recovered.workspace);
                         OpenSource::RecoveredFile {
-                            opened: project_io::OpenedProject {
+                            opened: project_io::OpenedProject::with_history(
                                 file,
-                                document: recovered.document,
-                                open_comp: None,
-                                history: Some(recovered.history),
-                            },
+                                recovered.document,
+                                recovered.history,
+                            ),
                             supersedes: vec![recovered.session],
                             ancestors,
                         }
@@ -2814,6 +2823,7 @@ impl Kernel {
                     OpenSource::File(mut opened) => {
                         opened.document = recovered.document;
                         opened.history = Some(recovered.history);
+                        opened.pending_history = None;
                         opened.file.envelope.workspace = Some(recovered.workspace);
                         OpenSource::RecoveredFile {
                             opened,
@@ -2881,16 +2891,13 @@ impl Kernel {
                 .unwrap_or(false);
         let durable_id = (journal_id != id).then(|| journal_id.clone());
         let mut info = self.open_known(&id, source, known, durable_id.as_deref(), opened)?;
-        // What the first save would work out about a long undo history on
-        // this thread is worked out beside it instead, from now.
-        if let Some(p) = self.project(&id) {
-            let _ = std::thread::Builder::new()
-                .name("pm-save-warmup".into())
-                .spawn(p.store().save_warmup());
-        }
+        // Save warmup runs on demand during save rather than eagerly inflating
+        // hundreds of history entries on every open.
+        let _ = self.project(&id);
         let slot_current = slot_current
             && !info.history_rejected
             && !self.project(&id).unwrap().store().upgraded_on_open();
+        let meta = std::sync::Arc::new(meta);
         let ui = crate::state::UiState::from_session(meta.clone());
         std::sync::Arc::make_mut(&mut self.state.ui).insert(id.clone(), ui);
         if !info.history_rejected {
@@ -2952,7 +2959,7 @@ impl Kernel {
                 .as_ref()
                 .ok_or_else(|| failure("Attach a native library first"))
                 .and_then(|w| {
-                    w.touch_entry(slot, &summary, session.meta.clone())
+                    w.touch_entry(slot, &summary, (*session.meta).clone())
                         .map_err(failure)
                 })
             {
@@ -3260,7 +3267,7 @@ impl Kernel {
             .ui
             .get(id)
             .map(|ui| ui.to_session())
-            .unwrap_or_else(|| session.meta.clone());
+            .unwrap_or_else(|| (*session.meta).clone());
         // Only the file's own entry, or a copy's backing file in the profile,
         // names a file. A copy that named the original would reopen as it.
         let backing = self
@@ -3308,7 +3315,7 @@ impl Kernel {
             writer.save_project(slot, value, history, p.workspace().clone(), meta.clone())
         };
         result.map_err(failure)?;
-        self.sessions.get_mut(id).unwrap().meta = meta;
+        self.sessions.get_mut(id).unwrap().meta = std::sync::Arc::new(meta);
         // A library snapshot is crash recovery for a file session, not proof
         // that the external file contains newer edits made during a save.
         if recovery || matches!(self.sessions[id].destination, Destination::Library(_)) {
@@ -3615,7 +3622,7 @@ impl Kernel {
                 .chain(found.iter().filter_map(|row| row.get("id").cloned()))
                 .collect();
             if let Some(ui) = std::sync::Arc::make_mut(&mut self.state.ui).get_mut(id)
-                && let Value::Object(m) = &mut ui.session
+                && let Value::Object(m) = std::sync::Arc::make_mut(&mut ui.session)
             {
                 m.insert("copiesOffered", Value::Array(ids));
             }
@@ -4080,7 +4087,7 @@ impl Kernel {
             let why = if stray.trashed { "trashed" } else { "hidden" };
             if let Some(Value::Object(meta)) = std::sync::Arc::make_mut(&mut self.state.ui)
                 .get_mut(&id)
-                .map(|ui| &mut ui.session)
+                .map(|ui| std::sync::Arc::make_mut(&mut ui.session))
             {
                 push_kept(meta, [kept_row(why, Some(&stray.path))]);
                 let _ = self.save_session_meta(&id);
@@ -4325,7 +4332,7 @@ impl Kernel {
             .ui
             .get(id)
             .map(|ui| ui.to_session())
-            .unwrap_or_else(|| session.meta.clone());
+            .unwrap_or_else(|| (*session.meta).clone());
         let meta = with_workspace(file_metadata(meta, p.store()), p.workspace());
         let summary = entry_summary(p.store().root());
         let writer = self
@@ -4335,7 +4342,7 @@ impl Kernel {
         writer
             .save_file_entry(id, &summary, meta.clone(), self.compacting)
             .map_err(failure)?;
-        self.sessions.get_mut(id).unwrap().meta = meta;
+        self.sessions.get_mut(id).unwrap().meta = std::sync::Arc::new(meta);
         Ok(())
     }
     /// The library entry's view state alone, for a file closed unchanged:
@@ -4393,7 +4400,7 @@ impl Kernel {
             .ui
             .get(id)
             .map(|ui| ui.to_session())
-            .unwrap_or_else(|| session.meta.clone());
+            .unwrap_or_else(|| (*session.meta).clone());
         let mut meta = with_workspace(file_metadata(meta, p.store()), p.workspace());
         if let Value::Object(m) = &mut meta {
             if session.unsaved_new {
@@ -4406,7 +4413,7 @@ impl Kernel {
             .set(&format!("projectMeta.{id}"), meta.clone())
             .and_then(|()| writer.flush())
             .map_err(failure)?;
-        self.sessions.get_mut(id).unwrap().meta = meta;
+        self.sessions.get_mut(id).unwrap().meta = std::sync::Arc::new(meta);
         Ok(())
     }
 }
@@ -4473,4 +4480,83 @@ fn file_metadata(meta: Value, store: &crate::DocumentStore) -> Value {
     }
     m.insert("file", Value::Object(file));
     Value::Object(m)
+}
+
+#[cfg(test)]
+mod deferred_tests {
+    use super::*;
+
+    fn deferred_file() -> project_io::OpenedProject {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("saved.pmv");
+        let header = serde_json::json!({"document":{
+            "proj":{"id":"P","name":"Saved","compId":"C","w":640,"h":360,"fps":30,"dur":10,"layers":[],"assets":{}},
+            "history":{"version":1,"paths":"composition","index":0,"padding":"x".repeat(256 * 1024),
+                "entries":[{"label":"Rename","forward":[{"path":["name"],"exists":true,"value":"Saved"}],
+                    "backward":[{"path":["name"],"exists":true,"value":"Before"}]}]}
+        },"media":[]}).to_string();
+        let mut bytes = b"PMV3\n".to_vec();
+        bytes.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(header.as_bytes());
+        std::fs::write(&file, bytes).unwrap();
+        let opened = project_io::open_project_deferred(&file, Default::default()).unwrap();
+        assert!(opened.history.is_none());
+        opened
+    }
+
+    #[test]
+    fn deferred_save_as_is_clean_after_undo_during_save_and_redo() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = crate::DocumentStore::open(deferred_file());
+        let target = SaveTarget::SaveAs {
+            path: dir.path().join("copy.pmv"),
+            replace: false,
+        };
+        let plan = store.prepare_save(target, Default::default()).unwrap();
+        store.undo().unwrap();
+        store.finish_save(plan.run().unwrap()).unwrap();
+        assert!(store.is_dirty());
+        store.redo().unwrap();
+        assert!(!store.is_dirty());
+        assert!(!store.needs_save());
+    }
+
+    #[test]
+    fn clean_journal_open_does_not_join_deferred_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut kernel = Kernel::new(crate::KernelConfig {
+            journal_root: Some(dir.path().join("journals")),
+            ..Default::default()
+        });
+        kernel.shell(ShellCall::AttachLibrary {
+            profile: dir.path().to_owned(),
+            format: DiskFormat::V1_2,
+            electron_profile: None,
+        }).unwrap();
+        let opened = deferred_file();
+        let pending = opened.pending_history.clone().unwrap();
+        let info = kernel.open("P", OpenSource::File(opened)).unwrap();
+        assert!(info.journal.is_some());
+        assert_eq!(info.history_entries, 1);
+        assert!(!pending.resolved());
+        let undo = crate::Request::new(
+            crate::Caller::native(),
+            crate::Call::History(crate::HistoryCall::Undo),
+        );
+        kernel.handle("P", undo).unwrap().reply.unwrap();
+        assert!(pending.resolved());
+        kernel.flush_project("P").unwrap();
+        let Recovery::Recovered(work) = kernel.recover("P", Some(&info.base_hash), None) else {
+            panic!("the first undo should replay from checkpoint zero");
+        };
+        assert!(work.history.can_redo());
+        assert_eq!(work.document.root().unwrap().get("name").unwrap().to_value(), Value::from("Before"));
+    }
+
+    #[test]
+    fn late_recovery_base_includes_deferred_undo() {
+        let mut source = OpenSource::File(deferred_file());
+        let (history, _) = saved_state(&mut source).unwrap();
+        assert!(history.can_undo());
+    }
 }

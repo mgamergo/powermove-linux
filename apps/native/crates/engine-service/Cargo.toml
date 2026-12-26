@@ -6,7 +6,7 @@ publish = false
 
 [features]
 default = ["kernel"]
-kernel = ["dep:pm-kernel", "dep:pm-scene3d"]
+kernel = ["dep:pm-kernel", "dep:pm-scene3d", "dep:pm-code3d"]
 studio-oidn = ["pm-studio3d-engine/oidn"]
 native-cad-tests = ["kernel", "pm-scene3d/native-cad-tests"]
 
@@ -17,6 +17,7 @@ pm-studio3d-engine = { path = "../studio3d-engine" }
 anyhow = "1"
 async-channel = "2"
 pm-scene3d = { path = "../scene3d", optional = true }
+pm-code3d = { path = "../code3d", optional = true }
 pm-kernel = { path = "../kernel", optional = true }
 pm-eval = { path = "../../../../engine/crates/pm-eval" }
 pm-audio = { path = "../../../../engine/crates/pm-audio" }
@@ -57,7 +58,6 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 objc2-foundation = "0.3"
 objc2-quartz-core = "0.3"
 objc2-core-graphics = "0.3"
-core-graphics-types = "0.2"
 block = "0.1"
 
 [dev-dependencies]
@@ -65,8 +65,7 @@ pm-gpu = { path = "../../../../engine/crates/pm-gpu", features = ["test-admissio
 pm-paths = { path = "../../../../engine/crates/pm-paths" }
 # The audio-status test holds and fails decoders (pm-audio's test hooks).
 pm-audio = { path = "../../../../engine/crates/pm-audio", features = ["test-hooks"] }
-# Parallel test fixtures wait for a compiler slot (pm-glsl `test-admission`).
-pm-glsl = { path = "../../../../engine/crates/pm-glsl", features = ["test-admission"] }
+pm-glsl = { path = "../../../../engine/crates/pm-glsl" }
 tempfile = "3"
 # The colour tests read a proxy the app's own generator made.
 pm-proxy = { path = "../../../../engine/crates/pm-proxy" }
@@ -75,6 +74,9 @@ png = "0.18"
 # A 3D layer added the way Layer ▸ Add 3D Layer adds it, rendered among 2D layers.
 pm-panel-studio3d = { path = "../panel-studio3d" }
 
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+core-graphics-types = "0.2"
+
 [[test]]
 name = "fonts"
 harness = false
@@ -82,6 +84,12 @@ harness = false
 [[test]]
 name = "playback_start"
 harness = false
+
+# Manual 3D export noise survey (PM_NOISE_PROJECT); a no-op without it.
+[[test]]
+name = "studio_export_noise"
+harness = false
+required-features = ["kernel"]
 
 # The screen artwork contains text. The headless font service runs on main.
 [[test]]

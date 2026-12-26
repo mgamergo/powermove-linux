@@ -1,11 +1,10 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::ops::Range;
 use std::sync::Arc;
 
 use pm_kernel::model;
 use pm_kernel::{
-    Ack, Caller, KernelFailure, KernelHandle, Pending, Published, QueryError, QueryMirror, Request,
+    Ack, KernelFailure, KernelHandle, Pending, Published, QueryError, QueryMirror, Request,
 };
 use pm_model::{JsString, Map, Node, NodeKind, Value};
 
@@ -76,36 +75,24 @@ pub struct FieldState {
     pub key_at_playhead: bool,
     pub expression: Option<String>,
 }
-#[derive(Clone, Debug, PartialEq)]
-pub struct PropertyRow {
-    pub id: PropertyId,
-    pub state: FieldState,
-}
-#[derive(Clone, Debug, PartialEq)]
-pub struct RowWindow {
-    pub total: usize,
-    pub range: Range<usize>,
-    pub rows: Vec<PropertyRow>,
-}
 
 /// The structural mirror is independent of playback's readout clock.
 pub struct Inspector {
     pub(crate) published: Arc<Published>,
     pub(crate) mirror: QueryMirror,
     pub(crate) selected: Vec<String>,
+    /// Selected text layers with an editable font weight axis.
+    pub(crate) weight_axes: HashMap<String, crate::content::FontAxis>,
     layer_locations: RefCell<HashMap<String, model::LayerLoc>>,
     layer_locks: RefCell<HashMap<String, bool>>,
     pub(crate) definitions: HashMap<String, crate::EffectDefinition>,
-    pub(crate) effect_catalog: Option<pm_fx_defs::catalog::EffectCatalog>,
+    pub(crate) effect_catalog: Option<crate::effect_definitions::EffectMetadataCatalog>,
     pub(crate) definition_generation: u64,
     /// Contributed layer types' parameters by definition id.
     pub(crate) layer_types: HashMap<String, Vec<crate::LayerParam>>,
     pub(crate) disclosure: HashMap<(String, String), bool>,
-    pub(crate) property_ids: HashMap<String, Vec<PropertyId>>,
     pub effects: EffectSelection,
     pub clipboard: EffectClipboard,
-    pub scroll: ScrollMemory,
-    pub clock: ReadoutClock,
     reads_time: bool,
 }
 impl Inspector {
@@ -115,6 +102,7 @@ impl Inspector {
             published,
             mirror,
             selected: Vec::new(),
+            weight_axes: HashMap::new(),
             layer_locations: Default::default(),
             layer_locks: Default::default(),
             definitions: HashMap::new(),
@@ -122,11 +110,8 @@ impl Inspector {
             definition_generation: 0,
             layer_types: HashMap::new(),
             disclosure: HashMap::new(),
-            property_ids: HashMap::new(),
             effects: EffectSelection::default(),
             clipboard,
-            scroll: ScrollMemory::default(),
-            clock: ReadoutClock::default(),
             reads_time: false,
         };
         this.refresh_selection();
@@ -145,17 +130,16 @@ impl Inspector {
             changed && !published.only_transform_values_since(self.document_id(), self.revision());
         self.mirror.sync(&published);
         self.published = published;
-        if changed {
-            self.property_ids.clear();
-        }
         if structure_changed {
             self.layer_locations.get_mut().clear();
             self.layer_locks.get_mut().clear();
         }
+        if replaced || selection_changed {
+            self.weight_axes.clear();
+        }
         if replaced {
             self.disclosure.clear();
             self.effects = EffectSelection::default();
-            self.scroll = ScrollMemory::default();
         }
         if structure_changed || selection_changed {
             self.refresh_selection();
@@ -241,7 +225,7 @@ impl Inspector {
             .iter()
             .filter_map(Binding::property_id)
             .collect::<Vec<_>>();
-        let primary = binding.property_id();
+        let primary = self.bound_property(binding);
         let prop = primary
             .as_ref()
             .map(|id| self.property(id))
@@ -271,38 +255,6 @@ impl Inspector {
             expression,
         })
     }
-    /// Structural enumeration once per revision. Values are evaluated only for
-    /// the requested ordinal window, even for 60,000+ structured properties.
-    pub fn property_window(
-        &mut self,
-        layer: &str,
-        range: Range<usize>,
-        time: f64,
-    ) -> Result<RowWindow, InspectorError> {
-        if !self.property_ids.contains_key(layer) {
-            let ids = pm_kernel::queries::property_nodes(self.layer_node(layer)?)?
-                .map(|(key, _)| PropertyId::new(layer, key.to_string_lossy()))
-                .collect();
-            self.property_ids.insert(layer.to_owned(), ids);
-        }
-        let ids = &self.property_ids[layer];
-        let total = ids.len();
-        let start = range.start.min(total);
-        let end = range.end.max(start).min(total);
-        let visible = ids[start..end].to_vec();
-        let rows = visible
-            .into_iter()
-            .map(|id| {
-                let state = self.binding_state(&Binding::Property(id.clone()), time)?;
-                Ok(PropertyRow { id, state })
-            })
-            .collect::<Result<_, InspectorError>>()?;
-        Ok(RowWindow {
-            total,
-            range: start..end,
-            rows,
-        })
-    }
     fn layer_location(&self, root: &Node, id: &str) -> Option<model::LayerLoc> {
         if let Some(loc) = self.layer_locations.borrow().get(id) {
             return Some(loc.clone());
@@ -323,6 +275,23 @@ impl Inspector {
     }
     pub fn layer(&self, id: &str) -> Result<Value, InspectorError> {
         Ok(self.layer_node(id)?.to_value())
+    }
+    pub fn inside_group(&self, id: &str, group: &str) -> bool {
+        let mut current = id;
+        let mut seen = HashSet::new();
+        while seen.insert(current) {
+            let Ok(node) = self.layer_node(current) else {
+                break;
+            };
+            current = node_text(node, "group");
+            if current.is_empty() {
+                break;
+            }
+            if current == group {
+                return true;
+            }
+        }
+        false
     }
     pub fn editable(&self, id: &str) -> bool {
         if let Some(locked) = self.layer_locks.borrow().get(id) {
@@ -408,7 +377,7 @@ impl Inspector {
             self.layer_node(&id.layer)?,
             &JsString::from(id.path.as_str()),
         )
-        .map_err(QueryError::from)?;
+        .map_err(eval_error)?;
         Ok(got.node().map(Node::to_value))
     }
     /// Evaluate at this playhead time and return the evaluator's own diagnostic.
@@ -441,15 +410,12 @@ impl Inspector {
             self.layer_node(&id.layer)?,
             &JsString::from(id.path.as_str()),
         )
-        .map_err(QueryError::from)?;
+        .map_err(eval_error)?;
         if let Some(prop) = channel.node() {
             // An animator, paint, stroke or Follow parameter may be stored
             // as a scalar until its first key. evP expects a channel object.
             if pm_eval::address::is_structured_key(id.path.as_bytes())
-                && matches!(
-                    prop.kind(),
-                    NodeKind::Number(_) | NodeKind::Bool(_) | NodeKind::String(_)
-                )
+                && matches!(prop.kind(), NodeKind::Number(_) | NodeKind::Bool(_) | NodeKind::String(_))
             {
                 return Ok(prop.to_value());
             }
@@ -459,8 +425,7 @@ impl Inspector {
             let legacy_path = pm_eval::node::truthy(prop.get("legacyVertices"))
                 || pm_eval::node::truthy(prop.get("legacyShape"));
             // The evaluator returns the stored value for ordinary static channels.
-            if !animated && !expressed && !legacy_path && matches!(prop.kind(), NodeKind::Object(_))
-            {
+            if !animated && !expressed && !legacy_path && matches!(prop.kind(), NodeKind::Object(_)) {
                 return Ok(prop.get("v").map(Node::to_value).unwrap_or(Value::Null));
             }
             let prop = prop.to_value();
@@ -488,8 +453,20 @@ impl Inspector {
         } else {
             None
         };
+        if value.is_none()
+            && id.path == "c.fontAxis.wght"
+            && let Some(axis) = self.weight_axis(&id.layer).cloned()
+        {
+            return self.initial_weight(&id.layer, &axis, time);
+        }
+        // Text saved without an outline still offers one.
+        let unset = matches!(id.path.as_str(), "c.stroke" | "c.strokeColor")
+            && node_text(layer, "type") == "text";
         value
             .map(Node::to_value)
+            .or_else(|| {
+                unset.then(|| pm_kernel::commands::layers::content_default(&id.path[2..])).flatten()
+            })
             .ok_or_else(|| InspectorError::MissingProperty(id.clone()))
     }
     pub(crate) fn key_at(
@@ -533,9 +510,6 @@ impl Inspector {
             .map(Node::to_value)
             .unwrap_or(Value::Null)
     }
-    pub fn select_channel(&self, caller: Caller, path: Option<String>) -> Request {
-        Request::new(caller, pm_kernel::SelectionCall::Channel(path))
-    }
 }
 pub(crate) fn node_array(node: Option<&Node>) -> &[Node] {
     match node.map(Node::kind) {
@@ -568,52 +542,11 @@ pub(crate) fn object<const N: usize>(entries: [(&str, Value); N]) -> Value {
     Value::Object(m)
 }
 
-/// Semantic scroll anchors leave pixels, row heights and layout to the host.
-#[derive(Clone, Debug, Default)]
-pub struct ScrollMemory {
-    positions: HashMap<Vec<String>, (String, f64)>,
-}
-impl ScrollMemory {
-    pub fn remember(
-        &mut self,
-        selection: Vec<String>,
-        row: String,
-        fraction: f64,
-    ) -> Result<(), InspectorError> {
-        if !fraction.is_finite() || !(0.0..=1.0).contains(&fraction) {
-            return Err(InspectorError::InvalidInput);
-        }
-        self.positions.insert(selection, (row, fraction));
-        Ok(())
-    }
-    pub fn restore(&self, selection: &[String]) -> Option<&(String, f64)> {
-        self.positions.get(selection)
-    }
-}
-/// Shipped 15 Hz cadence, exact pause and input refresh (context.ts:101–118).
-#[derive(Clone, Debug, Default)]
-pub struct ReadoutClock {
-    last: Option<f64>,
-    pub time: f64,
-}
-impl ReadoutClock {
-    pub fn update(&mut self, now_ms: f64, time: f64, playing: bool, force: bool) -> bool {
-        if !now_ms.is_finite() || !time.is_finite() {
-            return false;
-        }
-        if force
-            || !playing
-            || self
-                .last
-                .is_none_or(|last| now_ms < last || now_ms - last >= 1000.0 / 15.0)
-        {
-            self.last = Some(now_ms);
-            self.time = time;
-            true
-        } else {
-            false
-        }
-    }
+fn eval_error(error: pm_eval::js_sem::JsThrow) -> InspectorError {
+    InspectorError::Query(QueryError::Thrown {
+        kind: error.kind.to_string(),
+        message: error.message,
+    })
 }
 
 // Object.is semantics of the shipped mixed-value check. Structured values from

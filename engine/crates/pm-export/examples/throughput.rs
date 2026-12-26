@@ -59,7 +59,8 @@ fn main() {
         }
         v
     };
-    // Convert alone, for the CPU share.
+    // Convert alone, for the CPU share (the dither tile is generated once, first).
+    let _ = pm_color::dither::tile();
     let px = picture(0);
     let t = Instant::now();
     let params = ConvertParams {

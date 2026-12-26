@@ -17,6 +17,7 @@ mod file_coordination;
 mod first_run_stage;
 mod fork_auto_rebase;
 mod gesture_publish;
+mod info_button;
 #[cfg(test)]
 mod gizmo_tests;
 #[cfg(test)]
@@ -35,6 +36,8 @@ mod native_text_selection;
 mod overlays;
 #[cfg(test)]
 mod panel_capture_tests;
+#[cfg(test)]
+mod panel_thumb_tests;
 #[cfg(test)]
 mod parity_tests;
 mod perf_gate;
@@ -64,7 +67,6 @@ mod star_nudge;
 mod store_motion;
 #[cfg(test)]
 mod store_window_tests;
-mod studio_estimate_probe;
 mod tabs;
 mod ticket;
 #[cfg(test)]

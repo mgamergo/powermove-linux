@@ -2,11 +2,11 @@
 //! macOS-only pm-shell crate. This compiles its source in place, never a copy or
 //! alternative dispatcher. Command effects and AppKit focus still need macOS.
 #[path = "../../shell/src/keyboard.rs"]
+#[allow(dead_code)]
 pub mod production;
-use crate::catalog::Binding;
-use production::{Effect, Key, Resolver};
+use production::{Binding, Effect, Key, Resolver};
 
-pub const CONTEXTS: &[&str] = &[
+const CONTEXTS: &[&str] = &[
     "normal",
     "held",
     "extra-modifier",
@@ -15,32 +15,23 @@ pub const CONTEXTS: &[&str] = &[
     "prior-decline",
     "key-up",
 ];
-/// Shift+G now toggles vector ghosts. The pen is on G and P still reveals position.
-pub(crate) fn native_command(binding: &Binding) -> &str {
-    match (binding.chord.as_str(), binding.command.as_str()) {
-        ("shift+g", "toolPen") => "vector.ghosts",
-        (_, command) => command,
-    }
-}
-
-pub fn check(binding: &Binding, context: &str) -> Result<(), String> {
-    let real = production::shipped_bindings()
-        .iter()
+/// The shipped binding with this id is `binding`, and the real resolver routes
+/// its key as its flags say in every context.
+pub fn check(binding: &Binding) -> Result<(), String> {
+    let real = production::shipped()
+        .into_iter()
         .find(|b| b.id == binding.id)
-        .ok_or("binding missing from real shell")?;
-    assert_eq!(real.chord, binding.chord, "{} chord", binding.id);
-    assert_eq!(
-        real.command,
-        native_command(binding),
-        "{} command",
-        binding.id
-    );
-    assert_eq!(real.args, *binding.args.as_array().ok_or("args not array")?);
-    assert_eq!(i64::from(real.priority), binding.priority);
-    assert_eq!(real.in_fields, binding.in_fields);
-    assert_eq!(real.repeat, binding.repeat);
-    assert_eq!(real.loose, binding.loose);
-    let mut resolver = Resolver::with(vec![real.clone()]);
+        .ok_or("not shipped")?;
+    if real != *binding {
+        return Err(format!("is {real:?}, recorded {binding:?}"));
+    }
+    CONTEXTS
+        .iter()
+        .try_for_each(|context| route(binding, context))
+}
+fn route(binding: &Binding, context: &str) -> Result<(), String> {
+    let mut resolver = Resolver::new();
+    resolver.bindings = vec![binding.clone()];
     let mut key = Key {
         token: 73,
         chord: binding.chord.clone(),
@@ -72,11 +63,11 @@ pub fn check(binding: &Binding, context: &str) -> Result<(), String> {
             binding.loose
         }
         "prior-decline" => {
-            let mut prior = real.clone();
+            let mut prior = binding.clone();
             prior.id = "synthetic.decline".into();
             prior.command = "synthetic.decline".into();
             prior.priority -= 1;
-            resolver.add_binding(prior);
+            resolver.bindings.push(prior);
             true
         }
         _ => return Err("unknown routing context".into()),
@@ -90,7 +81,7 @@ pub fn check(binding: &Binding, context: &str) -> Result<(), String> {
     }
     if expected {
         assert!(
-            matches!(&effects[..],[Effect::Dispatch{token:73,command,args,..}] if command==native_command(binding) && args==binding.args.as_array().unwrap()),
+            matches!(&effects[..],[Effect::Dispatch{token:73,command,args,..}] if command==&binding.command && *args==binding.args),
             "{} {context}: {effects:?}",
             binding.id
         );

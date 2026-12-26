@@ -32,7 +32,7 @@ fn encode(mut frame: SettledFrame) -> Result<Vec<u8>, String> {
             }
         }
     }
-    crate::region_attach::encode_png(frame.size[0], frame.size[1], &frame.pixels)
+    crate::comment_attach::encode_png(frame.size[0], frame.size[1], &frame.pixels)
 }
 
 fn capture(
@@ -180,7 +180,7 @@ fn cached(dir: &Path, id: &str, modified: i64) -> Option<Vec<u8>> {
         return None;
     }
     let png = std::fs::read(file).ok()?;
-    crate::region_attach::decode_png(&png).ok()?;
+    crate::comment_attach::decode_png(&png).ok()?;
     Some(png)
 }
 
@@ -301,7 +301,14 @@ impl Controller {
         }
         let time = viewer.status().time;
         let (size, _) = frame_of(&p);
-        let size = crate::region_attach::composition_capture_size([size.0 as f64, size.1 as f64])?;
+        let size = {
+            let (w, h) = (size.0 as f64, size.1 as f64);
+            if !(w.is_finite() && h.is_finite() && w > 0. && h > 0.) {
+                return None;
+            }
+            let s = (1600.0 / w.max(h)).min(1.0);
+            [((w * s).round() as u32).max(2), ((h * s).round() as u32).max(2)]
+        };
         let mark = last_frame_mark_for(
             p.revision(),
             time.get() as f64 / TICKS_PER_SECOND as f64,
@@ -363,7 +370,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            crate::region_attach::decode_png(&png).unwrap().2,
+            crate::comment_attach::decode_png(&png).unwrap().2,
             [128, 64, 0, 128]
         );
         let dir = tempfile::tempdir().unwrap();

@@ -109,11 +109,6 @@ pub fn scene(t: &Tokens) -> Scene {
     }
     let mut scene = Scene::new(rows, 12., 30., t).unwrap();
     scene.work_area = (2., 8.);
-    scene.markers = vec![Marker {
-        id: "cue".into(),
-        seconds: 3.25,
-        name: "Cue".into(),
-    }];
     scene.bars = [
         BarState::Missing,
         BarState::Rendering,

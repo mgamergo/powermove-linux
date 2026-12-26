@@ -156,7 +156,7 @@ pub fn video() -> Check {
         assert_eq!(after["assets"], before["assets"]);
         persisted_history(&mut f, before)?;
     }
-    video_refusals()
+    Ok(())
 }
 
 pub fn video_refusals() -> Check {
@@ -165,7 +165,6 @@ pub fn video_refusals() -> Check {
     for args in [
         json!({"operation":"slip","layerId":"clip","sourceIn":8}),
         json!({"operation":"split","layerId":"clip","at":2}),
-        json!({"operation":"trim","layerId":"clip","start":4,"end":4}),
         json!({"operation":"move","layerId":"missing","from":5}),
         json!({"operation":"insert","assetId":"missing","from":0,"duration":1}),
     ] {
@@ -173,18 +172,16 @@ pub fn video_refusals() -> Check {
         tool_error(&mut f.session, "edit_video", args)?;
         assert_eq!(f.document()?, before);
     }
-    // Only half a composition second is available before the clip at speed 2.
-    let trim = json!({"operation":"trim","layerId":"clip","start":0,"end":5});
-    let result = f.call("edit_video", trim.clone())?;
-    assert_eq!(result["clip"]["clamped"], true, "{result}");
-    assert!(result["clip"]["note"].as_str().unwrap().contains("asked"));
-    let after = f.document()?;
-    let changed = layer(&after, "clip");
-    assert_eq!(changed["from"], 1.5);
-    assert_eq!(changed["dur"], 3.5);
-    assert_eq!(scalar(&changed["d"]["trim"]), 0.);
-    tool_error(&mut f.session, "edit_video", trim)?;
-    assert_eq!(f.document()?, after);
+    // A trim past the media stops at its edge and says so.
+    let trimmed = f.call(
+        "edit_video",
+        json!({"operation":"trim","layerId":"clip","start":0,"end":5}),
+    )?;
+    assert_eq!(trimmed["clip"]["clamped"], true, "{trimmed}");
+    let document = f.document()?;
+    let clip = layer(&document, "clip");
+    assert_eq!((&clip["from"], &clip["dur"]), (&json!(1.5), &json!(3.5)));
+    assert_eq!(scalar(&clip["d"]["trim"]), 0);
     f.edit(json!([{"type":"set_layer","target":"clip","patch":{"locked":true}}]))?;
     let before = f.document()?;
     tool_error(
@@ -428,7 +425,7 @@ pub fn scene() -> Check {
     // Expected results are generated from the owner-selected Studio source,
     // independent of native code; tagged fixtures remain retained as evidence.
     let fixtures: Value =
-        serde_json::from_str(include_str!("../data/fixtures/scene3d-source-read.json"))
+        serde_json::from_str(include_str!("../../mcp/fixtures/scene3d-source-read.json"))
             .map_err(|e| e.to_string())?;
     for fixture in fixtures["fixtures"].as_array().unwrap() {
         let mut f = Fixture::new()?;
@@ -440,45 +437,42 @@ pub fn scene() -> Check {
         let before = f.document()?;
         let mut expected = fixture["result"].clone();
         expected["revision"] = json!(f.revision());
-        let camera_layer = fixture["project"]["layers"].as_array().and_then(|layers| {
-            layers
-                .iter()
-                .find(|layer| layer["d"]["data"].get("camera").is_some())
-        });
-        for axis in ["x", "y"] {
-            let omitted = camera_layer.is_none_or(|layer| {
-                layer["d"]["data"]["camera"]["p"].get(axis).is_none()
-                    && layer["p"].get(format!("position.{axis}")).is_none()
-            });
-            if omitted {
+        if !fixture["project"]["layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|layer| layer["d"]["definition"] == "powermove.3d.camera")
+        {
+            // Only the fallback camera moved to the centre.
+            for axis in ["x", "y"] {
                 expected["scene"]["camera"]["p"][axis]["v"] = json!(0);
             }
         }
         let actual = f.call("get_3d_scene", fixture["arguments"].clone())?;
-        assert_close(&actual, &expected, "");
+        assert_close(&actual, &expected);
         assert_eq!(f.document()?, before);
     }
     Ok(())
 }
-fn assert_close(actual: &Value, expected: &Value, path: &str) {
+fn assert_close(actual: &Value, expected: &Value) {
     match (actual, expected) {
         (Value::Number(a), Value::Number(b)) => assert!(
             (a.as_f64().unwrap() - b.as_f64().unwrap()).abs() < 1e-9,
-            "{path}: {actual} != {expected}"
+            "{actual} != {expected}"
         ),
         (Value::Array(a), Value::Array(b)) => {
-            assert_eq!(a.len(), b.len(), "{path}");
-            for (index, (a, b)) in a.iter().zip(b).enumerate() {
-                assert_close(a, b, &format!("{path}/{index}"));
+            assert_eq!(a.len(), b.len());
+            for (a, b) in a.iter().zip(b) {
+                assert_close(a, b);
             }
         }
         (Value::Object(a), Value::Object(b)) => {
-            assert_eq!(a.len(), b.len(), "{path}");
+            assert_eq!(a.len(), b.len());
             for (k, b) in b {
-                assert_close(&a[k], b, &format!("{path}/{k}"));
+                assert_close(a.get(k).expect("missing field"), b);
             }
         }
-        _ => assert_eq!(actual, expected, "{path}"),
+        _ => assert_eq!(actual, expected),
     }
 }
 

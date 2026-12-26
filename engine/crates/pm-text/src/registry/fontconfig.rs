@@ -6,8 +6,8 @@
 mod native;
 
 use super::{
-    FaceSource, FallbackManifest, FamilyInfo, ManifestFace, ProjectDescriptors, ProjectStyle,
-    ScriptFallback, StyleInfo, content_key, select_face, source_key, web_synthesis,
+    FaceSource, FallbackManifest, ManifestFace, ProjectDescriptors, ProjectStyle, ScriptFallback,
+    content_key, select_face, source_key, web_synthesis,
 };
 use crate::answers::Query;
 use crate::file_version::FileVersion;
@@ -550,54 +550,6 @@ impl CoreTextRegistry {
             }
         }
         out
-    }
-
-    pub fn family_info(&mut self, family: &str) -> Option<FamilyInfo> {
-        let project: Vec<_> = self
-            .project
-            .iter()
-            .filter(|p| p.family.eq_ignore_ascii_case(family))
-            .collect();
-        if !project.is_empty() {
-            return Some(FamilyInfo {
-                name: family.into(),
-                project: true,
-                variable: project
-                    .iter()
-                    .any(|p| !crate::font::axes(p.data.as_slice(), 0).is_empty()),
-                styles: project
-                    .iter()
-                    .map(|p| {
-                        let (ps, style) = ps_and_style(p.data.as_slice(), 0, &p.family);
-                        StyleInfo {
-                            name: style,
-                            postscript_name: ps,
-                            weight: p.descriptors.weight.0,
-                            italic: p.descriptors.style != ProjectStyle::Normal,
-                        }
-                    })
-                    .collect(),
-            });
-        }
-        let faces = installed_matches(family, self.installed);
-        let name = faces.first()?.family.clone();
-        let variable = faces.iter().any(|f| f.variable);
-        let styles = faces
-            .iter()
-            .filter(|f| !f.variable)
-            .map(|f| StyleInfo {
-                name: f.style.clone(),
-                postscript_name: f.postscript_name.clone(),
-                weight: f.descriptors.weight.0,
-                italic: f.descriptors.style != ProjectStyle::Normal,
-            })
-            .collect();
-        Some(FamilyInfo {
-            name,
-            variable,
-            project: false,
-            styles,
-        })
     }
 
     pub fn family_faces(&mut self, family: &str) -> Vec<FaceSource> {

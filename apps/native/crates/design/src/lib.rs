@@ -16,6 +16,7 @@ pub mod corner;
 pub mod dots;
 pub mod look;
 pub mod motion;
+pub mod presets;
 mod recipe;
 pub mod settings;
 pub mod sketch;
@@ -129,11 +130,6 @@ pub struct Colors {
     pub welcome_ground: u32,
     pub welcome_field_light: u32,
     pub welcome_field_deep: u32,
-    /// Onboarding's "Your interface" section: its violet field's light and
-    /// deep ends, and the accent its buttons and picks take there.
-    pub welcome_section_light: u32,
-    pub welcome_section_deep: u32,
-    pub welcome_section_accent: u32,
     /// Anthropic's mark colour, for the Claude Code mark.
     pub brand_claude: u32,
     /// Pure white: marks drawn over the welcome field.
@@ -303,6 +299,8 @@ pub struct Metrics {
     /// A side column's narrowest and widest (the original app's 200–760 pt).
     pub column_least: f32,
     pub column_most: f32,
+    /// A percentage beside what it qualifies: a colour's opacity in its well.
+    pub percent_field: f32,
     /// The timeline's dock is at least this tall and leaves this much above it.
     pub band_least: f32,
     pub band_room: f32,
@@ -373,12 +371,14 @@ pub struct Metrics {
     /// strip wraps a well onto a second line instead of overlapping it.
     pub align_well: f32,
     /// The most a row's value column takes when its panel asks for a cap
-    /// (Effect Controls): on a wide panel the label and its control stay
+    /// (`valueMostToken`): on a wide panel the label and its control stay
     /// together instead of the control stretching to the far edge.
     pub value_column_most: f32,
     /// The most a row's label takes before its value; it gives way first
     /// when the panel is too narrow for both.
     pub label_column: f32,
+    /// An inspector row: a `field` and the room that parts it from the next.
+    pub inspector_row: f32,
     /// Keyframe-toggle diamond and its column.
     pub keyframe: f32,
     /// Timeline geometry.
@@ -436,6 +436,7 @@ pub struct Metrics {
     pub agent_width: f32,
     /// Agent attachment and pop-up geometry, shared by light and dark themes.
     pub agent_attachment: f32,
+    pub agent_preview: f32,
     pub agent_attachment_sent: f32,
     /// The Agent popover's height when the window has room (the original
     /// app's 680 pt conversation).
@@ -633,8 +634,7 @@ pub struct Translucency {
     /// rows keep their contrast over any content (a dark viewer in light).
     pub glass_menu: f32,
 }
-/// The agent's glow in the viewer's surround ([`Tokens::agent_glow`]): the
-/// agent's colour drifting in from the corners while it edits the picture.
+/// A steady tint at the viewer's corners while an agent edits the picture.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AgentGlow {
     /// The hot colour at a corner: the agent's (accent).
@@ -657,10 +657,6 @@ pub struct AgentGlow {
     pub reduced: f64,
     /// Held after the last write (s) while the edit settles.
     pub tail: f64,
-    /// One slow drift of the corners (s).
-    pub drift: f64,
-    /// How far a corner drifts, as a share of its reach.
-    pub sway: f32,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Motion {
@@ -728,7 +724,6 @@ impl Surface {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Material {
     Solid,
-    VisualEffect,
     Glass,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -787,20 +782,21 @@ impl Colors {
     /// and the accent. Every other neutral is the ink over a ground at an
     /// alpha step, raised where needed to clear its contrast floor.
     ///
-    /// Dark is warm stone (hue about 55°, chroma under 0.01): the grounds step
-    /// up in lightness toward the viewer's surround, so elevation is tonal.
+    /// Dark is deep stone, one hue (56°) on every ground at a chroma of 0.005:
+    /// mixed hues this deep read as mud. A panel lies one small step above the
+    /// window, parted by its hairline more than by its fill.
     /// Light is a cool paper (hue 286°). The accent is Powermove orange; it
     /// marks one action or one state per view and is never a selected fill.
     pub fn of(scheme: Scheme) -> Self {
         let dark = scheme == Scheme::Dark;
         let (ink, window, panel, recess, viewer, floating) = if dark {
             (
-                oklch(0.97, 0.0013, 106.),
-                oklch(0.147, 0.004, 49.),
-                oklch(0.216, 0.006, 56.),
-                oklch(0.188, 0.005, 67.),
-                oklch(0.135, 0.003, 70.),
-                oklch(0.268, 0.006, 34.),
+                oklch(0.965, 0.002, 56.),
+                oklch(0.146, 0.005, 56.),
+                oklch(0.186, 0.005, 56.),
+                oklch(0.18, 0.005, 56.),
+                oklch(0.135, 0.004, 56.),
+                oklch(0.238, 0.006, 56.),
             )
         } else {
             (
@@ -910,9 +906,6 @@ impl Colors {
             welcome_ground: 0x131212,
             welcome_field_light: 0xff7a2e,
             welcome_field_deep: 0xa3301a,
-            welcome_section_light: 0x8f7bff,
-            welcome_section_deep: 0x241276,
-            welcome_section_accent: 0x7c5cff,
             brand_claude: 0xd97757,
             white: 0xffffff,
             black: 0x000000,
@@ -920,7 +913,6 @@ impl Colors {
     }
 }
 pub const TEXT_FONT: &str = ".SystemUIFont";
-pub const DISPLAY_FONT: &str = "SF Pro Display";
 pub const MONO_FONT: &str = "SF Mono";
 /// The installed monospaced face for rendered code and version labels.
 /// AppKit text editors use this as the fallback for SF Mono.
@@ -953,7 +945,7 @@ macro_rules! patchable {
                 $(patchable!(@key $($seg).+) => {
                     patchable!(@set self, $($seg).+, $kind, value, name)
                 })*
-                _ => Err(PatchError(format!("unknown token {name}"))),
+                _ => Err(Self::unknown_token(name)),
             }
         }
     };
@@ -1025,30 +1017,26 @@ impl Tokens {
             // Laid over the surround at full chroma, close to the corners:
             // a screen blend, a whitened core or a reach along the edges
             // turns the orange to a brown frame.
-            peak: if dark { 0.5 } else { 0.22 },
-            reach: 0.3,
+            peak: if dark { 0.25 } else { 0.12 },
+            reach: 0.2,
             delay: 0.15,
-            // Critically damped: visibly there in about 300 ms, gone in
-            // about 400 ms, settled a little after.
-            fade_in: motion::Spring::settling(0.55),
-            fade_out: motion::Spring::settling(0.75),
+            fade_in: motion::Spring::settling(self.motion.interaction),
+            fade_out: motion::Spring::settling(self.motion.exit),
             hide: motion::Spring::settling(self.motion.exit),
             reduced: self.motion.reduced,
             tail: 0.3,
-            drift: 13.,
-            sway: 0.08,
         }
     }
     /// Header, the idle composer (one line of draft over its row of
     /// controls, inside its edge and padding) and the bottom inset.
-    /// The Agent panel's header and its idle composer: the edge, one line
+    /// The Agent panel's header, its thread row and its idle composer: the edge, one line
     /// of draft (v1's 1.5 leading, 7 pt inset above and below: the shell's
     /// composer text origin), `space.xl`, the control row and `space.md`
     /// under it, the composer `text_padding` off the panel's bottom.
     pub fn agent_panel_minimum_height(&self) -> f32 {
         let m = &self.metrics;
         let draft = (self.typography.body * 1.5 + 2. * 7.).max(m.hit);
-        m.header + m.text_padding + 2. * m.border + draft + self.space.xl + m.hit + self.space.md
+        m.header + m.control + m.text_padding + 2. * m.border + draft + self.space.xl + m.hit + self.space.md
     }
 
     pub fn new(scheme: Scheme, accessibility: Accessibility) -> Self {
@@ -1103,6 +1091,7 @@ impl Tokens {
                 panel_least: 88.,
                 column_least: 200.,
                 column_most: 760.,
+                percent_field: 48.,
                 band_least: 120.,
                 band_room: 160.,
                 edge_strip: 96.,
@@ -1139,7 +1128,8 @@ impl Tokens {
                 pill_radius: radius.md,
                 pill_inset: space.hair,
                 segment_radius: radius.nested(radius.md, space.hair),
-                field: 22.,
+                field: 24.,
+                inspector_row: 32.,
                 value_column: 128.,
                 align_well: 72.,
                 value_column_most: 240.,
@@ -1170,9 +1160,9 @@ impl Tokens {
                 symbol_action: 20.,
                 hit: 24.,
                 popover_width: 260.,
-                color_picker_width: 535.,
-                color_picker_plane_width: 230.,
-                color_picker_plane_height: 256.,
+                color_picker_width: 520.,
+                color_picker_plane_width: 224.,
+                color_picker_plane_height: 208.,
                 color_picker_track: 14.,
                 popover_radius: radius.xl,
                 sheet_width: 480.,
@@ -1180,6 +1170,7 @@ impl Tokens {
                 // tool group's mono chips without wrapping every line.
                 agent_width: 440.,
                 agent_attachment: 56.,
+                agent_preview: 72.,
                 agent_attachment_sent: 40.,
                 agent_height: 680.,
                 agent_gap: space.xl,
@@ -1323,19 +1314,20 @@ impl Tokens {
                 // content) is one heavy tint of the window colour over the
                 // behind-window blur, the same alpha on the blur and on the
                 // glass so they land on one tone; content (Home's sheet,
-                // panels, the viewer's surround) is the panel colour. Light
-                // content is solid paper, as a Mac's light content areas: a
-                // translucent light panel picked up the desktop, a second
-                // content tone beside Home's solid sheet. Reduce
-                // Transparency makes the chrome solid too.
+                // panels, the viewer's surround) is the panel colour, solid
+                // as a Mac's content areas: a translucent panel picked up the
+                // desktop, a second content tone beside Home's solid sheet.
+                // Reduce Transparency makes the chrome solid too.
                 let solid = accessibility.reduce_transparency;
                 match scheme {
                     Scheme::Dark => Translucency {
                         ground,
-                        window: if solid { 1. } else { 0.9 },
-                        panel: if solid { 1. } else { 0.72 },
-                        edge: 0.07,
-                        line: 0.07,
+                        // Less of the desktop than in light: at 0.9 a bright wallpaper
+                        // lifted the window onto the panel's own tone.
+                        window: if solid { 1. } else { 0.95 },
+                        panel: 1.,
+                        edge: 0.08,
+                        line: 0.08,
                         tick_minor: 0.14,
                         tick_major: 0.3,
                         grid: 0.04,
@@ -1344,7 +1336,7 @@ impl Tokens {
                         selected: 0.1,
                         pressed: 0.14,
                         faint: 0.36,
-                        glass_tint: 0.9,
+                        glass_tint: 0.95,
                         glass_menu: 0.72,
                     },
                     Scheme::Light => Translucency {
@@ -1472,7 +1464,7 @@ impl Tokens {
         metrics.control_radius: size, metrics.inner_radius: size, metrics.header: size,
         metrics.tab: size, metrics.pill_radius: size, metrics.pill_inset: size,
         metrics.segment_radius: size,
-        metrics.agent_attachment: size, metrics.agent_attachment_sent: size,
+        metrics.agent_attachment: size, metrics.agent_preview: size, metrics.agent_attachment_sent: size,
         metrics.row: size, metrics.control: size, metrics.field: size,
         metrics.value_column: size, metrics.border: size, metrics.track_row: size,
         metrics.layer_column: size, metrics.keyframe: size, metrics.toolbar: size,
@@ -1536,15 +1528,6 @@ impl Tokens {
         *self = next;
         Ok(())
     }
-    /// Panel edge as (colour, alpha): a `text` hairline, or the solid
-    /// `separator` at `metrics.border` under Increase Contrast.
-    pub fn edge(&self) -> (u32, f32) {
-        if self.accessibility.increase_contrast {
-            (self.colors.separator, 1.)
-        } else {
-            (self.colors.text, self.translucency.edge)
-        }
-    }
     /// The veil over the timeline's tracks outside the work area, as
     /// (colour, alpha): the canvas's second step, so strips there fade
     /// toward the ground in either appearance. Names are painted over it.
@@ -1584,13 +1567,11 @@ impl Tokens {
             motion::Spring::settling(self.motion.reduced)
         }
     }
-    pub fn material(&self, surface: Surface, glass_available: bool) -> Material {
+    pub fn material(&self, surface: Surface) -> Material {
         if !surface.permits_glass() || self.accessibility.reduce_transparency {
             Material::Solid
-        } else if glass_available {
-            Material::Glass
         } else {
-            Material::VisualEffect
+            Material::Glass
         }
     }
 }
@@ -1626,11 +1607,9 @@ pub mod tab {
     pub const FILL_INACTIVE: f32 = FILL * 0.6;
     /// A tab carried along its strip by the pointer.
     pub const FILL_LIFTED: f32 = FILL * 1.75;
-    /// The close button's side, its gap to the tab's trailing end, and how
-    /// far it slides in from.
+    /// The close button's side and gap to the trailing end.
     pub const CLOSE: f32 = 16.;
     pub const CLOSE_PAD: f32 = 8.;
-    pub const CLOSE_SLIDE: f32 = 6.;
     /// How much of the title fades out before the close button.
     pub const FADE: f32 = 14.;
     /// Narrowest a long title's tab gets: enough of a name to tell tabs apart.
@@ -1649,22 +1628,3 @@ pub mod tab {
 /// The desktop dock's CSS mask uses a 28 point linear ramp.
 pub const DOCK_SCROLL_FADE: f32 = 28.;
 
-pub fn dock_scroll_edges(offset: f32, maximum: f32) -> (bool, bool) {
-    (
-        maximum > 1. && offset > 1.,
-        maximum > 1. && maximum - offset > 1.,
-    )
-}
-
-#[cfg(test)]
-mod dock_scroll_edge_tests {
-    use super::*;
-
-    #[test]
-    fn only_edges_with_remaining_content_fade() {
-        assert_eq!(dock_scroll_edges(0., 0.5), (false, false));
-        assert_eq!(dock_scroll_edges(0., 80.), (false, true));
-        assert_eq!(dock_scroll_edges(30., 80.), (true, true));
-        assert_eq!(dock_scroll_edges(80., 80.), (true, false));
-    }
-}

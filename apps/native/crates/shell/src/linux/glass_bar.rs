@@ -9,6 +9,19 @@ pub const MARGIN: f64 = 10.;
 pub enum Item<'a> {
     Symbol(&'a str, &'a str),
     Text(&'a str),
+    /// A title led by its symbol ("↓ Latest").
+    Titled(&'a str, &'a str),
+}
+
+/// What leads a status capsule's label.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Lead {
+    #[default]
+    None,
+    /// The system's small spinner: work is under way.
+    Spinner,
+    /// An SF Symbol, in the label's tone.
+    Symbol(String),
 }
 
 pub struct GlassBar {
@@ -50,6 +63,11 @@ impl GlassBar {
             .map(|item| match *item {
                 Item::Text(s) => (None, s.to_owned(), bar.measure(s, t.typography.body) + 20.),
                 Item::Symbol(icon, s) => (Some(icon.to_owned()), s.to_owned(), 34.),
+                Item::Titled(icon, s) => (
+                    Some(icon.to_owned()),
+                    s.to_owned(),
+                    bar.measure(s, t.typography.body) + 38.,
+                ),
             })
             .collect();
         bar.set_label(label);
@@ -75,6 +93,10 @@ impl GlassBar {
 
     pub fn set_label(&mut self, label: &str) {
         self.set_lines(label, "", None);
+    }
+
+    pub fn set_status(&mut self, _lead: Lead, color: Option<u32>, _stacked: bool) {
+        self.color = color;
     }
 
     pub fn set_lines(&mut self, label: &str, detail: &str, color: Option<u32>) {

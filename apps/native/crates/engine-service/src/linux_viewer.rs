@@ -104,7 +104,12 @@ pub fn preview_size(
     presentation_height: u32,
     quality_scale: f64,
 ) -> pm_protocol::common::Size {
-    let size = render::still_size(width, height, 960);
+    let (cw, ch) = (f64::from(width.max(1)), f64::from(height.max(1)));
+    let cap = (960.0 / cw.max(ch)).min(1.0);
+    let size = pm_protocol::common::Size::new(
+        ((cw * cap).round() as u32).max(2),
+        ((ch * cap).round() as u32).max(2),
+    );
     let presentation = if presentation_width > 0 && presentation_height > 0 {
         (f64::from(presentation_width) / f64::from(size.width))
             .min(f64::from(presentation_height) / f64::from(size.height))
@@ -254,8 +259,15 @@ impl PlaybackQuality {
             step += policy::NEW_RUN_S;
         }
         self.clock += step;
-        self.auto
-            .record_play(cost_ms, gpu_ms, content_ms, before, self.clock);
+        self.auto.record_play(
+            policy::PlayCost {
+                cpu_ms: cost_ms,
+                gpu_ms,
+            },
+            content_ms,
+            before,
+            self.clock,
+        );
         self.scale(policy::Moment::Playing) != before
     }
 }
@@ -519,6 +531,7 @@ impl Preview {
             ticks: time.get(),
             width: size.width,
             height: size.height,
+            still: None,
         };
         let edition = doc.edition();
         let fonts = self.fonts.generation();
@@ -555,6 +568,7 @@ impl Preview {
                 self.pane.tier,
                 camera.clone(),
                 Some(&self.fonts),
+                None,
                 None,
                 self.studio_resources.clone(),
             )
@@ -1020,8 +1034,6 @@ mod tests {
         );
         let root = pm_model::Node::from_value(pm_model::json::parse(&project).unwrap(), 0);
         let snapshot = crate::Snapshot {
-            #[cfg(feature = "kernel")]
-            extension_bundle: Default::default(),
             doc_id: 1,
             revision: 0,
             document: Arc::new(pm_model::Document::from_root(Some(root), 0)),

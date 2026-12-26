@@ -247,6 +247,14 @@ test("reduced motion navigation jumps through the host contract", () => {
     { section: "agents", reduceMotion: true },
   ]);
 });
+test("a page asked for before its project is dropped once the person picks another", () => {
+  const { model } = fixture();
+  model.show("project");
+  model.select("agents");
+  model.publish(publication({ revision: 2, project: { id: "p", name: "Fixture" } }));
+  expect(model.active).toBe("agents");
+  model.dispose();
+});
 test("Escape clears search, then closes detail, then window and restores editor focus", async () => {
   const { model, effects } = fixture({ extensions: [extension()] });
   model.show();
@@ -363,6 +371,43 @@ test("a published account row replaces the disabled catalogue row and performs i
   ).toBe(true);
   expect(actions).toEqual([
     { type: "row", id: "account.chatgpt", action: "account.connect" },
+  ]);
+});
+test("a sign-in waiting on the browser performs Enter Code, Open Sign-In Page and Cancel, and nothing else", async () => {
+  const { model, actions } = fixture();
+  model.publish(
+    publication({
+      revision: 2,
+      rows: [
+        {
+          id: "providers.claude",
+          section: "providers",
+          group: "Anthropic (Claude Code)",
+          label: "Sign in with Claude",
+          control: "action",
+          action: "providers.claude.cancel",
+          actionLabel: "Cancel",
+          secondaryAction: "providers.claude.open-sign-in",
+          secondaryActionLabel: "Open Sign-In Page",
+          codeAction: "providers.claude.enter-code",
+          codeActionLabel: "Enter Code…",
+        },
+      ],
+    }),
+  );
+  for (const action of [
+    "providers.claude.enter-code",
+    "providers.claude.open-sign-in",
+    "providers.claude.cancel",
+  ])
+    expect(await model.perform({ type: "row", id: "providers.claude", action })).toBe(true);
+  expect(
+    await model.perform({ type: "row", id: "providers.claude", action: "providers.claude.sign-out" }),
+  ).toBe(false);
+  expect(actions).toEqual([
+    { type: "row", id: "providers.claude", action: "providers.claude.enter-code" },
+    { type: "row", id: "providers.claude", action: "providers.claude.open-sign-in" },
+    { type: "row", id: "providers.claude", action: "providers.claude.cancel" },
   ]);
 });
 test("secure input cannot be persisted or published through ordinary row writes", async () => {
@@ -526,33 +571,11 @@ test("profile adapter declined acknowledgements never publish read or write valu
   model.dispose();
 });
 
-test("project memory is read-only, searchable and only available with a project", async () => {
-  const { model } = fixture({
-    project: { id: "p", name: "Synthetic" },
-    memory: {
-      enabled: false,
-      entries: [
-        {
-          id: "note",
-          kind: "decision",
-          text: "Synthetic intent",
-          why: "Synthetic reason",
-          author: "agent",
-          updatedAt: 1000,
-          resolved: true,
-        },
-      ],
-    },
-  });
-  model.show("project");
-  expect(model.active).toBe("project");
-  await model.search("Synthetic reason");
-  expect(model.visibleSections).toEqual(["project"]);
-  expect(model.publication.memory?.entries[0].text).toBe("Synthetic intent");
-  expect(await model.write("note", "Changed")).toBe(false);
-  model.publish(publication({ revision: 2 }));
-  expect(model.availableSections).not.toContain("project");
-  expect(model.active).toBe("general");
+test("Project Settings leave out agent notes", async () => {
+  const { model } = fixture({ project: { id: "p", name: "Fixture" } });
+  expect(model.rows.some((r) => r.id === "memory.enabled")).toBe(false);
+  expect(await model.perform({ type: "row", id: "memory.forget", action: "old" })).toBe(false);
+  model.dispose();
 });
 
 test("Shortcuts: found by command, menu or key, and its rows send their actions", async () => {
@@ -662,5 +685,31 @@ test("extension disclosure starts collapsed, persists across navigation, and aut
   expect(model.extensionGroupOpen("Panels")).toBe(false);
   model.filterExtensions("Fixture 1");
   expect(model.extensionGroupOpen("Panels")).toBe(true);
+  model.dispose();
+});
+test("an extension's page asked for before the host lists it opens, with its History, when it is", async () => {
+  const { model, actions } = fixture({ extensions: [] });
+  model.openExtension("fixture-0");
+  await Promise.resolve();
+  expect(model.active).toBe("extensions");
+  expect(model.detailId).toBeUndefined();
+  expect(actions).toEqual([]);
+  model.publish(publication({ revision: 5, extensions: [extension()] }));
+  await Promise.resolve();
+  expect(model.detailId).toBe("fixture-0");
+  expect(actions).toEqual([{ type: "extension.history", id: "fixture-0" }]);
+  model.dispose();
+});
+test("an extension's page opens from elsewhere whatever the list's filter hides, and asks for its History", async () => {
+  const { model, actions } = fixture({ extensions: [{ ...extension(), enabled: false }] });
+  model.show();
+  model.setExtensionFilter("enabled");
+  model.openExtension("fixture-0");
+  await Promise.resolve();
+  expect(model.active).toBe("extensions");
+  expect(model.detailId).toBe("fixture-0");
+  expect(actions).toEqual([{ type: "extension.history", id: "fixture-0" }]);
+  model.openExtension("missing");
+  expect(model.detailId).toBe("fixture-0");
   model.dispose();
 });

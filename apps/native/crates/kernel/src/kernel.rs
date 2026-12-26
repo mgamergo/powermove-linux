@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use pm_model::Document;
 use pm_model::json::Value;
 
-use crate::document::DocumentStore;
+use crate::document::{DocumentStore, Tap};
 use crate::history::History;
 use crate::journal::{
     self, CheckpointState, Durability, Journal, JournalConfig, Recovered, Recovery,
@@ -106,7 +106,7 @@ pub struct OpenInfo {
     /// Canonical SHA-256 of the document as opened (the journal base).
     pub base_hash: String,
     pub journal: Option<PathBuf>,
-    /// History entries imported.
+    /// Imported entries, or the stored count while file history is pending.
     pub history_entries: usize,
     /// Persisted history that could not be imported (never silently: the
     /// project opens with empty undo and this notice).
@@ -161,9 +161,44 @@ impl std::error::Error for KernelFailure {}
 pub(crate) struct Slot {
     pub project: Project,
     journal: Option<Journal>,
+    /// While a preview shows the project another way: the project as it is,
+    /// and the changes kept from the journal until the preview ends.
+    preview: Option<(std::sync::Arc<Document>, Vec<Tap>)>,
     base_hash: String,
     /// Set by [`Kernel::quarantine`]; never cleared (reopen to recover).
     fault: Option<String>,
+}
+
+/// What the journal is told of `taps`: nothing while a preview shows, then
+/// only how the project differs from before it, which is not at all unless
+/// someone edited meanwhile. `now`: the journal is written whatever shows.
+fn settle_preview(
+    project: &Project,
+    preview: &mut Option<(std::sync::Arc<Document>, Vec<Tap>)>,
+    taps: Vec<Tap>,
+    now: bool,
+) -> Vec<Tap> {
+    let store = project.store();
+    if project.previewing() && !now {
+        let (_, held) = preview.get_or_insert_with(|| (store.current().clone(), Vec::new()));
+        held.extend(taps);
+        return Vec::new();
+    }
+    let Some((before, mut held)) = preview.take() else {
+        return taps;
+    };
+    held.extend(taps);
+    let revisions = held.iter().all(|t| matches!(t, Tap::Rev { .. }));
+    match (held.first(), held.last()) {
+        (Some(Tap::Rev { base, .. }), Some(Tap::Rev { revision, .. })) if revisions && !now => {
+            vec![Tap::Rev {
+                base: *base,
+                revision: *revision,
+                ops: pm_model::ops::diff_node_ops(before.root(), store.root()).into(),
+            }]
+        }
+        _ => held,
+    }
 }
 
 /// Every open project. See the module docs.
@@ -458,18 +493,29 @@ impl Kernel {
             (Some(durability), Some(dir)) => {
                 project.store_mut().enable_tap();
                 let store = project.store();
-                let initial = CheckpointState {
-                    revision: store.revision(),
-                    document: store.current().clone(),
-                    history: store.history().snapshot(),
+                let revision = store.revision();
+                let document = store.current().clone();
+                // Capture the immutable base before any edits. Saved sessions
+                // only need decoded history when checkpoint zero is written.
+                let initial = move |history| CheckpointState {
+                    revision,
+                    document,
+                    history,
                     workspace,
                 };
-                Some(
-                    Journal::create(
-                        durability, &dir, id, &base_hash, initial, supersedes, saved, ancestors,
+                let journal = if let Some(pending) = store.pending_history().cloned() {
+                    Journal::create_with(
+                        durability, &dir, id, &base_hash, revision,
+                        move || initial(pending.history().snapshot()),
+                        supersedes, saved, ancestors,
                     )
-                    .map_err(|e| KernelFailure::Journal(e.to_string()))?,
-                )
+                } else {
+                    Journal::create(
+                        durability, &dir, id, &base_hash, initial(store.history().snapshot()),
+                        supersedes, saved, ancestors,
+                    )
+                };
+                Some(journal.map_err(|e| KernelFailure::Journal(e.to_string()))?)
             }
             _ => None,
         };
@@ -484,7 +530,10 @@ impl Kernel {
             revision: project.store().revision(),
             base_hash: base_hash.clone(),
             journal: journal.as_ref().map(|j| j.dir().to_path_buf()),
-            history_entries: project.store().history().len(),
+            history_entries: project.store().pending_history().map_or_else(
+                || project.store().history().len(),
+                |pending| pending.entry_count(),
+            ),
             history_rejected: history_error.is_some(),
             history_error,
             extension_bundle,
@@ -494,6 +543,7 @@ impl Kernel {
             Slot {
                 project,
                 journal,
+                preview: None,
                 base_hash,
                 fault: None,
             },
@@ -671,6 +721,14 @@ impl Kernel {
         self.history_order
             .retain(|p| p != active && self.slots.contains_key(p));
         self.history_order.push(active.to_owned());
+        // A lone imported history already enforces these limits itself.
+        if self.slots.len() == 1
+            && self.history_max_entries >= crate::history::MAX_ENTRIES
+            && self.history_max_bytes >= crate::history::DEFAULT_MAX_BYTES
+            && self.slots[active].project.store().pending_history().is_some()
+        {
+            return;
+        }
         let (mut entries, mut bytes) = self.slots.values().fold((0, 0), |(n, b), s| {
             let stats = s.project.store().history().stats();
             (n + stats.entries, b + stats.bytes)
@@ -755,6 +813,7 @@ impl Kernel {
         let mut handled = slot.project.handle(request);
         if let (Some(journal), Some(durability)) = (&mut slot.journal, &self.durability) {
             let taps = slot.project.store_mut().take_tap();
+            let taps = settle_preview(&slot.project, &mut slot.preview, taps, workspace_write || metadata_write);
             let project = &slot.project;
             let workspace = workspace_write.then(|| project.workspace().clone());
             let result = journal.append(durability, &taps, workspace.as_ref(), || {
@@ -842,6 +901,20 @@ impl Kernel {
             return Ok(());
         };
         let project = &slot.project;
+        if let Some((_, held)) = slot.preview.take() {
+            let state = || {
+                let store = project.store();
+                CheckpointState {
+                    revision: store.revision(),
+                    document: store.current().clone(),
+                    history: store.history().snapshot(),
+                    workspace: project.workspace().clone(),
+                }
+            };
+            journal
+                .append(durability, &held, None, state)
+                .map_err(|e| KernelFailure::Storage(e.to_string()))?;
+        }
         let store = project.store();
         let current = store.current();
         // Reuse the worker's proof only for the exact state it examined.
@@ -992,6 +1065,7 @@ impl Kernel {
             )
             .map_err(|e| KernelFailure::Journal(e.to_string()))?;
             slot.journal = Some(j);
+            slot.preview = None;
         }
         slot.base_hash = hash;
         Ok(())
@@ -1013,6 +1087,7 @@ impl Kernel {
                     ));
                 }
                 crate::state::StateOp::Ui { project, .. }
+                | crate::state::StateOp::UiMerge { project, .. }
                 | crate::state::StateOp::UiDocument { project, .. } => {
                     let slot = self
                         .slots

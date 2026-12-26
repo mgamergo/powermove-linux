@@ -1,10 +1,8 @@
 //! Native primary/multiline editors and a dense GPUI field with an AppKit edit slot.
+use crate::appkit::gpui_view;
 use gpui::{prelude::*, *};
 use gpui_macos::native_text::NativeTextSlot;
 pub use gpui_macos::native_text::{TextEvent, TextKind};
-use objc2::rc::Retained;
-use objc2_app_kit::NSView;
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::rc::Rc;
 
 pub struct TextField {
@@ -31,6 +29,11 @@ pub struct TextField {
     /// No well of its own: the field sits inside a control that draws one
     /// (the search field).
     bare: bool,
+    /// It stands in a well its row draws, a well high: no fill or edge of
+    /// its own, but its own ring while it is edited.
+    segment: bool,
+    /// What the value is, in the well's leading square.
+    prefix: Option<FieldPrefix>,
     inline_name: bool,
     /// Source text, in this family: one line least, and the face is kept
     /// when the tokens change.
@@ -49,14 +52,59 @@ pub struct TextField {
     contract_events_rx: async_channel::Receiver<crate::text_input::TextEvent>,
 }
 impl EventEmitter<TextEvent> for TextField {}
-pub use crate::text_input::{unit_gap, with_unit};
+/// The room between a value and its unit: a hairline (`34 px`), none for a
+/// sign that belongs to the number (`3:1`, `100%`, `45°`).
+pub fn unit_gap(unit: &str, hair: f32) -> f32 {
+    if unit.starts_with([':', '%', '°', '×']) {
+        0.
+    } else {
+        hair
+    }
+}
+/// A value and its unit as one line of text (`34 px`, `3:1`).
+pub fn with_unit(text: &str, unit: &str) -> String {
+    if unit_gap(unit, 1.) == 0. {
+        format!("{text}{unit}")
+    } else {
+        format!("{text} {unit}")
+    }
+}
+/// What a value is, said inside its well: an axis letter or a glyph,
+/// centred in the well's leading square. Dragging it scrubs the value.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FieldPrefix {
+    Text(SharedString),
+    Symbol(SharedString),
+}
+impl FieldPrefix {
+    pub fn element(&self, t: &pm_design::Tokens, window: &Window) -> gpui::Div {
+        let square = div()
+            .absolute()
+            .left_0()
+            .top_0()
+            .size(px(t.metrics.field))
+            .flex()
+            .items_center()
+            .justify_center();
+        match self {
+            Self::Text(text) => square
+                .text_size(px(t.typography.label))
+                .text_color(rgb(t.colors.muted))
+                .child(text.clone()),
+            Self::Symbol(name) => square.child(crate::symbol::symbol(
+                name,
+                t.metrics.symbol_inline,
+                crate::symbol::Weight::Regular,
+                t.colors.muted,
+                window,
+            )),
+        }
+    }
+}
 /// Whether `window` can host a native field (an AppKit window, not a
 /// headless test window).
 pub fn available(window: &Window) -> bool {
-    matches!(
-        HasWindowHandle::window_handle(window).map(|h| h.as_raw()),
-        Ok(RawWindowHandle::AppKit(_))
-    )
+    gpui_view(window).is_some()
 }
 impl TextField {
     pub fn new(
@@ -67,13 +115,7 @@ impl TextField {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let RawWindowHandle::AppKit(handle) =
-            HasWindowHandle::window_handle(window).unwrap().as_raw()
-        else {
-            panic!("Mac-only text slot")
-        };
-        let view: Retained<NSView> =
-            unsafe { Retained::retain(handle.ns_view.as_ptr().cast()).unwrap() };
+        let view = gpui_view(window).expect("a macOS window");
         let slot = Rc::new(NativeTextSlot::new(&view, kind, label, value));
         slot.set_font_size(tokens.typography.body as f64);
         let (tx, rx) = async_channel::unbounded();
@@ -127,6 +169,8 @@ impl TextField {
             host_value: 0,
             fill: false,
             bare: false,
+            segment: false,
+            prefix: None,
             inline_name: false,
             code: None,
             ink: None,
@@ -234,6 +278,14 @@ impl TextField {
     }
     pub fn set_bare(&mut self, bare: bool) {
         self.bare = bare;
+    }
+    /// Part of a well that holds more than the field: the well draws the
+    /// fill and the edges, `kit::editing_edge` included.
+    pub fn set_segment(&mut self, segment: bool) {
+        self.segment = segment;
+    }
+    pub fn set_prefix(&mut self, prefix: Option<FieldPrefix>) {
+        self.prefix = prefix;
     }
     /// An inline name keeps the surrounding text's line box while editing.
     pub fn set_inline_name(&mut self, inline: bool) {
@@ -353,15 +405,16 @@ impl TextField {
     }
     /// Stages the slot again on a frame whose cached paint did not run, as
     /// last painted (in a scrolling region its container follows the scroll).
-    pub fn keep(&self, _window: &Window) {
+    pub fn keep(&self) {
         self.slot.keep();
-    }
-    pub fn accessibility_item(&self) -> Option<gpui_macos::composition::AccessibilityItem> {
-        self.slot.accessibility_item()
     }
     /// Dialog-owned navigation; normal text slots retain their existing policy.
     pub fn set_label(&self, label: &str) {
         self.slot.set_label(label);
+    }
+    /// How a number field reads what was typed (`960/2`), when it commits.
+    pub fn set_number_reader(&self, reader: gpui_macos::native_text::NumberReader) {
+        self.slot.set_number_reader(reader);
     }
     pub fn set_host_navigation(&self, enabled: bool) {
         self.slot.set_host_navigation(enabled);
@@ -428,23 +481,28 @@ impl TextField {
         self.await_keyboard();
         cx.notify();
     }
-    /// Focused with the caret after its text, so typing carries it on.
-    pub fn begin_editing_at_end(&mut self, cx: &mut Context<Self>) {
-        if !self.slot.has_keyboard() {
-            self.slot.begin_editing();
-        }
-        let end = self.slot.value().encode_utf16().count();
-        self.slot.set_selection(end, end);
-        self.await_keyboard();
-        cx.notify();
-    }
     /// Where the first line's text starts in the field.
     fn text_origin(&self) -> (f32, f32) {
         if self.kind == TextKind::Composer {
             COMPOSER_TEXT_ORIGIN
         } else {
-            MULTILINE_TEXT_ORIGIN
+            let (x, y) = MULTILINE_TEXT_ORIGIN;
+            let (left, top) = self.multiline_nudge();
+            (x + left, y + top)
         }
+    }
+    /// How far a multi-line editor moves in its well: its text starts on the
+    /// inset every other value starts on, and one line stands in the middle
+    /// of a well taller than it.
+    fn multiline_nudge(&self) -> (f32, f32) {
+        if self.kind != TextKind::Multiline || self.fill || self.bare {
+            return (0., 0.);
+        }
+        let line = (self.tokens.typography.body * 1.3).ceil() + 2. * MULTILINE_TEXT_ORIGIN.1;
+        (
+            self.tokens.metrics.gap - MULTILINE_TEXT_ORIGIN.0,
+            ((self.tokens.metrics.field - line) / 2.).max(0.),
+        )
     }
     /// Select a UTF-16 prefix, leaving a filename extension intact.
     pub fn begin_editing_selecting_to(&mut self, end: usize, cx: &mut Context<Self>) {
@@ -480,6 +538,28 @@ impl TextField {
             }
         }
         self.set_value(value, cx);
+    }
+    /// Whether `revision` marks a value the host set since the last one here.
+    pub fn host_set(&self, revision: u64) -> bool {
+        revision > self.host_value
+    }
+    /// Words put in the composer for the person (`metadata.hostValue`): they
+    /// replace the draft mid-edit, with the caret (UTF-16) after what was put.
+    pub fn put_in_composer(
+        &mut self,
+        value: &str,
+        epoch: u64,
+        revision: u64,
+        caret: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer_epoch = Some(epoch);
+        self.submitted = None;
+        self.composer_optimistic = false;
+        self.set_value_from_host(value, revision, cx);
+        if let Some(caret) = caret {
+            self.slot.set_selection(caret, caret);
+        }
     }
     /// Desired height for a `TextKind::Composer` field, growing with wrapped
     /// lines up to `max_lines` before scrolling internally.
@@ -606,7 +686,9 @@ const MULTILINE_TEXT_ORIGIN: (f32, f32) = (9., 3.);
 const COMPOSER_TEXT_ORIGIN: (f32, f32) = (7., 7.);
 /// How far under a dense well's top its one-line editor starts, so the
 /// text being edited stands on the baseline of the value drawn at rest.
-const DENSE_EDIT_DROP: f32 = 3.;
+const DENSE_EDIT_DROP: f32 = 4.5;
+/// How far inside its frame a one-line editor starts its text.
+const DENSE_EDIT_PADDING: f32 = 2.;
 /// A character's advance in the fixed-width face, in ems.
 const MONO_ADVANCE: f32 = 0.602;
 /// The most lines a multi-line field grows to before it scrolls.
@@ -640,18 +722,19 @@ impl Render for TextField {
         let dense = matches!(self.kind, TextKind::DenseText | TextKind::DenseNumber);
         let editing = self.slot.is_editing() && build.is_none();
         let (t, bare) = (&self.tokens, self.bare);
+        let segment = self.segment;
+        // The leading square a prefix stands in, and how far it moves the
+        // value (and its editor) from where an unprefixed one starts.
+        let lead = t.metrics.field;
+        let shift = if self.prefix.is_some() { lead - t.metrics.gap } else { 0. };
+        let nudge = self.multiline_nudge();
+        // The editor pads its own text; what is left of the well's inset.
+        let start = if bare { 0. } else { t.metrics.gap - DENSE_EDIT_PADDING };
         let single = !matches!(self.kind, TextKind::Composer | TextKind::Multiline) && !self.fill;
         // A well is a soft ink fill with no outline; while it is edited a
         // neutral ring marks it (never the accent).
         // The ring is inside the well's edge: panels are translucent, and
         // an outer shadow would show through under the whole well.
-        let ring = BoxShadow {
-            color: crate::kit::ink(t.colors.focus, 1.).into(),
-            offset: point(px(0.), px(0.)),
-            blur_radius: px(0.),
-            spread_radius: px(t.metrics.border),
-            inset: true,
-        };
         div()
             .id("native-text")
             .filter(crate::native_control::reveal_paint(build).0)
@@ -671,7 +754,7 @@ impl Render for TextField {
                     // As tall as its lines: the text view's line height and
                     // its inset above and below.
                     (lines * (self.tokens.typography.body * 1.3).ceil()
-                        + 2. * MULTILINE_TEXT_ORIGIN.1)
+                        + 2. * (MULTILINE_TEXT_ORIGIN.1 + nudge.1))
                         .max(self.tokens.metrics.field)
                 } else {
                     self.tokens.metrics.field
@@ -679,9 +762,12 @@ impl Render for TextField {
             })
             // Every value starts on one inset down a column; a well with a
             // unit trades its trailing padding for the value's room.
-            .pl(px(if bare { 0. } else { self.tokens.metrics.gap }))
+            .pl(px(if bare { 0. } else { self.tokens.metrics.gap + shift }))
             .pr(px(if bare {
                 0.
+            } else if segment {
+                // The well has the field's marks after it.
+                self.tokens.space.hair
             } else if self.unit.is_some() {
                 self.tokens.space.xs
             } else {
@@ -693,13 +779,18 @@ impl Render for TextField {
                 } else {
                     t.metrics.control_radius
                 }))
-                .bg(crate::kit::ink(t.colors.text, t.translucency.hover))
+                .when(!segment, |d| {
+                    d.bg(crate::kit::ink(t.colors.text, t.translucency.hover))
+                        .shadow(crate::kit::well_edge(t))
+                })
                 // A step deeper under the pointer: the well takes input.
-                .when(!editing, |d| {
+                .when(!editing && !segment, |d| {
                     let over = crate::kit::ink(t.colors.text, t.translucency.selected);
                     d.hover_style(move |s| s.bg(over))
                 })
-                .when(editing, |d| d.shadow(vec![ring]))
+                .when(editing && !segment, |d| {
+                    d.shadow(crate::kit::editing_edge(t))
+                })
             })
             .text_color(rgb(self.ink.unwrap_or(self.tokens.colors.text)))
             .text_size(px(self.tokens.typography.body))
@@ -728,6 +819,7 @@ impl Render for TextField {
             )
             .flex()
             .items_center()
+            .children(self.prefix.as_ref().map(|prefix| prefix.element(t, window)))
             .when(dense && !editing && self.value.is_empty(), |d| {
                 d.text_color(rgb(self.tokens.colors.muted))
                     .child(self.placeholder.clone())
@@ -793,7 +885,13 @@ impl Render for TextField {
                         if dense {
                             bounds.origin.y += px(DENSE_EDIT_DROP);
                             bounds.size.height -= px(DENSE_EDIT_DROP);
+                            bounds.origin.x += px(start);
+                            bounds.size.width -= px(start);
                         }
+                        bounds.origin.x += px(nudge.0);
+                        bounds.size.width -= px(2. * nudge.0);
+                        bounds.origin.y += px(nudge.1);
+                        bounds.size.height -= px(nudge.1);
                         if build.is_none() {
                             slot.stage_build_alpha(1.);
                         }
@@ -834,12 +932,12 @@ impl Render for TextField {
                     },
                 )
                 .absolute()
-                .inset_0(),
+                .inset_0()
+                .left(px(shift)),
             )
             .into_any_element()
     }
 }
-
 /// Portable-contract delegation over the existing AppKit-backed field. This is
 /// intentionally move-only glue: editing, IME, undo, accessibility and event
 /// ordering remain owned by `NativeTextSlot`.
@@ -920,5 +1018,17 @@ impl crate::text_input::TextInput for TextField {
         self.slot.set_value("");
         self.value.clear();
         self.submitted = None;
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    #[test]
+    fn a_ratio_unit_sits_on_its_number() {
+        assert_eq!(super::with_unit("3", ":1"), "3:1");
+        assert_eq!(super::with_unit("34", "px"), "34 px");
+        assert_eq!(super::with_unit("45", "°"), "45°");
+        assert_eq!(super::unit_gap(":1", 1.), 0.);
+        assert_eq!(super::unit_gap("dB", 1.), 1.);
     }
 }

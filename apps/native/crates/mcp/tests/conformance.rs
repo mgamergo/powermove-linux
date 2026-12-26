@@ -107,8 +107,7 @@ fn scripted_agent_commits_a_five_second_title_card_ready_for_hand_editing() {
                 "content":{"shape":"rect","w":600,"h":140}},
             {"type":"add_layer","id":"title","name":"Title text","layerType":"text","duration":5,
                 "content":{"text":"Opening title"}},
-            {"type":"group_layers","targets":["plate","title"],"name":"Headline"},
-            {"type":"add_marker","time":0,"name":"Title appears"}
+            {"type":"group_layers","targets":["plate","title"],"name":"Headline"}
         ]}),
     );
     tool("finish_session", json!({"commit":true}));
@@ -131,7 +130,7 @@ fn scripted_agent_commits_a_five_second_title_card_ready_for_hand_editing() {
         assert_eq!(layer["type"], kind);
         assert_eq!(layer["group"], group["id"]);
     }
-    assert_eq!(state["markers"][0]["name"], "Title appears");
+    assert!(state.get("markers").is_none());
     tool("finish_session", json!({"commit":true}));
 }
 
@@ -188,7 +187,7 @@ fn all_schemas_equal_executed_tag_source() {
         "{}",
         String::from_utf8_lossy(&current.stderr)
     );
-    assert_eq!(catalog::tools().len(), 68);
+    assert_eq!(catalog::tools().len(), 67);
     assert_eq!(
         catalog::legacy_catalog()["tools"].as_array().unwrap().len(),
         67
@@ -228,13 +227,9 @@ fn captured_installed_stdio_pairs_replay_with_owner_3d_contract() {
                     expected["result"]["tools"],
                     catalog::legacy_catalog()["tools"]
                 );
-                // scene3d.rs pins the overlays. Here verify the exact wire order
-                // and Linux host capabilities, including native tools.
-                let mut tools = catalog::tools().clone();
-                tools.extend(catalog::native_tools().iter().cloned());
                 // Agents are listed run_script and the tools a script can't
                 // replace; the rest answer by name.
-                expected["result"]["tools"] = agent_listing(tools);
+                expected["result"]["tools"] = agent_listing(catalog::served_tools());
                 expected
             } else if pair["request"]["method"] == "initialize"
                 && pair["response"]["result"].is_object()
@@ -318,6 +313,11 @@ fn source_bodies_match_state_and_timeline_pages() {
             // a read names the open composition.
             assert_eq!(actual["composition"]["id"], project["compId"]);
             assert_eq!(actual["composition"]["name"], project["compName"]);
+            // The legacy reference still returns the retired agent notes index.
+            assert!(actual.get("memory").is_none());
+            expected.as_object_mut().unwrap().remove("memory");
+            // Composition markers left the editor.
+            assert_eq!(expected.as_object_mut().unwrap().remove("markers"), Some(json!([])));
             expected["composition"]["id"] = project["compId"].clone();
             expected["composition"]["name"] = project["compName"].clone();
             let operations = expected["availableOperations"].as_array_mut().unwrap();
@@ -328,6 +328,17 @@ fn source_bodies_match_state_and_timeline_pages() {
             operations.insert(index + 1, json!("edit_vector"));
             operations.insert(index + 2, json!("edit_mask"));
             operations.insert(index + 3, json!("edit_timing"));
+            // Smart controls and stretching came with Agent Groups; composition
+            // markers left the editor.
+            let index = operations
+                .iter()
+                .position(|operation| operation == "group_layers")
+                .unwrap();
+            operations.insert(index + 1, json!("set_smart_controls"));
+            operations.insert(index + 2, json!("stretch_smart_group"));
+            operations.retain(|operation| {
+                operation != "add_marker" && operation != "remove_marker"
+            });
             let index = operations
                 .iter()
                 .position(|operation| operation == "set_composition")
@@ -337,6 +348,7 @@ fn source_bodies_match_state_and_timeline_pages() {
                 "duplicate_composition",
                 "rename_composition",
                 "delete_composition",
+                "open_composition",
             ]
             .iter()
             .enumerate()
@@ -1082,8 +1094,6 @@ fn legacy_command_result_bodies_match_tag_source() {
     let commands = json!([
         {"type":"set_layer","target":"L-a","patch":{"visible":false,"name":"Renamed fixture"}},
         {"type":"set_composition","patch":{"name":"Renamed composition","width":1280}},
-        {"type":"add_marker","id":"marker-fixture","time":1.25,"name":"Cue"},
-        {"type":"remove_marker","index":0},
         {"type":"create_section","section":{"id":"section-fixture","layers":[]}},
         {"type":"update_section","sectionId":"section-fixture","layers":[{"id":"Saved-layer","type":"solid"}],"at":1000,"version":{"id":"SV-fixture"}}
     ]);
@@ -1388,7 +1398,7 @@ fn internal_editor_authority_cannot_be_forged_widened_or_used_after_revocation()
             .is_err()
     );
     for result in [
-        s.call("project_memory", json!({"action":"read"})),
+        s.call("get_project_state", json!({})),
         s.call("finish_session", json!({"commit":true})),
     ] {
         assert_eq!(result["isError"], true);
@@ -1432,6 +1442,51 @@ fn internal_project_or_full_access_run_does_not_downgrade_when_passing_editor_ac
     assert!(listed["note"].as_str().unwrap().contains("no window"), "{listed}");
     let found = s.dispatch("list_commands", &json!({"query": "cdl"})).unwrap();
     assert_eq!(found["commands"].as_array().unwrap().len(), 2, "{found}");
+}
+
+#[test]
+fn served_catalog_output_is_pinned_for_every_client_kind() {
+    use pm_mcp::transport::ToolConnection;
+    let f = Fixture::new();
+    let mut session = f.session();
+    let agent_list = session.list().unwrap();
+    let names = catalog::names();
+    let app_permits: Vec<&String> = names.iter().filter(|n| catalog::permits("app", n)).collect();
+    let insp_permits: Vec<&String> = names
+        .iter()
+        .filter(|n| catalog::permits("inspection", n))
+        .collect();
+    let bundle = json!({
+        "catalog": catalog::catalog(),
+        "served_tools": catalog::served_tools(),
+        "agent_list": agent_list,
+        "names": names,
+        "composition_names": catalog::composition_names(),
+        "app_permits": app_permits,
+        "inspection_permits": insp_permits,
+    });
+    let hash = |value: Vec<u8>| pm_model::hash::sha256_hex(&value);
+    // Together, so one run shows every value a catalog change moves.
+    #[cfg(not(target_os = "linux"))]
+    assert_eq!(
+        [
+            hash(serde_json::to_vec(catalog::catalog()).unwrap()),
+            hash(serde_json::to_vec(&catalog::served_tools()).unwrap()),
+            hash(serde_json::to_vec(&agent_list).unwrap()),
+            hash(serde_json::to_vec(&bundle).unwrap()),
+        ],
+        [
+            "a60af10e61ca249226b24b67c8bb1c32257d2b34bb5d7ae183800a03ad843d34",
+            "9892869094ec2cac866b6b28a11d41e28a29d2c2426705ad8ea02e23f00a14c6",
+            "c8cbe8907479c26db748b88b84e40e84ad365a000be061be4c1785132c1e1813",
+            "efc7e8d4f8f57bea4c9e7603d96a25786e1ddd2bef076013caccb62b88bbe537",
+        ]
+    );
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (hash, bundle);
+        assert_eq!(catalog::tools().len(), 67);
+    }
 }
 
 #[test]

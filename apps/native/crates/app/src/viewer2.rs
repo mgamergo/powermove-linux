@@ -17,16 +17,266 @@ use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSSt
 use pm_engine_service::{Channels, MediaMode, OverlayGeometry, OverlayLine, color::Mastering};
 use std::{cell::RefCell, rc::Rc};
 
-#[cfg(debug_assertions)]
-pub use crate::viewer_model::review_action;
-pub use crate::viewer_model::{
-    Action, CHANNELS, OutputMode, command_action, engine_quality, overlay_lines,
-};
-pub(crate) use crate::viewer_model::{GUIDE_TOGGLES, MEDIA_MODES, guide_checked, proxies_checked};
+/// The viewer's output transform. SDR keeps the default extended-linear P3
+/// layer (EDR values preserved); PQ and HLG relabel the layer BT.2100 and
+/// apply the engine's explicit mastering transform.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OutputMode {
+    #[default]
+    Sdr,
+    /// An HDR project's light in the EDR layer, up to the display's headroom.
+    Edr,
+    Pq,
+    Hlg,
+}
+/// Explicit mastering peaks (nits) of an SDR project; an HDR project's come
+/// from the project. Dynamic display headroom never edits authored light; it
+/// is telemetry for WindowServer's display mapping.
+pub const SOURCE_PEAK: f32 = 1000.;
+pub const TARGET_PEAK: f32 = 1000.;
+impl OutputMode {
+    pub const ALL: [OutputMode; 4] = [
+        OutputMode::Sdr,
+        OutputMode::Edr,
+        OutputMode::Pq,
+        OutputMode::Hlg,
+    ];
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "sdr" | "linear" | "p3" => Some(Self::Sdr),
+            "edr" => Some(Self::Edr),
+            "pq" | "hdr10" | "st2084" => Some(Self::Pq),
+            "hlg" => Some(Self::Hlg),
+            _ => None,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Sdr => "sdr",
+            Self::Edr => "edr",
+            Self::Pq => "pq",
+            Self::Hlg => "hlg",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sdr => "SDR (Extended Linear P3)",
+            Self::Edr => "HDR EDR (Extended Linear P3)",
+            Self::Pq => "HDR PQ (BT.2100)",
+            Self::Hlg => "HDR HLG (BT.2100)",
+        }
+    }
+    pub fn mastering(self) -> Mastering {
+        match self {
+            Self::Sdr => Mastering::LinearP3,
+            Self::Edr => Mastering::Edr,
+            Self::Pq => Mastering::Pq {
+                source_peak: SOURCE_PEAK,
+                target_peak: TARGET_PEAK,
+            },
+            Self::Hlg => Mastering::Hlg {
+                source_peak: SOURCE_PEAK,
+                target_peak: TARGET_PEAK,
+            },
+        }
+    }
+}
 
+/// SMPTE ST 2046-1 safe areas: action safe 93 %, title safe 90 % of each axis.
+pub const ACTION_SAFE: f32 = 0.93;
+pub const TITLE_SAFE: f32 = 0.90;
+/// Linear P3 RGBA. Neutral grey safe areas, accent-blue guides; both partly
+/// transparent so the picture stays readable under them.
+const SAFE_COLOR: [f32; 4] = [0.75, 0.75, 0.75, 0.7];
 /// How long the outline waits for its picture at most: past it, the
 /// picture is not coming in sync (a failed frame, a hidden viewer).
 const GIZMO_WAIT_AT_MOST: std::time::Duration = std::time::Duration::from_secs(1);
+const GUIDE_COLOR: [f32; 4] = [0.05, 0.35, 1.0, 0.7];
+
+/// A look's guide paint (sRGB) as the engine's linear P3, at the stock
+/// alpha so the picture reads through; `stock` when the look sets none.
+fn guide_paint(paint: Option<u32>, stock: [f32; 4]) -> [f32; 4] {
+    let Some(rgb) = paint else { return stock };
+    let linear = |s: u32| {
+        let v = ((rgb >> s) & 255) as f32 / 255.;
+        if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    let (r, g, b) = (linear(16), linear(8), linear(0));
+    [
+        0.822_462 * r + 0.177_538 * g,
+        0.033_194 * r + 0.966_806 * g,
+        0.017_083 * r + 0.072_397 * g + 0.910_520 * b,
+        stock[3],
+    ]
+}
+fn rect(lines: &mut Vec<OverlayLine>, scale: f32, color: [f32; 4]) {
+    let (a, b) = ((1. - scale) / 2., (1. + scale) / 2.);
+    for ends in [[a, a, b, a], [b, a, b, b], [b, b, a, b], [a, b, a, a]] {
+        lines.push(OverlayLine { ends, color });
+    }
+}
+/// Normalized to the content viewport, so they register with the picture at
+/// any zoom, size or display (the engine draws them in the same pass). The
+/// viewer scope's `materials.guides` colours them, in both viewers.
+pub fn overlay_lines(
+    safe: bool,
+    guides: bool,
+    look: &pm_design::look::materials::Guides,
+) -> Vec<OverlayLine> {
+    let mut lines = vec![];
+    let safe_color = guide_paint(look.safe, SAFE_COLOR);
+    let guide_color = guide_paint(look.color, GUIDE_COLOR);
+    if safe {
+        rect(&mut lines, ACTION_SAFE, safe_color);
+        rect(&mut lines, TITLE_SAFE, safe_color);
+    }
+    if guides {
+        for third in [1. / 3., 2. / 3.] {
+            lines.push(OverlayLine {
+                ends: [third, 0., third, 1.],
+                color: guide_color,
+            });
+            lines.push(OverlayLine {
+                ends: [0., third, 1., third],
+                color: guide_color,
+            });
+        }
+        // Centre cross, 4 % of each axis.
+        lines.push(OverlayLine {
+            ends: [0.48, 0.5, 0.52, 0.5],
+            color: guide_color,
+        });
+        lines.push(OverlayLine {
+            ends: [0.5, 0.48, 0.5, 0.52],
+            color: guide_color,
+        });
+    }
+    lines
+}
+/// The Resolution pop-up (Preview Resolution), read from the same view state
+/// the panel writes. The engine renders at it; `Auto` adapts while playing.
+pub fn engine_quality(chosen: pm_panel_viewerchrome::state::Quality) -> pm_engine_service::Quality {
+    use pm_engine_service::Quality as Q;
+    use pm_panel_viewerchrome::state::Quality as Chosen;
+    match chosen {
+        Chosen::Auto => Q::Auto,
+        Chosen::Full => Q::Full,
+        Chosen::Half => Q::Half,
+        Chosen::Quarter => Q::Quarter,
+    }
+}
+
+/// Menu tags. Stable: automation names the same actions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Output(OutputMode),
+    /// View › Channels: what the viewer shows of the picture.
+    Channels(Channels),
+    Rulers,
+    Grid,
+    ClearGuides,
+    LockGuides,
+    Snapping,
+    SafeAreas,
+    Guides,
+    Popout,
+    Media(MediaMode),
+    ToggleProxies,
+    ApplyLut,
+    /// An index of [`crate::colour::CAMERA_LOGS`], or the file's own reading.
+    Interpret(Option<usize>),
+    /// The Interpret Footage sheet: every member of the clip's colour reading.
+    InterpretFootage,
+    CleanAperture,
+    RenderSelection,
+    KeepRendered,
+    DeleteRendered,
+    Skimming,
+    AudioSkimming,
+    /// The comment pins over the viewer.
+    Comments,
+}
+/// View › Channels, in the order of the menu, with their palette commands
+/// and After Effects' keys (⌥1 to ⌥4; the overlay ⌥5).
+pub const CHANNELS: [(Channels, &str, &str); 7] = [
+    (Channels::Rgb, "RGB", "viewer.showRGB"),
+    (Channels::Red, "Red", "viewer.showRed"),
+    (Channels::Green, "Green", "viewer.showGreen"),
+    (Channels::Blue, "Blue", "viewer.showBlue"),
+    (Channels::Alpha, "Alpha", "viewer.showAlpha"),
+    (
+        Channels::AlphaOverlay,
+        "Alpha Overlay",
+        "viewer.showAlphaOverlay",
+    ),
+    (
+        Channels::RangeOverlay,
+        "Over-Range and Out-of-Gamut",
+        "viewer.showRangeOverlay",
+    ),
+];
+/// View › Viewer Media, in the order of the menu.
+const MEDIA_MODES: [(MediaMode, &str); 4] = [
+    (MediaMode::Automatic, "Automatic"),
+    (MediaMode::Originals, "Originals"),
+    (MediaMode::ProxyPreferred, "Proxy Preferred"),
+    (MediaMode::ProxyOnly, "Proxy Only"),
+];
+impl Action {
+    /// Every action the View menu can hold; an item's tag is its place here.
+    /// New actions go at the end, so earlier tags stay as they are.
+    const ALL: [Action; 41] = [
+        Action::Output(OutputMode::Sdr),
+        Action::Output(OutputMode::Pq),
+        Action::Output(OutputMode::Hlg),
+        Action::SafeAreas,
+        Action::Guides,
+        Action::Popout,
+        Action::Media(MediaMode::Automatic),
+        Action::Media(MediaMode::Originals),
+        Action::Media(MediaMode::ProxyPreferred),
+        Action::Media(MediaMode::ProxyOnly),
+        Action::ToggleProxies,
+        Action::Output(OutputMode::Edr),
+        Action::ApplyLut,
+        Action::Interpret(None),
+        Action::Interpret(Some(0)),
+        Action::Interpret(Some(1)),
+        Action::Interpret(Some(2)),
+        Action::Interpret(Some(3)),
+        Action::Interpret(Some(4)),
+        Action::Interpret(Some(5)),
+        Action::CleanAperture,
+        Action::RenderSelection,
+        Action::KeepRendered,
+        Action::DeleteRendered,
+        Action::Skimming,
+        Action::AudioSkimming,
+        Action::InterpretFootage,
+        Action::Channels(Channels::Rgb),
+        Action::Channels(Channels::Red),
+        Action::Channels(Channels::Green),
+        Action::Channels(Channels::Blue),
+        Action::Channels(Channels::Alpha),
+        Action::Channels(Channels::AlphaOverlay),
+        Action::Channels(Channels::RangeOverlay),
+        Action::Rulers,
+        Action::Grid,
+        Action::ClearGuides,
+        Action::LockGuides,
+        Action::Snapping,
+        Action::Interpret(Some(6)),
+        Action::Comments,
+    ];
+    fn tag(self) -> isize {
+        Self::ALL.iter().position(|a| *a == self).unwrap() as isize
+    }
+    fn from_tag(tag: isize) -> Option<Self> {
+        usize::try_from(tag)
+            .ok()
+            .and_then(|i| Self::ALL.get(i).copied())
+    }
+}
 
 struct MenuIvars {
     actions: async_channel::Sender<Action>,
@@ -206,6 +456,7 @@ fn add_section(
         GUIDE_TOGGLES[1],
         ("Show Safe Areas", Action::SafeAreas),
         ("Show Guides", Action::Guides),
+        ("Show Comments", Action::Comments),
         ("Popout Viewer", Action::Popout),
     ] {
         let item = menu_item(mtm, label, action, &target, "");
@@ -393,6 +644,7 @@ pub fn update_checks(
                     Action::ToggleProxies => proxies_checked(media),
                     Action::SafeAreas => safe,
                     Action::Guides => guides,
+                    Action::Comments => crate::comments::shown(),
                     Action::Popout => popout,
                     Action::ApplyLut
                     | Action::Interpret(_)
@@ -647,7 +899,7 @@ impl Popout {
         let backdrop = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
         backdrop.setWantsLayer(true);
         if let Some(l) = backdrop.layer() {
-            let ground = pm_shell::native_color(
+            let ground = pm_shell::appkit::native_color(
                 pm_design::Tokens::new(Default::default(), Default::default())
                     .colors
                     .viewer,
@@ -862,6 +1114,42 @@ pub fn screens() -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// Development builds: a View-menu render action by its menu title, for
+/// on-screen reviews that must not press a menu item.
+#[cfg(debug_assertions)]
+pub fn review_action(title: &str) -> Option<Action> {
+    match title {
+        "Render Selection" => Some(Action::RenderSelection),
+        "Keep Rendered" => Some(Action::KeepRendered),
+        "Delete Rendered Frames" => Some(Action::DeleteRendered),
+        _ => None,
+    }
+}
+
+/// The viewer action a palette or keyboard command names.
+pub fn command_action(command: &str) -> Option<Action> {
+    if let Some((mode, _, _)) = CHANNELS.iter().find(|(_, _, c)| *c == command) {
+        return Some(Action::Channels(*mode));
+    }
+    Some(match command {
+        "viewer.safeAreas" => Action::SafeAreas,
+        "viewer.rulers" => Action::Rulers,
+        "viewer.grid" => Action::Grid,
+        "viewer.clearGuides" => Action::ClearGuides,
+        "viewer.lockGuides" => Action::LockGuides,
+        "viewer.snapping" => Action::Snapping,
+        "viewer.guides" => Action::Guides,
+        "viewer.comments" => Action::Comments,
+        "viewer.popout" => Action::Popout,
+        "viewer.toggleProxies" => Action::ToggleProxies,
+        "viewer.renderSelection" => Action::RenderSelection,
+        "viewer.keepRendered" => Action::KeepRendered,
+        "viewer.deleteRendered" => Action::DeleteRendered,
+        "viewer.applyLut" => Action::ApplyLut,
+        _ => return None,
+    })
+}
+
 impl Controller {
     pub fn viewer_action(&mut self, action: Action, cx: &mut Context<Self>) {
         match action {
@@ -908,6 +1196,14 @@ impl Controller {
                 if let Some(g) = self.builtins.gizmos.clone() {
                     g.update(cx, |g, cx| g.clear_guides(cx));
                 }
+            }
+            Action::Comments => {
+                let shown = !crate::comments::shown();
+                pm_shell::set_viewer_preference(crate::comments::SHOWN, shown);
+                if let Some(c) = self.builtins.comments.clone() {
+                    c.update(cx, |c, cx| c.set_shown(shown, cx));
+                }
+                self.apply_viewer_options();
             }
             Action::SafeAreas => self.set_overlays(!self.safe_areas, self.guides, cx),
             Action::Guides => self.set_overlays(self.safe_areas, !self.guides, cx),
@@ -1251,6 +1547,7 @@ mod tests {
                 | Action::Snapping
                 | Action::SafeAreas
                 | Action::Guides
+                | Action::Comments
                 | Action::Popout
                 | Action::ToggleProxies
                 | Action::ApplyLut
@@ -1275,6 +1572,7 @@ mod tests {
             Action::Snapping,
             Action::SafeAreas,
             Action::Guides,
+            Action::Comments,
             Action::Popout,
             Action::ToggleProxies,
             Action::ApplyLut,
@@ -1293,5 +1591,58 @@ mod tests {
         {
             assert!(Action::ALL.contains(&action), "{action:?} has no menu tag");
         }
+    }
+}
+
+const GUIDE_TOGGLES: [(&str, Action); 2] = [
+    ("Lock Guides", Action::LockGuides),
+    ("Viewer Snapping", Action::Snapping),
+];
+fn guide_checked(action: Action, locked: bool, snapping: bool) -> bool {
+    match action {
+        Action::LockGuides => locked,
+        Action::Snapping => snapping,
+        _ => false,
+    }
+}
+#[cfg(test)]
+mod guide_menu_tests {
+    use super::*;
+    #[test]
+    fn guide_toggles_follow_their_independent_states() {
+        assert!(matches!(
+            GUIDE_TOGGLES[0],
+            ("Lock Guides", Action::LockGuides)
+        ));
+        assert!(matches!(
+            GUIDE_TOGGLES[1],
+            ("Viewer Snapping", Action::Snapping)
+        ));
+        for locked in [false, true] {
+            for snapping in [false, true] {
+                assert_eq!(guide_checked(GUIDE_TOGGLES[0].1, locked, snapping), locked);
+                assert_eq!(
+                    guide_checked(GUIDE_TOGGLES[1].1, locked, snapping),
+                    snapping
+                );
+            }
+        }
+    }
+}
+
+fn proxies_checked(media: MediaMode) -> bool {
+    matches!(media, MediaMode::ProxyPreferred | MediaMode::ProxyOnly)
+}
+
+#[cfg(test)]
+#[test]
+fn toggle_proxies_check_follows_viewer_media_mode() {
+    for (mode, checked) in [
+        (MediaMode::Automatic, false),
+        (MediaMode::Originals, false),
+        (MediaMode::ProxyPreferred, true),
+        (MediaMode::ProxyOnly, true),
+    ] {
+        assert_eq!(proxies_checked(mode), checked, "{mode:?}");
     }
 }

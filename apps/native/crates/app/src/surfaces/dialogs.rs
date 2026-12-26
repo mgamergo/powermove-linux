@@ -43,6 +43,7 @@ pub const MOVE_DESCRIPTION: &str = "Places the selected layers together into a n
 pub const LEAVE_DESCRIPTION: &str = "Creates a composition with only this layer’s source in it. The new composition becomes the source of the layer.";
 pub const LEAVE_DISABLED: &str = "Available for a single layer with a source.";
 
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct CompositionDraft {
     pub name: String,

@@ -58,7 +58,6 @@ use pm_model::patch::{Patch, PathPart};
 use pm_model::{Document, JsString, Node, NodeKind, Op, Value};
 
 use crate::commands::Origin;
-pub use crate::document::Direction;
 use crate::document::{Applied, ChangeCause, DocumentStore, Snapshot, Step, WriteBody};
 use crate::error::TransactionError;
 use crate::history::ExternalRef;
@@ -73,6 +72,13 @@ pub struct Writer {
     pub realm: u32,
     pub generation: u32,
 }
+
+/// Who a rollback belongs to that could not leave history with the edits it
+/// takes back: nobody, so undoing an agent's turn does not undo it too.
+const ROLLED_BACK: Writer = Writer {
+    realm: u32::MAX,
+    generation: 0,
+};
 
 /// Who is calling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -214,6 +220,18 @@ pub enum Call {
         message: Option<String>,
     },
 }
+impl Call {
+    /// Answers from the history and changes nothing, so there is nothing to
+    /// publish.
+    pub(crate) fn only_reads(&self) -> bool {
+        matches!(
+            self,
+            Call::History(
+                HistoryCall::Mark | HistoryCall::TurnBefore { .. } | HistoryCall::TurnHolds { .. }
+            )
+        )
+    }
+}
 
 /// Opaque actor/document-bound history position. Foreign edits prevent squash.
 #[derive(Clone, Debug)]
@@ -298,11 +316,22 @@ pub enum HistoryCall {
         keep_mine: bool,
         label: String,
     },
+    /// Takes back what the mark's writer changed since it, around the edits
+    /// others made meanwhile; what they changed over it stays theirs.
+    UndoSince {
+        mark: ActorHistoryMark,
+        label: String,
+    },
     /// What a turn's writers changed, read from history: `{before, paths}`,
     /// the document as it was before the oldest step of theirs still applied
     /// (`null` when none is), and the paths their steps wrote, oldest first.
     /// Reads only; no history or document change.
     TurnBefore {
+        writers: Vec<Writer>,
+    },
+    /// Whether any step of these writers is still applied
+    /// ([`Reply::Bool`]). Reads only.
+    TurnHolds {
         writers: Vec<Writer>,
     },
     /// Group this writer's segments without crossing another writer's entry.
@@ -407,6 +436,12 @@ pub enum GestureCall {
     Begin {
         label: String,
     },
+    /// A gesture that only shows the project another way for a while (the
+    /// project before an agent's turn) and is always cancelled: work brought
+    /// back after a crash is never what it showed.
+    Preview {
+        label: String,
+    },
     /// A provisional step. `replace`: supersede the previous step (from-start
     /// semantics for relative drags); otherwise accumulate.
     Step {
@@ -470,6 +505,12 @@ pub struct Continuation {
     pub ticket: u64,
     pub handle: u64,
     pub direction: Direction,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    Undo,
+    Redo,
 }
 
 /// A call's answer, in the form the API returns today.
@@ -755,6 +796,8 @@ pub struct Project {
     /// Writers whose edit was ended for a waiting call: their writes are
     /// refused until they finish, abort or begin an edit again.
     lapsed: HashSet<Writer>,
+    /// The last [`GestureCall::Preview`].
+    preview: Option<u64>,
     /// The ticket a waiting call already answers to, reused by the deferred
     /// step it runs (an external undo in another realm).
     reuse_ticket: Option<u64>,
@@ -763,6 +806,8 @@ pub struct Project {
     outbox: Vec<RealmMessage>,
     notices: Vec<Notice>,
     extensions: crate::extensions::Extensions,
+    /// The notes `MemoryCall::Clear` deleted, and from which document.
+    cleared_notes: Option<(u64, Value)>,
 }
 
 /// How long Undo, Redo and Seal wait for another writer's structural edit
@@ -820,11 +865,13 @@ impl Project {
             waiting: VecDeque::new(),
             wait_limit: UNDO_WAIT_LIMIT,
             lapsed: HashSet::new(),
+            preview: None,
             reuse_ticket: None,
             tickets: HashMap::new(),
             outbox: Vec::new(),
             notices: Vec::new(),
             extensions: Default::default(),
+            cleared_notes: None,
         }
     }
 
@@ -1003,8 +1050,7 @@ impl Project {
                 | Call::Workspace(_)
                 | Call::Memory(_)
                 | Call::ReconcileMissingDefinitions { .. }
-                | Call::History(HistoryCall::Mark | HistoryCall::TurnBefore { .. })
-        );
+        ) && !call.only_reads();
         let before_revision = self.revision();
         let before_history =
             tracks_mutation.then(|| (self.store.history_mark(), self.store.history().applied()));
@@ -1326,6 +1372,9 @@ impl Project {
         let Some(root) = self.store.root() else {
             return Reply::Throw(TransactionError::NoDocument.into());
         };
+        if matches!(call, MemoryCall::Clear | MemoryCall::RestoreCleared) {
+            return self.clear_notes(caller, matches!(call, MemoryCall::Clear));
+        }
         let fields = crate::memory_metadata::fields(root);
         let planned: Result<(Value, Option<Value>), String> = (|| match call {
             MemoryCall::Mutate {
@@ -1366,6 +1415,7 @@ impl Project {
                 }
                 Ok((next, None))
             }
+            MemoryCall::Clear | MemoryCall::RestoreCleared => unreachable!("handled above"),
         })();
         match planned {
             Err(message) => Reply::Throw(KernelError::Guard(message)),
@@ -1383,6 +1433,43 @@ impl Project {
                     Err(error) => Reply::Throw(error.into()),
                 }
             }
+        }
+    }
+
+    /// Deletes the project's notes, or puts back the ones just deleted. Not an
+    /// Undo step: the file keeps those, and the text would stay in it.
+    fn clear_notes(&mut self, caller: Caller, clear: bool) -> Reply {
+        use crate::memory_metadata::{fields, has_notes, without_notes};
+        let refuse = |why: &str| Reply::Throw(KernelError::Guard(why.into()));
+        if caller.origin != Origin::Interface {
+            return refuse("Only the user can delete project notes");
+        }
+        let document = self.store.doc_id();
+        let Some(root) = self.store.root() else {
+            return Reply::Throw(TransactionError::NoDocument.into());
+        };
+        let (present, current) = (has_notes(root), fields(root));
+        let next = if clear {
+            if !present {
+                return refuse("This project has no notes");
+            }
+            without_notes(&current)
+        } else {
+            match &self.cleared_notes {
+                Some((from, notes)) if *from == document && !present => notes.clone(),
+                _ => return refuse("There are no deleted notes to put back"),
+            }
+        };
+        if let Err(error) = self.store.publish_memory(next) {
+            return Reply::Throw(error.into());
+        }
+        self.cleared_notes = clear.then_some((document, current));
+        // Unlike a kept note, this has to reach the file: the project is edited.
+        self.store.note_outside_write();
+        Reply::Memory {
+            entry: None,
+            total: 0,
+            sequence: self.store.metadata_revision(),
         }
     }
 
@@ -1477,7 +1564,6 @@ impl Project {
         }
     }
 
-    // ── writes ──────────────────────────────────────────────────────────────
 
     /// Applies one short write: folds into the open entry, or records it as
     /// its own step. Returns `(changed, folded)`.
@@ -1797,7 +1883,6 @@ impl Project {
         }
     }
 
-    // ── history.* ───────────────────────────────────────────────────────────
 
     fn history(&mut self, caller: Caller, txid: Option<TxId>, call: HistoryCall) -> Handled {
         let writer = caller.writer;
@@ -1855,7 +1940,19 @@ impl Project {
                 keep_mine,
                 label,
             } => self.undo_writers(caller, &writers, keep_mine, &label, None),
+            HistoryCall::UndoSince { mark, label } => {
+                if mark.document == self.store.doc_id() && mark.writer == writer {
+                    self.undo_writers(caller, &[writer], true, &label, Some(&mark.mark))
+                } else {
+                    Reply::Throw(KernelError::Guard("That history position is gone".into()))
+                }
+            }
             HistoryCall::TurnBefore { writers } => self.turn_before(&writers),
+            HistoryCall::TurnHolds { writers } => {
+                let history = self.store.history();
+                let applied = &history.records()[..history.applied()];
+                Reply::Bool(applied.iter().any(|r| self.wrote(r, &writers)))
+            }
             HistoryCall::SquashSegments {
                 mark,
                 label,
@@ -1899,7 +1996,6 @@ impl Project {
                         doc_id: self.store.doc_id(),
                         revision: entry.before.revision(),
                         document: entry.before.clone(),
-                        extension_bundle: self.store.extension_bundle.clone(),
                     });
                     Reply::Before(before)
                 }
@@ -1971,49 +2067,58 @@ impl Project {
         Handled::reply(self.ack(txid, None, None, reply))
     }
 
+    /// `record` is a document step one of `writers` made.
+    fn wrote(&self, record: &crate::history::HistoryRecord, writers: &[Writer]) -> bool {
+        record.is_document()
+            && self
+                .record_writers
+                .get(&record.id)
+                .is_some_and(|w| writers.contains(w))
+    }
+
     /// [`HistoryCall::TurnBefore`]: the applied records from the oldest one
-    /// `targets` wrote are undone on a copy of the document, newest first.
+    /// `targets` wrote are undone on a copy of the document, newest first;
+    /// with the ids of the layers `targets`' own records added, removed or
+    /// changed (`layers`).
     fn turn_before(&self, targets: &[Writer]) -> Reply {
         let history = self.store.history();
         let records = &history.records()[..history.applied()];
-        let owned = |r: &crate::history::HistoryRecord| {
-            r.is_document()
-                && self
-                    .record_writers
-                    .get(&r.id)
-                    .is_some_and(|w| targets.contains(w))
-        };
+        let owned = |r: &crate::history::HistoryRecord| self.wrote(r, targets);
         let Some(first) = records.iter().position(owned) else {
             return Reply::Workspace(Value::Null);
         };
-        let revision = self.revision() + 1;
         let mut before = self.store.current().root().cloned();
-        for record in records[first..].iter().rev() {
+        let mut touched = BTreeSet::new();
+        for (step, record) in records[first..].iter().rev().enumerate() {
+            // Each record is undone as its own revision: the layers it
+            // changed are the ones that revision stamps.
+            let revision = self.revision() + 1 + step as u64;
+            let after = owned(record).then(|| before.clone());
             for op in record.inverse.iter() {
                 match crate::document::apply_one(before, &op, revision) {
                     Ok((node, _)) => before = node,
                     Err(e) => return Reply::Throw(KernelError::Guard(e.to_string())),
                 }
             }
+            if let Some(after) = after {
+                let was: Vec<(&str, &Node)> = layers_by_id(before.as_ref());
+                let ids: HashSet<&str> = was.iter().map(|(id, _)| *id).collect();
+                touched.extend(was.iter().filter(|(_, l)| l.rev() == revision).map(|(id, _)| id.to_string()));
+                touched.extend(
+                    layers_by_id(after.as_ref())
+                        .into_iter()
+                        .filter(|(id, _)| !ids.contains(id))
+                        .map(|(id, _)| id.to_owned()),
+                );
+            }
         }
-        let paths = records[first..]
-            .iter()
-            .filter(|r| owned(r))
-            .flat_map(|r| r.forward.iter())
-            .map(|op| {
-                Value::Array(
-                    op.path()
-                        .iter()
-                        .map(|p| Value::String(p.property_key()))
-                        .collect::<Vec<_>>()
-                        .into(),
-                )
-            })
-            .collect::<Vec<_>>();
         Reply::Workspace(Value::Object(
             [
                 ("before".into(), before.map_or(Value::Null, |n| n.to_value())),
-                ("paths".into(), Value::Array(paths.into())),
+                (
+                    "layers".into(),
+                    Value::Array(touched.into_iter().map(|id| Value::String(id.into())).collect::<Vec<_>>().into()),
+                ),
             ]
             .into_iter()
             .collect(),
@@ -2026,14 +2131,19 @@ impl Project {
         targets: &[Writer],
         keep_mine: bool,
         label: &str,
-        only_entry: Option<u64>,
+        since: Option<&crate::HistoryMark>,
     ) -> Reply {
         if self.entry.is_some() {
             return Reply::Throw(KernelError::Guard(
                 "Finish the active edit before Undo Agent Turn".into(),
             ));
         }
-        let records = self.store.history().records()[..self.store.history().applied()].to_vec();
+        let history = self.store.history();
+        let Some(from) = since.map_or(Some(0), |mark| history.position(mark)) else {
+            return Reply::Throw(KernelError::Guard("That history position is gone".into()));
+        };
+        let records = history.records()[..history.applied()].to_vec();
+        let records = records.get(from..).unwrap_or_default();
         let revision = self.revision() + 1;
         let mut historical = self.store.current().root().cloned();
         let mut current = historical.clone();
@@ -2054,7 +2164,6 @@ impl Project {
                     .record_writers
                     .get(&record.id)
                     .is_some_and(|writer| targets.contains(writer))
-                    || only_entry.is_some_and(|id| id != record.id)
                 {
                     continue;
                 }
@@ -2129,11 +2238,24 @@ impl Project {
             true,
         ) {
             Ok((changed, _)) => {
-                if let Some(id) = only_entry {
-                    self.record_writers.remove(&id);
-                } else {
-                    self.record_writers
-                        .retain(|_, owner| !targets.contains(owner));
+                if let Some(mark) = since
+                    && changed
+                {
+                    self.settle_rollback(targets, &records, mark, conflicts > 0);
+                }
+                let undone: HashSet<u64> = records.iter().map(|r| r.id).collect();
+                self.record_writers
+                    .retain(|id, owner| !(targets.contains(owner) && undone.contains(id)));
+                if since.is_some() && conflicts > 0 {
+                    // The person changed some of it since, and theirs stays.
+                    return Reply::Workspace(Value::Object(
+                        [
+                            ("status".into(), Value::from("partly_undone")),
+                            ("conflicts".into(), Value::Number(conflicts as f64)),
+                        ]
+                        .into_iter()
+                        .collect(),
+                    ));
                 }
                 Reply::Applied {
                     revision: self.revision(),
@@ -2141,6 +2263,43 @@ impl Project {
                 }
             }
             Err(error) => Reply::Throw(error.into()),
+        }
+    }
+
+    /// After a rollback from `mark` was recorded over `records`: what it took
+    /// back must not come back, neither with the person's Undo nor with an
+    /// Undo of the agent's turn. Edits one other person made meanwhile become
+    /// their one step, without the edits rolled back around them; otherwise
+    /// the rollback stays a step of its own that belongs to nobody.
+    fn settle_rollback(
+        &mut self,
+        targets: &[Writer],
+        records: &[crate::history::HistoryRecord],
+        mark: &crate::HistoryMark,
+        partly: bool,
+    ) {
+        let theirs: Vec<_> = records
+            .iter()
+            .filter(|r| {
+                self.record_writers
+                    .get(&r.id)
+                    .is_none_or(|owner| !targets.contains(owner))
+            })
+            .collect();
+        let owner = theirs
+            .first()
+            .and_then(|r| self.record_writers.get(&r.id).copied());
+        let one = owner.filter(|w| {
+            !partly && theirs.iter().all(|r| self.record_writers.get(&r.id) == Some(w))
+        });
+        if let (Some(owner), Some(last)) = (one, theirs.last())
+            && let Some(id) =
+                self.store
+                    .squash_since_as(mark, &last.label.to_string(), Some(last.origin))
+        {
+            self.record_writers.insert(id, owner);
+        } else if let Some(record) = self.store.history().peek_undo() {
+            self.record_writers.insert(record.id, ROLLED_BACK);
         }
     }
 
@@ -2188,23 +2347,50 @@ impl Project {
 
     fn step(&mut self, caller: Caller, txid: Option<TxId>, direction: Direction) -> Handled {
         for _ in 1..self.turn_run(caller.writer, direction) {
-            if let Ok(Step::Document {
-                applied: Some(applied),
-                label,
-            }) = self.store.kernel_step(direction, self.entry.is_some())
+            let earlier = match direction {
+                Direction::Undo => self.store.kernel_undo(),
+                Direction::Redo => self.store.kernel_redo(),
+            };
+            if let (
+                Ok(Step::Document {
+                    ops,
+                    reverse,
+                    label,
+                }),
+                true,
+            ) = (earlier, self.entry.is_some())
             {
+                let applied = Applied {
+                    scopes: ops.iter().map(|o| o.path().to_vec()).collect(),
+                    forward: ops.to_vec(),
+                    inverse: reverse.to_vec(),
+                };
                 self.fold(caller.writer, caller.origin, &label, applied, true);
             }
         }
-        match self.store.kernel_step(direction, self.entry.is_some()) {
+        let result = match direction {
+            Direction::Undo => self.store.kernel_undo(),
+            Direction::Redo => self.store.kernel_redo(),
+        };
+        match result {
             Err(TransactionError::NothingToUndo | TransactionError::NothingToRedo) => {
                 Handled::reply(self.ack(txid, None, None, Reply::Bool(false)))
             }
             Err(e) => Handled::reply(self.ack(txid, None, None, Reply::Throw(e.into()))),
             Ok(Step::Selection) => Handled::reply(self.ack(txid, None, None, Reply::Bool(true))),
-            Ok(Step::Document { applied, label }) => {
+            Ok(Step::Document {
+                ops,
+                reverse,
+                label,
+            }) => {
                 let folded = self.entry.as_ref().map(|e| e.id);
-                if let Some(applied) = applied {
+                if folded.is_some() {
+                    // Today's pending snapshot diff includes the undo.
+                    let applied = Applied {
+                        scopes: ops.iter().map(|o| o.path().to_vec()).collect(),
+                        forward: ops.to_vec(),
+                        inverse: reverse.to_vec(),
+                    };
                     self.fold(caller.writer, caller.origin, &label, applied, true);
                 }
                 Handled::reply(self.ack(txid, folded, None, Reply::Bool(true)))
@@ -2297,7 +2483,6 @@ impl Project {
         }
     }
 
-    // ── edit.* ──────────────────────────────────────────────────────────────
 
     fn edit_ok(&self, txid: Option<TxId>, folded: Option<u64>, message: &str) -> Ack {
         self.ack(
@@ -2559,10 +2744,16 @@ impl Project {
         }
     }
 
-    // ── gestures ────────────────────────────────────────────────────────────
 
     fn gesture(&mut self, caller: Caller, txid: Option<TxId>, call: GestureCall) -> Ack {
         match call {
+            GestureCall::Preview { label } => {
+                let ack = self.gesture(caller, txid, GestureCall::Begin { label });
+                if let Reply::Gesture(id) = ack.reply {
+                    self.preview = Some(id);
+                }
+                ack
+            }
             GestureCall::Begin { label } => {
                 let id = self.open_lease(caller, LeaseKind::Gesture, &label);
                 self.ack(
@@ -2608,6 +2799,15 @@ impl Project {
                 self.ack(txid, None, notice, Reply::Bool(true))
             }
         }
+    }
+
+    /// Whether what the project shows is a [`GestureCall::Preview`].
+    pub(crate) fn previewing(&self) -> bool {
+        self.preview.is_some_and(|id| {
+            self.entry
+                .as_ref()
+                .is_some_and(|e| e.leases.iter().any(|l| l.id == id))
+        })
     }
 
     fn gesture_lease(&self, id: u64, owner: Writer) -> Option<Lease> {
@@ -2665,7 +2865,6 @@ impl Project {
         Ok(())
     }
 
-    // ── others ──────────────────────────────────────────────────────────────
 
     fn workspace_call(&mut self, txid: Option<TxId>, call: WorkspaceCall) -> Ack {
         match call {
@@ -2737,7 +2936,6 @@ impl Project {
             doc_id: self.store.doc_id(),
             revision: entry.before.revision(),
             document: entry.before.clone(),
-            extension_bundle: self.store.extension_bundle.clone(),
         })
     }
 
@@ -3121,6 +3319,26 @@ impl Project {
     }
 }
 
+/// Every layer of every composition (and of a root `layers` list), with
+/// its id.
+fn layers_by_id(root: Option<&Node>) -> Vec<(&str, &Node)> {
+    let Some(root) = root else { return vec![] };
+    let mut lists = vec![root.get("layers")];
+    if let Some(NodeKind::Object(comps)) = root.get("comps").map(Node::kind) {
+        lists.extend(comps.iter().map(|(_, comp)| comp.get("layers")));
+    }
+    lists
+        .into_iter()
+        .flatten()
+        .filter_map(|list| match list.kind() {
+            NodeKind::Array(items) => Some(items.iter()),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|l| Some((crate::model::str_of(l.get("id")?)?, l)))
+        .collect()
+}
+
 /// `edit.mutate` may change only the layer tree and compositions (plus the
 /// revision/provenance bookkeeping the kernel owns).
 fn structural_path(path: &[PathPart]) -> bool {
@@ -3153,10 +3371,13 @@ fn rebase_path(
             (from.map(Node::kind), path_index(part))
         {
             let node = items.get(index);
-            if let Some(id) = node.and_then(|n| n.get("id")).and_then(Node::as_js_string) {
+            if let Some(id) = node
+                .and_then(|n| n.get("id"))
+                .and_then(crate::model::string_of)
+            {
                 if items
                     .iter()
-                    .filter(|n| n.get("id").and_then(Node::as_js_string) == Some(id))
+                    .filter(|n| n.get("id").and_then(crate::model::string_of) == Some(id))
                     .count()
                     != 1
                 {
@@ -3168,7 +3389,7 @@ fn rebase_path(
                 let matches: Vec<_> = next
                     .iter()
                     .enumerate()
-                    .filter(|(_, n)| n.get("id").and_then(Node::as_js_string) == Some(id))
+                    .filter(|(_, n)| n.get("id").and_then(crate::model::string_of) == Some(id))
                     .collect();
                 if matches.len() != 1 {
                     return Err("indexed element no longer has a unique identity".into());
@@ -3259,7 +3480,7 @@ fn element<'a>(root: Option<&'a Node>, array: &[PathPart], id: &JsString) -> Opt
     match root?.lookup(array)?.kind() {
         NodeKind::Array(items) => items
             .iter()
-            .find(|i| i.get("id").and_then(Node::as_js_string) == Some(id)),
+            .find(|i| i.get("id").and_then(crate::model::string_of) == Some(id)),
         _ => None,
     }
 }
@@ -3268,7 +3489,7 @@ fn array_ids(root: Option<&Node>, array: &[PathPart]) -> Vec<JsString> {
     match root.and_then(|r| r.lookup(array)).map(Node::kind) {
         Some(NodeKind::Array(items)) => items
             .iter()
-            .filter_map(|i| i.get("id").and_then(Node::as_js_string).cloned())
+            .filter_map(|i| i.get("id").and_then(crate::model::string_of).cloned())
             .collect(),
         _ => Vec::new(),
     }
@@ -3379,7 +3600,8 @@ fn same_node(a: &Node, b: &Node) -> bool {
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
+#[test]
 fn _assert_send() {
     fn send<T: Send>() {}
     send::<Project>();

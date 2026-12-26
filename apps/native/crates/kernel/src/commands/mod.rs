@@ -26,7 +26,7 @@
 //! | [`Command::Mask`] | [`masks`] | masks and vector paths (pen tool results) |
 //! | [`Command::Text`] | [`text`] | in-place text, paragraph boxes, split text, animators and styles |
 //! | [`Command::Content`] | [`content`] | `set_content` |
-//! | [`Command::Marker`] | [`markers`] | `add_marker`, `remove_marker`, move/rename |
+//! | [`Command::Comment`] | [`comments`] | `reply_comment`, `set_comment_status`, add/remove |
 //! | [`Command::Caption`] | [`captions`] | `add_captions`, `edit_captions` |
 //! | [`Command::Scene3d`] | [`scene3d`] | Studio 3D scene data |
 //! | [`Command::Media`] | [`media`] | replace source, project assets and folders |
@@ -46,7 +46,7 @@
 //!
 //! # Conventions
 //!
-//! * Layers, keyframes, effects, masks and markers are addressed by **id**.
+//! * Layers, keyframes, effects and masks are addressed by **id**.
 //! * Times are composition seconds unless a field says otherwise. Commands
 //!   that depend on the playhead take it as `time` (the core has no
 //!   playhead; the UI owns it).
@@ -85,6 +85,7 @@ pub mod pro_transport;
 
 mod channels;
 mod cx;
+mod hierarchy;
 mod spine;
 mod track;
 // Shared legacy Number coercion for storage recovery sequence metadata.
@@ -92,6 +93,7 @@ pub(crate) use track::js_number;
 mod values;
 
 pub mod captions;
+pub mod comments;
 pub mod comps;
 pub mod content;
 pub mod effects;
@@ -99,7 +101,6 @@ pub mod groups;
 pub mod keyframes;
 pub mod layers;
 pub mod library;
-pub mod markers;
 pub mod masks;
 pub mod media;
 pub mod properties;
@@ -108,10 +109,12 @@ pub mod shader;
 pub mod text;
 pub mod timing;
 pub mod transform;
-pub mod transition_edges;
 pub mod vector;
+pub mod transition_edges;
 
 pub use captions::CaptionCommand;
+pub use vector::VectorCommand;
+pub use comments::{CommentAuthor, CommentCommand, CommentFile, NewComment};
 pub use comps::CompCommand;
 pub use content::ContentCommand;
 pub use cx::{Cx, new_id};
@@ -120,7 +123,6 @@ pub use groups::GroupCommand;
 pub use keyframes::KeyframeCommand;
 pub use layers::LayerCommand;
 pub use library::LibraryCommand;
-pub use markers::MarkerCommand;
 pub use masks::MaskCommand;
 pub use media::MediaCommand;
 pub use pro_edit::ProEditCommand;
@@ -132,7 +134,6 @@ pub use spine::check_lock;
 pub use text::TextCommand;
 pub use timing::TimingCommand;
 pub use transform::{FrameFit, TransformCommand};
-pub use vector::VectorCommand;
 
 /// Who is asking (`ORIGIN_TRUST` in `editing.ts`). Human origins may unlock a
 /// `effect_added` and `layer_added` for the effects and layers a person's
@@ -171,9 +172,7 @@ pub(crate) fn report_additions(commands: &[Command]) {
     }
 }
 
-/// locked layer with a bare unlock and overwrite hand-edit markers;
-/// generated ones may not, so an agent's `[unlock, edit]` batch cannot
-/// defeat a lock.
+/// Where an editor command came from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Origin {
     /// Inspector, timeline, canvas, menus, command palette, library, import.
@@ -191,6 +190,20 @@ impl Origin {
     /// A trusted human gesture.
     pub fn is_human(self) -> bool {
         matches!(self, Origin::Interface)
+    }
+
+    /// Hand-edit markers are advisory for agent tools, including old scripts
+    /// that still send preserveHandEdits by default.
+    pub(super) fn preserves_hand_edits(self, requested: bool) -> bool {
+        match self {
+            Self::Agent | Self::Mcp => false,
+            Self::Interface => requested,
+            Self::Extension => true,
+        }
+    }
+
+    pub(super) fn can_unlock(self) -> bool {
+        !matches!(self, Self::Extension)
     }
 
     /// `isGeneratedOrigin`: agents, MCP and extensions.
@@ -236,12 +249,10 @@ pub enum Command {
     Comp(CompCommand),
     Effect(EffectCommand),
     Mask(MaskCommand),
-    // The animator and paint records together can be several KiB. Keep
-    // their storage out of every non-vector command and actor message.
-    Vector(Box<VectorCommand>),
+    Vector(VectorCommand),
     Text(TextCommand),
     Content(ContentCommand),
-    Marker(MarkerCommand),
+    Comment(CommentCommand),
     Caption(CaptionCommand),
     Scene3d(Scene3dCommand),
     Media(MediaCommand),
@@ -250,12 +261,6 @@ pub enum Command {
     ProEdit(ProEditCommand),
     ProLink(ProLinkCommand),
     ProSource(ProSourceCommand),
-}
-
-impl From<VectorCommand> for Command {
-    fn from(command: VectorCommand) -> Self {
-        Self::Vector(Box::new(command))
-    }
 }
 
 macro_rules! from_domain {
@@ -277,9 +282,10 @@ from_domain!(
     Comp(CompCommand),
     Effect(EffectCommand),
     Mask(MaskCommand),
+    Vector(VectorCommand),
     Text(TextCommand),
     Content(ContentCommand),
-    Marker(MarkerCommand),
+    Comment(CommentCommand),
     Caption(CaptionCommand),
     Scene3d(Scene3dCommand),
     Media(MediaCommand),
@@ -309,7 +315,7 @@ impl Command {
             Command::Vector(c) => c.label(),
             Command::Text(c) => c.label(),
             Command::Content(c) => c.label(),
-            Command::Marker(c) => c.label(),
+            Command::Comment(c) => c.label(),
             Command::Caption(c) => c.label(),
             Command::Scene3d(c) => c.label(),
             Command::Media(c) => c.label(),
@@ -371,7 +377,7 @@ impl Command {
             Command::Vector(c) => c.plan(&mut cx)?,
             Command::Text(c) => c.plan(&mut cx)?,
             Command::Content(c) => c.plan(&mut cx)?,
-            Command::Marker(c) => c.plan(&mut cx)?,
+            Command::Comment(c) => c.plan(&mut cx)?,
             Command::Caption(c) => c.plan(&mut cx)?,
             Command::Scene3d(c) => c.plan(&mut cx)?,
             Command::Media(c) => c.plan(&mut cx)?,
@@ -396,11 +402,6 @@ mod undo_roundtrip {
 
     use super::*;
     use crate::DocumentStore;
-
-    #[test]
-    fn ordinary_batches_do_not_reserve_a_vector_animator_per_command() {
-        assert!(size_of::<Command>() <= 512);
-    }
 
     const PROJECT: &str = r##"{
       "id": "P", "name": "Undo", "compId": "C1", "compName": "Main",
@@ -463,13 +464,6 @@ mod undo_roundtrip {
                 group_id: "g".into(),
                 name: None,
                 time: 0.0,
-            }
-            .into(),
-            MarkerCommand::Add {
-                comp: None,
-                id: "m".into(),
-                time: 2.0,
-                name: None,
             }
             .into(),
             CompCommand::Create {

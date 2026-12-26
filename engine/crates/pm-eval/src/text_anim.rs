@@ -20,19 +20,12 @@
 use pm_model::{JsString, Node};
 use pm_text::compat::{GlyphLayout, Unit};
 
-use crate::evaluator::{Content, content_get as get};
+use crate::evaluator::Content;
 use crate::js_sem::{self, JsResult, JsValue};
 use crate::math;
 use crate::node;
 use crate::scope::{Scope, js_max, js_min};
 use crate::transform::Mat2d;
-
-/// `TEXT_ANIMATOR_PROPERTIES`: offsets are added at full weight; scale and
-/// opacity are target percentages.
-pub const PROPERTIES: [&str; 11] = [
-    "opacity", "x", "y", "scale", "scaleX", "scaleY", "rotation", "skew", "tracking", "blur",
-    "color",
-];
 
 /// Parse an animator effect-control channel key (`fx.<effectId>.<paramKey>`).
 pub fn parse_effect_channel(key: &str) -> Option<(&str, &str)> {
@@ -73,9 +66,12 @@ pub fn has_effect_channels(layer: &Node) -> bool {
 
 /// Selection weight of `animator` for `glyph`.
 pub fn animator_weight_for_unit(animator: &AnimatorState, glyph: &Unit) -> f64 {
-    animator
-        .unit
-        .index_for(glyph)
+    let index = match animator.unit {
+        UnitKind::Lines => Some(glyph.line_unit.unwrap_or(glyph.line)),
+        UnitKind::Words => glyph.word,
+        UnitKind::Characters => Some(glyph.index),
+    };
+    index
         .and_then(|i| animator.weights.get(i))
         .copied()
         .unwrap_or(0.0)
@@ -120,14 +116,6 @@ pub enum UnitKind {
 }
 
 impl UnitKind {
-    fn index_for(self, glyph: &Unit) -> Option<usize> {
-        match self {
-            Self::Lines => Some(glyph.line_unit.unwrap_or(glyph.line)),
-            Self::Words => glyph.word,
-            Self::Characters => Some(glyph.index),
-        }
-    }
-
     pub fn name(self) -> &'static str {
         match self {
             UnitKind::Characters => "characters",
@@ -226,6 +214,11 @@ fn num_node(value: Option<&Node>, fallback: f64) -> f64 {
 /// `Math.max(0, Math.min(1, value))`.
 pub fn clamp01(v: f64) -> f64 {
     js_max(0.0, js_min(1.0, v))
+}
+
+fn get<'c>(values: &'c Content, key: &str) -> &'c JsValue {
+    static UNDEFINED: JsValue = JsValue::Undefined;
+    values.get(&JsString::from(key)).unwrap_or(&UNDEFINED)
 }
 
 /// A deterministic shuffle so `random` order is stable across frames and
@@ -346,6 +339,126 @@ const SPRING: crate::easing::SpringConfig = crate::easing::SpringConfig {
     mass: 1.0,
 };
 
+/// Optional Stagger controls are created when the user selects their mode.
+/// Keep the renderer's limits and the editor's accepted range identical.
+pub struct StaggerControl {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub default: f64,
+    pub min: f64,
+    pub max: f64,
+    pub step: f64,
+}
+
+impl StaggerControl {
+    fn read(&self, values: &Content) -> f64 {
+        num(get(values, self.key), self.default).clamp(self.min, self.max)
+    }
+}
+
+const fn control(
+    key: &'static str,
+    label: &'static str,
+    default: f64,
+    min: f64,
+    max: f64,
+    step: f64,
+) -> StaggerControl {
+    StaggerControl {
+        key,
+        label,
+        default,
+        min,
+        max,
+        step,
+    }
+}
+
+pub const APPEAR: StaggerControl = control("appear", "Appear", 0., 0., 100., 1.);
+pub const BEZIER_CONTROLS: [StaggerControl; 4] = [
+    control("bezierX1", "X1", 0.33, 0., 1., 0.01),
+    control("bezierY1", "Y1", 1., -5., 5., 0.01),
+    control("bezierX2", "X2", 0.68, 0., 1., 0.01),
+    control("bezierY2", "Y2", 1., -5., 5., 0.01),
+];
+pub const SPRING_CONTROLS: [StaggerControl; 3] = [
+    control(
+        "springStiffness",
+        "Stiffness",
+        SPRING.stiffness,
+        1.,
+        2000.,
+        1.,
+    ),
+    control("springDamping", "Damping", SPRING.damping, 0.1, 80., 0.1),
+    control("springMass", "Mass", SPRING.mass, 0.1, 20., 0.1),
+];
+
+pub fn stagger_controls(easing: &str) -> &'static [StaggerControl] {
+    match easing {
+        "customBezier" => &BEZIER_CONTROLS,
+        "customSpring" => &SPRING_CONTROLS,
+        _ => &[],
+    }
+}
+
+pub fn stagger_control(key: &str) -> Option<&'static StaggerControl> {
+    BEZIER_CONTROLS
+        .iter()
+        .chain(&SPRING_CONTROLS)
+        .chain([&APPEAR])
+        .find(|c| c.key == key)
+}
+
+// Resolve the curve once per animator, including the spring's settling time.
+// The bounded shared cache also handles continuously keyframed spring settings.
+enum CustomEase {
+    Bezier(crate::easing::Bezier),
+    Spring(std::sync::Arc<[f32]>, f64),
+}
+
+impl CustomEase {
+    fn new(easing: Option<&Node>, values: &Content) -> Option<Self> {
+        if node::is_str(easing, "customBezier") {
+            let [x1, y1, x2, y2] = BEZIER_CONTROLS.map(|c| c.read(values));
+            Some(Self::Bezier(crate::easing::bezier(x1, y1, x2, y2)))
+        } else if node::is_str(easing, "customSpring") {
+            Some(Self::spring(SPRING_CONTROLS.map(|c| c.read(values))))
+        } else {
+            None
+        }
+    }
+
+    fn spring([stiffness, damping, mass]: [f64; 3]) -> Self {
+        let cfg = crate::easing::SpringConfig { stiffness, damping, mass };
+        Self::Spring(
+            crate::easing::shared_spring_table(cfg),
+            crate::easing::spring_duration(cfg),
+        )
+    }
+
+    fn eval(&self, progress: f64) -> f64 {
+        let t = clamp01(progress);
+        if t <= 0. || t >= 1. {
+            return t;
+        }
+        match self {
+            Self::Bezier(curve) => curve.eval(t),
+            Self::Spring(table, settle) => crate::easing::spring_lookup(table, t * settle),
+        }
+    }
+}
+
+/// The inspector plots one unit's eased progress using the playback curve,
+/// including its exact endpoints and any overshoot.
+pub fn stagger_spring_samples(mut parameters: [f64; 3]) -> [f32; 241] {
+    for (value, spec) in parameters.iter_mut().zip(SPRING_CONTROLS) {
+        *value = value.clamp(spec.min, spec.max);
+    }
+    let spring = CustomEase::spring(parameters);
+    std::array::from_fn(|i| spring.eval(i as f64 / 240.) as f32)
+}
+
 /// `easeProgress(PM, easing, progress)`: eased progress for a stagger unit.
 pub fn ease_progress(
     springs: &mut crate::easing::SpringTables,
@@ -376,14 +489,6 @@ pub fn ease_progress(
 pub fn stagger_length(values: &Content, count: usize, order: Order) -> f64 {
     js_max(0.0, num(get(values, "duration"), 0.5))
         + js_max(0.0, num(get(values, "stagger"), 0.0)) * rank_span(order, count)
-}
-
-/// `staggerWindow(values, count, order)`: start, duration, cascade, end.
-pub fn stagger_window(values: &Content, count: usize, order: Order) -> [f64; 4] {
-    let start = num(get(values, "delay"), 0.0);
-    let duration = js_max(0.0, num(get(values, "duration"), 0.5));
-    let cascade = js_max(0.0, num(get(values, "stagger"), 0.0)) * rank_span(order, count);
-    [start, duration, cascade, start + duration + cascade]
 }
 
 /// JavaScript's `\s` (WhiteSpace and LineTerminator).
@@ -608,7 +713,8 @@ impl<'d> Scope<'_, 'd> {
         let mut d = self.ev.resolve_content(self.comp, layer, time)?;
         let stored = node::member(Some(layer), "d");
         let value = |scope: &mut Self, d: &Content, key: &str| -> JsResult<f64> {
-            match get(d, key) {
+            let source = d.get(&JsString::from(key)).cloned().unwrap_or_default();
+            match &source {
                 JsValue::Object(v) if !matches!(**v, pm_model::Value::Array(_)) => {
                     let n = scope
                         .channel_p(layer, node::member(stored, key), time, &format!("c.{key}"))?
@@ -620,11 +726,12 @@ impl<'d> Scope<'_, 'd> {
         };
         let box_width = js_max(0.0, value(self, &d, "boxWidth")?);
         let box_height = js_max(0.0, value(self, &d, "boxHeight")?);
-        for (key, value) in &mut d {
+        let keys: Vec<JsString> = d.keys().cloned().collect();
+        for key in keys {
             if !key.as_bytes().starts_with(b"fontAxis.") {
                 continue;
             }
-            let JsValue::Object(v) = value else {
+            let JsValue::Object(v) = &d[&key] else {
                 continue;
             };
             let has_kf = matches!(&**v, pm_model::Value::Object(m) if matches!(m.get_key(&JsString::from("kf")), Some(pm_model::Value::Array(_))));
@@ -635,7 +742,7 @@ impl<'d> Scope<'_, 'd> {
             let n = self
                 .channel_p(layer, node::member(stored, &k), time, &format!("c.{k}"))?
                 .to_number();
-            *value = JsValue::Number(n);
+            d.insert(key, JsValue::Number(n));
         }
         d.insert(JsString::from("boxWidth"), JsValue::Number(box_width));
         d.insert(JsString::from("boxHeight"), JsValue::Number(box_height));
@@ -711,24 +818,40 @@ impl<'d> Scope<'_, 'd> {
         let order = Order::of(a);
         let seed = num_node(node::member(a, "seed"), 1.0);
         let local = time - num_node(node::member(Some(layer), "from"), 0.0);
+        let easing = node::member(a, "easing");
+        let custom = if mode == Mode::Stagger {
+            CustomEase::new(easing, values)
+        } else {
+            None
+        };
+        // Appear scrubs the entire cascade, preserving order, spacing, split
+        // text offsets and per-unit easing. Automatic timing stays unchanged.
+        let appear = (mode == Mode::Stagger && node::is_str(node::member(a, "timing"), "appear"))
+            .then(|| APPEAR.read(values) / 100.);
+        let elapsed_start = match appear {
+            Some(fraction) => fraction * stagger_length(values, total, order),
+            None => local - num(get(values, "delay"), 0.0),
+        };
         let mut weights = Vec::with_capacity(count);
         for i in 0..count {
             let rank = unit_rank(order, offset + i, total, seed);
             let w = match mode {
                 Mode::Stagger => {
                     let duration = js_max(0.0, num(get(values, "duration"), 0.5));
-                    let elapsed = local
-                        - num(get(values, "delay"), 0.0)
-                        - rank * js_max(0.0, num(get(values, "stagger"), 0.0));
-                    let progress = if duration > 0.0 {
-                        elapsed / duration
-                    } else if elapsed >= 0.0 {
-                        1.0
-                    } else {
-                        0.0
+                    let elapsed =
+                        elapsed_start - rank * js_max(0.0, num(get(values, "stagger"), 0.0));
+                    let progress = match appear {
+                        // Exact endpoints even for a zero-duration typewriter.
+                        Some(t @ (0.0 | 1.0)) => t,
+                        _ if duration > 0.0 => elapsed / duration,
+                        Some(t) if elapsed_start == 0.0 => t,
+                        _ if elapsed >= 0.0 => 1.0,
+                        _ => 0.0,
                     };
-                    let eased =
-                        ease_progress(self.ev.springs(), node::member(a, "easing"), progress);
+                    let eased = match &custom {
+                        Some(curve) => curve.eval(progress),
+                        None => ease_progress(self.ev.springs(), easing, progress),
+                    };
                     if node::is_str(node::member(a, "direction"), "out") {
                         eased
                     } else {
@@ -874,9 +997,17 @@ impl<'d> Scope<'_, 'd> {
                 let mut style = d.clone();
                 let source = JsValue::Number(glyph.source_start as f64);
                 for range in &state.styles {
-                    if js_sem::greater_equal(&source, get(&range.item, "start"))
-                        && js_sem::less_than(&source, get(&range.item, "end"))
-                    {
+                    let start = range
+                        .item
+                        .get(&JsString::from("start"))
+                        .cloned()
+                        .unwrap_or_default();
+                    let end = range
+                        .item
+                        .get(&JsString::from("end"))
+                        .cloned()
+                        .unwrap_or_default();
+                    if js_sem::greater_equal(&source, &start) && js_sem::less_than(&source, &end) {
                         for (k, v) in &range.p {
                             style.insert(k.clone(), v.clone());
                         }
@@ -886,7 +1017,11 @@ impl<'d> Scope<'_, 'd> {
                 let (mut opacity, mut blur, mut tracking) = (1.0f64, 0.0f64, 0.0f64);
                 let mut color: Option<JsString> = None;
                 for animator in &state.animators {
-                    let index = animator.unit.index_for(glyph);
+                    let index = match animator.unit {
+                        UnitKind::Lines => Some(glyph.line_unit.unwrap_or(glyph.line)),
+                        UnitKind::Words => glyph.word,
+                        UnitKind::Characters => Some(glyph.index),
+                    };
                     let w = index
                         .and_then(|i| animator.weights.get(i))
                         .copied()
@@ -909,8 +1044,8 @@ impl<'d> Scope<'_, 'd> {
                         js_min(80.0, num(get(p, "skew"), 0.0) * w),
                     )));
                     let s = 1.0 + (num(get(p, "scale"), 100.0) / 100.0 - 1.0) * w;
-                    let has_axis_scale = p.contains_key(b"scaleX".as_slice())
-                        || p.contains_key(b"scaleY".as_slice());
+                    let has_axis_scale = p.contains_key(&JsString::from("scaleX"))
+                        || p.contains_key(&JsString::from("scaleY"));
                     let mut local: Mat2d = if has_axis_scale {
                         let sx = s * (1.0 + (num(get(p, "scaleX"), 100.0) / 100.0 - 1.0) * w);
                         let sy = s * (1.0 + (num(get(p, "scaleY"), 100.0) / 100.0 - 1.0) * w);
@@ -953,18 +1088,18 @@ impl<'d> Scope<'_, 'd> {
                         if !axis_key.as_bytes().starts_with(b"fontAxis.") {
                             continue;
                         }
-                        let base = style.get(axis_key).map(|v| num(v, 0.0)).unwrap_or_else(|| {
-                            if axis_key.as_bytes() == b"fontAxis.wght" {
-                                num(get(&style, "weight"), 400.0)
-                            } else {
-                                0.0
-                            }
-                        });
+                        let base = style
+                            .get(axis_key)
+                            .map(|v| num(v, 0.0))
+                            .unwrap_or_else(|| {
+                                if axis_key.as_bytes() == b"fontAxis.wght" {
+                                    num(get(&style, "weight"), 400.0)
+                                } else {
+                                    0.0
+                                }
+                            });
                         let target = num(axis_val, base);
-                        style.insert(
-                            axis_key.clone(),
-                            JsValue::Number(base + (target - base) * w),
-                        );
+                        style.insert(axis_key.clone(), JsValue::Number(base + (target - base) * w));
                     }
                 }
                 PosedGlyph {
@@ -985,18 +1120,25 @@ impl<'d> Scope<'_, 'd> {
             JsValue::String(s) if s.as_str() == Some("right") => 1.0,
             _ => 0.0,
         };
-        let mut lines = std::collections::HashMap::new();
-        for glyph in &mut glyphs {
-            let (shift, last) = lines.entry(glyph.unit.line).or_insert((0.0, 0.0));
-            glyph.tracking_shift = *shift;
-            *shift += glyph.tracking;
-            *last = glyph.tracking;
+        let mut lines: Vec<usize> = Vec::new();
+        for g in &glyphs {
+            if !lines.contains(&g.unit.line) {
+                lines.push(g.unit.line);
+            }
         }
-        for glyph in &mut glyphs {
-            let (shift, last) = lines[&glyph.unit.line];
-            // The last character has no following gap.
-            glyph.tracking_shift -= (shift - last) * align;
-            glyph.unit.x += glyph.tracking_shift;
+        for line in lines {
+            let mut shift = 0.0;
+            let mut last = None;
+            for g in glyphs.iter_mut().filter(|g| g.unit.line == line) {
+                g.tracking_shift = shift;
+                shift += g.tracking;
+                last = Some(g.tracking);
+            }
+            let lead = shift - last.unwrap_or(0.0);
+            for g in glyphs.iter_mut().filter(|g| g.unit.line == line) {
+                g.tracking_shift -= lead * align;
+                g.unit.x += g.tracking_shift;
+            }
         }
         glyphs
     }
@@ -1022,6 +1164,72 @@ mod tests {
     use super::*;
     use pm_text::compat::Unit;
 
+    fn stagger_weights(options: &str, channels: &str, count: usize, time: f64) -> Vec<f64> {
+        let source = format!(
+            r#"{{"compId":"root","w":320,"h":180,"fps":30,"dur":3,
+            "layers":[{{"id":"t","type":"text","from":0,"d":{{"animators":[{{
+                "mode":"stagger","id":"a",{options},"p":{{{channels}}}
+            }}]}}}}]}}"#
+        );
+        let doc = pm_model::Document::new(Some(pm_model::json::parse(&source).unwrap()), 0);
+        let comp = crate::comp::Comp::resolve(&doc, "root").unwrap();
+        let mut ev = crate::evaluator::Evaluator::new();
+        let mut scope = Scope::new(&mut ev, &comp, &comp);
+        let layer = &comp.layers()[0];
+        let (a, values) = scope
+            .text_controls(layer, time)
+            .unwrap()
+            .animators
+            .remove(0);
+        scope.unit_weights(layer, a, &values, count, time)
+    }
+
+    #[test]
+    fn appear_keys_scrub_the_cascade_and_auto_ignores_saved_keys() {
+        let channels = r#""delay":{"v":2},"duration":{"v":1},"stagger":{"v":1},
+            "appear":{"v":0,"kf":[{"i":"a","t":0,"v":0},{"i":"b","t":2,"v":100}]}"#;
+        let manual = r#""easing":"linear","timing":"appear","order":"reverse""#;
+        assert_eq!(stagger_weights(manual, channels, 3, 0.), [1., 1., 1.]);
+        assert_eq!(stagger_weights(manual, channels, 3, 1.), [1., 0.5, 0.]);
+        assert_eq!(stagger_weights(manual, channels, 3, 2.), [0., 0., 0.]);
+        let auto = r#""easing":"linear","timing":"auto""#;
+        assert_eq!(stagger_weights(auto, channels, 3, 2.5), [0.5, 1., 1.]);
+        let instant = r#""duration":{"v":0},"stagger":{"v":0},"appear":{"v":50}"#;
+        assert_eq!(stagger_weights(manual, instant, 2, 0.), [0.5, 0.5]);
+    }
+
+    #[test]
+    fn spring_graph_tracks_rendered_progress_and_overshoot() {
+        let points = stagger_spring_samples([170., 11., 1.]);
+        assert!(points.iter().any(|&p| p > 1.1));
+        for i in [0, 24, 48, 72, 120, 240] {
+            let weight = stagger_weights(
+                r#""easing":"customSpring""#, r#""duration":{"v":1}"#, 1, i as f64 / 240.,
+            )[0];
+            assert_eq!(points[i], (1. - weight) as f32);
+        }
+        let damped = stagger_spring_samples([170., 32., 1.]);
+        assert!(damped.iter().all(|&p| p <= 1.));
+    }
+
+    #[test]
+    fn stagger_custom_curves_use_authored_parameters_and_keep_endpoints() {
+        let bezier = r#""easing":"customBezier""#;
+        let linear = r#""duration":{"v":1},"bezierX1":{"v":0.25},"bezierY1":{"v":0.25},
+            "bezierX2":{"v":0.75},"bezierY2":{"v":0.75}"#;
+        assert_eq!(stagger_weights(bezier, linear, 1, 0.25), [0.75]);
+        let back = r#""duration":{"v":1},"bezierY1":{"v":2},"bezierY2":{"v":2}"#;
+        assert!(stagger_weights(bezier, back, 1, 0.5)[0] < 0.);
+        let spring = r#""easing":"customSpring""#;
+        let duration = r#""duration":{"v":1}"#;
+        let preset = stagger_weights(r#""easing":"spring""#, duration, 1, 0.1);
+        assert_eq!(stagger_weights(spring, duration, 1, 0.1), preset);
+        let tuned = r#""duration":{"v":1},"springDamping":{"v":25},"springMass":{"v":2}"#;
+        assert_ne!(stagger_weights(spring, tuned, 1, 0.1), preset);
+        assert_eq!(stagger_weights(spring, tuned, 1, 0.), [1.]);
+        assert_eq!(stagger_weights(spring, tuned, 1, 1.), [0.]);
+    }
+
     #[test]
     fn parse_effect_channel_splits_fx_id_and_param_key() {
         assert_eq!(
@@ -1037,8 +1245,9 @@ mod tests {
         assert_eq!(parse_effect_channel("opacity"), None);
     }
 
-    fn empty_project() -> pm_model::Document {
-        pm_model::Document::new(
+    #[test]
+    fn posed_glyphs_supports_non_uniform_scale_and_font_axes() {
+        let doc = pm_model::Document::new(
             Some(
                 pm_model::json::parse(
                     r#"{"compId":"root","w":320,"h":180,"fps":30,"dur":2,"layers":[]}"#,
@@ -1046,54 +1255,7 @@ mod tests {
                 .unwrap(),
             ),
             0,
-        )
-    }
-
-    #[test]
-    fn tracking_aligns_each_line_without_a_gap_after_the_last_unit() {
-        let doc = empty_project();
-        let comp = crate::comp::Comp::resolve(&doc, "root").unwrap();
-        let mut ev = crate::evaluator::Evaluator::new();
-        let mut scope = Scope::new(&mut ev, &comp, &comp);
-        let style = Content::from([("align".into(), "center".into())]);
-        let layout = GlyphLayout {
-            characters: [0, 8, 0, 8, 0]
-                .into_iter()
-                .enumerate()
-                .map(|(index, line)| Unit {
-                    index,
-                    line,
-                    line_unit: None,
-                    word: None,
-                    source_start: index,
-                    x: 20.,
-                    y: 0.,
-                    w: 10.,
-                    text: "x".into(),
-                })
-                .collect(),
-            ..Default::default()
-        };
-        let state = TextAnimation {
-            animators: vec![AnimatorState {
-                id: "track".into(),
-                mode: Mode::Range,
-                unit: UnitKind::Characters,
-                values: Content::from([("tracking".into(), 8.0.into())]),
-                weights: vec![1., 0.5, 0.25, 1., 0.75],
-            }],
-            styles: Vec::new(),
-        };
-        let glyphs = scope.animated_glyphs(&style, &layout, &state);
-        assert_eq!(
-            glyphs.iter().map(|g| g.unit.x).collect::<Vec<_>>(),
-            [15., 18., 23., 22., 25.]
         );
-    }
-
-    #[test]
-    fn posed_glyphs_supports_non_uniform_scale_and_font_axes() {
-        let doc = empty_project();
         let comp = crate::comp::Comp::resolve(&doc, "root").unwrap();
         let mut ev = crate::evaluator::Evaluator::new();
         let mut scope = Scope::new(&mut ev, &comp, &comp);

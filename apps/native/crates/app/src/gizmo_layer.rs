@@ -9,7 +9,7 @@ use objc2::{msg_send, rc::Retained, runtime::AnyObject};
 #[cfg(target_os = "macos")]
 use objc2_core_graphics::{CGColor, CGColorSpace, CGMutablePath};
 #[cfg(target_os = "macos")]
-use objc2_foundation::{NSPoint, NSRect, NSSize};
+use objc2_foundation::{NSPoint, NSRect, NSSize, ns_string};
 #[cfg(target_os = "macos")]
 use objc2_quartz_core::{CALayer, CAShapeLayer, CATransaction};
 use pm_engine_service::OverlayLine;
@@ -38,6 +38,8 @@ pub enum Shape {
     Circle,
     /// A stroke to here (the composition's unit square), `width` points wide.
     To([f32; 2]),
+    /// A white Shape tool preview stroke blended against the viewer.
+    InvertTo([f32; 2]),
     /// A solid arrow tip at `at`, `size` points long, pointing along this
     /// direction on screen (x right, y down): a 3D Move axis's tip.
     Arrow([f32; 2]),
@@ -182,6 +184,7 @@ mod appkit {
                     stroke: mark.stroke,
                     width: mark.width,
                     halo: mark.halo,
+                    invert: matches!(mark.shape, Shape::InvertTo(_)),
                 };
                 let half = f64::from(mark.size) / 2.;
                 // Each edge on the grid for the mark's own stroke (a filled
@@ -206,7 +209,7 @@ mod appkit {
                 let draw = match mark.shape {
                     Shape::Square => Draw::Rect(rect),
                     Shape::Circle => Draw::Ellipse(rect),
-                    Shape::To(to) => {
+                    Shape::To(to) | Shape::InvertTo(to) => {
                         let (x1, y1) = place(to);
                         if !(x1.is_finite() && y1.is_finite()) {
                             continue;
@@ -262,6 +265,7 @@ mod appkit {
                 stroke: Some(color),
                 width: 1.,
                 halo: None,
+                invert: false,
             };
             for segment in segments {
                 push(&mut groups, look, Draw::Line(snap_line(segment, 1., scale)));
@@ -277,10 +281,12 @@ mod appkit {
         pub stroke: Option<[f32; 4]>,
         pub width: f32,
         pub halo: Option<Halo>,
+        pub invert: bool,
     }
     pub struct GizmoLayer {
         parent: Retained<CALayer>,
         root: Retained<CALayer>,
+        preview: Retained<CAShapeLayer>,
         shapes: Vec<Retained<CAShapeLayer>>,
     }
     impl GizmoLayer {
@@ -289,9 +295,20 @@ mod appkit {
             root.setMasksToBounds(true);
             root.setZPosition(10.);
             parent.addSublayer(&root);
+            // Difference needs the picture as its backdrop. Inside the transparent
+            // gizmo group it would only see the other marks. Keep all preview
+            // edges in one path so their shared corners invert just once.
+            let preview = CAShapeLayer::new();
+            preview.setHidden(true);
+            preview.setMasksToBounds(true);
+            preview.setZPosition(11.);
+            // SAFETY: Core Animation accepts an NSString blend mode as its filter.
+            unsafe { preview.setCompositingFilter(Some(ns_string!("differenceBlendMode"))) };
+            parent.addSublayer(&preview);
             Self {
                 parent,
                 root,
+                preview,
                 shapes: vec![],
             }
         }
@@ -307,11 +324,6 @@ mod appkit {
                 NSPoint::new(0., 0.),
                 NSSize::new(at.view[0], at.view[1]),
             ));
-            while self.shapes.len() < groups.len() {
-                let shape = CAShapeLayer::new();
-                self.root.addSublayer(&shape);
-                self.shapes.push(shape);
-            }
             let space = CGColorSpace::with_name(Some(unsafe {
                 objc2_core_graphics::kCGColorSpaceExtendedLinearDisplayP3
             }));
@@ -322,10 +334,20 @@ mod appkit {
                     .and_then(|space| unsafe { CGColor::new(Some(space), components.as_ptr()) })
             };
             let null = std::ptr::null();
-            for (i, shape) in self.shapes.iter().enumerate() {
-                let Some((look, draws)) = groups.get(i) else {
-                    shape.setHidden(true);
-                    continue;
+            let mut used = 0;
+            self.preview.setHidden(true);
+            for (look, draws) in &groups {
+                let shape = if look.invert {
+                    self.preview.setFrame(self.root.bounds());
+                    &self.preview
+                } else {
+                    if used == self.shapes.len() {
+                        let shape = CAShapeLayer::new();
+                        self.root.addSublayer(&shape);
+                        self.shapes.push(shape);
+                    }
+                    used += 1;
+                    &self.shapes[used - 1]
                 };
                 let path = CGMutablePath::new();
                 for draw in draws {
@@ -415,11 +437,15 @@ mod appkit {
                     shape.setShadowPath(None);
                 }
             }
+            for shape in &self.shapes[used..] {
+                shape.setHidden(true);
+            }
             CATransaction::commit();
         }
         pub fn clear(&mut self) {
             CATransaction::begin();
             CATransaction::setDisableActions(true);
+            self.preview.setHidden(true);
             for shape in &self.shapes {
                 shape.setHidden(true);
             }
@@ -428,6 +454,7 @@ mod appkit {
     }
     impl Drop for GizmoLayer {
         fn drop(&mut self) {
+            self.preview.removeFromSuperlayer();
             self.root.removeFromSuperlayer();
         }
     }

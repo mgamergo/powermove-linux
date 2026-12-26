@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { record, recorder } from "../../test/helpers";
+import { replay } from "../../eval/native-wire";
+import { recorder } from "../../test/helpers";
 import { EasingModel, type EasingState } from "./model";
 import { EasingPanel } from "./panel";
 
@@ -104,7 +105,7 @@ test("preset group tabs center their label alongside the add button", async () =
     display: "flex",
     alignItems: "center",
     justifyContent: "center",
-    height: record(add.props.style).height,
+    height: add.props.style?.height,
   });
   await f.root.dispose();
 });
@@ -200,20 +201,7 @@ test("native surface validator accepts selection, preview and apply publications
     },
   });
   await f.fire("easing:group:default", "click");
-  const validator = process.env.PM_SURFACE_WIRE;
-  if (!validator)
-    throw new Error("Set PM_SURFACE_WIRE to a prebuilt native validator");
-  const result = Bun.spawnSync([validator], {
-    stdin: Buffer.from(
-      f.commits.map((c) => JSON.stringify(c)).join("\n") + "\n",
-    ),
-  });
-  expect(result.exitCode).toBe(0);
-  const rows = result.stdout
-    .toString()
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line));
+  const rows = replay(f.commits);
   expect(rows.filter((r) => !r.accepted)).toEqual([]);
   expect(rows).toHaveLength(f.commits.length);
   await f.root.dispose();

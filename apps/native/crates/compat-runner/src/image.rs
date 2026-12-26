@@ -23,6 +23,10 @@ pub(crate) struct Encoded {
 }
 enum Kind {
     Raster(Arc<ImageData>),
+    /// Large rasters (> 256 KiB decoded) decode lazily on first `.pixels()`
+    /// call so `<img>` elements that only send `bytes` to WebKit never hold
+    /// multi-megabyte RGBA buffers in Rust memory.
+    LazyRaster(OnceLock<Arc<ImageData>>),
     Svg(Box<usvg::Tree>),
 }
 
@@ -89,18 +93,23 @@ impl Encoded {
                 kind: Kind::Svg(Box::new(tree)),
             });
         }
-        let mut cost = encoded;
-        let pixels = raster(bytes, |width, height| {
-            cost += rgba_bytes(width, height)?;
-            admit(cost)
-        })?;
+        let (width, height) = raster_size(bytes).ok_or_else(invalid)?;
+        let decoded = rgba_bytes(width, height)?;
+        let cost = decoded + encoded;
+        admit(cost)?;
+        let kind = if decoded >= 4 * 1024 {
+            Kind::LazyRaster(OnceLock::new())
+        } else {
+            let pixels = decode_raster(bytes, width, height).ok_or_else(invalid)?;
+            Kind::Raster(Arc::new(pixels))
+        };
         Ok(Self {
             bytes: bytes.into(),
             mime: sniff(bytes).unwrap_or(mime).into(),
-            width: pixels.width(),
-            height: pixels.height(),
+            width: width as u32,
+            height: height as u32,
             cost,
-            kind: Kind::Raster(Arc::new(pixels)),
+            kind,
         })
     }
     /// The raster an SVG gets at `scale` times its intrinsic size (capped at
@@ -125,7 +134,7 @@ impl Encoded {
                 f64::from(tree.size().width()),
                 f64::from(tree.size().height()),
             ),
-            Kind::Raster(_) => (f64::from(self.width), f64::from(self.height)),
+            Kind::Raster(_) | Kind::LazyRaster(_) => (f64::from(self.width), f64::from(self.height)),
         }
     }
     /// Pixels to draw: a raster's own, or an SVG rendered at `size` (from
@@ -133,6 +142,14 @@ impl Encoded {
     pub fn pixels(&self, size: Option<(u32, u32)>) -> Result<Arc<ImageData>> {
         match (&self.kind, size) {
             (Kind::Raster(pixels), _) => Ok(pixels.clone()),
+            (Kind::LazyRaster(cell), _) => {
+                if let Some(pixels) = cell.get() {
+                    return Ok(pixels.clone());
+                }
+                let pixels = decode_raster(&self.bytes, u64::from(self.width), u64::from(self.height))
+                    .ok_or_else(|| Error::Host("The source image cannot be decoded.".into()))?;
+                Ok(cell.get_or_init(|| Arc::new(pixels)).clone())
+            }
             (Kind::Svg(tree), Some((pw, ph))) => {
                 let (w, h) = self.natural();
                 let mut pixmap = tiny_skia::Pixmap::new(pw, ph)
@@ -332,13 +349,6 @@ fn raster_size(bytes: &[u8]) -> Option<(u64, u64)> {
 }
 
 #[cfg(target_os = "macos")]
-fn raster(bytes: &[u8], admit: impl FnOnce(u64, u64) -> Result<()>) -> Result<ImageData> {
-    let (width, height) = raster_size(bytes).ok_or_else(invalid)?;
-    admit(width, height)?;
-    decode_raster(bytes, width, height).ok_or_else(invalid)
-}
-
-#[cfg(target_os = "macos")]
 fn decode_raster(bytes: &[u8], expected_width: u64, expected_height: u64) -> Option<ImageData> {
     use objc2_core_foundation::{CFBoolean, CFData, CFDictionary, CFString};
     use objc2_core_graphics::CGImage;
@@ -413,23 +423,48 @@ pub(crate) fn rgba_of(image: &objc2_core_graphics::CGImage) -> Option<ImageData>
 }
 
 #[cfg(target_os = "linux")]
-fn raster(bytes: &[u8], admit: impl FnOnce(u64, u64) -> Result<()>) -> Result<ImageData> {
+fn raster_size(bytes: &[u8]) -> Option<(u64, u64)> {
+    use image::{ImageDecoder, ImageReader};
+
+    let reader = ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut decoder = reader.into_decoder().ok()?;
+    let (width, height) = decoder.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let orientation = decoder.orientation().ok()?.to_exif();
+    Some(if (5..=8).contains(&orientation) {
+        (height.into(), width.into())
+    } else {
+        (width.into(), height.into())
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn decode_raster(bytes: &[u8], expected_width: u64, expected_height: u64) -> Option<ImageData> {
     use image::{DynamicImage, ImageDecoder, ImageReader, metadata::Cicp};
     use moxcms::{ColorProfile, DataColorSpace, Layout};
 
     let reader = ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
-        .map_err(|_| invalid())?;
-    let mut decoder = reader.into_decoder().map_err(|_| invalid())?;
-    let (width, height) = decoder.dimensions();
-    admit(width.into(), height.into())?;
-    let orientation = decoder.orientation().map_err(|_| invalid())?;
-    let profile = decoder.icc_profile().map_err(|_| invalid())?;
-    let mut image = DynamicImage::from_decoder(decoder).map_err(|_| invalid())?;
+        .ok()?;
+    let mut decoder = reader.into_decoder().ok()?;
+    let orientation = decoder.orientation().ok()?;
+    let profile = decoder.icc_profile().ok()?;
+    let mut image = DynamicImage::from_decoder(decoder).ok()?;
     image.apply_orientation(orientation);
     let (width, height) = (image.width(), image.height());
+    if width == 0
+        || height == 0
+        || u64::from(width) > expected_width.max(expected_height)
+        || u64::from(height) > expected_width.max(expected_height)
+    {
+        return None;
+    }
     let pixels = if let Some(icc) = profile {
-        let source = ColorProfile::new_from_slice(&icc).map_err(|_| invalid())?;
+        let source = ColorProfile::new_from_slice(&icc).ok()?;
         let target = ColorProfile::new_srgb();
         match source.color_space {
             DataColorSpace::Rgb => {
@@ -437,7 +472,7 @@ fn raster(bytes: &[u8], admit: impl FnOnce(u64, u64) -> Result<()>) -> Result<Im
                 source
                     .create_in_place_transform_8bit(Layout::Rgba, &target, Default::default())
                     .and_then(|transform| transform.transform(&mut pixels))
-                    .map_err(|_| invalid())?;
+                    .ok()?;
                 pixels
             }
             DataColorSpace::Gray => {
@@ -451,23 +486,28 @@ fn raster(bytes: &[u8], admit: impl FnOnce(u64, u64) -> Result<()>) -> Result<Im
                         Default::default(),
                     )
                     .and_then(|transform| transform.transform(&gray, &mut pixels))
-                    .map_err(|_| invalid())?;
+                    .ok()?;
                 pixels
             }
-            _ => return Err(invalid()),
+            _ => return None,
         }
     } else {
         image
             .apply_color_space(Cicp::SRGB, Default::default())
-            .map_err(|_| invalid())?;
+            .ok()?;
         image.into_rgba8().into_raw()
     };
-    ImageData::from_rgba(width, height, pixels).map_err(|_| invalid())
+    ImageData::from_rgba(width, height, pixels).ok()
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn raster(_: &[u8], _: impl FnOnce(u64, u64) -> Result<()>) -> Result<ImageData> {
-    Err(invalid())
+fn raster_size(_: &[u8]) -> Option<(u64, u64)> {
+    None
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn decode_raster(_: &[u8], _: u64, _: u64) -> Option<ImageData> {
+    None
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -516,11 +556,11 @@ mod tests {
             .unwrap();
         png.write_image(&[255, 64], 1, 1, ExtendedColorType::La8)
             .unwrap();
-        let image = raster(&bytes, |_, _| Ok(())).unwrap();
+        let image = decode_raster(&bytes, 1, 1).unwrap();
         assert_eq!(image.bytes()[3], 64);
         assert!(image.bytes()[..3].iter().all(|&v| v >= 253));
         let jpeg = jpeg(&image, 1.).unwrap();
-        let flattened = raster(&jpeg, |_, _| Ok(())).unwrap();
+        let flattened = decode_raster(&jpeg, 1, 1).unwrap();
         assert_eq!(flattened.bytes()[3], 255);
         assert!(flattened.bytes()[..3].iter().all(|&v| v.abs_diff(64) <= 2));
     }

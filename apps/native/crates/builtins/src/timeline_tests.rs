@@ -397,6 +397,33 @@ fn the_graph_intent_sets_the_panels_view_as_asked() {
     assert_eq!(ask(json!({"type":"graph","shown":true})), Combined);
 }
 
+/// A frame drawn while the canvas still showed Layers kept that mode in the
+/// panel's own model, and the next intent (the timeline taking the keyboard
+/// on a click or a drop) wrote it back over the Tracks just chosen.
+#[test]
+fn a_canvas_a_mode_behind_never_undoes_the_mode_chosen() {
+    let actor = actor();
+    let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+    finish(panels.mount("timeline").unwrap());
+    let published = || actor.handle().published("synthetic").unwrap();
+    let mut canvas = pm_panel_timeline::TimelineModel::default();
+    canvas.sync(&published());
+    let canvas = std::sync::Arc::new(canvas);
+    assert_eq!(canvas.mode, pm_panel_timeline::TimelineMode::Layers);
+    panels.update_timeline_outline(canvas, false);
+    finish(panels.timeline_action(json!({"type":"mode","mode":"Tracks"})).unwrap());
+    for (_, ticket) in panels.publish() {
+        finish(ticket.unwrap());
+    }
+    finish(panels.timeline_action(json!({"type":"panelFocus","focused":true})).unwrap());
+    assert_eq!(
+        published().ui_state.timeline.get("mode").and_then(pm_model::Value::as_str),
+        Some("tracks")
+    );
+    panels.close();
+    actor.shutdown();
+}
+
 #[test]
 fn timeline_axis_value_typing_changes_only_that_axis() {
     let actor = actor();
@@ -414,12 +441,145 @@ fn timeline_axis_value_typing_changes_only_that_axis() {
     );
     let p = actor.handle().published("synthetic").unwrap();
     let index = pm_panel_timeline::TimelineIndex::from_snapshot(&p.snapshot);
+    let num = |node: &pm_model::Node| match node.kind() {
+        pm_model::NodeKind::Number(n) => Some(*n),
+        _ => None,
+    };
     assert_eq!(
-        index.channel("a", "position.x").unwrap().value.as_f64(),
+        num(&index.channel("a", "position.x").unwrap().value),
         Some(123.25)
     );
     assert_eq!(
-        index.channel("a", "position.y").unwrap().value.as_f64(),
+        num(&index.channel("a", "position.y").unwrap().value),
         Some(180.)
     );
+}
+
+#[test]
+fn position_scrubs_move_selected_layers_together_from_either_panel() {
+    let actor = KernelActor::spawn(KernelConfig::default());
+    let kernel = actor.handle();
+    let layer = |id: &str, y: f64, locked: bool| {
+        json!({"id":id,"name":id,"type":"shape","from":0,"dur":10,"on":true,"lock":locked,
+            "separateDimensions":true,"p":{"position.x":{"v":320,"kf":[]},"position.y":{"v":y,"kf":[]}},
+            "d":{"w":40,"h":40},"fx":[]})
+    };
+    let mut animated = layer("d", 347., false);
+    animated["p"]["position.y"]["kf"] = json!([{"i":"first","t":0,"v":347.},{"i":"last","t":2,"v":400.}]);
+    let project = json!({"id":"synthetic","name":"Synthetic","compId":"c","w":640,"h":360,
+        "fps":30,"dur":10,"bg":"#000000","assets":{},"comps":{},"layers":[
+            layer("a",41.,false),layer("b",127.,false),layer("c",213.,false),animated,
+            layer("locked",250.,true),layer("outside",300.,false)]});
+    kernel
+        .open(
+            "synthetic",
+            OpenSource::Untitled(pm_model::json::parse(&project.to_string()).unwrap()),
+        )
+        .wait()
+        .unwrap()
+        .unwrap();
+    kernel
+        .call(
+            "synthetic",
+            Request::new(
+                Caller::native(),
+                SelectionCall::Layers {
+                    ids: ["a", "b", "c", "d", "locked"].map(String::from).to_vec(),
+                    add: false,
+                },
+            ),
+        )
+        .wait()
+        .unwrap()
+        .unwrap();
+    let mut panels = Builtins::new(kernel.clone(), "synthetic", || {}).unwrap();
+    finish(panels.mount("timeline").unwrap());
+    finish(panels.mount("inspector").unwrap());
+    finish(
+        panels
+            .timeline_action(json!({"type":"keyDown","event":{"key":"p"}}))
+            .unwrap(),
+    );
+    for (_, ticket) in panels.publish() {
+        finish(ticket.unwrap());
+    }
+    let publications = panels.take_publications();
+    let positions = || {
+        let p = kernel.published("synthetic").unwrap();
+        let mut mirror = pm_kernel::QueryMirror::new(&p);
+        ["a", "b", "c", "d", "locked", "outside"].map(|id| {
+            mirror
+                .queries()
+                .evaluate(None, id, "position.y", 0.)
+                .unwrap()
+                .as_f64()
+                .unwrap()
+        })
+    };
+    let before = kernel.published("synthetic").unwrap().history.entries;
+    for (panel, start, commit) in [
+        ("timeline", 127., true),
+        ("timeline", 41., false),
+        ("inspector", 41., true),
+    ] {
+        let publication = publications
+            .iter()
+            .rev()
+            .find(|p| p.panel == panel)
+            .unwrap();
+        let binding = publication
+            .surface
+            .nodes()
+            .values()
+            .find(|node| node.props.get("value").and_then(Value::as_f64) == Some(start))
+            .unwrap_or_else(|| panic!("no {panel} field at {start}"))
+            .props["binding"]
+            .as_str()
+            .unwrap();
+        let pm_kernel::Reply::Gesture(gesture) = panels
+            .scrub_begin(panel, None)
+            .unwrap()
+            .wait()
+            .unwrap()
+            .unwrap()
+            .reply
+        else {
+            panic!("no gesture")
+        };
+        for delta in [25., -10.] {
+            panels
+                .scrub_step(panel, binding, gesture, json!(start + delta))
+                .unwrap()
+                .wait()
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                positions(),
+                [41. + delta, 127. + delta, 213. + delta, 347. + delta, 250., 300.],
+                "{panel}"
+            );
+        }
+        panels
+            .scrub_finish(panel, gesture, commit)
+            .unwrap()
+            .wait()
+            .unwrap()
+            .unwrap();
+        if commit {
+            assert_eq!(positions(), [31., 117., 203., 337., 250., 300.]);
+            assert_eq!(
+                kernel.published("synthetic").unwrap().history.entries,
+                before + 1
+            );
+            kernel
+                .call(
+                    "synthetic",
+                    Request::new(Caller::native(), pm_kernel::HistoryCall::Undo),
+                )
+                .wait()
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(positions(), [41., 127., 213., 347., 250., 300.]);
+    }
 }

@@ -4,7 +4,6 @@ use crate::{
     interaction::{finite, frame},
 };
 use pm_kernel::commands::{
-    captions::CaptionEdit,
     keyframes::{KeyframeSpec, ReplaceKeyframes},
     layers::LayerPatch,
     properties::SetProperty,
@@ -14,111 +13,6 @@ use pm_kernel::{
 };
 use pm_model::{Map, Value};
 use std::collections::HashSet;
-
-#[derive(Clone, Copy, Debug)]
-pub struct NumericMetadata {
-    pub step: f64,
-    pub min: f64,
-    pub max: f64,
-}
-impl Default for NumericMetadata {
-    fn default() -> Self {
-        Self {
-            step: 0.1,
-            min: f64::NEG_INFINITY,
-            max: f64::INFINITY,
-        }
-    }
-}
-/// property-values.ts:55–60. `delta` is a logical field drag delta from the host.
-pub fn dragged_value(
-    start: f64,
-    delta: f64,
-    meta: NumericMetadata,
-    fine: bool,
-    fast: bool,
-) -> Result<f64, ModelError> {
-    finite(start)?;
-    finite(delta)?;
-    finite(meta.step)?;
-    if meta.min.is_nan() || meta.max.is_nan() || meta.min > meta.max {
-        return Err(ModelError::InvalidNumber);
-    }
-    let result = start
-        + delta
-            * meta.step
-            * if fine {
-                0.1
-            } else if fast {
-                10.
-            } else {
-                1.
-            };
-    finite(result)?;
-    Ok(((result * 1e6 + 0.5).floor() / 1e6).clamp(meta.min, meta.max))
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct TimeViewport {
-    pub start: f64,
-    pub end: f64,
-    pub first_row: usize,
-}
-impl TimeViewport {
-    pub fn new(start: f64, end: f64) -> Result<Self, ModelError> {
-        finite(start)?;
-        finite(end)?;
-        if end <= start {
-            return Err(ModelError::InvalidNumber);
-        }
-        Ok(Self {
-            start,
-            end,
-            first_row: 0,
-        })
-    }
-    pub fn pan(&mut self, delta: f64, minimum: f64) -> Result<(), ModelError> {
-        finite(delta)?;
-        finite(minimum)?;
-        let width = self.end - self.start;
-        self.start = (self.start + delta).max(minimum);
-        self.end = self.start + width;
-        Ok(())
-    }
-    /// No zoom limits or physical sizes: the Opus view supplies its legal range.
-    pub fn zoom(&mut self, anchor: f64, factor: f64, minimum: f64) -> Result<(), ModelError> {
-        finite(anchor)?;
-        finite(factor)?;
-        finite(minimum)?;
-        if factor <= 0. {
-            return Err(ModelError::InvalidNumber);
-        }
-        let start = anchor + (self.start - anchor) / factor;
-        let end = anchor + (self.end - anchor) / factor;
-        if !start.is_finite() || !end.is_finite() || end <= start {
-            return Err(ModelError::InvalidNumber);
-        }
-        let shift = (minimum - start).max(0.);
-        self.start = start + shift;
-        self.end = end + shift;
-        Ok(())
-    }
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CompositionTab {
-    pub id: String,
-    pub active: bool,
-    pub closable: bool,
-}
-pub fn composition_tabs(ids: &[String], active: &str) -> Vec<CompositionTab> {
-    ids.iter()
-        .map(|id| CompositionTab {
-            id: id.clone(),
-            active: id == active,
-            closable: ids.len() > 1,
-        })
-        .collect()
-}
 
 impl TimelineModel {
     /// Expands key ids for Graph Editor edits: links `scale.*` axes whenever
@@ -642,6 +536,289 @@ impl TimelineModel {
         }
         Ok(plan)
     }
+    /// The clips on V1, the primary track (Final Cut's storyline), in time
+    /// order: (id, from, end).
+    fn primary_clips(&self) -> Vec<(String, f64, f64)> {
+        let layout = self.track_layout();
+        let mut clips: Vec<_> = layout
+            .items
+            .iter()
+            .filter(|i| i.area == crate::tracks::Area::Video && i.lane == 0 && i.depth == 0)
+            .filter_map(|i| self.index.layer(&i.id))
+            .map(|l| (l.id.clone(), l.from, l.from + l.duration))
+            .collect();
+        clips.sort_by(|a, b| a.1.total_cmp(&b.1));
+        clips
+    }
+    /// Whether `id` is on V1, the primary track: on a magnetic storyline
+    /// (`magneticStyle`) a plain trim of it ripples, as in Final Cut.
+    pub fn on_storyline(&self, id: &str) -> bool {
+        self.primary_clips().iter().any(|(clip, ..)| clip == id)
+    }
+    /// Where the primary track's last clip ends (Append, Final Cut's E).
+    pub fn storyline_end(&self) -> f64 {
+        self.primary_clips().iter().map(|c| c.2).fold(0., f64::max)
+    }
+    /// Room for `duration` seconds at `time` on V1, as Resolve's and Final
+    /// Cut's source edits make it: Insert splits the clip under `time` and
+    /// pushes V1 and every clip that starts at or after `time` later;
+    /// Overwrite clears exactly that span of V1. Returns the commands (lanes
+    /// pinned first, so new pieces keep their tracks) and V1's track number
+    /// for the clip that goes in. One undo step with the clip's own add.
+    pub fn storyline_room(
+        &self,
+        time: f64,
+        duration: f64,
+        insert: bool,
+    ) -> Result<(Vec<Command>, u32), ModelError> {
+        finite(time)?;
+        finite(duration)?;
+        let eps = 1. / self.index.fps.max(1.) / 4.;
+        let lanes = crate::tracks::relative_lanes(&self.index, &self.reveal);
+        let primary = self.primary_clips();
+        let track = primary
+            .first()
+            .and_then(|(id, ..)| lanes.iter().find(|(l, _)| l == id).map(|(_, t)| *t))
+            .unwrap_or(0);
+        let mut commands: Vec<Command> = vec![pm_kernel::commands::timing::TimingCommand::PinTracks { lanes }.into()];
+        let editable = |id: &str| self.index.layer(id).is_some_and(|l| !l.effectively_locked);
+        if insert {
+            let mut moved: Vec<(String, f64)> = vec![];
+            for (id, from, end) in &primary {
+                if !editable(id) {
+                    continue;
+                }
+                if *from < time - eps && *end > time + eps {
+                    // The clip under the playhead splits; its tail moves on.
+                    let tail = pm_kernel::new_id("L");
+                    commands.push(
+                        pm_kernel::commands::timing::TimingCommand::Split {
+                            layer_ids: vec![id.clone()],
+                            time,
+                            new_ids: vec![tail.clone()],
+                        }
+                        .into(),
+                    );
+                    moved.push((tail, time));
+                } else if *from >= time - eps {
+                    moved.push((id.clone(), *from));
+                }
+            }
+            // Clips connected above or below that start at or after the
+            // playhead move with the storyline; ones across it stay.
+            for l in self.index.layers.iter() {
+                if l.group.is_some() || l.effectively_locked || primary.iter().any(|(id, ..)| *id == l.id) {
+                    continue;
+                }
+                if l.from >= time - eps {
+                    moved.push((l.id.clone(), l.from));
+                }
+            }
+            for (id, from) in moved {
+                commands.push(
+                    LayerCommand::Set {
+                        layer_id: id,
+                        patch: LayerPatch { from: Some(from + duration), ..Default::default() },
+                    }
+                    .into(),
+                );
+            }
+        } else {
+            let ids: Vec<String> = primary
+                .iter()
+                .filter(|(id, from, end)| editable(id) && *from < time + duration - eps && *end > time + eps)
+                .map(|(id, ..)| id.clone())
+                .collect();
+            if !ids.is_empty() {
+                commands.push(
+                    pm_kernel::commands::timing::TimingCommand::RemoveRange {
+                        layer_ids: ids,
+                        start: time,
+                        end: time + duration,
+                        close: false,
+                    }
+                    .into(),
+                );
+            }
+        }
+        Ok((commands, track))
+    }
+    /// Delete on a magnetic storyline (`magneticStyle`): the selection is
+    /// deleted, and only V1 closes up. Each later storyline clip moves up by
+    /// the deleted storyline time before it, with the clips explicitly
+    /// connected to it (parented to it, or its unlinked sound); nothing else
+    /// moves, and nothing unselected is removed or trimmed. `None` when
+    /// nothing selected is on V1.
+    pub fn magnetic_delete(&self, ids: &[String], time: f64) -> Option<Plan> {
+        let primary = self.primary_clips();
+        let unlocked = |id: &str| self.index.layer(id).is_some_and(|l| !l.effectively_locked);
+        let gone: Vec<(f64, f64)> = primary
+            .iter()
+            .filter(|(id, ..)| ids.contains(id) && unlocked(id))
+            .map(|(_, from, end)| (*from, *end))
+            .collect();
+        if gone.is_empty() {
+            return None;
+        }
+        let eps = 1. / self.index.fps.max(1.) / 4.;
+        let lanes = crate::tracks::relative_lanes(&self.index, &self.reveal);
+        let mut commands: Vec<Command> = vec![
+            pm_kernel::commands::timing::TimingCommand::PinTracks { lanes }.into(),
+            LayerCommand::DeleteAt { layer_ids: ids.to_vec(), time }.into(),
+        ];
+        let mut moved = std::collections::HashSet::new();
+        for (id, from, _) in &primary {
+            if ids.contains(id) {
+                continue;
+            }
+            let shift: f64 = gone
+                .iter()
+                .filter(|(_, end)| *end <= from + eps)
+                .map(|(start, end)| end - start)
+                .sum();
+            let Some(clip) = self.index.layer(id).filter(|l| !l.effectively_locked) else {
+                continue;
+            };
+            if shift <= eps {
+                continue;
+            }
+            let connected = self.index.layers.iter().filter(|l| {
+                !ids.contains(&l.id)
+                    && !l.effectively_locked
+                    && (l.parent.as_deref() == Some(id.as_str())
+                        || clip.detached_audio.as_deref() == Some(l.id.as_str()))
+            }).map(|l| &**l);
+            for l in std::iter::once(clip).chain(connected) {
+                if moved.insert(l.id.clone()) {
+                    commands.push(
+                        LayerCommand::Set {
+                            layer_id: l.id.clone(),
+                            patch: LayerPatch { from: Some(l.from - shift), ..Default::default() },
+                        }
+                        .into(),
+                    );
+                }
+            }
+        }
+        let mut plan = Plan::edit(commands, self.index.revision);
+        if let Some(pm_kernel::Call::Transact { label: slot, .. }) = plan.calls.first_mut() {
+            *slot = Some("Delete".into());
+        }
+        Some(plan)
+    }
+    /// Link Clips (Resolve's ⌥⌘L, Premiere's Link): toggles the selected
+    /// video clips' sound between linked and unlinked. Unlinking puts a
+    /// clip's own sound on an audio layer of its own (same media, same
+    /// timing), which then moves and trims apart from its picture; the
+    /// picture's sound is silenced so it plays once. Linking it again folds
+    /// that audio layer back into its clip when the two are still in sync,
+    /// and says so when they are not.
+    pub fn toggle_link(&self, time: f64) -> Result<Plan, ModelError> {
+        let selected: Vec<_> = self
+            .selection
+            .layers()
+            .iter()
+            .filter_map(|id| self.index.layer(id))
+            .collect();
+        // A detached sound (or its clip) selected: link them back.
+        let mut relink = vec![];
+        for l in self.index.layers.iter() {
+            let Some(audio_id) = l.detached_audio.as_deref() else {
+                continue;
+            };
+            if selected.iter().any(|s| s.id == l.id || s.id == audio_id) {
+                relink.push((l, self.index.layer(audio_id)));
+            }
+        }
+        let mut commands: Vec<Command> = vec![];
+        if !relink.is_empty() {
+            for (video, audio) in relink {
+                // The clip's own sound comes back as the separate sound
+                // last played: off (muted) stays muted. With that layer gone
+                // there is nothing to go by, and its sound plays again.
+                let muted = audio.is_some_and(|a| !a.visible || a.audio_muted);
+                let mut patch = Map::new();
+                patch.insert("audioMuted", Value::Bool(muted));
+                patch.insert("detachedAudio", Value::Null);
+                if let Some(audio) = audio {
+                    let close = |a: f64, b: f64| (a - b).abs() < 1e-3;
+                    if !(close(audio.from, video.from)
+                        && close(audio.duration, video.duration)
+                        && close(audio.trim, video.trim)
+                        && close(audio.speed, video.speed))
+                    {
+                        return Err(ModelError::KernelPlan(format!(
+                            "{}'s sound has been moved or trimmed apart from its picture: put it back in sync to link them",
+                            video.name.to_string_lossy()
+                        )));
+                    }
+                    commands.push(LayerCommand::Delete { layer_ids: vec![audio.id.clone()] }.into());
+                }
+                commands.push(ContentCommand::Set { layer_id: video.id.clone(), patch, time }.into());
+            }
+            let mut plan = Plan::edit(commands, self.index.revision);
+            if let Some(pm_kernel::Call::Transact { label: slot, .. }) = plan.calls.first_mut() {
+                *slot = Some("Link Clips".into());
+            }
+            return Ok(plan);
+        }
+        // Otherwise unlink every selected clip that carries its own sound.
+        for video in selected.iter().filter(|l| {
+            l.kind == "video" && l.embedded_audio && l.detached_audio.is_none() && !l.effectively_locked
+        }) {
+            let Some(asset) = video.asset.clone() else {
+                continue;
+            };
+            // Audio layers play at their media's own rate.
+            if (video.speed - 1.).abs() > 1e-6 {
+                return Err(ModelError::KernelPlan(format!(
+                    "{} plays at {}%: its sound can be unlinked at 100% speed",
+                    video.name.to_string_lossy(),
+                    (video.speed * 100.).round()
+                )));
+            }
+            let id = pm_kernel::new_id("L");
+            let mut content = Map::new();
+            content.insert("asset", Value::from(asset));
+            content.insert("trim", Value::Number(video.trim.into()));
+            commands.push(
+                LayerCommand::Add(Box::new(pm_kernel::commands::layers::AddLayer {
+                    id: id.clone(),
+                    layer_type: "audio".into(),
+                    name: Some(video.name.to_string_lossy()),
+                    comp: None,
+                    from: Some(video.from),
+                    duration: Some(video.duration),
+                    content,
+                    properties: Map::new(),
+                    color: None,
+                    index: None,
+                    parent: None,
+                    blend: None,
+                    motion_blur: None,
+                    // An audio layer is silenced by being off.
+                    visible: Some(!video.audio_muted),
+                    shy: None,
+                    collapsed: None,
+                    track: None,
+                    time,
+                }))
+                .into(),
+            );
+            let mut patch = Map::new();
+            patch.insert("audioMuted", Value::Bool(true));
+            patch.insert("detachedAudio", Value::from(id));
+            commands.push(ContentCommand::Set { layer_id: video.id.clone(), patch, time }.into());
+        }
+        if commands.is_empty() {
+            return Ok(Plan::default());
+        }
+        let mut plan = Plan::edit(commands, self.index.revision);
+        if let Some(pm_kernel::Call::Transact { label: slot, .. }) = plan.calls.first_mut() {
+            *slot = Some("Unlink Clips".into());
+        }
+        Ok(plan)
+    }
     /// Deletes every unlocked clip on a track lane in one undo step.
     pub fn delete_track_clips(
         &self,
@@ -845,27 +1022,6 @@ impl TimelineModel {
             ..Default::default()
         })
     }
-    /// Reorder is addressed by destination ID; resolve index in this revision and
-    /// fence the transaction. Group pose/cycle and lock validation stays in kernel.
-    pub fn reorder(
-        &self,
-        ids: &[String],
-        target: &str,
-        after: bool,
-        time: f64,
-    ) -> Result<Plan, ModelError> {
-        self.drop_layers(
-            ids,
-            target,
-            if after {
-                DropMode::After
-            } else {
-                DropMode::Before
-            },
-            time,
-            pm_kernel::Origin::Interface,
-        )
-    }
     pub fn import_drop(
         &self,
         time: f64,
@@ -923,7 +1079,7 @@ impl TimelineModel {
         }
         let mut commands = Vec::new();
         for l in &self.index.layers {
-            for c in &l.channels {
+            for c in l.channels() {
                 if !c.keys.iter().any(|k| selected.contains_key(&k.id)) {
                     continue;
                 }
@@ -942,7 +1098,7 @@ impl TimelineModel {
                     .map(|k| {
                         let mut spec = KeyframeSpec::new(
                             k.time + selected.get(&k.id).copied().unwrap_or(0.) * total,
-                            k.value.clone(),
+                            k.value.to_value(),
                         );
                         spec.id = Some(k.id.clone());
                         spec.temporal = Some(k.stored.to_value());
@@ -965,122 +1121,6 @@ impl TimelineModel {
         }
         Ok(Plan::edit(commands, self.index.revision))
     }
-    /// Produces the typed caption request.
-    pub fn caption_edit(&self, layer: &str, edit: CaptionEdit) -> Result<Plan, ModelError> {
-        let l = self
-            .index
-            .layer(layer)
-            .ok_or_else(|| ModelError::UnknownId(layer.into()))?;
-        if l.kind != "captions" {
-            return Err(ModelError::UnknownId(layer.into()));
-        }
-        if l.effectively_locked {
-            return Err(ModelError::Locked(layer.into()));
-        }
-        Ok(Plan::edit(
-            vec![
-                pm_kernel::CaptionCommand::Edit {
-                    layer_id: layer.into(),
-                    edit,
-                }
-                .into(),
-            ],
-            self.index.revision,
-        ))
-    }
-}
-
-/// Pure text-animator drag arithmetic, text-stagger.ts:103–113.
-#[derive(Clone, Copy, Debug)]
-pub struct TextStagger {
-    pub delay: f64,
-    pub duration: f64,
-    pub stagger: f64,
-    pub cascade: f64,
-}
-impl TextStagger {
-    pub fn commands(
-        self,
-        layer: &str,
-        animator: &str,
-        stretch: bool,
-        delta: f64,
-        fps: f64,
-        time: f64,
-    ) -> Result<Vec<Command>, ModelError> {
-        for v in [
-            self.delay,
-            self.duration,
-            self.stagger,
-            self.cascade,
-            delta,
-            fps,
-            time,
-        ] {
-            finite(v)?;
-        }
-        if fps <= 0. {
-            return Err(ModelError::InvalidNumber);
-        }
-        let values = if !stretch {
-            vec![("delay", frame(self.delay + delta, fps))]
-        } else {
-            let span = self.duration + self.cascade;
-            if span <= 0. {
-                vec![("duration", frame(delta, fps).max(0.))]
-            } else {
-                let scale = frame(span + delta, fps).max(1. / fps) / span;
-                vec![
-                    (
-                        "duration",
-                        (self.duration * scale * 1e3 + 0.5).floor() / 1e3,
-                    ),
-                    ("stagger", (self.stagger * scale * 1e3 + 0.5).floor() / 1e3),
-                ]
-            }
-        };
-        Ok(values
-            .into_iter()
-            .map(|(key, value)| {
-                let mut set = SetProperty::new(layer, format!("ta.{animator}.{key}"), value, time);
-                set.preserve_hand_edits = false;
-                PropertyCommand::Set(set).into()
-            })
-            .collect())
-    }
-}
-
-/// Independent cue selection, caption-track.ts:157–171. Modifier clicks toggle
-/// cue membership without starting a drag; choosing a layer clears cue selection.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CueSelection {
-    pub layer: Option<String>,
-    pub ids: Vec<String>,
-}
-impl CueSelection {
-    pub fn click(&mut self, layer: &str, id: &str, additive: bool) -> bool {
-        if self.layer.as_deref() != Some(layer) {
-            self.ids.clear();
-            self.layer = Some(layer.into());
-        }
-        let selected = self.ids.iter().any(|i| i == id);
-        if additive {
-            if selected {
-                self.ids.retain(|i| i != id);
-            } else {
-                self.ids.push(id.into());
-            }
-            false
-        } else {
-            if !selected {
-                self.ids = vec![id.into()];
-            }
-            true
-        }
-    }
-    pub fn clear(&mut self) {
-        *self = Self::default();
-    }
 }
 
 /// Strict identity filtering for semantic marquee/hit results.
@@ -1091,13 +1131,6 @@ pub fn unique_ids(ids: impl IntoIterator<Item = String>) -> Vec<String> {
         .collect()
 }
 
-#[derive(Clone, Copy, Debug)]
-pub enum TrackHeaderAction {
-    Select,
-    Lock,
-    Visible,
-    Disclosure,
-}
 impl TimelineModel {
     /// Tracks use modifier toggles, unlike Layers' Shift range (track-view.ts:665).
     pub fn select_track_layer(
@@ -1132,92 +1165,6 @@ impl TimelineModel {
             ],
             drag,
         ))
-    }
-    pub fn track_header(
-        &mut self,
-        area: crate::tracks::Area,
-        lane: usize,
-        action: TrackHeaderAction,
-    ) -> Plan {
-        let layout = self.track_layout();
-        let ids: Vec<_> = layout
-            .items
-            .iter()
-            .filter(|i| i.area == area && i.lane == lane)
-            .map(|i| i.id.clone())
-            .collect();
-        if ids.is_empty() {
-            return Plan::default();
-        }
-        match action {
-            TrackHeaderAction::Select => {
-                self.key_selection_active = false;
-                Plan {
-                    calls: vec![
-                        pm_kernel::SelectionCall::Layers { ids, add: false }
-                            .user()
-                            .into(),
-                    ],
-                    ..Default::default()
-                }
-            }
-            TrackHeaderAction::Lock | TrackHeaderAction::Visible => {
-                let state = if matches!(action, TrackHeaderAction::Lock) {
-                    ids.iter().all(|id| self.index.layer(id).unwrap().locked)
-                } else {
-                    ids.iter().any(|id| self.index.layer(id).unwrap().visible)
-                };
-                let commands = ids
-                    .into_iter()
-                    .map(|id| {
-                        LayerCommand::Set {
-                            layer_id: id,
-                            patch: if matches!(action, TrackHeaderAction::Lock) {
-                                LayerPatch {
-                                    locked: Some(!state),
-                                    ..Default::default()
-                                }
-                            } else {
-                                LayerPatch {
-                                    visible: Some(!state),
-                                    ..Default::default()
-                                }
-                            },
-                        }
-                        .into()
-                    })
-                    .collect();
-                Plan::edit(commands, self.index.revision)
-            }
-            TrackHeaderAction::Disclosure => {
-                let ids: Vec<_> = ids
-                    .into_iter()
-                    .filter(|id| {
-                        self.index.layer(id).unwrap().kind != "group"
-                            && self
-                                .index
-                                .layer(id)
-                                .unwrap()
-                                .channels
-                                .iter()
-                                .any(|c| !c.keys.is_empty())
-                    })
-                    .collect();
-                let open = !ids.iter().any(|id| {
-                    !self
-                        .reveal
-                        .layers
-                        .get(id)
-                        .map(|d| d.collapsed)
-                        .unwrap_or(self.index.layer(id).unwrap().collapsed)
-                });
-                for id in ids {
-                    self.reveal.layers.entry(id).or_default().collapsed = !open;
-                }
-                self.rebuild_rows();
-                Plan::default()
-            }
-        }
     }
 }
 
@@ -1427,40 +1374,6 @@ impl TimelineModel {
         }
         Ok(ops)
     }
-    /// Track stack and preferences commit together using the kernel's native
-    /// operation transaction. Target checks, origin and revision are fenced;
-    /// document/history/journal authority stays in pm-kernel.
-    pub fn move_tracks(
-        &self,
-        ids: &[String],
-        delta: f64,
-        lanes: crate::tracks::LaneDelta,
-        origin: pm_kernel::Origin,
-    ) -> Result<Plan, ModelError> {
-        use pm_kernel::{Call, WriteBody};
-        if ids.is_empty() {
-            return Ok(Plan::default());
-        }
-        let ops = Self::track_move_ops(
-            &self.index,
-            &self.reveal,
-            ids,
-            delta,
-            lanes,
-            origin,
-            false,
-        )?;
-        Ok(Plan {
-            calls: vec![Call::Transact {
-                label: Some("Move Clips".into()),
-                body: WriteBody::Ops(ops),
-                expected_revision: Some(self.index.revision),
-            }],
-            expected_document: Some(self.index.doc_id),
-            required_origin: Some(origin),
-            ..Default::default()
-        })
-    }
 }
 
 impl TimelineModel {
@@ -1475,6 +1388,14 @@ impl TimelineModel {
             .index
             .layer(primary)
             .ok_or_else(|| ModelError::UnknownId(primary.into()))?;
+        // A published control edits just its child, even while its parent is selected.
+        if !paths.is_empty() && paths.iter().all(|p| self.control_row(primary, p).is_some()) {
+            return Ok(if source.effectively_locked {
+                vec![]
+            } else {
+                paths.iter().map(|p| (primary.into(), p.clone())).collect()
+            });
+        }
         let selected = self.selection.layers();
         let candidates: Vec<_> = if selected.iter().any(|id| id == primary) {
             self.index
@@ -1565,24 +1486,6 @@ impl TimelineModel {
             }
         }
         Ok(result)
-    }
-    /// Shared inspector scale binding semantics, controls/binding.ts:39–67.
-    /// The evaluated baselines are explicit inputs; no static-value approximation.
-    pub fn scale_value(
-        &self,
-        layer: &str,
-        axis: &str,
-        value: f64,
-        time: f64,
-        primary: f64,
-        other: f64,
-    ) -> Result<Plan, ModelError> {
-        let paired = match axis {
-            "scale.x" => "scale.y",
-            "scale.y" => "scale.x",
-            _ => return Err(ModelError::UnknownId(axis.into())),
-        };
-        self.scale_values(layer, axis, value, time, primary, &[(paired, other)])
     }
     /// Linked scale semantics across all active axes (`scale.x`, `scale.y`, and
     /// `scale.z` in 3D mode), matching `panel-inspector`.

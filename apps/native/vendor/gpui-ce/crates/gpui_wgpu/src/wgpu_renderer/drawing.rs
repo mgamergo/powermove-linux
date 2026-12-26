@@ -190,14 +190,22 @@ impl WgpuRenderer {
         instances: &mut InstanceUpload,
         pass: &mut wgpu::RenderPass<'_>,
     ) -> frame::DrawResult {
+        let resources = self.resources();
+        let (Some(path_intermediate_texture), Some(path_intermediate_view)) = (
+            resources.path_intermediate_texture.as_ref(),
+            resources.path_intermediate_view.as_ref(),
+        ) else {
+            return Err(frame::DrawError::MissingIntermediateTarget);
+        };
+        let texture_size = gpui::size(
+            ScaledPixels(path_intermediate_texture.width() as f32),
+            ScaledPixels(path_intermediate_texture.height() as f32),
+        );
         let sprite_count = path_types::sprite_count(paths);
-        let Some(sprite_slice) = instances.write_iter(sprite_count, path_types::sprites(paths))
+        let Some(sprite_slice) =
+            instances.write_iter(sprite_count, path_types::sprites(paths, texture_size))
         else {
             return Err(frame::DrawError::CapacityPlanningInvariant);
-        };
-        let resources = self.resources();
-        let Some(path_intermediate_view) = resources.path_intermediate_view.as_ref() else {
-            return Err(frame::DrawError::MissingIntermediateTarget);
         };
         let bind_group = resources.instances.path_bind_group(
             &resources.device,

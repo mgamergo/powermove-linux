@@ -60,12 +60,13 @@ fn main() -> io::Result<()> {
                     "verified-runtimes-{}-{system}-{name}",
                     provider.name()
                 ));
-                let binary = runtime::install(
+                let binary = runtime::install_with(
                     &root,
                     "layout-check",
                     &pin,
                     &mut source,
                     &mut HeaderProbe(pin.version.clone(), os),
+                    &mut |_| true,
                 )?;
                 if provider == Runtime::Codex {
                     let tree = binary.parent().unwrap().parent().unwrap();

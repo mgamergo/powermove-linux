@@ -31,6 +31,8 @@ pub(crate) struct CompilePanelMenu {
     pub answer: PanelMenuAnswer,
 }
 
+pub(crate) const AGENT_FULL_ROW: f32 = 340.;
+
 pub struct Host {
     /// Cached copy of `Editor::controls` synced from the shell so render-time
     /// panel/slot mounting never re-entrantly reads `Editor` while it updates.
@@ -88,11 +90,13 @@ pub struct Host {
     pub natives: crate::v4_view::Natives,
     pub timeline: Option<Entity<crate::timeline_surface::TimelineSurface>>,
     pub gizmos: Option<Entity<crate::gizmo::GizmoSurface>>,
+    pub comments: Option<Entity<crate::comments::CommentsSurface>>,
     pub ready: BTreeSet<String>,
     /// Whether this window's first transport panels have reached the shell.
     pub panels_ready: bool,
     pub open: BTreeSet<String>,
     pub agent_shown: bool,
+    pub agent_at_minimum_width: bool,
     pub undoing_turn: Option<u64>,
     pub agent_previews: Arc<std::sync::Mutex<Option<tempfile::TempDir>>>,
     pub region_pick: Option<crate::compile_agent_ops::RegionPick>,
@@ -123,11 +127,13 @@ pub struct Host {
     pub viewer_place: Option<pm_shell::layout::Rect>,
     pub(crate) project_preview: Option<crate::linux::project_preview::ProjectPreview>,
     pub export_modal: Option<ModalId>,
+    pub(crate) settings_chrome: Option<()>,
 }
 
 impl Default for Host {
     fn default() -> Self {
         Self {
+            settings_chrome: None,
             controls: Default::default(),
             timeline_chrome: Default::default(),
             clip_styles: Default::default(),
@@ -174,10 +180,12 @@ impl Default for Host {
             natives: crate::v4_view::Natives::default(),
             timeline: None,
             gizmos: None,
+            comments: None,
             ready: BTreeSet::new(),
             panels_ready: false,
             open: BTreeSet::new(),
             agent_shown: false,
+            agent_at_minimum_width: false,
             undoing_turn: None,
             agent_previews: Default::default(),
             region_pick: None,
@@ -544,7 +552,12 @@ impl crate::gizmo::Host for CompileGizmoHost {
         });
     }
 
-    fn pick_surface(&self, at: [f32; 2], cx: &App) -> Option<async_channel::Receiver<Result<pm_engine_service::SurfaceReply, String>>> {
+    fn pick_surface(
+        &self,
+        at: [f32; 2],
+        _kind: pm_engine_service::SurfaceQueryKind,
+        cx: &App,
+    ) -> Option<async_channel::Receiver<Result<pm_engine_service::SurfaceReply, String>>> {
         let controller = self.0.upgrade()?;
         let viewer = controller.read(cx).viewer.clone()?;
         let frame = viewer.studio_frame()?;
@@ -612,8 +625,48 @@ impl crate::gizmo::Host for CompileGizmoHost {
             "toolEditPoints" => Tool::EditPoints,
             "toolBend" => Tool::Bend,
             "toolCut" => Tool::Cut,
+            "toolComment" => Tool::Comment,
             _ => Tool::Other,
         }
+    }
+
+    fn comment_area(&self, area: Option<[f64; 4]>, cx: &mut App) {
+        let comments = self
+            .0
+            .upgrade()
+            .and_then(|c| c.read(cx).builtins.comments.clone());
+        if let Some(comments) = comments {
+            cx.defer(move |cx| comments.update(cx, |c, cx| c.mark(area, cx)));
+        }
+    }
+
+    fn comment(&self, area: [f64; 4], cx: &mut App) {
+        let comments = self
+            .0
+            .upgrade()
+            .and_then(|c| c.read(cx).builtins.comments.clone());
+        if let Some(comments) = comments {
+            cx.defer(move |cx| comments.update(cx, |c, cx| c.begin(area, cx)));
+        }
+    }
+
+    fn comment_folder(&self, id: &str, cx: &App) -> Option<std::path::PathBuf> {
+        let c = self.0.upgrade()?;
+        let c = c.read(cx);
+        let name = |id: &str| -> String {
+            id.chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
+                .collect()
+        };
+        let project = name(&c.session.as_ref()?.project);
+        Some(c.profile.join("comment-files").join(project).join(name(id)))
+    }
+
+    fn comment_posted(&self, cx: &mut App) {
+        let _ = self.0.update(cx, |v, cx| {
+            v.message = "Comment added".into();
+            cx.notify();
+        });
     }
 
     fn shape_variant(&self, cx: &App) -> String {
@@ -840,26 +893,61 @@ impl Controller {
         )
     }
 
-    /// Where the composition is drawn in the window, at what scale. The
-    /// shell's viewer slot wins; while the builtin chrome owns the slot the
-    /// panel rect recorded by `builtin_panel` is the same geometry.
-    pub(crate) fn composition_frame(&self) -> Option<crate::gizmo::ViewFrame> {
-        let slot = self
-            .host
-            .borrow()
-            .viewer_rect
-            .get()
-            .or(self.builtins.viewer_place)?;
-        let scale = self.view.scale.get();
-        let (w, h) = (self.dimensions[0] * scale, self.dimensions[1] * scale);
-        Some(crate::gizmo::ViewFrame {
-            origin: gpui::point(
-                gpui::px(slot.x + (slot.w - w as f32) / 2. + self.view.shown_pan()[0] as f32),
-                gpui::px(slot.y + (slot.h - h as f32) / 2. + self.view.shown_pan()[1] as f32),
-            ),
-            scale,
-            size: self.dimensions,
-        })
+    pub(crate) fn refresh_comments(&self, cx: &mut Context<Self>) {
+        if let Some(comments) = &self.builtins.comments {
+            comments.update(cx, |c, cx| c.refresh(cx));
+        }
+    }
+
+    pub(crate) fn comment_command(
+        &mut self,
+        name: &str,
+        id: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (Some(action), Some(comments)) =
+            (name.strip_prefix("comment."), self.builtins.comments.clone())
+        else {
+            return false;
+        };
+        if action == "close" {
+            comments.update(cx, |c, cx| c.close(cx));
+            return true;
+        }
+        let Some(id) = id else { return false };
+        let action = action.to_owned();
+        cx.defer(move |cx| {
+            comments.update(cx, |c, cx| match action.as_str() {
+                "open" => c.show(id, cx),
+                "resolve" => c.resolve(id, true, cx),
+                "reopen" => c.resolve(id, false, cx),
+                "delete" => c.delete(id, cx),
+                _ => {}
+            })
+        });
+        true
+    }
+
+    pub(crate) fn sync_from_shell(
+        &mut self,
+        shell: &Entity<pm_shell::view::Editor>,
+        cx: &mut Context<Self>,
+    ) {
+        let (controls, timeline_chrome, interface_mods, hidden_panel_headers) =
+            shell.read_with(cx, |editor, _| {
+                (
+                    editor.controls.clone(),
+                    editor.chrome.timeline.clone(),
+                    editor.interface_mods_fact(),
+                    editor.hidden_panel_headers(),
+                )
+            });
+        self.builtins.controls = controls;
+        self.builtins.timeline_chrome = timeline_chrome;
+        self.builtins.interface_mods = interface_mods;
+        self.builtins.hidden_panel_headers = hidden_panel_headers;
+        self.update_builtins(cx);
+        cx.notify();
     }
 
     pub(crate) fn ensure_builtins_runtime(
@@ -911,10 +999,11 @@ impl Controller {
         let tokens = self.host.borrow().tokens().clone();
         let delegate = Rc::new(CompileTimelineDelegate(cx.entity().downgrade()));
         let timeline = cx.new(|cx| {
-            crate::timeline_surface::TimelineSurface::new(
+            crate::timeline_surface::TimelineSurface::new_with_controls(
                 self.kernel.clone(),
                 project.clone(),
                 tokens.clone(),
+                self.builtins.controls.clone(),
                 delegate,
                 self.builtins.natives.outline.clone(),
                 Default::default(),
@@ -930,9 +1019,24 @@ impl Controller {
         self.builtins.timeline_edit_tool = Some(timeline.read(cx).edit_tool_cell());
         self.builtins.timeline = Some(timeline);
         self.refresh_review(cx);
-        let gizmo_host = Rc::new(CompileGizmoHost(cx.entity().downgrade()));
+        let gizmo_host: Rc<dyn crate::gizmo::Host> =
+            Rc::new(CompileGizmoHost(cx.entity().downgrade()));
         let gizmos = cx.new(|_| {
             crate::gizmo::GizmoSurface::new(
+                self.kernel.clone(),
+                project.clone(),
+                tokens.clone(),
+                gizmo_host.clone(),
+            )
+        });
+        self.builtins
+            .natives
+            .views
+            .borrow_mut()
+            .insert("viewer.gizmos".into(), gizmos.clone().into());
+        self.builtins.gizmos = Some(gizmos);
+        let comments = cx.new(|_| {
+            crate::comments::CommentsSurface::new(
                 self.kernel.clone(),
                 project.clone(),
                 tokens,
@@ -943,8 +1047,9 @@ impl Controller {
             .natives
             .views
             .borrow_mut()
-            .insert("viewer.gizmos".into(), gizmos.clone().into());
-        self.builtins.gizmos = Some(gizmos);
+            .insert("viewer.comments".into(), comments.clone().into());
+        comments.update(cx, |c, cx| c.refresh(cx));
+        self.builtins.comments = Some(comments);
         *self.builtins.natives.gain_preview.borrow_mut() = Some(cx.entity().downgrade());
         *self.builtins.natives.sample_color.borrow_mut() =
             crate::colour_picker::portal_sample_source();
@@ -1132,11 +1237,6 @@ impl Controller {
         let Some(runtime) = self.ensure_builtins_runtime(cx) else {
             return;
         };
-        if let Some(request) = crate::first_run_mash::take_request() {
-            self.host.borrow().send_command("panel:show:agent", vec![]);
-            self.start_builtin("agent", false, cx);
-            self.submit_interface_mash(request, cx);
-        }
         self.probe_builtin_media(cx);
         self.want_thumbnails(cx);
         self.publish_panels(runtime, true, cx);
@@ -1633,6 +1733,7 @@ impl Controller {
         self.host.borrow().viewer_split.set(1);
         self.builtins.studio_view = None;
         self.builtins.gizmos = None;
+        self.builtins.comments = None;
         self.builtins.region_pick = None;
         self.builtins.ready.clear();
         self.builtins.generations.clear();

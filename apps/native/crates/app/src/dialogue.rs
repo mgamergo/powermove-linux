@@ -272,6 +272,8 @@ pub fn reading(
         return Ok(r);
     }
     let started = std::time::Instant::now();
+    // Someone waits: its second looks don't queue behind another clip's import.
+    let _ahead = background.is_none().then(crate::transcripts::get).flatten().map(|t| t.ahead());
     let pcm = transcription::listen(path, &[])?.ok_or("This file has no audio.")?;
     let sound = Arc::new(Sound::of(Levels::from_pcm(&pcm, RATE)));
     let (levels, room) = (&sound.levels, &sound.room);
@@ -288,10 +290,14 @@ pub fn reading(
     // "a", "uh", "um"), says when a short word is the word itself and not a
     // drawn-out hesitation, and hears nothing where a re-read hole's words
     // were made up of music or noise.
-    let ear: Option<Vec<Word>> = (transcript.timing == "word")
-        .then(transcription::word_aligner)
-        .flatten()
-        .map(|aligner| pm_transcribe::align::greedy(&aligner.emissions(&pcm)));
+    // The transcription heard it on the way; a transcript kept from before
+    // that is heard here.
+    let ear: Option<Vec<Word>> = transcript.ear.clone().or_else(|| {
+        (transcript.timing == "word")
+            .then(transcription::word_aligner)
+            .flatten()
+            .map(|aligner| pm_transcribe::align::greedy(&aligner.emissions(&pcm)))
+    });
     let voiced = pm_transcribe::voice::Voice::read(&pcm, RATE, &heard);
     let quiet = voiced.quiet(levels, &sound.quiet);
     // Word times brought in to the sound, so the waits they covered show.
@@ -327,6 +333,10 @@ pub fn reading(
                 "words": back.iter().map(|w| json!([w.text.trim(), w.start, w.end])).collect::<Vec<_>>()}));
             recovered.extend(back);
         }
+    }
+    // Holes left unread would be kept as holding no speech.
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err("Reading the dialogue was cancelled.".into());
     }
     words.extend(recovered.iter().cloned());
     words.sort_by(|a, b| a.start.total_cmp(&b.start));
@@ -828,6 +838,33 @@ mod tests {
         let again = sound(&media, &profile).unwrap();
         assert!(started.elapsed() < std::time::Duration::from_millis(200));
         assert_eq!(again.levels, first.levels);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A cancelled reading leaves holes unread: kept, their sound would pass
+    /// for no speech and be cut as dead air.
+    #[test]
+    fn a_cancelled_reading_is_not_kept() {
+        let dir = std::env::temp_dir().join(pm_kernel::new_id("dialogue-cancel"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let media = dir.join("talk.wav");
+        wav(&media, 3.);
+        let profile = dir.join("profile");
+        let words: Vec<Word> = [("one", 0.2, 0.4), ("two", 2.6, 2.8)]
+            .map(|(text, start, end)| Word { text: text.into(), start, end, confidence: None })
+            .into();
+        let transcript = Transcript {
+            model_id: "parakeet".into(),
+            language: None,
+            duration: 3.,
+            segments: vec![Segment { text: "one two".into(), start: 0.2, end: 2.8, words }],
+            timing: "word".into(),
+            ear: None,
+        };
+        let cancel = Arc::new(AtomicBool::new(true));
+        let read = reading(&media, &profile, &transcript, None, cancel, None);
+        assert_eq!(read.err().as_deref(), Some("Reading the dialogue was cancelled."));
+        assert!(kept_reading(&media, &profile).is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -486,7 +486,6 @@ pub struct TemporalTrack {
     /// read their times without a member search.
     time_at: (usize, Option<usize>),
     curves: Box<[OnceLock<Curve>]>,
-    numeric: OnceLock<bool>,
 }
 
 impl TemporalTrack {
@@ -509,7 +508,6 @@ impl TemporalTrack {
             ends,
             time_at,
             curves,
-            numeric: OnceLock::new(),
         }
     }
 
@@ -520,26 +518,6 @@ impl TemporalTrack {
             let a = adopt_key(&self.keys, index);
             let b = adopt_key(&self.keys, index + 1);
             Curve::new(&a, &b, crate::easing::shared_spring_table)
-        })
-    }
-
-    pub fn len(&self) -> usize {
-        self.keys.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.keys.is_empty()
-    }
-
-    /// Whether every answer is a number ([`TemporalTrack::value_number`]):
-    /// every segment's base (its first key's value) is one. Reads every key
-    /// the first time.
-    pub fn is_numeric(&self) -> bool {
-        *self.numeric.get_or_init(|| {
-            let bases = &self.keys[..self.keys.len() - 1];
-            bases
-                .iter()
-                .all(|key| matches!(key_value(key), JsValue::Number(_)))
         })
     }
 
@@ -573,22 +551,6 @@ impl TemporalTrack {
             Ok(lo) => self.curve(lo).value(time),
         }
     }
-
-    /// [`TemporalTrack::value`] for a numeric track (see
-    /// [`TemporalTrack::is_numeric`]); NaN otherwise.
-    #[inline]
-    pub fn value_number(&self, time: f64) -> f64 {
-        match self.segment(time) {
-            Err(v) => v,
-            Ok(lo) => {
-                let curve = self.curve(lo);
-                match curve.base {
-                    Base::Number(b) => curve.value_number(time, b),
-                    Base::Raw(_) => f64::NAN,
-                }
-            }
-        }
-    }
 }
 
 /// A `kf` value prepared for repeated evaluation.
@@ -613,6 +575,7 @@ impl PreparedTrack {
             Some(NodeKind::Array(keys)) if !keys.is_empty() => keys,
             _ => return PreparedTrack::Null,
         };
+        pm_perf::add(pm_perf::Counter::TracksPrepared, 1);
         let first = &keys[0];
         let last = &keys[keys.len() - 1];
         if node::is_nullish(Some(first)) {
@@ -633,11 +596,13 @@ impl PreparedTrack {
         }
     }
 
-    /// The temporal track, when this is one that does not throw.
-    pub fn temporal(&self) -> Option<&TemporalTrack> {
+    /// The memory this holds beyond the keys it was prepared from.
+    pub(crate) fn held_bytes(&self) -> usize {
         match self {
-            PreparedTrack::Temporal(t) => Some(t),
-            _ => None,
+            PreparedTrack::Temporal(track) => {
+                size_of::<TemporalTrack>() + size_of_val(&*track.curves)
+            }
+            _ => 0,
         }
     }
 
@@ -937,7 +902,9 @@ mod tests {
             .collect();
         for order in [false, true] {
             let prepared = PreparedTrack::prepare(Some(&track));
-            let temporal = prepared.temporal().expect("a temporal track");
+            let PreparedTrack::Temporal(temporal) = &prepared else {
+                panic!("a temporal track");
+            };
             let indices: Vec<usize> = if order {
                 (0..times.len()).rev().collect()
             } else {

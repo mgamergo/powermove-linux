@@ -397,7 +397,6 @@ fn open_and_reference(
             ),
         ));
     }
-    session.set_skip_disposable(false);
     let mut hashes = Vec::with_capacity(frames);
     for n in 0..frames {
         let frame = session
@@ -652,7 +651,6 @@ fn seek_loop(
                 return;
             }
         }
-        session.set_skip_disposable(args.skip);
         let before = session.stats();
         if tx.send(Event::Begin { at, frame }).is_err() {
             return;

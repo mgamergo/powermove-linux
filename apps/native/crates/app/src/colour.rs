@@ -3,16 +3,418 @@
 //! file reads and rasterizing run on background threads.
 use crate::session::Controller;
 use gpui::{AppContext, Context, Entity, prelude::*};
-use pm_kernel::{Command, Published};
-#[cfg(test)]
+use pm_kernel::{Call, Caller, Command, Published, Request, WriteBody};
 use pm_model::{Map, Value};
 use pm_render::scopes::{ScopeConfig, ScopeFrame, ScopeMatrix, ScopeSignal, ScopeStage};
 use pm_shell::scopes::{
     Counts, INVALID_FRAME, Kind, Menu, READ_FAILED, ScopesView, raster, reading,
 };
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, atomic::AtomicBool},
+    time::Duration,
+};
 
-pub(crate) use crate::colour_ops::*;
+/// A camera's log curve with the gamut it records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CameraLog {
+    pub label: &'static str,
+    pub transfer: &'static str,
+    pub primaries: &'static str,
+}
+
+/// Interpret Footage's camera readings, in menu order.
+pub const CAMERA_LOGS: [CameraLog; 7] = [
+    CameraLog {
+        label: "Apple Log",
+        transfer: "appleLog",
+        primaries: "bt2020",
+    },
+    // iPhone 17 Pro: the Apple Log curve in Apple Wide Gamut.
+    CameraLog {
+        label: "Apple Log 2 (Apple Wide Gamut)",
+        transfer: "appleLog",
+        primaries: "appleWideGamut",
+    },
+    CameraLog {
+        label: "S-Log3 (S-Gamut3.Cine)",
+        transfer: "sLog3",
+        primaries: "sGamut3Cine",
+    },
+    CameraLog {
+        label: "S-Log3 (S-Gamut3)",
+        transfer: "sLog3",
+        primaries: "sGamut3",
+    },
+    CameraLog {
+        label: "V-Log (V-Gamut)",
+        transfer: "vLog",
+        primaries: "vGamut",
+    },
+    CameraLog {
+        label: "LogC3 EI 800 (AWG3)",
+        transfer: "logC3",
+        primaries: "awgGen3",
+    },
+    CameraLog {
+        label: "LogC4 (AWG4)",
+        transfer: "logC4",
+        primaries: "awgGen4",
+    },
+];
+
+/// The video or image asset a layer shows.
+pub(crate) fn layer_asset(p: &Published, layer: &str) -> Option<String> {
+    let root = p.snapshot.root()?;
+    let at = pm_kernel::model::find_layer(root, layer)?;
+    let node = pm_kernel::model::layer_at(root, &at)?;
+    let value = node.get("d")?.get("asset")?.to_value();
+    value.as_str().map(str::to_owned)
+}
+
+/// Edits the Interpret Footage overrides of the asset `layer` shows.
+pub(crate) fn edit_interpretation(
+    p: &Published,
+    layer: &str,
+    edit: impl FnOnce(&mut Map),
+) -> Result<Command, String> {
+    let asset_id = layer_asset(p, layer).ok_or("Select a video clip to interpret")?;
+    edit_asset_interpretation(p, &asset_id, edit)
+}
+
+/// [`edit_interpretation`] of media `asset_id` itself (a Project panel item).
+pub(crate) fn edit_asset_interpretation(
+    p: &Published,
+    asset_id: &str,
+    edit: impl FnOnce(&mut Map),
+) -> Result<Command, String> {
+    let asset_id = asset_id.to_owned();
+    let root = p.snapshot.root().ok_or("Project closed")?;
+    let saved = root
+        .get("assets")
+        .and_then(|assets| assets.get(&asset_id))
+        .and_then(|asset| asset.get("interpret"))
+        .map(pm_model::Node::to_value);
+    let mut interpret = saved
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_else(Map::new);
+    edit(&mut interpret);
+    Ok(pm_kernel::MediaCommand::SetInterpretation {
+        asset_id,
+        interpret: (!interpret.is_empty()).then_some(Value::Object(interpret)),
+    }
+    .into())
+}
+
+/// Reads the selected clip's asset with `log`, or as the file says with `None`.
+pub fn interpret_command(
+    p: &Published,
+    layer: &str,
+    log: Option<CameraLog>,
+) -> Result<Command, String> {
+    edit_interpretation(p, layer, |interpret| match log {
+        Some(log) => {
+            interpret.insert("transfer", Value::from(log.transfer));
+            interpret.insert("primaries", Value::from(log.primaries));
+        }
+        None => {
+            interpret.remove("transfer");
+            interpret.remove("primaries");
+        }
+    })
+}
+
+/// Switches the selected clip between its full encoded frame, the default, and
+/// the file's clean aperture. A file without one stays full.
+pub fn clean_aperture_command(p: &Published, layer: &str) -> Result<Command, String> {
+    edit_interpretation(p, layer, |interpret| {
+        if interpret.get("cleanAperture").is_some() {
+            interpret.remove("cleanAperture");
+        } else {
+            interpret.insert("cleanAperture", Value::from(true));
+        }
+    })
+}
+
+/// The first Apply Color LUT on `layer` that needs a file: one the Effects
+/// browser added with none yet, or one whose LUT is in `missing`.
+fn open_lut_effect(
+    p: &Published,
+    layer: &str,
+    missing: &std::collections::BTreeSet<String>,
+) -> Option<String> {
+    let root = p.snapshot.root()?;
+    let at = pm_kernel::model::find_layer(root, layer)?;
+    let effects = pm_kernel::model::layer_at(root, &at)?.get("fx")?.to_value();
+    effects.as_array()?.iter().find_map(|effect| {
+        let id = effect.get("id")?.as_str()?;
+        let asset = effect
+            .get("inputs")
+            .and_then(|inputs| inputs.get("lut"))
+            .and_then(|lut| lut.get("assetId"));
+        let open = effect.get("type")?.as_str()? == "applyColorLut"
+            && asset.is_none_or(|asset| {
+                asset.is_null() || asset.as_str().is_some_and(|id| missing.contains(id))
+            });
+        open.then(|| id.to_owned())
+    })
+}
+
+/// A LUT file's format by its extension, or `None` for a file that is not
+/// one (`.cube` or `.3dl`).
+pub(crate) fn lut_file(path: &Path) -> Option<&'static str> {
+    let extension = path.extension()?.to_str()?;
+    if extension.eq_ignore_ascii_case("cube") {
+        Some("cube")
+    } else if extension.eq_ignore_ascii_case("3dl") {
+        Some("3dl")
+    } else {
+        None
+    }
+}
+
+/// The asset record of a retained LUT file, as Apply LUT… and an agent's
+/// import write it.
+pub(crate) fn lut_asset(name: &str, path: &Path) -> Value {
+    let mut asset = Map::new();
+    asset.insert("name", Value::from(name));
+    asset.insert("kind", Value::from("lut"));
+    asset.insert("format", Value::from(lut_format(name)));
+    asset.insert("sourcePath", Value::from(path.to_string_lossy().as_ref()));
+    Value::Object(asset)
+}
+
+/// A LUT file's format, from its name: `3dl`, or `cube`.
+fn lut_format(name: &str) -> &'static str {
+    let extension = Path::new(name).extension().and_then(|e| e.to_str());
+    if extension.is_some_and(|e| e.eq_ignore_ascii_case("3dl")) {
+        "3dl"
+    } else {
+        "cube"
+    }
+}
+
+/// Adds the LUT as an asset on `layer`'s Apply Color LUT that needs a file (an
+/// empty one, or one whose LUT is in `missing`: a relink), or on a new one, in
+/// one Undo step. `path` is the retained copy of the file.
+pub fn lut_commands(
+    p: &Published,
+    layer: &str,
+    asset_id: &str,
+    name: &str,
+    path: &Path,
+    missing: &std::collections::BTreeSet<String>,
+) -> Result<Vec<Command>, String> {
+    use pm_kernel::commands::effects::{
+        AddEffect, EffectCommand, EffectPatch, saved_builtin_definition,
+    };
+    let mut input = Map::new();
+    input.insert("kind", Value::from("asset"));
+    input.insert("assetId", Value::from(asset_id));
+    let mut inputs = Map::new();
+    inputs.insert("lut", Value::Object(input));
+    let inputs = Some(Value::Object(inputs));
+    let effect = match open_lut_effect(p, layer, missing) {
+        Some(effect) => EffectCommand::Set {
+            layer_id: layer.to_owned(),
+            effect,
+            patch: EffectPatch {
+                inputs,
+                ..Default::default()
+            },
+        },
+        None => EffectCommand::Add(Box::new(AddEffect {
+            layer_id: layer.to_owned(),
+            effect_id: pm_kernel::new_id("f"),
+            definition: saved_builtin_definition(
+                &p.snapshot.document,
+                "applyColorLut",
+                Some(&Value::from(2)),
+                0.,
+                0.,
+            )
+            .map_err(|e| e.to_string())?,
+            parameters: Map::new(),
+            inputs,
+            open: true,
+            enabled: true,
+            enabled_animation: None,
+            index: None,
+        })),
+    };
+    Ok(vec![
+        pm_kernel::MediaCommand::AddAsset {
+            asset_id: asset_id.to_owned(),
+            asset: lut_asset(name, path),
+        }
+        .into(),
+        effect.into(),
+    ])
+}
+
+/// The first Color Wheels on `layer`, by effect id.
+fn color_wheels(p: &Published, layer: &str) -> Option<String> {
+    let root = p.snapshot.root()?;
+    let at = pm_kernel::model::find_layer(root, layer)?;
+    let effects = pm_kernel::model::layer_at(root, &at)?.get("fx")?.to_value();
+    effects.as_array()?.iter().find_map(|effect| {
+        (effect.get("type")?.as_str()? == "colorWheels")
+            .then(|| effect.get("id")?.as_str().map(str::to_owned))
+            .flatten()
+    })
+}
+
+/// Import CDL: `cdl` onto `layer`'s first Color Wheels at the playhead (as a
+/// value typed into each control: a key where the control is animated), or
+/// on a new Color Wheels, in one Undo step. Balance, exposure and contrast
+/// are left as they are; lift becomes 0, as a CDL has none.
+pub fn cdl_commands(
+    p: &Published,
+    layer: &str,
+    cdl: &pm_color::cdl::Cdl,
+    time: f64,
+) -> Result<Vec<Command>, String> {
+    use pm_kernel::commands::effects::{AddEffect, EffectCommand, saved_builtin_definition};
+    use pm_kernel::commands::properties::{KeyMode, SetProperty};
+    let values = pm_color::cdl::to_wheels(cdl)?;
+    Ok(match color_wheels(p, layer) {
+        Some(effect) => values
+            .into_iter()
+            .map(|(key, value)| {
+                let mut set =
+                    SetProperty::new(layer, &format!("{effect}.{key}"), Value::from(value), time);
+                set.mode = KeyMode::Auto;
+                pm_kernel::PropertyCommand::Set(set).into()
+            })
+            .collect(),
+        None => {
+            let mut parameters = Map::new();
+            for (key, value) in values {
+                parameters.insert(key.as_str(), Value::from(value));
+            }
+            vec![
+                EffectCommand::Add(Box::new(AddEffect {
+                    layer_id: layer.to_owned(),
+                    effect_id: pm_kernel::new_id("f"),
+                    definition: saved_builtin_definition(
+                        &p.snapshot.document,
+                        "colorWheels",
+                        None,
+                        0.,
+                        0.,
+                    )
+                    .map_err(|e| e.to_string())?,
+                    parameters,
+                    inputs: None,
+                    open: true,
+                    enabled: true,
+                    enabled_animation: None,
+                    index: None,
+                }))
+                .into(),
+            ]
+        }
+    })
+}
+
+/// Export CDL: the correction `layer`'s first Color Wheels grades with at
+/// `time` (keys and expressions evaluated as the renderer does), named after
+/// the layer.
+pub fn layer_cdl(p: &Published, layer: &str, time: f64) -> Result<pm_color::cdl::Cdl, String> {
+    let effect =
+        color_wheels(p, layer).ok_or("The layer has no Color Wheels to export as a CDL.")?;
+    let root = p.snapshot.root().ok_or("No project is open.")?;
+    let at = pm_kernel::model::find_layer(root, layer).ok_or("The layer is gone.")?;
+    let node = pm_kernel::model::layer_at(root, &at).ok_or("The layer is gone.")?;
+    let fx = node.get("fx").map(|f| f.to_value()).unwrap_or(Value::Null);
+    let params = fx
+        .as_array()
+        .and_then(|list| {
+            list.iter()
+                .find(|e| e.get("id").and_then(Value::as_str) == Some(&effect))
+        })
+        .and_then(|e| e.get("p"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let open = p.snapshot.open_comp().map(|c| c.as_str().to_owned());
+    let mut mirror = pm_kernel::QueryMirror::new(p);
+    let queries = mirror.queries();
+    let mut failed = None;
+    let mut cdl = pm_color::cdl::from_wheels(|key| {
+        let raw = params.get(key).cloned().unwrap_or(Value::Null);
+        let animated = raw
+            .get("kf")
+            .and_then(Value::as_array)
+            .is_some_and(|k| !k.is_empty())
+            || raw.get("expr").and_then(Value::as_str).is_some();
+        let value = if animated {
+            let mut q = Map::new();
+            q.insert("op", Value::from("evP"));
+            q.insert(
+                "comp",
+                at.comp_id
+                    .clone()
+                    .or(open.clone())
+                    .map_or(Value::Null, Value::from),
+            );
+            q.insert("open", open.clone().map_or(Value::Null, Value::from));
+            q.insert("layer", Value::Number(at.index as f64));
+            q.insert("t", Value::Number(time));
+            q.insert("key", Value::from(format!("{effect}.{key}")));
+            q.insert("prop", raw);
+            queries
+                .query(&Value::Object(q))
+                .ok()
+                .and_then(|v| v.as_f64())
+        } else {
+            raw.get("v").and_then(Value::as_f64)
+        };
+        value.unwrap_or_else(|| {
+            failed = Some(key.to_owned());
+            0.
+        })
+    })?;
+    if let Some(key) = failed {
+        return Err(format!("The Color Wheels’ {key} can’t be read."));
+    }
+    cdl.id = node
+        .get("name")
+        .and_then(|n| n.to_value().as_str().map(str::to_owned))
+        .filter(|name| !name.is_empty());
+    Ok(cdl)
+}
+
+/// Worker: validates the LUT and keeps a copy that outlives the original.
+pub(crate) fn retain_lut(profile: &Path, path: &Path) -> Result<PathBuf, String> {
+    let unreadable = |reason: String| format!("This LUT couldn’t be read. {reason}");
+    let size = std::fs::metadata(path)
+        .map_err(|e| unreadable(e.to_string()))?
+        .len();
+    if size > pm_color::lut::MAX_FILE_BYTES {
+        return Err("This LUT is too large.".into());
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| unreadable(e.to_string()))?;
+    pm_color::lut::CubeLut::parse_format(lut_format(&path.to_string_lossy()), &text)
+        .and_then(|lut| lut.gpu())
+        .map_err(|e| unreadable(e.to_string()))?;
+    let archive = pm_kernel::media_archive::Archive::open(profile).map_err(|e| e.to_string())?;
+    let original = archive
+        .retain_path(path, "text/plain", &AtomicBool::new(false))
+        .map_err(|e| e.to_string())?;
+    Ok(original.path())
+}
+
+pub(crate) fn transact(p: &Published, label: &str, commands: Vec<Command>) -> Request {
+    Request::new(
+        Caller::native(),
+        Call::Transact {
+            label: Some(label.into()),
+            body: WriteBody::Commands(commands),
+            expected_revision: Some(p.revision()),
+        },
+    )
+    .with_document(p.snapshot.doc_id)
+}
 
 /// The Scopes panel's state on the controller.
 #[derive(Default)]
@@ -539,7 +941,7 @@ impl Controller {
                     .as_ref()
                     .and_then(|p| p.snapshot.root())
                     .and_then(|root| root.get("colorDepth"))
-                    .is_some_and(|d| d.as_f64() == Some(8.));
+                    .is_some_and(|d| d.to_value().as_f64() == Some(8.));
                 let options = more_menu(rec2020, extended, output, depth8);
                 crate::v4_native::menu(window, &options, cx, move |chosen, cx| {
                     let (rec2020, extended, output) = match chosen {
@@ -648,6 +1050,49 @@ impl Controller {
             });
         })
         .detach();
+    }
+
+    /// Follows the project's Output in the viewer's default view: a view
+    /// still on the old output's default moves to the new one's; a view the
+    /// person chose stays.
+    pub fn follow_project_output(&mut self) {
+        let output = self
+            .published
+            .as_ref()
+            .and_then(|p| p.snapshot.root())
+            .map_or(pm_protocol::color::ProjectOutput::Sdr, |root| {
+                pm_kernel::model::project_output(root)
+            });
+        if output == self.project_output {
+            return;
+        }
+        self.output_mode = next_view(self.project_output, output, self.output_mode);
+        self.project_output = output;
+        self.apply_viewer_options();
+    }
+}
+
+/// The viewer's default view for a project's Output: what its delivery shows.
+pub fn default_view(output: pm_protocol::color::ProjectOutput) -> crate::viewer2::OutputMode {
+    use crate::viewer2::OutputMode;
+    use pm_protocol::color::ProjectOutput;
+    match output {
+        ProjectOutput::Sdr => OutputMode::Sdr,
+        ProjectOutput::Pq => OutputMode::Pq,
+        ProjectOutput::Hlg => OutputMode::Hlg,
+    }
+}
+
+/// The view after the Output changes from `was` to `now`.
+fn next_view(
+    was: pm_protocol::color::ProjectOutput,
+    now: pm_protocol::color::ProjectOutput,
+    view: crate::viewer2::OutputMode,
+) -> crate::viewer2::OutputMode {
+    if view == default_view(was) {
+        default_view(now)
+    } else {
+        view
     }
 }
 

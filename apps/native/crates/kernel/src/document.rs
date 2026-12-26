@@ -27,7 +27,7 @@ use pm_model::{Document, Map, Node, NodeKind, Op, Value};
 
 use crate::commands::{Command, Origin};
 use crate::error::{ProjectIoError, TransactionError};
-use crate::history::{History, HistoryMark, StoredOps, next_token};
+use crate::history::{History, HistoryMark, next_token};
 use crate::model::{self, LayerInfo};
 use crate::project_io::save::HistoryToWrite;
 use crate::project_io::{
@@ -45,11 +45,6 @@ pub struct Snapshot {
     pub doc_id: u64,
     pub revision: u64,
     pub document: Arc<Document>,
-    /// The opened file's inert extension records (`extensions/manifest`,
-    /// `extensions/files`), captured once at open. Extension entries are
-    /// immutable: no edit can change them, so they cannot go stale. Empty
-    /// for a new project.
-    pub extension_bundle: Arc<pm_model::json::Map>,
 }
 
 impl Snapshot {
@@ -299,8 +294,8 @@ pub struct DocumentStore {
     doc_id: u64,
     current: Arc<Document>,
     file: ProjectFile,
-    pub(crate) extension_bundle: Arc<pm_model::json::Map>,
     history: History,
+    pending_history: Option<crate::history::PendingHistory>,
     /// Whether the history now differs from the file's `history` member.
     history_owned: bool,
     /// The compositions open in the editor, oldest first ("" the project's
@@ -315,6 +310,8 @@ pub struct DocumentStore {
     unchecked_key_selection: bool,
     queries: QueryContext,
     layer_index: model::LayerIndex,
+    /// The media selection the current revision is known to keep.
+    retargeted: crate::media_versions::Retargeted,
     gesture: Option<Gesture>,
     state_token: u64,
     saved_token: u64,
@@ -346,6 +343,9 @@ pub struct DocumentStore {
     /// enabled (the kernel journal).
     tap: Option<Vec<Tap>>,
     upgraded_on_open: bool,
+    /// Pre-upgrade document snapshot kept only while deferred history has not
+    /// yet been hydrated & upgraded (dropped as soon as `ensure_history` runs).
+    pre_upgrade_doc: Option<Arc<Document>>,
 }
 
 impl std::fmt::Debug for DocumentStore {
@@ -373,16 +373,43 @@ impl DocumentStore {
             file,
             document,
             history,
+            pending_history,
             ..
         } = opened;
+        if let Some(pending) = pending_history {
+            let doc_has_old_3d =
+                crate::commands::scene3d::needs_upgrade(&document, &History::new());
+            let (mut active_doc, pre_upgrade_doc) = if doc_has_old_3d {
+                let upgraded = crate::commands::scene3d::upgrade_project(&document);
+                (upgraded, Some(Arc::new(document)))
+            } else {
+                (document, None)
+            };
+            let version = file
+                .envelope
+                .extra
+                .get("effectDefinitionSavingVersion")
+                .or(file.envelope.version.as_ref());
+            active_doc.set_saving_app_version(version.and_then(|v| match v {
+                Value::String(v) => v.as_str().map(str::to_owned),
+                _ => None,
+            }));
+            let mut store = DocumentStore::assemble(
+                file,
+                Arc::new(active_doc),
+                History::new(),
+                false,
+                doc_has_old_3d,
+            );
+            store.pending_history = Some(pending);
+            store.pre_upgrade_doc = pre_upgrade_doc;
+            return store;
+        }
         // A replayable history can still contain unknown metadata. Keep its
         // original representation until an actual history mutation (N4).
         DocumentStore::from_parts(file, document, history.unwrap_or_default(), false)
     }
 
-    /// [`DocumentStore::open`] for a document an open already read: `upgraded`
-    /// is that open's answer on whether it upgraded the document, so the store
-    /// does not walk the trees again.
     pub(crate) fn opened_with(
         opened: OpenedProject,
         document: pm_model::Document,
@@ -390,7 +417,7 @@ impl DocumentStore {
         upgraded: bool,
     ) -> DocumentStore {
         let OpenedProject { file, .. } = opened;
-        DocumentStore::assembled(file, document, history, false, upgraded)
+        DocumentStore::assemble(file, Arc::new(document), history, false, upgraded)
     }
 
     /// A never-saved project from a project value (stored or canonical form).
@@ -406,23 +433,11 @@ impl DocumentStore {
         history_owned: bool,
     ) -> DocumentStore {
         let upgraded_on_open = crate::commands::scene3d::needs_upgrade(&document, &history);
-        let (document, history) = if upgraded_on_open {
+        let (mut document, history) = if upgraded_on_open {
             crate::commands::scene3d::upgrade_document_history(document, history)
         } else {
             (document, history)
         };
-        DocumentStore::assembled(file, document, history, history_owned, upgraded_on_open)
-    }
-
-    /// [`DocumentStore::assemble`] for a document whose upgrade state is
-    /// already known, with the saving version every store carries.
-    fn assembled(
-        file: ProjectFile,
-        mut document: Document,
-        history: History,
-        history_owned: bool,
-        upgraded_on_open: bool,
-    ) -> DocumentStore {
         // Native saves preserve the original effect-generation evidence even
         // though the envelope's own application version changes on Save.
         let version = file
@@ -465,20 +480,14 @@ impl DocumentStore {
         upgraded_on_open: bool,
     ) -> DocumentStore {
         if let Some(root) = current.root() {
-            crate::media_versions::hydrate_embedded(root, &mut file.media);
+            crate::media_versions::hydrate_embedded(root, &mut file.media, None);
         }
-        let extension_bundle = std::sync::Arc::new(crate::project_io::extension_bundle(&file));
         let queries = QueryContext::new(&current);
         let layer_index = model::LayerIndex::new(current.root());
         let token = history.state_token();
         let saved_steps = history.saved_steps();
         let saved_workspace = file.envelope.workspace.clone();
-        let open_trail = vec![
-            current
-                .root()
-                .and_then(model::open_comp_id)
-                .unwrap_or_default(),
-        ];
+        let open_trail = vec![current.root().and_then(model::open_comp_id).unwrap_or_default()];
         DocumentStore {
             open_trail,
             runtime_state: None,
@@ -487,14 +496,15 @@ impl DocumentStore {
             doc_id: new_doc_id(),
             current,
             file,
-            extension_bundle,
             history,
+            pending_history: None,
             history_owned,
             archive_judged: Default::default(),
             selection: Selection::default(),
             unchecked_key_selection: false,
             queries,
             layer_index,
+            retargeted: Default::default(),
             gesture: None,
             state_token: token,
             saved_token: token,
@@ -513,6 +523,7 @@ impl DocumentStore {
             save_ticket: Weak::new(),
             tap: None,
             upgraded_on_open,
+            pre_upgrade_doc: None,
         }
     }
 
@@ -520,6 +531,10 @@ impl DocumentStore {
     /// no longer matches the file or slot it came from.
     pub fn upgraded_on_open(&self) -> bool {
         self.upgraded_on_open
+            || self
+                .pending_history
+                .as_ref()
+                .is_some_and(|p| p.may_have_old_3d())
     }
 
     // ── reading ────────────────────────────────────────────────────────────
@@ -579,7 +594,6 @@ impl DocumentStore {
             doc_id: self.doc_id,
             revision: self.revision(),
             document: self.current.clone(),
-            extension_bundle: self.extension_bundle.clone(),
         }
     }
 
@@ -624,16 +638,72 @@ impl DocumentStore {
         )
     }
 
+    fn ensure_history(&mut self) {
+        if let Some(pending) = self.pending_history.take() {
+            let pre_upgrade = self.pre_upgrade_doc.take();
+            let (retained, history) = pending.into_parts();
+            self.file.envelope.history = Some(retained);
+            let mut history = history.unwrap_or_default();
+            if let Some(orig) = pre_upgrade {
+                let (mut upgraded_doc, upgraded_history) =
+                    crate::commands::scene3d::upgrade_document_history((*orig).clone(), history);
+                upgraded_doc
+                    .set_saving_app_version(self.current.saving_app_version().map(str::to_owned));
+                if self.current.revision() == orig.revision() {
+                    self.current = Arc::new(upgraded_doc);
+                }
+                history = upgraded_history;
+                self.upgraded_on_open = true;
+                self.file_followed = true;
+            } else if crate::commands::scene3d::needs_upgrade(&self.current, &history) {
+                let (mut upgraded_doc, upgraded_history) =
+                    crate::commands::scene3d::upgrade_document_history(
+                        (*self.current).clone(),
+                        history,
+                    );
+                upgraded_doc
+                    .set_saving_app_version(self.current.saving_app_version().map(str::to_owned));
+                self.current = Arc::new(upgraded_doc);
+                history = upgraded_history;
+                self.upgraded_on_open = true;
+                self.file_followed = true;
+            }
+            self.history = history;
+            let token = self.history.state_token();
+            self.saved_steps = self.history.saved_steps();
+            if self.state_token == self.saved_token {
+                self.state_token = token;
+            }
+            self.saved_token = token;
+        }
+    }
+
+    fn file_history(&self) -> Option<&crate::history::CompactJson> {
+        if let Some(pending) = &self.pending_history {
+            Some(pending.retained())
+        } else {
+            self.file.envelope.history.as_ref()
+        }
+    }
+
+    pub(crate) fn pending_history(&self) -> Option<&crate::history::PendingHistory> {
+        self.pending_history.as_ref()
+    }
+
     pub fn history(&self) -> &History {
-        &self.history
+        if let Some(pending) = &self.pending_history {
+            pending.history()
+        } else {
+            &self.history
+        }
     }
 
     pub fn can_undo(&self) -> bool {
-        self.gesture.is_none() && self.history.can_undo()
+        self.gesture.is_none() && self.history().can_undo()
     }
 
     pub fn can_redo(&self) -> bool {
-        self.gesture.is_none() && self.history.can_redo()
+        self.gesture.is_none() && self.history().can_redo()
     }
 
     pub fn file(&self) -> &ProjectFile {
@@ -680,6 +750,9 @@ impl DocumentStore {
     /// written: no unsaved change, the undo history (redo steps too) as
     /// saved, and nothing upgraded on open.
     pub fn as_saved(&self) -> bool {
+        if self.pending_history.is_some() {
+            return !self.needs_save() && !self.upgraded_on_open();
+        }
         !self.needs_save()
             && self.history.saved_steps() == self.saved_steps
             && !self.upgraded_on_open()
@@ -722,7 +795,7 @@ impl DocumentStore {
     }
 
     pub(crate) fn has_open_layer(&self, id: &str) -> bool {
-        self.layer_index.contains_open(self.root(), id)
+        self.layer_index.contains_open(self.current.root(), id)
     }
 
     /// `PM.selectLayers(ids, add)`. Ids not in the open composition are
@@ -733,11 +806,12 @@ impl DocumentStore {
         S: Into<String>,
     {
         let index = &self.layer_index;
+        let root = self.current.root();
         let before = self.selection.clone();
         self.selection.select_layers(
             ids.into_iter()
                 .map(Into::into)
-                .filter(|id| index.contains_open(self.current.root(), id)),
+                .filter(|id| index.contains_open(root, id)),
             add,
         );
         if self.selection != before {
@@ -794,18 +868,17 @@ impl DocumentStore {
         };
         let keys = ((check_keys || self.unchecked_key_selection)
             && !self.selection.keys().is_empty())
-        .then(|| {
-            let mut keys = HashSet::new();
-            if let Some(comp) = model::comp_node(root, model::open_comp_id(root).as_deref()) {
-                model::keyframe_ids(comp, &mut keys);
-            }
-            keys
-        });
+            .then(|| {
+                let mut keys = HashSet::new();
+                if let Some(comp) = model::comp_node(root, model::open_comp_id(root).as_deref()) {
+                    model::keyframe_ids(comp, &mut keys);
+                }
+                keys
+            });
         self.unchecked_key_selection = false;
-        self.selection.prune(
-            |id| self.layer_index.contains_open(Some(root), id),
-            keys.as_ref(),
-        )
+        let root = self.current.root();
+        self.selection
+            .prune(|id| self.layer_index.contains_open(root, id), keys.as_ref())
     }
 
     // ── transactions ───────────────────────────────────────────────────────
@@ -901,7 +974,7 @@ impl DocumentStore {
         .map_err(|e| TransactionError::Invalid(e.to_string()))?;
         let after = Node::from_value(canonical, self.revision() + 1);
         let ops = diff_node_ops(self.current.root(), Some(&after));
-        let staged = self.stage_ops(ops)?;
+        let staged = self.stage_ops(&ops, true)?;
         Ok(self.commit_staged(
             staged,
             label.to_owned(),
@@ -935,13 +1008,10 @@ impl DocumentStore {
             for (layer_index, layer) in layers.iter().enumerate() {
                 if let Some(NodeKind::Array(fxs)) = layer.get("fx").map(Node::kind) {
                     for (fx_index, fx) in fxs.iter().enumerate() {
-                        if !matches!(
-                            fx.get("missing").map(Node::kind),
-                            Some(NodeKind::Bool(true))
-                        ) {
+                        if !matches!(fx.get("missing").map(Node::kind), Some(NodeKind::Bool(true))) {
                             continue;
                         }
-                        let Some(ty) = fx.get("type").and_then(Node::as_str) else {
+                        let Some(ty) = fx.get("type").and_then(model::str_of) else {
                             continue;
                         };
                         let available = if effects.contains(ty) {
@@ -949,7 +1019,7 @@ impl DocumentStore {
                         } else if builtin_effects.contains(ty) {
                             let version = fx.get("version").and_then(|v| {
                                 serde_json::from_str::<serde_json::Value>(
-                                    &pm_model::json::to_canonical_string(v),
+                                    &pm_model::json::to_canonical_string(&v.to_value()),
                                 )
                                 .ok()
                             });
@@ -977,13 +1047,10 @@ impl DocumentStore {
                     let Some(tr) = layer.get(field) else {
                         continue;
                     };
-                    if !matches!(
-                        tr.get("missing").map(Node::kind),
-                        Some(NodeKind::Bool(true))
-                    ) {
+                    if !matches!(tr.get("missing").map(Node::kind), Some(NodeKind::Bool(true))) {
                         continue;
                     }
-                    let Some(ty) = tr.get("type").and_then(Node::as_str) else {
+                    let Some(ty) = tr.get("type").and_then(model::str_of) else {
                         continue;
                     };
                     if transitions.contains(ty) {
@@ -1012,14 +1079,14 @@ impl DocumentStore {
         if ops.is_empty() {
             return Ok(false);
         }
-        let (document, changed) = self.replay(&ops)?;
-        if !changed {
+        let staged = self.stage_ops(&ops, false)?;
+        if !staged.changed {
             return Ok(false);
         }
         self.upgraded_on_open = true;
         self.publish(
-            document,
-            ops.into(),
+            staged.document,
+            staged.forward.into(),
             ChangeCause::Edit {
                 label: "Reconcile effects".into(),
                 origin: Origin::Extension,
@@ -1057,6 +1124,7 @@ impl DocumentStore {
             .flatten();
         let revision = staged.document.revision();
         let forward: Arc<[Op]> = staged.forward.clone().into();
+        self.ensure_history();
         let record = self.history.push(
             label,
             origin,
@@ -1084,6 +1152,7 @@ impl DocumentStore {
         if self.gesture.is_some() {
             return Err(TransactionError::GestureInProgress);
         }
+        self.ensure_history();
         let record = self
             .history
             .peek_undo()
@@ -1091,7 +1160,7 @@ impl DocumentStore {
         if record.selection.is_none() && !record.is_document() {
             return Err(TransactionError::ExternalEntry);
         }
-        self.kernel_step(Direction::Undo, false)?;
+        self.kernel_undo()?;
         Ok(self.revision())
     }
 
@@ -1100,6 +1169,7 @@ impl DocumentStore {
         if self.gesture.is_some() {
             return Err(TransactionError::GestureInProgress);
         }
+        self.ensure_history();
         let record = self
             .history
             .peek_redo()
@@ -1107,24 +1177,35 @@ impl DocumentStore {
         if record.selection.is_none() && !record.is_document() {
             return Err(TransactionError::ExternalEntry);
         }
-        self.kernel_step(Direction::Redo, false)?;
+        self.kernel_redo()?;
         Ok(self.revision())
     }
 
     /// A position to squash back to ([`DocumentStore::squash_since`]).
     pub fn history_mark(&self) -> HistoryMark {
-        self.history.mark()
+        self.history().mark()
     }
 
     /// Combines every step since `mark` into one (`PM.hist.squash`: a
     /// bounded agent run becomes a single undo step). `None` if the mark is
     /// gone or steps were undone since.
     pub fn squash_since(&mut self, mark: &HistoryMark, label: &str) -> Option<u64> {
+        self.squash_since_as(mark, label, None)
+    }
+
+    /// [`Self::squash_since`], the step being `origin`'s.
+    pub(crate) fn squash_since_as(
+        &mut self,
+        mark: &HistoryMark,
+        label: &str,
+        origin: Option<Origin>,
+    ) -> Option<u64> {
         if self.gesture.is_some() {
             return None;
         }
+        self.ensure_history();
         let before_len = self.history.len();
-        let id = self.history.squash_since(mark, label)?;
+        let id = self.history.squash_since(mark, label, origin)?;
         self.history_owned = true;
         let count = before_len + 1 - self.history.len();
         self.tap(|h| Tap::Squash {
@@ -1152,6 +1233,7 @@ impl DocumentStore {
         if self.gesture.is_some() {
             return None;
         }
+        self.ensure_history();
         let previous = self.state_token;
         let ids = self.history.squash_segments(mark, owned, label)?;
         self.history_owned = true;
@@ -1261,11 +1343,11 @@ impl DocumentStore {
             self.gesture_mut(id)?.scopes.extend(staged.scopes);
             return Ok(None);
         }
-        let (document, _) = self.replay(&ops)?;
+        let step = self.stage_ops(&ops, false)?;
         self.gesture_mut(id)?.scopes.extend(staged.scopes);
-        let revision = document.revision();
+        let revision = step.document.revision();
         self.publish(
-            document,
+            step.document,
             ops.into(),
             ChangeCause::GestureStep { gesture: id },
         );
@@ -1293,6 +1375,7 @@ impl DocumentStore {
             self.set_state_token(gesture.base_token);
             return Ok(None);
         }
+        self.ensure_history();
         let record = self.history.push(
             gesture.label,
             gesture.origin,
@@ -1319,9 +1402,9 @@ impl DocumentStore {
         let ops = diff_node_ops(self.current.root(), gesture.base.root());
         let base_token = gesture.base_token;
         if !ops.is_empty() {
-            let (document, _) = self.replay(&ops)?;
+            let staged = self.stage_ops(&ops, false)?;
             self.publish(
-                document,
+                staged.document,
                 ops.into(),
                 ChangeCause::GestureCancel { gesture: id },
             );
@@ -1358,15 +1441,17 @@ impl DocumentStore {
         origin: Origin,
         mut layer_index: Option<&model::LayerIndex>,
     ) -> Result<Staged, TransactionError> {
-        if let Some(tree) = start
-            && let Some(ops) = crate::commands::layers::plan_starts(tree, commands)
-        {
-            return self.stage_ops_from(start.cloned(), ops?);
+        if let Some(tree) = start {
+            if let Some(ops) = crate::commands::layers::plan_starts(tree, commands) {
+                return self.stage_ops_from(start.cloned(), &ops?, true);
+            }
         }
         let revision = self.revision() + 1;
         let mut root = start.cloned();
         let mut forward = Vec::new();
-        let mut captured = Captured::default();
+        let mut inverse = Vec::new();
+        let mut scopes = Vec::new();
+        let mut changed = false;
         let mut presets = crate::commands::properties::Presets::default();
         // Flush before any other command can read or override the animation,
         // and once more at the end, matching runCommands/finishPresets.
@@ -1380,7 +1465,7 @@ impl DocumentStore {
                 Some(Command::Property(crate::PropertyCommand::Set(c))) => Some(c),
                 _ => None,
             };
-            let ops = if property.is_none() {
+            let mut ops = if property.is_none() {
                 presets.finish(tree, origin, layer_index)?
             } else {
                 Vec::new()
@@ -1390,8 +1475,15 @@ impl DocumentStore {
             if model::changes_layer_index(&ops, true) {
                 layer_index = None;
             }
-            root = captured.apply(root, &ops, revision)?;
-            forward.extend(ops);
+            for op in ops.drain(..) {
+                let (inv, scope) = capture_inverse(root.as_ref(), &op);
+                let (next, did) = apply_one(root, &op, revision)?;
+                root = next;
+                changed |= did;
+                inverse.push(inv);
+                scopes.push(scope);
+                forward.push(op);
+            }
             let tree = root.as_ref().ok_or(TransactionError::NoDocument)?;
             let ops = match (command, property) {
                 (_, Some(c)) => crate::commands::properties::plan_set(
@@ -1417,17 +1509,25 @@ impl DocumentStore {
             if model::changes_layer_index(&ops, true) {
                 layer_index = None;
             }
-            root = captured.apply(root, &ops, revision)?;
-            forward.extend(ops);
+            for op in ops {
+                let (inv, scope) = capture_inverse(root.as_ref(), &op);
+                let (next, did) = apply_one(root, &op, revision)?;
+                root = next;
+                changed |= did;
+                inverse.push(inv);
+                scopes.push(scope);
+                forward.push(op);
+            }
         }
-        let order = crate::asset_order::reconcile(start, root.as_ref(), &forward);
-        root = captured.apply(root, &order, revision)?;
-        forward.extend(order);
-        let Captured {
-            mut inverse,
-            scopes,
-            changed,
-        } = captured;
+        for op in crate::asset_order::reconcile(start, root.as_ref(), &forward) {
+            let (inv, scope) = capture_inverse(root.as_ref(), &op);
+            let (next, did) = apply_one(root, &op, revision)?;
+            root = next;
+            changed |= did;
+            inverse.push(inv);
+            scopes.push(scope);
+            forward.push(op);
+        }
         inverse.reverse();
         let document = Document::from_root(root, revision);
         validate(&document, &forward)?;
@@ -1461,44 +1561,42 @@ impl DocumentStore {
         })
     }
 
-    /// Replay already admitted operations. Gesture previews and history
-    /// have their own inverses, so neither needs a second copy of the edits.
-    fn replay(&self, ops: &[Op]) -> Result<(Document, bool), TransactionError> {
-        let mut document = Document::from_root(self.root().cloned(), self.revision());
-        let outcome = document
-            .apply_ops_at(ops, self.revision() + 1)
-            .map_err(|e| TransactionError::Patch(e.to_string()))?;
-        validate(&document, ops)?;
-        Ok((document, outcome.changed))
-    }
-
-    /// Outside writes can remove an operation's target. In that case only
-    /// publish the surviving edits and return their actual inverse.
-    fn stage_history_ops(
-        &self,
-        ops: &mut Vec<Op>,
-    ) -> Result<(Document, Option<Vec<Op>>), TransactionError> {
-        match self.replay(ops) {
-            Ok((document, _)) => return Ok((document, None)),
+    /// Undo and Redo: applies what still matches. A write outside history can
+    /// remove what an id-keyed operation names; that operation is skipped, as
+    /// a leaf patch without its parent is, and the entry stays usable. The
+    /// result's `forward` is what applied, the only thing that may be
+    /// published: journal replay refuses an operation that does not apply.
+    /// `inverse` is filled only when something was skipped.
+    fn stage_history_ops(&self, ops: &[Op]) -> Result<Staged, TransactionError> {
+        match self.stage_ops(ops, false) {
             Err(TransactionError::Patch(_)) => {}
-            Err(e) => return Err(e),
+            staged => return staged,
         }
         let revision = self.revision() + 1;
         let mut root = self.current.root().cloned();
-        let count = ops.len();
-        let mut inverse = Vec::with_capacity(count);
-        ops.retain(|op| {
-            let Ok((next, _)) = apply_one(root.clone(), op, revision) else {
-                return false;
-            };
-            inverse.push(capture_inverse(root.as_ref(), op).0);
-            root = next;
-            true
-        });
+        let mut applied = Vec::with_capacity(ops.len());
+        let mut inverse = Vec::with_capacity(ops.len());
+        let mut changed = false;
+        for op in ops {
+            let (undo, _) = capture_inverse(root.as_ref(), op);
+            if let Ok((next, did)) = apply_one(root.clone(), op, revision) {
+                root = next;
+                changed |= did;
+                applied.push(op.clone());
+                inverse.push(undo);
+            }
+        }
         inverse.reverse();
         let document = Document::from_root(root, revision);
-        validate(&document, ops)?;
-        Ok((document, (ops.len() != count).then_some(inverse)))
+        validate(&document, &applied)?;
+        Ok(Staged {
+            media: vec![],
+            document,
+            forward: applied,
+            inverse,
+            scopes: vec![],
+            changed,
+        })
     }
 
     /// `ops` as an Undo or Redo applies them, first going back to the
@@ -1506,22 +1604,13 @@ impl DocumentStore {
     /// open now (undoing New Composition while it is open, PM-475): the
     /// latest composition the editor had open that the step leaves, else the
     /// project's own. The switch is part of the same step.
-    fn keep_open_composition(&self, ops: &mut Vec<Op>) {
+    fn keep_open_composition(&self, ops: &Arc<[Op]>) -> Arc<[Op]> {
         let Some(root) = self.root() else {
-            return;
+            return ops.clone();
         };
         let Some(open) = model::open_comp_id(root) else {
-            return;
+            return ops.clone();
         };
-        // An edit below a composition cannot remove the composition
-        // itself. Only simulate changes that can replace it or its ancestors.
-        if model::comp_node(root, Some(&open)).is_some()
-            && ops
-                .iter()
-                .all(|op| model::comp_op_path(op.path()).is_some_and(|(_, path)| !path.is_empty()))
-        {
-            return;
-        }
         let revision = self.revision() + 1;
         let mut after = Some(root.clone());
         for op in ops.iter() {
@@ -1530,11 +1619,11 @@ impl DocumentStore {
             }
         }
         let Some(after) = after else {
-            return;
+            return ops.clone();
         };
         let exists = |id: &str| model::comp_node(&after, Some(id)).is_some();
         if exists(&open) {
-            return;
+            return ops.clone();
         }
         let previous = self
             .open_trail
@@ -1549,91 +1638,135 @@ impl DocumentStore {
         } else {
             Op::Leaf(Patch::set(path, Value::from(previous.as_str())))
         };
-        ops.insert(0, switch);
+        std::iter::once(switch).chain(ops.iter().cloned()).collect()
     }
 
-    /// Publish a history step. Only an open transaction needs to fold the
-    /// step into its own undo record and decode the opposite direction.
+    /// One Undo or Redo of a document entry: publishes what applied and
+    /// returns it with the operations reversing it (`reverse` when all did).
     fn history_step(
         &mut self,
-        mut ops: Vec<Op>,
-        reverse: Option<&StoredOps>,
+        ops: &Arc<[Op]>,
+        reverse: &Arc<[Op]>,
         cause: ChangeCause,
-    ) -> Result<Option<Applied>, TransactionError> {
-        self.keep_open_composition(&mut ops);
-        let (mut document, inverse) = self.stage_history_ops(&mut ops)?;
-        let skipped = inverse.is_some();
-        let applied = reverse.map(|stored| Applied {
-            scopes: ops.iter().map(|op| op.path().to_vec()).collect(),
-            forward: ops.clone(),
-            inverse: inverse.unwrap_or_else(|| stored.to_vec()),
-        });
-        // History from before a save can leave keys unnamed or colliding.
-        if !preserves_key_ids(self.current.root(), &ops)
-            && let Some(tree) = document.root()
-        {
-            let naming = model::naming_ops(tree, Some(&ops));
-            if !naming.is_empty() {
-                let revision = document.revision();
-                let mut root = Some(tree.clone());
-                for op in &naming {
-                    root = apply_one(root, op, revision)?.0;
-                }
-                document = Document::from_root(root, revision);
-                ops.extend(naming);
+    ) -> Result<HistoryStep, TransactionError> {
+        let ops = &self.keep_open_composition(ops);
+        let mut staged = self.stage_history_ops(ops)?;
+        let skipped = staged.forward.len() != ops.len();
+        // A key the step brought back without an id, or under a derived id
+        // its track already has, is named (see `model::naming_ops`).
+        let naming = staged
+            .document
+            .root()
+            .filter(|_| !preserves_key_ids(self.current.root(), &staged.forward))
+            .map(|root| model::naming_ops(root, Some(&staged.forward)))
+            .unwrap_or_default();
+        if !naming.is_empty() {
+            let revision = staged.document.revision();
+            let mut root = staged.document.root().cloned();
+            for op in &naming {
+                root = apply_one(root, op, revision)?.0;
             }
+            staged.document = Document::from_root(root, revision);
         }
-        self.publish(document, ops.into(), cause);
-        if skipped {
-            // This position no longer names the document it recorded.
-            self.note_outside_write();
+        let mut published = staged.forward.clone();
+        published.extend(naming);
+        let applied: Arc<[Op]> = staged.forward.into();
+        self.publish(staged.document, published.into(), cause);
+        if !skipped {
+            return Ok((applied, reverse.clone()));
         }
-        Ok(applied)
+        // This position no longer names the document it recorded.
+        self.note_outside_write();
+        Ok((applied, staged.inverse.into()))
     }
 
-    /// Stage raw writes with inverses for history.
-    fn stage_ops(&self, ops: Vec<Op>) -> Result<Staged, TransactionError> {
-        self.stage_ops_from(self.current.root().cloned(), ops)
+    /// Stages raw operations (undo, redo, cancel, restore). `capture`
+    /// records inverses (only `restore_project` needs them).
+    fn stage_ops(&self, ops: &[Op], capture: bool) -> Result<Staged, TransactionError> {
+        self.stage_ops_from(self.current.root().cloned(), ops, capture)
     }
 
+    /// [`stage_ops`](Self::stage_ops) on another tree.
     fn stage_ops_from(
         &self,
-        start: Option<Node>,
-        mut forward: Vec<Op>,
+        root: Option<Node>,
+        ops: &[Op],
+        capture: bool,
     ) -> Result<Staged, TransactionError> {
-        for op in &mut forward {
-            if op.path().first().is_some_and(|part| {
-                crate::memory_metadata::ALL_FIELDS
-                    .contains(&part.property_key().as_str().unwrap_or(""))
+        let admitted = if capture
+            && ops.iter().any(|op| {
+                op.path().is_empty()
+                    || op.path().first().is_some_and(|part| {
+                        crate::memory_metadata::ALL_FIELDS
+                            .contains(&part.property_key().as_str().unwrap_or(""))
+                    })
             }) {
-                return Err(TransactionError::Invalid(
-                    "Project notes require metadata admission".into(),
-                ));
+            let mut admitted = ops.to_vec();
+            for op in &mut admitted {
+                if op.path().first().is_some_and(|part| {
+                    crate::memory_metadata::ALL_FIELDS
+                        .contains(&part.property_key().as_str().unwrap_or(""))
+                }) {
+                    return Err(TransactionError::Invalid(
+                        "Project notes require metadata admission".into(),
+                    ));
+                }
+                if let Op::Leaf(patch) = op
+                    && patch.path.is_empty()
+                    && let (Some(value), Some(current)) = (&mut patch.value, self.root())
+                {
+                    crate::memory_metadata::preserve_value(value, current);
+                }
             }
-            if let Op::Leaf(patch) = op
-                && patch.path.is_empty()
-                && let (Some(value), Some(current)) = (&mut patch.value, self.root())
-            {
-                crate::memory_metadata::preserve_value(value, current);
-            }
-        }
+            Some(admitted)
+        } else {
+            None
+        };
+        let mut forward = admitted.unwrap_or_else(|| ops.to_vec());
         let revision = self.revision() + 1;
-        let mut captured = Captured::default();
-        let root = captured.apply(start.clone(), &forward, revision)?;
-        let order = crate::asset_order::reconcile(start.as_ref(), root.as_ref(), &forward);
-        let root = captured.apply(root, &order, revision)?;
-        forward.extend(order);
-        captured.inverse.reverse();
-        // An entry holds what the edit changed, not the values it replaced:
-        // a member written whole for one new layer costs that layer.
-        if forward.iter().any(writes_large_value) {
-            forward = diff_node_ops(start.as_ref(), root.as_ref());
-            captured.inverse = diff_node_ops(root.as_ref(), start.as_ref());
-            captured.scopes = forward
-                .iter()
-                .chain(&captured.inverse)
-                .map(|op| op.path().to_vec())
-                .collect();
+        let start = root.clone();
+        let mut root = root;
+        let mut inverse = Vec::new();
+        let mut scopes = Vec::new();
+        let mut changed = false;
+        if capture {
+            for op in &forward {
+                let (inv, scope) = capture_inverse(root.as_ref(), op);
+                let (next, did) = apply_one(root, op, revision)?;
+                root = next;
+                changed |= did;
+                inverse.push(inv);
+                scopes.push(scope);
+            }
+            let order = crate::asset_order::reconcile(start.as_ref(), root.as_ref(), &forward);
+            for op in order {
+                let (inv, scope) = capture_inverse(root.as_ref(), &op);
+                let (next, did) = apply_one(root, &op, revision)?;
+                root = next;
+                changed |= did;
+                inverse.push(inv);
+                scopes.push(scope);
+                forward.push(op);
+            }
+            inverse.reverse();
+            // An entry holds what the edit changed, not the values it replaced:
+            // a member written whole for one new layer costs that layer.
+            if forward.iter().any(writes_large_value) {
+                forward = diff_node_ops(start.as_ref(), root.as_ref());
+                inverse = diff_node_ops(root.as_ref(), start.as_ref());
+                scopes = forward
+                    .iter()
+                    .chain(&inverse)
+                    .map(|op| op.path().to_vec())
+                    .collect();
+            }
+        } else {
+            let mut scratch = Document::from_root(root, revision - 1);
+            changed = scratch
+                .apply_ops_at(&forward, revision)
+                .map_err(|e| TransactionError::Patch(e.to_string()))?
+                .changed;
+            root = scratch.root().cloned();
         }
         let document = Document::from_root(root, revision);
         validate(&document, &forward)?;
@@ -1641,9 +1774,9 @@ impl DocumentStore {
             media: vec![],
             document,
             forward,
-            inverse: captured.inverse,
-            scopes: captured.scopes,
-            changed: captured.changed,
+            inverse,
+            scopes,
+            changed,
         })
     }
 
@@ -1663,10 +1796,7 @@ impl DocumentStore {
             ops = diff_node_ops(self.root(), document.root()).into();
         }
         let base_revision = self.revision();
-        let open = document
-            .root()
-            .and_then(model::open_comp_id)
-            .unwrap_or_default();
+        let open = document.root().and_then(model::open_comp_id).unwrap_or_default();
         if self.open_trail.last() != Some(&open) {
             self.open_trail.retain(|id| *id != open);
             self.open_trail.push(open);
@@ -1679,7 +1809,7 @@ impl DocumentStore {
         let revision = document.revision();
         debug_assert!(revision > base_revision);
         // The mirror follows before anyone hears about the revision.
-        self.queries.apply(&ops, base_revision, &document);
+        self.queries.apply(&ops, base_revision, revision, &document);
         if model::changes_layer_index(&ops, true) {
             self.layer_index = model::LayerIndex::new(document.root());
         }
@@ -1687,7 +1817,7 @@ impl DocumentStore {
             !self.selection.keys().is_empty() && !preserves_key_ids(self.current.root(), &ops);
         self.current = document;
         if let Some(root) = self.current.root() {
-            crate::media_versions::retarget(root, &mut self.file.media);
+            self.retargeted.retarget(root, &mut self.file.media);
         }
         let change = Arc::new(Change {
             doc_id: self.doc_id,
@@ -1726,7 +1856,7 @@ impl DocumentStore {
         }
     }
 
-    fn note_outside_write(&mut self) {
+    pub(crate) fn note_outside_write(&mut self) {
         let was = self.is_dirty();
         self.outside_writes += 1;
         if !was {
@@ -1757,6 +1887,8 @@ impl DocumentStore {
         if self.is_saving() {
             return Err(ProjectIoError::SaveInProgress);
         }
+        // A receipt must capture the real history token even if undo runs before adoption.
+        self.ensure_history();
         let plan = self.freeze_save(target, options, stripped)?;
         self.save_ticket = Arc::downgrade(&plan.ticket);
         self.save_metadata_token = self.metadata_token;
@@ -1796,7 +1928,7 @@ impl DocumentStore {
         // was moved or upgraded on open, nor a file this build would write
         // in another form (read as PMV3 or bare JSON: the save is where it
         // becomes PMV4).
-        let history_steps = self.history.saved_steps();
+        let history_steps = self.history().saved_steps();
         let unchanged = (matches!(target, SaveTarget::InPlace)
             && !options.portable
             && !self.needs_save()
@@ -1884,7 +2016,7 @@ impl DocumentStore {
                     .and_then(|r| r.get("assets"))
                     .and_then(|a| m.id.as_str().and_then(|id| a.get(id)))
                     .and_then(|a| a.get("sourcePath"))
-                    .and_then(Node::as_str);
+                    .and_then(model::str_of);
                 let retained = match (&m.source, reference) {
                     (project_io::MediaSource::File { path, .. }, Some(reference)) => {
                         path == std::path::Path::new(reference)
@@ -1910,7 +2042,7 @@ impl DocumentStore {
                         .and_then(|r| r.get("assets"))
                         .and_then(|a| m.id.as_str().and_then(|id| a.get(id)))
                         .and_then(|a| a.get("sourcePath"))
-                        .and_then(Node::as_str)
+                        .and_then(model::str_of)
                 {
                     let candidate = std::path::Path::new(reference);
                     if std::fs::metadata(candidate)
@@ -1930,10 +2062,10 @@ impl DocumentStore {
             .filter(|m| self.file.media.is_linked(&m.id))
             .map(|m| m.id.clone())
             .collect();
-        let file_history = self.file.envelope.history.as_ref();
+        let file_history = self.file_history();
         let history = match (file_history, self.history_owned) {
             (Some(raw), false) => HistoryToWrite::Raw(raw.clone()),
-            _ => HistoryToWrite::Session(self.history.snapshot()),
+            _ => HistoryToWrite::Session(self.history().snapshot()),
         };
         let mut extra = self.file.envelope.extra.clone();
         if pm_fx_defs::catalog::saving_generation(self.current.saving_app_version())
@@ -1971,18 +2103,17 @@ impl DocumentStore {
         }
         let ticket = Arc::new(());
         Ok(SavePlan {
-            index_extras: crate::project_io::save::IndexExtras::from_index(
-                self.file.envelope.container_index.as_ref(),
-            ),
+            container_index: self.file.envelope.container_index.clone(),
             revision: self.revision(),
             doc_id: self.doc_id,
             state_token: self.state_token,
             outside_writes: self.outside_writes,
-            // Ids given to keys stored without one, and what the open-time
-            // legacy-vertex upgrade added, stay in memory. A save with
-            // nothing to write plans this form too: `unchanged_receipt`
-            // decides that later, and a destination that moved writes it.
-            document: stripped.unwrap_or_else(|| model::written_form(&self.current)),
+            // Ids given to keys stored without one stay in memory.
+            document: if unchanged.is_some() {
+                self.current.clone()
+            } else {
+                stripped.unwrap_or_else(|| model::without_derived_key_ids(&self.current))
+            },
             had_comps: self.file.envelope.had_comps,
             history,
             workspace: self.file.envelope.workspace.clone(),
@@ -2031,7 +2162,11 @@ impl DocumentStore {
             }
         }
         if let Some(root) = self.root().cloned() {
-            crate::media_versions::hydrate_embedded(&root, &mut self.file.media);
+            crate::media_versions::hydrate_embedded(
+                &root,
+                &mut self.file.media,
+                Some(&receipt.version),
+            );
         }
         let was = self.is_dirty();
         self.saved_token = receipt.state_token;
@@ -2092,11 +2227,28 @@ impl DocumentStore {
     /// would compute, kept where the save looks for it; a save that comes
     /// first, or a job never run, changes nothing but who computes it.
     pub fn save_warmup(&self) -> impl FnOnce() + Send + 'static {
-        let records = self.history.records().to_vec();
+        let pending = self.pending_history.clone();
+        let records = if pending.is_some() {
+            Vec::new()
+        } else {
+            self.history.records().to_vec()
+        };
         let judged = self.archive_judged.clone();
-        let stored = self.file.envelope.history.clone();
+        let stored = if pending.is_some() {
+            None
+        } else {
+            self.file.envelope.history.clone()
+        };
         let open = self.root().and_then(model::open_comp_id);
         move || {
+            let (records, stored) = if let Some(pending) = pending {
+                (
+                    pending.history().records().to_vec(),
+                    Some(pending.retained().clone()),
+                )
+            } else {
+                (records, stored)
+            };
             // Steps are independent: warm them on every core.
             pm_model::parallel::map(records.len(), |i| records[i].warm());
             if let Some(stored) = stored {
@@ -2142,7 +2294,7 @@ impl DocumentStore {
     /// Asset ids the project or its undo history can still reach.
     pub fn reachable_assets(&self) -> HashSet<String> {
         let mut ids = HashSet::new();
-        for record in self.history.records() {
+        for record in self.history().records() {
             ids.extend(record.referenced_assets().iter().cloned());
         }
         if let Some(NodeKind::Object(assets)) =
@@ -2167,20 +2319,18 @@ pub(crate) struct Applied {
     pub scopes: Vec<Vec<PathPart>>,
 }
 
-/// The direction of a history operation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Direction {
-    Undo,
-    Redo,
-}
+/// The operations a history step applied, and those reversing them.
+type HistoryStep = (Arc<[Op]>, Arc<[Op]>);
 
-/// What a kernel undo/redo step did ([`DocumentStore::kernel_step`]).
+/// What a kernel undo/redo step did ([`DocumentStore::kernel_undo`]).
 #[derive(Clone, Debug)]
 pub(crate) enum Step {
     Selection,
-    /// A document step, optionally captured for an open transaction.
+    /// A document entry: its operations were applied as `revision`.
     Document {
-        applied: Option<Applied>,
+        ops: Arc<[Op]>,
+        /// The operations that reverse this step (the other side of the record).
+        reverse: Arc<[Op]>,
         label: String,
     },
     /// An external entry: the cursor moved; its realm must run the closure.
@@ -2259,6 +2409,13 @@ impl DocumentStore {
 
     /// Bytes the library's media store holds for assets the file lacks.
     pub(crate) fn hydrate_library_media(&mut self, store: &std::path::Path) {
+        // Migration can change the current document. Otherwise only undo
+        // records naming a media key can contribute extra assets.
+        if self.upgraded_on_open()
+            || self.pending_history.as_ref().is_some_and(|p| p.may_name_media())
+        {
+            self.ensure_history();
+        }
         if let Some(root) = self.root().cloned() {
             crate::library_media::hydrate(&root, &self.history, &mut self.file.media, store);
         }
@@ -2294,7 +2451,7 @@ impl DocumentStore {
         let plan = crate::media_versions::plan(root, &after, &self.file.media, &admission.bindings)
             .map_err(TransactionError::Invalid)?;
         let ops = diff_node_ops(self.current.root(), Some(&after));
-        let mut staged = self.stage_ops(ops)?;
+        let mut staged = self.stage_ops(&ops, true)?;
         if !admission.place.is_empty() {
             let placed =
                 self.stage_commands_on(staged.document.root(), &admission.place, origin, None)?;
@@ -2352,6 +2509,7 @@ impl DocumentStore {
 
     /// Reverts a cursor move (an undo barrier).
     pub(crate) fn kernel_unstep(&mut self, undone: bool) {
+        self.ensure_history();
         if undone {
             self.history.mark_redone();
             self.history_owned = true;
@@ -2367,6 +2525,7 @@ impl DocumentStore {
 
     /// `PM.hist.clear()`.
     pub(crate) fn kernel_clear(&mut self) {
+        self.ensure_history();
         self.history.clear();
         self.history_owned = true;
         self.tap(|_| Tap::Clear);
@@ -2376,6 +2535,9 @@ impl DocumentStore {
 
     /// External entries with a cleanup that retired.
     pub(crate) fn take_retired(&mut self) -> Vec<crate::history::ExternalRef> {
+        if self.pending_history.is_some() {
+            return Vec::new();
+        }
         self.history.take_retired()
     }
 
@@ -2405,7 +2567,7 @@ impl DocumentStore {
     ) -> Result<Option<Applied>, TransactionError> {
         let staged = match body {
             WriteBody::Commands(commands) => self.stage_commands(commands, origin)?,
-            WriteBody::Ops(ops) => self.stage_ops(ops.clone())?,
+            WriteBody::Ops(ops) => self.stage_ops(ops, true)?,
         };
         if !staged.changed {
             for item in staged.media {
@@ -2449,7 +2611,7 @@ impl DocumentStore {
                 origin,
                 (!model::changes_layer_index(prev_inverse, true)).then_some(&self.layer_index),
             )?,
-            WriteBody::Ops(ops) => self.stage_ops_from(root, ops.clone())?,
+            WriteBody::Ops(ops) => self.stage_ops_from(root, ops, true)?,
         };
         let mut ops = prev_inverse.to_vec();
         ops.extend(staged.forward.iter().cloned());
@@ -2495,6 +2657,7 @@ impl DocumentStore {
         before: &Document,
         scopes: Vec<Vec<PathPart>>,
     ) -> u64 {
+        self.ensure_history();
         let structural = forward
             .iter()
             .chain(inverse.iter())
@@ -2513,12 +2676,14 @@ impl DocumentStore {
     }
 
     pub(crate) fn kernel_document_selection(&mut self, before: Selection) {
+        self.ensure_history();
         let revision = self.revision();
         self.history
             .document_selection(before, self.selection.clone(), revision);
     }
 
     pub(crate) fn kernel_selection(&mut self, before: Selection, after: Selection) -> Option<u64> {
+        self.ensure_history();
         let id = self.history.push_selection(before, after);
         if id.is_some() {
             self.emit(StoreEvent::HistoryChanged);
@@ -2527,6 +2692,7 @@ impl DocumentStore {
     }
 
     pub(crate) fn trim_history_one(&mut self) -> bool {
+        self.ensure_history();
         let trimmed = self.history.trim_one_shared();
         if trimmed {
             self.emit(StoreEvent::HistoryChanged);
@@ -2542,6 +2708,7 @@ impl DocumentStore {
         external: crate::history::ExternalRef,
         bytes: usize,
     ) -> u64 {
+        self.ensure_history();
         let id = self
             .history
             .push_external(label, origin, external, bytes, self.revision());
@@ -2551,82 +2718,108 @@ impl DocumentStore {
         id
     }
 
-    /// External entries move the cursor before their realm runs the
-    /// closure. A selection-only step moves it without changing the file.
-    pub(crate) fn kernel_step(
-        &mut self,
-        direction: Direction,
-        fold: bool,
-    ) -> Result<Step, TransactionError> {
-        let record = match direction {
-            Direction::Undo => self
-                .history
-                .peek_undo()
-                .ok_or(TransactionError::NothingToUndo)?,
-            Direction::Redo => self
-                .history
-                .peek_redo()
-                .ok_or(TransactionError::NothingToRedo)?,
+    /// Undo of the newest applied entry, document or external. An external
+    /// entry moves the cursor first (as `idx--` did before `entry.undo()`),
+    /// then its realm runs the closure.
+    pub(crate) fn kernel_undo(&mut self) -> Result<Step, TransactionError> {
+        self.ensure_history();
+        let record = self
+            .history
+            .peek_undo()
+            .ok_or(TransactionError::NothingToUndo)?
+            .clone();
+        if let Some(selection) = &record.selection {
+            self.restore_history_selection(selection.0.clone());
+            self.history.mark_undone();
+            self.history_owned = true;
+            self.emit(StoreEvent::HistoryChanged);
+            return Ok(Step::Selection);
         }
-        .clone();
-        let undo = direction == Direction::Undo;
-        let selected = |pair: &(Selection, Selection)| {
-            if undo { pair.0.clone() } else { pair.1.clone() }
-        };
-        let step = if let Some(selection) = &record.selection {
-            self.restore_history_selection(selected(selection));
-            Step::Selection
-        } else if let Some(external) = record.external {
-            Step::External {
+        if let Some(external) = record.external {
+            self.history.mark_undone();
+            self.history_owned = true;
+            self.tap(|_| Tap::Undo { external: true });
+            self.set_state_token(self.history.state_token());
+            self.emit(StoreEvent::HistoryChanged);
+            return Ok(Step::External {
                 external,
                 label: record.label,
-            }
-        } else {
-            let label = record.label.clone();
-            let (ops, reverse, cause) = match direction {
-                Direction::Undo => (
-                    &record.inverse,
-                    &record.forward,
-                    ChangeCause::Undo { label },
-                ),
-                Direction::Redo => (
-                    &record.forward,
-                    &record.inverse,
-                    ChangeCause::Redo { label },
-                ),
-            };
-            let applied = self.history_step(ops.to_vec(), fold.then_some(reverse), cause)?;
-            if let Some(selection) = &record.document_selection {
-                self.restore_history_selection(selected(selection));
-            }
-            Step::Document {
-                applied,
-                label: record.label,
-            }
-        };
-        match direction {
-            Direction::Undo => self.history.mark_undone(),
-            Direction::Redo => self.history.mark_redone(),
-        }
-        self.history_owned = true;
-        if !matches!(step, Step::Selection) {
-            let external = matches!(step, Step::External { .. });
-            self.tap(|_| {
-                if undo {
-                    Tap::Undo { external }
-                } else {
-                    Tap::Redo { external }
-                }
             });
-            self.set_state_token(self.history.state_token());
         }
+        let (ops, reverse) = self.history_step(
+            &record.inverse.to_vec().into(),
+            &record.forward.to_vec().into(),
+            ChangeCause::Undo {
+                label: record.label.clone(),
+            },
+        )?;
+        if let Some(selection) = &record.document_selection {
+            self.restore_history_selection(selection.0.clone());
+        }
+        self.history.mark_undone();
+        self.history_owned = true;
+        self.tap(|_| Tap::Undo { external: false });
+        self.set_state_token(self.history.state_token());
         self.emit(StoreEvent::HistoryChanged);
-        Ok(step)
+        Ok(Step::Document {
+            ops,
+            reverse,
+            label: record.label,
+        })
+    }
+
+    /// Redo, as [`kernel_undo`](Self::kernel_undo).
+    pub(crate) fn kernel_redo(&mut self) -> Result<Step, TransactionError> {
+        self.ensure_history();
+        let record = self
+            .history
+            .peek_redo()
+            .ok_or(TransactionError::NothingToRedo)?
+            .clone();
+        if let Some(selection) = &record.selection {
+            self.restore_history_selection(selection.1.clone());
+            self.history.mark_redone();
+            self.history_owned = true;
+            self.emit(StoreEvent::HistoryChanged);
+            return Ok(Step::Selection);
+        }
+        if let Some(external) = record.external {
+            self.history.mark_redone();
+            self.history_owned = true;
+            self.tap(|_| Tap::Redo { external: true });
+            self.set_state_token(self.history.state_token());
+            self.emit(StoreEvent::HistoryChanged);
+            return Ok(Step::External {
+                external,
+                label: record.label,
+            });
+        }
+        let (ops, reverse) = self.history_step(
+            &record.forward.to_vec().into(),
+            &record.inverse.to_vec().into(),
+            ChangeCause::Redo {
+                label: record.label.clone(),
+            },
+        )?;
+        if let Some(selection) = &record.document_selection {
+            self.restore_history_selection(selection.1.clone());
+        }
+        self.history.mark_redone();
+        self.history_owned = true;
+        self.tap(|_| Tap::Redo { external: false });
+        self.set_state_token(self.history.state_token());
+        self.emit(StoreEvent::HistoryChanged);
+        Ok(Step::Document {
+            ops,
+            reverse,
+            label: record.label,
+        })
     }
 
     // Electron restores keys/channel verbatim and filters only missing layers.
     fn restore_history_selection(&mut self, mut selection: Selection) {
-        selection.restore_live_layers(|id| self.has_open_layer(id));
+        let root = self.current.root();
+        selection.restore_live_layers(|id| self.layer_index.contains_open(root, id));
         self.selection = selection;
         self.unchecked_key_selection = true;
         self.emit(StoreEvent::SelectionChanged);
@@ -2647,14 +2840,18 @@ impl DocumentStore {
         DocumentStore::from_parts(ProjectFile::untitled(), document, history, true)
     }
 
-    /// [`DocumentStore::adopt`] for a library slot an open already read, with
-    /// its answer on whether it upgraded the document.
     pub(crate) fn adopted_with(
         document: Document,
         history: History,
         upgraded: bool,
     ) -> DocumentStore {
-        DocumentStore::assembled(ProjectFile::untitled(), document, history, true, upgraded)
+        DocumentStore::assemble(
+            ProjectFile::untitled(),
+            Arc::new(document),
+            history,
+            true,
+            upgraded,
+        )
     }
 
     pub(crate) fn inherit_file(&mut self, file: ProjectFile) {
@@ -2703,77 +2900,6 @@ pub(crate) fn apply_one(
     Ok((step.root().cloned(), outcome.changed))
 }
 
-#[derive(Default)]
-struct Captured {
-    inverse: Vec<Op>,
-    scopes: Vec<Vec<PathPart>>,
-    changed: bool,
-}
-
-impl Captured {
-    /// A delete command emits its operations in stack order. Save the
-    /// original rows before splicing them out together, but retain the same
-    /// per-operation history and indices that sequential edits would write.
-    fn apply(
-        &mut self,
-        mut root: Option<Node>,
-        ops: &[Op],
-        revision: u64,
-    ) -> Result<Option<Node>, TransactionError> {
-        for run in ops.chunk_by(|a, b| {
-            matches!((a, b),
-                (Op::Delete {path: x, ..}, Op::Delete {path: y, ..}) if x == y
-            )
-        }) {
-            if run.len() > 1
-                && let Some(undo) = deleted_rows(root.as_ref(), run)
-            {
-                let mut step = Document::from_root(root, revision - 1);
-                step.apply_ops_at(run, revision).map_err(|mut error| {
-                    error.index = 0;
-                    TransactionError::Patch(error.to_string())
-                })?;
-                root = step.root().cloned();
-                self.changed = true;
-                self.scopes.extend(run.iter().map(|op| op.path().to_vec()));
-                self.inverse.extend(undo);
-            } else {
-                for op in run {
-                    let (inv, scope) = capture_inverse(root.as_ref(), op);
-                    let (next, did) = apply_one(root, op, revision)?;
-                    root = next;
-                    self.changed |= did;
-                    self.inverse.push(inv);
-                    self.scopes.push(scope);
-                }
-            }
-        }
-        Ok(root)
-    }
-}
-
-fn deleted_rows(root: Option<&Node>, deletes: &[Op]) -> Option<Vec<Op>> {
-    let path = deletes.first()?.path();
-    let mut rows = root?.lookup(path)?.as_array()?.iter().enumerate();
-    let mut removed = Vec::with_capacity(deletes.len());
-    for op in deletes {
-        let Op::Delete { id, .. } = op else {
-            return None;
-        };
-        let (i, row) =
-            rows.find(|(_, item)| item.get("id").and_then(Node::as_js_string) == Some(id))?;
-        removed.push(((i - removed.len()) as u32, row));
-    }
-    Some(pm_model::parallel::map_records(
-        &removed,
-        |&(index, row)| Op::Insert {
-            path: path.to_vec(),
-            index,
-            value: row.to_value(),
-        },
-    ))
-}
-
 fn value_at(root: Option<&Node>, path: &[PathPart]) -> Patch {
     match root.and_then(|r| r.lookup(path)) {
         Some(node) => Patch::set(path.to_vec(), node.to_value()),
@@ -2818,7 +2944,7 @@ fn capture_inverse(root: Option<&Node>, op: &Op) -> (Op, Vec<PathPart>) {
                 .map(|array| match array.kind() {
                     NodeKind::Array(items) => items
                         .iter()
-                        .filter_map(|i| i.get("id").and_then(Node::as_js_string).cloned())
+                        .filter_map(|i| i.get("id").and_then(model::string_of).cloned())
                         .collect(),
                     _ => Vec::new(),
                 })
@@ -2851,7 +2977,7 @@ fn capture_inverse(root: Option<&Node>, op: &Op) -> (Op, Vec<PathPart>) {
                 .and_then(|array| match array.kind() {
                     NodeKind::Array(items) => items
                         .iter()
-                        .position(|i| i.get("id").and_then(Node::as_js_string) == Some(id))
+                        .position(|i| i.get("id").and_then(model::string_of) == Some(id))
                         .map(|index| (index, items[index].to_value())),
                     _ => None,
                 });
@@ -2881,7 +3007,7 @@ fn same_part(a: &PathPart, b: &PathPart) -> bool {
 
 /// The most an entry's whole-value form may hold. Past it the entry keeps its
 /// operations only: on a 180 MB project, adding a layer must cost that layer.
-pub(crate) const SAVED_FORM_BYTES: usize = 1 << 20;
+pub(crate) const SAVED_FORM_BYTES: usize = 1 << 16;
 
 /// Whether `node`'s serialized size passes `budget`, which it spends. Stops as
 /// soon as it does, so the check is bounded however large the value is.
@@ -3116,14 +3242,11 @@ pub(crate) fn validate(document: &Document, ops: &[Op]) -> Result<(), Transactio
                 crate::commands::scene3d::validate_layer(&layer.to_value())
                     .map_err(|e| TransactionError::Invalid(e.to_string()))?;
             }
-            let id = layer.get("id").and_then(Node::as_str);
+            let id = layer.get("id").and_then(model::str_of);
             match id {
                 Some(id) if !id.is_empty() => {
                     if !ids.insert(id) {
-                        let name = layer
-                            .get("name")
-                            .and_then(Node::as_str)
-                            .unwrap_or("A layer");
+                        let name = layer.get("name").and_then(model::str_of).unwrap_or("A layer");
                         return invalid(format!("“{name}” would be in the composition twice"));
                     }
                 }
@@ -3208,8 +3331,7 @@ mod reconcile_missing_tests {
             .into_iter()
             .map(str::to_owned)
             .collect();
-        let builtins: BTreeSet<String> =
-            ["blur", "invert"].into_iter().map(str::to_owned).collect();
+        let builtins: BTreeSet<String> = ["blur", "invert"].into_iter().map(str::to_owned).collect();
         let transitions: BTreeSet<String> = ["crossfade"].into_iter().map(str::to_owned).collect();
 
         assert!(
@@ -3218,18 +3340,9 @@ mod reconcile_missing_tests {
                 .unwrap()
         );
         assert_eq!(store.revision(), rev0 + 1);
-        assert!(
-            !store.is_dirty(),
-            "reconciliation must not mark clean files dirty"
-        );
-        assert!(
-            !store.as_saved(),
-            "save should persist cleaned missing flags"
-        );
-        assert!(
-            !store.can_undo(),
-            "reconciliation must not push an undo step"
-        );
+        assert!(!store.is_dirty(), "reconciliation must not mark clean files dirty");
+        assert!(!store.as_saved(), "save should persist cleaned missing flags");
+        assert!(!store.can_undo(), "reconciliation must not push an undo step");
 
         // Second call with same definitions is a no-op.
         assert!(
@@ -3248,14 +3361,8 @@ mod reconcile_missing_tests {
             NodeKind::Array(a) => a,
             _ => panic!("fx array"),
         };
-        assert!(
-            fxs[0].get("missing").is_none(),
-            "registered extension effect cleared"
-        );
-        assert!(
-            fxs[1].get("missing").is_none(),
-            "supported builtin effect cleared"
-        );
+        assert!(fxs[0].get("missing").is_none(), "registered extension effect cleared");
+        assert!(fxs[1].get("missing").is_none(), "supported builtin effect cleared");
         assert_eq!(
             fxs[2].get("missing").map(Node::to_value),
             Some(Value::Bool(true)),
@@ -3268,11 +3375,7 @@ mod reconcile_missing_tests {
         );
         assert!(layer0.get("transitionIn").unwrap().get("missing").is_none());
         assert_eq!(
-            layer0
-                .get("transitionOut")
-                .unwrap()
-                .get("missing")
-                .map(Node::to_value),
+            layer0.get("transitionOut").unwrap().get("missing").map(Node::to_value),
             Some(Value::Bool(true))
         );
         let main_layers = match root
@@ -3291,9 +3394,6 @@ mod reconcile_missing_tests {
             NodeKind::Array(a) => a,
             _ => panic!("main fx"),
         };
-        assert!(
-            main_fxs[0].get("missing").is_none(),
-            "nested comp effect cleared"
-        );
+        assert!(main_fxs[0].get("missing").is_none(), "nested comp effect cleared");
     }
 }

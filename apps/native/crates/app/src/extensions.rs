@@ -37,7 +37,7 @@ const HOT_HANDOFF: std::time::Duration = std::time::Duration::from_millis(500);
 const MENU_DEADLINE: std::time::Duration = std::time::Duration::from_millis(150);
 const OWNER: &str = "extension:";
 /// Commands v4 extensions register at run time: `extension.v4:<panel>:<id>`.
-const V4_COMMAND: &str = "extension.v4:";
+const V4_COMMAND: &str = pm_builtins::V4_COMMAND;
 const V4_OWNER: &str = "v4-extension:";
 /// `extension.v4theme:<extension>:<id>`: the person chooses a theme (the
 /// palette's Theme: …).
@@ -61,7 +61,13 @@ const V4_HEADER: &str = "extension.v4header:";
 /// Layer 1: menu bar items `extension.v4menubar:<panel>:<key>`.
 const V4_MENUBAR: &str = "extension.v4menubar:";
 /// Layer 2: interactive viewer tools `extension.v4tool:<panel>:<id>`.
-pub(crate) const V4_TOOL: &str = "extension.v4tool:";
+pub(crate) const V4_TOOL: &str = pm_builtins::V4_TOOL;
+/// Where an extension's keys sort; of the bindings for a chord the lowest
+/// answers first. A confined Store extension's come after every key of the
+/// app's own, the person's own extensions' after its everyday ones only.
+fn key_floor(store: bool) -> i32 {
+    if store { 1000 } else { 300 }
+}
 fn chrome_string(item: &Value, field: &str) -> Option<String> {
     item[field].as_str().map(str::to_owned)
 }
@@ -267,6 +273,8 @@ pub struct Extensions {
     /// The shell was last told the panels it lists are all in (`panels:ready`).
     panels_ready: bool,
     open_panels: BTreeSet<String>,
+    /// Panels currently visible on screen (active tab in each dock group).
+    shown_panels: BTreeSet<String>,
     /// Open panels with no body right now: tabs behind another.
     hidden: BTreeSet<String>,
     menu: Option<OpenMenu>,
@@ -313,8 +321,14 @@ pub struct Extensions {
     v4_theme_requested: Option<u64>,
     v4_themes: Vec<Value>,
     v4_themes_seen: u64,
-    /// Mounted v4 surface extensions by title, with the source they run.
-    pub(crate) surfaces: BTreeMap<String, (String, String)>,
+    /// Mounted v4 realms and their source hashes. Only panel owners have a title.
+    pub(crate) surfaces: BTreeMap<String, (Option<String>, String)>,
+    /// Closed pure-panel v4 surface extensions deferred until opened:
+    /// `id -> (title, source_hash, graph)`.
+    pub(crate) deferred_surfaces: BTreeMap<String, (String, String, Value)>,
+    /// Compiled graphs of mounted pure-panel v4 extensions so closing them can
+    /// park (unmount) their V8 isolate and return them to `deferred_surfaces`.
+    pure_panel_graphs: BTreeMap<String, Value>,
     native_loading: usize,
     native_epoch: Arc<()>,
     native_seen: bool,
@@ -342,8 +356,10 @@ pub struct Extensions {
     faces: Vec<pm_compat_host::PageFace>,
     /// Faces asked for, resolved or not: each is resolved once.
     face_keys: BTreeSet<(String, u16, bool)>,
-    /// Every face given to this window's pages: a page made again gets them.
-    page_faces: Vec<pm_compat_host::PageFace>,
+    /// Faces queued while no WebKit compat page is open; resolved on demand
+    /// when `open_page` creates a page (avoids copying 25+ MB system fonts
+    /// into memory when no compat page exists).
+    pending_faces: Vec<(String, u16, bool)>,
     /// When the window's page was last made again after it stopped.
     page_rebuilds: Vec<std::time::Instant>,
     /// Contributed definitions, pinned per generation for viewers and exports.
@@ -357,6 +373,8 @@ pub struct Extensions {
     stage_sent: Option<Option<[i64; 8]>>,
     /// The viewer frame last told to the realm (its stamp's sequence).
     presented: Option<u64>,
+    presented_revision: Option<u64>,
+    presented_at: Option<std::time::Instant>,
     /// `inspector.focusText`'s layer, for Properties once its view exists.
     pub(crate) focus_text: Option<String>,
     /// The project whose open waits for effects its extensions are loading,
@@ -401,6 +419,7 @@ impl Default for Extensions {
             parked: BTreeSet::new(),
             panels_ready: false,
             open_panels: BTreeSet::new(),
+            shown_panels: BTreeSet::new(),
             hidden: BTreeSet::new(),
             menu: None,
             choice: None,
@@ -438,9 +457,11 @@ impl Default for Extensions {
             v4_themes_seen: 0,
             faces: vec![],
             face_keys: BTreeSet::new(),
-            page_faces: Vec::new(),
+            pending_faces: Vec::new(),
             page_rebuilds: Vec::new(),
             surfaces: BTreeMap::new(),
+            deferred_surfaces: BTreeMap::new(),
+            pure_panel_graphs: BTreeMap::new(),
             native_loading: 0,
             native_epoch: Arc::new(()),
             native_seen: false,
@@ -465,6 +486,8 @@ impl Default for Extensions {
             stage_used: false,
             stage_sent: None,
             presented: None,
+            presented_revision: None,
+            presented_at: None,
             focus_text: None,
             settle_after: None,
             awaiting: Default::default(),
@@ -484,6 +507,8 @@ impl Extensions {
     /// A new panel runtime has none of the old runtime's mounted surfaces.
     pub(crate) fn panel_runtime_changed(&mut self) {
         self.surfaces.clear();
+        self.deferred_surfaces.clear();
+        self.pure_panel_graphs.clear();
         self.forks.clear();
         self.panel_replacements.clear();
         self.replaced_dock_tabs.clear();
@@ -522,12 +547,18 @@ impl Extensions {
             .cloned()
             .collect()
     }
+    fn native_panels(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.surfaces.iter()
+            .filter_map(|(id, (title, _))| title.as_ref().map(|title| (id, title)))
+            .chain(self.deferred_surfaces.iter().map(|(id, (title, _, _))| (id, title)))
+    }
+
     pub(crate) fn result_panels(&self) -> Vec<Value> {
         let mut pairs = BTreeSet::new();
         for (panel, (extension, _)) in &self.stores {
             pairs.insert((extension.clone(), panel.clone()));
         }
-        for panel in self.surfaces.keys() {
+        for (panel, _) in self.native_panels() {
             pairs.insert((panel.clone(), panel.clone()));
         }
         for (extension, (panel, _)) in &self.forks {
@@ -1030,6 +1061,9 @@ impl Controller {
             crate::mcp_services::set_resources(doc_id, Some(self.extensions.resources.clone()));
         }
         self.extensions.overrides = Some(rasters);
+        if let Some(runtime) = &self.builtins.runtime {
+            runtime.confine_store(host.store_admission());
+        }
         self.extensions.host = Some(host);
         self.extensions.project = Some(project_name);
         self.wire_effect_desk();
@@ -1243,7 +1277,8 @@ impl Controller {
             Some("import") => match request["file"].as_str().and_then(|t| t.parse::<u64>().ok()) {
                 Some(file) => {
                     let definition = request["layerDefinition"].as_str().map(str::to_owned);
-                    self.import_for_extension(token, file, definition, cx)
+                    let kind = request["type"].as_str().unwrap_or_default().to_owned();
+                    self.import_for_extension(token, file, definition, kind, cx)
                 }
                 None => {
                     if let Some(host) = &self.extensions.host {
@@ -1585,6 +1620,20 @@ impl Controller {
                 .iter()
                 .any(|s| s["id"] == id && source(s).as_deref() == Some(hash))
         };
+        let gone_deferred: Vec<String> = self
+            .extensions
+            .deferred_surfaces
+            .iter()
+            .filter(|(id, (_, hash, _))| !still(id, hash))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &gone_deferred {
+            self.extensions.deferred_surfaces.remove(id);
+            if !wanted.iter().any(|s| s["id"] == id.as_str()) {
+                let shell = self.host.borrow();
+                shell.send_command(&format!("panel:remove:{id}"), vec![]);
+            }
+        }
         let gone: Vec<String> = self
             .extensions
             .surfaces
@@ -1593,6 +1642,7 @@ impl Controller {
             .map(|(id, _)| id.clone())
             .collect();
         for id in &gone {
+            self.extensions.pure_panel_graphs.remove(id);
             let Some(rebuilt) = wanted.iter().find(|s| s["id"] == id.as_str()) else {
                 self.builtins.forget_surface(id);
                 self.extensions.surfaces.remove(id);
@@ -1607,12 +1657,15 @@ impl Controller {
                 continue;
             };
             // A new version: the old one hands over `api.hot.data`, then goes.
-            let title = rebuilt["manifest"]["name"]
-                .as_str()
-                .unwrap_or(id)
-                .to_owned();
+            let title = surface_panel_title(rebuilt, id);
             let hash = source(rebuilt).unwrap_or_default();
+            let pure_panel = title.is_some() && !surface_has_background_contributions(rebuilt);
             self.extensions.surfaces.insert(id.clone(), (title, hash));
+            if pure_panel {
+                self.extensions
+                    .pure_panel_graphs
+                    .insert(id.clone(), rebuilt["graph"].clone());
+            }
             self.builtins.keep_surface(id);
             let (runtime, extension, graph) =
                 (runtime.clone(), id.clone(), rebuilt["graph"].clone());
@@ -1684,7 +1737,9 @@ impl Controller {
             let Some(id) = surface["id"].as_str().map(str::to_owned) else {
                 continue;
             };
-            if self.extensions.surfaces.contains_key(&id) || self.extensions.forks.contains_key(&id)
+            if self.extensions.surfaces.contains_key(&id)
+                || self.extensions.forks.contains_key(&id)
+                || self.extensions.deferred_surfaces.contains_key(&id)
             {
                 continue;
             }
@@ -1715,11 +1770,28 @@ impl Controller {
                 self.await_panel(panel.into(), id, ticket, cx);
                 continue;
             }
-            let title = surface["manifest"]["name"]
-                .as_str()
-                .unwrap_or(&id)
-                .to_owned();
+            let title = surface_panel_title(&surface, &id);
+            let is_open = self.extensions.open_panels.contains(&id);
+            let is_shown = self.extensions.shown_panels.contains(&id);
+            let newly_published = title.is_some()
+                && self.extensions.mounted_once.insert(id.clone())
+                && self.extensions.booted;
+            // Activation-only realms must run even if no dock is visible.
+            let pure_panel = title.is_some() && !surface_has_background_contributions(&surface);
+            if pure_panel && !is_shown && !newly_published
+                && let Some(title) = &title
+            {
+                self.extensions
+                    .deferred_surfaces
+                    .insert(id, (title.clone(), hash, surface["graph"].clone()));
+                continue;
+            }
             self.extensions.surfaces.insert(id.clone(), (title, hash));
+            if pure_panel {
+                self.extensions
+                    .pure_panel_graphs
+                    .insert(id.clone(), surface["graph"].clone());
+            }
             let (runtime, extension, graph) =
                 (runtime.clone(), id.clone(), surface["graph"].clone());
             let ticket = cx
@@ -1728,18 +1800,25 @@ impl Controller {
             self.await_panel(id.clone(), id.clone(), ticket, cx);
             // Give a new panel a place without selecting it over the tab
             // the user is working in.
-            if self.extensions.mounted_once.insert(id.clone())
-                && self.extensions.booted
-                && !self.extensions.open_panels.contains(&id)
-            {
+            if newly_published && !is_open {
                 self.host
                     .borrow()
                     .send_command(&format!("panel:restore:{id}"), vec![]);
             }
         }
+        let was_booted = self.extensions.booted;
         self.extensions.booted |= ready;
         if self.extensions.booted && self.extensions.suspended.is_empty() {
             self.tell_panels_ready(true);
+        }
+        if !was_booted && self.extensions.booted {
+            // Reclaim transient startup allocations (project JSON Value parse,
+            // extension compilation, initial panel boot) once the window settles.
+            cx.background_executor()
+                .spawn(async move {
+                    pm_engine_service::memory::pressure_relief();
+                })
+                .detach();
         }
     }
     /// The panel shows once its first commit is accepted; a failure says whose.
@@ -1758,7 +1837,9 @@ impl Controller {
                 .agent_panel_builds
                 .values()
                 .any(|b| b.target.as_deref() == Some(panel.as_str()));
-        if building {
+        let surface = self.extensions.surfaces.get(&source);
+        let surface_hash = surface.map(|(_, hash)| hash.clone());
+        if building && !matches!(surface, Some((None, _))) {
             self.panel_builds.entry(panel.clone()).or_default();
         } else {
             self.panel_builds.remove(&panel);
@@ -1812,7 +1893,15 @@ impl Controller {
                     Err(error) => {
                         v.builtins.forget_surface(&panel);
                         v.message = format!("{source} could not start: {error}");
-                        if current_toolbar && let Some(host) = &v.extensions.host {
+                        // Verification reads the extension's current health, never
+                        // the window's historical log of unrelated failures.
+                        let current_surface = Arc::ptr_eq(&v.extensions.native_epoch, &epoch)
+                            && surface_hash.as_ref().is_some_and(|hash| {
+                                v.extensions.surfaces.get(&source).is_some_and(|(_, h)| h == hash)
+                            });
+                        if (current_toolbar || current_surface)
+                            && let Some(host) = &v.extensions.host
+                        {
                             host.report_native_health(&source, json!({"state":"activation-error", "error":error.to_string()}));
                         }
                     }
@@ -1937,11 +2026,8 @@ impl Controller {
         } else if self.extensions.suspended.is_empty() {
             self.tell_panels_ready(self.extensions.booted);
         }
-        let surfaces = self
-            .extensions
-            .surfaces
-            .iter()
-            .map(|(id, (title, _))| (id.clone(), title.clone()));
+        let surfaces = self.extensions.native_panels()
+            .map(|(id, title)| (id.clone(), title.clone()));
         let contributed: Vec<_> = panels.iter().cloned().chain(surfaces).collect();
         crate::panel_titles::remember_titles(&self.profile, &contributed);
         self.extensions.contributed = contributed;
@@ -1983,7 +2069,8 @@ impl Controller {
                     chord: binding["chord"].as_str()?.to_owned(),
                     command: format!("{COMMAND}{command}"),
                     args: binding["args"].as_array().cloned().unwrap_or_default(),
-                    priority: binding["priority"].as_i64().unwrap_or(0) as i32 + 300,
+                    priority: key_floor(binding["store"].is_string())
+                        + binding["priority"].as_i64().unwrap_or(0) as i32,
                     in_fields: binding["inFields"] == true,
                     repeat: binding["repeat"] == true,
                     loose: binding["looseModifiers"] == true,
@@ -2624,8 +2711,14 @@ impl Controller {
         self.extensions
             .surfaces
             .get(id)
-            .or_else(|| self.extensions.forks.get(id))
             .map(|(_, hash)| hash.clone())
+            .or_else(|| self.extensions.forks.get(id).map(|(_, hash)| hash.clone()))
+            .or_else(|| {
+                self.extensions
+                    .deferred_surfaces
+                    .get(id)
+                    .map(|(_, hash, _)| hash.clone())
+            })
             .unwrap_or_default()
     }
     /// A registered theme's key: `<extension>:<id>`.
@@ -2701,6 +2794,7 @@ impl Controller {
         let bindings: Vec<Binding> = list
             .iter()
             .filter_map(|c| {
+                let store = runtime.is_confined(c["panel"].as_str().unwrap_or_default());
                 Some(Binding {
                     id: format!("{V4_OWNER}{}", target(c)),
                     // As the keymap writes chords: "P" and "Shift+R" are "p"
@@ -2708,7 +2802,7 @@ impl Controller {
                     chord: pm_shell::keymap::normalize(c["key"].as_str()?)?,
                     command: target(c),
                     args: vec![],
-                    priority: 300,
+                    priority: key_floor(store),
                     in_fields: false,
                     repeat: false,
                     loose: false,
@@ -3041,7 +3135,7 @@ impl Controller {
                         chord: chord.to_owned(),
                         command: cmd,
                         args: vec![],
-                        priority: 300,
+                        priority: key_floor(runtime.is_confined(panel)),
                         in_fields: false,
                         repeat: false,
                         loose: false,
@@ -3243,6 +3337,19 @@ impl Controller {
         if wanted.is_empty() {
             return;
         }
+        // Defer resolving full sfnt font blobs until a WebKit compat page
+        // actually opens; otherwise system variable fonts (25+ MB each) sit in
+        // RAM unused while only native GPUI/v4 panels are open.
+        if self.extensions.views.borrow().is_empty() {
+            self.extensions.pending_faces.extend(wanted);
+            return;
+        }
+        self.load_page_fonts(wanted, cx);
+    }
+    fn load_page_fonts(&mut self, wanted: Vec<(String, u16, bool)>, cx: &mut Context<Self>) {
+        if wanted.is_empty() {
+            return;
+        }
         let keys: Vec<String> = wanted
             .iter()
             .map(|(family, weight, italic)| format!("{family}|{weight}|{}", u8::from(*italic)))
@@ -3256,7 +3363,6 @@ impl Controller {
                 for page in v.extensions.views.borrow().values() {
                     let _ = page.borrow_mut().add_fonts(&faces);
                 }
-                v.extensions.page_faces.extend(faces.iter().cloned());
                 // A face the registry could not give is settled now: no page
                 // will load it, and whoever waits for it stops waiting.
                 let unresolved: Vec<Value> = keys
@@ -3409,6 +3515,10 @@ impl Controller {
             .views
             .borrow_mut()
             .insert(key.clone(), page.clone());
+        if !self.extensions.pending_faces.is_empty() {
+            let pending = std::mem::take(&mut self.extensions.pending_faces);
+            self.load_page_fonts(pending, cx);
+        }
         let views = self.extensions.views.clone();
         let owners = self.extensions.owners.clone();
         let mut shell = self.host.borrow_mut();
@@ -3630,7 +3740,20 @@ impl Controller {
         if self.extensions.presented == Some(frame.stamp.sequence) {
             return;
         }
+        let now = std::time::Instant::now();
+        let same_rev = self.extensions.presented_revision == Some(frame.stamp.revision);
+        if self.playing()
+            && same_rev
+            && self
+                .extensions
+                .presented_at
+                .is_some_and(|at| now.duration_since(at) < std::time::Duration::from_millis(250))
+        {
+            return;
+        }
         self.extensions.presented = Some(frame.stamp.sequence);
+        self.extensions.presented_revision = Some(frame.stamp.revision);
+        self.extensions.presented_at = Some(now);
         let time = frame.time.get() as f64 / pm_protocol::common::TICKS_PER_SECOND as f64;
         host.frame_presented(json!({
             "time": time,
@@ -3640,7 +3763,46 @@ impl Controller {
     }
     /// The realm needs to hear when a body becomes visible, but never gets
     /// a second stream of moving rects alongside the page's placement batch.
-    pub fn finish_extension_layout(&mut self, shown: &[&str]) {
+    pub fn finish_extension_layout(&mut self, shown: &[&str], cx: &mut Context<Self>) {
+        self.extensions.shown_panels = shown.iter().map(|id| (*id).to_owned()).collect();
+        // On-demand mount for any deferred pure-panel v4 extension that just became visible.
+        let to_mount: Vec<String> = shown
+            .iter()
+            .filter(|id| self.extensions.deferred_surfaces.contains_key(**id))
+            .map(|id| (*id).to_owned())
+            .collect();
+        for id in to_mount {
+            self.ensure_surface_mounted(&id, cx);
+        }
+        // Park pure-panel v4 extensions hidden behind another tab or closed.
+        let to_park: Vec<String> = self
+            .extensions
+            .pure_panel_graphs
+            .keys()
+            .filter(|id| !shown.contains(&id.as_str()))
+            .cloned()
+            .collect();
+        if !to_park.is_empty()
+            && let Some(runtime) = self.builtins.runtime.clone()
+        {
+            for id in to_park {
+                if let (Some((Some(title), hash)), Some(graph)) = (
+                    self.extensions.surfaces.remove(&id),
+                    self.extensions.pure_panel_graphs.remove(&id),
+                ) {
+                    self.builtins.forget_surface(&id);
+                    self.extensions
+                        .deferred_surfaces
+                        .insert(id.clone(), (title, hash, graph));
+                    let runtime = runtime.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            runtime.unmount_extension(&id);
+                        })
+                        .detach();
+                }
+            }
+        }
         self.sync_viewport();
         self.sync_viewer_stage();
         let Some(host) = &self.extensions.host else {
@@ -3659,8 +3821,31 @@ impl Controller {
             }
         }
     }
+    /// Mount a deferred pure-panel v4 surface immediately when opened or requested.
+    pub(crate) fn ensure_surface_mounted(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some((title, hash, graph)) = self.extensions.deferred_surfaces.remove(id) else {
+            return;
+        };
+        let Some(runtime) = self.builtins.runtime.clone() else {
+            self.extensions
+                .deferred_surfaces
+                .insert(id.to_owned(), (title, hash, graph));
+            return;
+        };
+        self.extensions
+            .surfaces
+            .insert(id.to_owned(), (Some(title), hash));
+        self.extensions
+            .pure_panel_graphs
+            .insert(id.to_owned(), graph.clone());
+        let extension = id.to_owned();
+        let ticket = cx
+            .background_executor()
+            .spawn(async move { runtime.mount_extension(&extension, &graph, None) });
+        self.await_panel(id.to_owned(), id.to_owned(), ticket, cx);
+    }
     /// The workspace closed a contributed panel: unmount it in the realm.
-    pub fn sync_extension_panels(&mut self, open: &[&str]) {
+    pub fn sync_extension_panels(&mut self, open: &[&str], cx: &mut Context<Self>) {
         self.extensions.open_panels = open.iter().map(|id| (*id).to_owned()).collect();
         let closed: Vec<String> = self
             .extensions
@@ -3671,6 +3856,47 @@ impl Controller {
             .collect();
         for id in closed {
             self.close_extension_panel(&id);
+        }
+        // On-demand mount for any deferred pure-panel v4 extension that is both open and shown.
+        let to_mount: Vec<String> = open
+            .iter()
+            .filter(|id| {
+                self.extensions.shown_panels.contains(**id)
+                    && self.extensions.deferred_surfaces.contains_key(**id)
+            })
+            .map(|id| (*id).to_owned())
+            .collect();
+        for id in to_mount {
+            self.ensure_surface_mounted(&id, cx);
+        }
+        // Park (unmount) any pure-panel v4 extension whose panel was just closed.
+        let to_park: Vec<String> = self
+            .extensions
+            .pure_panel_graphs
+            .keys()
+            .filter(|id| !open.contains(&id.as_str()))
+            .cloned()
+            .collect();
+        if !to_park.is_empty()
+            && let Some(runtime) = self.builtins.runtime.clone()
+        {
+            for id in to_park {
+                if let (Some((Some(title), hash)), Some(graph)) = (
+                    self.extensions.surfaces.remove(&id),
+                    self.extensions.pure_panel_graphs.remove(&id),
+                ) {
+                    self.builtins.forget_surface(&id);
+                    self.extensions
+                        .deferred_surfaces
+                        .insert(id.clone(), (title, hash, graph));
+                    let runtime = runtime.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            runtime.unmount_extension(&id);
+                        })
+                        .detach();
+                }
+            }
         }
     }
     fn close_extension_panel(&mut self, id: &str) {
@@ -3805,9 +4031,6 @@ impl Controller {
         }
         eprintln!("extension page: made again, its panels replayed");
         self.open_page(String::new(), view, cx);
-        if let Some(page) = self.extensions.views.borrow().get("") {
-            let _ = page.borrow_mut().add_fonts(&self.extensions.page_faces);
-        }
         if let Some(host) = &self.extensions.host {
             host.replay_page(view);
         }
@@ -3820,8 +4043,143 @@ const STOPS_PAGE: &[&str] = &["compat_applier_stopped"];
 /// How often a minute a stopped page is made again.
 const PAGE_REBUILDS: usize = 3;
 
+fn surface_panel_title(surface: &Value, id: &str) -> Option<String> {
+    (surface["hasPanel"] == true)
+        .then(|| surface["manifest"]["name"].as_str().unwrap_or(id).to_owned())
+}
+
+/// Returns true if a v4 extension manifest or compiled module graph may
+/// register global/background contributions (commands, themes, effects,
+/// transitions, layers, menus, overlays, timeline chrome/painters, toolbar,
+/// status bar, panel headers, tools, slots, events, or panel replacements).
+/// Extensions returning false are pure panel UIs whose V8 isolate can be
+/// deferred until the user opens the panel.
+fn surface_has_background_contributions(surface: &Value) -> bool {
+    let manifest = &surface["manifest"];
+    if manifest["replaces"].is_string() {
+        return true;
+    }
+    if let Some(contributes) = manifest.get("contributes")
+        && let Some(obj) = contributes.as_object()
+        && obj.keys().any(|k| k != "panels")
+    {
+        return true;
+    }
+    let Some(sources) = surface["graph"]["sources"].as_object() else {
+        return true;
+    };
+    const MARKERS: &[&str] = &[
+        "commands.",
+        "themes.",
+        "effects.",
+        "transitions.",
+        "layers.register",
+        "layers.set",
+        "menus.",
+        "menuBar.",
+        "overlays.",
+        "timeline.chrome",
+        "timeline.paint",
+        "timeline.register",
+        "toolbar.",
+        "statusBar.",
+        "panelHeader.",
+        "tools.register",
+        "tools.set",
+        "slots.",
+        "events.on",
+        "events.subscribe",
+        "panels.replace",
+        "registerCommand",
+        "registerTheme",
+        "registerEffect",
+        "registerTransition",
+        "registerLayer",
+        "registerMenu",
+        "registerOverlay",
+        "registerTool",
+        "registerPainter",
+        "effects.set",
+        "transitions.set",
+        "commands.set",
+        "themes.set",
+        "toolbar.set",
+        "toolbar.declare",
+        "statusBar.set",
+        "panelHeader.set",
+        "menuBar.set",
+        "slot.commit",
+        "slot.validate",
+        "overlay.set",
+        "painter.set",
+        "timeline.set",
+        "{ effects",
+        "{ commands",
+        "{ themes",
+        "{ toolbar",
+        "{ statusBar",
+        "{ panelHeader",
+        "{ menuBar",
+        "{ menus",
+        "{ overlays",
+        "{ timeline",
+        "{ tools",
+        "{ slots",
+        "{ transitions",
+        "{ events",
+        "export const definition",
+    ];
+    for source in sources.values() {
+        let Some(code) = source.as_str() else {
+            return true;
+        };
+        if MARKERS.iter().any(|marker| code.contains(marker)) {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
+    /// Every key the app has answers before a Store extension bound to the
+    /// same one, and a Store extension's key still works where the app has none.
+    #[test]
+    fn a_store_extension_never_answers_a_key_of_the_apps_own_first() {
+        use pm_shell::keyboard::{Binding, Effect, Key, Resolver, shipped};
+        let first = |chord: &str, store: bool| {
+            let mut resolver = Resolver::new();
+            resolver.bindings.push(Binding {
+                id: "extension:tally.mark".into(),
+                chord: chord.into(),
+                command: "extension.command:tally.mark".into(),
+                args: vec![],
+                priority: super::key_floor(store),
+                in_fields: false,
+                repeat: false,
+                loose: false,
+            });
+            let effects = resolver.submit(Key {
+                token: 1,
+                chord: chord.into(),
+                field: false,
+                repeat: false,
+                up: false,
+                compat: false,
+            });
+            match effects.as_slice() {
+                [Effect::Dispatch { command, .. }] => command.clone(),
+                other => panic!("{chord}: {other:?}"),
+            }
+        };
+        assert_eq!(first("cmd+shift+.", true), "agent.pause");
+        assert_eq!(first("ctrl+alt+shift+j", true), "extension.command:tally.mark");
+        for binding in shipped() {
+            assert!(binding.priority < super::key_floor(true), "{binding:?}");
+        }
+        // The person's own extensions keep the place they have.
+        assert_eq!(super::key_floor(false), 300);
+    }
     /// What a window pins comes from one publication of the host: the
     /// definitions published while an extension was still loading stay a
     /// load in progress however far the host has moved on since, so a frame
@@ -4065,11 +4423,24 @@ const PARK_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 mod recovered_runtime_tests {
     use super::Extensions;
     #[test]
+    fn effect_realms_stay_loaded_without_dock_or_result_panels() {
+        use serde_json::json;
+        let mut extensions = Extensions::default();
+        for (id, has_panel) in [("glow", false), ("levels", true)] {
+            let title = super::surface_panel_title(&json!({"hasPanel":has_panel}), id);
+            extensions.surfaces.insert(id.into(), (title, "hash".into()));
+        }
+        assert_eq!(extensions.surfaces.len(), 2);
+        assert_eq!(extensions.native_panels().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["levels"]);
+        assert_eq!(extensions.result_panels(), [json!({"extensionId":"levels","panelId":"levels"})]);
+    }
+
+    #[test]
     fn recovery_replays_discovery_when_the_panel_runtime_arrives_or_restarts() {
         let mut extensions = Extensions::default();
         // Discovery can publish while Recover is awaiting the person's answer.
         extensions.seen = 7;
-        extensions.surfaces.insert("motion-notes".into(), ("Motion Notes".into(), "hash".into()));
+        extensions.surfaces.insert("motion-notes".into(), (Some("Motion Notes".into()), "hash".into()));
         extensions.forks.insert("custom-timeline".into(), ("timeline".into(), "hash".into()));
         extensions.panel_runtime_changed();
         assert!(extensions.forks.is_empty());
@@ -4080,7 +4451,7 @@ mod recovered_runtime_tests {
         assert_ne!(extensions.seen, 7);
         // The next project-runtime rebuild must retry these same definitions.
         extensions.seen = 7;
-        extensions.surfaces.insert("pexels".into(), ("Pexels".into(), "hash".into()));
+        extensions.surfaces.insert("pexels".into(), (Some("Pexels".into()), "hash".into()));
         extensions.panel_runtime_changed();
         assert_eq!(extensions.seen, 0);
         assert!(extensions.surfaces.is_empty());

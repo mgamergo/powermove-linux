@@ -251,9 +251,10 @@ pub fn animation(path: &Path) -> Result<Option<Animation>> {
     let Some(source) = animation_frames(path)? else {
         return Ok(None);
     };
+    const MAX_SEQUENCE_FRAMES: usize = 4096;
     let mut delays = Vec::new();
     for frame in source.frames {
-        if delays.len() == super::animation::MAX_SEQUENCE_FRAMES {
+        if delays.len() == MAX_SEQUENCE_FRAMES {
             return Err(MediaError::invalid("too many animation frames"));
         }
         let (ms, denominator) = frame.map_err(image_error)?.delay().numer_denom_ms();
@@ -345,6 +346,36 @@ pub fn read_still(
 
 pub fn has_gain_map(_path: &Path) -> Result<bool> {
     Ok(false)
+}
+
+/// Header-only probe for viewer preview eligibility: returns oriented
+/// `(width, height, depth_bits)` without decoding pixels.
+pub fn preview_probe(path: &Path) -> Option<(u32, u32, u8)> {
+    use image::ImageDecoder as _;
+    use image::metadata::Orientation;
+    let mut decoder = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .into_decoder()
+        .ok()?;
+    let (w, h) = decoder.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let color = decoder.color_type();
+    let channels = u16::from(color.channel_count()).max(1);
+    let depth = (color.bits_per_pixel() / channels) as u8;
+    let swapped = matches!(
+        decoder.orientation().ok(),
+        Some(
+            Orientation::Rotate90FlipH
+                | Orientation::Rotate90
+                | Orientation::Rotate270FlipH
+                | Orientation::Rotate270
+        )
+    );
+    Some(if swapped { (h, w, depth) } else { (w, h, depth) })
 }
 
 pub fn read_preview(path: &Path, pool: &FramePool, max_edge: u32) -> Result<StillImage> {

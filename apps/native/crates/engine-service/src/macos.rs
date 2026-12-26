@@ -5367,8 +5367,6 @@ mod worker_tests {
             )
             .unwrap();
         let preview = Snapshot {
-            #[cfg(feature = "kernel")]
-            extension_bundle: Default::default(),
             doc_id: base.doc_id,
             revision: base.revision + 1,
             document: Arc::new(document),
@@ -8223,8 +8221,6 @@ mod worker_tests {
             .snapshot
             .clone();
         let next = |rev: u64| Snapshot {
-            #[cfg(feature = "kernel")]
-            extension_bundle: Default::default(),
             doc_id: base.doc_id,
             revision: rev,
             document: base.document.clone(),

@@ -174,7 +174,7 @@ pub(crate) fn flat_view_snapshot(p: &pm_kernel::Published) -> pm_kernel::documen
     let Some(layers) = root.lookup(&path) else {
         return snapshot;
     };
-    let Ok(layers) = pm_scene3d::from_model(layers) else {
+    let Ok(layers) = pm_scene3d::from_model(&layers.to_value()) else {
         return snapshot;
     };
     let Some(layers) = layers.as_array() else {

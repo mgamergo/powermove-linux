@@ -137,17 +137,6 @@ impl ResourceFeed {
         feed.viewers.push(std::sync::Arc::new(viewer.clone()));
         Ok(viewer)
     }
-    /// The viewer draws this feed's resources from now on (one already
-    /// drawing; a new one is placed with [`crate::EngineService::viewer_fed`]).
-    #[cfg(target_os = "macos")]
-    pub fn attach(&self, viewer: &crate::Viewer) -> anyhow::Result<()> {
-        let mut feed = self.0.lock().unwrap();
-        feed.viewers.retain(|attached| attached.live());
-        viewer.resources(feed.current.clone())?;
-        feed.viewers.push(std::sync::Arc::new(viewer.clone()));
-        Ok(())
-    }
-
     /// Attach any platform-neutral consumer. The current snapshot is delivered
     /// while the feed lock is held, before the consumer is registered, so a
     /// publication can never pass between placement and attachment.

@@ -349,11 +349,7 @@ pub(crate) trait TakesPanelController: Sized + 'static {
         .detach();
     }
 }
-
-#[cfg(any(
-    target_os = "macos",
-    target_os = "linux"
-))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl TakesPanelController for crate::session::Controller {
     fn takes_kernel(&self) -> KernelHandle {
         self.kernel.clone()
@@ -402,11 +398,7 @@ impl crate::session::Controller {
     }
 }
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
+use pm_kernel::locks::now_ms;
 fn unique() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);

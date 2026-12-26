@@ -37,13 +37,14 @@ departs from the standard, the standard wins. Cleanups against today are rows in
    SDR transfers are extended, so superwhites and sub-blacks survive for
    every reading; only 8-bit storage or display clips them. PQ and HLG
    are clipped to their 0..1 domain before the tone map.
-5. **HDR.** In an SDR project, PQ and HLG video default to the reference
-   conversion selected on 2026-12-02. PQ maps display luminance from 1000
-   to 200 cd/m² with BT.2390. HLG uses scene light, a weighted blend of
-   luminance and the brightest component, and a BT.1886 black offset.
-   Each clip keeps its explicit tone mapping choice. HDR stills default to
-   perceptual mapping. In an HDR project the engine keeps source light.
-   Unsupported readings report a named capability failure.
+5. **HDR** (owner decision of 2026-12-02). In an SDR project, PQ and HLG
+   video take the reference conversion (`pm_color::reference`): macOS's own
+   HDR to SDR conversion, which ignores the stated mastering peak. HDR
+   stills and image sequences keep HDR-2's perceptual conversion
+   (`pm_color::perceptual`). `hdr.md` states the rule, also for proxies.
+   Unsupported HDR readings
+   report a named capability failure; the native-engine setting never
+   silently routes a frame to the legacy renderer.
 6. **Store.** The converted frame is stored at the project's working
    format, and never below half float for 10-bit or HDR sources.
 
@@ -74,6 +75,8 @@ gamut SDR, PQ/HLG, ProRes) at 8, 16 and 32 bits, and compares it with an
 f64 conversion of the decoded Y′CbCr and with today's paused and playing
 captures. The engine must be within its stated bound at each depth and
 at least as close as both captures, on average and on flat-chroma pixels.
+PQ and HLG have no capture bar: the captures predate the reference
+conversion, so only its independent f64 statement judges them.
 The reference shares no colour code with the engine (`pm-reference`,
 docs/engine/gate-policy.md): readings are written by hand in `cases.json`,
 and `pm-reference/tests/engine_formulas.rs` ties pm-color's matrices, EETF

@@ -126,6 +126,23 @@ fn hash_name(name: &str, length: usize) -> bool {
     name.len() == length && name.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// A media thumbnail's poster, filmstrip, or one of its filmstrip or skim
+/// frames (`media_thumbs`): `<digest>` then nothing, `-strip`, `-f<n>` or `-s<n>`.
+fn media_thumbnail(name: &str) -> bool {
+    let Some((digest, part)) = name
+        .strip_suffix(".png")
+        .and_then(|name| name.split_at_checked(32))
+    else {
+        return false;
+    };
+    digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && (matches!(part, "" | "-strip")
+            || part
+                .strip_prefix("-f")
+                .or_else(|| part.strip_prefix("-s"))
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|byte| byte.is_ascii_digit())))
+}
+
 fn cached_file(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
@@ -140,20 +157,17 @@ fn cached_file(path: &Path) -> bool {
     {
         Some("objects") => content_named(name),
         Some("agent-thumbnails") => stemmed(32),
-        Some("media-thumbnails") => {
-            stemmed(32)
-                || name.strip_suffix(".png")
-                    .and_then(|stem| stem.split_once('-'))
-                    .is_some_and(|(digest, suffix)| {
-                        hash_name(digest, 32) && crate::media_thumbs::is_preview_suffix(suffix)
-                    })
-        }
+        Some("media-thumbnails") => media_thumbnail(name),
         Some("panel-covers-v1" | "panel-covers") => stemmed(64),
         Some(project) if project == "empty" || hash_name(project, 64) => {
-            stemmed(64) && matches!(
-                path.parent().and_then(Path::parent).and_then(Path::file_name).and_then(|n| n.to_str()),
-                Some("panel-covers-v1" | "panel-covers")
-            )
+            stemmed(64)
+                && matches!(
+                    path.parent()
+                        .and_then(Path::parent)
+                        .and_then(Path::file_name)
+                        .and_then(|n| n.to_str()),
+                    Some("panel-covers-v1" | "panel-covers")
+                )
         }
         Some("thumbnails" | "last-frame") if name.ends_with(".png") => {
             let stamp = path.with_extension("stamp");
@@ -223,7 +237,8 @@ fn clean_cache(
         let mut list = Vec::new();
         for folder in CACHE_FOLDERS {
             if let Some(root) = owned_dir(profile, folder) {
-                let covers = matches!(*folder, "media-cache/panel-covers-v1" | "caches/panel-covers");
+                let covers =
+                    matches!(*folder, "media-cache/panel-covers-v1" | "caches/panel-covers");
                 let mut directories = vec![root.clone()];
                 while let Some(directory) = directories.pop() {
                     for entry in children(&directory) {
@@ -231,15 +246,25 @@ fn clean_cache(
                             return Ok(0);
                         }
                         let path = entry.path();
-                        if covers && directory == root && entry.file_type().is_ok_and(|kind| kind.is_dir())
-                            && entry.file_name().to_str().is_some_and(|n| n == "empty" || hash_name(n, 64))
+                        if covers
+                            && directory == root
+                            && entry.file_type().is_ok_and(|kind| kind.is_dir())
+                            && entry
+                                .file_name()
+                                .to_str()
+                                .is_some_and(|n| n == "empty" || hash_name(n, 64))
                         {
                             directories.push(path);
-                        } else if cached_file(&path) && let Some(file) = File::read(path) {
+                        } else if cached_file(&path)
+                            && !crate::media_thumbs::in_use(&path)
+                            && let Some(file) = File::read(path)
+                        {
                             let stamp = if covers {
                                 File::read(file.path.with_extension("stamp")).filter(|stamp| {
-                                    stamp.len() == 64 && !pinned.contains(&stamp.path)
-                                        && fs::read_to_string(&stamp.path).is_ok_and(|s| hash_name(&s, 64))
+                                    stamp.len() == 64
+                                        && !pinned.contains(&stamp.path)
+                                        && fs::read_to_string(&stamp.path)
+                                            .is_ok_and(|s| hash_name(&s, 64))
                                 })
                             } else {
                                 None
@@ -276,7 +301,9 @@ fn clean_cache(
                 list.push(file);
             }
         }
-        let freed = prune_files(list, limit, |path| pinned.contains(path), idle)?;
+        // Asked again at each file: a project can load its thumbnails meanwhile.
+        let keep = |path: &Path| pinned.contains(path) || crate::media_thumbs::in_use(path);
+        let freed = prune_files(list, limit, keep, idle)?;
         for path in proxies.into_iter().filter(|path| !path.exists()) {
             if !idle() {
                 break;
@@ -484,6 +511,7 @@ fn clean_mcp(
 
 /// Called from the storage worker. A test calling this from the main thread
 /// gets a clear error before any profile IO.
+#[cfg(test)]
 pub(super) fn clean(
     profile: &Path,
     buckets: &BTreeSet<Bucket>,
@@ -721,6 +749,106 @@ mod tests {
         for suffix in ["s240", "f01", "poster"] {
             assert!(frame(suffix).is_file());
         }
+    }
+
+    /// A real thumbnail of a new picture, with the other files a video's has.
+    fn thumbnail(root: &Path, name: &str) -> (crate::media_thumbs::Item, [PathBuf; 6]) {
+        let dir = crate::media::cache_root(root).join("media-thumbnails");
+        let path = root.join(format!("{name}.png"));
+        image::RgbaImage::new(8, 8).save(&path).unwrap();
+        let item = crate::media_thumbs::Item {
+            asset: name.into(),
+            kind: "image".into(),
+            path,
+            at: None,
+        };
+        let (_, poster) = crate::media_thumbs::make(&dir, &item, None).unwrap();
+        let digest = poster.file_stem().unwrap().to_str().unwrap().to_owned();
+        let files = ["", "-strip", "-f0", "-f7", "-s0", "-s239"].map(|part| {
+            let file = dir.join(format!("{digest}{part}.png"));
+            fs::write(&file, "picture").unwrap();
+            file
+        });
+        (item, files)
+    }
+
+    fn clean_media(root: &Path, limit: u64, idle: &impl Fn() -> bool) {
+        let now = SystemTime::now();
+        clean_cache(root, limit, true, &BTreeSet::new(), now, idle).unwrap();
+    }
+
+    #[test]
+    fn media_thumbnail_cleanup_covers_filmstrips_and_skims_but_not_those_in_use() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, old) = thumbnail(root.path(), "old");
+        let (_, in_use) = thumbnail(root.path(), "in-use");
+        crate::media_thumbs::let_go(&old[0]);
+        let unrelated = [
+            "holiday-strip.png",
+            "0123456789abcdef-f0.png",
+            "0123456789abcdef0123456789abcdef-f.png",
+            "0123456789abcdef0123456789abcdef-s1a.png",
+            "0123456789abcdef0123456789abcdef-x1.png",
+            "0123456789abcdef0123456789abcdef-strip2.png",
+            "0123456789abcdef0123456789abcdef-strip.jpg",
+            "0123456789abcdef0123456789abcde\u{e9}-f0.png",
+        ]
+        .map(|name| {
+            let path = old[0].with_file_name(name);
+            fs::write(&path, "picture").unwrap();
+            path
+        });
+        clean_media(root.path(), 0, &|| true);
+        for path in &old {
+            assert!(!path.exists(), "{}", path.display());
+        }
+        for path in in_use.iter().chain(&unrelated) {
+            assert!(path.is_file(), "{}", path.display());
+        }
+    }
+
+    #[test]
+    fn media_thumbnails_loaded_during_cleanup_are_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, old) = thumbnail(root.path(), "old");
+        let (item, loaded) = thumbnail(root.path(), "loaded");
+        for path in &old {
+            let first = SystemTime::now() - Duration::from_secs(600);
+            let file = fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(first).unwrap();
+        }
+        crate::media_thumbs::let_go(&old[0]);
+        crate::media_thumbs::let_go(&loaded[0]);
+        // A project opens once cleanup has started removing files.
+        clean_media(root.path(), 0, &|| {
+            if old.iter().any(|path| !path.exists()) {
+                let dir = loaded[0].parent().unwrap();
+                crate::media_thumbs::make(dir, &item, None).unwrap();
+            }
+            true
+        });
+        for path in &old {
+            assert!(!path.exists(), "{}", path.display());
+        }
+        for path in &loaded {
+            assert!(path.is_file(), "{}", path.display());
+        }
+    }
+
+    #[test]
+    fn media_thumbnails_in_use_do_not_push_other_media_out() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, in_use) = thumbnail(root.path(), "in-use");
+        let objects = crate::media::cache_root(root.path()).join("objects");
+        fs::create_dir_all(&objects).unwrap();
+        let media = objects.join(format!("{}.mov", "a".repeat(64)));
+        fs::write(&media, "media").unwrap();
+        let limit = 10;
+        assert!(in_use.iter().map(|p| fs::metadata(p).unwrap().len()).sum::<u64>() > limit);
+        clean_media(root.path(), limit, &|| true);
+        assert!(media.is_file());
+        clean_media(root.path(), 0, &|| true);
+        assert!(!media.exists());
     }
 
     #[test]

@@ -1162,8 +1162,11 @@ impl MacWindowState {
                 let hz: isize = msg_send![screen, maximumFramesPerSecond];
                 self.frame_budget_seconds = 0.5 / hz.max(1) as f64;
                 let link = self.ca_display_link.as_ref().unwrap();
-                let range =
-                    objc2_quartz_core::CAFrameRateRange::new(hz as f32, hz as f32, hz as f32);
+                let range = objc2_quartz_core::CAFrameRateRange::new(
+                    24.0_f32.min(hz as f32),
+                    hz as f32,
+                    hz as f32,
+                );
                 let _: () = msg_send![&**link, setPreferredFrameRateRange: range];
                 let _: () = msg_send![&**link, setPaused: false];
                 return;
@@ -1222,6 +1225,9 @@ impl MacWindowState {
         let Some(moved) = self.direct_moved else {
             return;
         };
+        if crate::composition::never_waits(self.native_view.as_ptr() as usize) {
+            return;
+        }
         let idle = self.direct_source.as_mut().is_none_or(|source| source.idle());
         let waiting = self.force_render_pending || self.present_pending;
         if !crate::composition::leaves_direct(moved.elapsed(), waiting, idle) {
@@ -2614,7 +2620,12 @@ impl PlatformWindow for MacWindow {
                     (link, pending, false)
                 }
             };
-            match crate::composition::step(pace, link, pending, in_hand) {
+            let step = if pace == Pace::Link && crate::composition::never_waits(view) {
+                Step::EnterDirect
+            } else {
+                crate::composition::step(pace, link, pending, in_hand)
+            };
+            match step {
                 Step::Link => {}
                 Step::Direct => path = "direct",
                 Step::Defer => {
@@ -2644,6 +2655,13 @@ impl PlatformWindow for MacWindow {
             this.present_pending = true;
             drop(this);
             return trace("wait", false, 0.);
+        }
+        // Retry on the next refresh before acquiring a drawable or
+        // allocating scene buffers when the GPU is still using the pool.
+        if !forced && this.renderer.drawable_pool_busy() {
+            this.present_pending = true;
+            drop(this);
+            return trace("stall", false, 0.);
         }
         // A host that cannot say beforehand that it will move (it gave no
         // `composition::set_pending`) and moves under a CAMetalDisplayLink
@@ -4384,7 +4402,7 @@ unsafe extern "C" fn ca_display_link_step(view: &Objc2Object, _: Sel, link: &Obj
 }
 
 extern "C" fn step(view: *mut c_void) {
-    unsafe {
+    objc2::rc::autoreleasepool(|_| unsafe {
         let view = view as ObjcId;
         let window_state = get_window_state(&*view);
         let mut lock = window_state.lock();
@@ -4420,7 +4438,15 @@ extern "C" fn step(view: *mut c_void) {
                         lock.idle_cleanup = Some(lock.foreground_executor.spawn(async move {
                             timer.await;
                             if let Some(state) = weak.upgrade() {
-                                state.lock().renderer.release_idle_targets(IDLE_TARGETS);
+                                if state.lock().renderer.release_idle_targets(IDLE_TARGETS) {
+                                    unsafe extern "C" {
+                                        fn malloc_zone_pressure_relief(
+                                            zone: *mut std::ffi::c_void,
+                                            goal: usize,
+                                        ) -> usize;
+                                    }
+                                    malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+                                }
                             }
                         }));
                     }
@@ -4433,7 +4459,7 @@ extern "C" fn step(view: *mut c_void) {
             #[cfg(not(feature = "wgpu"))]
             lock.leave_direct();
         }
-    }
+    });
 }
 
 /// How long a window draws nothing before its intermediates go.

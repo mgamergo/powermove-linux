@@ -22,6 +22,8 @@ mod composition_sheet;
 mod editing_sheets;
 mod linux;
 mod linux_output;
+#[path = "linux_compile/region_attach.rs"]
+mod region_attach;
 mod scopes_panel;
 
 use surfaces::library as library_surface;

@@ -208,7 +208,6 @@ pub fn ops_to_value(ops: &[Op]) -> Value {
     Value::Array(ops.iter().map(Op::to_value).collect())
 }
 
-// ── Applying ────────────────────────────────────────────────────────────────
 
 /// Applies operations in place to a plain document (`None` is `undefined`).
 /// Returns whether the JSON-visible document changed.
@@ -216,99 +215,40 @@ pub fn apply_ops(root: &mut Option<Value>, ops: &[Op]) -> Result<bool, PatchErro
     apply_batch(root, ops, 0)
 }
 
-pub(crate) fn apply_batch<T: Tree + Send>(
+/// Applies a batch in order, each operation as [`apply_op`] applies it. A
+/// run of deletes on one array is one pass over it ([`delete_run`]), not a
+/// search of the array per delete.
+pub(crate) fn apply_batch<T: Tree>(
     root: &mut Option<T>,
     ops: &[Op],
     rev: u64,
 ) -> Result<bool, PatchError> {
     let mut changed = false;
     let mut index = 0;
-    for run in ops.chunk_by(|a, b| match (a, b) {
-        (Op::Delete { path: a, .. }, Op::Delete { path: b, .. })
-        | (Op::Insert { path: a, .. }, Op::Insert { path: b, .. }) => a == b,
-        _ => false,
-    }) {
-        if run.len() > 1
-            && let Some(node) = root.as_mut()
-            && structural(node, run[0].path(), index, rev, |items| {
-                Ok(apply_siblings(items, run, rev))
-            })?
-        {
-            changed = true;
-            index += run.len();
+    while index < ops.len() {
+        let length = match &ops[index] {
+            Op::Delete { path, .. } => ops[index..]
+                .iter()
+                .take_while(|op| matches!(op, Op::Delete { path: next, .. } if next == path))
+                .count(),
+            _ => 1,
+        };
+        if length == 1 {
+            changed |= apply_op(root, &ops[index], index, rev)?;
         } else {
-            // An invalid run must still apply its valid prefix and report
-            // the first error with the original operation index.
-            for op in run {
-                changed |= apply_op(root, op, index, rev)?;
-                index += 1;
-            }
+            let run = &ops[index..index + length];
+            let Some(node) = root.as_mut() else {
+                return Err(mismatch(index, "the document is undefined"));
+            };
+            let (removed, result) = structural(node, run[0].path(), index, rev, &mut |items| {
+                delete_run(items, run, index, rev)
+            });
+            changed |= removed;
+            result?;
         }
+        index += length;
     }
     Ok(changed)
-}
-
-/// Check the entire run before modifying the array. A deletion in stack
-/// order is undone by inserting at non-increasing indices. Merging those
-/// inserts backwards also restores equal-index records in the right order.
-fn apply_siblings<T: Tree + Send>(items: &mut Vec<T>, ops: &[Op], rev: u64) -> bool {
-    let mut positions = HashMap::with_capacity(items.len());
-    for (i, item) in items.iter().enumerate() {
-        let Some(id) = item.record_id() else {
-            return false;
-        };
-        if positions.insert(id, i).is_some() {
-            return false;
-        }
-    }
-    if matches!(ops[0], Op::Delete { .. }) {
-        let mut keep = vec![true; items.len()];
-        for op in ops {
-            let Op::Delete { id, .. } = op else {
-                unreachable!()
-            };
-            let Some(i) = positions.remove(id) else {
-                return false;
-            };
-            keep[i] = false;
-        }
-        let mut keep = keep.into_iter();
-        items.retain(|_| keep.next().unwrap());
-    } else {
-        if ops.len() > MAX_ARRAY_LENGTH.saturating_sub(items.len()) {
-            return false;
-        }
-        let mut limit = items.len();
-        for op in ops {
-            let Op::Insert { index, value, .. } = op else {
-                unreachable!()
-            };
-            let Some(id) = record_id(value) else {
-                return false;
-            };
-            let at = *index as usize;
-            if at > limit || positions.insert(id, at).is_some() {
-                return false;
-            }
-            limit = at;
-        }
-        let inserts = crate::parallel::map_records(ops, |op| {
-            let Op::Insert { index, value, .. } = op else {
-                unreachable!()
-            };
-            (*index as usize, T::create(value.json_normalized(), rev))
-        });
-        let mut old = std::mem::take(items).into_iter();
-        items.reserve(old.len() + ops.len());
-        let mut copied = 0;
-        for (at, value) in inserts.into_iter().rev() {
-            items.extend(old.by_ref().take(at - copied));
-            items.push(value);
-            copied = at;
-        }
-        items.extend(old);
-    }
-    true
 }
 
 fn mismatch(index: usize, message: impl Into<String>) -> PatchError {
@@ -320,7 +260,7 @@ fn mismatch(index: usize, message: impl Into<String>) -> PatchError {
 }
 
 /// One operation on any tree. Nodes that change are stamped with `rev`.
-fn apply_op<T: Tree>(
+pub(crate) fn apply_op<T: Tree>(
     root: &mut Option<T>,
     op: &Op,
     index: usize,
@@ -332,19 +272,28 @@ fn apply_op<T: Tree>(
     let Some(node) = root.as_mut() else {
         return Err(mismatch(index, "the document is undefined"));
     };
-    structural(node, op.path(), index, rev, |items| {
-        apply_to_array(items, op, index, rev)
-    })
+    let mut edit = |items: &mut Vec<T>| match apply_to_array(items, op, index, rev) {
+        Ok(changed) => (changed, Ok(())),
+        Err(error) => (false, Err(error)),
+    };
+    let (changed, result) = structural(node, op.path(), index, rev, &mut edit);
+    result.map(|()| changed)
 }
 
+/// Whether an edit changed its array, and how it ended: a run of deletes that
+/// fails part way has still removed the elements before the failure.
+type Edited = (bool, Result<(), PatchError>);
+
+/// Runs `edit` on the array at `path`, stamping it and the nodes above it
+/// with `rev` when it changed.
 fn structural<T: Tree>(
     node: &mut T,
     path: &[PathPart],
     index: usize,
     rev: u64,
-    update: impl FnOnce(&mut Vec<T>) -> Result<bool, PatchError>,
-) -> Result<bool, PatchError> {
-    let changed = match path.split_first() {
+    edit: &mut dyn FnMut(&mut Vec<T>) -> Edited,
+) -> Edited {
+    let edited = match path.split_first() {
         Some((first, rest)) => {
             let key = first.property_key();
             let child = match node.node_mut() {
@@ -356,22 +305,93 @@ fn structural<T: Tree>(
                 _ => None,
             };
             let Some(child) = child else {
-                return Err(mismatch(
-                    index,
-                    format!("no member '{}' on the path", key.to_string_lossy()),
-                ));
+                let message = format!("no member '{}' on the path", key.to_string_lossy());
+                return (false, Err(mismatch(index, message)));
             };
-            structural(child, rest, index, rev, update)?
+            structural(child, rest, index, rev, edit)
         }
         None => match node.node_mut() {
-            NodeMut::Array(items) => update(items)?,
-            _ => return Err(mismatch(index, "the path does not address an array")),
+            NodeMut::Array(items) => edit(items),
+            _ => {
+                let message = "the path does not address an array";
+                return (false, Err(mismatch(index, message)));
+            }
         },
     };
-    if changed {
+    if edited.0 {
         node.touch(rev);
     }
-    Ok(changed)
+    edited
+}
+
+/// A run of deletes on one array (`first` is the batch index of the first),
+/// with the outcome of applying them one at a time: each id is found in a map
+/// of the array read once, and the elements go in one pass at the end.
+fn delete_run<T: Tree>(items: &mut Vec<T>, run: &[Op], first: usize, rev: u64) -> Edited {
+    // Each id's place, and whether another element has the id too.
+    let mut places: HashMap<&JsString, (usize, bool)> = HashMap::with_capacity(items.len());
+    for (place, item) in items.iter().enumerate() {
+        read_id();
+        let Some(id) = item.record_id() else {
+            // An element without an id fails a delete on its own terms.
+            drop(places);
+            return one_at_a_time(items, run, first, rev);
+        };
+        places
+            .entry(id)
+            .and_modify(|(_, repeated)| *repeated = true)
+            .or_insert((place, false));
+    }
+    let mut gone = vec![false; items.len()];
+    let mut result = Ok(());
+    for (offset, op) in run.iter().enumerate() {
+        let Op::Delete { id, .. } = op else {
+            unreachable!("a run holds deletes only")
+        };
+        match places.get(id) {
+            Some((_, true)) => {
+                result = Err(mismatch(first + offset, "the array has duplicate ids"));
+                break;
+            }
+            Some(&(place, false)) if !gone[place] => gone[place] = true,
+            // An id the array never had, or one an earlier delete took.
+            _ => {
+                let message = format!("delete of unknown id '{}'", id.to_string_lossy());
+                result = Err(mismatch(first + offset, message));
+                break;
+            }
+        }
+    }
+    drop(places);
+    let removed = gone.contains(&true);
+    if removed {
+        let mut gone = gone.into_iter();
+        items.retain(|_| !gone.next().expect("one flag an element"));
+    }
+    (removed, result)
+}
+
+fn one_at_a_time<T: Tree>(items: &mut Vec<T>, run: &[Op], first: usize, rev: u64) -> Edited {
+    let mut changed = false;
+    for (offset, op) in run.iter().enumerate() {
+        match apply_to_array(items, op, first + offset, rev) {
+            Ok(removed) => changed |= removed,
+            Err(error) => return (changed, Err(error)),
+        }
+    }
+    (changed, Ok(()))
+}
+
+#[cfg(test)]
+thread_local! {
+    static IDS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts element ids read by deletes, for the test that holds a batch of
+/// deletes to one read of its array.
+fn read_id() {
+    #[cfg(test)]
+    IDS_READ.with(|n| n.set(n.get() + 1));
 }
 
 /// The ids of an id-keyed array, or a mismatch.
@@ -458,6 +478,7 @@ fn apply_to_array<T: Tree>(
         Op::Delete { id, .. } => {
             let mut found = None;
             for (i, item) in items.iter().enumerate() {
+                read_id();
                 if element_id(item, index)? == id {
                     if found.is_some() {
                         return Err(mismatch(index, "the array has duplicate ids"));
@@ -479,8 +500,6 @@ fn apply_to_array<T: Tree>(
         Op::Leaf(_) => unreachable!("leaf patches never reach an array operation"),
     }
 }
-
-// ── The generator ───────────────────────────────────────────────────────────
 
 /// A tree [`diff_ops`] can compare: plain [`Value`]s, and the revisioned
 /// document tree ([`crate::doc::Node`]), whose untouched subtrees two
@@ -532,21 +551,6 @@ pub fn diff_node_ops(before: Option<&Node>, after: Option<&Node>) -> Vec<Op> {
     let mut out = Vec::new();
     diff_into(before, after, &mut Vec::new(), &mut out);
     out
-}
-
-/// Operations turning the array `before` at `path` into `after`: id-keyed
-/// operations when both arrays are id-keyed and share an id, otherwise what
-/// `diffPatches` emits for the pair.
-pub fn diff_array_ops(before: &[Value], after: &[Value], path: &[PathPart]) -> Vec<Op> {
-    let mut out = Vec::new();
-    let mut path = path.to_vec();
-    diff_arrays(before, after, &mut path, &mut out);
-    out
-}
-
-/// Whether every element is an object with a string `id`, no two alike.
-pub fn is_id_keyed(items: &[Value]) -> bool {
-    id_keyed(items)
 }
 
 fn id_keyed<T: DiffTree>(items: &[T]) -> bool {
@@ -711,101 +715,6 @@ mod tests {
 
     fn v(text: &str) -> Value {
         parse(text).unwrap()
-    }
-
-    #[test]
-    fn sibling_batches_match_ordered_edits_including_the_first_error() {
-        let path = path!["layers"].to_vec();
-        let del = |id: &str| Op::Delete {
-            path: path.clone(),
-            id: id.into(),
-        };
-        let add = |index, id: &str| Op::Insert {
-            path: path.clone(),
-            index,
-            value: crate::json!({"id": id}),
-        };
-        let edits = [
-            del("a"),
-            del("b"),
-            del("c"),
-            del("unknown"),
-            add(0, "x"),
-            add(0, "y"),
-            add(1, "x"),
-            add(2, "a"),
-            add(3, "z"),
-            add(4, "t"),
-            Op::Insert {
-                path,
-                index: 0,
-                value: Value::Null,
-            },
-            Op::Leaf(Patch::set(path!["meta"], true.into())),
-        ];
-        for root in [
-            v(r#"{"layers":[{"id":"a"},{"id":"b"},{"id":"c"}]}"#),
-            v(r#"{"layers":[{"id":"a"},{"id":"a"},{"id":"b"}]}"#),
-            v(r#"{"layers":[{"id":"a"},null]}"#),
-        ] {
-            for a in &edits {
-                for b in &edits {
-                    for c in &edits {
-                        let ops = [a.clone(), b.clone(), c.clone()];
-                        let mut expected = Some(root.clone());
-                        let sequential =
-                            ops.iter().enumerate().try_fold(false, |changed, (i, op)| {
-                                apply_op(&mut expected, op, i, 0).map(|did| changed || did)
-                            });
-                        let mut actual = Some(root.clone());
-                        assert_eq!(apply_ops(&mut actual, &ops), sequential, "{ops:?}");
-                        assert_eq!(actual, expected, "{ops:?}");
-                        let mut doc = crate::Document::new(Some(root.clone()), 1);
-                        assert_eq!(doc.apply_ops(&ops).map(|r| r.changed), sequential);
-                        assert_eq!(doc.to_value(), expected);
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn a_large_inverse_batch_rebuilds_the_same_records_in_stack_order() {
-        let rows: Vec<_> = (0..513)
-            .map(|i| {
-                crate::json!({
-                    "id": (i.to_string()), "points": [i,{"n":(i as f64 / 7.0)}]
-                })
-            })
-            .collect();
-        let mut expected = Some(Value::Array(rows.clone()));
-        let mut doc = crate::Document::new(expected.clone(), 1);
-        let deletes: Vec<_> = (0..rows.len())
-            .filter(|i| i % 3 != 2)
-            .map(|i| Op::Delete {
-                path: vec![],
-                id: i.to_string().into(),
-            })
-            .collect();
-        let undo: Vec<_> = rows
-            .iter()
-            .enumerate()
-            .rev()
-            .filter(|(i, _)| i % 3 != 2)
-            .map(|(i, row)| Op::Insert {
-                path: vec![],
-                index: (i / 3) as u32,
-                value: row.clone(),
-            })
-            .collect();
-        for run in [&deletes, &undo] {
-            for op in run {
-                apply_op(&mut expected, op, 0, 0).unwrap();
-            }
-            doc.apply_ops(run).unwrap();
-            assert_eq!(doc.to_value(), expected);
-        }
-        assert_eq!(expected, Some(Value::Array(rows)));
     }
 
     #[test]
@@ -1015,6 +924,180 @@ mod tests {
             apply_ops(&mut undefined, &[op]).unwrap_err().kind,
             PatchErrorKind::Mismatch
         );
+    }
+
+    /// The batch as it was applied before runs of deletes: every operation
+    /// on its own.
+    fn one_by_one<T: Tree>(root: &mut Option<T>, ops: &[Op], rev: u64) -> Result<bool, PatchError> {
+        let mut changed = false;
+        for (index, op) in ops.iter().enumerate() {
+            changed |= apply_op(root, op, index, rev)?;
+        }
+        Ok(changed)
+    }
+
+    /// Every node's revision, in document order.
+    fn revisions(node: &Node, out: &mut Vec<u64>) {
+        out.push(node.rev());
+        match node.kind() {
+            NodeKind::Array(items) => items.iter().for_each(|item| revisions(item, out)),
+            NodeKind::Object(map) => map.iter().for_each(|(_, member)| revisions(member, out)),
+            _ => {}
+        }
+    }
+
+    /// Both ways of applying `ops` to `doc`, as plain values and as a
+    /// revisioned tree, end the same: result, document and revisions.
+    fn same_as_one_by_one(doc: &Value, ops: &[Op]) -> Result<bool, PatchError> {
+        let (mut batched, mut single) = (Some(doc.clone()), Some(doc.clone()));
+        let result = apply_ops(&mut batched, ops);
+        assert_eq!(
+            result,
+            one_by_one(&mut single, ops, 0),
+            "{ops:?} on {doc:?}"
+        );
+        assert_eq!(batched, single, "{ops:?} on {doc:?}");
+
+        let node = Some(Node::from_value(doc.clone(), 1));
+        let (mut batched, mut single) = (node.clone(), node);
+        assert_eq!(apply_batch(&mut batched, ops, 2), result);
+        assert_eq!(one_by_one(&mut single, ops, 2), result);
+        let stamps = |root: &Option<Node>| {
+            let mut out = Vec::new();
+            revisions(root.as_ref().unwrap(), &mut out);
+            (root.as_ref().unwrap().to_value(), out)
+        };
+        assert_eq!(stamps(&batched), stamps(&single), "{ops:?} on {doc:?}");
+        result
+    }
+
+    fn delete(array: &str, id: &str) -> Op {
+        Op::Delete {
+            path: path![array].to_vec(),
+            id: id.into(),
+        }
+    }
+
+    #[test]
+    fn a_run_of_deletes_ends_as_each_delete_alone() {
+        let doc = v(r#"{"l":[{"id":"a"},{"id":"b"},{"id":"c"},{"id":"d"}],"m":[{"id":"a"}]}"#);
+        let run = |ids: &[&str]| ids.iter().map(|id| delete("l", id)).collect::<Vec<_>>();
+        assert_eq!(same_as_one_by_one(&doc, &run(&["c", "a", "d"])), Ok(true));
+        // An unknown id, and an id an earlier delete took: the deletes before
+        // it stay applied.
+        let unknown = same_as_one_by_one(&doc, &run(&["b", "x", "a"])).unwrap_err();
+        assert_eq!((unknown.index, unknown.kind), (1, PatchErrorKind::Mismatch));
+        let twice = same_as_one_by_one(&doc, &run(&["b", "a", "b", "c"])).unwrap_err();
+        assert_eq!(twice.index, 2);
+        // A run ends where the array changes.
+        let mut mixed = run(&["a", "b"]);
+        mixed.push(delete("m", "a"));
+        mixed.extend(run(&["c", "d"]));
+        assert_eq!(same_as_one_by_one(&doc, &mixed), Ok(true));
+        // A repeated id fails the delete that names it, wherever it sits.
+        let repeated = v(r#"{"l":[{"id":"a"},{"id":"b"},{"id":"c"},{"id":"b"}]}"#);
+        let failed = same_as_one_by_one(&repeated, &run(&["a", "b", "c"])).unwrap_err();
+        assert_eq!(failed.index, 1);
+        // An element without an id fails the first delete, unless the id it
+        // names repeats before that element.
+        for doc in [
+            r#"{"l":[{"id":"a"},{"n":1},{"id":"b"}]}"#,
+            r#"{"l":[{"id":"a"},{"id":"a"},{"n":1}]}"#,
+            r#"{"l":[{"id":"a"},7,{"id":"a"}]}"#,
+            r#"{"l":[{"id":1},{"id":"a"}]}"#,
+        ] {
+            let failed = same_as_one_by_one(&v(doc), &run(&["a", "b"])).unwrap_err();
+            assert_eq!(failed.index, 0);
+        }
+        for doc in [r#"{"l":{"id":"a"}}"#, r#"{"k":[]}"#, r#"{"l":[]}"#] {
+            let failed = same_as_one_by_one(&v(doc), &run(&["a", "b"])).unwrap_err();
+            assert_eq!(failed.index, 0);
+        }
+        let mut undefined = None;
+        assert_eq!(
+            apply_ops(&mut undefined, &run(&["a", "b"])),
+            one_by_one(&mut None::<Value>, &run(&["a", "b"]), 0)
+        );
+    }
+
+    #[test]
+    fn batches_end_as_their_operations_one_by_one() {
+        // splitmix64.
+        let mut state = 11u64;
+        let mut below = |n: u64| {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            (z ^ (z >> 31)) % n
+        };
+        const IDS: [&str; 5] = ["a", "b", "c", "d", "e"];
+        const ARRAYS: [&str; 3] = ["l", "m", "gone"];
+        for _ in 0..40_000 {
+            // Arrays of up to seven elements: ids repeat, and now and then an
+            // element has none.
+            let mut array = |below: &mut dyn FnMut(u64) -> u64| {
+                let items = (0..below(8))
+                    .map(|_| match below(24) {
+                        0 => v(r#"{"n":1}"#),
+                        1 => v("7"),
+                        2 => v(r#"{"id":3}"#),
+                        n => v(&format!(r#"{{"id":"{}","n":{n}}}"#, IDS[(n % 5) as usize])),
+                    })
+                    .collect();
+                Value::Array(items)
+            };
+            let mut doc = Map::new();
+            doc.insert("l", array(&mut below));
+            doc.insert("m", array(&mut below));
+            let ops: Vec<Op> = (0..below(9))
+                .map(|_| {
+                    let id = IDS[below(5) as usize];
+                    match below(12) {
+                        0 => Op::Insert {
+                            path: path!["l"].to_vec(),
+                            index: below(4) as u32,
+                            value: v(&format!(r#"{{"id":"{id}"}}"#)),
+                        },
+                        1 => Op::Leaf(Patch::set(path!["l", 0, "n"], Value::Number(9.0))),
+                        2 => Op::Order {
+                            path: path!["l"].to_vec(),
+                            ids: vec![id.into()],
+                        },
+                        3 | 4 => delete(ARRAYS[below(3) as usize], id),
+                        _ => delete("l", id),
+                    }
+                })
+                .collect();
+            let _ = same_as_one_by_one(&Value::Object(doc), &ops);
+        }
+    }
+
+    #[test]
+    fn a_run_of_deletes_reads_its_array_once() {
+        for count in [10_000usize, 20_000] {
+            let items = (0..count)
+                .map(|n| v(&format!(r#"{{"id":"i{n}"}}"#)))
+                .collect();
+            let mut doc = Map::new();
+            doc.insert("l", Value::Array(items));
+            let mut root = Some(Value::Object(doc));
+            // Every other element, last first.
+            let ops: Vec<Op> = (0..count)
+                .rev()
+                .step_by(2)
+                .map(|n| delete("l", &format!("i{n}")))
+                .collect();
+            let before = IDS_READ.with(std::cell::Cell::get);
+            assert_eq!(apply_ops(&mut root, &ops), Ok(true));
+            assert_eq!(IDS_READ.with(std::cell::Cell::get) - before, count as u64);
+            let left = root.unwrap();
+            let left = left.get("l").unwrap().as_array().unwrap();
+            assert_eq!(left.len(), count / 2);
+            assert!(left.iter().enumerate().all(|(n, item)| {
+                item.get("id").and_then(Value::as_str) == Some(format!("i{}", 2 * n).as_str())
+            }));
+        }
     }
 
     #[test]

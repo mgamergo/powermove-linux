@@ -54,6 +54,12 @@ fn cstr(s: &str) -> CString {
     CString::new(s).expect("no NUL in FFmpeg option strings")
 }
 
+/// `path` as FFmpeg opens it: as that file, whatever protocol its name
+/// spells.
+fn file_url(path: &Path) -> CString {
+    cstr(&format!("file:{}", path.to_string_lossy()))
+}
+
 /// An FFmpeg option dictionary, freed on drop.
 struct Dict(*mut ff::AVDictionary);
 
@@ -176,9 +182,6 @@ pub struct WebmSink {
     /// The sampled frames' signatures.
     signatures: Vec<(u64, FrameSignature)>,
     capture: Option<InputCapture>,
-    /// Lossless libvpx with a short keyframe interval (Import Image Sequence)
-    /// instead of the export's realtime rate control.
-    lossless: bool,
 }
 
 // The FFmpeg contexts are used from one thread at a time.
@@ -202,26 +205,8 @@ fn threads(width: u32, height: u32) -> i64 {
     want.min(cores)
 }
 
-/// Keyframe interval of a lossless still sequence: today's importer's `-g 15`,
-/// so scrubbing a sequence never decodes more than 15 frames.
-const LOSSLESS_KEY_INTERVAL: u64 = 15;
-
 impl WebmSink {
     pub fn new(spec: &ExportSpec) -> Result<Self, Error> {
-        Self::open_sink(spec, false)
-    }
-
-    /// Lossless VP9 (libvpx `lossless=1`, `deadline=good`, `cpu-used=4`, a
-    /// keyframe every 15 frames): today's image sequence converter. The spec's
-    /// bit rate is unused.
-    pub fn new_lossless(spec: &ExportSpec) -> Result<Self, Error> {
-        if !matches!(spec.codec, Codec::Vp9 { .. }) {
-            return Err(Error::InvalidSpec("lossless WebM is VP9".into()));
-        }
-        Self::open_sink(spec, true)
-    }
-
-    fn open_sink(spec: &ExportSpec, lossless: bool) -> Result<Self, Error> {
         spec.validate()?;
         if spec.container != Container::Webm {
             return Err(Error::InvalidSpec(format!(
@@ -256,7 +241,6 @@ impl WebmSink {
             blocks: vec![],
             signatures: vec![],
             capture: None,
-            lossless,
         };
         this.open()?;
         this.capture = InputCapture::from_env()?;
@@ -275,7 +259,7 @@ impl WebmSink {
         // FFmpeg's log level (fatal only unless `PM_FFMPEG_LOG` says otherwise).
         pm_media::ff::init();
         let spec = &self.spec;
-        let path = cstr(&self.temp_path().to_string_lossy());
+        let path = file_url(&self.temp_path());
         let webm = cstr("webm");
         unsafe {
             check(
@@ -340,39 +324,25 @@ impl WebmSink {
             if (*(*self.fmt).oformat).flags & ff::AVFMT_GLOBALHEADER as c_int != 0 {
                 c.flags |= ff::AV_CODEC_FLAG_GLOBAL_HEADER as c_int;
             }
-            if self.lossless {
-                c.bit_rate = 0;
-                c.gop_size = LOSSLESS_KEY_INTERVAL as c_int;
-                c.rc_buffer_size = 0;
-                c.rc_initial_buffer_occupancy = 0;
-            }
-            let mut opts = if self.lossless {
-                vec![
-                    ("lossless", "1".to_string()),
-                    ("deadline", "good".to_string()),
-                    ("cpu-used", "4".to_string()),
-                ]
-            } else {
-                vec![
-                    ("deadline", "realtime".to_string()),
-                    (
-                        "cpu-used",
-                        if matches!(spec.codec, Codec::Vp9 { .. }) {
-                            "7"
-                        } else {
-                            "-6"
-                        }
-                        .to_string(),
-                    ),
-                    ("lag-in-frames", "0".to_string()),
-                    ("auto-alt-ref", "0".to_string()),
-                    ("undershoot-pct", "50".to_string()),
-                    ("overshoot-pct", "50".to_string()),
-                    ("drop-threshold", "0".to_string()),
-                    ("static-thresh", "1".to_string()),
-                    ("max-intra-rate", "600".to_string()),
-                ]
-            };
+            let mut opts = vec![
+                ("deadline", "realtime".to_string()),
+                (
+                    "cpu-used",
+                    if matches!(spec.codec, Codec::Vp9 { .. }) {
+                        "7"
+                    } else {
+                        "-6"
+                    }
+                    .to_string(),
+                ),
+                ("lag-in-frames", "0".to_string()),
+                ("auto-alt-ref", "0".to_string()),
+                ("undershoot-pct", "50".to_string()),
+                ("overshoot-pct", "50".to_string()),
+                ("drop-threshold", "0".to_string()),
+                ("static-thresh", "1".to_string()),
+                ("max-intra-rate", "600".to_string()),
+            ];
             if matches!(spec.codec, Codec::Vp9 { .. }) {
                 opts.push(("row-mt", "1".into()));
                 let tile_columns = spec.width.div_ceil(256);
@@ -603,11 +573,7 @@ impl WebmSink {
             let rate = self.spec.rate.to_f64();
             f.pts = 0;
             f.duration = (1_000_000.0 / rate).round() as i64;
-            let key_interval = if self.lossless {
-                LOSSLESS_KEY_INTERVAL
-            } else {
-                (2.0 * rate).round().max(1.0) as u64
-            };
+            let key_interval = (2.0 * rate).round().max(1.0) as u64;
             f.pict_type = if index.is_multiple_of(key_interval) {
                 ff::AV_PICTURE_TYPE_I
             } else {
@@ -704,9 +670,6 @@ impl Sink for WebmSink {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Verification
-// ---------------------------------------------------------------------------
 
 /// An open input, freed on drop.
 struct Demuxer(*mut ff::AVFormatContext);
@@ -946,7 +909,7 @@ pub fn verify_webm(
     pm_media::ff::init();
     let mut problems: Vec<String> = vec![];
     let alpha = spec.alpha != AlphaOutput::None;
-    let p = cstr(&path.to_string_lossy());
+    let p = file_url(path);
     let open_started = profiling.then(Instant::now);
     let input = unsafe {
         let mut fmt: *mut ff::AVFormatContext = ptr::null_mut();
@@ -1084,7 +1047,6 @@ pub fn verify_webm(
             "frames off their timestamps (frame, pts, expected): {late:?}"
         ));
     }
-    // Audio.
     let audio = match (spec.audio, ast) {
         (None, None) => None,
         (None, Some(_)) => {
@@ -1393,7 +1355,7 @@ mod sampled_decode_tests {
         path: &Path,
         run: impl FnOnce(*mut ff::AVFormatContext, *mut ff::AVStream) -> T,
     ) -> T {
-        let p = cstr(&path.to_string_lossy());
+        let p = file_url(path);
         let input = unsafe {
             let mut fmt = ptr::null_mut();
             check(
@@ -1448,6 +1410,49 @@ mod sampled_decode_tests {
         max_sequential_gap: u64,
     ) -> Vec<(u64, EncoderInput)> {
         decoded_samples_named(path, spec, max_sequential_gap, None)
+    }
+
+    /// A written file is read back as a file whatever its name spells. The
+    /// listener hangs up at once, so a name taken for an address fails here
+    /// instead of waiting for an answer.
+    #[test]
+    fn a_path_is_verified_as_a_file_whatever_it_spells() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let connected = std::sync::Arc::new(AtomicU64::new(0));
+        let count = connected.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                count.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        let spec = ExportSpec {
+            width: 64,
+            height: 48,
+            rate: Rate::FPS_30,
+            frames: 1,
+            codec: Codec::Vp9 {
+                bitrate_bps: 100_000,
+            },
+            container: Container::Webm,
+            tags: ColorTags::Rec709QuickTime,
+            alpha: AlphaOutput::None,
+            working: WorkingEncoding::Standard,
+            dither: Dither::Default,
+            audio: None,
+            timecode: None,
+            destination: PathBuf::from("unused.webm"),
+            overwrite: Overwrite::Fail,
+            mode: None,
+        };
+        for name in [
+            format!("http://{address}/x.webm"),
+            format!("tcp://{address}"),
+        ] {
+            assert!(verify_webm(Path::new(&name), &spec, &[], &[], 0).is_err());
+        }
+        assert_eq!(connected.load(Ordering::SeqCst), 0);
     }
 
     #[test]

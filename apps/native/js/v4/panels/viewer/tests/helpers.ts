@@ -1,5 +1,4 @@
-import { expect } from "bun:test";
-import { nativeTools } from "../../../../native-tools";
+import { nativeExample, replay as validate } from "../../../eval/native-wire";
 import {
   createRoot,
   type Commit,
@@ -48,26 +47,12 @@ export function recorder() {
   });
   return { root, commits };
 }
-export function binaries() {
-  const [ui, model] = nativeTools(
-    "pm-panel-viewerchrome",
-    "example",
-    "v4_panel_wire",
-    "v4_wire",
-  );
-  return { ui, model };
-}
-export function replay(commits: Commit[]) {
-  const result = Bun.spawnSync([binaries().ui], {
-    stdin: Buffer.from(commits.map((c) => JSON.stringify(c)).join("\n") + "\n"),
-  });
-  expect(result.exitCode, result.stderr.toString()).toBe(0);
-  return result.stdout
-    .toString()
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line));
-}
+export const binaries = () => ({
+  ui: nativeExample("pm-panel-viewerchrome", "v4_panel_wire"),
+  model: nativeExample("pm-panel-viewerchrome", "v4_wire"),
+});
+export const replay = (commits: Commit[]) =>
+  validate(commits, { program: binaries().ui });
 export function ack(r: HostRequest, value?: HostAck["value"]): HostAck {
   return { ...r, revision: r.expectedRevision, accepted: true, value };
 }

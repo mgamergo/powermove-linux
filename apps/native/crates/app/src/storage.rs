@@ -670,7 +670,7 @@ impl crate::session::Controller {
     }
     /// The Settings window, for sheets about rows pressed there.
     #[cfg(target_os = "macos")]
-    fn settings_window(
+    pub(crate) fn settings_window(
         &self,
         cx: &mut gpui::Context<Self>,
     ) -> objc2::rc::Retained<objc2_app_kit::NSWindow> {
@@ -679,7 +679,7 @@ impl crate::session::Controller {
             .get("settings")
             .copied()
             .and_then(|h| {
-                h.update(cx, |_, w, _| crate::platform::ns_window(w))
+                h.update(cx, |_, w, _| pm_shell::appkit::ns_window(w))
                     .ok()
                     .flatten()
             })

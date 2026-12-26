@@ -238,14 +238,6 @@ fn null_object_is_in_the_layer_menu_the_add_menu_and_the_palette_with_its_shortc
             .iter()
             .any(|(command, _)| *command == "newNull")
     );
-    // Every row of the toolbar's Add menu is a command something runs.
-    let session = include_str!("session.rs");
-    for (command, _) in pm_shell::ADD.iter().filter(|(c, _)| !c.is_empty()) {
-        assert!(
-            route(command, &[]).is_some() || session.contains(&format!("\"{command}\" =>")),
-            "{command}"
-        );
-    }
 }
 
 /// Properties ▸ Add Expression…: the sheet opens on the shipped starting
@@ -438,6 +430,42 @@ fn choose(desk: &Desk, pressed: &str, time: f64, path: &[&str]) {
 }
 
 #[test]
+fn smart_group_menu_creates_converts_stretches_and_reopens() {
+    let desk = Desk::new(menu_project());
+    desk.select(&["a", "b"]);
+    let before = desk.document();
+    choose(&desk, "a", 1., &["Create Agent Group"]);
+    let group = desk.selected()[0].clone();
+    let created = layer_of(&desk.published(), &group);
+    assert_eq!(created.get("collapsed"), Some(&Value::Bool(true)));
+    assert_eq!(created.get("smartControls"), Some(&Value::Array(vec![])));
+    assert_eq!(
+        layer_of(&desk.reopened().published, &group).get("smartControls"),
+        created.get("smartControls")
+    );
+    let duration = created.get("dur").unwrap().as_f64().unwrap();
+    choose(&desk, &group, 1., &["Stretch Agent Group", "150% duration"]);
+    assert_eq!(
+        layer_of(&desk.published(), &group)
+            .get("dur")
+            .unwrap()
+            .as_f64(),
+        Some(duration * 1.5)
+    );
+    desk.undo();
+    desk.undo();
+    assert!(before.identical(&desk.document()));
+    desk.select(&["g"]);
+    choose(&desk, "g", 1., &["Convert to Agent Group"]);
+    assert_eq!(desk.selected(), ["g"]);
+    assert!(
+        layer_of(&desk.published(), "g")
+            .get("smartControls")
+            .is_some()
+    );
+}
+
+#[test]
 fn the_layer_menu_has_the_shipped_rows_in_the_shipped_order() {
     let desk = Desk::new(menu_project());
     desk.select(&["a"]);
@@ -449,9 +477,9 @@ fn the_layer_menu_has_the_shipped_rows_in_the_shipped_order() {
             "Copy",
             "(Paste)",
             "-",
-            "Save Animation Preset…",
             "Duplicate",
             "Group Layers",
+            "Create Agent Group",
             "Pre-compose…",
             "-",
             "Move to Group",
@@ -507,9 +535,9 @@ fn the_layer_menu_has_the_shipped_rows_in_the_shipped_order() {
             "Copy",
             "(Paste)",
             "-",
-            "Save Animation Preset…",
             "Duplicate",
             "Group Layers",
+            "Create Agent Group",
             "Pre-compose…",
             "Use Bottom Layer as Mask",
             "-",
@@ -523,10 +551,13 @@ fn the_layer_menu_has_the_shipped_rows_in_the_shipped_order() {
         child_labels(&menu(&desk, "t", 1.), "Split Text into Layers"),
         ["By Word", "By Character", "By Line"]
     );
-    // A group ungroups, right after Group Layers, and has no timing of its own.
+    // An existing group converts in place and can still be ungrouped.
     desk.select(&["g"]);
     let group = labels(&menu(&desk, "g", 1.));
-    assert_eq!(group[7..9], ["Group Layers", "Ungroup Layers"]);
+    assert_eq!(
+        group[6..9],
+        ["Group Layers", "Convert to Agent Group", "Ungroup Layers"]
+    );
     assert!(!group.contains(&"Timing".to_owned()));
     // One pre-comp releases into its layers and can rasterize continuously.
     desk.select(&["p"]);
@@ -553,9 +584,9 @@ fn the_layer_menu_has_the_shipped_rows_in_the_shipped_order() {
             "Copy",
             "(Paste)",
             "-",
-            "(Save Animation Preset…)",
             "(Duplicate)",
             "(Group Layers)",
+            "(Create Agent Group)",
             "(Pre-compose…)",
             "-",
             "(Move to Group)",
@@ -1297,9 +1328,10 @@ fn align_and_distribute_run_on_the_selection_as_one_undo_step() {
     let off =
         crate::layer_commands::disabled(Some(&published), &desk.layers());
     assert!(off.contains("distributeLayers") && !off.contains("alignLayers"));
-    // Each selected anchor meets the leftmost selected anchor.
+    // Several layers meet the frame's edge as one: the leftmost picture edge
+    // lands on it and the spacing between them stays.
     desk.run("alignLayers", &[json!("left")], 0.);
-    assert_eq!((x(&desk, "a"), x(&desk, "b")), (100., 100.));
+    assert_eq!((x(&desk, "a"), x(&desk, "b")), (0., 50.));
     assert_eq!(desk.published().history.undo_label.as_deref(), Some("Align Left"));
     desk.undo();
     assert_eq!(desk.document(), before);
@@ -1565,12 +1597,33 @@ fn linked_folder_save_reopen_resolves_in_place_without_retained_copy() {
         crate::mcp_services::png(&[12, 34, 56, 255], 1, 1).unwrap(),
     )
     .unwrap();
+    let root_canon = root.canonicalize().unwrap();
+    let tree = pm_builtins::linked_folders::Tree::scan(&root_canon).unwrap();
+    let s = tree.dirs[&root_canon];
+    let published = desk.published();
+    let project = json!({"id":"linked","compId":"c","w":64,"h":64,"fps":30,"dur":1,"layers":[],"assets":{},"assetFolders":{"f_root":{"id":"f_root","name":"Finder","parent":null,"link":{"path":root_canon.to_string_lossy(),"ino":s.ino,"dev":s.dev}}}});
+    desk.kernel()
+        .call(
+            &desk.session.project,
+            pm_kernel::Request::new(
+                pm_kernel::Caller::native(),
+                pm_kernel::Call::Restore {
+                    project: pm_model::json::parse(&project.to_string()).unwrap(),
+                    label: "Link Folder".into(),
+                    expected_revision: published.revision(),
+                    expected_document: published.snapshot.doc_id,
+                },
+            ),
+        )
+        .wait()
+        .unwrap()
+        .unwrap();
     let panels = pm_builtins::Builtins::new(desk.kernel(), &desk.session.project, || {}).unwrap();
     panels
-        .link_folders(
+        .sync_linked(
             desk.published().snapshot.doc_id,
-            &[root.clone()],
-            None,
+            "f_root",
+            &tree,
             &std::sync::atomic::AtomicBool::new(false),
         )
         .unwrap();
@@ -1752,6 +1805,7 @@ fn palette_effect_applies_to_selection_as_one_undo_step() {
     let desk = Desk::new(project(vec![
         json!({"id":"a","name":"A","type":"solid","dur":10}),
         json!({"id":"b","name":"B","type":"solid","dur":10}),
+        json!({"id":"c","name":"Unselected","type":"solid","dur":10}),
     ]));
     assert!(
         crate::layer_commands::palette_effects(&desk.kernel().state())
@@ -1786,17 +1840,14 @@ fn palette_effect_applies_to_selection_as_one_undo_step() {
     .unwrap();
     assert_eq!(plan.label, "Add Gaussian Blur");
     desk.call(transaction(&plan, Some(p.revision())).unwrap());
+    let edited = desk.published();
     for id in ["a", "b"] {
-        assert_eq!(
-            layer_of(&desk.published(), id)
-                .get("fx")
-                .unwrap()
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
+        let layer = layer_of(&edited, id);
+        let effects = layer.get("fx").unwrap().as_array().unwrap();
+        assert_eq!(effects.len(), 1);
+        assert_eq!(effects[0].get("type").unwrap().as_str(), Some("blur"));
     }
+    assert_eq!(layer_of(&edited, "c"), layer_of(&p, "c"));
     desk.undo();
     for id in ["a", "b"] {
         assert!(

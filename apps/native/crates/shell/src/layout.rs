@@ -57,6 +57,37 @@ impl Rect {
             h: ((self.y + self.h).min(other.y + other.h) - y).max(0.),
         }
     }
+    /// Its first or second half, `gap` apart: left and right when `across`,
+    /// else top and bottom.
+    pub fn half(self, second: bool, across: bool, gap: f32) -> Self {
+        let (w, h) = (((self.w - gap) / 2.).max(0.), ((self.h - gap) / 2.).max(0.));
+        let from = if second { 1. } else { 0. };
+        if across {
+            Self { x: self.x + from * (self.w - w), w, ..self }
+        } else {
+            Self { y: self.y + from * (self.h - h), h, ..self }
+        }
+    }
+    /// What is left of it, `gap` clear of `other`: the largest part on one
+    /// side of that.
+    pub fn beside(self, other: Self, gap: f32) -> Self {
+        let over = self.intersection(other);
+        if over.w <= 0. || over.h <= 0. {
+            return self;
+        }
+        let (right, bottom) = (self.x + self.w, self.y + self.h);
+        let (x, y) = (other.x + other.w + gap, other.y + other.h + gap);
+        [
+            Self { h: other.y - gap - self.y, ..self },
+            Self { y, h: bottom - y, ..self },
+            Self { w: other.x - gap - self.x, ..self },
+            Self { x, w: right - x, ..self },
+        ]
+        .into_iter()
+        .filter(|r| r.w > 0. && r.h > 0.)
+        .max_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h)))
+        .unwrap_or(self)
+    }
     pub fn contains(self, x: f32, y: f32) -> bool {
         x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
     }
@@ -76,8 +107,9 @@ impl Group {
         &self.tabs[self.active.min(self.tabs.len() - 1)]
     }
 }
+/// A tab with a longer title gives way down to this, and no further: then
+/// the strip scrolls.
 pub const MIN_TAB_WIDTH: f32 = 72.;
-pub const MAX_ACTIVE_TAB_FLOOR: f32 = 120.;
 
 /// Widths in tab order. The caller reserves space for gaps and header tools.
 pub struct TabTrack {
@@ -85,56 +117,27 @@ pub struct TabTrack {
     pub scroll: f32,
 }
 
-impl Group {
-    pub fn tab_track(&self, available: f32, widths: &[f32]) -> TabTrack {
-        let Some(active) = self
-            .tabs
-            .len()
-            .checked_sub(1)
-            .map(|last| self.active.min(last))
-        else {
-            return TabTrack {
-                widths: Vec::new(),
-                scroll: 0.,
-            };
-        };
-        let count = self.tabs.len();
-        let active_natural = widths.get(active).copied().unwrap_or(MIN_TAB_WIDTH);
-        let active_floor = active_natural.min(MAX_ACTIVE_TAB_FLOOR);
-        let inactive_floor = MIN_TAB_WIDTH * (count - 1) as f32;
-        let floor = inactive_floor + active_floor;
-        let mut widths: Vec<_> = (0..count)
-            .map(|i| {
-                widths
-                    .get(i)
-                    .copied()
-                    .unwrap_or(MIN_TAB_WIDTH)
-                    .max(MIN_TAB_WIDTH)
-            })
-            .collect();
+impl TabTrack {
+    /// Shares `available` between tabs of these natural widths: each its own
+    /// width while they all fit, else the longest give way first, all to the
+    /// same width. Which tab shows makes no difference, so showing another
+    /// never moves a tab.
+    pub fn new(available: f32, natural: &[f32]) -> Self {
+        let floor: f32 = natural.iter().map(|w| w.min(MIN_TAB_WIDTH)).sum();
         let available = available.max(0.);
-        if available <= floor {
-            widths.fill(MIN_TAB_WIDTH);
-            widths[active] = active_floor;
-            return TabTrack {
-                widths,
-                scroll: floor - available,
-            };
-        }
-
-        // Reserve the active label as long as all the inactive tabs can still
-        // have their minimum. Share the rest, returning surplus from short tabs
-        // to their neighbours with longer names.
-        widths[active] = active_natural.min(available - inactive_floor);
-        let mut remaining = available - widths[active];
-        let mut inactive: Vec<_> = (0..widths.len()).filter(|&i| i != active).collect();
-        inactive.sort_by(|&a, &b| widths[a].total_cmp(&widths[b]));
-        for (index, i) in inactive.iter().copied().enumerate() {
-            let share = remaining / (inactive.len() - index) as f32;
+        let mut widths = natural.to_vec();
+        let mut shortest: Vec<_> = (0..widths.len()).collect();
+        shortest.sort_by(|&a, &b| widths[a].total_cmp(&widths[b]));
+        let mut left = available;
+        for (index, &i) in shortest.iter().enumerate() {
+            let share = left / (widths.len() - index) as f32;
             widths[i] = widths[i].min(share.max(MIN_TAB_WIDTH));
-            remaining -= widths[i];
+            left -= widths[i];
         }
-        TabTrack { widths, scroll: 0. }
+        Self {
+            widths,
+            scroll: (floor - available).max(0.),
+        }
     }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -288,6 +291,7 @@ fn dock_for(id: &str, g: Group) -> Dock {
 }
 fn group(ids: &[&str], size: Option<f32>) -> Group {
     Group {
+
         tabs: ids.iter().map(|s| s.to_string()).collect(),
         active: 0,
         size,
@@ -303,146 +307,17 @@ fn dock(id: &str, size: Option<f32>, groups: Vec<Group>) -> Dock {
     }
 }
 impl Layout {
-    /// A built-in workspace's layout (the design one for any other id).
     /// Whether `id` is a workspace Powermove ships, with its own preset layout.
     pub fn has_preset(id: &str) -> bool {
-        matches!(id, "after-effects" | "premiere-pro" | "davinci-resolve" | "powermove")
-            || crate::workspace::preset(id).is_some()
+        id == "powermove" || crate::workspace::preset(id).is_some()
     }
+    /// A built-in workspace's layout (the design one for any other id).
     pub fn preset(id: &str) -> Self {
-        match id {
-            "after-effects" => return Self::after_effects_preset(),
-            "premiere-pro" => return Self::premiere_pro_preset(),
-            "davinci-resolve" => return Self::davinci_resolve_preset(),
-            "powermove" => return Self::preset(crate::workspace::FALLBACK),
-            _ => {}
-        }
         crate::workspace::layout(
             &crate::workspace::preset(id)
                 .or_else(|| crate::workspace::preset(crate::workspace::FALLBACK))
                 .unwrap_or_default(),
         )
-    }
-
-    /// Authentic Adobe After Effects workspace geometry:
-    /// - Full-width bottom timeline spanning under the right dock (`full_width_bottom: true`)
-    /// - Left column with Project (`assets`) tabbed with Effect Controls (`layer-effects`)
-    /// - Center Composition viewer (`viewer`)
-    /// - Right column with stacked Properties (`inspector`), Effects & Presets + Easing (`fxbrowser` + `easing`), and Agent (`agent`)
-    pub fn after_effects_preset() -> Self {
-        Self {
-            flex_bases: BTreeMap::new(),
-            version: 1,
-            workspace: "after-effects".into(),
-            full_width_bottom: true,
-            horizontal_docks: Vec::new(),
-            row_groups: BTreeMap::new(),
-            closed: BTreeMap::new(),
-            docks: vec![
-                dock(
-                    "left",
-                    Some(280.),
-                    vec![group(&["assets", "layer-effects"], None)],
-                ),
-                dock("center", None, vec![group(&[VIEWER], None)]),
-                dock(
-                    "right",
-                    Some(320.),
-                    vec![
-                        group(&["inspector"], None),
-                        group(&["fxbrowser", "easing"], Some(260.)),
-                        group(&["agent"], Some(280.)),
-                    ],
-                ),
-                dock("bottom", Some(260.), vec![group(&["timeline"], None)]),
-            ],
-        }
-    }
-
-    /// Adobe Premiere Pro workspace geometry.
-    pub fn premiere_pro_preset() -> Self {
-        Self {
-            flex_bases: BTreeMap::new(),
-            version: 1,
-            workspace: "premiere-pro".into(),
-            full_width_bottom: false,
-            horizontal_docks: Vec::new(),
-            row_groups: BTreeMap::new(),
-            closed: BTreeMap::new(),
-            docks: vec![
-                dock(
-                    "left",
-                    Some(260.),
-                    vec![group(&["assets", "fxbrowser"], None)],
-                ),
-                dock("center", None, vec![group(&[VIEWER], None)]),
-                dock("bottom", Some(320.), vec![group(&["timeline"], None)]),
-                dock(
-                    "right",
-                    Some(300.),
-                    vec![group(&["inspector", "layer-effects", "color"], None)],
-                ),
-            ],
-        }
-    }
-
-    /// DaVinci Resolve workspace geometry.
-    pub fn davinci_resolve_preset() -> Self {
-        Self {
-            flex_bases: BTreeMap::new(),
-            version: 1,
-            workspace: "davinci-resolve".into(),
-            full_width_bottom: true,
-            horizontal_docks: Vec::new(),
-            row_groups: BTreeMap::new(),
-            closed: BTreeMap::new(),
-            docks: vec![
-                dock(
-                    "left",
-                    Some(260.),
-                    vec![group(&["assets", "fxbrowser"], None)],
-                ),
-                dock("center", None, vec![group(&[VIEWER], None)]),
-                dock(
-                    "right",
-                    Some(320.),
-                    vec![
-                        group(&["inspector", "color"], None),
-                        group(&["scopes"], Some(220.)),
-                    ],
-                ),
-                dock("bottom", Some(280.), vec![group(&["timeline"], None)]),
-            ],
-        }
-    }
-
-    /// Final Cut Pro preset layout: Browser/Libraries on the left, Viewer in
-    /// the center, full-height Inspector on the right, and a full-width
-    /// magnetic-style Timeline across the bottom.
-    pub fn final_cut_pro_preset() -> Self {
-        Self {
-            flex_bases: BTreeMap::new(),
-            version: 1,
-            workspace: "final-cut-pro".into(),
-            full_width_bottom: true,
-            horizontal_docks: Vec::new(),
-            row_groups: BTreeMap::new(),
-            closed: BTreeMap::new(),
-            docks: vec![
-                dock(
-                    "left",
-                    Some(310.),
-                    vec![group(&["assets"], None)],
-                ),
-                dock("center", None, vec![group(&[VIEWER], None)]),
-                dock(
-                    "right",
-                    Some(320.),
-                    vec![group(&["inspector"], None)],
-                ),
-                dock("bottom", Some(260.), vec![group(&["timeline"], None)]),
-            ],
-        }
     }
 
     /// Exports the complete layout tree as JSON, preserving all docks,
@@ -1089,13 +964,13 @@ impl Layout {
         let bh = bottom.map_or(0., |(_, d)| {
             folded_band(d, t)
                 .unwrap_or(d.size.unwrap_or(DEFAULT_TIMELINE).max(dock_floor(d, t)))
-                .min((bounds.h - upper_least(bounds, t) - gap).max(0.))
+                .min((bounds.h - upper_least(t) - gap).max(0.))
         });
         let bg = if bottom.is_some() { gap } else { 0. };
         let th = top.map_or(0., |(_, d)| {
             folded_band(d, t)
                 .unwrap_or(d.size.unwrap_or(DEFAULT_TOP).max(dock_floor(d, t)))
-                .min((bounds.h - bh - bg - upper_least(bounds, t) - gap).max(0.))
+                .min((bounds.h - bh - bg - upper_least(t) - gap).max(0.))
         });
         let tg = if top.is_some() { gap } else { 0. };
         let upper = bounds.h - bh - bg;
@@ -1568,10 +1443,7 @@ impl Layout {
                 .find(|(g, group)| group.size.is_none() && height(divider.dock, *g).is_some())
                 .map(|(g, _)| g)
                 .or_else(|| {
-                    geometry
-                        .panels
-                        .iter()
-                        .filter(|p| p.dock == divider.dock)
+                    geometry.panels.iter().filter(|p| p.dock == divider.dock)
                         .map(|p| p.group)
                         .max()
                 })
@@ -1609,7 +1481,7 @@ impl Layout {
             // The original app: at least `band_least` (and its panels'
             // floors), leaving `band_room` for the columns.
             let least = dock_floor(&self.docks[divider.dock], t).max(t.metrics.band_least);
-            let most = (bounds.h - other - upper_least(bounds, t) - gap).max(least);
+            let most = (bounds.h - other - upper_least(t) - gap).max(least);
             // The bottom band grows as its top edge moves up; the top band
             // as its bottom edge moves down.
             let grow = if self.docks[divider.dock].id == "top" {
@@ -1663,8 +1535,8 @@ impl Layout {
     /// - over a panel's header: join its tabs where the pointer is, before
     ///   the first tab whose middle is right of it;
     /// - over its body: the top 30% docks above it, the bottom 30% below,
-    ///   the middle joins its tabs (last); a panel that takes no tabs (the
-    ///   viewer) splits at its middle into above and below;
+    ///   the middle joins its tabs (last), and is no zone in a panel that
+    ///   takes none (the viewer);
     /// - off every panel: the nearest dock within `dock_reach` takes it
     ///   between the panels nearest the pointer, and where no left, right or
     ///   bottom dock stands a strip along that edge makes one.
@@ -1690,7 +1562,7 @@ impl Layout {
                     .get(&p.dock)
                     .is_none_or(|r| r.contains(x, y))
         }) {
-            return Some(self.panel_zone(geometry, p, x, y, t, true));
+            return self.panel_zone(geometry, p, x, y, t, true);
         }
         // A folded panel is not a zone (its header is all there is of it):
         // the dock around it places the panel above or below it.
@@ -1699,7 +1571,7 @@ impl Layout {
             .iter()
             .find(|p| p.rect.contains(x, y) && self.placed(p).is_some_and(|g| !g.collapsed))
         {
-            return Some(self.panel_zone(geometry, p, x, y, t, true));
+            return self.panel_zone(geometry, p, x, y, t, true);
         }
         self.off_panel_target(geometry, bounds, x, y, t)
     }
@@ -1878,11 +1750,9 @@ impl Layout {
             panels: geometry
                 .panels
                 .iter()
-                .filter(|p| {
-                    self.docks.get(p.dock).is_some_and(|dock| {
-                        p.group < dock.groups.len() && matches!(dock.id.as_str(), "left" | "right")
-                    })
-                })
+                .filter(|p| self.docks.get(p.dock).is_some_and(|dock| {
+                    p.group < dock.groups.len() && matches!(dock.id.as_str(), "left" | "right")
+                }))
                 .cloned()
                 .collect(),
             ..Geometry::default()
@@ -1955,7 +1825,8 @@ impl Layout {
     }
 
     /// The zones over panel `p` (see [`Layout::drop_target`]). `groupable`
-    /// false when the dragged panel cannot join a stack (the viewer).
+    /// false when the dragged panel cannot join a stack (the viewer). None in
+    /// the middle of a panel it cannot join.
     fn panel_zone(
         &self,
         geometry: &Geometry,
@@ -1964,7 +1835,7 @@ impl Layout {
         y: f32,
         t: &Tokens,
         groupable: bool,
-    ) -> DropPreview {
+    ) -> Option<DropPreview> {
         let r = p.rect;
         let tabs = self.placed(p).map_or(&[][..], |g| g.tabs.as_slice());
         let group = groupable && tabs.iter().all(|id| stacks(id));
@@ -2003,25 +1874,23 @@ impl Layout {
                 // trailing space belongs after the last actually painted
                 // tab, not necessarily after the last logical tab.
                 .map_or_else(|| spans.last().map_or(tabs.len(), |(i, ..)| (i + 1).min(tabs.len())), |(i, ..)| *i);
-            return tab(index);
+            return Some(tab(index));
         }
-        let relative = if y < header_end {
+        let across = self.docks.get(p.dock).is_some_and(|d| self.horizontal_docks.contains(&d.id));
+        let relative = if across {
+            (x - r.x) / r.w.max(1.)
+        } else if y < header_end {
             0.
         } else {
             (y - header_end) / (r.y + r.h - header_end).max(1.)
         };
         let split = |below: bool| {
-            let half = ((r.h - t.metrics.dock_gap) / 2.).max(0.);
             DropPreview {
                 target: DropTarget::Split {
                     dock: p.dock,
                     group: p.group + usize::from(below),
                 },
-                rect: Rect {
-                    y: if below { r.y + r.h - half } else { r.y },
-                    h: half,
-                    ..r
-                },
+                rect: r.half(below, across, t.metrics.dock_gap),
                 near: if below {
                     Near::Below(p.dock, p.group)
                 } else {
@@ -2029,15 +1898,12 @@ impl Layout {
                 },
             }
         };
-        if !group {
-            return split(relative >= 0.5);
-        }
         if relative < BODY_EDGE {
-            split(false)
+            Some(split(false))
         } else if relative > 1. - BODY_EDGE {
-            split(true)
+            Some(split(true))
         } else {
-            tab(tabs.len())
+            group.then(|| tab(tabs.len()))
         }
     }
     /// Resolve a real drag: the target under the pointer and, as its preview,
@@ -2114,7 +1980,7 @@ impl Layout {
         let Some(mut preview) = self.drop_target(geometry, bounds, at.0, at.1, t) else {
             return Err(DropOutcome::Nowhere);
         };
-        let whole = stack || self.docks[di].groups[gi].tabs.len() == 1;
+        let whole = whole_source(self, di, gi, stack);
         // Over the very stack being moved: it is already there.
         if whole
             && geometry
@@ -2127,8 +1993,7 @@ impl Layout {
         let source_stacks =
             stacks(id) && (!stack || self.docks[di].groups[gi].tabs.iter().all(|id| stacks(id)));
         if !source_stacks && let DropTarget::Tab { dock, group, .. } = preview.target {
-            // A panel that takes no tabs splits the panel instead, at the
-            // middle of its body.
+            // A panel that joins no tabs docks above or below the panel.
             let Some(p) = geometry
                 .panels
                 .iter()
@@ -2136,7 +2001,15 @@ impl Layout {
             else {
                 return Err(DropOutcome::Nowhere);
             };
-            preview = self.panel_zone(geometry, p, at.0, at.1, t, false);
+            preview = self.panel_zone(geometry, p, at.0, at.1, t, false).ok_or(DropOutcome::Nowhere)?;
+        } else if !stack
+            && let DropTarget::Tab { dock, group, .. } = preview.target
+            && let Some(p) = geometry.panels.iter().find(|p| (p.dock, p.group) == (dock, group))
+            && geometry.header_rect(p, t).contains(at.0, at.1)
+        {
+            // Off its tabs a header is the top of the panel, where a hand
+            // goes to put something before it.
+            preview = self.panel_zone(geometry, p, at.0, p.rect.y, t, false).ok_or(DropOutcome::Nowhere)?;
         }
         Ok(preview)
     }
@@ -2171,6 +2044,81 @@ impl Layout {
     ) -> anyhow::Result<()> {
         let neighbour = self.neighbour(preview.near, id, stack);
         self.drop_panel(id, preview.target, stack, neighbour.as_deref())
+    }
+    /// A drag's drop with the panels as `shown`: nobody else's place changes
+    /// for it.
+    pub fn drop_in(
+        &mut self,
+        id: &str,
+        preview: &DropPreview,
+        stack: bool,
+        shown: &Geometry,
+        t: &Tokens,
+    ) -> anyhow::Result<()> {
+        let before = self.clone();
+        self.apply_drop(id, preview, stack)?;
+        self.keep_heights(&before, id, preview, stack, shown, t);
+        Ok(())
+    }
+    /// After `id` came to `preview` from the layout `before`, shown as
+    /// `shown`: put beside another panel it takes the half of it the drag
+    /// showed; moved within its column it keeps its height. Every other
+    /// panel there keeps its own.
+    pub(crate) fn keep_heights(
+        &mut self,
+        before: &Layout,
+        id: &str,
+        preview: &DropPreview,
+        stack: bool,
+        shown: &Geometry,
+        t: &Tokens,
+    ) {
+        let (DropTarget::Split { dock, .. }, Near::Above(_, aimed) | Near::Below(_, aimed)) =
+            (preview.target, preview.near)
+        else {
+            return;
+        };
+        let Some((nd, _, _)) = self.find(id) else { return };
+        if self == before || self.horizontal_docks.contains(&self.docks[nd].id) || !self.row_groups.is_empty() {
+            return;
+        }
+        let height = |group| {
+            let at = |p: &&Placement| (p.dock, p.group) == (dock, group);
+            shown.panels.iter().find(at).map(|p| p.rect.h)
+        };
+        let source = before.find(id).map(|(d, g, _)| (d, g));
+        let within = source.filter(|&(d, g)| d == dock && whole_source(before, d, g, stack)).map(|(_, g)| g);
+        let half = height(aimed).map(|h| (h - t.metrics.dock_gap) / 2.);
+        let Some(own) = within.map_or(half, height) else { return };
+        // Each stack that stays, by a tab that stays in it.
+        let mut heights = vec![(id, own, true)];
+        for (index, group) in before.docks[dock].groups.iter().enumerate() {
+            let stays = group.tabs.iter().find(|tab| *tab != id);
+            let (Some(tab), Some(h)) = (stays.filter(|_| within != Some(index)), height(index)) else {
+                continue;
+            };
+            let part = index == aimed && within.is_none();
+            heights.push((tab, if part { own } else { h }, part));
+        }
+        let side = shown.side_docks.contains_key(&dock);
+        let mut flexible = !side;
+        for group in &mut self.docks[nd].groups {
+            let of = heights.iter().find(|(tab, ..)| group.tabs.iter().any(|t| t == tab));
+            let Some(&(tab, h, part)) = of.filter(|_| !group.collapsed) else { continue };
+            if group.size.is_some() {
+                group.size = Some(h);
+            } else if side {
+                // Properties keeps following what it shows.
+                if part || !is_properties(group.active()) {
+                    self.flex_bases.insert(group.tabs[0].clone(), h);
+                }
+            } else if flexible && tab != id {
+                // One takes up what a window's resize gives.
+                flexible = false;
+            } else {
+                group.size = Some(h);
+            }
+        }
     }
     /// Validated, atomic move. Destination indices address the original layout.
     pub fn move_panel_to(&mut self, id: &str, target: DropTarget) -> anyhow::Result<()> {
@@ -2209,11 +2157,9 @@ impl Layout {
         }
         Ok(())
     }
-    /// Header drags retain tab order, active tab and the stack's size.
-    pub fn move_stack_to(&mut self, id: &str, target: DropTarget) -> anyhow::Result<()> {
-        self.move_to(id, target, true)
-    }
-    fn move_to(&mut self, id: &str, target: DropTarget, stack: bool) -> anyhow::Result<()> {
+    /// Moves a panel, or with `stack` its whole stack: header drags retain
+    /// tab order, active tab and the stack's size.
+    pub fn move_to(&mut self, id: &str, target: DropTarget, stack: bool) -> anyhow::Result<()> {
         let (di, gi, ti) = self
             .find(id)
             .ok_or_else(|| anyhow::anyhow!("Unknown panel"))?;
@@ -2287,6 +2233,7 @@ impl Layout {
         };
         let moved = if stack {
             Group {
+
                 tabs: std::mem::take(&mut source.tabs),
                 active: source.active,
                 size: source.size.filter(|_| same_dock),
@@ -2477,11 +2424,7 @@ impl Layout {
     }
     /// Before a splitter between two panels is dragged: a folded one beside
     /// it opens again (the original app), so the drag has room to work in.
-    pub fn expand_beside(&mut self, divider: &Divider) -> bool {
-        self.expand_visible_beside(divider, divider.group.map(|i| i + 1))
-    }
-
-    pub(crate) fn expand_visible_beside(&mut self, divider: &Divider, next: Option<usize>) -> bool {
+    pub fn expand_beside(&mut self, divider: &Divider, next: Option<usize>) -> bool {
         let Some(i) = divider.group else {
             // A folded band's own splitter: its stacks open to its size.
             return self.docks.get_mut(divider.dock).is_some_and(|d| {
@@ -2502,36 +2445,11 @@ impl Layout {
         }
         changed
     }
-    /// A dock's size as its workspace shipped it (the original app's
-    /// double-click on a dock's splitter); false for a divider between panels.
     /// A double-click on a divider between two panels: each goes back to
     /// its height in the workspace as shipped (a panel the preset has in
     /// this dock), else the two share their room equally. The rest of the
     /// dock keeps what it shows.
-    pub fn reset_split(&mut self, divider: &Divider, bounds: Rect, t: &Tokens) -> bool {
-        self.reset_split_impl(divider, bounds, t, None)
-    }
-    pub fn reset_split_with_panel_heights(
-        &mut self,
-        divider: &Divider,
-        bounds: Rect,
-        t: &Tokens,
-        natural: &BTreeMap<String, f32>,
-    ) -> bool {
-        self.reset_split_impl(divider, bounds, t, Some(natural))
-    }
-    fn reset_split_impl(
-        &mut self,
-        divider: &Divider,
-        bounds: Rect,
-        t: &Tokens,
-        natural: Option<&BTreeMap<String, f32>>,
-    ) -> bool {
-        let geometry = self.geometry_impl(bounds, t, natural);
-        self.reset_split_from_geometry(divider, bounds, t, &geometry, natural)
-    }
-
-    pub(crate) fn reset_split_from_geometry(
+    pub fn reset_split(
         &mut self,
         divider: &Divider,
         bounds: Rect,
@@ -2881,9 +2799,8 @@ pub fn group_least(g: &Group, t: &Tokens) -> f32 {
 /// The least height of the row above the timeline: a share of the docking
 /// area, so a short window shrinks the timeline too and the viewer never
 /// collapses to a header.
-fn upper_least(bounds: Rect, t: &Tokens) -> f32 {
+fn upper_least(t: &Tokens) -> f32 {
     // The original app leaves `band_room` above the timeline's dock.
-    let _ = bounds;
     t.metrics.band_room.max(t.metrics.min_panel)
 }
 /// A band dock (the timeline's row) whose stacks are all folded is only
@@ -2951,11 +2868,7 @@ fn is_agent_panel(id: &str) -> bool {
 }
 
 fn side_panel_floor(id: &str) -> f32 {
-    if is_properties(id) {
-        150.
-    } else {
-        SIDE_FLUID_FLOOR
-    }
+    if is_properties(id) { 150. } else { SIDE_FLUID_FLOOR }
 }
 
 fn side_panel_fraction(id: &str) -> f32 {
@@ -3012,8 +2925,7 @@ fn side_group_heights(
         .iter()
         .map(|g| {
             let measured = natural.get(g.active()).copied();
-            if !g.collapsed
-                && g.size.is_none()
+            if !g.collapsed && g.size.is_none()
                 && let Some(basis) = bases.get(&g.tabs[0])
             {
                 basis.max(side_group_resize_floor(g, t, measured))
@@ -3023,8 +2935,8 @@ fn side_group_heights(
                     let minimum = side_group_minimum(g, t, measured);
                     let id = g.active();
                     if is_agent_panel(id) && open_count >= 3 {
-                        let target =
-                            (viewport_height * 0.42).clamp(minimum.max(AGENT_COMFORT_FLOOR), 400.);
+                        let target = (viewport_height * 0.42)
+                            .clamp(minimum.max(AGENT_COMFORT_FLOOR), 400.);
                         h = h.min(target).max(minimum);
                     } else if measured_content(g).is_some() {
                         // In a multi-panel side column (e.g. left dock above the
@@ -3037,8 +2949,8 @@ fn side_group_heights(
                         } else {
                             0.68
                         };
-                        let cap =
-                            (viewport_height * share).max(side_group_resize_floor(g, t, measured));
+                        let cap = (viewport_height * share)
+                            .max(side_group_resize_floor(g, t, measured));
                         h = h.min(cap).max(minimum);
                     }
                 }
@@ -3046,6 +2958,20 @@ fn side_group_heights(
             }
         })
         .collect();
+    // Beside the Agent, Properties is no taller than what it shows: a saved
+    // share past its content would be blank space the Agent's conversation
+    // could use. Longer fields keep the share and scroll inside it.
+    if groups.iter().any(|g| !g.collapsed && is_agent_panel(g.active())) {
+        for (g, h) in groups.iter().zip(&mut heights) {
+            if !g.collapsed
+                && g.size.is_none()
+                && is_properties(g.active())
+                && let Some(content) = natural.get(g.active()).copied().filter(|c| c.is_finite() && *c > 0.)
+            {
+                *h = h.min(content.max(side_group_resize_floor(g, t, Some(content))));
+            }
+        }
+    }
     // Properties follows its content while another open panel shares the
     // column; its saved splitter height also takes precedence over spare space.
     let fills_column = |g: &Group| !g.collapsed && g.size.is_none() && !is_properties(g.active());
@@ -3097,6 +3023,34 @@ fn side_group_heights(
             over -= take;
         }
         let _ = over;
+    }
+    // A column holding the Agent keeps its composer in view: what still
+    // overflows comes out of Properties (which scrolls its own fields) and
+    // of splitter shares, down to the heights they can be resized to, before
+    // the column scrolls. A fixed size, and a finite panel's controls, stay.
+    if let Some(agent) = groups.iter().position(|g| !g.collapsed && is_agent_panel(g.active())) {
+        let over = heights.iter().sum::<f32>() - available;
+        if over > 0. {
+            let slacks: Vec<f32> = groups
+                .iter()
+                .zip(&heights)
+                .enumerate()
+                .map(|(i, (g, &h))| {
+                    let soft = is_properties(g.active()) || bases.contains_key(&g.tabs[0]);
+                    if i == agent || g.collapsed || g.size.is_some() || !soft {
+                        return 0.;
+                    }
+                    (h - side_group_resize_floor(g, t, natural.get(g.active()).copied())).max(0.)
+                })
+                .collect();
+            let total: f32 = slacks.iter().sum();
+            if total > 0. {
+                let take = over.min(total);
+                for (h, slack) in heights.iter_mut().zip(&slacks) {
+                    *h -= *slack * take / total;
+                }
+            }
+        }
     }
 
     let mut extra = (available - heights.iter().sum::<f32>()).max(0.);
@@ -3214,6 +3168,67 @@ fn a_column_showing_the_agent_scrolls_instead_of_crushing_panels() {
 
 #[cfg(test)]
 #[test]
+fn the_agents_composer_stays_in_a_short_windows_column() {
+    let t = Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility::default());
+    let group = |tabs: &[&str], size: Option<f32>| Group {
+        tabs: tabs.iter().map(|id| (*id).to_owned()).collect(),
+        active: 0,
+        collapsed: false,
+        size,
+    };
+    // Design's right column in a 900 pt window, and a 13" screen's
+    // shorter one: Properties above the Agent and its draft.
+    let groups = [group(&["inspector", "fxbrowser", "easing"], None), group(&["agent"], Some(280.))];
+    for (window, viewport) in [(900., 568.), (800., 468.)] {
+        let agent = t.agent_panel_minimum_height() + 40.;
+        let natural = BTreeMap::from([("inspector".to_owned(), 355.), ("agent".to_owned(), agent)]);
+        let h = side_group_heights(&groups, viewport, window, &t, &natural, &BTreeMap::new());
+        assert!(h.iter().sum::<f32>() + t.metrics.dock_gap <= viewport + 0.5, "{window}: {h:?}");
+        assert!(h[1] >= agent.max(280.) - 0.5, "{window}: {h:?}");
+        assert!(h[0] >= 150. - 0.5, "{window}: {h:?}");
+        // Splitter shares are soft too: a dragged Properties gives way as
+        // the draft grows.
+        let bases = BTreeMap::from([("inspector".to_owned(), 300.), ("agent".to_owned(), 260.)]);
+        let tall = BTreeMap::from([("inspector".to_owned(), 355.), ("agent".to_owned(), agent + 60.)]);
+        let groups = [group(&["inspector", "fxbrowser", "easing"], None), group(&["agent"], None)];
+        let h = side_group_heights(&groups, viewport, window, &t, &tall, &bases);
+        assert!(h.iter().sum::<f32>() + t.metrics.dock_gap <= viewport + 0.5, "{window}: {h:?}");
+        assert!(h[1] >= agent + 60. - 0.5, "{window}: {h:?}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn properties_beside_the_agent_is_no_taller_than_its_fields() {
+    let t = Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility::default());
+    let group = |tabs: &[&str], size: Option<f32>| Group {
+        tabs: tabs.iter().map(|id| (*id).to_owned()).collect(),
+        active: 0,
+        collapsed: false,
+        size,
+    };
+    // Design's saved right column: a Properties share and a sized Agent.
+    let groups = [group(&["inspector", "fxbrowser", "easing"], None), group(&["agent"], Some(344.6))];
+    let bases = BTreeMap::from([("inspector".to_owned(), 512.4)]);
+    let viewport = 816.;
+    let agent = t.agent_panel_minimum_height();
+    // No layer selected: the composition's few fields, and the Agent takes
+    // the rest of the column.
+    let idle = BTreeMap::from([("inspector".to_owned(), 240.), ("agent".to_owned(), agent)]);
+    let h = side_group_heights(&groups, viewport, 900., &t, &idle, &bases);
+    assert_eq!(h[0], 240., "{h:?}");
+    assert!((h.iter().sum::<f32>() + t.metrics.dock_gap - viewport).abs() < 0.5, "{h:?}");
+    // A layer's long fields keep the share, scroll inside it, and the
+    // Agent keeps its room.
+    let long = BTreeMap::from([("inspector".to_owned(), 1400.), ("agent".to_owned(), agent)]);
+    let h = side_group_heights(&groups, viewport, 900., &t, &long, &bases);
+    assert!(h[0] <= 512.4 && h[0] >= 150., "{h:?}");
+    assert!(h[1] >= 344.6 - 0.5, "{h:?}");
+    assert!(h.iter().sum::<f32>() + t.metrics.dock_gap <= viewport + 0.5, "{h:?}");
+}
+
+#[cfg(test)]
+#[test]
 fn agent_floor_follows_the_composer_even_after_resizing() {
     let t = Tokens::new(pm_design::Scheme::Dark, pm_design::Accessibility::default());
     let idle = t.agent_panel_minimum_height();
@@ -3229,22 +3244,12 @@ fn agent_floor_follows_the_composer_even_after_resizing() {
     group.size = None;
     let short_basis = BTreeMap::from([("agent".to_owned(), 88.)]);
     assert_eq!(
-        side_group_heights(
-            &[group.clone()],
-            100.,
-            600.,
-            &t,
-            &BTreeMap::new(),
-            &short_basis
-        ),
+        side_group_heights(&[group.clone()], 100., 600., &t, &BTreeMap::new(), &short_basis),
         [idle]
     );
     let natural = BTreeMap::from([("agent".to_owned(), tall)]);
     let bases = BTreeMap::from([("agent".to_owned(), 200.)]);
-    assert_eq!(
-        side_group_heights(&[group], 100., 600., &t, &natural, &bases),
-        [tall]
-    );
+    assert_eq!(side_group_heights(&[group], 100., 600., &t, &natural, &bases), [tall]);
 }
 
 #[cfg(test)]
@@ -3369,10 +3374,7 @@ fn smart_column_keeps_short_panels_compact_and_gives_controls_enough_room() {
     ]);
     let h = side_group_heights(&groups, 750., 1050., &t, &natural, &BTreeMap::new());
     // Project stays tight at its measured content height instead of inflating to 200 pt.
-    assert_eq!(
-        h[0], 148.,
-        "short Project shouldn't waste empty space: {h:?}"
-    );
+    assert_eq!(h[0], 148., "short Project shouldn't waste empty space: {h:?}");
     // 3D Camera Tracker gets its full control height without internal double-scroll.
     assert_eq!(h[1], 510., "control panel should fit its controls: {h:?}");
     // Agent gets comfortable idle room (280 pt) instead of bloating to 400 pt or crushing.
@@ -3408,10 +3410,7 @@ fn smart_column_trims_scrolling_list_to_fit_and_directs_spare_space_to_demand() 
         (h.iter().sum::<f32>() + gaps - 920.).abs() < 0.01,
         "trimming already-scrolling Effects should let all 3 fit: {h:?}"
     );
-    assert!(
-        h[1] >= 300.,
-        "Effects keeps generous browsing height: {h:?}"
-    );
+    assert!(h[1] >= 300., "Effects keeps generous browsing height: {h:?}");
 
     // 2) Spare height goes to panels with unmet demand or expandable Agent,
     // never padding an already-complete short Project panel.
@@ -3424,14 +3423,8 @@ fn smart_column_trims_scrolling_list_to_fit_and_directs_spare_space_to_demand() 
         &BTreeMap::from([("assets".to_owned(), 148.)]),
         &BTreeMap::new(),
     );
-    assert_eq!(
-        h2[0], 148.,
-        "short Project shouldn't soak up spare space: {h2:?}"
-    );
-    assert!(
-        (h2[0] + h2[1] + t.metrics.dock_gap - 750.).abs() < 0.01,
-        "{h2:?}"
-    );
+    assert_eq!(h2[0], 148., "short Project shouldn't soak up spare space: {h2:?}");
+    assert!((h2[0] + h2[1] + t.metrics.dock_gap - 750.).abs() < 0.01, "{h2:?}");
 }
 
 fn group_heights(groups: &[Group], space: f32, t: &Tokens) -> Vec<f32> {
@@ -3540,67 +3533,6 @@ pub fn layout_name(name: &str) -> anyhow::Result<String> {
 }
 /// Share of the docking area an edge-dock preview covers (the outer 25 %).
 pub const EDGE_ZONE: f32 = 0.25;
-/// Empty state for a panel with nothing to show (language §9/§14): a
-/// `heading`, one `reading` line and an optional action (label, command).
-pub fn empty_state(
-    id: &str,
-) -> (
-    &'static str,
-    &'static str,
-    Option<(&'static str, &'static str)>,
-) {
-    match id {
-        "assets" => (
-            "No Media",
-            "Import files or drag them here.",
-            Some(("Import…", "import")),
-        ),
-        "inspector" => (
-            "No Selection",
-            "Select a layer to see its properties.",
-            None,
-        ),
-        "layer-effects" => ("No Selection", "Select a layer to see its effects.", None),
-        "fxbrowser" => (
-            "No Effects",
-            "Installed effects and presets appear here.",
-            None,
-        ),
-        "viewer" | "timeline" => (
-            "No Composition",
-            "Open a project to start editing.",
-            Some(("Open…", "open")),
-        ),
-        "gradient-controls" => ("No Gradient", "Select a gradient layer to edit it.", None),
-        "takes" => ("No Takes", "Takes you record appear here.", None),
-        "shader" => (
-            "No Shader",
-            "Select a shader layer to edit its source.",
-            None,
-        ),
-        "perf" => (
-            "No Measurements",
-            "Play the composition to measure it.",
-            None,
-        ),
-        "notes" => (
-            "No Notes",
-            "Notes you add to this project appear here.",
-            None,
-        ),
-        "color" => ("No Selection", "Select a layer to grade it.", None),
-        "easing" => (
-            "No Keyframes",
-            "Select keyframes in the timeline to ease them.",
-            None,
-        ),
-        "scopes" => ("No Picture", "Open a composition to see its scopes.", None),
-        "mixer" => ("No Audio", "No audio in this composition.", None),
-        "captions" => ("No Captions", "Open a project to see its captions.", None),
-        "transcript" => ("No Transcript", "Open a project to read what its clips say.", None),
-        _ => ("Nothing Here", "This panel has nothing to show yet.", None),
-    }
-}
 /// The panels one window offers: the built-ins, then what its extensions
 /// contribute (id, title), in Window ▸ Panels order. A contributed panel
 /// docks, tabs and persists like a built-in.
@@ -3613,11 +3545,7 @@ pub struct Panels {
 }
 impl Panels {
     pub fn new(contributed: Vec<(String, String)>) -> Self {
-        Self {
-            contributed,
-            loading: false,
-            remembered: Vec::new(),
-        }
+        Self { contributed, loading: false, remembered: Vec::new() }
     }
     pub fn while_loading(mut self, loading: bool) -> Self {
         self.loading = loading;
@@ -3647,11 +3575,7 @@ impl Panels {
             .find(|(p, _)| p == id)
             .map(|(_, t)| t.as_str())
             .unwrap_or_else(|| {
-                if self.loading && !PANELS.contains(&id) {
-                    "Loading…"
-                } else {
-                    builtin_title(id)
-                }
+                if self.loading && !PANELS.contains(&id) { "Loading…" } else { builtin_title(id) }
             })
     }
 }
@@ -3671,30 +3595,6 @@ pub fn readable_title(id: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
-fn builtin_title(id: &str) -> &str {
-    match id {
-        "assets" => "Project",
-        "layer-effects" => "Effect Controls",
-        "viewer" => "Viewer",
-        "timeline" => "Timeline",
-        "inspector" => "Properties",
-        "fxbrowser" => "Effects",
-        "agent" => "Agent",
-        "gradient-controls" => "Gradient",
-        "takes" => "Takes",
-        "shader" => "Shader",
-        "perf" => "Performance",
-        "notes" => "Notes",
-        "color" => "Color",
-        "easing" => "Easing",
-        "scopes" => "Scopes",
-        "mixer" => "Mixer",
-        "captions" => "Captions",
-        "transcript" => "Transcript",
-        "workspaces" => "Workspaces",
-        _ => id,
-    }
-}
 /// The viewer is the one panel always open; it keeps its stack to itself.
 pub const VIEWER: &str = "viewer";
 /// A panel the person can close, park or hide.
@@ -3705,29 +3605,51 @@ pub fn closable(id: &str) -> bool {
 pub fn stacks(id: &str) -> bool {
     id != VIEWER
 }
-/// Every built-in panel, in Window ▸ Panels order.
-pub const PANELS: [&str; 19] = [
-    "assets",
-    "layer-effects",
-    "viewer",
-    "timeline",
-    "inspector",
-    "fxbrowser",
-    "gradient-controls",
-    "takes",
-    "shader",
-    "perf",
-    "notes",
-    "color",
-    "easing",
-    "scopes",
-    "mixer",
-    "captions",
-    "transcript",
-    "workspaces",
-    // Docked when pinned from its popover (agent-panel.md §1).
-    "agent",
+/// What an empty panel says (language §9/§14): a heading, a reading line and
+/// an optional action (label, command).
+pub type EmptyState = (&'static str, &'static str, Option<(&'static str, &'static str)>);
+const NOTHING: EmptyState = ("Nothing Here", "This panel has nothing to show yet.", None);
+/// Every built-in panel, in Window ▸ Panels order: its id, its title and what
+/// it says with nothing to show.
+#[rustfmt::skip]
+const BUILTINS: [(&str, &str, EmptyState); 19] = [
+    ("assets", "Project", ("No Media", "Import files or drag them here.", Some(("Import…", "import")))),
+    ("layer-effects", "Effect Controls", ("No Selection", "Select a layer to see its effects.", None)),
+    ("viewer", "Viewer", ("No Composition", "Open a project to start editing.", Some(("Open…", "open")))),
+    ("timeline", "Timeline", ("No Composition", "Open a project to start editing.", Some(("Open…", "open")))),
+    ("inspector", "Properties", ("No Selection", "Select a layer to see its properties.", None)),
+    ("fxbrowser", "Effects", ("No Effects", "Installed effects and presets appear here.", None)),
+    ("gradient-controls", "Gradient", ("No Gradient", "Select a gradient layer to edit it.", None)),
+    ("takes", "Takes", ("No Takes", "Takes you record appear here.", None)),
+    ("shader", "Shader", ("No Shader", "Select a shader layer to edit its source.", None)),
+    ("perf", "Performance", ("No Measurements", "Play the composition to measure it.", None)),
+    ("notes", "Notes", ("No Notes", "Notes you add to this project appear here.", None)),
+    ("color", "Color", ("No Selection", "Select a layer to grade it.", None)),
+    ("easing", "Easing", ("No Keyframes", "Select keyframes in the timeline to ease them.", None)),
+    ("scopes", "Scopes", ("No Picture", "Open a composition to see its scopes.", None)),
+    ("mixer", "Mixer", ("No Audio", "No audio in this composition.", None)),
+    ("captions", "Captions", ("No Captions", "Open a project to see its captions.", None)),
+    ("transcript", "Transcript", ("No Transcript", "Open a project to read what its clips say.", None)),
+    ("workspaces", "Workspaces", NOTHING),
+    ("agent", "Agent", NOTHING),
 ];
+/// The built-in panels' ids, in that order.
+pub const PANELS: [&str; 19] = {
+    let mut ids = [""; 19];
+    let mut i = 0;
+    while i < ids.len() {
+        ids[i] = BUILTINS[i].0;
+        i += 1;
+    }
+    ids
+};
+/// What panel `id` says with nothing to show.
+pub fn empty_state(id: &str) -> EmptyState {
+    BUILTINS.iter().find(|row| row.0 == id).map_or(NOTHING, |row| row.2)
+}
+fn builtin_title(id: &str) -> &str {
+    BUILTINS.iter().find(|row| row.0 == id).map_or(id, |row| row.1)
+}
 /// Window edges that can receive a docked panel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Edge {
@@ -3805,7 +3727,8 @@ pub const FLOATING_EDGE: f32 = 32.;
 /// ... or this near the seam between two of its panels (the original app's).
 pub const FLOATING_SEAM: f32 = 24.;
 /// Share of a panel body's height at its top and its bottom that docks
-/// above or below it (the original app's 30%); the middle joins its tabs.
+/// above or below it (the original app's 30%); the middle joins its tabs,
+/// or does nothing where it cannot.
 pub const BODY_EDGE: f32 = 0.3;
 
 #[cfg(test)]
@@ -4053,10 +3976,8 @@ mod build_slot_tests {
             closed: Default::default(),
         };
         let used = reserve_build(&mut l, "build", &serde_json::json!({"dock":"left"}), 280.);
-        assert_eq!(used["dock"], "left");
-        assert_eq!(l.docks[0].groups[0].size, Some(280.));
-        remove_build(&mut l, "build");
-        assert!(l.docks[0].groups.is_empty());
+        assert_eq!(used["dock"], "left"); assert_eq!(l.docks[0].groups[0].size, Some(280.));
+        remove_build(&mut l,"build"); assert!(l.docks[0].groups.is_empty());
     }
     #[test] fn invalid_falls_back_and_tabs_keep_height() {
         let mut l = Layout { flex_bases: Default::default(), version: 1, workspace: "test".into(), docks: vec![], full_width_bottom: false, horizontal_docks: vec![], row_groups: Default::default(), closed: Default::default() };
@@ -4112,38 +4033,18 @@ mod dock_tabs_tests {
     #[test]
     fn plain_add_never_accumulates_panels_in_first_group() {
         let mut layout = Layout::preset("design");
-        let panels = Panels::new(
-            (0..7)
-                .map(|i| (format!("extension-{i}"), format!("Extension {i}")))
-                .collect(),
-        );
-        let original = layout
-            .docks
-            .iter()
-            .find(|d| d.id == "right")
-            .unwrap()
-            .groups
-            .clone();
-        for i in 0..7 {
-            layout
-                .show_panel(&format!("extension-{i}"), &panels)
-                .unwrap();
-        }
+        let panels = Panels::new((0..7).map(|i| (format!("extension-{i}"), format!("Extension {i}"))).collect());
+        let original = layout.docks.iter().find(|d| d.id == "right").unwrap().groups.clone();
+        for i in 0..7 { layout.show_panel(&format!("extension-{i}"), &panels).unwrap(); }
         let right = layout.docks.iter().find(|d| d.id == "right").unwrap();
         assert_eq!(&right.groups[..original.len()], original.as_slice());
         assert_eq!(right.groups.len(), original.len() + 7);
-        assert!(
-            right.groups[original.len()..]
-                .iter()
-                .all(|g| g.tabs.len() == 1)
-        );
+        assert!(right.groups[original.len()..].iter().all(|g| g.tabs.len() == 1));
         let before = layout.clone();
         layout.show_panel("extension-3", &panels).unwrap();
         assert_eq!(layout, before, "Show does not relocate an open panel");
-        layout
-            .place_relative("extension-3", "inspector", "group")
-            .unwrap();
-        let (d, g, _) = layout.find("inspector").unwrap();
+        layout.place_relative("extension-3", "inspector", "group").unwrap();
+        let (d,g,_) = layout.find("inspector").unwrap();
         assert_eq!(layout.docks[d].groups[g].tabs, ["inspector", "extension-3"]);
         let saved = crate::workspace::write(&layout, &crate::workspace::preset("design").unwrap());
         assert_eq!(crate::workspace::layout(&saved), layout);
@@ -4170,6 +4071,8 @@ mod dock_tabs_tests {
         let saved = crate::workspace::write(&layout, &record);
         assert_eq!(crate::workspace::layout(&saved), layout);
     }
+
+
 }
 
 #[cfg(test)]
@@ -4177,15 +4080,9 @@ mod restored_panel_title_tests {
     use super::Panels;
     #[test]
     fn restored_extension_tabs_wait_for_their_registered_title() {
-        assert_eq!(
-            Panels::new(vec![]).while_loading(true).title("pexels"),
-            "Loading…"
-        );
+        assert_eq!(Panels::new(vec![]).while_loading(true).title("pexels"), "Loading…");
         assert_eq!(Panels::new(vec![]).title("pexels"), "pexels");
-        let panels = Panels::new(vec![
-            ("pexels".into(), "Pexels".into()),
-            ("bird".into(), "Flappy Bird".into()),
-        ]);
+        let panels = Panels::new(vec![("pexels".into(), "Pexels".into()), ("bird".into(), "Flappy Bird".into())]);
         assert_eq!(panels.title("pexels"), "Pexels");
         assert_eq!(panels.title("bird"), "Flappy Bird");
     }
@@ -4193,63 +4090,32 @@ mod restored_panel_title_tests {
 
 #[cfg(test)]
 mod tab_track_tests {
-    use super::*;
+    use super::TabTrack;
     #[test]
-    fn dock_tabs_reach_each_floor_before_scrolling() {
-        let mut group = Group {
-            tabs: (0..5).map(|index| index.to_string()).collect(),
-            active: 4,
-            size: None,
-            collapsed: false,
-        };
-        let widths = [89., 104., 152., 128., 64.];
-        let all = group.tab_track(352., &widths);
-        assert_eq!(all.widths, [72., 72., 72., 72., 64.]);
-        assert_eq!(all.scroll, 0.);
-        assert_eq!(group.tab_track(351., &widths).scroll, 1.);
-        group.active = 2;
-        let above_floor = group.tab_track(433., &widths);
-        assert_eq!(above_floor.widths, [72., 72., 145., 72., 72.]);
-        assert_eq!(above_floor.scroll, 0.);
-        let beyond_floor = group.tab_track(392., &widths);
-        assert_eq!(beyond_floor.widths, [72., 72., 120., 72., 72.]);
-        assert_eq!(beyond_floor.scroll, 16.);
+    fn tabs_keep_their_own_widths_while_they_fit() {
+        let widths = [76., 100., 60., 46., 80.];
+        for available in [362., 500., 2000.] {
+            let track = TabTrack::new(available, &widths);
+            assert_eq!(track.widths, widths);
+            assert_eq!(track.scroll, 0.);
+        }
     }
     #[test]
-    fn dock_tabs_compress_in_order_and_scroll_only_at_the_minimum() {
-        let group = Group {
-            tabs: ["Properties", "Anchor Point", "Pexels", "Pong", "Voiceover"]
-                .map(str::to_owned)
-                .into(),
-            active: 4,
-            size: None,
-            collapsed: false,
-        };
+    fn the_longest_tabs_give_way_first_and_the_strip_scrolls_only_at_the_floor() {
         let widths = [76., 100., 60., 46., 80.];
-        assert_eq!(
-            group.tab_track(500., &widths).widths,
-            [76., 100., 72., 72., 80.]
-        );
-        assert_eq!(
-            group.tab_track(350., &widths).widths,
-            [72., 72., 72., 72., 80.]
-        );
-        assert_eq!(
-            group.tab_track(370., &widths).widths,
-            [73., 73., 72., 72., 80.]
-        );
+        assert_eq!(TabTrack::new(352., &widths).widths, [76., 90., 60., 46., 80.]);
+        assert_eq!(TabTrack::new(334., &widths).widths, [76., 76., 60., 46., 76.]);
         for available in 0..=450 {
             let available = available as f32;
-            let track = group.tab_track(available, &widths);
-            assert_eq!(track.widths.len(), widths.len());
-            assert!(track.widths.iter().all(|&w| w >= 72.));
-            assert_eq!(track.scroll, (368. - available).max(0.));
+            let track = TabTrack::new(available, &widths);
             let total: f32 = track.widths.iter().sum();
+            assert_eq!(track.scroll, (322. - available).max(0.));
             assert!(total <= available + track.scroll + 0.01);
-            if track.scroll > 0. {
-                assert_eq!(track.widths, [72., 72., 72., 72., 80.]);
+            for (width, natural) in track.widths.iter().zip(widths) {
+                assert!(*width >= natural.min(72.) && *width <= natural);
             }
         }
+        assert!(TabTrack::new(100., &[]).widths.is_empty());
     }
 }
 
@@ -4259,7 +4125,7 @@ mod control_plane_layout_tests {
 
     #[test]
     fn after_effects_preset_gives_full_width_bottom_timeline_and_stops_right_above_bottom() {
-        let layout = Layout::after_effects_preset();
+        let layout = Layout::preset("after-effects");
         assert!(layout.full_width_bottom);
         assert_eq!(layout.workspace, "after-effects");
         let tokens = pm_design::Tokens::new(

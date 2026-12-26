@@ -40,6 +40,7 @@ fn transcript(model: &str, words: &[(&str, f64, f64)]) -> Transcript {
             })
             .collect(),
         timing: "word".into(),
+        ear: None,
     }
 }
 fn service(fake: &Arc<Fake>) -> (tempfile::TempDir, Arc<Transcripts>) {
@@ -127,6 +128,27 @@ fn settle(service: &Transcripts, asset: &str, want: Status) {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+/// 16 kHz mono.
+fn wav(path: &Path, samples: impl Iterator<Item = f32>) {
+    let data: Vec<u8> = samples
+        .flat_map(|s| ((s.clamp(-1., 1.) * 32767.) as i16).to_le_bytes())
+        .collect();
+    let mut out = Vec::new();
+    out.extend(b"RIFF");
+    out.extend(&(36 + data.len() as u32).to_le_bytes());
+    out.extend(b"WAVEfmt ");
+    out.extend(&16u32.to_le_bytes());
+    out.extend(&1u16.to_le_bytes());
+    out.extend(&1u16.to_le_bytes());
+    out.extend(&16_000u32.to_le_bytes());
+    out.extend(&32_000u32.to_le_bytes());
+    out.extend(&2u16.to_le_bytes());
+    out.extend(&16u16.to_le_bytes());
+    out.extend(b"data");
+    out.extend(&(data.len() as u32).to_le_bytes());
+    out.extend(data);
+    std::fs::write(path, out).unwrap();
+}
 fn clip(asset: &str, kind: &str, path: &Path) -> (String, String, PathBuf) {
     (asset.into(), kind.into(), path.to_owned())
 }
@@ -193,26 +215,6 @@ fn clips_with_no_speech_are_skipped_without_a_model() {
 
 #[test]
 fn the_real_voice_check_skips_silence_tones_and_files_without_audio() {
-    fn wav(path: &Path, samples: impl Iterator<Item = f32>) {
-        let data: Vec<u8> = samples
-            .flat_map(|s| ((s.clamp(-1., 1.) * 32767.) as i16).to_le_bytes())
-            .collect();
-        let mut out = Vec::new();
-        out.extend(b"RIFF");
-        out.extend(&(36 + data.len() as u32).to_le_bytes());
-        out.extend(b"WAVEfmt ");
-        out.extend(&16u32.to_le_bytes());
-        out.extend(&1u16.to_le_bytes());
-        out.extend(&1u16.to_le_bytes());
-        out.extend(&16_000u32.to_le_bytes());
-        out.extend(&32_000u32.to_le_bytes());
-        out.extend(&2u16.to_le_bytes());
-        out.extend(&16u16.to_le_bytes());
-        out.extend(b"data");
-        out.extend(&(data.len() as u32).to_le_bytes());
-        out.extend(data);
-        std::fs::write(path, out).unwrap();
-    }
     let dir = tempfile::tempdir().unwrap();
     let silent = dir.path().join("silent.wav");
     wav(&silent, std::iter::repeat_n(0., 16_000 * 10));
@@ -393,6 +395,38 @@ fn a_persons_job_of_another_clip_goes_first_and_the_queue_resumes() {
     assert_eq!(runs, [long.clone(), short, long]);
 }
 
+/// The export's check of its own file waits on the worker, and the export
+/// counts as busy until the check is done: a clip held on the worker would
+/// never let either finish (#360).
+#[test]
+fn a_clip_held_by_an_export_frees_the_worker_for_the_exports_check() {
+    let fake = Arc::new(Fake::default());
+    let (profile, service) = service(&fake);
+    let long = media(profile.path(), "voiceover.wav", b"half an hour");
+    let (go, wait) = mpsc::channel();
+    *fake.hold.lock().unwrap() = Some(wait);
+    service.observe("p", vec![]);
+    service.observe("p", vec![clip("v", "audio", &long)]);
+    let until = Instant::now() + Duration::from_secs(5);
+    while fake.blocks.load(Ordering::Acquire) == 0 {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    fake.busy.store(true, Ordering::Release);
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(matches!(service.status("p", "v"), Some(Status::Transcribing(_))), "held");
+    // Off the worker while the export still runs, and queued again (once,
+    // however often it is asked).
+    service.yield_background();
+    service.yield_background();
+    settle(&service, "v", Status::Waiting);
+    assert_eq!(fake.runs.lock().unwrap().len(), 1);
+    drop(go);
+    fake.busy.store(false, Ordering::Release);
+    settle(&service, "v", Status::Ready);
+    assert_eq!(fake.runs.lock().unwrap().len(), 2);
+}
+
 #[test]
 fn a_span_is_served_from_the_whole_clips_transcript() {
     let fake = Arc::new(Fake::default());
@@ -414,6 +448,42 @@ fn a_span_is_served_from_the_whole_clips_transcript() {
     let words: Vec<_> = span.segments.iter().map(|s| s.text.as_str()).collect();
     assert_eq!(words, ["there"]);
     assert_eq!(span.duration, 3.);
+}
+
+#[test]
+fn a_span_that_is_most_of_its_file_transcribes_the_whole_of_it_once() {
+    let fake = Arc::new(Fake::default());
+    let (profile, service) = service(&fake);
+    let a = profile.path().join("a.wav");
+    wav(&a, (0..160_000).map(|i| (i as f32 * 0.05).sin() * 0.2));
+    let words = |start, end| {
+        let t = service.transcribe(Request { start, end, ..request(&a) }, Arc::default(), |_| {}).unwrap();
+        t.segments.iter().map(|s| s.text.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(words(Some(3.), Some(9.)), ["there", "friend"]);
+    assert_eq!(words(None, None), ["hello", "there", "friend"]);
+    let runs = fake.runs.lock().unwrap().clone();
+    assert_eq!(runs.len(), 1);
+    assert_eq!((runs[0].start, runs[0].end), (None, None));
+    // A short look at another file reads only its span.
+    let b = profile.path().join("b.wav");
+    wav(&b, (0..160_000).map(|i| (i as f32 * 0.07).sin() * 0.2));
+    service.transcribe(Request { start: Some(1.), end: Some(3.), ..request(&b) }, Arc::default(), |_| {}).unwrap();
+    assert_eq!(fake.runs.lock().unwrap()[1].start, Some(1.));
+}
+
+#[test]
+fn the_queue_waits_while_a_job_in_steps_is_ahead() {
+    let fake = Arc::new(Fake::default());
+    let (profile, service) = service(&fake);
+    let a = media(profile.path(), "a.mov", b"talking");
+    let ahead = service.ahead();
+    service.observe("p", vec![]);
+    service.observe("p", vec![clip("v", "video", &a)]);
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(service.status("p", "v"), Some(Status::Waiting));
+    drop(ahead);
+    settle(&service, "v", Status::Ready);
 }
 
 #[test]

@@ -35,6 +35,33 @@ impl LayerLoc {
     }
 }
 
+/// Maps a public layer field name to its canonical document storage key.
+pub fn layer_storage_key(field: &str) -> &str {
+    match field {
+        "duration" => "dur",
+        "visible" => "on",
+        "locked" => "lock",
+        "motionBlur" => "mblur",
+        other => other,
+    }
+}
+
+pub(crate) fn string_of(node: &Node) -> Option<&JsString> {
+    node.as_js_string()
+}
+
+pub(crate) fn str_of(node: &Node) -> Option<&str> {
+    node.as_str()
+}
+
+pub(crate) fn bool_of(node: &Node) -> Option<bool> {
+    node.as_bool()
+}
+
+pub(crate) fn number_of(node: &Node) -> Option<f64> {
+    node.as_f64()
+}
+
 /// The patch path of a composition (`[]` for the anonymous root one).
 pub fn comp_path(comp_id: Option<&str>) -> Vec<PathPart> {
     match comp_id {
@@ -110,6 +137,11 @@ pub fn count_selected_keys(root: &Node, ids: &std::collections::HashSet<&str>) -
     animation::holding_keys(&project_layers(root), ids)
         .into_iter()
         .sum()
+}
+
+/// How many wanted keys each of `layers` holds, in parallel.
+pub(crate) fn holding_keys(layers: &[&Node], wanted: &(dyn Fn(&str) -> bool + Sync)) -> Vec<usize> {
+    pm_model::parallel::map(layers.len(), |i| count_keys(layers[i], wanted))
 }
 
 fn project_layers(root: &Node) -> Vec<&Node> {
@@ -822,7 +854,16 @@ pub fn layer_ids(root: &Node, comp_id: Option<&str>) -> std::collections::HashSe
 /// value that is already canonical is returned unchanged
 /// (`canonical_project` is not idempotent: it would replace the open
 /// composition with an empty one).
-pub fn to_canonical(mut project: pm_model::Value) -> pm_model::Value {
+pub fn to_canonical(project: pm_model::Value) -> pm_model::Value {
+    let mut project = to_canonical_without_key_ids(project);
+    name_keys_without_ids(&mut project);
+    project
+}
+
+/// Canonicalizes composition structure without yet naming keyless keyframes
+/// (used when vector migration runs immediately afterward, avoiding two full
+/// tree walks).
+pub(crate) fn to_canonical_without_key_ids(mut project: pm_model::Value) -> pm_model::Value {
     use pm_model::Value;
     // The stored active composition lives in the top-level fields. A legacy
     // null or invalid alternate-composition map must not strand those rows.
@@ -848,13 +889,11 @@ pub fn to_canonical(mut project: pm_model::Value) -> pm_model::Value {
         }
         _ => false,
     };
-    let mut project = if already {
+    if already {
         project
     } else {
         pm_model::canonical::canonical_project(project)
-    };
-    name_keys_without_ids(&mut project);
-    project
+    }
 }
 
 // ── keys stored without ids ────────────────────────────────────────────────

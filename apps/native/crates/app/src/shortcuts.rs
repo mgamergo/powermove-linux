@@ -64,7 +64,7 @@ fn key_only_label(command: &str, args: &[Value]) -> Option<String> {
             let view = args.get(1).and_then(Value::as_str).unwrap_or("");
             match action {
                 "fly" => "Fly Navigation".into(),
-                "look" => "Toggle 2D / 3D View".into(),
+                "look" => "Toggle Camera / Viewport".into(),
                 _ => format!(
                     "3D View: {}",
                     view.split('-')
@@ -165,7 +165,7 @@ pub fn fact(map: &Keymap, recording: Option<&str>, asked: Option<&str>) -> Value
             .unwrap_or_default();
         // A menu item's own key, while the person has not changed it.
         if keys.is_empty() && args.is_empty() && !changed(map, command) {
-            keys.extend(menu_key(command));
+            keys.extend(menu::own_key(command).map(str::to_owned));
         }
         // A Control twin of a Command key is the same shortcut on another keyboard.
         let twins: Vec<String> = keys
@@ -340,25 +340,20 @@ pub fn holder(map: &Keymap, id: &str, chord: &str) -> Option<(String, String, bo
         // A menu item the person has not changed answers its own key.
         .or_else(|| {
             menu::equivalents()
-                .into_iter()
+                .iter()
                 .find(|e| {
                     e.command != own.0
-                        && !changed(map, &e.command)
-                        && keymap::from_accelerator(&e.accelerator)
-                            .is_some_and(|key| same_dispatch_chord(&key, chord))
+                        && !changed(map, e.command)
+                        && same_dispatch_chord(&e.chord, chord)
                 })
-                .map(|e| (e.command, vec![]))
+                .map(|e| (e.command.to_owned(), vec![]))
         });
     // The menu bar's own items (Minimize, Hide, Quit) never give theirs up.
     let Some(held) = held else {
         let role = menu::menus()
             .into_iter()
             .flat_map(|(_, items)| items)
-            .find(|i| {
-                i.role.is_some()
-                    && keymap::from_accelerator(&i.chord)
-                        .is_some_and(|key| same_dispatch_chord(&key, chord))
-            })?;
+            .find(|i| i.role.is_some() && same_dispatch_chord(&i.chord, chord))?;
         return Some((role.command, role.label, true));
     };
     let other = row_id(&held.0, &held.1);
@@ -369,9 +364,9 @@ pub fn holder(map: &Keymap, id: &str, chord: &str) -> Option<(String, String, bo
         // A menu item with no row of its own (Quit) goes by its menu name.
         .or_else(|| {
             menu::equivalents()
-                .into_iter()
+                .iter()
                 .find(|e| e.command == held.0)
-                .map(|e| e.label)
+                .map(|e| e.label.to_owned())
         })
         .unwrap_or_else(|| held.0.clone());
     Some((other, label, menu::is_fixed(&held.0)))
@@ -399,10 +394,6 @@ fn changed(map: &Keymap, command: &str) -> bool {
     map.bindings
         .iter()
         .any(|a| a.command == command && a.args.is_empty())
-}
-/// A menu-bar command's own key, as a table chord.
-fn menu_key(command: &str) -> Option<String> {
-    keymap::from_accelerator(&menu::equivalent_accelerator(command)?)
 }
 
 /// The key pressed while row `id` records. `asked` is the key the row last
@@ -741,7 +732,7 @@ mod tests {
             Recorded::Ask { .. }
         ));
         keymap::set_user(&[]);
-        assert_eq!(menu_chord("save").as_deref(), Some("CommandOrControl+S"));
+        assert_eq!(menu_chord("save").as_deref(), Some("cmd+s"));
     }
 
     #[test]

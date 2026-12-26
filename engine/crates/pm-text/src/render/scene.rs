@@ -19,6 +19,8 @@ use crate::compat::PlacedGlyph;
 pub enum PathStyle {
     Fill,
     Stroke(Stroke),
+    /// A text outline already resolved into the shape to fill ([`TextOutlines`]).
+    Outline,
 }
 
 #[derive(Clone, Debug)]
@@ -68,8 +70,16 @@ fn local_coverage_tolerance(transform: Affine, device_tolerance: f64) -> f64 {
 pub fn coverage_path(placed: &PlacedPath, to_page: Affine) -> BezPath {
     let transform = to_page * placed.transform;
     let tolerance = path_coverage_tolerance(&placed.path, transform);
+    styled_lines(placed, transform, tolerance)
+}
+
+/// `placed`'s path in its style as a line-only nonzero fill path through
+/// `transform` (`placed.transform` is not applied here).
+fn styled_lines(placed: &PlacedPath, transform: Affine, tolerance: f64) -> BezPath {
     match &placed.style {
-        PathStyle::Fill => flatten_transformed(&placed.path, transform, tolerance),
+        PathStyle::Fill | PathStyle::Outline => {
+            flatten_transformed(&placed.path, transform, tolerance)
+        }
         PathStyle::Stroke(stroke) => {
             let path = kurbo::stroke(
                 placed.path.iter(),
@@ -85,59 +95,24 @@ pub fn coverage_path(placed: &PlacedPath, to_page: Affine) -> BezPath {
 /// Compound nonzero filled contours for vector consumers such as extrusion.
 /// Each shape begins with its outer boundary followed by its counters/holes.
 /// Uses the same synthetic/style outline and stroke expansion as flat text.
-pub fn filled_contours(
-    placed: &PlacedPath,
-    transform: Affine,
-    tolerance: f64,
-) -> Vec<Vec<Vec<[f64; 2]>>> {
-    filled_contours_rule(placed, transform, tolerance, false)
+pub fn filled_contours(placed: &PlacedPath, transform: Affine, tolerance: f64) -> Vec<Vec<Vec<[f64;2]>>> {
+    filled_contours_rule(placed,transform,tolerance,false)
 }
-pub fn filled_contours_rule(
-    placed: &PlacedPath,
-    transform: Affine,
-    tolerance: f64,
-    even_odd: bool,
-) -> Vec<Vec<Vec<[f64; 2]>>> {
-    let matrix = transform * placed.transform;
-    let tolerance = tolerance.max(1e-4);
-    let lines = match &placed.style {
-        PathStyle::Fill => flatten_transformed(&placed.path, matrix, tolerance),
-        PathStyle::Stroke(stroke) => {
-            let expanded = kurbo::stroke(
-                placed.path.iter(),
-                stroke,
-                &StrokeOpts::default(),
-                local_coverage_tolerance(matrix, tolerance),
-            );
-            flatten_transformed(&expanded, matrix, tolerance)
-        }
-    };
-    let mut resolver = NonzeroResolver::default();
-    let (active, _) = resolver.parse(&lines);
-    if active == 0 {
-        return vec![];
-    }
-    resolver
-        .overlay
-        .reinit_with_subj(&resolver.contours[..active]);
-    resolver.overlay.overlay(
-        OverlayRule::Subject,
-        if even_odd {
-            FillRule::EvenOdd
-        } else {
-            FillRule::NonZero
-        },
-    )
+pub fn filled_contours_rule(placed: &PlacedPath, transform: Affine, tolerance: f64, even_odd:bool) -> Vec<Vec<Vec<[f64;2]>>> {
+    let matrix=transform*placed.transform;
+    let tolerance=tolerance.max(1e-4);
+    let lines=styled_lines(placed,matrix,tolerance);
+    let mut resolver=NonzeroResolver::default();
+    let (active,_)=resolver.parse(&lines);
+    if active==0{return vec![];}
+    resolver.overlay.reinit_with_subj(&resolver.contours[..active]);
+    resolver.overlay.overlay(OverlayRule::Subject,if even_odd{FillRule::EvenOdd}else{FillRule::NonZero})
 }
 /// Removes stroke coverage from fill caps, avoiding coplanar surfaces.
-pub fn contour_difference(
-    subject: &[Vec<[f64; 2]>],
-    clip: &[Vec<[f64; 2]>],
-) -> Vec<Vec<Vec<[f64; 2]>>> {
-    let mut overlay =
-        FloatOverlay::<[f64; 2], i64>::new_empty(Default::default(), Default::default(), 0);
-    overlay.reinit_with_subj_and_clip(subject, clip);
-    overlay.overlay(OverlayRule::Difference, FillRule::NonZero)
+pub fn contour_difference(subject:&[Vec<[f64;2]>],clip:&[Vec<[f64;2]>])->Vec<Vec<Vec<[f64;2]>>>{
+    let mut overlay=FloatOverlay::<[f64;2],i64>::new_empty(Default::default(),Default::default(),0);
+    overlay.reinit_with_subj_and_clip(subject,clip);
+    overlay.overlay(OverlayRule::Difference,FillRule::NonZero)
 }
 
 fn flatten_transformed(path: &BezPath, transform: Affine, tolerance: f64) -> BezPath {
@@ -698,6 +673,34 @@ impl CoverageLines {
     }
 }
 
+/// Geometry on its way into the cache.
+pub struct Made {
+    lines: Arc<BezPath>,
+    /// Elements `lines` has room for.
+    capacity: usize,
+}
+
+impl Made {
+    fn new(elements: Vec<PathEl>) -> Self {
+        Self {
+            capacity: elements.capacity(),
+            lines: Arc::new(BezPath::from_vec(elements)),
+        }
+    }
+}
+
+/// One piece of [`CoveragePathCache::prepare`]'s work: geometry to make, or
+/// found made, and the linear maps `then` is asked about.
+struct Job<'a> {
+    key: CoverageKey,
+    placed: &'a PlacedPath,
+    kept: Option<Arc<BezPath>>,
+    linears: Vec<Affine>,
+}
+
+/// What a [`Job`] returns: the geometry it made, and `then`'s answers.
+pub type JobDone<T> = (Option<Made>, Vec<(CoverageLines, T)>);
+
 /// Bounded LRU of line-only coverage geometry, resolved once in the placed
 /// path's own space per scale bucket. Glyph and atlas translations, and the
 /// linear transform, are applied by the rasterizer.
@@ -706,7 +709,7 @@ pub struct CoveragePathCache {
     len: usize,
     /// Local geometry [`CoveragePathCache::prepare`] made for the misses it
     /// was given, until [`CoveragePathCache::get`] takes it into the cache.
-    prepared: HashMap<CoverageKey, Vec<(PlacedPath, Vec<PathEl>)>>,
+    prepared: HashMap<CoverageKey, Vec<(PlacedPath, Made)>>,
     resolver: NonzeroResolver,
     bytes: usize,
     limit: usize,
@@ -754,27 +757,6 @@ impl CoveragePathCache {
             limit,
             tick: 0,
         }
-    }
-
-    pub fn bytes(&self) -> usize {
-        self.bytes
-    }
-
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    pub fn clear(&mut self) {
-        self.entries.clear();
-        self.len = 0;
-        self.prepared.clear();
-        self.resolver = NonzeroResolver::default();
-        self.bytes = 0;
-        self.tick = 0;
     }
 
     fn next_tick(&mut self) -> u64 {
@@ -843,12 +825,27 @@ impl CoveragePathCache {
         Some(entry.lines.clone())
     }
 
-    fn contains(&self, key: &CoverageKey, placed: &PlacedPath) -> bool {
-        self.entries.get(key).is_some_and(|bucket| {
-            bucket.iter().any(|entry| {
+    /// The lines for `key`, cached or prepared, without marking them used.
+    fn made(&self, key: &CoverageKey, placed: &PlacedPath) -> Option<Arc<BezPath>> {
+        let cached = self.entries.get(key).and_then(|bucket| {
+            let entry = bucket.iter().find(|entry| {
                 Arc::ptr_eq(&entry.source, &placed.path) && entry.style == placed.style
-            })
+            })?;
+            Some(entry.lines.clone())
+        });
+        cached.or_else(|| {
+            let bucket = self.prepared.get(key)?;
+            let (_, made) = bucket.iter().find(|(p, _)| same_source(p, placed))?;
+            Some(made.lines.clone())
         })
+    }
+
+    /// The linear map [`CoverageLines`] applies to `key`'s lines.
+    fn linear(key: &CoverageKey, placed: &PlacedPath) -> Affine {
+        match key.geometry {
+            Geometry::Local(_) => linear(placed.transform),
+            Geometry::Device(_) => Affine::IDENTITY,
+        }
     }
 
     /// Reuse line-only geometry for the same retained source, scale bucket,
@@ -857,33 +854,28 @@ impl CoveragePathCache {
     /// eviction.
     pub fn get(&mut self, placed: &PlacedPath) -> CoverageLines {
         let key = Self::key(placed);
-        let linear = match key.geometry {
-            Geometry::Local(_) => linear(placed.transform),
-            Geometry::Device(_) => Affine::IDENTITY,
-        };
+        let linear = Self::linear(&key, placed);
         let lines = match self.hit(&key, placed) {
             Some(lines) => lines,
             None => {
-                let elements = self.take_prepared(&key, placed).unwrap_or_else(|| {
+                let made = self.take_prepared(&key, placed).unwrap_or_else(|| {
                     let (elements, input_elements) = source_geometry(placed, &mut self.resolver);
                     self.resolver.trim_after(
                         input_elements,
                         elements.len(),
                         self.limit.min(NONZERO_RESOLVER_RETAIN_BYTES),
                     );
-                    elements
+                    Made::new(elements)
                 });
-                self.insert(key, placed, elements)
+                self.insert(key, placed, made)
             }
         };
         CoverageLines { lines, linear }
     }
 
-    fn take_prepared(&mut self, key: &CoverageKey, placed: &PlacedPath) -> Option<Vec<PathEl>> {
+    fn take_prepared(&mut self, key: &CoverageKey, placed: &PlacedPath) -> Option<Made> {
         let bucket = self.prepared.get_mut(key)?;
-        let at = bucket
-            .iter()
-            .position(|(p, _)| Arc::ptr_eq(&p.path, &placed.path) && p.style == placed.style)?;
+        let at = bucket.iter().position(|(p, _)| same_source(p, placed))?;
         Some(bucket.swap_remove(at).1)
     }
 
@@ -891,51 +883,98 @@ impl CoveragePathCache {
     /// meeting glyphs, sizes, or transforms new to the cache), each exactly
     /// as [`Self::get`] makes it alone. `get` takes it into the cache when it
     /// asks for it, in its own order, so a frame whose geometry outgrows the
-    /// cache evicts what it would have without this. A few misses are left
-    /// to `get`; what an earlier call made and `get` never asked for is
-    /// dropped.
+    /// cache evicts what it would have without this.
     ///
-    /// `map(n, make)` returns `make(0), …, make(n - 1)` in order, on threads
-    /// of the caller's choosing.
-    pub fn prepare<'a>(
+    /// `then` runs in the same place, once for each different geometry and
+    /// linear map of `paths`; what it returned is returned with the lines
+    /// `get` will answer with. Lines made before that `done` answers true for
+    /// are left out. A few jobs are left to `get`, and nothing returned.
+    ///
+    /// `map(n, job)` returns `job(0), …, job(n - 1)` in order, on threads of
+    /// the caller's choosing.
+    pub fn prepare<'a, T: Send>(
         &mut self,
         paths: impl IntoIterator<Item = &'a PlacedPath>,
-        map: impl FnOnce(usize, &(dyn Fn(usize) -> Vec<PathEl> + Sync)) -> Vec<Vec<PathEl>>,
-    ) {
-        self.prepared.clear();
-        let mut missing: Vec<(CoverageKey, &PlacedPath)> = Vec::new();
+        done: impl Fn(&CoverageLines) -> bool,
+        then: impl Fn(&CoverageLines) -> T + Sync,
+        map: impl FnOnce(usize, &(dyn Fn(usize) -> JobDone<T> + Sync)) -> Vec<JobDone<T>>,
+    ) -> Vec<(CoverageLines, T)> {
+        let mut jobs: Vec<Job<'_>> = Vec::new();
+        let mut at: HashMap<CoverageKey, Vec<usize>> = HashMap::new();
         for placed in paths {
             let key = Self::key(placed);
-            let known = self.contains(&key, placed)
-                || missing.iter().any(|(k, p)| {
-                    *k == key && Arc::ptr_eq(&p.path, &placed.path) && p.style == placed.style
+            let same = at.entry(key).or_default();
+            let found = same.iter().find(|&&i| same_source(jobs[i].placed, placed));
+            let job = found.copied().unwrap_or_else(|| {
+                same.push(jobs.len());
+                jobs.push(Job {
+                    key,
+                    placed,
+                    kept: self.made(&key, placed),
+                    linears: Vec::new(),
                 });
-            if !known {
-                missing.push((key, placed));
+                jobs.len() - 1
+            });
+            let (job, linear) = (&mut jobs[job], Self::linear(&key, placed));
+            if job.linears.contains(&linear) {
+                continue;
+            }
+            let ready = job
+                .kept
+                .clone()
+                .map(|lines| CoverageLines { lines, linear });
+            if !ready.is_some_and(|lines| done(&lines)) {
+                job.linears.push(linear);
             }
         }
-        if missing.len() < PREPARE_IN_PARALLEL {
-            return;
+        jobs.retain(|job| !job.linears.is_empty());
+        if jobs.len() < PREPARE_IN_PARALLEL {
+            return Vec::new();
         }
-        let make = |i: usize| source_geometry(missing[i].1, &mut NonzeroResolver::default()).0;
-        let made = map(missing.len(), &make);
-        for ((key, placed), elements) in missing.into_iter().zip(made) {
-            self.prepared
-                .entry(key)
-                .or_default()
-                .push((placed.clone(), elements));
+        let results = map(jobs.len(), &|i| {
+            let job = &jobs[i];
+            let made = job
+                .kept
+                .is_none()
+                .then(|| Made::new(source_geometry(job.placed, &mut NonzeroResolver::default()).0));
+            let lines = job.kept.as_ref().or(made.as_ref().map(|m| &m.lines));
+            let lines = lines.expect("kept or made");
+            let answers = job.linears.iter().map(|&linear| {
+                let lines = CoverageLines {
+                    lines: lines.clone(),
+                    linear,
+                };
+                let answer = then(&lines);
+                (lines, answer)
+            });
+            let answers = answers.collect();
+            (made, answers)
+        });
+        let mut out = Vec::with_capacity(jobs.len());
+        for (job, (made, answers)) in jobs.into_iter().zip(results) {
+            if let Some(made) = made {
+                let bucket = self.prepared.entry(job.key).or_default();
+                bucket.push((job.placed.clone(), made));
+            }
+            out.extend(answers);
+        }
+        out
+    }
+
+    /// A frame is over: what [`Self::prepare`] made and [`Self::get`] never
+    /// asked for (a layer drawn from a kept picture) goes into the cache, so
+    /// the next frame does not make it again.
+    pub fn keep_prepared(&mut self) {
+        for (key, bucket) in std::mem::take(&mut self.prepared) {
+            for (placed, made) in bucket {
+                self.insert(key, &placed, made);
+            }
         }
     }
 
-    fn insert(
-        &mut self,
-        key: CoverageKey,
-        placed: &PlacedPath,
-        elements: Vec<PathEl>,
-    ) -> Arc<BezPath> {
-        let line_capacity = elements.capacity();
-        let lines = Arc::new(BezPath::from_vec(elements));
-        let bytes = (placed.path.elements().len() + line_capacity)
+    fn insert(&mut self, key: CoverageKey, placed: &PlacedPath, made: Made) -> Arc<BezPath> {
+        let lines = made.lines;
+        let bytes = (placed.path.elements().len() + made.capacity)
             .saturating_mul(size_of::<kurbo::PathEl>())
             .saturating_add(size_of::<CoverageEntry>() + size_of::<CoverageKey>());
         if bytes <= self.limit {
@@ -957,7 +996,11 @@ impl CoveragePathCache {
     }
 }
 
-/// Misses [`CoveragePathCache::prepare`] makes on several threads.
+fn same_source(a: &PlacedPath, b: &PlacedPath) -> bool {
+    Arc::ptr_eq(&a.path, &b.path) && a.style == b.style
+}
+
+/// Jobs [`CoveragePathCache::prepare`] does on several threads.
 const PREPARE_IN_PARALLEL: usize = 4;
 
 /// The geometry [`CoveragePathCache::key`] names: `placed`'s resolved
@@ -965,7 +1008,7 @@ const PREPARE_IN_PARALLEL: usize = 4;
 /// lines; and the element count before resolution.
 fn source_geometry(placed: &PlacedPath, resolver: &mut NonzeroResolver) -> (Vec<PathEl>, usize) {
     let raw = match local_tolerance(placed) {
-        Some(tolerance) => local_coverage_path(placed, tolerance),
+        Some(tolerance) => styled_lines(placed, Affine::IDENTITY, tolerance),
         None => coverage_path(
             &PlacedPath {
                 transform: linear(placed.transform),
@@ -976,23 +1019,6 @@ fn source_geometry(placed: &PlacedPath, resolver: &mut NonzeroResolver) -> (Vec<
     };
     let input_elements = raw.elements().len();
     (resolver.resolve_owned(raw).into_elements(), input_elements)
-}
-
-/// `placed`'s line-only fill path in its own space, strokes expanded there
-/// as in [`coverage_path`].
-fn local_coverage_path(placed: &PlacedPath, tolerance: f64) -> BezPath {
-    match &placed.style {
-        PathStyle::Fill => flatten_transformed(&placed.path, Affine::IDENTITY, tolerance),
-        PathStyle::Stroke(stroke) => {
-            let path = kurbo::stroke(
-                placed.path.iter(),
-                stroke,
-                &StrokeOpts::default(),
-                tolerance,
-            );
-            flatten_transformed(&path, Affine::IDENTITY, tolerance)
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -1336,7 +1362,7 @@ impl Painter<'_> {
         runs: &[Run<'_>],
         origin: (f64, f64),
         m: Affine,
-        stroke: Option<f64>,
+        stroke: Option<&Pen>,
         color: Rgba,
         opacity: f64,
         blur: f64,
@@ -1370,7 +1396,8 @@ impl Painter<'_> {
                 && (a - d).abs() < 1e-9
                 && color[..3].iter().all(|c| (0.0..=1.0).contains(c))
                 && matches!(run.coords, Coords::User(_));
-            // Fills take the smoothing's weight; strokes are plain paths.
+            // Fills, and the pens fitted to them, take the smoothing's
+            // weight; other strokes are plain paths.
             let weight = if canvas_mask && run.synthetic_bold {
                 // Skia fake bold is a stroked path mask: it retains the glyph
                 // strike's subpixel grid but never CoreGraphics' dilation.
@@ -1378,13 +1405,17 @@ impl Painter<'_> {
                     snap: true,
                     ..super::smoothing::Weight::EXACT
                 }
-            } else if stroke.is_none() {
+            } else if stroke.is_none_or(|pen| pen.fitted) {
                 self.smoothing.at(device_size)
             } else {
                 super::smoothing::Weight::EXACT
             };
             let smooth = (weight.expand_x / scale, weight.expand_y / scale);
-            let curve = weight.curve(color);
+            let curve = if stroke.is_none() {
+                weight.curve(color)
+            } else {
+                super::smoothing::IDENTITY
+            };
             let style = GlyphStyle {
                 size: run.size,
                 synthetic_bold: if run.synthetic_bold {
@@ -1518,18 +1549,10 @@ impl Painter<'_> {
                     let (x, y) = weight.place(at.x, at.y);
                     transform = Affine::translate((x - at.x, y - at.y)) * transform;
                 }
-                let path_style = if let Some(width) = stroke {
-                    PathStyle::Stroke(
-                        Stroke::new(width)
-                            .with_join(kurbo::Join::Round)
-                            .with_miter_limit(2.0),
-                    )
-                } else {
-                    PathStyle::Fill
-                };
                 let mut b = transform.transform_rect_bbox(outline.bounds);
-                if let Some(width) = stroke {
-                    b = b.inflate(width * scale / 2.0, width * scale / 2.0);
+                if let Some(Pen { stroke: s, .. }) = stroke {
+                    // What a round pen reaches through this transform.
+                    b = b.inflate(ma.hypot(mc) * s.width / 2.0, mb.hypot(md) * s.width / 2.0);
                 }
                 #[cfg(all(target_os = "macos", feature = "canvas2d"))]
                 if let Some((job, x, y)) = defer {
@@ -1540,7 +1563,9 @@ impl Painter<'_> {
                         paths: vec![PlacedPath {
                             path: outline.path.clone(),
                             transform,
-                            style: path_style,
+                            style: stroke.map_or(PathStyle::Fill, |pen| {
+                                PathStyle::Stroke(pen.stroke.clone())
+                            }),
                         }],
                     },
                     color,
@@ -1599,9 +1624,132 @@ impl Painter<'_> {
         opacity: f64,
     ) {
         if width > 0.0 {
-            self.draw(out, runs, origin, m, Some(width), color, opacity, 0.0, None);
+            let pen = Pen {
+                stroke: round_stroke(width),
+                fitted: false,
+            };
+            self.draw(out, runs, origin, m, Some(&pen), color, opacity, 0.0, None);
         }
     }
+
+    /// The outline a text layer draws behind its letters, `width` px
+    /// outside them. `hollow` is a fill that shows what is behind it.
+    /// Color glyphs have no outline.
+    #[allow(clippy::too_many_arguments)]
+    pub fn outline_text(
+        &mut self,
+        out: &mut TextOutlines,
+        runs: &[Run<'_>],
+        origin: (f64, f64),
+        m: Affine,
+        width: f64,
+        hollow: bool,
+        color: Rgba,
+        opacity: f64,
+        blur: f64,
+    ) {
+        let pen = Pen {
+            stroke: round_stroke(width * 2.0),
+            fitted: true,
+        };
+        let mut items = Vec::new();
+        self.draw(
+            &mut items,
+            runs,
+            origin,
+            m,
+            Some(&pen),
+            color,
+            opacity,
+            blur,
+            None,
+        );
+        items.retain(|item| matches!(item.content, ItemContent::Coverage { .. }));
+        out.0.extend(items.into_iter().map(|item| (item, hollow)));
+    }
+}
+
+/// The outlines behind a text's letters, and whether each letter is hollow.
+#[derive(Default)]
+pub struct TextOutlines(Vec<(Item, bool)>);
+
+impl TextOutlines {
+    /// The outlines, then `letters` over them. Behind opaque letters they
+    /// are drawn as they are. Where one shows through a letter or through
+    /// another outline, those that look alike become one shape with the
+    /// hollow letters cut out.
+    pub fn behind(self, letters: Vec<Item>) -> Vec<Item> {
+        let mut items: Vec<Item> = Vec::new();
+        let shows = |(item, hollow): &(Item, bool)| *hollow || item.color[3] < 1.0;
+        if self.0.iter().any(shows) {
+            let contours = |item: &Item, style: Option<PathStyle>| -> Vec<Vec<[f64; 2]>> {
+                let ItemContent::Coverage { paths } = &item.content else {
+                    return Vec::new();
+                };
+                let shapes = paths.iter().flat_map(|path| {
+                    let mut path = path.clone();
+                    path.style = style.clone().unwrap_or(path.style);
+                    let tolerance = path_coverage_tolerance(&path.path, path.transform);
+                    filled_contours(&path, Affine::IDENTITY, tolerance)
+                });
+                shapes.flatten().collect()
+            };
+            let hollow = self.0.iter().filter(|(_, hollow)| *hollow);
+            let hollow: Vec<_> = hollow
+                .map(|(item, _)| (item.bounds, contours(item, Some(PathStyle::Fill))))
+                .collect();
+            let mut shapes: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
+            for (item, _) in self.0 {
+                let lines = contours(&item, None);
+                let alike = |i: &Item| {
+                    (i.color, i.opacity, i.blur) == (item.color, item.opacity, item.blur)
+                };
+                if let Some(at) = items.iter().position(alike) {
+                    items[at].bounds = items[at].bounds.union(item.bounds);
+                    shapes[at].extend(lines);
+                } else {
+                    items.push(item);
+                    shapes.push(lines);
+                }
+            }
+            for (item, shape) in items.iter_mut().zip(shapes) {
+                let near = hollow.iter().filter(|(b, _)| b.overlaps(item.bounds));
+                let cut: Vec<_> = near
+                    .flat_map(|(_, letter)| letter.iter().cloned())
+                    .collect();
+                let mut path = BezPath::new();
+                for contour in contour_difference(&shape, &cut).iter().flatten() {
+                    path.move_to((contour[0][0], contour[0][1]));
+                    contour[1..].iter().for_each(|p| path.line_to((p[0], p[1])));
+                    path.close_path();
+                }
+                item.content = ItemContent::Coverage {
+                    paths: vec![PlacedPath {
+                        path: Arc::new(path),
+                        transform: Affine::IDENTITY,
+                        style: PathStyle::Outline,
+                    }],
+                };
+            }
+        } else {
+            items.extend(self.0.into_iter().map(|(item, _)| item));
+        }
+        items.extend(letters);
+        items
+    }
+}
+
+struct Pen {
+    stroke: Stroke,
+    /// Follows the letters as they are filled (thickened by the smoothing,
+    /// snapped to its grid) rather than their exact outlines.
+    fitted: bool,
+}
+
+fn round_stroke(width: f64) -> Stroke {
+    Stroke::new(width)
+        .with_join(kurbo::Join::Round)
+        .with_miter_limit(2.0)
 }
 
 pub fn fill_path(path: BezPath, m: Affine, color: Rgba, opacity: f64) -> Option<Item> {
@@ -2110,7 +2258,7 @@ mod tests {
 
         let mut probe = CoveragePathCache::new(usize::MAX);
         probe.get(&first);
-        let one_entry_bytes = probe.bytes();
+        let one_entry_bytes = probe.bytes;
         let mut limited = CoveragePathCache::new(one_entry_bytes);
         let old = limited.get(&first).lines;
         assert!(Arc::ptr_eq(&old, &limited.get(&first).lines));
@@ -2119,12 +2267,12 @@ mod tests {
             ..first.clone()
         };
         limited.get(&same_shape_new_source);
-        assert!(limited.bytes() <= one_entry_bytes);
+        assert!(limited.bytes <= one_entry_bytes);
         assert!(!Arc::ptr_eq(&old, &limited.get(&first).lines));
     }
 
     /// `make(0), …, make(n - 1)` on a thread each.
-    fn threads(n: usize, make: &(dyn Fn(usize) -> Vec<PathEl> + Sync)) -> Vec<Vec<PathEl>> {
+    fn threads<R: Send>(n: usize, make: &(dyn Fn(usize) -> R + Sync)) -> Vec<R> {
         std::thread::scope(|scope| {
             let handles: Vec<_> = (0..n).map(|i| scope.spawn(move || make(i))).collect();
             handles.into_iter().map(|h| h.join().unwrap()).collect()
@@ -2174,7 +2322,8 @@ mod tests {
         let mut alone = CoveragePathCache::new(usize::MAX);
         let want: Vec<BezPath> = paths.iter().map(|p| alone.get(p).device()).collect();
         let mut prepared = CoveragePathCache::new(usize::MAX);
-        prepared.prepare(paths.iter().rev(), threads);
+        let count = |lines: &CoverageLines| lines.device().elements().len();
+        let answers = prepared.prepare(paths.iter().rev(), |_| false, count, threads);
         // One local geometry per source, style and local tolerance.
         let mut distinct: Vec<(CoverageKey, &PlacedPath)> = Vec::new();
         for placed in &paths {
@@ -2193,19 +2342,31 @@ mod tests {
             prepared.prepared.values().map(Vec::len).sum::<usize>(),
             distinct.len()
         );
+        // Asked again, the geometry is there; `then` was asked about each
+        // geometry and linear map once, and answers name the lines `get`
+        // answers with.
+        assert!(
+            prepared
+                .prepare(paths.iter(), |_| true, count, threads)
+                .is_empty()
+        );
+        assert_eq!(answers.len(), paths.len() - 1);
         for (placed, want) in paths.iter().zip(&want) {
-            assert_eq!(prepared.get(placed).device().elements(), want.elements());
+            let lines = prepared.get(placed);
+            assert_eq!(lines.device().elements(), want.elements());
+            let answer = answers.iter().find(|(l, _)| l.key() == lines.key());
+            assert_eq!(answer.expect("answered").1, want.elements().len());
         }
         assert!(prepared.prepared.values().all(Vec::is_empty));
         // The cache holds what it holds without preparing, in the same order.
-        assert_eq!(prepared.len(), alone.len());
-        assert_eq!(prepared.bytes(), alone.bytes());
+        assert_eq!(prepared.len, alone.len);
+        assert_eq!(prepared.bytes, alone.bytes);
         // A cache too small for the frame evicts as it does without
         // preparing, and never makes a prepared path again.
         let one = {
             let mut probe = CoveragePathCache::new(usize::MAX);
             probe.get(&paths[0]);
-            probe.bytes()
+            probe.bytes
         };
         let (mut small_alone, mut small) = (
             CoveragePathCache::new(one * 3),
@@ -2214,14 +2375,20 @@ mod tests {
         for placed in &paths {
             small_alone.get(placed);
         }
-        small.prepare(paths.iter(), threads);
+        small.prepare(paths.iter(), |_| false, |_| (), threads);
         for (placed, want) in paths.iter().zip(&want) {
             assert_eq!(small.get(placed).device().elements(), want.elements());
         }
         assert_eq!(
-            (small.len(), small.bytes()),
-            (small_alone.len(), small_alone.bytes())
+            (small.len, small.bytes),
+            (small_alone.len, small_alone.bytes)
         );
+        // What a frame prepared and did not draw is kept for the next one.
+        let mut kept = CoveragePathCache::new(usize::MAX);
+        kept.prepare(paths.iter(), |_| false, |_| (), threads);
+        kept.keep_prepared();
+        assert_eq!((kept.len, kept.bytes), (alone.len, alone.bytes));
+        assert!(kept.prepared.is_empty());
     }
 
     /// Animated scale and rotation map one resolved local geometry; each

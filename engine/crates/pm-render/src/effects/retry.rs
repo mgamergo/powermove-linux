@@ -3,12 +3,30 @@
 use pm_glsl::Failure;
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+thread_local! {
+    static CLOCK: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+fn now() -> Instant {
+    #[cfg(test)]
+    if let Some(time) = CLOCK.get() {
+        return time;
+    }
+    Instant::now()
+}
+
+#[cfg(test)]
+pub(crate) fn advance(elapsed: Duration) {
+    CLOCK.set(Some(now() + elapsed));
+}
+
 /// The wait after the first such failure; each consecutive one doubles it.
 const FIRST: Duration = Duration::from_millis(100);
 /// The longest wait.
 const LONGEST: Duration = Duration::from_secs(4);
 
-/// A build that failed because of the compiler (busy, crashed, timed out):
+/// A build that failed because of the compiler (crashed, timed out):
 /// never remembered as the source's failure, retried, but no sooner than
 /// its backoff, so a compiler that keeps failing is not started again by
 /// every draw. A changed source has its own entry and starts afresh.
@@ -30,13 +48,13 @@ impl Retry {
         Retry {
             failure,
             failures,
-            after: Instant::now() + wait,
+            after: now() + wait,
         }
     }
 
     /// The failure a draw reports while the backoff runs.
     pub(crate) fn waiting(&self) -> Option<&Failure> {
-        (Instant::now() < self.after).then_some(&self.failure)
+        (now() < self.after).then_some(&self.failure)
     }
 }
 
@@ -46,19 +64,18 @@ mod tests {
 
     #[test]
     fn the_backoff_doubles_to_its_cap() {
-        let busy = || Failure::new(pm_glsl::FailureStage::CompilerBusy, "busy");
-        let mut retry = Retry::after(None, busy());
+        let died = || Failure::new(pm_glsl::FailureStage::CompilerProcess, "died");
+        advance(Duration::ZERO);
+        let mut retry = Retry::after(None, died());
         let mut waits = vec![];
         for _ in 0..8 {
-            waits.push(
-                retry
-                    .after
-                    .duration_since(Instant::now())
-                    .as_millis()
-                    .div_ceil(100)
-                    * 100,
-            );
-            retry = Retry::after(Some(&retry), busy());
+            let wait = retry.after.duration_since(now());
+            waits.push(wait.as_millis());
+            advance(wait - Duration::from_millis(1));
+            assert!(retry.waiting().is_some());
+            advance(Duration::from_millis(1));
+            assert!(retry.waiting().is_none());
+            retry = Retry::after(Some(&retry), died());
         }
         assert_eq!(waits, [100, 200, 400, 800, 1600, 3200, 4000, 4000]);
     }

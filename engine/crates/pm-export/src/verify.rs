@@ -529,7 +529,6 @@ pub fn examine(
             t.duration(expected.frames)
         ));
     }
-    // Audio.
     let audio = movie.track(b"soun").map(|a| {
         let entry = a.audio.clone();
         let presented = match a.edits.iter().find(|e| e.media_time >= 0) {
@@ -564,12 +563,7 @@ pub fn examine(
                     got.codec
                 ));
             }
-            let want_bits = match spec.codec {
-                AudioCodec::Pcm16 => Some((16, false)),
-                AudioCodec::Pcm24 => Some((24, false)),
-                AudioCodec::PcmF32 => Some((32, true)),
-                _ => None,
-            };
+            let want_bits = spec.codec.pcm_layout();
             if let Some((bits, float)) = want_bits
                 && (got.bits_per_channel != bits || got.float != float)
             {
@@ -604,7 +598,6 @@ pub fn examine(
             }
         }
     }
-    // Timecode.
     let timecode = movie
         .track(b"tmcd")
         .and_then(|tc| tc.tmcd.clone())

@@ -65,14 +65,8 @@ fn selected_clips_keep_their_hue_with_a_white_rim_and_exact_authored_times() {
         assert_eq!(clip.detail["ring"], material.ring.0);
         // The light pooled at its foot travels with the body it belongs to.
         assert_eq!(
-            (
-                clip.detail["glow"].as_u64(),
-                clip.detail["glowAlpha"].as_f64()
-            ),
-            (
-                Some(u64::from(material.glow.0)),
-                Some(f64::from(material.glow.1))
-            )
+            (clip.detail["glow"].as_u64(), clip.detail["glowAlpha"].as_f64()),
+            (Some(u64::from(material.glow.0)), Some(f64::from(material.glow.1)))
         );
         assert!(material.ring.1 > rest.ring.1 * 2., "selection is the rim");
         // Accessibility reads selection from the strip, with no ring to find.
@@ -183,10 +177,7 @@ fn trim_hit_tests_use_authored_edges_and_ignore_gutter_ruler_and_offscreen_edges
     // `strip_gap / 2` short of the layer's out point).
     let drawn = end - t.strip_gap() as f64 / 2.;
     for inside in [3., 5., 5.5] {
-        assert_eq!(
-            f.hit_clip(drawn - inside, y),
-            Some(("selected", Some(Edge::Out)))
-        );
+        assert_eq!(f.hit_clip(drawn - inside, y), Some(("selected", Some(Edge::Out))));
     }
     assert_eq!(f.hit_clip(drawn - 6.5, y), Some(("selected", None)));
     assert_eq!(f.hit_clip(t.metrics.layer_column as f64 - 1., y), None);
@@ -256,10 +247,7 @@ fn a_reaching_prepare_adds_the_rows_past_each_edge_for_the_same_view() {
     let row_op = |f: &Frame, id: &str| f.ops.iter().find(|o| o.id == id).cloned();
     let shown = format!("clip:clip-{}", near.range.start + 1);
     // The same op, its clip reaching as far as the rows do.
-    let (a, b) = (
-        row_op(&near, &shown).unwrap(),
-        row_op(&far, &shown).unwrap(),
-    );
+    let (a, b) = (row_op(&near, &shown).unwrap(), row_op(&far, &shown).unwrap());
     assert_eq!((a.bounds, a.color, &a.text), (b.bounds, b.color, &b.text));
     let above = row_op(&far, &format!("clip:clip-{}", far.range.start + 1)).unwrap();
     assert!(above.bounds.y < 0.);
@@ -278,7 +266,9 @@ fn a_wide_prepare_reaches_sideways_and_keeps_names_where_the_view_shows_them() {
     let v = viewport(&t);
     let rx = v.width - v.layer_column;
     let near = s.prepare(v, &t).unwrap();
-    let wide = s.prepare_wide(v, &t, 0., rx).unwrap();
+    let wide = s
+        .prepare_native(v, &t, 0., rx, &mut WaveformCache::default(), None)
+        .unwrap();
     assert_eq!(wide.viewport.width, v.width + 2. * rx);
     assert!((wide.viewport.scroll_time - (v.scroll_time - rx / v.pps)).abs() < 1e-9);
     let op = |f: &Frame, id: &str| f.ops.iter().find(|o| o.id == id).cloned().unwrap();
@@ -286,18 +276,12 @@ fn a_wide_prepare_reaches_sideways_and_keeps_names_where_the_view_shows_them() {
     // Cut straight at the view's edge in the view; started inside the reach.
     assert!(a.bounds.x < v.layer_column);
     assert!(b.bounds.x > v.layer_column && b.bounds.x < v.layer_column + rx);
-    assert_eq!(
-        a.bounds.x + a.bounds.width + rx,
-        b.bounds.x + b.bounds.width
-    );
+    assert_eq!(a.bounds.x + a.bounds.width + rx, b.bounds.x + b.bounds.width);
     let (a, b) = (
         op(&near, "clip-content:selected"),
         op(&wide, "clip-content:selected"),
     );
-    assert_eq!(
-        (a.bounds.x + rx, a.bounds.width),
-        (b.bounds.x, b.bounds.width)
-    );
+    assert_eq!((a.bounds.x + rx, a.bounds.width), (b.bounds.x, b.bounds.width));
     assert_eq!(a.text, b.text);
     // The first label slides clear of the column at the view's edge.
     let min_x = |f: &Frame| {
@@ -316,29 +300,12 @@ fn a_wide_prepare_reaches_sideways_and_keeps_names_where_the_view_shows_them() {
         }
     }
     // A strip right of the view, wholly in the reach, keeps its name at its start.
-    let later = s
-        .prepare(
-            Viewport {
-                scroll_time: v.scroll_time + rx / v.pps,
-                ..v
-            },
-            &t,
-        )
-        .unwrap();
-    for a in later
-        .ops
-        .iter()
-        .filter(|o| o.id.starts_with("clip-content:"))
-    {
+    let later = s.prepare(Viewport { scroll_time: v.scroll_time + rx / v.pps, ..v }, &t).unwrap();
+    for a in later.ops.iter().filter(|o| o.id.starts_with("clip-content:")) {
         let strip = op(&later, &format!("clip:{}", &a.id["clip-content:".len()..]));
         if strip.bounds.x >= v.layer_column && a.shape == "text" {
             let b = op(&wide, &a.id);
-            assert_eq!(
-                (a.bounds.x + 2. * rx, a.bounds.width),
-                (b.bounds.x, b.bounds.width),
-                "{}",
-                a.id
-            );
+            assert_eq!((a.bounds.x + 2. * rx, a.bounds.width), (b.bounds.x, b.bounds.width), "{}", a.id);
         }
     }
 }
@@ -536,32 +503,17 @@ fn marquee_ignores_layer_summary_dots_but_includes_property_keys() {
     use pm_panel_timeline::{RowId, v4::row_id};
 
     let t = tokens();
-    let layer_row = |id: &str| {
-        row(
-            &row_id(&RowId::Layer(id.into())),
-            RowContent::Layer {
-                clip: Some(clip(id)),
-                summary: vec![key("summary", 2.)].into(),
-            },
-        )
-    };
-    let property = row(
-        &row_id(&RowId::Property {
-            layer_id: "expanded".into(),
-            channel: "opacity".into(),
-        }),
-        RowContent::Property {
-            state: KeyState::Animated,
-            keys: vec![key("authored", 2.)],
-        },
-    );
-    let scene = Scene::new(
-        vec![layer_row("collapsed"), layer_row("expanded"), property],
-        10.,
-        30.,
-        &t,
-    )
-    .unwrap();
+    let layer_row = |id: &str| row(&row_id(&RowId::Layer(id.into())), RowContent::Layer {
+        clip: Some(clip(id)),
+        summary: vec![key("summary", 2.)].into(),
+    });
+    let property = row(&row_id(&RowId::Property {
+        layer_id: "expanded".into(), channel: "opacity".into(),
+    }), RowContent::Property {
+        state: KeyState::Animated,
+        keys: vec![key("authored", 2.)],
+    });
+    let scene = Scene::new(vec![layer_row("collapsed"), layer_row("expanded"), property], 10., 30., &t).unwrap();
     let v = viewport(&t);
     let band = |first: usize, end: usize| {
         let top = t.metrics.ruler as f64 + scene.span(first).unwrap().1;
@@ -734,14 +686,8 @@ fn audio_clips_draw_perceptual_columns_from_their_trimmed_media() {
     let material = t.strip(t.colors.labels.green, pm_design::StripState::Rest);
     assert_eq!(wave.color, material.primary);
     assert_eq!(
-        (
-            wave.detail["wave"].as_u64(),
-            wave.detail["waveAlpha"].as_f64()
-        ),
-        (
-            Some(u64::from(material.wave.0)),
-            Some(f64::from(material.wave.1))
-        ),
+        (wave.detail["wave"].as_u64(), wave.detail["waveAlpha"].as_f64()),
+        (Some(u64::from(material.wave.0)), Some(f64::from(material.wave.1))),
         "light caught in the clip's own glass"
     );
     let columns = pm_panel_timeline::waveform::decode(wave.detail["peak"].as_str().unwrap());
@@ -759,9 +705,7 @@ fn audio_clips_draw_perceptual_columns_from_their_trimmed_media() {
     // The trimmed media only, on the square-root scale (−12 dB at half).
     let expected = pm_panel_timeline::waveform::perceptual(0.25);
     assert!(
-        columns
-            .iter()
-            .all(|c| (c - expected).abs() < 1. / 255. + 1e-6),
+        columns.iter().all(|c| (c - expected).abs() < 1. / 255. + 1e-6),
         "trimmed media only: {:?}",
         &columns[..4]
     );
@@ -770,10 +714,7 @@ fn audio_clips_draw_perceptual_columns_from_their_trimmed_media() {
     audio.audio = Some(None);
     let f = scene_with(&t, audio.clone()).prepare(v, &t).unwrap();
     let wave = f.ops.iter().find(|o| o.id == "clip-content:a").unwrap();
-    assert_eq!(
-        (wave.shape, wave.detail["peak"].as_str()),
-        ("waveform", None)
-    );
+    assert_eq!((wave.shape, wave.detail["peak"].as_str()), ("waveform", None));
     // Muted: dimmed, still there.
     audio.audio = Some(Some(Waveform::from_peaks(&peaks, 10., 2.)));
     audio.muted = true;
@@ -796,15 +737,8 @@ fn audio_clips_draw_perceptual_columns_from_their_trimmed_media() {
     let points = line.detail["points"].as_array().unwrap();
     let floor = points[0][1].as_f64().unwrap();
     let y = line.detail["y"].as_f64().unwrap();
-    assert!(
-        (floor - y - 0.72 * room).abs() < 1e-6,
-        "0 dB at 72 % of {room}"
-    );
-    assert_eq!(
-        points[1][1].as_f64().unwrap(),
-        y,
-        "the fade in rises to the level"
-    );
+    assert!((floor - y - 0.72 * room).abs() < 1e-6, "0 dB at 72 % of {room}");
+    assert_eq!(points[1][1].as_f64().unwrap(), y, "the fade in rises to the level");
     assert_eq!(line.detail["db"], "0.0");
     // At rest it is not drawn (only grabbed); a selected clip shows it.
     assert_eq!(line.detail["shown"], false);
@@ -1038,13 +972,7 @@ fn selected_rows_use_accent_tints_in_light_and_dark() {
             (true, false, t.colors.timeline_selected),
             (true, true, t.colors.timeline_selected_hover),
         ] {
-            let mut r = row(
-                "states",
-                RowContent::Layer {
-                    clip: Some(clip("states")),
-                    summary: vec![].into(),
-                },
-            );
+            let mut r = row("states", RowContent::Layer { clip: Some(clip("states")), summary: vec![].into() });
             r.selected = selected;
             r.hovered = hovered;
             let s = Scene::new(vec![r], 10., 30., &t).unwrap();
@@ -1074,24 +1002,13 @@ fn selected_rows_go_neutral_when_the_timeline_lacks_focus() {
         (true, true, t.colors.selected_fill),
         (false, true, t.colors.hover),
     ] {
-        let mut r = row(
-            "states",
-            RowContent::Layer {
-                clip: Some(clip("states")),
-                summary: vec![].into(),
-            },
-        );
+        let mut r = row("states", RowContent::Layer { clip: Some(clip("states")), summary: vec![].into() });
         r.selected = selected;
         r.hovered = hovered;
         let mut s = Scene::new(vec![r], 10., 30., &t).unwrap();
         s.focused = false;
         let wire = s.prepare(viewport(&t), &t).unwrap().wire();
-        let row = wire["ops"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|o| o["id"] == "row:states")
-            .unwrap();
+        let row = wire["ops"].as_array().unwrap().iter().find(|o| o["id"] == "row:states").unwrap();
         assert_eq!(row["color"], expected, "{selected} {hovered}");
     }
     assert_ne!(t.colors.selected_fill, t.colors.timeline_selected);
@@ -1107,25 +1024,14 @@ fn both_ends_of_a_strip_trim_five_points_in() {
     c.from = 3.;
     c.duration = 1.;
     for pps in [34.5, 35., 35.25, 100.] {
-        let v = Viewport {
-            pps,
-            ..viewport(&t)
-        };
+        let v = Viewport { pps, ..viewport(&t) };
         let f = scene_with(&t, c.clone()).prepare(v, &t).unwrap();
         let o = f.ops.iter().find(|o| o.id == "clip:mid").expect("a strip");
         let (left, right) = (o.bounds.x, o.bounds.x + o.bounds.width);
         let y = o.bounds.y + o.bounds.height / 2.;
         for inside in [1., 3., 5., 5.5] {
-            assert_eq!(
-                f.hit_clip(left + inside, y),
-                Some(("mid", Some(Edge::In))),
-                "{pps} in {inside}"
-            );
-            assert_eq!(
-                f.hit_clip(right - inside, y),
-                Some(("mid", Some(Edge::Out))),
-                "{pps} out {inside}"
-            );
+            assert_eq!(f.hit_clip(left + inside, y), Some(("mid", Some(Edge::In))), "{pps} in {inside}");
+            assert_eq!(f.hit_clip(right - inside, y), Some(("mid", Some(Edge::Out))), "{pps} out {inside}");
         }
         if right - left > 14. {
             assert_eq!(f.hit_clip(left + 6.5, y), Some(("mid", None)), "{pps}");
@@ -1255,14 +1161,12 @@ fn the_playhead_marks_each_curve_with_its_value_as_v1() {
     assert_eq!(m.color, t.graph_curve("position.x", 0));
     assert_eq!(m.text, value_text(curve.value_at(time).unwrap(), 2));
     assert!(
-        (m.label.unwrap() - (m.y - 7.).clamp(area.y + 10., area.y + area.height - 3.)).abs() < 1e-9
+        (m.label.unwrap() - (m.y - 7.).clamp(area.y + 10., area.y + area.height - 3.)).abs()
+            < 1e-9
     );
     // None within 35 points of the layer column or 40 of the right edge.
     let at = |x: f64| v.scroll_time + (x - v.layer_column) / v.pps;
-    assert!(
-        g.playhead_marks(v, area, at(v.layer_column + 20.), &t)
-            .is_empty()
-    );
+    assert!(g.playhead_marks(v, area, at(v.layer_column + 20.), &t).is_empty());
     assert!(g.playhead_marks(v, area, at(v.width - 20.), &t).is_empty());
 }
 
@@ -1317,24 +1221,11 @@ fn transitions_draw_as_wedges_inside_the_clip_and_are_taken_by_a_press() {
     .unwrap();
     let v = viewport(&t);
     let f = scene.prepare(v, &t).unwrap();
-    let op = |id: &str| {
-        f.ops
-            .iter()
-            .find(|o| o.id == id)
-            .unwrap_or_else(|| panic!("{id}"))
-    };
+    let op = |id: &str| f.ops.iter().find(|o| o.id == id).unwrap_or_else(|| panic!("{id}"));
     let (wedge_in, wedge_out) = (op("transition:in:a"), op("transition:out:a"));
     assert_eq!((wedge_in.shape, wedge_out.shape), ("wedge", "wedge"));
-    assert!(
-        (wedge_in.bounds.width - 100.).abs() < 1e-6,
-        "{:?}",
-        wedge_in.bounds
-    );
-    assert!(
-        (wedge_out.bounds.width - 50.).abs() < 1e-6,
-        "{:?}",
-        wedge_out.bounds
-    );
+    assert!((wedge_in.bounds.width - 100.).abs() < 1e-6, "{:?}", wedge_in.bounds);
+    assert!((wedge_out.bounds.width - 50.).abs() < 1e-6, "{:?}", wedge_out.bounds);
     assert_eq!(wedge_in.opacity, wedge_out.opacity);
     assert_eq!(wedge_in.detail["edge"], "in");
     assert_eq!(wedge_out.detail["edge"], "out");
@@ -1343,29 +1234,29 @@ fn transitions_draw_as_wedges_inside_the_clip_and_are_taken_by_a_press() {
     let b = wedge_in.bounds;
     assert_eq!(ring.bounds, b);
     assert_eq!(ring.stroke, 2.);
-    assert_eq!(
-        f.tooltip_at(b.x + 20., b.y + 2.).as_deref(),
-        Some("Transition · 1.00 s")
-    );
+    assert_eq!(f.tooltip_at(b.x + 20., b.y + 2.).as_deref(), Some("Transition · 1.00 s"));
+    let hit_transition = |x: f64, y: f64| -> Option<(String, Edge)> {
+        let op = f.transition_at(x, y)?;
+        let layer = op.detail["layer"].as_str()?.to_owned();
+        let edge = if op.detail["edge"] == "in" { Edge::In } else { Edge::Out };
+        Some((layer, edge))
+    };
     let top = b.y + 2.;
     // Inside the In wedge near the top, past the trim zone: the transition.
-    assert_eq!(
-        f.hit_transition(b.x + 20., top),
-        Some(("a".into(), Edge::In))
-    );
+    assert_eq!(hit_transition(b.x + 20., top), Some(("a".into(), Edge::In)));
     // Its grip at the tip.
     assert_eq!(
-        f.hit_transition(b.x + b.width - 1., strip.y + strip.height / 2.),
+        hit_transition(b.x + b.width - 1., strip.y + strip.height / 2.),
         Some(("a".into(), Edge::In))
     );
     // The clip's very edge still trims.
-    assert_eq!(f.hit_transition(b.x + 2., top), None);
+    assert_eq!(hit_transition(b.x + 2., top), None);
     // Under the slope near the floor: the clip itself.
-    assert_eq!(f.hit_transition(b.x + 60., b.y + b.height - 2.), None);
+    assert_eq!(hit_transition(b.x + 60., b.y + b.height - 2.), None);
     // The Out wedge, from its end.
     let o = wedge_out.bounds;
     assert_eq!(
-        f.hit_transition(o.x + o.width - 10., top),
+        hit_transition(o.x + o.width - 10., top),
         Some(("a".into(), Edge::Out))
     );
     // A clip without transitions draws none.
@@ -1395,65 +1286,18 @@ fn g3_negative_layer_start_has_a_subtle_marker() {
         c.from = -2.5;
         let mut v = viewport(&t);
         v.scroll_time = 0.;
-        let layer = Scene::new(
-            vec![row(
-                "early",
-                RowContent::Layer {
-                    clip: Some(c.clone()),
-                    summary: vec![].into(),
-                },
-            )],
-            10.,
-            30.,
-            &t,
-        )
-        .unwrap();
+        let layer = Scene::new(vec![row("early", RowContent::Layer { clip: Some(c.clone()), summary: vec![].into() })], 10., 30., &t).unwrap();
         let frame = layer.prepare(v, &t).unwrap();
-        let marker = frame
-            .ops
-            .iter()
-            .find(|o| o.id == "clip-negative:early")
-            .expect("negative-start marker");
-        let label = frame
-            .ops
-            .iter()
-            .find(|o| o.id == "clip-content:early")
-            .unwrap();
+        let marker = frame.ops.iter().find(|o| o.id == "clip-negative:early").expect("negative-start marker");
+        let label = frame.ops.iter().find(|o| o.id == "clip-content:early").unwrap();
         assert_eq!(marker.text.as_deref(), Some("‹"));
         assert_eq!(marker.bounds.x, v.layer_column + 6.);
         assert_eq!(marker.opacity, 0.7);
         assert_eq!(marker.color, label.color);
         assert!(label.bounds.x >= marker.bounds.x + marker.bounds.width + 4.);
-        assert_eq!(
-            frame
-                .tooltip_at(
-                    marker.bounds.x + 4.,
-                    marker.bounds.y + marker.bounds.height / 2.
-                )
-                .as_deref(),
-            Some("Starts before 0:00 (−2.5 s)")
-        );
-        let tracks = Scene::new(
-            vec![row(
-                "V1",
-                RowContent::Track {
-                    clips: vec![c].into(),
-                },
-            )],
-            10.,
-            30.,
-            &t,
-        )
-        .unwrap()
-        .prepare(v, &t)
-        .unwrap();
-        assert!(
-            !tracks
-                .ops
-                .iter()
-                .any(|o| o.id.starts_with("clip-negative:")),
-            "the marker belongs only to Layers mode"
-        );
+        assert_eq!(frame.tooltip_at(marker.bounds.x + 4., marker.bounds.y + marker.bounds.height / 2.).as_deref(), Some("Starts before 0:00 (−2.5 s)"));
+        let tracks = Scene::new(vec![row("V1", RowContent::Track { clips: vec![c].into() })], 10., 30., &t).unwrap().prepare(v, &t).unwrap();
+        assert!(!tracks.ops.iter().any(|o| o.id.starts_with("clip-negative:")), "the marker belongs only to Layers mode");
     }
 }
 /// Looks slice 5: a look's `materials.playhead` reaches the paused head (its

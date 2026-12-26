@@ -233,6 +233,8 @@ impl TextInputView {
         self.label = label.to_owned();
     }
 
+    pub fn set_prefix(&mut self, _prefix: Option<crate::text::FieldPrefix>) {}
+
     /// Draw the shell field fill behind the text. Most dense hosts already
     /// paint their own well; multiline document fields set this themselves.
     pub fn set_fill(&mut self, fill: bool) {
@@ -1798,9 +1800,9 @@ pub(crate) fn native_kind(kind: TextInputKind) -> Option<gpui_macos::native_text
 }
 
 /// The room between a value and its unit: a hairline (`34 px`), none for a
-/// ratio, whose unit belongs to the number (`3:1`).
+/// sign or ratio whose unit belongs to the number (`3:1`, `50%`, `45°`, `2×`).
 pub fn unit_gap(unit: &str, hair: f32) -> f32 {
-    if unit.starts_with(':') { 0. } else { hair }
+    if unit.starts_with([':', '%', '°', '×']) { 0. } else { hair }
 }
 /// A value and its unit as one line of text (`34 px`, `3:1`).
 pub fn with_unit(text: &str, unit: &str) -> String {

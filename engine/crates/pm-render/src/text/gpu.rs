@@ -8,14 +8,14 @@
 //! submission, so later layers cannot overwrite coverage still in use.
 //! The CPU mode is retained for raster comparisons.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use kurbo::{Affine, BezPath, PathEl, Rect};
 use pm_gpu::{Target, TargetPool, working_format};
 use pm_protocol::color::{Precision, WorkingEncoding};
 use pm_text::render::atlas::{self, Atlas, Cell};
-use pm_text::render::scene::{ImagePixels, ItemContent, TextScene, blur_radius};
+use pm_text::render::scene::{CoverageLines, ImagePixels, ItemContent, TextScene, blur_radius};
 use pm_vector::render::scene::PixelRect;
 
 use super::TextPlan;
@@ -618,6 +618,7 @@ pub struct TextGpu {
     /// Conversion scratch of one atlas page, reused across rasters.
     frame_glyphs: FrameGlyphPages,
     item_uniforms: UniformPool,
+    blur_uniforms: crate::exec::UniformPool,
     image_scratch: Vec<f32>,
     /// Ids of atlas pages too large to cache (used by one raster only).
     uncached_pages: u64,
@@ -628,6 +629,11 @@ pub struct TextGpu {
     single_images: bool,
     direct: DirectCache<wgpu::Texture, DirectCacheEntry>,
     direct_scratch: Vec<[f32; 2]>,
+    /// Glyphs [`Self::prepare`] packed for this frame, each with the lines
+    /// its key names.
+    packed: HashMap<DirectKey, (CoverageLines, Packed)>,
+    /// Keys of the plans [`Self::prepare`] was given this frame.
+    prepared: HashSet<[u64; 2]>,
     raster_pool: TargetPool,
     cache: HashMap<([u64; 2], Precision, WorkingEncoding), Cached>,
     cache_bytes: u64,
@@ -949,18 +955,19 @@ fn direct_fill<I: Iterator<Item = PathEl>>(
     })
 }
 
-/// [`direct_plan`] and [`direct_fill`] appended to `texels`.
-#[cfg(test)]
-fn direct_texels_into<I: Iterator<Item = PathEl>>(
-    elements: impl Fn() -> I,
-    texels: &mut Vec<[f32; 2]>,
-) -> Option<DirectMeta> {
+/// A glyph's edges, packed as the direct shader reads them.
+struct Packed {
+    /// `base` and `width` are its chunk's, set when it joins one.
+    meta: DirectMeta,
+    texels: Vec<[f32; 2]>,
+}
+
+/// `None` for a glyph the direct shader does not draw (too large).
+fn pack<I: Iterator<Item = PathEl>>(elements: impl Fn() -> I) -> Option<Packed> {
     let plan = direct_plan(&elements)?;
-    let base = texels.len();
-    texels.resize(base + plan.needed, [0.0, 0.0]);
-    let mut meta = direct_fill(plan, elements, &mut texels[base..])?;
-    meta.base = base as u32;
-    Some(meta)
+    let mut texels = vec![[0.0, 0.0]; plan.needed];
+    let meta = direct_fill(plan, elements, &mut texels)?;
+    Some(Packed { meta, texels })
 }
 
 /// A shared direct-source texture's (width, height) for `texels`: the
@@ -999,13 +1006,6 @@ fn line_bounds(elements: impl Iterator<Item = PathEl>) -> Option<Rect> {
         }
     }
     Some(bounds.unwrap_or(Rect::ZERO))
-}
-
-#[cfg(test)]
-fn direct_texels(path: &BezPath) -> Option<(Vec<[f32; 2]>, DirectMeta)> {
-    let mut texels = Vec::new();
-    let meta = direct_texels_into(|| path.elements().iter().copied(), &mut texels)?;
-    Some((texels, meta))
 }
 
 /// A text fragment module: `body` with the entry `fs` returning
@@ -1115,7 +1115,7 @@ fn text_pipeline(
                 })],
             }),
             multiview_mask: None,
-            cache: pm_gpu::pipeline_cache::for_device(&device).as_ref(),
+            cache: None,
         })
     })
 }
@@ -1264,6 +1264,7 @@ impl TextGpu {
             images: DirectCache::new(IMAGE_CACHE_BYTES),
             frame_glyphs: FrameGlyphPages::default(),
             item_uniforms: UniformPool::default(),
+            blur_uniforms: Default::default(),
             image_scratch: Vec::new(),
             uncached_pages: 0,
             atlas_side: IMAGE_ATLAS_SIDE,
@@ -1271,6 +1272,8 @@ impl TextGpu {
             single_images: false,
             direct: DirectCache::new(DIRECT_CACHE_BYTES),
             direct_scratch: Vec::new(),
+            packed: HashMap::new(),
+            prepared: HashSet::new(),
             raster_pool: TargetPool::new(),
             cache: HashMap::new(),
             cache_bytes: 0,
@@ -1367,8 +1370,10 @@ impl TextGpu {
     /// Marks a new submitted frame so area buffers can be reused without
     /// aliasing two text pages recorded in the same command encoder.
     pub fn begin_frame(&mut self) {
+        self.forget_prepared();
         self.frame_glyphs.submitted();
         self.item_uniforms.reset();
+        self.blur_uniforms.reset();
         self.area_cursor = 0;
         let mut kept = 0;
         self.area_slots.retain(|slot| {
@@ -1390,6 +1395,7 @@ impl TextGpu {
     /// pool releases accounting without explicitly destroying textures that
     /// might still be referenced by recorded commands.
     pub fn clear(&mut self) {
+        self.forget_prepared();
         self.area_slots.clear();
         self.area_cursor = 0;
         self.batch = coverage::Batch::default();
@@ -1408,6 +1414,7 @@ impl TextGpu {
         self.images.limit = IMAGE_CACHE_BYTES;
         self.frame_glyphs = FrameGlyphPages::default();
         self.item_uniforms = UniformPool::default();
+        self.blur_uniforms = Default::default();
         self.image_scratch = Vec::new();
         self.direct.clear();
         self.chunks_retired.clear();
@@ -1654,7 +1661,7 @@ impl TextGpu {
     /// The cached direct source of `lines`, or `None` to stage it.
     fn direct_hit(
         &mut self,
-        lines: &pm_text::render::scene::CoverageLines,
+        lines: &CoverageLines,
         translation: [f64; 2],
     ) -> Option<DirectSource> {
         let entry = self.direct.hit(&lines.key(), self.tick)?;
@@ -1676,14 +1683,14 @@ impl TextGpu {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        planned: Vec<(pm_text::render::scene::CoverageLines, DirectPlan)>,
+        planned: Vec<(CoverageLines, Packed)>,
     ) -> Option<Vec<(wgpu::BindGroup, u64, DirectMeta)>> {
         let max_side = device.limits().max_texture_dimension_2d.max(1) as usize;
         self.stats.glyph_uploads += planned.len() as u64;
         let mut out = Vec::with_capacity(planned.len());
-        let mut chunk: Vec<(pm_text::render::scene::CoverageLines, DirectMeta, usize)> = Vec::new();
+        let mut chunk: Vec<(CoverageLines, DirectMeta)> = Vec::new();
         let mut scratch = std::mem::take(&mut self.direct_scratch);
-        let sizes: Vec<usize> = planned.iter().map(|(_, p)| p.needed).collect();
+        let sizes: Vec<usize> = planned.iter().map(|(_, p)| p.texels.len()).collect();
         let mut planned = planned.into_iter();
         let mut at = 0;
         while at < sizes.len() {
@@ -1702,13 +1709,11 @@ impl TextGpu {
             scratch.reserve(w * h);
             chunk.clear();
             for _ in at..end {
-                let (lines, plan) = planned.next().expect("sized");
-                let base = scratch.len();
-                let needed = plan.needed;
-                scratch.resize(base + needed, [0.0, 0.0]);
-                let mut meta = direct_fill(plan, || lines.device_elements(), &mut scratch[base..])?;
-                meta.base = base as u32;
-                chunk.push((lines, meta, needed));
+                let (lines, packed) = planned.next().expect("sized");
+                let mut meta = packed.meta;
+                meta.base = scratch.len() as u32;
+                scratch.extend_from_slice(&packed.texels);
+                chunk.push((lines, meta));
             }
             at = end;
             let (width, height) = (w, h);
@@ -1797,7 +1802,7 @@ impl TextGpu {
                     .into_iter()
                     .filter(|t| (t.width() as usize, t.height() as usize) == standard_size),
             );
-            for (lines, mut meta, _) in chunk.drain(..) {
+            for (lines, mut meta) in chunk.drain(..) {
                 meta.width = width as u32;
                 let key = lines.key();
                 self.direct.insert(
@@ -1929,6 +1934,54 @@ impl TextGpu {
         })
     }
 
+    /// Whether [`Self::render`] would return the kept raster of `plan`.
+    pub(crate) fn keeps(
+        &self,
+        plan: &TextPlan,
+        precision: Precision,
+        working: WorkingEncoding,
+    ) -> bool {
+        self.cache.contains_key(&(plan.key, precision, working))
+    }
+
+    /// Makes what drawing `plans` misses, on several threads at once: glyphs,
+    /// sizes, or transforms the caches have not met (a layer first drawn, or
+    /// animated) get their geometry and their packed edges. A frame hands
+    /// over many layers at a time, so that the threads share all of their
+    /// glyphs and not one short line after another.
+    pub(crate) fn prepare(&mut self, plans: &[&TextPlan]) {
+        let _span = pm_perf::Span::new(pm_perf::Counter::TextCoverageMicros);
+        let direct = matches!(self.coverage, Coverage::Auto | Coverage::Direct);
+        let entries = &self.direct.entries;
+        let packed = self.cpu.coverage_cache().prepare(
+            plans.iter().flat_map(|plan| plan.placed_paths()),
+            |lines| !direct || entries.contains_key(&lines.key()),
+            |lines| {
+                direct
+                    .then(|| pack(|| lines.device_elements()))
+                    .flatten()
+            },
+            |n, job| crate::parallel::map(n, job),
+        );
+        self.packed.extend(
+            packed
+                .into_iter()
+                .filter_map(|(lines, packed)| Some((lines.key(), (lines, packed?)))),
+        );
+        self.prepared.extend(plans.iter().map(|plan| plan.key));
+    }
+
+    /// Whether [`Self::prepare`] was given `plan` this frame.
+    pub(crate) fn is_prepared(&self, plan: &TextPlan) -> bool {
+        self.prepared.contains(&plan.key)
+    }
+
+    fn forget_prepared(&mut self) {
+        self.cpu.coverage_cache().keep_prepared();
+        self.packed.clear();
+        self.prepared.clear();
+    }
+
     /// The painted raster of `plan`: a top-down working texture of the
     /// plan's crop, premultiplied.
     #[allow(clippy::too_many_arguments)]
@@ -1953,32 +2006,9 @@ impl TextGpu {
         pm_perf::bump(pm_perf::Counter::TextCacheMisses);
         let _span = pm_perf::Span::new(pm_perf::Counter::TextRenderMicros);
         let scene = &plan.scene;
-        let region = Rect::new(
-            plan.crop[0] as f64,
-            plan.crop[1] as f64,
-            plan.crop[2] as f64,
-            plan.crop[3] as f64,
-        );
-        let needed = |item: &pm_text::render::scene::Item| {
-            let reach = f64::from(blur_radius(item.blur)) + 1.;
-            let r = item.bounds.inflate(reach, reach).intersect(region);
-            r.width() > 0. && r.height() > 0.
-        };
-        // Glyphs, sizes, or transforms the cache has not met (a layer first
-        // drawn, or animated) get their geometry on several threads at once.
-        let coverage = pm_perf::Span::new(pm_perf::Counter::TextCoverageMicros);
-        self.cpu.coverage_cache().prepare(
-            scene
-                .items
-                .iter()
-                .filter(|item| needed(item))
-                .flat_map(|item| match &item.content {
-                    ItemContent::Coverage { paths } => paths.as_slice(),
-                    _ => &[],
-                }),
-            |n, make| crate::parallel::map(n, make),
-        );
-        drop(coverage);
+        if !self.is_prepared(plan) {
+            self.prepare(&[plan]);
+        }
         let atlas = atlas::pack_region(
             scene,
             MAX_PAGE,
@@ -2001,9 +2031,7 @@ impl TextGpu {
             let mut planned_at: HashMap<(usize, [u64; 4]), usize> = HashMap::new();
             let mut staged_items = Vec::new();
             for (i, item) in scene.items.iter().enumerate() {
-                if !needed(item) {
-                    continue;
-                }
+                if !plan.needs(item) { continue; }
                 let ItemContent::Coverage { paths } = &item.content else {
                     continue;
                 };
@@ -2017,10 +2045,13 @@ impl TextGpu {
                     direct_sources.insert(i, source);
                 } else if let Some(&at) = planned_at.get(&lines.key()) {
                     staged_items.push((i, at, [x, y]));
-                } else if let Some(plan) = direct_plan(|| lines.device_elements()) {
+                } else if let Some(packed) = match self.packed.remove(&lines.key()) {
+                    Some((_, packed)) => Some(packed),
+                    None => pack(|| lines.device_elements()),
+                } {
                     planned_at.insert(lines.key(), planned.len());
                     staged_items.push((i, planned.len(), [x, y]));
-                    planned.push((lines, plan));
+                    planned.push((lines, packed));
                 } else {
                     direct = false;
                     break;
@@ -2080,7 +2111,7 @@ impl TextGpu {
             .items
             .iter()
             .enumerate()
-            .filter(|(_, item)| needed(item))
+            .filter(|(_, item)| plan.needs(item))
             .filter_map(|(i, item)| match &item.content {
                 ItemContent::Image { image, .. } => Some((i, image)),
                 ItemContent::Coverage { .. } => None,
@@ -2179,8 +2210,10 @@ impl TextGpu {
     /// [`DIRECT_CACHE_BYTES`] of glyph outlines), so text a later frame draws
     /// unchanged is neither resolved nor uploaded again.
     pub fn end_frame(&mut self) {
+        self.forget_prepared();
         self.frame_glyphs.submitted();
         self.item_uniforms.reset();
+        self.blur_uniforms.reset();
         for target in self.retired.drain(..) {
             self.raster_pool.release(target);
         }
@@ -2192,12 +2225,14 @@ impl TextGpu {
     /// `bytes` (lease pressure). Discarded handles are never reused.
     pub fn trim(&mut self, bytes: u64) {
         if bytes == 0 {
+            self.forget_prepared();
             self.area_slots.clear();
             self.area_cursor = 0;
             self.batch = coverage::Batch::default();
             self.direct_scratch = Vec::new();
             self.image_scratch = Vec::new();
             self.item_uniforms = UniformPool::default();
+        self.blur_uniforms = Default::default();
             self.belt = Default::default();
         }
         if self.images.bytes + self.frame_glyphs.bytes() + self.direct.bytes > bytes {
@@ -2291,10 +2326,7 @@ impl TextGpu {
         let mut out = Vec::new();
         for i in range {
             let item = &scene.items[i];
-            if matches!(item.content, ItemContent::Image { .. }) && !sources.images.contains_key(&i)
-            {
-                continue;
-            }
+            if matches!(item.content, ItemContent::Image { .. }) && !sources.images.contains_key(&i) { continue; }
             match &item.content {
                 ItemContent::Coverage { .. } => {
                     let a = item.color[3] * item.opacity;
@@ -2412,6 +2444,7 @@ impl TextGpu {
                             params: [1.0, if downscale { 1.0 } else { 0.0 }, tw, th],
                             inv0: [a as f32, c as f32, e as f32, 0.0],
                             inv1: [bb as f32, d as f32, f as f32, 0.0],
+                            ..Default::default()
                         },
                     });
                 }
@@ -2639,7 +2672,7 @@ impl TextGpu {
     /// The separable Gaussian: `passes[axis]` is the (source, target) of the
     /// horizontal (0) then the vertical (1) pass, sharing one weight buffer.
     fn blur_passes(
-        &self,
+        &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
@@ -2662,20 +2695,19 @@ impl TextGpu {
                 radius: (weights.len() / 2) as u32,
                 axis,
             };
-            let ub = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("pm text blur uniform"),
-                size: size_of::<BlurUniform>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            queue.write_buffer(&ub, 0, bytes_of(&uniform));
+            let (ub, ub_offset) = self.blur_uniforms.put(device, bytes_of(&uniform));
+            self.blur_uniforms.flush(queue);
             let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("pm text Gaussian"),
                 layout: &self.blur_layout,
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: ub.as_entire_binding(),
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &ub,
+                            offset: ub_offset,
+                            size: std::num::NonZeroU64::new(size_of::<BlurUniform>() as u64),
+                        }),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
@@ -2926,7 +2958,8 @@ mod direct_tests {
             path.line_to((x, y + h));
             path.close_path();
         }
-        let (data, meta) = direct_texels(&path).expect("small contours fit");
+        let packed = pack(|| path.elements().iter().copied()).expect("small contours fit");
+        let (data, meta) = (packed.texels, packed.meta);
         // Each closed contour has four edges and a duplicated first point.
         for phase in (0..64)
             .map(|step| step as f32 / 64.0)
@@ -3274,7 +3307,20 @@ mod atlas_tests {
         }
     }
 
+    /// [`draw`] as a frame of its own.
     fn render(
+        painter: &mut TextGpu,
+        gpu: &pm_gpu::Gpu,
+        plan: &TextPlan,
+        precision: Precision,
+        working: WorkingEncoding,
+    ) -> Vec<u32> {
+        let pixels = draw(painter, gpu, plan, precision, working);
+        painter.begin_frame();
+        pixels
+    }
+
+    fn draw(
         painter: &mut TextGpu,
         gpu: &pm_gpu::Gpu,
         plan: &TextPlan,
@@ -3306,8 +3352,6 @@ mod atlas_tests {
         for target in held {
             pool.give(target);
         }
-        // The frame is submitted.
-        painter.begin_frame();
         pixels.into_iter().map(f32::to_bits).collect()
     }
 
@@ -3507,6 +3551,67 @@ mod atlas_tests {
             WorkingEncoding::Standard,
         );
         assert_eq!(differing(&a, &b), 0);
+    }
+
+    /// Layers whose glyphs were made together paint the bits each paints
+    /// alone, and painting them leaves nothing made and unused.
+    #[test]
+    fn layers_prepared_together_match_each_alone() {
+        use kurbo::Shape;
+        let gpu = gpu();
+        let ring = |r: f64| {
+            let mut path = kurbo::Circle::new((40.0, 40.0), r).to_path(0.05);
+            path.extend(kurbo::Circle::new((40.0, 40.0), r * 0.6).to_path(0.05));
+            Arc::new(path)
+        };
+        let shared = ring(21.0);
+        let plans: Vec<TextPlan> = (0..4)
+            .map(|layer| {
+                let items = (0..5).map(|g| {
+                    let path = if g == 0 {
+                        shared.clone()
+                    } else {
+                        ring(9.0 + f64::from(layer * 5 + g))
+                    };
+                    let place = Affine::translate((f64::from(g) * 47.3, f64::from(layer)));
+                    let transform = place * Affine::scale_non_uniform(1.5, 1.4);
+                    let mut item = bar(0.0, 0.0, 1.0, 1.0);
+                    item.bounds = transform.transform_rect_bbox(path.bounding_box());
+                    item.content = ItemContent::Coverage {
+                        paths: vec![PlacedPath {
+                            path,
+                            transform,
+                            style: PathStyle::Fill,
+                        }],
+                    };
+                    item
+                });
+                TextPlan::whole(TextScene {
+                    width: 320,
+                    height: 160,
+                    items: items.collect(),
+                })
+            })
+            .collect();
+        let mut together = TextGpu::new(&gpu.device);
+        together.begin_frame();
+        together.prepare(&plans.iter().collect::<Vec<_>>());
+        assert_eq!(together.packed.len(), 17, "one shared glyph, 16 others");
+        for plan in &plans {
+            let mut alone = TextGpu::new(&gpu.device);
+            let [a, b] = [&mut together, &mut alone].map(|text| {
+                draw(
+                    text,
+                    &gpu,
+                    plan,
+                    Precision::Float32,
+                    WorkingEncoding::Standard,
+                )
+            });
+            assert_eq!(differing(&a, &b), 0);
+        }
+        assert!(together.packed.is_empty());
+        assert_eq!(together.stats.cpu_pages, 0);
     }
 
     /// Pages stay within the image cache's bytes, and clearing the caches

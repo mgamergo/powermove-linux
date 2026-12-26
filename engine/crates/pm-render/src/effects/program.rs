@@ -124,48 +124,18 @@ pub fn active(block: Option<&Block>, name: &str) -> bool {
     block.is_some_and(|b| b.members.iter().any(|m| m.name == name && m.active))
 }
 
-/// Replace only the uniform block's simple field reads in generated MSL.
-/// An unexpected writer representation keeps the original pipeline.
-fn specialize_glow_blur(source: &str) -> Option<String> {
-    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    let mut source = source.to_owned();
-    for (field, constant) in [
-        (".u_pass", "6"),
-        (".u_highQuality", "0.0f"),
-        (".u_dispersion", "0.0f"),
-    ] {
-        let mut rewritten = String::with_capacity(source.len());
-        let mut from = 0;
-        for (at, _) in source.match_indices(field) {
-            let after = at + field.len();
-            if source[after..].starts_with(ident) {
-                continue;
-            }
-            let head = &source[from..at];
-            let (object, close) = head.strip_suffix(')').map_or((head, false), |s| (s, true));
-            let name = object.rsplit(|c: char| !ident(c)).next()?;
-            if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
-                return None;
-            }
-            let start = object.len() - name.len();
-            let prefix = &head[..start];
-            let prefix = if close {
-                prefix.strip_suffix('(')?
-            } else {
-                prefix
-            };
-            rewritten.push_str(prefix);
-            rewritten.push_str(constant);
-            from = after;
-        }
-        if from == 0 {
-            return None;
-        }
-        rewritten.push_str(&source[from..]);
-        source = rewritten;
-    }
-    Some(source)
-}
+/// The blur passes of the reviewed packed glow, written out for standard
+/// quality, zero angle and zero dispersion.
+const PACKED_GLOW: &str = include_str!("packed_glow.metal");
+
+/// The uniforms [`PACKED_GLOW`] reads, where it reads them.
+const PACKED_GLOW_LAYOUT: [(&str, u32); 5] = [
+    ("u_texel", 24),
+    ("u_radius", 48),
+    ("u_falloff", 64),
+    ("u_aspect", 100),
+    ("u_pass", 128),
+];
 
 /// One compiled program, with pipelines per target format.
 pub struct GpuProgram {
@@ -179,6 +149,9 @@ pub struct GpuProgram {
     layout: wgpu::PipelineLayout,
     pub fragment_layout: wgpu::BindGroupLayout,
     pub vertex_layout: wgpu::BindGroupLayout,
+    /// Reusable empty bind group for shaders with no vertex uniform block
+    /// (nearly every effect/transition), avoiding a `create_bind_group` per pass.
+    pub empty_vertex_bind: Option<wgpu::BindGroup>,
     pub fragment_block: Option<Block>,
     pub vertex_block: Option<Block>,
     /// Each block member's index by name (the first of a name, as
@@ -192,7 +165,7 @@ pub struct GpuProgram {
     pub(crate) inactive_fragment: Vec<usize>,
     pub(crate) inactive_vertex: Vec<usize>,
     pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
-    glow_blur: HashMap<wgpu::TextureFormat, Option<wgpu::RenderPipeline>>,
+    packed_glow: HashMap<wgpu::TextureFormat, Option<wgpu::RenderPipeline>>,
 }
 
 /// Validation, internal (translation and Metal), and out-of-memory scopes,
@@ -272,27 +245,29 @@ fn layout_entries(
     entries
 }
 
+struct Bindings {
+    fragment_block: Option<Block>,
+    vertex_block: Option<Block>,
+    samplers: Vec<(String, u32)>,
+    fragment_entries: Vec<crate::glsl::Entry>,
+    vertex_entries: Vec<crate::glsl::Entry>,
+}
+
 impl GpuProgram {
-    /// Creates the shader modules and layouts. Errors are engine-only
-    /// failures (the program passed WebGL's rules): `FailureStage::Metal`
-    /// is not a pipeline stage of `pm_glsl`, so they are reported as
-    /// `NagaValidate` with wgpu's message.
-    pub fn new(
-        device: &wgpu::Device,
-        program: Program,
-        label: &str,
-    ) -> Result<GpuProgram, Failure> {
-        let fragment_block = program.fragment.reflection.block.clone();
-        let vertex_block = program.vertex.reflection.block.clone();
-        let mut samplers: Vec<(String, u32)> = program
-            .fragment
-            .reflection
+    fn bindings(
+        fragment: &pm_glsl::reflect::Reflection,
+        vertex: &pm_glsl::reflect::Reflection,
+        splits: &[pm_glsl::rewrite::SplitBinding],
+    ) -> Result<Bindings, Failure> {
+        let fragment_block = fragment.block.clone();
+        let vertex_block = vertex.block.clone();
+        let mut samplers: Vec<(String, u32)> = fragment
             .samplers
             .iter()
             .map(|s| (s.name.clone(), s.binding))
             .collect();
         samplers.sort_by_key(|s| s.1);
-        for split in &program.fragment.splits {
+        for split in splits {
             let known = samplers
                 .iter()
                 .any(|(name, binding)| *name == split.name && *binding == split.image_binding);
@@ -306,19 +281,16 @@ impl GpuProgram {
                 ));
             }
         }
-        if program.fragment.splits.len() != samplers.len() {
+        if splits.len() != samplers.len() {
             return Err(Failure::new(
                 FailureStage::Rewrite,
                 format!(
                     "{} sampler2D uniforms but {} splits",
                     samplers.len(),
-                    program.fragment.splits.len()
+                    splits.len()
                 ),
             ));
         }
-        // Each stage sees its own group: the fragment's block and samplers
-        // (set 0), the vertex stage's block (set 1). Metal compiles the MSL
-        // with the built-in calls ANGLE makes (`crate::glsl`).
         let mut fragment_entries = Vec::new();
         if let Some(b) = &fragment_block {
             fragment_entries.push(crate::glsl::Entry::Buffer {
@@ -343,6 +315,179 @@ impl GpuProgram {
                 binding: b.binding,
             })
             .collect();
+        Ok(Bindings {
+            fragment_block,
+            vertex_block,
+            samplers,
+            fragment_entries,
+            vertex_entries,
+        })
+    }
+
+    /// Creates the shader modules and layouts. Errors are engine-only
+    /// failures (the program passed WebGL's rules): `FailureStage::Metal`
+    /// is not a pipeline stage of `pm_glsl`, so they are reported as
+    /// `NagaValidate` with wgpu's message.
+    pub fn new(
+        device: &wgpu::Device,
+        program: Program,
+        label: &str,
+    ) -> Result<GpuProgram, Failure> {
+        Self::new_with_trust(device, program, label, false)
+    }
+
+    /// Builds a GPU program directly from a [`pm_glsl::Prepared`] entry.
+    /// Trusted built-ins run completely in-process; untrusted shaders on Metal
+    /// combine SPIR-V→naga→MSL into a single isolated compiler subprocess
+    /// (avoiding vertex recompilation and `naga::Module` JSON IPC).
+    pub fn from_prepared(
+        device: &wgpu::Device,
+        prepared: &pm_glsl::Prepared,
+        label: &str,
+        trusted: bool,
+    ) -> Result<GpuProgram, Failure> {
+        Self::from_prepared_cached(device, prepared, label, trusted, None)
+    }
+
+    pub fn from_prepared_cached(
+        device: &wgpu::Device,
+        prepared: &pm_glsl::Prepared,
+        label: &str,
+        trusted: bool,
+        cache: Option<&pm_glsl::Cache>,
+    ) -> Result<GpuProgram, Failure> {
+        if trusted {
+            let program = prepared.finish_trusted_in_process()?;
+            return Self::new_with_trust(device, program, label, true);
+        }
+        if !pm_gpu::msl::supported(device) {
+            let program = prepared.finish()?;
+            return Self::new_with_trust(device, program, label, false);
+        }
+        let Bindings {
+            fragment_block,
+            vertex_block,
+            samplers,
+            fragment_entries,
+            vertex_entries,
+        } = Self::bindings(
+            &prepared.fragment.reflection,
+            &prepared.vertex.reflection,
+            &prepared.fragment.splits,
+        )?;
+        let vertex_slots = crate::glsl::compiler_slots(&vertex_entries);
+        let Some((vertex_raw_msl, vertex_entry)) =
+            pm_glsl::compiler::standard_vertex_msl(&prepared.vertex, &vertex_slots)?
+        else {
+            let program = prepared.finish()?;
+            return Self::new_with_trust(device, program, label, false);
+        };
+        let fragment_slots = crate::glsl::compiler_slots(&fragment_entries);
+        let finished = if let Some(cache) = cache {
+            cache.finish_and_msl(prepared, fragment_slots)?
+        } else {
+            pm_glsl::compiler::finish_and_msl(
+                prepared,
+                fragment_slots,
+                pm_glsl::cache::DEFAULT_DEADLINE,
+            )?
+        };
+        let vertex_msl = crate::glsl::angle_calls(&vertex_raw_msl);
+        let fragment_msl = crate::glsl::angle_calls(&finished.fragment_msl);
+        let inactive_fragment = prepared.fragment.reflection.inactive_members.clone();
+        let inactive_vertex = prepared.vertex.reflection.inactive_members.clone();
+        let scopes = push_scopes(device);
+        let stages = crate::glsl::msl_stage(
+            device,
+            "pm legacy vertex",
+            vertex_msl,
+            &vertex_entry,
+        )
+        .map_err(|e| Failure::new(FailureStage::NagaValidate, e))
+        .and_then(|vertex| {
+            crate::glsl::msl_stage(device, label, fragment_msl, &finished.fragment_entry)
+                .map_err(|e| Failure::new(FailureStage::NagaValidate, e))
+                .map(|fragment| (vertex, fragment))
+        });
+        let (mut vertex, fragment) = match stages {
+            Ok(s) => s,
+            Err(mut failure) => {
+                if let Some(error) = pop_error(scopes) {
+                    failure.message.push_str(": ");
+                    failure.message.push_str(&error);
+                }
+                return Err(failure);
+            }
+        };
+        vertex.msl = None;
+        let fragment_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pm legacy fragment"),
+            entries: &layout_entries(
+                fragment_block.as_ref(),
+                &samplers,
+                wgpu::ShaderStages::FRAGMENT,
+                true,
+            ),
+        });
+        let vertex_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pm legacy vertex"),
+            entries: &layout_entries(vertex_block.as_ref(), &[], wgpu::ShaderStages::VERTEX, true),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(label),
+            bind_group_layouts: &[Some(&fragment_layout), Some(&vertex_layout)],
+            immediate_size: 0,
+        });
+        let empty_vertex_bind = vertex_block.is_none().then(|| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("pm legacy vertex empty"),
+                layout: &vertex_layout,
+                entries: &[],
+            })
+        });
+        if let Some(error) = pop_error(scopes) {
+            return Err(Failure::new(FailureStage::NagaValidate, error));
+        }
+        Ok(GpuProgram {
+            vertex,
+            fragment,
+            fragment_half: None,
+            #[cfg(target_os = "linux")]
+            fragment_half_vulkan: None,
+            layout,
+            fragment_layout,
+            vertex_layout,
+            empty_vertex_bind,
+            fragment_index: member_index(fragment_block.as_ref()),
+            vertex_index: member_index(vertex_block.as_ref()),
+            fragment_block,
+            vertex_block,
+            samplers,
+            output_cache_safe: finished.output_cache_safe,
+            inactive_fragment,
+            inactive_vertex,
+            pipelines: HashMap::new(),
+            packed_glow: HashMap::new(),
+        })
+    }
+
+    pub(crate) fn new_with_trust(
+        device: &wgpu::Device,
+        program: Program,
+        label: &str,
+        trusted: bool,
+    ) -> Result<GpuProgram, Failure> {
+        let Bindings {
+            fragment_block,
+            vertex_block,
+            samplers,
+            fragment_entries,
+            vertex_entries,
+        } = Self::bindings(
+            &program.fragment.reflection,
+            &program.vertex.reflection,
+            &program.fragment.splits,
+        )?;
         let output_cache_safe = samplers.is_empty()
             && [
                 (&program.fragment.module, fragment_block.as_ref()),
@@ -369,24 +514,26 @@ impl GpuProgram {
         #[cfg(target_os = "linux")]
         let fragment_half_vulkan = crate::glsl::vulkan_half_store(program.fragment.module.clone());
         let scopes = push_scopes(device);
-        let stages = crate::glsl::stage_module(
+        let stages = crate::glsl::stage_module_with_trust(
             device,
             "pm legacy vertex",
             program.vertex.module,
             pm_gpu::glsl::naga::ShaderStage::Vertex,
             &vertex_entries,
+            trusted,
         )
         .and_then(|vertex| {
-            crate::glsl::stage_module(
+            crate::glsl::stage_module_with_trust(
                 device,
                 label,
                 program.fragment.module,
                 pm_gpu::glsl::naga::ShaderStage::Fragment,
                 &fragment_entries,
+                trusted,
             )
             .map(|fragment| (vertex, fragment))
         });
-        let (vertex, fragment) = match stages {
+        let (mut vertex, fragment) = match stages {
             Ok(s) => s,
             Err(mut failure) => {
                 if let Some(error) = pop_error(scopes) {
@@ -396,6 +543,8 @@ impl GpuProgram {
                 return Err(failure);
             }
         };
+        // Vertex MSL source is never reused once the shader module is created.
+        vertex.msl = None;
         // Every legacy texture is filterable (`rgba16float`, or
         // `rgba32float` on devices with `FLOAT32_FILTERABLE`; pm-render
         // refuses 32-bit precision elsewhere).
@@ -417,6 +566,13 @@ impl GpuProgram {
             bind_group_layouts: &[Some(&fragment_layout), Some(&vertex_layout)],
             immediate_size: 0,
         });
+        let empty_vertex_bind = vertex_block.is_none().then(|| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("pm legacy vertex empty"),
+                layout: &vertex_layout,
+                entries: &[],
+            })
+        });
         if let Some(error) = pop_error(scopes) {
             return Err(Failure::new(FailureStage::NagaValidate, error));
         }
@@ -429,6 +585,7 @@ impl GpuProgram {
             layout,
             fragment_layout,
             vertex_layout,
+            empty_vertex_bind,
             fragment_index: member_index(fragment_block.as_ref()),
             vertex_index: member_index(vertex_block.as_ref()),
             fragment_block,
@@ -438,7 +595,7 @@ impl GpuProgram {
             inactive_fragment,
             inactive_vertex,
             pipelines: HashMap::new(),
-            glow_blur: HashMap::new(),
+            packed_glow: HashMap::new(),
         })
     }
 
@@ -463,14 +620,16 @@ impl GpuProgram {
                     .as_deref()
                     .and_then(|msl| crate::glsl::half_store(msl, &self.fragment.entry_point));
                 if let Some(source) = half {
-                    let stage = crate::glsl::msl_stage(
+                    let mut stage = crate::glsl::msl_stage(
                         device,
                         "pm legacy fragment (nearest half)",
                         source,
                         &self.fragment.entry_point,
                     )
                     .map_err(|e| Failure::new(FailureStage::NagaValidate, e))?;
+                    stage.msl = None;
                     self.fragment_half = Some(stage);
+                    self.fragment.msl = None;
                 }
             }
             let scopes = push_scopes(device);
@@ -478,12 +637,13 @@ impl GpuProgram {
             if format == wgpu::TextureFormat::Rgba16Float
                 && let Some(module) = self.fragment_half_vulkan.take()
             {
-                self.fragment_half = Some(crate::glsl::stage_module(
+                self.fragment_half = Some(crate::glsl::stage_module_with_trust(
                     device,
                     "pm legacy fragment (nearest half)",
                     module,
                     pm_gpu::glsl::naga::ShaderStage::Fragment,
                     &[],
+                    false,
                 )?);
             }
             let fragment = match &self.fragment_half {
@@ -499,48 +659,51 @@ impl GpuProgram {
         Ok(&self.pipelines[&format])
     }
 
-    /// The pinned packed glow's final blur for a zero-dispersion,
-    /// standard-quality instance. Only the uniform loads change. The same
-    /// shader samples the same texels and accumulates them in the same order.
-    #[doc(hidden)]
-    pub fn glow_blur_pipeline(
+    /// The blur passes (1 to 6) of the reviewed packed glow, for an instance
+    /// at standard quality without dispersion: the texels of the program's
+    /// own passes, bit for bit, without the taps those settings skip. `None`
+    /// where Metal does not take the shader.
+    pub fn packed_glow_pipeline(
         &mut self,
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
     ) -> Option<&wgpu::RenderPipeline> {
-        if !self.glow_blur.contains_key(&format) {
-            let variant = (|| {
-                let stage = if format == wgpu::TextureFormat::Rgba16Float {
-                    self.fragment_half.as_ref().unwrap_or(&self.fragment)
-                } else {
-                    &self.fragment
-                };
-                let source = specialize_glow_blur(stage.msl.as_deref()?)?;
-                let scopes = push_scopes(device);
-                let specialized = crate::glsl::msl_stage(
-                    device,
-                    "pm packed glow blur",
-                    source,
-                    &stage.entry_point,
-                );
-                let pipeline = specialized
-                    .ok()
-                    .map(|s| self.make_pipeline(device, format, &s));
-                if pop_error(scopes).is_some() {
-                    None
-                } else {
-                    pipeline
-                }
-            })();
-            if std::env::var_os("PM_ENGINE_TRACE").is_some() {
-                eprintln!(
-                    "PM_PACKED_GLOW_VARIANT {format:?} ready={}",
-                    variant.is_some()
-                );
-            }
-            self.glow_blur.insert(format, variant);
+        if !self.packed_glow.contains_key(&format) {
+            let pipeline = self.make_packed_glow(device, format);
+            self.packed_glow.insert(format, pipeline);
         }
-        self.glow_blur.get(&format)?.as_ref()
+        self.packed_glow.get(&format)?.as_ref()
+    }
+
+    fn make_packed_glow(
+        &self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+    ) -> Option<wgpu::RenderPipeline> {
+        let block = self.fragment_block.as_ref()?;
+        let laid_out = PACKED_GLOW_LAYOUT.iter().all(|&(name, offset)| {
+            block
+                .members
+                .iter()
+                .any(|m| m.name == name && m.offset == offset)
+        });
+        let samplers = self.samplers.iter().map(|(name, _)| name.as_str());
+        if !pm_gpu::msl::supported(device) || !laid_out || !samplers.eq(["u_orig", "u_tex"]) {
+            return None;
+        }
+        let source = if format == wgpu::TextureFormat::Rgba16Float {
+            crate::glsl::half_store(PACKED_GLOW, "main_")?
+        } else {
+            PACKED_GLOW.to_owned()
+        };
+        let scopes = push_scopes(device);
+        let pipeline = crate::glsl::msl_stage(device, "pm packed glow", source, "main_")
+            .ok()
+            .map(|stage| self.make_pipeline(device, format, &stage));
+        match pop_error(scopes) {
+            None => pipeline,
+            Some(_) => None,
+        }
     }
 
     fn make_pipeline(
@@ -639,21 +802,6 @@ impl GpuProgram {
 mod tests {
     use super::*;
     use pm_glsl::reflect::Member;
-
-    #[test]
-    fn glow_rewrite_requires_simple_uniform_reads() {
-        let fields = "p.u_highQuality + (p).u_dispersion + p.u_passes";
-        for pass in ["p.u_pass", "(p).u_pass"] {
-            assert_eq!(
-                specialize_glow_blur(&format!("{pass} + {fields}")).as_deref(),
-                Some("6 + 0.0f + 0.0f + p.u_passes")
-            );
-        }
-        for pass in ["(*p).u_pass", "a[i].u_pass", "p.u_passes"] {
-            assert_eq!(specialize_glow_blur(&format!("{pass} + {fields}")), None);
-        }
-        assert_eq!(specialize_glow_blur("p.u_pass + p.u_highQuality"), None);
-    }
 
     fn block() -> Block {
         let m = |name: &str, offset, ty| Member {

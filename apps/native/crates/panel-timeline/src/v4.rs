@@ -20,6 +20,20 @@ impl std::fmt::Display for Error {
         write!(f, "{self:?}")
     }
 }
+impl Error {
+    /// What to tell the person when the project itself refused the edit; the
+    /// rest are a control's own mistakes, for the log.
+    pub fn refusal(&self) -> Option<String> {
+        match self {
+            Self::Client(
+                e @ (ClientError::Kernel(_)
+                | ClientError::Rejected(_)
+                | ClientError::DocumentChanged),
+            ) => Some(e.to_string()),
+            _ => None,
+        }
+    }
+}
 impl std::error::Error for Error {}
 impl From<ModelError> for Error {
     fn from(value: ModelError) -> Self {
@@ -38,6 +52,9 @@ impl From<ClientError> for Error {
 pub struct Context<'a> {
     pub time: f64,
     pub expected_document: u64,
+    /// The document may move on before the command runs (an agent edits, a drag
+    /// is saved): what it is on is found again by its id. Only a command on a
+    /// lane, which is named by its place, needs the revision it was made on.
     pub expected_revision: u64,
     pub millis: u64,
     pub in_field: bool,
@@ -148,6 +165,12 @@ pub fn parse_track_row(id: &str) -> Option<(crate::tracks::Area, usize)> {
 fn track_row(intent: &Value) -> Option<(crate::tracks::Area, usize)> {
     parse_track_row(intent.get("id")?.as_str()?)
 }
+/// Whether the command names a lane, by its place among the others.
+fn on_lane(intent: &Value) -> bool {
+    intent.get("tracks").is_some()
+        || track_row(intent).is_some()
+        || linked_row(intent).is_some()
+}
 fn linked_row(intent: &Value) -> Option<usize> {
     crate::tracks::parse_linked_row(intent.get("id")?.as_str()?)
 }
@@ -180,16 +203,16 @@ pub async fn dispatch(
         return Err(Error::InvalidIntent("time"));
     }
     client.sync()?;
-    if client.model.index.doc_id != context.expected_document
-        || client.model.index.revision != context.expected_revision
-    {
+    if client.model.index.doc_id != context.expected_document {
         return Err(Error::InvalidIntent("stale native surface"));
+    }
+    if on_lane(intent) && client.model.index.revision != context.expected_revision {
+        return Err(ClientError::DocumentChanged.into());
     }
     if let Some(effects) = crate::v4_actions::dispatch(client, intent, context).await? {
         return Ok(effects);
     }
     let action = string(intent, "type")?;
-    let mut persist = false;
     let plan = match action {
         "play" => client.model.command(
             "play",
@@ -210,7 +233,6 @@ pub async fn dispatch(
                 "Tracks" => TimelineMode::Tracks,
                 _ => return Err(Error::InvalidIntent("mode")),
             };
-            persist = true;
             Plan::default()
         }
         "view" => {
@@ -220,7 +242,6 @@ pub async fn dispatch(
                 "Graph" => GraphDisplay::Graph,
                 _ => return Err(Error::InvalidIntent("view")),
             };
-            persist = true;
             Plan::default()
         }
         // v1–3's `timeline.graph = shown`: the graph shown or not, keeping a
@@ -231,18 +252,15 @@ pub async fn dispatch(
             } else if client.model.graph_display == GraphDisplay::DopeSheet {
                 client.model.graph_display = GraphDisplay::Graph;
             }
-            persist = true;
             Plan::default()
         }
         "snap" => {
             client.model.track_snap_disabled = !client.model.track_snap_disabled;
-            persist = true;
             Plan::default()
         }
         "hideShy" => {
             client.model.hide_shy = !client.model.hide_shy;
             client.model.rebuild_rows();
-            persist = true;
             Plan::default()
         }
         "selectRow" if linked_row(intent).is_some() => {
@@ -295,7 +313,12 @@ pub async fn dispatch(
                     vec![
                         pm_kernel::SelectionCall::Batch(vec![
                             pm_kernel::SelectionCall::Layers {
-                                ids: vec![layer_id],
+                                ids: vec![
+                                    client
+                                        .model
+                                        .control_row(&layer_id, &channel)
+                                        .map_or(layer_id, |(group, _)| group.clone()),
+                                ],
                                 add: m.command() || m.shift,
                             },
                             pm_kernel::SelectionCall::Channel(Some(channel)),
@@ -320,7 +343,6 @@ pub async fn dispatch(
             } else {
                 client.model.disclose_track(area, lane, open);
             }
-            persist = true;
             Plan::default()
         }
         "disclosure" => {
@@ -344,7 +366,6 @@ pub async fn dispatch(
             {
                 client.model.toggle_disclosure(&id)?;
             }
-            persist = true;
             Plan::default()
         }
         // A track row's switches (Tracks mode) act on every clip on its lane.
@@ -387,7 +408,6 @@ pub async fn dispatch(
             )]);
         }
         "graphMenu" => {
-            persist = true;
             // The curves shown decide what the menu offers (Merge wants two).
             let series = client.model.graph_series().0.len();
             client.model.menu_action(
@@ -414,7 +434,6 @@ pub async fn dispatch(
                 }
             } else if layer.kind == "group" {
                 client.model.set_focused_group(Some(id))?;
-                persist = true;
                 Plan {
                     calls: vec![
                         pm_kernel::SelectionCall::Layers {
@@ -434,7 +453,6 @@ pub async fn dispatch(
             let id = string(intent, "id")?;
             if let Some(group_id) = id.strip_prefix("group:") {
                 client.model.set_focused_group(Some(group_id.to_owned()))?;
-                persist = true;
                 Plan {
                     calls: vec![
                         pm_kernel::SelectionCall::Layers {
@@ -450,7 +468,6 @@ pub async fn dispatch(
                 let mut calls = Vec::new();
                 if client.model.active_focused_group().is_some() {
                     client.model.set_focused_group(None)?;
-                    persist = true;
                     calls.push(
                         pm_kernel::SelectionCall::Layers {
                             ids: Vec::new(),
@@ -482,7 +499,6 @@ pub async fn dispatch(
                 .layer(group_id)
                 .and_then(|l| l.group.clone());
             client.model.set_focused_group(parent)?;
-            persist = true;
             Plan {
                 calls: vec![
                     pm_kernel::SelectionCall::Layers {
@@ -642,8 +658,6 @@ pub async fn dispatch(
                 "local focus/field or unclaimed key routing",
             ))?;
             // View/reveal commands are UI state; authored edits stay in the kernel.
-            persist =
-                shortcut.command.starts_with("timeline.reveal") || shortcut.command == "graph";
             client.model.command(
                 shortcut.command,
                 context.time,
@@ -675,12 +689,7 @@ pub async fn dispatch(
     };
     let effects = client.dispatch(plan).await?;
     // Whatever changed the view (a key toggling the mode too) publishes it.
-    let published = if persist {
-        client.publish_view().await
-    } else {
-        client.publish_view_if_changed().await
-    };
-    if let Err(error) = published {
+    if let Err(error) = client.publish_view().await {
         if let Some(published) = client.kernel.published(&client.project) {
             client.model.restore_ui(&published.ui_state);
         }
@@ -757,6 +766,7 @@ pub fn project_window(
                         "canOpen": model.layer_disclosable(id),
                         "layer": id,
                         "layerKind": crate::render::display_kind(&layer.kind, definition),
+                        "smartGroup": layer.smart_group,
                         "labelColor": crate::render::Label::for_layer(&layer.kind, definition).name(),
                         "storedLabelColor": layer.label_color,
                         "labelColorMode": model.chrome.label_color_mode,
@@ -1151,6 +1161,10 @@ fn frame_facts(
 fn focus_property(client: &mut TimelineClient, layer: &str, path: &str) -> Vec<pm_kernel::Call> {
     client.model.graph_focus = Some((layer.into(), path.into()));
     let mut calls: Vec<pm_kernel::Call> = vec![];
+    let layer = client
+        .model
+        .control_row(layer, path)
+        .map_or(layer, |(group, _)| group.as_str());
     if !client.model.selection.contains(layer) {
         calls.push(
             pm_kernel::SelectionCall::Layers {

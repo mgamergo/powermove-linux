@@ -30,8 +30,6 @@ use pm_time::Rational;
 #[cfg(target_os = "macos")]
 use std::ffi::c_void;
 #[cfg(target_os = "macos")]
-use std::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(target_os = "macos")]
 use std::sync::{Arc, Mutex, Once};
 
 /// What a decoded frame is for: ProRes 422 decodes to 16-bit `v216` when it
@@ -567,7 +565,6 @@ mod macos_impl {
 
     struct Collector {
         frames: Mutex<Vec<Output>>,
-        eos_callbacks: AtomicUsize,
     }
 
     /// `sourceFrameRefCon` of end-of-sequence samples.
@@ -586,8 +583,7 @@ mod macos_impl {
         let c = unsafe { &*(refcon as *const Collector) };
         if src as usize == EOS_REFCON {
             // The end-of-sequence sample has no picture; VideoToolbox reports it
-            // as bad data (−12909). Counted, never surfaced as a frame.
-            c.eos_callbacks.fetch_add(1, Ordering::Relaxed);
+            // as bad data (−12909). Never surfaced as a frame.
             return;
         }
         let buf = unsafe { Cf::retain(image as CFTypeRef) };
@@ -649,7 +645,6 @@ mod macos_impl {
                 ]);
                 let collector = Box::new(Collector {
                     frames: Mutex::new(Vec::new()),
-                    eos_callbacks: AtomicUsize::new(0),
                 });
                 let rec = VTDecompressionOutputCallbackRecord {
                     callback: on_output,
@@ -775,11 +770,6 @@ mod macos_impl {
             // decompression, as for subsequent samples.
             self.submit(&v, &timing, ASYNC, EOS_REFCON)?;
             Ok(())
-        }
-
-        /// End-of-sequence samples whose callbacks arrived.
-        pub fn eos_callbacks(&self) -> usize {
-            self.collector.eos_callbacks.load(Ordering::Relaxed)
         }
 
         fn submit(

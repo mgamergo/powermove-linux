@@ -254,24 +254,20 @@ pub(crate) fn camera_rotation(forward: Vec3) -> Vec3 {
         0.,
     ]
 }
-/// Evaluated 3D position of a scene object layer at `time`.
-fn object_position(p: &Published, time: f64, id: &str) -> Result<Vec3> {
-    let mut mirror = QueryMirror::new(p);
-    let mut axis = |key: &str| -> Result<f64> {
-        mirror
-            .queries()
-            .evaluate(None, id, key, time)
-            .ok()
-            .and_then(|v| from_model(&v).ok())
-            .and_then(|v| v.as_f64())
-            .ok_or_else(|| invalid("Unreadable 3D object position"))
-    };
-    Ok([
-        axis("position.x")?,
-        axis("position.y")?,
-        axis("position.z")?,
-    ])
+fn focus_scene(
+    p: &Published,
+    time: f64,
+    camera: &str,
+) -> Result<pm_scene3d::service::ResolvedScene> {
+    pm_kernel::commands::scene3d::resolve_scene_with_camera(
+        &p.snapshot,
+        p.snapshot.open_comp().as_deref(),
+        time,
+        Some(camera),
+    )
+    .map_err(|e| invalid(e.to_string()))
 }
+
 /// Options and active selection for the camera's `Focus On` picker:
 /// Point of Interest (Auto), each 3D model layer in the composition, and
 /// Custom Distance when `focusDistance` doesn't match any listed model.
@@ -282,10 +278,7 @@ pub fn dof_focus_options(
     focus_distance: f64,
 ) -> Result<(String, Vec<Value>)> {
     let comp = composition(p)?;
-    let (_, cam) = layer_by_id(comp, camera_layer).ok_or_else(|| invalid("Missing camera"))?;
-    let cam_pos = camera_channels(p, time, &layer_json(cam)?)
-        .map(|(pos, _, _)| pos)
-        .ok();
+    let resolved = focus_scene(p, time, camera_layer)?;
     let mut options = vec![json!({
         "v": "target",
         "label": "Point of Interest (Auto)",
@@ -301,16 +294,14 @@ pub fn dof_focus_options(
         };
         let name = l.get("name").and_then(node_str).unwrap_or("3D Object");
         let v = format!("layer:{id}");
+        let Some(depth) = resolved.model_focus_depth(id) else {
+            continue;
+        };
         if focus_distance > 0.
             && matched.is_none()
-            && let (Some(cp), Ok(op)) = (cam_pos, object_position(p, time, id))
+            && (depth - focus_distance).abs() <= (focus_distance * 0.02).max(0.02)
         {
-            let dist =
-                ((op[0] - cp[0]).powi(2) + (op[1] - cp[1]).powi(2) + (op[2] - cp[2]).powi(2))
-                    .sqrt();
-            if (dist - focus_distance).abs() <= (focus_distance * 0.02).max(0.02) {
-                matched = Some(v.clone());
-            }
+            matched = Some(v.clone());
         }
         options.push(json!({"v": v, "label": name}));
     }
@@ -487,14 +478,42 @@ fn scene(p: &Published, time: f64, args: Value) -> Command {
     }
     .into()
 }
+fn shot_command(p: &Published, time: f64, shot: Value) -> Result<Command> {
+    let mut args = json!({"operation":"shot","shot":shot});
+    if shot == "rack_focus"
+        && let Some(subject) = p.selection.layers().first()
+        && let Some((_, model)) = layer_by_id(composition(p)?, subject)
+        && pm_scene3d::layer_role(model) == Some(Role::Object)
+        && environment_node(model).is_none()
+    {
+        // Keep the starting camera even if a cut lands on the last key.
+        let current = pm_kernel::commands::scene3d::resolve_scene(
+            &p.snapshot,
+            p.snapshot.open_comp().as_deref(),
+            time,
+        )
+        .map_err(|e| invalid(e.to_string()))?;
+        let id = current
+            .camera_id
+            .as_deref()
+            .ok_or_else(|| invalid("Choose a time with an active camera"))?;
+        let end = time + pm_scene3d::service::DEFAULT_SHOT_DURATION;
+        let arrival = focus_scene(p, end, id)?;
+        let depth = if arrival.model_worlds.contains_key(subject) {
+            arrival.model_focus_depth(subject)
+        } else {
+            current.model_focus_depth(subject)
+        };
+        args["to"] = json!(depth.ok_or_else(|| invalid("Choose a model in front of the camera"))?);
+    }
+    Ok(scene(p, time, args))
+}
+
 pub fn active_part(selection: &pm_kernel::Selection) -> Option<(&str, &str)> {
     let [layer] = selection.layers() else {
         return None;
     };
-    let (key, owner) = selection
-        .channel()?
-        .strip_prefix("studioPart:")?
-        .split_once(':')?;
+    let (key, owner) = selection.channel()?.strip_prefix("studioPart:")?.split_once(':')?;
     (owner == layer && pm_scene3d::part_material::valid_part_key(key))
         .then_some((layer.as_str(), key))
 }
@@ -520,16 +539,14 @@ fn part_edits(
     name: &str,
     values: &Value,
 ) -> Result<Vec<Command>> {
-    let mut out = vec![];
-    if let Some(data) = pm_scene3d::part_material::install_part(record, key, name)? {
-        out.push(
-            Scene3dCommand::SetData {
-                layer_id: layer.into(),
-                data: to_model(&data),
-            }
-            .into(),
-        );
-    }
+    pm_scene3d::part_material::editable_part(record, key)?;
+    // A replacement step rolls back the previous step, including any channels
+    // installed by it. Each step must work from the start of the gesture.
+    let mut out = vec![Scene3dCommand::EnsurePart {
+        layer_id: layer.into(),
+        key: key.into(),
+        name: name.into(),
+    }.into()];
     for (field, value) in values
         .as_object()
         .ok_or_else(|| invalid("Invalid part transform"))?
@@ -629,19 +646,16 @@ pub(crate) fn commands(
             |id: &str| layer_by_id(comp, id).and_then(|(_, layer)| pm_scene3d::layer_role(layer));
         return match key {
             "preset" => {
-                let preset = arg
-                    .as_str()
-                    .ok_or_else(|| invalid("Choose a light preset"))?;
+                let preset = arg.as_str().ok_or_else(|| invalid("Choose a light preset"))?;
                 // Lights the selected model, else the first model.
                 let target = chosen.filter(|id| role_of(id) == Some(Role::Object));
                 let mut args = json!({"operation":"light_preset","preset":preset});
                 if let Some(target) = target {
                     args["target"] = json!(target);
                 }
-                let name =
-                    pm_scene3d::light_tool::preset_placement(preset, [0.; 3], 1., [0., 0., 5.])
-                        .map_err(|e| invalid(e.0))?
-                        .name;
+                let name = pm_scene3d::light_tool::preset_placement(preset, [0.; 3], 1., [0., 0., 5.])
+                    .map_err(|e| invalid(e.0))?
+                    .name;
                 Ok((format!("Add {name}"), vec![scene(p, time, args)]))
             }
             "temperature" => {
@@ -725,7 +739,7 @@ pub(crate) fn commands(
         }
         return Ok((
             "Add Shot".into(),
-            vec![scene(p, time, json!({"operation":"shot","shot":arg}))],
+            vec![shot_command(p, time, arg)?],
         ));
     }
     if let Some(control) = id.strip_prefix("scene.") {
@@ -948,49 +962,31 @@ pub(crate) fn commands(
             };
             let has_blur_channel = l["d"]["data"]["camera"]["p"].get("blur").is_some();
             if on {
-                let existing_focus = l["d"]["data"]["camera"]["p"]["focusDistance"]["v"]
-                    .as_f64()
-                    .unwrap_or(0.);
-                let focus_dist = if existing_focus > 0.05 {
+                let focus = &l["d"]["data"]["camera"]["p"]["focusDistance"];
+                let existing_focus = focus["v"].as_f64().unwrap_or(0.);
+                let authored = existing_focus > 0.
+                    || focus["kf"].as_array().is_some_and(|keys| !keys.is_empty())
+                    || focus["expr"].as_str().is_some_and(|expr| !expr.is_empty());
+                let focus_dist = if authored {
                     existing_focus
                 } else {
-                    // Focus on the first visible 3D object or the composition
-                    // center (origin) so turning DoF on immediately lands near
-                    // the subject.
-                    let (cam_pos, _, _) =
-                        camera_channels(p, time, &l).unwrap_or(([0., 0., 6.], [0.; 3], [0.; 3]));
-                    let mut subject = [0., 0., 0.];
-                    if let Ok(comp) = composition(p) {
-                        for item in pm_kernel::model::layers_of(comp) {
-                            if pm_scene3d::layer_role(item) == Some(Role::Object)
-                                && environment_node(item).is_none()
-                                && let Some(oid) = item.get("id").and_then(node_str)
-                                && let Ok(op) = object_position(p, time, oid)
-                            {
-                                subject = op;
-                                break;
-                            }
-                        }
-                    }
-                    let d = ((subject[0] - cam_pos[0]).powi(2)
-                        + (subject[1] - cam_pos[1]).powi(2)
-                        + (subject[2] - cam_pos[2]).powi(2))
-                    .sqrt()
-                    .max(0.5);
-                    (d * 100.).round() / 100.
+                    // Only initialize on enable. A zero distance keeps automatic target focus.
+                    let resolved = focus_scene(p, time, target)?;
+                    pm_kernel::model::layers_of(composition(p)?)
+                        .filter(|item| {
+                            environment_node(item).is_none()
+                                && item.get("on").and_then(node_bool) != Some(false)
+                        })
+                        .find_map(|item| {
+                            resolved.model_focus_depth(item.get("id").and_then(node_str)?)
+                        })
+                        .unwrap_or(0.)
                 };
-                if !has_blur_channel {
-                    return Ok((
-                        "Depth of Field".into(),
-                        vec![scene(
-                            p,
-                            time,
-                            json!({"operation":"set_camera","target":target,"patch":{"p":{"blur":35.0,"fStop":0.0,"focusDistance":focus_dist}}}),
-                        )],
-                    ));
-                }
+                // SetProperty creates a missing blur channel on older cameras.
+                // This is a direct user edit even after disabling marked fStop
+                // as hand-edited. A scene patch would reject that second click.
                 let mut cmds = vec![set("camera.blur", 35.0), set("camera.fStop", 0.0)];
-                if existing_focus <= 0.05 {
+                if !authored && focus_dist > 0. {
                     cmds.push(set("camera.focusDistance", focus_dist));
                 }
                 return Ok(("Depth of Field".into(), cmds));
@@ -1009,20 +1005,16 @@ pub(crate) fn commands(
             let dist = if choice == "target" {
                 0.0
             } else if let Some(obj_id) = choice.strip_prefix("layer:") {
-                let (cam_pos, _, _) = camera_channels(p, time, &l)?;
-                let obj_pos = object_position(p, time, obj_id)?;
-                ((obj_pos[0] - cam_pos[0]).powi(2)
-                    + (obj_pos[1] - cam_pos[1]).powi(2)
-                    + (obj_pos[2] - cam_pos[2]).powi(2))
-                .sqrt()
-                .max(0.05)
+                focus_scene(p, time, target)?
+                    .model_focus_depth(obj_id)
+                    .ok_or_else(|| invalid("Choose a visible model in front of the camera"))?
             } else {
                 return Err(invalid("Invalid focus target"));
             };
             let mut set = pm_kernel::commands::properties::SetProperty::new(
                 target,
                 "camera.focusDistance",
-                to_model(&json!((dist * 1000.).round() / 1000.)),
+                to_model(&json!(dist)),
                 time,
             );
             set.preserve_hand_edits = false;
@@ -1048,10 +1040,7 @@ pub(crate) fn commands(
             );
             set.preserve_hand_edits = false;
             set.mark_intent = true;
-            return Ok((
-                "Bokeh Shape".into(),
-                vec![pm_kernel::PropertyCommand::Set(set).into()],
-            ));
+            return Ok(("Bokeh Shape".into(), vec![pm_kernel::PropertyCommand::Set(set).into()]));
         }
         (Role::Camera, "samples") => {
             if ![16, 64, 256, 1024].iter().any(|n| arg == *n)
@@ -1261,17 +1250,13 @@ pub const SKIES: &[(&str, &str, &str)] = &[
     ("overcast", "Overcast", "Soft light with no hard shadows."),
     ("blue-hour", "Blue Hour", "Cool light just after sunset."),
     ("night", "Night", "Dark sky; your own lights lead."),
+    ("studio", "Studio", "Soft boxes for metal and glass."),
 ];
 /// Per-composition render presets: id, name, and what each one trades.
 pub const QUALITY: &[(&str, &str, &str)] = &[
     ("draft", "Draft", "Fast checks: 4–16 samples, no caustics."),
     ("preview", "Preview", "Clean motion tests: 16–64 samples."),
-    (
-        "production",
-        "Production",
-        "Delivery: 32–256 samples, caustics.",
-    ),
-    ("final", "Final", "Stills and hero shots: 512–1024 samples."),
+    ("final", "Final", "Delivery: clean frames, caustics."),
 ];
 pub const NATURE: &[(&str, &str)] = &[
     ("conifer", "Pine Trees"),
@@ -1365,7 +1350,7 @@ fn scene_commands(
                 .ok_or_else(|| invalid("Unknown shot"))?;
             Ok((
                 format!("Add Shot: {label}"),
-                vec![scene(p, time, json!({"operation":"shot","shot":arg}))],
+                vec![shot_command(p, time, arg)?],
             ))
         }
         _ => Err(invalid("Unknown Studio scene control")),
@@ -1511,19 +1496,21 @@ pub fn set_up_studio(p: &Published, time: f64) -> Result<(String, Vec<Command>)>
     Ok((
         "Set Up Studio".into(),
         [Scene3dCommand::ApplyPrepared {
-            comp: p.snapshot.open_comp(),
-            args: to_model(&args),
-            selection: p.selection.layers().to_vec(),
-            time,
-            autokey: false,
-            geometry,
-        }
-        .into()]
+                comp: p.snapshot.open_comp(),
+                args: to_model(&args),
+                selection: p.selection.layers().to_vec(),
+                time,
+                autokey: false,
+                geometry,
+            }
+            .into()]
         .into_iter()
-        .chain(
-            (!starter.is_empty())
-                .then(|| pm_kernel::LayerCommand::Delete { layer_ids: starter }.into()),
-        )
+        .chain((!starter.is_empty()).then(|| {
+            pm_kernel::LayerCommand::Delete {
+                layer_ids: starter,
+            }
+            .into()
+        }))
         .collect(),
     ))
 }
@@ -1593,7 +1580,7 @@ pub fn estimate_seconds_per_frame(quality: &Value, width: f64, height: f64) -> f
     let pixels = (width * height / (1920. * 1080.)).max(0.05);
     // Adaptive stopping usually lands between the floor and the ceiling.
     let samples = min + (max - min) * 0.35;
-    // Hero Production 256 traced in ~2.1 s; ~1.3 s OIDN + readback per frame.
+    // Hero at 256 samples traced in ~2.1 s; ~1.3 s OIDN + readback per frame.
     let trace = 2.07 * samples / (32. + (256. - 32.) * 0.35) * pixels;
     let denoise = if quality["denoise"] == false {
         0.
@@ -1762,10 +1749,7 @@ pub fn add_layer(
         };
         return Ok((
             format!("Add {label}"),
-            vec![
-                pm_kernel::LayerCommand::Add(Box::new(add)).into(),
-                set_3d.into(),
-            ],
+            vec![pm_kernel::LayerCommand::Add(Box::new(add)).into(), set_3d.into()],
             id.into(),
         ));
     }
@@ -1813,11 +1797,7 @@ pub fn add_layer(
     }
     let shape = new_menu().iter().take(8).any(|(k, _)| *k == kind);
     if shape {
-        commands.extend(
-            key_light(&layers, id)
-                .into_iter()
-                .map(|a| scene(p, time, a)),
-        );
+        commands.extend(key_light(&layers, id).into_iter().map(|a| scene(p, time, a)));
     }
     let select = if kind == "sky" {
         world.unwrap_or_else(|| id.into())
@@ -1912,25 +1892,14 @@ fn landscape_fog(layers: &[Value]) -> Option<Value> {
                 && c["kf"].as_array().is_none_or(Vec::is_empty)
                 && c["expr"].is_null())
     };
-    if !untouched("fogDensity", 0.)
-        || !untouched("fogBaseHeight", 0.)
-        || !untouched("fogHeightFalloff", 0.)
-        || !untouched("fogDistance", 10000.)
-        || [
-            "fogDensity",
-            "fogBaseHeight",
-            "fogHeightFalloff",
-            "fogDistance",
-        ]
-        .iter()
-        .any(|key| !world["locked_intent"][format!("world.{key}")].is_null())
-    {
+    if !untouched("fogDensity", 0.) || !untouched("fogBaseHeight", 0.)
+        || !untouched("fogHeightFalloff", 0.) || !untouched("fogDistance", 10000.)
+        || ["fogDensity", "fogBaseHeight", "fogHeightFalloff", "fogDistance"].iter()
+            .any(|key| !world["locked_intent"][format!("world.{key}")].is_null()) {
         return None;
     }
-    Some(
-        json!({"operation":"set_world","id":world["id"],"world":{"p":{
-        "fogHeightFalloff":LANDSCAPE_FOG.0,"fogDistance":LANDSCAPE_FOG.1}}}),
-    )
+    Some(json!({"operation":"set_world","id":world["id"],"world":{"p":{
+        "fogHeightFalloff":LANDSCAPE_FOG.0,"fogDistance":LANDSCAPE_FOG.1}}}))
 }
 /// Side of the cube Layer ▸ Add 3D Layer adds to a composition with no 3D yet.
 const FIRST_CUBE: f64 = 1.55;
@@ -1991,7 +1960,8 @@ fn key_light(layers: &[Value], id: &str) -> Vec<Value> {
 /// or world), importing another 3D model adds nothing extra.
 pub fn starter(layers: &[Value], id: &str) -> Vec<Value> {
     let has_3d = layers.iter().any(|l| {
-        schema::role(l).is_some() || fields::environment(&l["d"]["data"]) == Some("world")
+        schema::role(l).is_some()
+            || fields::environment(&l["d"]["data"]) == Some("world")
     });
     if has_3d {
         return vec![];
@@ -2129,10 +2099,7 @@ mod landscape_fog_tests {
         assert_eq!(op["id"], "w1");
         assert_eq!(op["world"]["p"]["fogHeightFalloff"], 0.06);
         assert_eq!(op["world"]["p"]["fogDistance"], 400.);
-        assert!(
-            op["world"].get("preset").is_none(),
-            "the sky the user chose stays"
-        );
+        assert!(op["world"].get("preset").is_none(), "the sky the user chose stays");
         // A shape the user (or an earlier terrain) set is left alone.
         assert!(landscape_fog(&[world(json!({"fogDistance":50}))]).is_none());
         // Stored defaults (every channel is materialised) still count as untouched.
@@ -2159,91 +2126,92 @@ mod model_part_tests {
         else {
             panic!("part selection channel");
         };
-        let selection = |layer: &str| {
-            pm_kernel::Selection::from_parts(vec![layer.into()], vec![], channel.clone())
-        };
+        let selection = |layer: &str| pm_kernel::Selection::from_parts(
+            vec![layer.into()], vec![], channel.clone(),
+        );
         assert_eq!(active_part(&selection("chair")), Some(("chair", "0_1")));
         assert_eq!(active_part(&selection("desk")), None);
         assert!(select_part("chair", Some("0_01")).is_err());
     }
 
     #[test]
-    fn a_part_command_can_be_keyframed_and_undone() {
-        use pm_kernel::{
-            Call, Caller, KernelActor, KernelConfig, OpenSource, Reply, Request, WriteBody,
+    fn first_part_drag_survives_replacement_and_undo() {
+        use pm_kernel::{Call, Caller, GestureCall, KernelActor, KernelConfig, OpenSource, Reply, Request, WriteBody};
+        let actor = KernelActor::spawn(KernelConfig::default());
+        let kernel = actor.handle();
+        let project = "canoe-test";
+        let root = json!({"id":project,"name":"Lake","compId":"c","w":640,"h":360,
+            "fps":30,"dur":5,"assets":{},"comps":{},"layers":[]});
+        kernel.open(project, OpenSource::Untitled(to_model(&root))).wait().unwrap().unwrap();
+        let call = |call: Call| {
+            let ack = kernel.call(project, Request::new(Caller::native(), call)).wait().unwrap().unwrap();
+            assert!(!matches!(ack.reply, Reply::Throw(_)), "{:?}", ack.reply);
+            ack.reply
         };
+        let read = || kernel.published(project).unwrap();
+        call(Call::Transact { label: None, expected_revision: None,
+            body: WriteBody::Commands(vec![scene(&read(), 0., json!({
+                "operation":"add_object","id":"lake","object":{"source":{"assetId":"asset"}}
+            }))]) });
+        call(pm_kernel::SelectionCall::Layers { ids:vec!["lake".into()], add:false }.into());
+        let part = || selected(&read()).unwrap()["d"]["data"]["object"]["parts"]["14"].clone();
+        for inspector in [false, true] {
+            assert!(part().is_null());
+            let Reply::Gesture(gesture) = call(GestureCall::Begin { label:"Move Canoe".into() }.into())
+                else { panic!("missing drag gesture") };
+            for y in [0.25, -0.5, 1.25] {
+                let edits = if inspector {
+                    part_control(&read(), 0., "14", "y", "Canoe", json!(y)).unwrap().1
+                } else {
+                    part_commands(&read(), 0., "lake", "14", "Canoe", &json!({"y":y})).unwrap()
+                };
+                call(GestureCall::Step { gesture, body:WriteBody::Commands(edits), replace:true }.into());
+                assert_eq!(part()["p"]["y"]["v"], y);
+            }
+            call(GestureCall::Commit { gesture }.into());
+            assert_eq!(part()["p"]["y"]["v"], 1.25);
+            call(pm_kernel::HistoryCall::Undo.into());
+            assert!(part().is_null());
+        }
+    }
+
+    #[test]
+    fn a_part_command_can_be_keyframed_and_undone() {
+        use pm_kernel::{Call, Caller, KernelActor, KernelConfig, OpenSource, Reply, Request, WriteBody};
         let actor = KernelActor::spawn(KernelConfig::default());
         let kernel = actor.handle();
         let project = "part-test";
         let root = json!({"id":project,"name":"Part test","compId":"c","w":640,"h":360,
             "fps":30,"dur":5,"assets":{},"comps":{},"layers":[]});
-        kernel
-            .open(project, OpenSource::Untitled(to_model(&root)))
-            .wait()
-            .unwrap()
-            .unwrap();
+        kernel.open(project, OpenSource::Untitled(to_model(&root))).wait().unwrap().unwrap();
         let call = |call: Call| {
-            let ack = kernel
-                .call(project, Request::new(Caller::native(), call))
-                .wait()
-                .unwrap()
-                .unwrap();
+            let ack = kernel.call(project, Request::new(Caller::native(), call)).wait().unwrap().unwrap();
             assert!(!matches!(ack.reply, Reply::Throw(_)), "{:?}", ack.reply);
         };
-        let transact = |commands| {
-            call(Call::Transact {
-                label: None,
-                expected_revision: None,
-                body: WriteBody::Commands(commands),
-            })
-        };
+        let transact = |commands| call(Call::Transact { label: None, expected_revision: None,
+            body: WriteBody::Commands(commands) });
         let read = || kernel.published(project).unwrap();
-        transact(vec![scene(
-            &read(),
-            0.,
-            json!({
-                "operation":"add_object","id":"chair","object":{"source":{"assetId":"asset"}}
-            }),
-        )]);
-        call(
-            pm_kernel::SelectionCall::Layers {
-                ids: vec!["chair".into()],
-                add: false,
-            }
-            .into(),
-        );
+        transact(vec![scene(&read(), 0., json!({
+            "operation":"add_object","id":"chair","object":{"source":{"assetId":"asset"}}
+        }))]);
+        call(pm_kernel::SelectionCall::Layers { ids:vec!["chair".into()], add:false }.into());
 
-        let mut edits =
-            part_commands(&read(), 0., "chair", "0_1", "Seat", &json!({"x":2})).unwrap();
-        edits.push(
-            pm_kernel::KeyframeCommand::Toggle {
-                layer_id: "chair".into(),
-                channel: "pt.0_1.x".into(),
-                time: 0.,
-                key_id: pm_kernel::new_id("kf"),
-                value: None,
-            }
-            .into(),
-        );
+        let mut edits = part_commands(&read(), 0., "chair", "0_1", "Seat", &json!({"x":2})).unwrap();
+        edits.push(pm_kernel::KeyframeCommand::Toggle {
+            layer_id: "chair".into(), channel: "pt.0_1.x".into(), time: 0.,
+            key_id: pm_kernel::new_id("kf"), value: None,
+        }.into());
         transact(edits);
         transact(commands(&read(), 1., "3d.part.0_1.x", json!(6)).unwrap().1);
 
         let x = |time| {
             let p = read();
             let scene = pm_kernel::commands::scene3d::resolve_scene(
-                &p.snapshot,
-                p.snapshot.open_comp().as_deref(),
-                time,
-            )
-            .unwrap();
-            scene.scene["objects"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|object| object["id"] == "chair")
-                .unwrap()["parts"]["0_1"]["p"]["x"]["v"]
-                .as_f64()
-                .unwrap()
+                &p.snapshot, p.snapshot.open_comp().as_deref(), time,
+            ).unwrap();
+            scene.scene["objects"].as_array().unwrap().iter()
+                .find(|object| object["id"] == "chair").unwrap()["parts"]["0_1"]["p"]["x"]["v"]
+                .as_f64().unwrap()
         };
         assert_eq!(x(0.), 2.);
         assert_eq!(x(0.5), 4.);
@@ -2254,9 +2222,7 @@ mod model_part_tests {
 
     #[test]
     fn fly_camera_lands_on_exact_pose_despite_stale_from_and_rotation_offset() {
-        use pm_kernel::{
-            Call, Caller, KernelActor, KernelConfig, OpenSource, Reply, Request, WriteBody,
-        };
+        use pm_kernel::{Call, Caller, KernelActor, KernelConfig, OpenSource, Reply, Request, WriteBody};
         use pm_scene3d::navigation::Pose;
         let actor = KernelActor::spawn(KernelConfig::default());
         let kernel = actor.handle();
@@ -2347,15 +2313,9 @@ mod model_part_tests {
         let got_dir = unit(pos, target);
         let want_dir = unit(to.position, to.target);
         for i in 0..3 {
-            assert!(
-                (pos[i] - to.position[i]).abs() < 1e-6,
-                "pos[{i}]: {pos:?} vs {:?}",
-                to.position
-            );
-            assert!(
-                (got_dir[i] - want_dir[i]).abs() < 1e-6,
-                "dir[{i}]: {got_dir:?} vs {want_dir:?}"
-            );
+            assert!((pos[i] - to.position[i]).abs() < 1e-6, "pos[{i}]: {pos:?} vs {:?}", to.position);
+            assert!((got_dir[i] - want_dir[i]).abs() < 1e-6, "dir[{i}]: {got_dir:?} vs {want_dir:?}");
         }
     }
+
 }

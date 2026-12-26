@@ -109,7 +109,10 @@ pub fn valid_openai_key(key: &str) -> bool {
 /// it (ids in the server's order), each with its levels.
 pub fn anthropic_models(net: &dyn Net, key: &str) -> Result<Vec<Model>, String> {
     let url = format!("{ANTHROPIC_API}/models?limit=100");
-    let headers = [("x-api-key", key), ("anthropic-version", ANTHROPIC_VERSION)];
+    let headers = vec![
+        ("x-api-key".to_owned(), key.to_owned()),
+        ("anthropic-version".to_owned(), ANTHROPIC_VERSION.to_owned()),
+    ];
     let (status, body) = fetch(
         net,
         &NetRequest {

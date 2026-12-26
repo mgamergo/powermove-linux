@@ -132,9 +132,7 @@ pub(super) fn apply_pen_defaults(
     });
     if has_new_path {
         for cmd in commands.iter_mut() {
-            if let Command::Vector(command) = cmd
-                && let VectorCommand::SetStyle { patch, .. } = command.as_mut()
-            {
+            if let Command::Vector(VectorCommand::SetStyle { patch, .. }) = cmd {
                 *patch = stroke_from_defaults(&defaults);
             }
         }
@@ -143,13 +141,12 @@ pub(super) fn apply_pen_defaults(
         let mut target: Option<(String, String, usize, f64, usize)> = None;
         let mut already_closed = false;
         for cmd in commands.iter() {
-            if let Command::Vector(command) = cmd
-                && let VectorCommand::EditPath {
-                    layer_id,
-                    path_id,
-                    time,
-                    edit,
-                } = command.as_ref()
+            if let Command::Vector(VectorCommand::EditPath {
+                layer_id,
+                path_id,
+                time,
+                edit,
+            }) = cmd
             {
                 match edit {
                     PathEdit::Append { contour, .. } => {

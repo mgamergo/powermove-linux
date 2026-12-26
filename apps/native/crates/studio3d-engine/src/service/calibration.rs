@@ -4,11 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub struct Probe {
     request: SceneRequest,
-    #[cfg(feature = "oidn")]
-    denoise: Denoise,
-    #[cfg(feature = "oidn")]
-    half: bool,
-    #[cfg(feature = "oidn")]
+    prepared: PreparedScene,
     projected_size: (u32, u32),
     target: u32,
     bounces: u32,
@@ -40,10 +36,11 @@ impl StudioService {
         samples: u32,
         projected_size: (u32, u32),
     ) -> Result<Probe, String> {
-        #[cfg(not(feature = "oidn"))]
-        let _ = projected_size;
         let start = std::time::Instant::now();
-        let prepared = self.prepare_scene(
+        self.last_instant_export = None;
+        self.last_preview_camera = None;
+        self.held_frame = None;
+        let prepared = match self.prepare_scene(
             source,
             request.clone(),
             Tier::Final {
@@ -51,8 +48,12 @@ impl StudioService {
                 salt: 0,
                 denoise: Denoise::Oidn,
             },
-        )?;
-        self.previous = None;
+            None,
+            None,
+        )? {
+            PrepareOutcome::Ready(prepared) => *prepared,
+            PrepareOutcome::Held(_) => unreachable!("calibration never reuses held frames"),
+        };
         if prepared.outputs.is_empty() {
             return Err("composition has no Studio contribution to estimate".into());
         }
@@ -60,6 +61,9 @@ impl StudioService {
             .quality
             .ok_or("export calibration needs an explicit sample policy")?;
         let r = self.renderer.as_mut().unwrap();
+        if prepared.width != request.width || prepared.height != request.height {
+            r.resize(request.width, request.height)?;
+        }
         r.live = false;
         r.sampling_policy = q.sampling;
         r.caustics_enabled = q.caustics;
@@ -76,11 +80,7 @@ impl StudioService {
         );
         Ok(Probe {
             request,
-            #[cfg(feature = "oidn")]
-            denoise: prepared.denoise,
-            #[cfg(feature = "oidn")]
-            half: q.half_resolution_guides,
-            #[cfg(feature = "oidn")]
+            prepared,
             projected_size,
             target: samples.min(q.max_samples),
             bounces: q.max_bounces,
@@ -106,8 +106,7 @@ impl StudioService {
         p.trace_ms += r.trace(n, p.bounces, p.done == 0, 64);
         p.done += n;
         p.photon_ms += r.timings.photon_setup_ms;
-        let quiet =
-            p.done.is_multiple_of(32) && r.current_max_samples() <= p.done.saturating_sub(4);
+        let quiet = p.done % 32 == 0 && r.current_max_samples() <= p.done.saturating_sub(4);
         if p.done < p.target && !quiet {
             return Ok(None);
         }
@@ -128,14 +127,14 @@ impl StudioService {
         };
         r.set_output_mask(None, false);
         #[cfg(feature = "oidn")]
-        if p.denoise == Denoise::Oidn {
+        if p.prepared.denoise == Denoise::Oidn {
             DENOISER.with(|slot| -> Result<(), String> {
                 let mut slot = slot.borrow_mut();
                 if slot.is_none() {
                     *slot = Some(crate::oidn::Denoiser::new()?);
                 }
                 let d = slot.as_ref().unwrap();
-                let half = p.half;
+                let half = p.prepared.quality.unwrap().half_resolution_guides;
                 d.set_half_resolution_guides(half);
                 d.set_crop(true);
                 d.set_quality(if half {
@@ -186,20 +185,26 @@ impl StudioService {
                 Ok(())
             })?;
         } else {
-            r.prepare_frame(if p.denoise == Denoise::Guided { 4 } else { 0 }, None)?;
+            r.prepare_frame(
+                if p.prepared.denoise == Denoise::Guided {
+                    4
+                } else {
+                    0
+                },
+                None,
+            )?;
         }
         #[cfg(not(feature = "oidn"))]
         r.prepare_frame(0, None)?;
         m.guides_ms = r.timings.guides_ms + r.timings.guide_readback_ms;
         m.denoise_ms = r.timings.denoise_ms;
-        self.previous = Some((
-            p.request.clone(),
-            Tier::Final {
-                samples: p.target,
-                salt: 0,
-                denoise: Denoise::Oidn,
-            },
-        ));
+        self.resource_start = p.prepared.resource_start;
+        self.previous = Some((p.request.clone(), p.prepared.key.clone()));
+        self.previous_tier = Some(Tier::Final {
+            samples: p.target,
+            salt: 0,
+            denoise: Denoise::Oidn,
+        });
         Ok(Some(m))
     }
 }
@@ -208,7 +213,6 @@ impl StudioService {
 // context halo does not grow with resolution, and sub-300k calibration images
 // deliberately do not crop; scaling their beauty pixel count would overcharge
 // full-HD scenes with a small isolated product.
-#[cfg(any(feature = "oidn", test))]
 fn projected_beauty_area(color: &[f32], w: u32, h: u32, target: (u32, u32), crop: bool) -> f64 {
     let constant = &color[..3];
     if constant.iter().all(|v| v.is_finite()) && color.chunks_exact(4).all(|p| p[..3] == *constant)
@@ -258,7 +262,6 @@ impl DenoiseModel {
             + self.beauty_pixel * beauty_pixels
     }
 }
-#[cfg(feature = "oidn")]
 pub struct DenoiseProbe {
     backend: Option<&'static str>,
     half: bool,
@@ -282,7 +285,6 @@ fn denoise_backend() -> Result<&'static str, String> {
         })
     })
 }
-#[cfg(feature = "oidn")]
 impl DenoiseProbe {
     pub fn new(half: bool) -> Self {
         Self {
@@ -295,6 +297,7 @@ impl DenoiseProbe {
     /// Warm and measure each size on separate idle ticks; progress callbacks
     /// interrupt OIDN if editing resumes. Never extrapolate tiny-image timings
     /// by area or change the actual exported image.
+    #[cfg(feature = "oidn")]
     pub fn advance(
         &mut self,
         cancel: &AtomicU64,
@@ -386,16 +389,7 @@ impl DenoiseProbe {
         MODELS.with(|m| m.borrow_mut()[key] = Some(model));
         Ok(Some(model))
     }
-}
-
-#[cfg(not(feature = "oidn"))]
-pub struct DenoiseProbe;
-
-#[cfg(not(feature = "oidn"))]
-impl DenoiseProbe {
-    pub fn new(_: bool) -> Self {
-        Self
-    }
+    #[cfg(not(feature = "oidn"))]
     pub fn advance(&mut self, _: &AtomicU64, _: u64) -> Result<Option<DenoiseModel>, String> {
         Ok(Some(DenoiseModel::default()))
     }
@@ -442,6 +436,7 @@ mod tests {
                 denoise: false,
                 fast_denoise: false,
                 half_resolution_guides: true,
+                custom: false,
             }))
         }
     }
@@ -453,6 +448,7 @@ mod tests {
             ticks: 0,
             width: 64,
             height: 48,
+            still: None,
         };
         let mut full = StudioService::default();
         full.render(

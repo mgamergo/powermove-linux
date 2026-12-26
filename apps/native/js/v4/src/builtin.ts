@@ -130,8 +130,6 @@ export interface ActivateContext {
   messages: Messages;
 }
 
-// ---- Layer 1: Shell & Window Chrome Hooks ------------------------------------
-
 export type ToolbarTarget =
   | "title"
   | "tools"
@@ -339,8 +337,6 @@ export interface MenuBar {
    */
   contribute(menuName: string, items: MenuBarItem[]): () => void;
 }
-
-// ---- Layer 2: Interactive Viewer Tools & Custom Gizmos -----------------------
 
 export interface ToolModifiers {
   shift: boolean;
@@ -656,8 +652,6 @@ export interface Tools {
   ): Promise<ToolState>;
 }
 
-// ---- Layer 3: Composable Slots Inside Built-in Panels ------------------------
-
 export type InspectorSectionSlotId =
   | "inspector.section:top"
   | "inspector.section:tool-defaults"
@@ -735,8 +729,6 @@ export interface Slots {
   assetsToolbar(component: SlotComponent): () => void;
 }
 
-// ---- Layer 4: Custom Transitions & Layer Types -------------------------------
-
 export interface TransitionDefinition {
   id: string;
   label: string;
@@ -773,8 +765,6 @@ export interface Layers {
   list(): LayerDefinition[];
   get(id: string): LayerDefinition | undefined;
 }
-
-// ---- Layer 5: Lifecycle Events, Workspace Control, & Dialogs -----------------
 
 export type EditorEventName =
   | "playback"
@@ -850,8 +840,6 @@ export interface Dialogs {
   confirm(opts: ConfirmDialogOptions): Promise<boolean>;
   alert(opts: AlertDialogOptions): Promise<void>;
 }
-
-// ---- Layer 6: Native Capabilities --------------------------------------------
 
 export interface DirEntry {
   name: string;
@@ -958,8 +946,6 @@ export interface Shell {
   ): Promise<ExecResult>;
 }
 
-// ---- Existing v4 Interfaces --------------------------------------------------
-
 export interface Timeline {
   chrome(patch: {
     rowHeight?: number;
@@ -972,6 +958,11 @@ export interface Timeline {
     magneticStyle?: boolean;
     toolbarDensity?: "compact" | "normal" | "comfortable";
     surfaceOrder?: "normal" | "reversed";
+    /**
+     * Beat and bar lines through the tracks, in seconds (at most 4000 of
+     * each). `null` withdraws this extension's grid.
+     */
+    beatGrid?: { beats?: number[]; downbeats?: number[] } | null;
   }): void;
   paint(painter: (clips: Json[]) => Record<string, unknown[]>): () => void;
 }
@@ -1110,6 +1101,9 @@ export interface Mounted {
   root: SurfaceRoot;
   dispose(): Promise<void> | void;
   settle?(): Promise<unknown>;
+  /** What one host publication brings shows in one commit, once `settle` is
+   * done. Only for a panel whose `settle` never waits on a person. */
+  whole?: boolean;
   show?(target?: string): Promise<unknown>;
   publish?(): void;
   refresh?(): Promise<unknown>;

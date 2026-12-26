@@ -1,6 +1,7 @@
 //! Publication-time compilation of accepted surfaces into immutable render facts.
 //! Runs on a worker. Render reads these facts; it never parses JSON or token paths.
 use gpui::{Styled, *};
+use pm_shell::text::FieldPrefix;
 use pm_design::{
     ControlMaterial, ControlStyleRegistry, ResolvedControlStyle, Tokens,
     look::{Host, Slot},
@@ -11,7 +12,10 @@ use pm_surface::{
     kit::{Component, Decoration, Panel},
 };
 use serde_json::Value;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 /// One flattened lookup per token set. Rebuilt only when the theme changes.
 pub struct TokenTable {
@@ -20,9 +24,6 @@ pub struct TokenTable {
     values: HashMap<String, Value>,
 }
 impl TokenTable {
-    pub fn new(tokens: Tokens) -> Self {
-        Self::with_controls(tokens, ControlStyleRegistry::default())
-    }
     pub fn with_controls(tokens: Tokens, controls: ControlStyleRegistry) -> Self {
         fn flatten(prefix: String, value: Value, out: &mut HashMap<String, Value>) {
             if let Value::Object(map) = value {
@@ -74,9 +75,96 @@ impl TokenTable {
 pub fn well(t: &pm_design::Tokens) -> gpui::Rgba {
     pm_shell::kit::ink(t.colors.text, t.translucency.hover)
 }
-thread_local! {
-    /// The panel being compiled shows its words as written (the Agent's).
-    static KEEP_WORDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+/// A flag the kit's component set on its node (`metadata.pmKit`).
+fn kit_flag(node: &Node, name: &str) -> bool {
+    node.props
+        .get("metadata")
+        .and_then(|m| m.get("pmKit"))
+        .and_then(|kit| kit.get(name))
+        == Some(&Value::Bool(true))
+}
+/// A segmented control that is a cell's value: drawn as that well, so it is
+/// as tall and as square as the wells beside it, which AppKit's capsule is not.
+pub(crate) fn segmented_well(surface: &Surface, node: &Node) -> bool {
+    Component::of(node) == Some(Component::SegmentedControl)
+        && node
+            .parent
+            .and_then(|p| surface.node(p))
+            .is_some_and(|p| p.props.get("data-pm-slot").and_then(Value::as_str) == Some("cell"))
+}
+/// `style` as a value well: its fill, its edge and its corners.
+fn walled(style: StyleRefinement, t: &pm_design::Tokens) -> StyleRefinement {
+    style
+        .bg(well(t))
+        .shadow(pm_shell::kit::well_edge(t))
+        .rounded(px(t.metrics.inner_radius))
+}
+/// Typed per-panel surface metadata shared by `v4_compile` and `v4_view`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PanelSpec {
+    pub control_surface: &'static str,
+    pub block_control_overrides: bool,
+    pub keep_words: bool,
+    pub timeline_outline: bool,
+    pub agent_surface: bool,
+    pub export_surface: bool,
+    pub status_bar: bool,
+    pub pinned_header: bool,
+}
+
+impl PanelSpec {
+    pub fn of(panel: &str) -> Self {
+        let base = Self {
+            control_surface: "panel",
+            block_control_overrides: false,
+            keep_words: false,
+            timeline_outline: false,
+            agent_surface: false,
+            export_surface: false,
+            status_bar: false,
+            pinned_header: false,
+        };
+        match panel {
+            "inspector" | "layer-effects" => Self {
+                control_surface: "inspector",
+                ..base
+            },
+            "timeline" => Self {
+                control_surface: "timeline",
+                timeline_outline: true,
+                pinned_header: true,
+                ..base
+            },
+            "viewer" => Self {
+                control_surface: "viewer",
+                pinned_header: true,
+                ..base
+            },
+            "agent" => Self {
+                keep_words: true,
+                agent_surface: true,
+                ..base
+            },
+            "export" => Self {
+                export_surface: true,
+                ..base
+            },
+            "status-bar" => Self {
+                status_bar: true,
+                ..base
+            },
+            p if p.eq_ignore_ascii_case("settings") => Self {
+                control_surface: "settings",
+                block_control_overrides: true,
+                ..base
+            },
+            _ => base,
+        }
+    }
+
+    pub fn blocks_control_overrides(self, panel: &str) -> bool {
+        self.block_control_overrides || pm_design::is_protected_ui_target(panel).is_some()
+    }
 }
 pub fn parse_hex(text: &str) -> Option<u32> {
     let hex = text.strip_prefix('#')?;
@@ -224,6 +312,15 @@ pub struct NodeView {
     pub well: bool,
     /// A text field inside a well its row draws (a colour's hex).
     pub bare: bool,
+    /// One property's well, holding what it is edited with.
+    pub cell: bool,
+    /// A section's own heading: no wash under the pointer, which would stop
+    /// short of the action beside it. Its chevron answers instead.
+    pub still: bool,
+    /// Stands in a cell: no well of its own.
+    pub segment: bool,
+    /// What the value is (an axis letter, a glyph), inside its well.
+    pub prefix: Option<FieldPrefix>,
     /// A text field for source text (`metadata.code`): the fixed-width
     /// face, no spelling or substitutions.
     pub code: bool,
@@ -233,6 +330,12 @@ pub struct NodeView {
     pub component: Option<Component>,
     pub style: StyleRefinement,
     pub hidden: bool,
+    pub word_ellipsis: bool,
+    pub selection_ring_only: bool,
+    pub control_role: bool,
+    pub slot_root: bool,
+    pub tooltip_when_truncated: bool,
+    pub agent_folder: Option<(bool, u8)>,
     pub scroll_y: bool,
     /// `metadata.scrollEdge` (a colour token, the ground under the
     /// scroller): content past an edge fades into that ground there, so a
@@ -246,6 +349,7 @@ pub struct NodeView {
     pub vector_thumbnail: Option<std::sync::Arc<crate::vector_thumbnail::Thumbnail>>,
     /// An audio effect's response or gain-reduction meter (`audioGraph`).
     pub audio_graph: Option<std::sync::Arc<crate::audio_graph::AudioGraph>>,
+    pub spring_graph: Option<Arc<crate::spring_graph::SpringGraph>>,
     /// An `img`'s resource: an opaque key the host resolves (a Project
     /// panel thumbnail, `media_thumbs`), never a path.
     pub resource: Option<SharedString>,
@@ -309,6 +413,10 @@ pub struct NodeView {
     /// `metadata.hoverGroup`: the host keeps whether the pointer is over
     /// this node (a row), and draws its hover itself: no publication.
     pub hover_group: bool,
+    /// `metadata.hoverGroup: "rest"`: while the panel scrolls, the group
+    /// under the pointer waits for it to rest, where a list's rows light as
+    /// they pass.
+    pub hover_waits: bool,
     /// `metadata.hoverStyle`: the group's look while hovered (its
     /// `background`), compiled as `style` is.
     pub hover_background: Option<gpui::Fill>,
@@ -349,6 +457,24 @@ pub enum ProseLink {
     /// Never passed to `NSWorkspace::openURL` directly; routed through
     /// [`crate::platform::open_local_link`].
     LocalFile(String),
+    /// `timeline:0:12`: a moment of the composition on screen.
+    Moment(String),
+}
+
+/// Where a time in prose is: `0:12`, `1:02:03`, `0:06.5`, and with four
+/// fields the last counts frames, as the timeline's own timecode does.
+pub fn moment_seconds(text: &str, fps: f64) -> Option<f64> {
+    if text.split(':').count() == 4 {
+        return pm_panel_timeline::v4::parse_timecode(text, fps);
+    }
+    let mut fields = text.split(':').rev();
+    let seconds: f64 = fields.next()?.parse().ok()?;
+    let (mut total, mut unit) = (seconds, 60.);
+    for field in fields {
+        total += f64::from(field.parse::<u32>().ok()?) * unit;
+        unit *= 60.;
+    }
+    (total.is_finite() && total >= 0.).then_some(total)
 }
 
 pub fn classify_prose_link(href: &str) -> Option<ProseLink> {
@@ -364,6 +490,8 @@ pub fn classify_prose_link(href: &str) -> Option<ProseLink> {
                 .to_file_path()
                 .ok()
                 .map(|_| ProseLink::LocalFile(trimmed.to_owned())),
+            "timeline" => moment_seconds(parsed.path(), 30.)
+                .map(|_| ProseLink::Moment(parsed.path().to_owned())),
             _ => None,
         };
     }
@@ -375,6 +503,18 @@ pub fn classify_prose_link(href: &str) -> Option<ProseLink> {
 
 fn safe_prose_link(href: &str) -> bool {
     classify_prose_link(href).is_some()
+}
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn times_in_prose_name_a_moment() {
+    assert_eq!(
+        classify_prose_link("timeline:0:06.5"),
+        Some(ProseLink::Moment("0:06.5".into()))
+    );
+    assert_eq!(moment_seconds("0:06.5", 30.), Some(6.5));
+    assert_eq!(moment_seconds("1:02:03", 30.), Some(3723.));
+    assert_eq!(moment_seconds("00:00:12:15", 30.), Some(12.5));
+    assert_eq!(moment_seconds("0:-6", 30.), None);
 }
 #[cfg(test)]
 #[::core::prelude::v1::test]
@@ -407,6 +547,7 @@ fn prose_links_classify_web_mail_and_local_paths_safely() {
     );
     for bad in [
         "javascript:alert(1)",
+        "timeline:later",
         "data:text/html,hi",
         "powermove://run",
         "file://evil.example/share/file",
@@ -421,7 +562,8 @@ impl Rich {
     pub const ITALIC: u8 = 2;
     pub const CODE: u8 = 4;
     pub const LINK: u8 = 8;
-    /// `[{t, b?, i?, c?, a?}]`; plain runs need no style. Capped like any
+    pub const TIME: u8 = 16;
+    /// `[{t, b?, i?, c?, a?, at?}]`; plain runs need no style. Capped like any
     /// node text, so a runaway reply stays bounded.
     fn of(node: &Node) -> Option<Self> {
         let runs = node.props.get("metadata")?.get("runs")?.as_array()?;
@@ -437,7 +579,8 @@ impl Rich {
             let bits = u8::from(on("b")) * Self::BOLD
                 | u8::from(on("i")) * Self::ITALIC
                 | u8::from(on("c")) * Self::CODE
-                | u8::from(on("a")) * Self::LINK;
+                | u8::from(on("a")) * Self::LINK
+                | u8::from(on("at")) * Self::TIME;
             let start = text.len();
             text.push_str(part);
             if let Some(href) = run
@@ -459,27 +602,29 @@ impl Rich {
     }
 }
 pub struct Prepared {
+    pub panel: PanelSpec,
     pub nodes: HashMap<Id, NodeView>,
     pub semantics: HashMap<String, Id>,
     pub header: Option<Id>,
     pub has_keydown: bool,
-    pub anchors: Vec<Id>,
+    pub anchors: HashSet<Id>,
+    /// Nodes containing a native view can't replay their own scroll layer.
+    pub native_subtrees: HashSet<Id>,
+    /// Only these nodes need an animation target on each frame.
+    pub presences: Vec<(Id, bool)>,
     /// The clock button and its containing transport group.
     pub timeline_time: Option<(Id, Id)>,
+    /// The Agent transcript's quotable text (no other panel has any).
+    pub quotes: crate::v4_quote::Sources,
 }
 impl Prepared {
-    pub fn new(surface: Arc<Surface>, table: &TokenTable) -> Self {
-        Self::new_for_panel(surface, "", table)
-    }
     pub fn new_for_panel(surface: Arc<Surface>, panel_name: &str, table: &TokenTable) -> Self {
-        // A conversation keeps its own words; every other panel shows the mod's.
-        KEEP_WORDS.set(panel_name == "agent");
+        let spec = PanelSpec::of(panel_name);
         let panel = Panel::prepare(
             surface.clone(),
             &table.tokens,
             &Default::default(),
             None,
-            false,
         );
         let mut axes: HashMap<Id, Ax> = panel
             .accessibility
@@ -502,14 +647,20 @@ impl Prepared {
             .collect();
         let mut nodes = HashMap::with_capacity(surface.nodes().len());
         let mut semantics = HashMap::new();
-        let mut anchors = vec![];
+        let mut anchors = HashSet::new();
+        let mut native_subtrees = HashSet::new();
+        let mut presences = Vec::new();
         let mut has_keydown = false;
-        let meta = if panel_name == "timeline" { crate::builtins::timeline_style_metadata(&surface) } else { &Value::Null };
+        let meta = if spec.timeline_outline {
+            crate::builtins::timeline_style_metadata(&surface)
+        } else {
+            &Value::Null
+        };
         let clip_styles = pm_panel_timeline::render::read_clip_styles(&meta["clipStyles"]);
         let timecode_style = pm_panel_timeline::render::TimecodeStyle::read(&meta["timecodeStyle"]);
         for node in surface.nodes().values() {
-            let mut view = compile(&surface, panel_name, node, &panel, table, axes.remove(&node.id));
-            if panel_name == "timeline" {
+            let mut view = compile(&surface, panel_name, spec, node, &panel, table, axes.remove(&node.id));
+            if spec.timeline_outline {
                 if let Some(meta) = node.props.get("metadata") {
                     if let Some(id) = meta["timelineLayer"].as_str() {
                         let style = clip_styles.get(id);
@@ -538,11 +689,28 @@ impl Prepared {
                 anchor: Some(id), ..
             } = view.kit
             {
-                anchors.push(id);
+                anchors.insert(id);
             }
             // A control that opens a menu: the menu hangs from where it is.
-            if node.props.contains_key("aria-haspopup") {
-                anchors.push(node.id);
+            let metadata = node.props.get("metadata");
+            if node.props.contains_key("aria-haspopup")
+                || metadata.is_some_and(|m| m["menuAnchor"] == true)
+            {
+                anchors.insert(node.id);
+            }
+            if let Some(kit) = metadata.and_then(|m| m.get("pmKit"))
+                && kit["presence"] == true
+            {
+                presences.push((node.id, kit["closing"] != true));
+            }
+            if view.native.is_some() {
+                let mut at = Some(node.id);
+                while let Some(id) = at {
+                    if !native_subtrees.insert(id) {
+                        break;
+                    }
+                    at = surface.node(id).and_then(|n| n.parent);
+                }
             }
             has_keydown |= view.events.key_down;
             nodes.insert(node.id, view);
@@ -556,7 +724,16 @@ impl Prepared {
             anchors.extend([time, transport]);
         }
         let header = header(&surface);
+        let quotes = if spec.agent_surface {
+            crate::v4_quote::Sources::of(&surface, &nodes)
+        } else {
+            Default::default()
+        };
         Self {
+            panel: spec,
+            quotes,
+            presences,
+            native_subtrees,
             nodes,
             semantics,
             header,
@@ -650,26 +827,14 @@ fn popup_title(node: &Node) -> Option<SharedString> {
         .map(|s| s.to_owned().into())
 }
 
-fn v4_control_surface(panel_name: &str) -> &str {
-    match panel_name {
-        "inspector" | "layer-effects" => "inspector",
-        "timeline" => "timeline",
-        "viewer" => "viewer",
-        "settings" => "settings",
-        _ => "panel",
-    }
-}
-
 fn resolve_v4_control_style(
     panel_name: &str,
+    spec: PanelSpec,
     node: &Node,
     component: Option<Component>,
     table: &TokenTable,
 ) -> Option<ResolvedControlStyle> {
-    if table.controls.is_empty()
-        || panel_name.eq_ignore_ascii_case("settings")
-        || pm_design::is_protected_ui_target(panel_name).is_some()
-    {
+    if table.controls.is_empty() || spec.blocks_control_overrides(panel_name) {
         return None;
     }
     let node_id = node.props.get("id").and_then(Value::as_str);
@@ -678,7 +843,7 @@ fn resolve_v4_control_style(
     {
         return None;
     }
-    let panel_surface = v4_control_surface(panel_name);
+    let panel_surface = spec.control_surface;
     let resolve = |class: &str, surface: &str, fallback_id: &str| -> Option<ResolvedControlStyle> {
         let id = node_id.unwrap_or(fallback_id);
         let r = table.controls.resolve(&table.tokens, class, surface, id);
@@ -749,6 +914,7 @@ fn resolve_v4_control_style(
 fn compile(
     surface: &Surface,
     panel_name: &str,
+    spec: PanelSpec,
     node: &Node,
     panel: &Panel,
     table: &TokenTable,
@@ -798,9 +964,24 @@ fn compile(
             }
             // Band rows (the timeline outline) share their band with native
             // track rows: selection spans the whole row, as in After Effects.
-            Some(Component::InspectorRow | Component::ListItem | Component::TreeItem) => {
+            Some(Component::InspectorRow) => {
+                sheet.flex_row().items_center().min_h(px(t.metrics.inspector_row))
+            }
+            Some(Component::ListItem | Component::TreeItem) => {
                 sheet.flex_row().items_center().min_h(px(t.metrics.row))
             }
+            // The drawn check stands on its row's middle line.
+            Some(Component::Checkbox) => sheet.flex_row().items_center(),
+            // A ruled section's chevron follows its title: the far end of
+            // the heading is the section's actions.
+            Some(Component::DisclosureButton) if kit_flag(node, "still") => sheet
+                .flex_row_reverse()
+                .justify_start()
+                .items_center()
+                .w_full()
+                .gap(px(t.space.xs))
+                .pl(px(t.metrics.inset))
+                .min_h(px(recipe.hit)),
             // A section heading starts on the row-label inset; its chevron is
             // trailing and shows on hover or while collapsed (language §9).
             Some(Component::DisclosureButton) => sheet
@@ -862,6 +1043,12 @@ fn compile(
                 .gap(px(t.metrics.gap)),
             Some(Component::List | Component::Tree) => sheet.flex_1(),
             // Sections stand a gap apart; the heading is a row of its own.
+            // A ruled one is parted by a hairline across the panel instead.
+            Some(Component::DisclosureGroup) if kit_flag(node, "ruled") => sheet
+                .w_full()
+                .pb(px(if kit_flag(node, "inert") { 0. } else { t.space.xs }))
+                .border_t(px(t.metrics.border))
+                .border_color(rgb(t.colors.hairline)),
             Some(Component::DisclosureGroup) => sheet.w_full().mt(px(t.metrics.gap)),
             // Indeterminate: a small spinner leads the label, as AppKit's
             // spinning indicator beside "Checking…"; determinate: a bar
@@ -907,7 +1094,13 @@ fn compile(
         .parent
         .and_then(|p| surface.node(p))
         .is_some_and(|p| p.props.get("data-pm-slot").and_then(Value::as_str) == Some("value"));
-    let slot_control = in_value_slot
+    // One property's well (`cell`): its axes, its value or its menu and its
+    // keyframe mark stand in it side by side, none with a well of its own.
+    let in_cell = node
+        .parent
+        .and_then(|p| surface.node(p))
+        .is_some_and(|p| p.props.get("data-pm-slot").and_then(Value::as_str) == Some("cell"));
+    let slot_control = (in_value_slot || in_cell)
         && matches!(
             component,
             Some(
@@ -942,17 +1135,21 @@ fn compile(
     // In an inspector value column a segmented control is a compact,
     // field-high track filling the column (above); its segments share it
     // equally (Align: three cells, as wide as the wells beside it) and stay
-    // concentric (language §9).
+    // concentric (language §9). Standing for a cell's value it is that well,
+    // with the edge and the glyph size of the wells beside it.
     let slot_of = |id: Option<Id>| {
         id.and_then(|p| surface.node(p))
             .and_then(|p| p.props.get("data-pm-slot"))
             .and_then(Value::as_str)
-            == Some("value")
+            .is_some_and(|slot| matches!(slot, "value" | "cell"))
     };
     let compact = match component {
-        Some(Component::SegmentedControl) => in_value_slot,
+        Some(Component::SegmentedControl) => in_value_slot || in_cell,
         Some(Component::Segment) => slot_of(node.parent.and_then(|p| surface.node(p)?.parent)),
         _ => false,
+    };
+    let own_well = |id: Option<Id>| {
+        id.and_then(|c| surface.node(c)).is_some_and(|c| segmented_well(surface, c))
     };
     if compact {
         let inset = t.metrics.control_radius - t.metrics.inner_radius;
@@ -970,11 +1167,18 @@ fn compile(
                 .gap(px(inset))
                 .rounded(px(t.metrics.inner_radius))
         };
+        if own_well(Some(node.id)) {
+            compiled.sheet = walled(compiled.sheet.border(px(0.)), t);
+        } else if own_well(node.parent) {
+            let height = px(t.metrics.field - 2. * inset);
+            compiled.sheet = compiled.sheet.px(px(0.)).min_w(px(0.)).h(height).min_h(height);
+            compiled.symbol_size = Some(t.metrics.symbol_inline);
+        }
     }
     // A host-menu trigger in the value column (Font, Fill) reads as a well.
     // Icon actions beside wells (Position's Pad) keep their hit square.
     let titled = !node.children.is_empty() || !node.text.is_empty();
-    if in_value_slot && titled && component == Some(Component::ToolbarItem) {
+    if (in_value_slot || in_cell) && titled && component == Some(Component::ToolbarItem) {
         compiled.sheet = compiled
             .sheet
             .flex_1()
@@ -982,8 +1186,20 @@ fn compile(
             .overflow_hidden()
             .h(px(t.metrics.field))
             .min_h(px(t.metrics.field))
-            .px(px(t.metrics.gap))
-            .bg(well(t))
+            .px(px(t.metrics.gap));
+        if !in_cell {
+            compiled.sheet = walled(compiled.sheet, t);
+        }
+    } else if in_cell && component == Some(Component::ToolbarItem) {
+        // A mark at a cell's end (keyframe, link): narrower than an action
+        // of its own, so the value keeps the room.
+        compiled.sheet = compiled
+            .sheet
+            .flex_none()
+            .w(px(t.metrics.field - t.space.xs))
+            .min_w(px(t.metrics.field - t.space.xs))
+            .h(px(t.metrics.field))
+            .min_h(px(t.metrics.field))
             .rounded(px(t.metrics.inner_radius));
     }
     // A colour well is a field-high square holding its chip; alone it is
@@ -1001,19 +1217,68 @@ fn compile(
             .h(side)
             .min_h(side)
             .rounded(px(t.metrics.inner_radius));
-        if !in_colour {
-            compiled.sheet = compiled.sheet.bg(well(t));
+        if in_cell {
+            compiled.sheet.background = None;
+        } else if !in_colour {
+            compiled.sheet = walled(compiled.sheet, t);
         }
+    }
+    if in_cell && matches!(component, Some(Component::NumberField | Component::TextField | Component::PopUpButton)) {
+        compiled.sheet.background = None;
+        compiled.sheet.box_shadow = None;
+        if node.r#type != "textarea" {
+            compiled.sheet = compiled.sheet.h(px(t.metrics.field)).min_h(px(t.metrics.field));
+        }
+    }
+    // Only as wide as its box: what follows stands a gap from it.
+    if component == Some(Component::Checkbox) {
+        compiled.sheet = compiled.sheet.flex_none().min_w(px(t.metrics.symbol_panel));
     }
     // The hex beside it draws no well of its own, with or without an editor
     // (a locked layer's hex is the dimmed value with no editor).
     if in_colour && component == Some(Component::TextField) {
         compiled.sheet.background = None;
+        compiled.sheet.box_shadow = None;
+    }
+    let plain_cell = node.props.get("metadata").and_then(|m| m.get("plain")) == Some(&Value::Bool(true));
+    if in_cell && component == Some(Component::Checkbox) {
+        compiled.sheet = compiled.sheet.h(px(t.metrics.field)).min_h(px(t.metrics.field));
+    }
+    if in_cell && node.r#type == "text" {
+        compiled.sheet = compiled
+            .sheet
+            .flex_1()
+            .flex_row()
+            .items_center()
+            .h(px(t.metrics.field))
+            .min_h(px(t.metrics.field));
+    }
+    let prefix = node
+        .props
+        .get("metadata")
+        .and_then(|m| m.get("prefix"))
+        .and_then(|p| {
+            let named = |key: &str| {
+                p.get(key).and_then(Value::as_str).map(|s| SharedString::from(s.to_owned()))
+            };
+            named("text")
+                .map(FieldPrefix::Text)
+                .or_else(|| named("symbol").map(FieldPrefix::Symbol))
+        });
+    if prefix.is_some() {
+        compiled.sheet = compiled.sheet.relative().pl(px(t.metrics.field));
     }
     let in_row = node
         .parent
         .and_then(|p| surface.node(p))
         .is_some_and(|p| Component::of(p) == Some(Component::InspectorRow));
+    // A row on its panel's grid: its name stands in the first of two equal
+    // columns, its value and what trails it in the second.
+    let in_columns = in_row
+        && node
+            .parent
+            .and_then(|p| surface.node(p))
+            .is_some_and(|p| kit_flag(p, "columns"));
     let has_slot = |row: &Node, name: &str| {
         row.children.iter().any(|c| {
             surface
@@ -1039,6 +1304,42 @@ fn compile(
                 .justify_center()
                 .w(px(t.metrics.hit))
                 .mr(px(t.space.hair));
+        }
+        Some("label") if in_columns => {
+            compiled.sheet = compiled.sheet.flex_1().min_w(px(0.));
+        }
+        Some("value") if in_columns => {
+            compiled.sheet = compiled
+                .sheet
+                .flex_1()
+                .flex()
+                .flex_row()
+                .items_center()
+                .min_w(px(0.))
+                .gap(px(t.space.md));
+        }
+        // A place on a panel's line (`Columns`), by how much it spans.
+        Some("column") => {
+            let span = node
+                .props
+                .get("metadata")
+                .and_then(|m| m.get("span"))
+                .and_then(Value::as_f64)
+                .map_or(1., |span| span.clamp(1., 2.)) as f32;
+            compiled.sheet = compiled.sheet.flex_1();
+            compiled.sheet.flex_grow = Some(span);
+        }
+        // An icon at the end of a line of names, as tall as the names are: its
+        // own press area reaches past them, so the line keeps its height.
+        Some("names-action") => {
+            compiled.sheet = compiled
+                .sheet
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .h(px(t.typography.label));
+            compiled.sheet.align_self = Some(AlignItems::Center);
         }
         // A row's label keeps its column and gives way first in a narrow
         // panel; the value takes the rest, never less than `value_column`.
@@ -1081,13 +1382,24 @@ fn compile(
                 compiled.sheet = compiled.sheet.max_w(px(most));
             }
             if joined(Some(node.id)) {
-                compiled.sheet = compiled
-                    .sheet
-                    .h(px(t.metrics.field))
-                    .gap(px(0.))
-                    .pr(px(t.metrics.gap))
-                    .bg(well(t))
-                    .rounded(px(t.metrics.inner_radius));
+                compiled.sheet = walled(
+                    compiled.sheet.h(px(t.metrics.field)).gap(px(0.)).pr(px(t.metrics.gap)),
+                    t,
+                );
+            }
+        }
+        Some("cell") => {
+            // As tall as a multi-line editor in it; everything else is a
+            // field high, so its marks stay on the first line.
+            compiled.sheet = compiled
+                .sheet
+                .flex_row()
+                .items_start()
+                .relative()
+                .min_w(px(0.))
+                .min_h(px(t.metrics.field));
+            if !plain_cell {
+                compiled.sheet = walled(compiled.sheet, t);
             }
         }
         Some("trailing") => {
@@ -1114,12 +1426,18 @@ fn compile(
             compiled.sheet = compiled.sheet.flex_row().items_center().w_full();
         }
         Some("accessory") => {
+            // A ruled section's actions end where its wells end.
+            let ruled = node
+                .parent
+                .and_then(|p| surface.node(p)?.parent)
+                .and_then(|p| surface.node(p))
+                .is_some_and(|group| kit_flag(group, "ruled"));
             compiled.sheet = compiled
                 .sheet
                 .flex_none()
                 .flex_row()
                 .items_center()
-                .pr(px(t.metrics.gap));
+                .pr(px(if ruled { t.metrics.inset } else { t.metrics.gap }));
         }
         _ => {}
     }
@@ -1138,7 +1456,7 @@ fn compile(
     let header_id = node.props.get("id").and_then(Value::as_str);
     let mut disabled = node.props.get("disabled") == Some(&Value::Bool(true));
     let bare = inline_rename || (component == Some(Component::TextField) && in_colour);
-    let control_style = resolve_v4_control_style(panel_name, node, component, table);
+    let control_style = resolve_v4_control_style(panel_name, spec, node, component, table);
     if let Some(ref cs) = control_style {
         hidden |= cs.hidden;
         disabled |= cs.disabled;
@@ -1208,6 +1526,24 @@ fn compile(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(|s| SharedString::from(s.to_owned()));
+    // Words written around values (`Marked {count} clips`) arrive as one
+    // text node per piece: a text whose pieces are all plain words is one
+    // run, drawn as React draws it, never a line per piece.
+    let run: Option<String> = (node.r#type == "text" && !node.children.is_empty())
+        .then(|| {
+            node.children
+                .iter()
+                .map(|child| {
+                    surface
+                        .node(*child)
+                        .filter(|c| c.r#type == "text" && c.props.is_empty() && c.children.is_empty())
+                        .map(|c| c.text.as_str())
+                })
+                .collect::<Option<Vec<&str>>>()
+        })
+        .flatten()
+        .map(|pieces| format!("{}{}", node.text, pieces.concat()));
+    let words = run.as_deref().unwrap_or(&node.text);
     let symbol_leads = node.r#type == "text"
         && symbol.is_some()
         && (!node.text.is_empty() || !node.children.is_empty());
@@ -1244,13 +1580,47 @@ fn compile(
         })
         .flatten();
     let meta = node.props.get("metadata");
+    let hover_waits = meta.and_then(|m| m.get("hoverGroup")).and_then(Value::as_str) == Some("rest");
     let drag_item = meta
         .and_then(|m| m.get("item"))
         .and_then(Value::as_str)
         .map(|s| SharedString::from(s.to_owned()));
     let fixed_items = virtual_window.is_some()
         && meta.and_then(|m| m.get("fixedItems")) == Some(&Value::Bool(true));
+    // The model's material colour is content. Its frame uses theme tokens.
+    if let Some(swatch) = meta
+        .and_then(|m| m.get("materialSwatch"))
+        .and_then(Value::as_str)
+        .and_then(parse_hex)
+    {
+        compiled.sheet = compiled.sheet.bg(rgb(swatch));
+    }
     NodeView {
+        slot_root: node.props.contains_key("data-pm-slot"),
+        control_role: node.props.contains_key("aria-selected")
+            || matches!(
+                node.props.get("role").and_then(Value::as_str),
+                Some(
+                    "button"
+                        | "link"
+                        | "tab"
+                        | "option"
+                        | "menuitem"
+                        | "cell"
+                        | "gridcell"
+                        | "row"
+                        | "listitem"
+                        | "treeitem"
+                )
+            ),
+        word_ellipsis: meta.is_some_and(|m| m["wordEllipsis"] == true),
+        selection_ring_only: meta.is_some_and(|m| m["selectionRingOnly"] == true),
+        tooltip_when_truncated: meta.is_some_and(|m| m["tooltipWhenTruncated"] == true),
+        agent_folder: meta.and_then(|m| {
+            let kit = m.get("pmKit")?;
+            let open = kit["agentFolder"].as_bool()?;
+            Some((open, kit["rows"].as_u64().unwrap_or_default().min(4) as u8))
+        }),
         vector_thumbnail: meta
             .and_then(|m| m.get("vectorThumbnail"))
             .and_then(crate::vector_thumbnail::Thumbnail::read)
@@ -1259,6 +1629,10 @@ fn compile(
             .and_then(|m| m.get("audioGraph"))
             .and_then(crate::audio_graph::AudioGraph::read)
             .map(std::sync::Arc::new),
+        spring_graph: meta
+            .and_then(|m| m.get("springGraph"))
+            .and_then(crate::spring_graph::SpringGraph::read)
+            .map(Arc::new),
         drag_item,
         fixed_items,
         well: slot_control
@@ -1267,9 +1641,14 @@ fn compile(
                 Some(Component::PopUpButton | Component::SegmentedControl)
             ),
         bare,
+        cell: slot == Some("cell") && !plain_cell,
+        still: kit_flag(node, "still"),
+        segment: in_cell,
+        prefix,
         code: meta.and_then(|m| m.get("code")) == Some(&Value::Bool(true)),
         sheet_body: slot == Some("body"),
-        hover_group: meta.and_then(|m| m.get("hoverGroup")) == Some(&Value::Bool(true)),
+        hover_group: meta.and_then(|m| m.get("hoverGroup")) == Some(&Value::Bool(true)) || hover_waits,
+        hover_waits,
         hover_background: meta
             .and_then(|m| m.get("hoverStyle"))
             .and_then(Value::as_object)
@@ -1403,7 +1782,11 @@ fn compile(
             .and_then(|w| Some((w.first()?.as_u64()? as usize, w.get(1)?.as_u64()? as usize))),
         id: node.id,
         parent: node.parent,
-        children: node.children.clone(),
+        children: if run.is_some() {
+            Vec::new()
+        } else {
+            node.children.clone()
+        },
         component,
         style: compiled.sheet,
         hidden,
@@ -1424,12 +1807,12 @@ fn compile(
             .and_then(|edge| table.color(&serde_json::json!({ "token": edge }))),
         scroll_x: compiled.scroll_x,
         semantic: header_id.map(|s| SharedString::from(s.to_owned())),
-        text: if !node.text.is_empty() {
+        text: if !words.is_empty() {
             // The mod's words (`pm.chrome.strings`); a conversation keeps its own.
-            Some(if KEEP_WORDS.get() {
-                node.text.clone().into()
+            Some(if spec.keep_words {
+                words.to_owned().into()
             } else {
-                let words = pm_shell::strings::apply(&node.text);
+                let words = pm_shell::strings::apply(words);
                 pm_shell::strings::key_names(&words).into_owned().into()
             })
         } else if component == Some(Component::PopUpButton) {
@@ -1490,6 +1873,8 @@ fn compile(
             .then(|| node.props.get("unit").and_then(Value::as_str))
             .flatten()
             .filter(|u| !u.is_empty())
+            // Spoken only: the value's mark says what it is (`quietUnit`).
+            .filter(|_| node.props.get("metadata").and_then(|m| m.get("quietUnit")) != Some(&Value::Bool(true)))
             // Split wells (Position X | Y) keep their values whole: the pair's
             // units give way when any value and unit would not fit (the row names it).
             .filter(|u| {
@@ -1920,9 +2305,14 @@ fn apply(mut e: StyleRefinement, style: &pm_surface::Props, table: &TokenTable) 
             "minWidth" => e = with(e, len, |e, v| e.min_w(Length::from(v))),
             "maxHeight" => e = with(e, len, |e, v| e.max_h(Length::from(v))),
             "maxWidth" => e = with(e, len, |e, v| e.max_w(Length::from(v))),
+            "aspectRatio" => {
+                e.style().aspect_ratio = n.filter(|n| n.is_finite() && *n > 0.);
+            }
             "flexGrow" => {
-                if n.is_some_and(|n| n > 0.) {
-                    e = e.flex_1();
+                if let Some(n) = n.filter(|n| *n > 0.) {
+                    // Spare room in proportion to the factor (a Changes
+                    // card's lane: each strip as long as its seconds).
+                    e = e.flex_1().flex_grow(n);
                 } else if n == Some(0.) {
                     // Takes no spare room (over a kit recipe's `flex_1`).
                     e = e.flex_grow(0.);
@@ -1972,7 +2362,11 @@ fn apply(mut e: StyleRefinement, style: &pm_surface::Props, table: &TokenTable) 
             }
             "textOverflow" => {
                 if s == Some("ellipsis") {
-                    e = e.text_ellipsis().overflow_hidden();
+                    // One line fades out, as the timeline's names do; text
+                    // that wraps ends in an ellipsis.
+                    e = e
+                        .text_fade(px(crate::timeline_surface::NAME_FADE))
+                        .overflow_hidden();
                 } else if s == Some("middle") {
                     // A command or a path keeps its start and its end.
                     e = e.text_ellipsis_middle().overflow_hidden();
@@ -1998,7 +2392,7 @@ fn apply(mut e: StyleRefinement, style: &pm_surface::Props, table: &TokenTable) 
             "background" | "backgroundColor" => {
                 // A well is the ink's wash, whatever panel it stands on.
                 if raw.get("token").and_then(Value::as_str) == Some("colors.field") {
-                    e = e.bg(well(&table.tokens));
+                    e = e.bg(well(&table.tokens)).shadow(pm_shell::kit::well_edge(&table.tokens));
                 } else if let Some(color) = table.color(raw) {
                     e = e.bg(rgb(color));
                 }
@@ -2133,7 +2527,7 @@ mod tests {
     #[::core::prelude::v1::test]
     fn tokens_resolve_through_one_flat_table() {
         let tokens = Tokens::new(pm_design::Scheme::Dark, Default::default());
-        let table = TokenTable::new(tokens.clone());
+        let table = TokenTable::with_controls(tokens.clone(), ControlStyleRegistry::default());
         assert_eq!(
             table.number(&json!({"token":"metrics.row"})),
             Some(tokens.metrics.row)
@@ -2146,7 +2540,10 @@ mod tests {
     }
     #[::core::prelude::v1::test]
     fn grid_lengths_and_track_counts_compile() {
-        let table = TokenTable::new(Tokens::new(pm_design::Scheme::Light, Default::default()));
+        let table = TokenTable::with_controls(
+            Tokens::new(pm_design::Scheme::Light, Default::default()),
+            ControlStyleRegistry::default(),
+        );
         assert_eq!(tracks("repeat(3, 1fr)"), Some(3));
         assert_eq!(tracks("80px 1fr"), Some(2));
         let style = json!({"display":"grid","gridTemplateColumns":"repeat(4, 1fr)","position":"absolute","left":3,"opacity":0.5,"lineHeight":1.25,"fontVariantNumeric":"tabular-nums","textOverflow":"ellipsis","borderWidth":1,"overflowY":"auto"});

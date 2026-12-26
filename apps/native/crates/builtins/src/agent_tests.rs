@@ -24,7 +24,10 @@ fn finish(ticket: Ticket<Evaluation>) {
     wait(ticket).expect("v4 worker execution");
 }
 fn actor() -> KernelActor {
-    let actor = KernelActor::spawn(KernelConfig::default());
+    actor_with_config(KernelConfig::default())
+}
+fn actor_with_config(config: KernelConfig) -> KernelActor {
+    let actor = KernelActor::spawn(config);
     let project = pm_model::json::parse(
         r##"{"id":"synthetic","name":"Synthetic","compId":"c","w":640,"h":360,"fps":30,"dur":10,"bg":"#000000","assets":{},"comps":{},"layers":[]}"##,
     )
@@ -59,7 +62,9 @@ fn environment(profile: &Path, mode: &str) -> Environment {
         powermove: None,
         secrets: None,
         net: None,
+        media: None,
         keychain_prefix: String::new(),
+        user_mcp: Default::default(),
     }
 }
 struct Agent {
@@ -74,7 +79,7 @@ impl Agent {
         environment: Environment,
         opened: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     ) -> Self {
-        let panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
+        let mut panels = Builtins::new(actor.handle(), "synthetic", || {}).unwrap();
         panels.set_agent_environment(
             environment,
             std::sync::Arc::new(move |url| {
@@ -100,24 +105,9 @@ impl Agent {
         // These protocol fixtures exercise the Editor/app-server transport.
         // Fresh-chat Auto defaults are covered by the panel model tests.
         panel.text();
-        if panel
-            .surface()
-            .surface
-            .nodes()
-            .values()
-            .any(|node| node.props.get("id").and_then(Value::as_str) == Some("agent-access"))
-            && {
-                let agent = panel.agent();
-                let state = agent.lock().unwrap();
-                state
-                    .panel
-                    .session(state.panel.active_id())
-                    .unwrap()
-                    .settings
-                    .access
-                    != pm_agents::Access::Editor
-            }
-        {
+        if panel.surface().surface.nodes().values().any(|node|
+            node.props.get("id").and_then(Value::as_str) == Some("agent-access"))
+            && { let agent = panel.agent(); let state = agent.lock().unwrap(); state.panel.session(state.panel.active_id()).unwrap().settings.access != pm_agents::Access::Editor } {
             panel.choose("agent-access", "editor");
         }
         panel
@@ -136,7 +126,7 @@ impl Agent {
             environment,
             std::sync::Arc::new(|_| Ok(pm_agents::account::BrowserLaunch::finished())),
         );
-        let panels = panels;
+        let mut panels = panels;
         // Text-only peers never edit a project. Supply the new host seam as
         // a fake too; completion-specific tests replace it with their checks.
         panels.set_agent_completion(std::sync::Arc::new(|_, _, _, _| {
@@ -155,34 +145,17 @@ impl Agent {
         // These protocol fixtures exercise the Editor/app-server transport.
         // Fresh-chat Auto defaults are covered by the panel model tests.
         panel.text();
-        if panel
-            .surface()
-            .surface
-            .nodes()
-            .values()
-            .any(|node| node.props.get("id").and_then(Value::as_str) == Some("agent-access"))
-            && {
-                let agent = panel.agent();
-                let state = agent.lock().unwrap();
-                state
-                    .panel
-                    .session(state.panel.active_id())
-                    .unwrap()
-                    .settings
-                    .access
-                    != pm_agents::Access::Editor
-            }
-        {
+        if panel.surface().surface.nodes().values().any(|node|
+            node.props.get("id").and_then(Value::as_str) == Some("agent-access"))
+            && { let agent = panel.agent(); let state = agent.lock().unwrap(); state.panel.session(state.panel.active_id()).unwrap().settings.access != pm_agents::Access::Editor } {
             panel.choose("agent-access", "editor");
         }
         panel
     }
     fn account_checks_finished(&self) {
         let deadline = Instant::now() + Duration::from_secs(10);
-        while [Provider::Chatgpt, Provider::Claude]
-            .into_iter()
-            .any(|provider| self.panels.broker.agent.connection(provider).0 == "checking")
-        {
+        while [Provider::Chatgpt, Provider::Claude].into_iter().any(|provider|
+            self.panels.broker.agent.connection(provider).0 == "checking") {
             assert!(Instant::now() < deadline, "account status check timed out");
             thread::sleep(Duration::from_millis(5));
         }
@@ -386,6 +359,52 @@ fn idle(state: &agent_host::AgentState) -> bool {
     state.runs.is_empty()
 }
 #[test]
+fn a_sign_in_between_selection_and_launch_starts_fresh_with_history() {
+    let root = tempfile::tempdir().unwrap();
+    let actor = actor();
+    let profile = root.path().to_path_buf();
+    let requests = profile.join("requests.jsonl");
+    let mut environment = environment(&profile, "reply");
+    environment.vars.insert(
+        "PM_FAKE_REQUESTS".into(),
+        requests.to_string_lossy().into_owned(),
+    );
+    let mut panel = Agent::mount(&actor, environment);
+    panel.connected(Provider::Chatgpt);
+    panel.choose("agent-access", "auto");
+    let thread = thread_id(&panel.agent());
+    let saved = || {
+        agent_host::thread_session(
+            &profile,
+            "synthetic",
+            &thread,
+            Provider::Chatgpt,
+            pm_agents::Access::Project,
+        )
+    };
+    panel.send("Original request");
+    panel.wait(idle);
+    assert!(saved().is_some());
+    let at_begin = profile.clone();
+    panel
+        .panels
+        .set_agent_completion(std::sync::Arc::new(move |operation, _, _, _| {
+            if operation == "begin" {
+                pm_agents::workspace::sign_in_changed(&at_begin, Provider::Chatgpt);
+            }
+            Ok(json!({"changed":false,"errors":[]}))
+        }));
+    panel.send("Follow up");
+    panel.wait(idle);
+    let records = std::fs::read_to_string(requests).unwrap();
+    assert!(!records.contains("thread/resume"));
+    let last = records.lines().last().unwrap();
+    assert!(last.contains("Original request") && last.contains("Follow up"));
+    assert!(saved().is_none());
+    panel.panels.close();
+}
+
+#[test]
 fn typed_message_runs_a_bundled_provider_and_its_reply_survives_reopen() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
@@ -488,23 +507,14 @@ fn steering_a_held_run_reaches_the_provider_and_the_conversation() {
             })
     });
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !std::fs::read_to_string(&log)
-        .unwrap_or_default()
-        .contains("steer Steer: use blue instead")
-    {
-        assert!(
-            Instant::now() < deadline,
-            "the provider never received the steer"
-        );
+    while !std::fs::read_to_string(&log).unwrap_or_default().contains("steer Steer: use blue instead") {
+        assert!(Instant::now() < deadline, "the provider never received the steer");
         thread::sleep(Duration::from_millis(20));
     }
     let state = agent.lock().unwrap();
     let session = state.panel.session(&thread).unwrap();
     assert!(session.run.is_some(), "the run goes on");
-    assert!(
-        session.draft.legacy().0.is_empty(),
-        "the composer is empty after the send"
-    );
+    assert!(session.draft.legacy().0.is_empty(), "the composer is empty after the send");
     drop(state);
     panel.wait(|state| {
         state
@@ -712,7 +722,6 @@ fn claude_question_is_answered_with_the_cards_own_buttons() {
     );
     assert!(panel.panels.agent_thread_live("no-such-thread").is_none());
     panel.click("live:question-question-0-Soft");
-    panel.click("live:question-answer");
     panel.wait(idle);
     assert!(panel.text().contains("Using Soft"));
     let settled = panel.panels.agent_thread_live(&thread).unwrap();
@@ -751,7 +760,6 @@ fn supervised_approval_reaches_the_process_and_deny_too() {
             .map(|row| row["id"].as_str().unwrap().to_owned())
             .unwrap();
         panel.click(&format!("live:{answer}-decision-{choice}"));
-        panel.click(&format!("live:{answer}-answer"));
         panel.wait(idle);
         assert!(panel.text().contains(reply), "{}", panel.text());
         panel.panels.close();
@@ -808,21 +816,17 @@ fn composition_run_gets_session_and_edit_tools_and_the_chosen_model() {
         !allowed.contains("mcp__powermove__export_video"),
         "{allowed}"
     );
-    // The tool server gets the run's grant token through the environment,
-    // never on argv and never the run id; the token names this run while it lives.
-    let config: Value = serde_json::from_str(&value("--mcp-config")).unwrap();
+    // The tool server gets the run's grant token, never its id; the token
+    // names this run while it lives.
+    let config = std::fs::read_to_string(value("--mcp-config")).unwrap();
+    let config: Value = serde_json::from_str(&config).unwrap();
     let server = config["mcpServers"]["powermove"]["args"]
         .as_array()
         .unwrap()
         .iter()
         .filter_map(Value::as_str)
         .collect::<Vec<_>>();
-    assert!(!server.contains(&"--agent-run"), "{server:?}");
-    let mut grant = record.clone().into_os_string();
-    grant.push(".grant");
-    let token = std::fs::read_to_string(grant).unwrap();
-    let token = token.as_str();
-    assert!(!token.is_empty());
+    let token = server[server.iter().position(|a| *a == "--agent-run").unwrap() + 1];
     let run = agent
         .lock()
         .unwrap()
@@ -909,23 +913,26 @@ fn signing_in_from_settings_opens_the_browser_and_connects_the_panel() {
             .clone()
     };
     let before = publication(&panel);
-    assert_eq!(row(&before, "account.chatgpt")["actionLabel"], "Sign In…");
-    press(&panel, &before, "account.chatgpt", "account.connect");
+    assert_eq!(row(&before, "providers.openai")["actionLabel"], "Sign In…");
+    press(&panel, &before, "providers.openai", "providers.openai.sign-in");
     panel.connected(Provider::Chatgpt);
     assert_eq!(
         opened.lock().unwrap().as_slice(),
         ["https://chatgpt.com/auth"]
     );
     let after = publication(&panel);
-    let chatgpt = row(&after, "account.chatgpt");
+    let chatgpt = row(&after, "providers.openai");
     assert_eq!(chatgpt["actionLabel"], "Sign Out");
-    assert_eq!(chatgpt["detail"], "user@example.invalid · Plus");
+    assert_eq!(
+        chatgpt["detail"],
+        "Signed in as user@example.invalid · Plus. Used by Codex."
+    );
     assert!(!panel.text().contains("Connect ChatGPT"));
     panel.choose("agent-model", "model:fixture-5");
     panel.send("Hi");
     panel.wait(idle);
     assert!(panel.text().contains("Saw: Hi"));
-    press(&panel, &after, "account.chatgpt", "account.disconnect");
+    press(&panel, &after, "providers.openai", "providers.openai.sign-out");
     while read(&accounts).0 == "connected" {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(5));
@@ -940,18 +947,17 @@ fn missing_runtime_reports_no_connection_and_keeps_the_draft() {
     let mut environment = environment(root.path(), "reply");
     environment.resources = None;
     let mut panel = Agent::mount(&actor, environment);
-    let accounts = panel.panels.broker.agent.clone();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while accounts.connection(Provider::Chatgpt).0 == "checking" {
-        assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(5));
-    }
-    // Without the bundled runtime there is nothing to connect: the panel
-    // says so instead of offering a provider sign-in that cannot work.
-    let state = accounts.connection(Provider::Chatgpt).0;
-    assert_eq!(state, "unavailable", "{state}");
+    panel.account_checks_finished();
+    // With Codex's runtime missing the composer starts on the signed-in
+    // fake Claude Code (`default_provider`); ChatGPT is chosen to see it.
+    panel.text();
+    panel.type_text("Keep this");
+    panel.choose("agent-model", "provider:chatgpt");
     let text = panel.text();
-    assert!(!text.contains("Connect ChatGPT"), "{text}");
+    assert!(text.contains("Connect ChatGPT"), "{text}");
+    let agent = panel.agent();
+    let thread = thread_id(&agent);
+    assert_eq!(agent.lock().unwrap().panel.session(&thread).unwrap().draft.text(), "Keep this");
     panel.panels.close();
 }
 #[test]
@@ -966,11 +972,7 @@ fn the_thread_picker_lists_switches_and_deletes_after_asking() {
     let first = thread_id(&agent);
     panel.click("agent-threads");
     let menu = panel.request("agentMenu");
-    assert_eq!(
-        menu.input["placeholder"], "Search threads…",
-        "{}",
-        menu.input
-    );
+    assert_eq!(menu.input["picker"], "threads");
     assert_eq!(menu.input["search"], true);
     let (agent_new, first_id) = (agent.clone(), first.clone());
     panel.pick(&menu, "new", move |_| thread_id(&agent_new) != first_id);
@@ -1083,7 +1085,12 @@ fn the_model_access_and_slash_menus_change_the_run_settings() {
     assert_eq!(menu.input["picker"], "access");
     assert_eq!(
         Agent::labels(&menu),
-        ["Composition only", "Supervised", "Auto", "Full access"]
+        [
+            "Composition only",
+            "Supervised",
+            "Auto",
+            "Full access"
+        ]
     );
     let a = agent.clone();
     panel.pick(&menu, "auto", move |_| {
@@ -1371,8 +1378,13 @@ fn a_quiet_run_still_republishes_its_working_time() {
     panel.choose("agent-access", "editor");
     panel.send("Make the headline");
     panel.wait(|s| !s.runs.is_empty());
-    // The original's timer copy: "Working for 0s".
-    assert!(panel.text().contains("Working for 0s"));
+    // The turn's one clock is the status pill's (PMV-11): a run that has
+    // said nothing yet is still starting, and takes the clock after 3s.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !(panel.text().contains("Starting") && panel.text().contains("3s")) {
+        assert!(Instant::now() < deadline, "{}", panel.text());
+        thread::sleep(Duration::from_millis(50));
+    }
     // The held run sends nothing; only the clock moves.
     let before = panel.revision();
     thread::sleep(Duration::from_millis(2300));
@@ -1384,6 +1396,34 @@ fn a_quiet_run_still_republishes_its_working_time() {
     );
     panel.click("agent-stop");
     panel.wait(idle);
+    panel.panels.close();
+}
+#[test]
+fn a_docked_panel_at_its_minimum_width_republishes_its_narrowest_composer() {
+    let root = tempfile::tempdir().unwrap();
+    let actor = actor();
+    let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
+    panel.text();
+    let has_approvals = |panel: &mut Agent| {
+        panel
+            .surface()
+            .surface
+            .nodes()
+            .values()
+            .any(|n| n.props.get("id").and_then(Value::as_str) == Some("agent-access"))
+    };
+    assert!(has_approvals(&mut panel), "a wide dock shows Approvals");
+    // The app's fact once the dock is narrower than the composer's full row.
+    panel.panels.update_facts(json!({"agentAtMinimumDockWidth": true}));
+    panel.text();
+    assert!(!has_approvals(&mut panel), "at its minimum width Approvals steps out");
+    // A popover keeps its own width whatever the dock's.
+    panel.panels.update_facts(json!({"agentAtMinimumDockWidth": true, "agentPopover": true}));
+    panel.text();
+    assert!(has_approvals(&mut panel), "the popover is never at the dock's minimum");
+    panel.panels.update_facts(json!({"agentAtMinimumDockWidth": false, "agentPopover": false}));
+    panel.text();
+    assert!(has_approvals(&mut panel), "wide again");
     panel.panels.close();
 }
 #[test]
@@ -1589,27 +1629,95 @@ fn reconfiguring_a_running_thread_restarts_it_and_cancel_stops_it() {
     panel.wait(|state| state.panel.session(&thread).unwrap().run.is_none());
     panel.panels.close();
 }
-/// The composer's Select part of the screen (v1's, PM-399): the panel asks
-/// the window for the crosshair; what is selected comes back as an
-/// attachment through `agent_attach`.
+/// The composer's Comment: the panel asks the window for the viewer's
+/// Comment tool.
 #[test]
-fn select_part_of_the_screen_asks_the_window_for_a_pick() {
+fn comment_asks_the_window_for_the_viewers_comment_tool() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
     panel.connected(Provider::Chatgpt);
     panel.panels.take_platform_requests();
     // It has its own button in the composer bar, after Approvals.
-    panel.click("agent-capture");
-    let pick = panel.request("agent.pickRegion");
-    let again = panel.panels.take_platform_requests();
-    assert!(
-        again.iter().all(|r| r.operation != "agent.pickRegion"),
-        "one pick: {:?}",
-        again.iter().map(|r| &r.operation).collect::<Vec<_>>()
+    panel.click("agent-comment");
+    let tool = panel.request("command");
+    assert_eq!(tool.input, json!({"name":"toolComment", "args":[]}));
+    panel.panels.close();
+}
+/// While the Comment tool is on the button is pressed, and a click there puts
+/// the tool down.
+#[test]
+fn the_comment_button_shows_its_tool_is_on_and_turns_it_off() {
+    let root = tempfile::tempdir().unwrap();
+    let actor = actor();
+    let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
+    panel.connected(Provider::Chatgpt);
+    let pressed = |panel: &mut Agent| {
+        panel.text();
+        panel
+            .surface()
+            .surface
+            .nodes()
+            .values()
+            .find(|n| n.props.get("id").and_then(Value::as_str) == Some("agent-comment"))
+            .and_then(|n| n.props.get("aria-pressed").and_then(Value::as_bool))
+    };
+    assert_eq!(pressed(&mut panel), Some(false));
+    // The tool alone changed, whoever picked it up (⇧C, the toolbar).
+    panel.panels.update_facts(json!({"tool": {"tool": "comment"}}));
+    assert_eq!(pressed(&mut panel), Some(true));
+    panel.panels.take_platform_requests();
+    panel.click("agent-comment");
+    let tool = panel.request("command");
+    assert_eq!(tool.input, json!({"name":"toolSelect", "args":[]}));
+    panel.panels.update_facts(json!({"tool": {"tool": "select"}}));
+    assert_eq!(pressed(&mut panel), Some(false));
+    panel.panels.close();
+}
+/// A comment is the project's: nobody has to be signed in to leave one.
+#[test]
+fn comment_needs_no_agent_signed_in() {
+    let root = tempfile::tempdir().unwrap();
+    let actor = actor();
+    let mut panel = Agent::mount(&actor, environment(root.path(), "signed-out"));
+    // With something written, the composer shows in place of the sign-in page.
+    assert!(!panel.panels.ask_agent("Make it brighter.").unwrap());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !panel.surface().surface.nodes().values().any(|n| {
+        n.props.get("id").and_then(Value::as_str) == Some("agent-comment")
+    }) {
+        assert!(Instant::now() < deadline, "the composer never appeared");
+        thread::sleep(Duration::from_millis(5));
+    }
+    panel.panels.take_platform_requests();
+    panel.click("agent-comment");
+    let tool = panel.request("command");
+    assert_eq!(tool.input, json!({"name":"toolComment", "args":[]}));
+    panel.panels.close();
+}
+/// Items dragged from the Project panel: the window is asked for their files,
+/// for this thread, and told they are the project's own.
+#[test]
+fn project_media_dropped_on_the_composer_asks_the_window_for_its_files() {
+    let root = tempfile::tempdir().unwrap();
+    let actor = actor();
+    let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
+    panel.connected(Provider::Chatgpt);
+    panel.panels.take_platform_requests();
+    let drag = pm_surface::events::DragData {
+        types: vec!["app.powermove.media".into()],
+        data: Default::default(),
+        effect: pm_surface::events::DragEffect::Copy,
+    };
+    panel.press(
+        "agent-composer",
+        "drop",
+        EventDetail { drag: Some(drag), ..Default::default() },
     );
-    assert_eq!(pick.input["project"], "synthetic");
-    assert_eq!(pick.input["thread"], thread_id(&panel.agent()));
+    let asked = panel.request("agent.attachInput");
+    assert_eq!(asked.input["media"], true);
+    assert_eq!(asked.input["paths"], json!([]));
+    assert_eq!(asked.input["thread"], thread_id(&panel.agent()));
     panel.panels.close();
 }
 #[test]
@@ -1708,10 +1816,7 @@ fn a_delegated_task_runs_and_its_result_resumes_the_calling_run() {
     let actor = actor();
     let release = root.path().join("child-release");
     let mut environment = slow_environment(root.path(), "1.0");
-    environment.vars.insert(
-        "PM_FAKE_CHILD_RELEASE".into(),
-        release.to_string_lossy().into_owned(),
-    );
+    environment.vars.insert("PM_FAKE_CHILD_RELEASE".into(), release.to_string_lossy().into_owned());
     let mut panel = Agent::mount(&actor, environment);
     panel.connected(Provider::Chatgpt);
     // This fixture exercises the Editor tool set / App Server protocol.
@@ -2113,6 +2218,107 @@ fn a_private_answer_reaches_the_subagent_but_never_its_prompt() {
         .wait(|state| task_row(state, &thread).is_some_and(|r| r["task"]["status"] == "completed"));
     let row = task_row(&agent.lock().unwrap(), &thread).unwrap();
     assert!(row["output"].as_str().unwrap().contains("4921"), "{row}");
+    panel.click("agent-stop");
+    panel.wait(|state| state.panel.session(&thread).unwrap().run.is_none() && state.tasks.idle());
+    panel.panels.close();
+}
+#[test]
+fn parent_and_subagent_omit_legacy_project_notes() {
+    let root = tempfile::tempdir().unwrap();
+    // Project memory is durable metadata: its kernel keeps a journal.
+    let actor = KernelActor::spawn(KernelConfig {
+        journal_root: Some(root.path().join("journals")),
+        ..Default::default()
+    });
+    let project = pm_model::json::parse(
+        r##"{"id":"synthetic","name":"Synthetic","compId":"c","w":640,"h":360,"fps":30,"dur":10,"bg":"#000000","assets":{},"comps":{},"layers":[]}"##,
+    )
+    .unwrap();
+    actor
+        .handle()
+        .open("synthetic", OpenSource::Untitled(project))
+        .wait()
+        .unwrap()
+        .unwrap();
+    let kernel = actor.handle();
+    let document = kernel.published("synthetic").unwrap().snapshot.doc_id;
+    kernel
+        .call(
+            "synthetic",
+            pm_kernel::Request::new(
+                pm_kernel::Caller::realm(7, 1, pm_kernel::Origin::Mcp),
+                pm_kernel::MemoryCall::Mutate {
+                    expected: None,
+                    operation: pm_model::memory::Operation::Add {
+                        kind: "constraint".into(),
+                        text: "Keep the guitar bed".into(),
+                        why: None,
+                        resolved: false,
+                    },
+                    now: 1000.,
+                    id: "bed".into(),
+                },
+            )
+            .with_document(document),
+        )
+        .wait()
+        .unwrap()
+        .unwrap();
+    let mut environment = environment(root.path(), "hold");
+    let requests = root.path().join("requests.jsonl");
+    environment.vars.insert(
+        "PM_FAKE_REQUESTS".into(),
+        requests.to_string_lossy().into_owned(),
+    );
+    let mut panel = Agent::mount(&actor, environment);
+    panel.connected(Provider::Chatgpt);
+    panel.send("Hold the parent");
+    let agent = panel.agent();
+    let thread = thread_id(&agent);
+    let run = live_run(&agent, &thread);
+    let task = panel
+        .panels
+        .agent_orchestrate(
+            "delegate_task",
+            &json!({"agentRunId":run,"task":"Hold the child"}),
+        )
+        .unwrap();
+    let child = task["childRunId"].as_str().unwrap().to_owned();
+    let sent = |words: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let sent = std::fs::read_to_string(&requests).unwrap_or_default();
+            if let Some(text) = sent
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter(|line| line["request"]["method"] == "turn/start")
+                .filter_map(|line| {
+                    line["request"]["params"]["input"][0]["text"]
+                        .as_str()
+                        .map(str::to_owned)
+                })
+                .find(|text| text.contains(words))
+            {
+                return text;
+            }
+            assert!(Instant::now() < deadline, "{words} never started: {sent}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    for input in [sent("Hold the parent"), sent("Hold the child")] {
+        assert!(!input.contains("PROJECT MEMORY"), "{input}");
+        assert!(!input.contains("Keep the guitar bed"), "{input}");
+    }
+    assert!(
+        !agent
+            .lock()
+            .unwrap()
+            .tasks
+            .child_request(&child)
+            .unwrap()
+            .prompt
+            .contains("PROJECT MEMORY (kept")
+    );
     panel.click("agent-stop");
     panel.wait(|state| state.panel.session(&thread).unwrap().run.is_none() && state.tasks.idle());
     panel.panels.close();
@@ -2569,7 +2775,8 @@ fn choosing_another_listed_model_sends_it() {
     panel.choose("agent-model", "model:other-model");
     panel.send("Hello there");
     panel.wait(idle);
-    assert!(panel.text().contains("Saw: Hello there"));
+    let text = panel.text();
+    assert!(text.contains("Saw: Hello there"), "{text}");
     assert_eq!(model.requests()[0]["body"]["model"], "other-model");
     panel.panels.close();
 }
@@ -2654,7 +2861,16 @@ fn send_latency_status_never_waits_for_provider_or_storage_locks() {
         worst.as_secs_f64() * 1000.
     );
     assert!(worst < Duration::from_millis(8));
-    panel.click("agent-stop");
+    // With words in the composer the send slot steers; ⌘. still stops.
+    panel.press(
+        "agent-composer-text",
+        "keydown",
+        EventDetail {
+            key: Some(".".into()),
+            meta_key: Some(true),
+            ..Default::default()
+        },
+    );
     panel.wait(idle);
 }
 
@@ -2948,11 +3164,9 @@ fn completion_verifies_before_settling_and_bounds_failed_repairs() {
     let shared = panel.agent();
     let state = shared.lock().unwrap();
     let session = state.panel.session(state.panel.active_id()).unwrap();
-    assert!(
-        session.result.as_ref().unwrap()["verificationError"]
-            .as_str()
-            .unwrap()
-            .contains("three-pass")
+    assert_eq!(
+        session.result.as_ref().unwrap()["verificationError"],
+        "A check didn't pass: Synthetic capture failure. Your edits are kept."
     );
     drop(state);
     panel.panels.close();
@@ -2993,8 +3207,10 @@ fn completion_clean_changes_without_errors_or_images_settles_immediately() {
     panel.panels.close();
 }
 
+/// PMV-3: captured frames started a second, cold "HOST FINAL VERIFICATION"
+/// session after every editing turn; its reply was appended to the first.
 #[test]
-fn completion_images_trigger_single_review_pass_then_settle() {
+fn completion_frames_alone_never_start_a_second_pass() {
     let root = tempfile::tempdir().unwrap();
     let actor = actor();
     let mut panel = Agent::mount(&actor, environment(root.path(), "reply"));
@@ -3018,8 +3234,8 @@ fn completion_images_trigger_single_review_pass_then_settle() {
     assert_eq!(calls.first().map(String::as_str), Some("begin"));
     assert_eq!(
         calls.iter().filter(|op| *op == "verify").count(),
-        2,
-        "visual edits with captured frames trigger one review pass then settle"
+        1,
+        "frames that pass the checks settle the turn on its own reply"
     );
     let shared = panel.agent();
     let state = shared.lock().unwrap();
@@ -3365,6 +3581,26 @@ fn clicking_sent_or_draft_attachment_opens_quick_look_with_sibling_items() {
         input["previewItems"][1]["dataUrl"],
         "data:image/png;base64,iVBORw0KGgo="
     );
+    panel.panels.close();
+}
+
+/// No model can run (nobody signed in): a panel button's request waits,
+/// shown in the composer.
+#[test]
+fn an_ask_no_agent_can_run_waits_in_the_composer() {
+    let profile = tempfile::tempdir().unwrap();
+    let actor = actor();
+    let mut panel = Agent::mount(&actor, environment(profile.path(), "signed-out"));
+    let prompt = "Go through the open comments.";
+    assert!(!panel.panels.ask_agent(prompt).unwrap(), "nothing was sent");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !panel.surface().surface.nodes().values().any(|n| {
+        n.props.get("id").and_then(Value::as_str) == Some("agent-composer-text")
+            && n.props.get("value").and_then(Value::as_str) == Some(prompt)
+    }) {
+        assert!(Instant::now() < deadline, "the composer never showed the request");
+        thread::sleep(Duration::from_millis(5));
+    }
     panel.panels.close();
 }
 

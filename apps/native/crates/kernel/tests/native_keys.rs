@@ -22,10 +22,13 @@ fn the_keymap_is_a_setting_that_is_stored_and_read_back() {
             "starNudge",
             "autoDownloadUpdates",
             "timelineSnapping",
+            "modelPartOrganizer",
             "themeRequests",
             "projectArchive",
+            "agentUserMcpServers",
         ]
     );
+    assert!(is_setting("agentUserMcpServers"));
     assert!(!is_setting("projectArchive"));
     assert!(is_setting("themeRequests"));
     assert!(is_setting("timelineSnapping"));

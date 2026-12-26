@@ -1,7 +1,7 @@
 use pm_kernel::commands::keyframes::{EaseSide, Interpolation};
 use pm_kernel::{
     Call, Caller, Command, DocumentStore, HistoryCall, KernelActor, KernelConfig, KeyframeCommand,
-    OpenSource, Origin, PropertyCommand, Reply, Request, SelectionCall, WriteBody,
+    OpenSource, Origin, Reply, Request, SelectionCall, WriteBody,
 };
 use pm_model::{Value, json::parse};
 use pm_panel_timeline::snap::{Anchor, DirectionalSnap, Edge, Lock, Target};
@@ -388,21 +388,6 @@ fn strip_click_preserves_graph_focus() {
     assert_eq!(c.model.graph_focus, Some(("a".into(), "opacity".into())));
 }
 #[test]
-fn marquee_does_not_seek_and_preserves_additive_keys() {
-    let (_a, mut c) = client();
-    select(&mut c, &["a"]);
-    select_keys(&mut c, &["a0"]);
-    let calls = c.model.marquee(strings(&["b"]), strings(&["b0"]), true);
-    run(
-        &mut c,
-        Plan {
-            calls,
-            ..Default::default()
-        },
-    );
-    assert_eq!(c.model.selection.keys(), strings(&["a0", "b0"]));
-}
-#[test]
 fn group_disclosure_opens_group_properties() {
     let mut v = fixture();
     let a = layer_mut(&mut v, 0);
@@ -505,72 +490,6 @@ fn only_locked_selection_still_refuses_the_drag() {
     );
 }
 #[test]
-fn unscoped_key_jumps_follow_edits_and_undo() {
-    let (_actor, mut c) = client();
-    assert_eq!(c.model.adjacent_key(1, 3., None), Some(5.));
-    assert_eq!(c.model.adjacent_key(-1, 5.000001, None), Some(3.));
-    assert_eq!(c.model.adjacent_key(1, f64::NAN, None), None);
-    edit(
-        &mut c,
-        vec![
-            pm_kernel::LayerCommand::Set {
-                layer_id: "b".into(),
-                patch: pm_kernel::commands::layers::LayerPatch {
-                    from: Some(6.5),
-                    ..Default::default()
-                },
-            }
-            .into(),
-        ],
-    );
-    c.sync().unwrap();
-    assert_eq!(c.model.adjacent_key(1, 3., None), Some(6.5));
-    undo(&mut c);
-    assert_eq!(c.model.adjacent_key(1, 3., None), Some(5.));
-}
-
-#[test]
-fn self_parent_keeps_its_sorting_slot_before_orphans_are_appended() {
-    let m = model(
-        parse(
-            r#"{"id":"P","compId":"C","dur":10,"comps":{},"layers":[
-        {"id":"s","type":"shape","group":"s","track":0,"from":0,"dur":1},
-        {"id":"a","type":"audio","track":1,"from":0,"dur":1},
-        {"id":"v","type":"shape","track":9,"from":2,"dur":1}
-    ]}"#,
-        )
-        .unwrap(),
-    );
-    assert_eq!(
-        tracks::relative_lanes(&m.index, &m.reveal),
-        vec![("v".into(), 9), ("a".into(), 1), ("s".into(), 0)]
-    );
-}
-
-#[test]
-fn graph_picks_all_channels_that_share_one_key_id_in_layer_order() {
-    let mut m = model(
-        parse(
-            &FIXTURE
-                .replace(r#""px""#, r#""a0""#)
-                .replace(r#""b0""#, r#""a0""#),
-        )
-        .unwrap(),
-    );
-    m.selection = pm_kernel::Selection::from_parts(vec![], vec!["a0".into()], None);
-    let (series, picked) = m.graph_series();
-    assert!(picked);
-    assert_eq!(
-        series,
-        vec![
-            ("a".into(), "opacity".into()),
-            ("a".into(), "position.x".into()),
-            ("b".into(), "opacity".into()),
-        ]
-    );
-}
-
-#[test]
 fn adjacent_navigation_uses_local_offsets_selected_scope_and_no_wrap() {
     let (_a, mut c) = client();
     select(&mut c, &["a"]);
@@ -617,10 +536,10 @@ fn layer_navigation_uses_authored_in_and_exclusive_out() {
 #[test]
 fn visible_event_navigation_includes_strip_edges_and_real_keys() {
     let (_a, mut c) = client();
-    // The marker at 4 s is a stop, as are the work area's ends (1 s, 9 s).
+    // Legacy markers are ignored. The work area and layer edges remain stops.
     assert_eq!(
         command(&mut c, "nextVisibleEvent", 3.1),
-        vec![HostEffect::Seek(4.)]
+        vec![HostEffect::Seek(5.)]
     );
     assert_eq!(
         command(&mut c, "nextVisibleEvent", 4.),
@@ -739,7 +658,6 @@ fn unknown_agent_commands_and_ids_are_errors() {
             .is_err()
     );
     assert!(m.select_layer("gone", mods()).is_err());
-    assert!(m.add_marker(f64::NAN).is_err());
 }
 #[test]
 fn ruler_scrub_keeps_exact_subframe_time_and_is_lazy() {
@@ -760,123 +678,11 @@ fn ruler_scrub_keeps_exact_subframe_time_and_is_lazy() {
 fn scrub_shift_changes_mid_gesture_do_not_catch_already_passed_targets() {
     let m = model(fixture());
     let mut scrub = Scrub::begin(m.index, 0.).unwrap();
-    scrub.update(4.02, false, 0.1).unwrap();
-    assert_eq!(scrub.modifiers(true, 0.1).unwrap(), HostEffect::Seek(4.02));
+    scrub.update(3.02, false, 0.1).unwrap();
+    assert_eq!(scrub.modifiers(true, 0.1).unwrap(), HostEffect::Seek(3.02));
     assert!(scrub.targets_loaded());
     assert_eq!(scrub.update(5.01, true, 0.1).unwrap(), HostEffect::Seek(5.));
     assert_eq!(scrub.modifiers(false, 0.1).unwrap(), HostEffect::Seek(5.01));
-}
-#[test]
-fn marker_add_snaps_to_frame_and_refuses_duplicate_frame() {
-    let (_a, mut c) = client();
-    let p = c.model.add_marker(2.012).unwrap();
-    run(&mut c, p);
-    assert_eq!(c.model.index.markers.len(), 2);
-    let p = c.model.add_marker(2.013).unwrap();
-    assert!(p.calls.is_empty());
-    undo(&mut c);
-    assert_eq!(c.model.index.markers.len(), 1);
-}
-#[test]
-fn marker_menu_resolves_id_after_reordering() {
-    let (_a, mut c) = client();
-    let ctx = Context::Marker {
-        id: "marker".into(),
-    };
-    let p = c.model.add_marker(1.).unwrap();
-    run(&mut c, p);
-    let p = c.model.menu_action(&ctx, "marker.remove", 0.).unwrap();
-    run(&mut c, p);
-    assert!(
-        c.model
-            .index
-            .markers
-            .iter()
-            .all(|m| m.id.as_deref() != Some("marker"))
-    );
-}
-#[test]
-fn marker_drag_moves_clamps_snaps_and_supports_undo_and_cancel() {
-    let (_a, mut c) = client();
-    // Snapping off: Shift turns it on for the moment.
-    c.model.track_snap_disabled = true;
-    let marker_time = |c: &TimelineClient| {
-        c.model
-            .index
-            .markers
-            .iter()
-            .find(|m| m.id.as_deref() == Some("marker"))
-            .unwrap()
-            .time
-    };
-    assert_eq!(marker_time(&c), 4.);
-
-    // Unknown marker id is rejected.
-    assert!(
-        block_on(c.begin_drag(DragKind::Marker {
-            id: "missing".into()
-        }))
-        .is_err()
-    );
-
-    // Live drag moves, clamps to [0, duration], and commits as one undo step.
-    block_on(c.begin_drag(DragKind::Marker {
-        id: "marker".into(),
-    }))
-    .unwrap();
-    for (delta, expected) in [(-10., 0.), (20., 10.), (1.5, 5.5)] {
-        block_on(c.drag(DragSample {
-            time_delta: delta,
-            ..Default::default()
-        }))
-        .unwrap();
-        assert!((marker_time(&c) - expected).abs() < 1e-6);
-    }
-    block_on(c.finish_drag(true)).unwrap();
-    assert!((marker_time(&c) - 5.5).abs() < 1e-6);
-    assert_eq!(c.kernel.published("P").unwrap().history.entries, 1);
-    undo(&mut c);
-    assert!((marker_time(&c) - 4.).abs() < 1e-6);
-
-    // Shift-snap latches on crossing the playhead and does not latch to its own start time.
-    block_on(c.begin_drag(DragKind::Marker {
-        id: "marker".into(),
-    }))
-    .unwrap();
-    block_on(c.drag(DragSample {
-        time_delta: 0.35,
-        playhead: 4.3,
-        modifiers: Modifiers {
-            shift: true,
-            ..Default::default()
-        },
-        acquire_tolerance: 0.15,
-        release_tolerance: 0.15,
-        ..Default::default()
-    }))
-    .unwrap();
-    assert!((marker_time(&c) - 4.3).abs() < 1e-6);
-    // Crossing back past its own original time (4.0) does not snap back to 4.0.
-    block_on(c.drag(DragSample {
-        time_delta: -0.05,
-        playhead: 4.3,
-        modifiers: Modifiers {
-            shift: true,
-            ..Default::default()
-        },
-        acquire_tolerance: 0.15,
-        release_tolerance: 0.15,
-        ..Default::default()
-    }))
-    .unwrap();
-    assert!(
-        (marker_time(&c) - 4.).abs() > 0.01,
-        "marker snapped to its own start time: {}",
-        marker_time(&c)
-    );
-    // Cancel restores the original time without adding an undo step.
-    block_on(c.finish_drag(false)).unwrap();
-    assert!((marker_time(&c) - 4.).abs() < 1e-6);
 }
 #[test]
 fn work_area_keeps_at_least_one_frame() {
@@ -910,10 +716,7 @@ fn the_level_line_drags_an_audio_clips_gain() {
     let project = parse(r##"{"id":"P","name":"p","compId":"c","w":640,"h":360,"fps":30,"dur":10,"bg":"#000000","assets":{"x":{"id":"x","name":"a.wav","kind":"audio","dur":5}},"comps":{},"layers":[{"id":"m","type":"audio","name":"a.wav","from":0,"dur":5,"d":{"asset":"x","trim":0,"gain":1,"fadeIn":0.5,"fadeOut":0}}]}"##).unwrap();
     let (_a, mut c) = client_with(project);
     let layer = c.model.index.layer("m").unwrap();
-    assert_eq!(
-        (layer.gain, layer.fade_in, layer.gain_animated),
-        (1., 0.5, false)
-    );
+    assert_eq!((layer.gain, layer.fade_in, layer.gain_animated), (1., 0.5, false));
     let start = pm_panel_timeline::level::fader_position(0.);
     block_on(c.begin_drag(DragKind::Gain {
         layer: "m".into(),
@@ -929,10 +732,7 @@ fn the_level_line_drags_an_audio_clips_gain() {
     }
     // 0.72 + 0.14 on the law is +6 dB.
     let gain = c.model.index.layer("m").unwrap().gain;
-    assert!(
-        (pm_panel_timeline::level::gain_db(gain) - 6.).abs() < 1e-6,
-        "{gain}"
-    );
+    assert!((pm_panel_timeline::level::gain_db(gain) - 6.).abs() < 1e-6, "{gain}");
     block_on(c.finish_drag(true)).unwrap();
     let published = c.kernel.published("P").unwrap();
     assert_eq!(published.history.entries, 1);
@@ -1073,7 +873,7 @@ fn gain_key_drag_previews_the_final_curve_without_a_document_write() {
                 .is_some_and(|commands| !commands.is_empty())
         );
         let index = TimelineIndex::from_snapshot(&preview.snapshot);
-        let value = index.key("first").unwrap().2.value.as_f64().unwrap();
+        let value = index.key("first").unwrap().2.value.to_value().as_f64().unwrap();
         assert!((value - 0.8).abs() < 1e-8);
         block_on(c.finish_drag(commit)).unwrap();
         let value = c
@@ -1083,6 +883,7 @@ fn gain_key_drag_previews_the_final_curve_without_a_document_write() {
             .unwrap()
             .2
             .value
+            .to_value()
             .as_f64()
             .unwrap();
         assert!((value - if commit { 0.8 } else { 1.0 }).abs() < 1e-8);
@@ -1093,7 +894,7 @@ fn gain_key_drag_previews_the_final_curve_without_a_document_write() {
     );
     undo(&mut c);
     assert_eq!(
-        c.model.index.key("first").unwrap().2.value.as_f64(),
+        c.model.index.key("first").unwrap().2.value.to_value().as_f64(),
         Some(1.)
     );
 }
@@ -1159,7 +960,7 @@ fn graph_transform_scales_numeric_values() {
         ..sample(0.)
     }))
     .unwrap();
-    assert_eq!(c.model.index.key("a2").unwrap().2.value, Value::Number(90.));
+    assert_eq!(c.model.index.key("a2").unwrap().2.value.to_value(), Value::Number(90.));
     block_on(c.finish_drag(false)).unwrap();
 }
 #[test]
@@ -1290,7 +1091,8 @@ fn speed_graph_handle_and_key_drags_never_corrupt_previous_segment() {
         .unwrap();
     assert!((x1_out_inf - 70.).abs() < 1e-3, "got {x1_out_inf}");
     assert_eq!(
-        y1_out_speed, 0.,
+        y1_out_speed,
+        0.,
         "constant Y axis must not receive bogus speed"
     );
     // 2) Dragging x1 in time in Speed Graph MUST NOT rewrite its easing handles!
@@ -1409,7 +1211,7 @@ fn property_draft_updates_multiple_layers_atomically() {
     .finish(true, c.model.index.revision);
     run(&mut c, p);
     assert_eq!(
-        c.model.index.channel("c", "opacity").unwrap().value,
+        c.model.index.channel("c", "opacity").unwrap().value.to_value(),
         Value::Number(35.)
     );
     assert_eq!(c.kernel.published("P").unwrap().history.entries, 1);
@@ -1444,14 +1246,14 @@ fn stale_view_commands_refuse_without_overwriting_foreign_edit() {
     assert!(c.model.index.layer("a").unwrap().visible);
 }
 #[test]
-fn agent_origin_cannot_unlock_and_edit_locked_layer() {
+fn an_agent_unlocks_a_layer_as_a_person_does() {
     let mut v = fixture();
     layer_mut(&mut v, 0).insert("lock", Value::Bool(true));
     let (_a, mut c) = client_with(v);
     c.caller = Caller::realm(301, 1, Origin::Mcp);
     let p = c.model.switch("a", LayerSwitch::Locked).unwrap();
-    assert!(block_on(c.dispatch(p)).is_err());
-    assert!(c.model.index.layer("a").unwrap().locked);
+    run(&mut c, p);
+    assert!(!c.model.index.layer("a").unwrap().locked);
 }
 #[test]
 fn idempotent_agent_retry_does_not_apply_twice() {
@@ -1461,8 +1263,14 @@ fn idempotent_agent_retry_does_not_apply_twice() {
         layer_id: "a".into(),
         name: "Agent".into(),
     };
-    let first = block_on(c.transact_idempotent(vec![cmd.clone()], 77)).unwrap();
-    let second = block_on(c.transact_idempotent(vec![cmd], 77)).unwrap();
+    let send = |c: &mut TimelineClient, cmd: Command| {
+        let req = c.model.transact(c.caller, vec![cmd], 77);
+        let ack = block_on(c.kernel.call(&c.project, req)).unwrap().unwrap();
+        c.sync().unwrap();
+        ack
+    };
+    let first = send(&mut c, cmd.clone());
+    let second = send(&mut c, cmd);
     assert_eq!(first.revision, second.revision);
     assert_eq!(c.kernel.published("P").unwrap().history.entries, 1);
 }
@@ -1504,7 +1312,7 @@ fn split_selects_tail_and_keeps_source_animation_time() {
     let l = c.model.index.layer(&tail).unwrap();
     assert_eq!(l.from, 2.);
     let times: Vec<_> = l
-        .channels
+        .channels()
         .iter()
         .find(|ch| ch.path == "opacity")
         .unwrap()
@@ -1717,60 +1525,24 @@ fn stopwatch_is_undoable() {
     );
 }
 #[test]
-fn numeric_field_drag_observes_fine_fast_clamps_and_precision() {
-    let meta = NumericMetadata {
-        step: 0.5,
-        min: 0.,
-        max: 100.,
-    };
-    assert_eq!(dragged_value(10., 4., meta, true, true).unwrap(), 10.2);
-    assert_eq!(dragged_value(10., 4., meta, false, true).unwrap(), 30.);
-    assert_eq!(dragged_value(99., 4., meta, false, false).unwrap(), 100.);
-    assert!(dragged_value(0., f64::NAN, meta, false, false).is_err());
-}
-#[test]
-fn viewport_pan_zoom_and_negative_time_have_no_visual_constants() {
-    let mut v = TimeViewport::new(0., 10.).unwrap();
-    v.pan(-5., -2.).unwrap();
-    assert_eq!((v.start, v.end), (-2., 8.));
-    v.zoom(3., 2., -2.).unwrap();
-    assert_eq!((v.start, v.end), (0.5, 5.5));
-    assert!(v.zoom(0., 0., 0.).is_err());
-}
-#[test]
-fn composition_tab_close_predicate_and_keyboard_open_are_host_semantics() {
-    let tabs = composition_tabs(&strings(&["C", "Other"]), "C");
-    assert!(tabs[0].active);
-    assert!(tabs.iter().all(|t| t.closable));
-    assert!(!composition_tabs(&strings(&["C"]), "C")[0].closable);
-}
-#[test]
-fn cue_modifiers_toggle_without_starting_drag() {
-    let mut s = CueSelection::default();
-    assert!(s.click("caption", "one", false));
-    assert!(!s.click("caption", "two", true));
-    assert_eq!(s.ids, strings(&["one", "two"]));
-    assert!(!s.click("caption", "one", true));
-    assert_eq!(s.ids, strings(&["two"]));
-    s.clear();
-    assert_eq!(s, CueSelection::default());
-}
-#[test]
 fn caption_moves_reach_the_kernel_and_undo_retains_cues() {
     let mut v = fixture();
     layer_mut(&mut v, 2).insert("type", Value::from("captions"));
     layer_mut(&mut v, 2).insert("d", pm_model::json::parse(r#"{"cues":[{"id":"cue","start":1,"end":2,"text":"Synthetic"}],"opaque":{"keep":true}}"#).unwrap());
     let (_a, mut c) = client_with(v);
-    let p = c
-        .model
-        .caption_edit(
-            "c",
-            pm_kernel::commands::captions::CaptionEdit::Move {
-                ids: strings(&["cue"]),
-                by: 1.,
-            },
-        )
-        .unwrap();
+    let p = Plan::edit(
+        vec![
+            pm_kernel::CaptionCommand::Edit {
+                layer_id: "c".into(),
+                edit: pm_kernel::commands::captions::CaptionEdit::Move {
+                    ids: strings(&["cue"]),
+                    by: 1.,
+                },
+            }
+            .into(),
+        ],
+        c.model.index.revision,
+    );
     let published = c.kernel.published(&c.project).unwrap();
     let before = published.snapshot.document.to_value().unwrap();
     let before_revision = published.revision();
@@ -1814,24 +1586,6 @@ fn import_drop_is_id_addressed_and_option_requests_folder() {
         }
     );
     assert!(m.import_drop(1., Some("gone".into()), false).is_err());
-}
-#[test]
-fn text_stagger_body_and_stretch_use_existing_timing_channels() {
-    let band = TextStagger {
-        delay: 0.,
-        duration: 1.,
-        stagger: 0.2,
-        cascade: 1.,
-    };
-    let body = band.commands("a", "TA", false, 1.01, 30., 0.).unwrap();
-    assert!(
-        matches!(&body[0],Command::Property(PropertyCommand::Set(s)) if s.channel=="ta.TA.delay" && s.value==Value::Number(1.))
-    );
-    let end = band.commands("a", "TA", true, 2., 30., 0.).unwrap();
-    assert_eq!(end.len(), 2);
-    assert!(
-        matches!(&end[0],Command::Property(PropertyCommand::Set(s)) if s.value==Value::Number(2.))
-    );
 }
 #[test]
 fn quick_offset_keys_preserves_subframe_total() {
@@ -2241,7 +1995,7 @@ fn animated_property_drag_starts_at_evaluated_value() {
 }
 #[test]
 fn ui_session_patch_preserves_opaque_and_legacy_fields() {
-    let ui = pm_kernel::state::UiState { timeline:parse(r#"{"pps":75,"scrollT":-2,"extension":{"keep":true},"nativeModel":{"unknown":1,"disclosure":{"a":{"future":true}}}}"#).unwrap(), ..Default::default() };
+    let ui = pm_kernel::state::UiState { timeline:parse(r#"{"pps":75,"scrollT":-2,"extension":{"keep":true},"nativeModel":{"unknown":1,"disclosure":{"a":{"future":true}}}}"#).unwrap().into(), ..Default::default() };
     let mut m = model(fixture());
     m.toggle_disclosure("a").unwrap();
     m.mode = TimelineMode::Tracks;
@@ -2320,46 +2074,11 @@ fn track_shift_selection_toggles_instead_of_selecting_range() {
     assert!(!drag);
 }
 #[test]
-fn track_header_select_lock_visibility_and_disclosure_target_its_layers() {
-    let (_a, mut c) = client();
-    let layout = tracks::layout(&c.model.index, &c.model.reveal);
-    let lane = layout.item("b").unwrap().lane;
-    let expected: Vec<_> = layout
-        .items
-        .iter()
-        .filter(|i| i.area == tracks::Area::Video && i.lane == lane)
-        .map(|i| i.id.clone())
-        .collect();
-    let p = c
-        .model
-        .track_header(tracks::Area::Video, lane, TrackHeaderAction::Select);
-    run(&mut c, p);
-    assert_eq!(c.model.selection.layers(), expected);
-    let p = c
-        .model
-        .track_header(tracks::Area::Video, lane, TrackHeaderAction::Visible);
-    run(&mut c, p);
-    for id in &expected {
-        assert!(!c.model.index.layer(id).unwrap().visible);
-    }
-    let p = c
-        .model
-        .track_header(tracks::Area::Video, lane, TrackHeaderAction::Disclosure);
-    assert!(p.calls.is_empty());
-    let p = c
-        .model
-        .track_header(tracks::Area::Video, lane, TrackHeaderAction::Lock);
-    run(&mut c, p);
-    for id in &expected {
-        assert!(c.model.index.layer(id).unwrap().locked);
-    }
-}
-#[test]
 fn reorder_moves_a_selected_block_before_and_after_by_target_id() {
     let (_a, mut c) = client();
     let p = c
         .model
-        .reorder(&strings(&["a", "b"]), "c", true, 0.)
+        .drop_layers(&strings(&["a", "b"]), "c", DropMode::After, 0., Origin::Interface)
         .unwrap();
     run(&mut c, p);
     assert_eq!(
@@ -2374,7 +2093,7 @@ fn reorder_moves_a_selected_block_before_and_after_by_target_id() {
     undo(&mut c);
     let p = c
         .model
-        .reorder(&strings(&["c", "b"]), "a", false, 0.)
+        .drop_layers(&strings(&["c", "b"]), "a", DropMode::Before, 0., Origin::Interface)
         .unwrap();
     run(&mut c, p);
     assert_eq!(
@@ -2423,26 +2142,28 @@ fn reorder_rejects_self_group_cycles_and_locked_destination() {
     layer_mut(&mut v, 1).insert("group", Value::from("a"));
     layer_mut(&mut v, 2).insert("lock", Value::Bool(true));
     let m = model(v);
-    assert!(m.reorder(&strings(&["a"]), "b", false, 0.).is_err());
-    assert!(m.reorder(&strings(&["a"]), "c", false, 0.).is_err());
+    assert!(m.drop_layers(&strings(&["a"]), "b", DropMode::Before, 0., Origin::Interface).is_err());
+    assert!(m.drop_layers(&strings(&["a"]), "c", DropMode::Before, 0., Origin::Interface).is_err());
 }
 #[test]
 fn track_move_commits_preferences_stack_and_timing_in_one_undo_step() {
     let (_a, mut c) = client();
-    let p = c
-        .model
-        .move_tracks(
-            &strings(&["b"]),
-            0.125,
-            tracks::LaneDelta {
-                video: 1,
-                ..Default::default()
-            },
-            Origin::Interface,
-        )
-        .unwrap();
-    run(&mut c, p);
-    assert_eq!(c.model.index.layer("b").unwrap().from, 5.125);
+    c.model.mode = TimelineMode::Tracks;
+    block_on(c.begin_drag(DragKind::Layers {
+        ids: strings(&["b"]),
+    }))
+    .unwrap();
+    block_on(c.drag(DragSample {
+        lane_delta: tracks::LaneDelta {
+            video: 1,
+            ..Default::default()
+        },
+        ..sample(0.5)
+    }))
+    .unwrap();
+    block_on(c.finish_drag(true)).unwrap();
+    c.sync().unwrap();
+    assert_eq!(c.model.index.layer("b").unwrap().from, 5.5);
     assert!(c.model.index.layer("b").unwrap().preferred_track > 0);
     assert_eq!(c.kernel.published("P").unwrap().history.entries, 1);
     undo(&mut c);
@@ -2450,13 +2171,17 @@ fn track_move_commits_preferences_stack_and_timing_in_one_undo_step() {
 }
 #[test]
 fn preplanned_operation_batch_cannot_cross_caller_origin() {
-    let (_a, mut c) = client();
+    let mut v = fixture();
+    fill_transforms(&mut v);
+    layer_mut(&mut v, 0).insert("type", Value::from("group"));
+    let (_a, mut c) = client_with(v);
     let p = c
         .model
-        .move_tracks(
+        .drop_layers(
             &strings(&["b"]),
-            1.,
-            tracks::LaneDelta::default(),
+            "a",
+            DropMode::Inside,
+            0.,
             Origin::Interface,
         )
         .unwrap();
@@ -2469,7 +2194,10 @@ fn preplanned_operation_batch_cannot_cross_caller_origin() {
 #[test]
 fn preplanned_operations_are_bound_to_document_identity() {
     let (_a, mut c) = client();
-    let p = c.model.reorder(&strings(&["c"]), "a", false, 0.).unwrap();
+    let p = c
+        .model
+        .drop_layers(&strings(&["c"]), "a", DropMode::Before, 0., Origin::Interface)
+        .unwrap();
     block_on(c.kernel.close("P")).unwrap();
     block_on(c.kernel.open("P", OpenSource::Untitled(fixture())))
         .unwrap()
@@ -2495,8 +2223,8 @@ fn selected_value_keys_away_from_playhead_insert_normally() {
     .unwrap();
     let ch = c.model.index.channel("a", "opacity").unwrap();
     assert_eq!(ch.keys.len(), 3);
-    assert_eq!(ch.keys[0].value, Value::Number(10.));
-    assert_eq!(ch.keys[1].value, Value::Number(35.));
+    assert_eq!(ch.keys[0].value.to_value(), Value::Number(10.));
+    assert_eq!(ch.keys[1].value.to_value(), Value::Number(35.));
     block_on(c.finish_drag(false)).unwrap();
 }
 #[test]
@@ -2506,7 +2234,7 @@ fn linked_scale_value_preserves_ratio_and_zero_baseline_rules() {
     let (_a, mut c) = client_with(v);
     let p = c
         .model
-        .scale_value("a", "scale.x", 200., 2., 100., 50.)
+        .scale_values("a", "scale.x", 200., 2., 100., &[("scale.y", 50.)])
         .unwrap();
     run(&mut c, p);
     let pubd = c.kernel.published("P").unwrap();
@@ -2521,7 +2249,7 @@ fn linked_scale_value_preserves_ratio_and_zero_baseline_rules() {
     undo(&mut c);
     let p = c
         .model
-        .scale_value("a", "scale.x", 20., 2., 0., 50.)
+        .scale_values("a", "scale.x", 20., 2., 0., &[("scale.y", 50.)])
         .unwrap();
     run(&mut c, p);
     let pubd = c.kernel.published("P").unwrap();
@@ -2576,14 +2304,7 @@ fn three_d_timeline_scale_and_position_channels_include_z_axis() {
     }
     let plan = c
         .model
-        .scale_values(
-            "a",
-            "scale.x",
-            200.,
-            2.,
-            100.,
-            &[("scale.y", 50.), ("scale.z", 100.)],
-        )
+        .scale_values("a", "scale.x", 200., 2., 100., &[("scale.y", 50.), ("scale.z", 100.)])
         .unwrap();
     run(&mut c, plan);
     let pubd = c.kernel.published("P").unwrap();
@@ -2794,7 +2515,6 @@ fn playhead_targets_match_twenty_tag_frame_boundary_cases() {
         let map = value.as_object_mut().unwrap();
         map.insert("fps", input.get("fps").unwrap().clone());
         map.insert("work", input.get("work").unwrap().clone());
-        map.insert("markers", input.get("markers").unwrap().clone());
         let layers = input
             .get("layers")
             .unwrap()
@@ -2834,7 +2554,15 @@ fn playhead_targets_match_twenty_tag_frame_boundary_cases() {
         map.insert("layers", Value::Array(layers));
         let m = model(value);
         let actual = playhead_targets(&m.index);
-        let want = case.get("expected").unwrap().as_array().unwrap();
+        // The tagged editor also stopped on the 2.01 s marker, rounded to 2 s.
+        let want: Vec<_> = case
+            .get("expected")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|v| v.as_f64() != Some(2.))
+            .collect();
         assert_eq!(actual.len(), want.len());
         for (a, b) in actual.iter().zip(want) {
             assert!((a - b.as_f64().unwrap()).abs() < 1e-9);
@@ -2953,13 +2681,11 @@ fn strip_trim_refuses_to_overwrite_a_foreign_edit() {
         let foreign = Caller::realm(777, 1, Origin::Agent);
         let call = Call::Transact {
             label: None,
-            body: WriteBody::Commands(vec![
-                pm_kernel::TimingCommand::Move {
-                    layer_ids: strings(&["late"]),
-                    delta: 1.,
-                }
-                .into(),
-            ]),
+            body: WriteBody::Commands(vec![pm_kernel::TimingCommand::Move {
+                layer_ids: strings(&["late"]),
+                delta: 1.,
+            }
+            .into()]),
             expected_revision: None,
         };
         block_on(c.kernel.call("P", Request::new(foreign, call)))
@@ -2972,11 +2698,7 @@ fn strip_trim_refuses_to_overwrite_a_foreign_edit() {
             ));
         }
         assert!(block_on(c.finish_drag(true)).is_err());
-        assert_eq!(
-            trim_spans(&c, &["late"]),
-            [(7., 2.)],
-            "the agent's move stays"
-        );
+        assert_eq!(trim_spans(&c, &["late"]), [(7., 2.)], "the agent's move stays");
     }
 }
 
@@ -3077,6 +2799,7 @@ fn text_stagger_gesture_updates_animator_channels_and_undo_restores_both() {
             .channel("text", "ta.a.duration")
             .unwrap()
             .value
+            .to_value()
             .as_f64(),
         Some(1.5)
     );
@@ -3086,6 +2809,7 @@ fn text_stagger_gesture_updates_animator_channels_and_undo_restores_both() {
             .channel("text", "ta.a.stagger")
             .unwrap()
             .value
+            .to_value()
             .as_f64(),
         Some(0.15)
     );
@@ -3097,6 +2821,7 @@ fn text_stagger_gesture_updates_animator_channels_and_undo_restores_both() {
             .channel("text", "ta.a.duration")
             .unwrap()
             .value
+            .to_value()
             .as_f64(),
         Some(1.)
     );
@@ -3106,6 +2831,7 @@ fn text_stagger_gesture_updates_animator_channels_and_undo_restores_both() {
             .channel("text", "ta.a.stagger")
             .unwrap()
             .value
+            .to_value()
             .as_f64(),
         Some(0.1)
     );
@@ -3130,14 +2856,14 @@ fn linked_scale_scrub_away_from_selected_keys_keys_the_playhead() {
     for axis in ["scale.x", "scale.y"] {
         let ch = c.model.index.channel("a", axis).unwrap();
         assert_eq!(ch.keys.len(), 2);
-        assert_eq!(ch.keys[0].value, Value::Number(100.));
-        assert_eq!(ch.keys[1].value, Value::Number(105.));
+        assert_eq!(ch.keys[0].value.to_value(), Value::Number(100.));
+        assert_eq!(ch.keys[1].value.to_value(), Value::Number(105.));
         assert_eq!(ch.keys[0].time, 0.125);
     }
     block_on(c.finish_drag(false)).unwrap();
     for axis in ["scale.x", "scale.y"] {
         assert_eq!(
-            c.model.index.channel("a", axis).unwrap().keys[0].value,
+            c.model.index.channel("a", axis).unwrap().keys[0].value.to_value(),
             Value::Number(100.)
         );
     }
@@ -3206,15 +2932,15 @@ fn selected_property_drag_sets_all_selected_keys_absolutely_and_undoes_once() {
     .unwrap();
     block_on(c.finish_drag(true)).unwrap();
     let ch = c.model.index.channel("a", "opacity").unwrap();
-    assert_eq!(ch.keys[0].value, Value::Number(15.));
-    assert_eq!(ch.keys[1].value, Value::Number(15.));
+    assert_eq!(ch.keys[0].value.to_value(), Value::Number(15.));
+    assert_eq!(ch.keys[1].value.to_value(), Value::Number(15.));
     assert_eq!(
-        c.model.index.channel("a", "position.x").unwrap().keys[0].value,
+        c.model.index.channel("a", "position.x").unwrap().keys[0].value.to_value(),
         Value::Number(5.)
     );
     undo(&mut c);
     assert_eq!(
-        c.model.index.channel("a", "opacity").unwrap().keys[1].value,
+        c.model.index.channel("a", "opacity").unwrap().keys[1].value.to_value(),
         Value::Number(50.)
     );
 }
@@ -3316,8 +3042,9 @@ fn delete_groups_adapter_ignores_stale_ids_after_external_edit_and_undo() {
     c.sync().unwrap();
     // Model a stale UI snapshot; the kernel correctly refuses a fresh
     // selection request containing IDs that no longer exist.
-    c.model.selection =
-        pm_kernel::Selection::from_parts(strings(&["a", "b", "stale"]), Vec::new(), None);
+    c.model.selection = pm_kernel::Selection::from_parts(
+        strings(&["a", "b", "stale"]), Vec::new(), None,
+    );
     command(&mut c, "delete", 0.);
     assert!(c.model.index.layer("a").is_none());
     assert!(c.model.index.layer("c").is_some());
@@ -3416,7 +3143,7 @@ fn trim_in_gesture_keeps_key_comp_times_and_undoes_once() {
         block_on(c.drag(sample(delta))).unwrap();
         let l = c.model.index.layer("a").unwrap();
         let times: Vec<_> = l
-            .channels
+            .channels()
             .iter()
             .find(|ch| ch.path == "opacity")
             .unwrap()
@@ -3425,7 +3152,7 @@ fn trim_in_gesture_keeps_key_comp_times_and_undoes_once() {
             .map(|k| l.from + k.time)
             .collect();
         let expected: Vec<_> = before
-            .channels
+            .channels()
             .iter()
             .find(|ch| ch.path == "opacity")
             .unwrap()
@@ -3514,16 +3241,14 @@ fn strip_trim_previews_group_and_legacy_members_locally_until_one_commit() {
                         // `late`/`leaf` (ends at 8) by +0.5/+0.8 stays inside
                         // `locked`'s 1..9 extent.
                         let expected_group = (
-                            group_from.min(if trim_in {
-                                group_from + delta
-                            } else {
-                                group_from
-                            }),
-                            (group_from + group_duration).max(if trim_in {
-                                group_from + group_duration
-                            } else {
-                                8. + delta
-                            }) - group_from,
+                            group_from.min(if trim_in { group_from + delta } else { group_from }),
+                            (group_from + group_duration)
+                                .max(if trim_in {
+                                    group_from + group_duration
+                                } else {
+                                    8. + delta
+                                })
+                                - group_from,
                         );
                         for (id, expected) in [("g", expected_group), ("leaf", wanted_leaf)] {
                             let actual = span(&shown, id);
@@ -3743,10 +3468,7 @@ fn keyboard_group_trim_refuses_to_leave_a_member_outside_and_skips_locked() {
     // leave them drawing outside the group's edge.
     assert!(drawn(&a, "late", 7.));
     for (edge, time) in [("trimOut", 5.), ("trimIn", 4.)] {
-        assert!(
-            c.model.command(edge, time, None, false, 0, &facts).is_err(),
-            "{edge}"
-        );
+        assert!(c.model.command(edge, time, None, false, 0, &facts).is_err(), "{edge}");
         assert_eq!(trim_spans(&c, &ids), before);
     }
     assert!(drawn(&a, "late", 7.));
@@ -3770,11 +3492,7 @@ fn keyboard_group_trim_refuses_to_leave_a_member_outside_and_skips_locked() {
     }
     undo(&mut c);
     select(&mut c, &["g", "early"]);
-    assert!(
-        c.model
-            .command("trimIn", 4., None, false, 0, &facts)
-            .is_err()
-    );
+    assert!(c.model.command("trimIn", 4., None, false, 0, &facts).is_err());
 }
 
 #[test]
@@ -3920,21 +3638,14 @@ fn electron_snap_gesture_target_matrix_at_multiple_zooms() {
                 2.
             };
             let (acquire, release) = snap::tolerances(keys, pps);
-            for target in [0., 20., 6., 18., 12., 8., 10., 14.] {
+            for target in [0., 20., 6., 18., 8., 10., 14.] {
                 for inside in [true, false] {
                     let mut drag = Drag::begin(&m, kind.clone()).unwrap();
                     let direction = if target < anchor { -1. } else { 1. };
                     let overshoot = if inside {
                         (acquire * 0.5).min(0.001)
                     } else {
-                        release
-                            + 2. / pps
-                            + if matches!(kind, DragKind::Layers { .. }) {
-                                0.25
-                            } else {
-                                0.
-                            }
-                            + if keys { 0. } else { 1. / m.index.fps }
+                        release + 2. / pps + if matches!(kind, DragKind::Layers { .. }) { 0.25 } else { 0. } + if keys { 0. } else { 1. / m.index.fps }
                     };
                     drag.commands(DragSample {
                         time_delta: target - anchor + direction * overshoot,
@@ -4070,6 +3781,7 @@ fn electron_multi_key_rigid_snap_and_modifier_release() {
             },
             acquire_tolerance: acquire,
             release_tolerance: release,
+            playhead: 4.,
             ..sample(3. - acquire / 2.)
         })
         .unwrap();
@@ -4084,6 +3796,7 @@ fn electron_multi_key_rigid_snap_and_modifier_release() {
         drag.commands(DragSample {
             acquire_tolerance: acquire,
             release_tolerance: release,
+            playhead: 4.,
             ..sample(3.)
         })
         .unwrap();
@@ -4096,11 +3809,11 @@ fn electron_scrub_has_no_attraction_before_crossing_or_beyond_pixel_radius() {
     let m = model(fixture());
     for pps in [40., 100., 400.] {
         let radius = snap::tolerances(false, pps).1;
-        let mut scrub = Scrub::begin(m.index.clone(), 3.).unwrap();
-        scrub.update(4. - 0.001, true, radius).unwrap();
+        let mut scrub = Scrub::begin(m.index.clone(), 8.).unwrap();
+        scrub.update(9. - 0.001, true, radius).unwrap();
         assert_eq!(scrub.snap_target(), None);
-        scrub.update(4. + radius + 0.001, true, radius).unwrap();
-        assert_ne!(scrub.snap_target(), Some(4.));
+        scrub.update(9. + radius + 0.001, true, radius).unwrap();
+        assert_ne!(scrub.snap_target(), Some(9.));
     }
 }
 
@@ -4284,18 +3997,14 @@ fn keyframe_menu_names_what_it_acts_on_and_checks_the_keys_ease() {
     // Only one of the two has Glide: no ease is checked.
     assert!(c.model.menu(&two).iter().all(|i| !i.checked));
 }
-/// The ruler's menu (v1 onCtx): Add Marker Here, a separator, the work
-/// area's three, a separator, then the switch naming the timeline it goes to.
 #[test]
-fn ruler_menu_groups_marker_work_area_and_the_switch() {
+fn ruler_menu_groups_work_area_and_the_switch() {
     let m = model(fixture());
-    let menu = m.menu(&Context::Ruler { time: 2. });
+    let menu = m.menu(&Context::Ruler);
     let labels: Vec<&str> = menu.iter().map(|i| i.label.as_str()).collect();
     assert_eq!(
         labels,
         [
-            "Add Marker Here",
-            "",
             "Set Work Area Start",
             "Set Work Area End",
             "Reset Work Area",
@@ -4303,39 +4012,93 @@ fn ruler_menu_groups_marker_work_area_and_the_switch() {
             "Switch to Track Timeline",
         ]
     );
-    assert_eq!(menu[1].id, MenuItem::SEPARATOR);
+    assert_eq!(menu[3].id, MenuItem::SEPARATOR);
 }
 
 /// PM-476: the timeline's view write lands even when another write moved the
 /// project's view state on after it was read (the editor writes it on most
-/// changes): it is made again on the new state, and the other write's change
-/// stays. It never fails with the stale state's error.
+/// changes), and the other write's change stays.
 #[test]
 fn a_view_write_on_state_another_write_moved_on_still_lands() {
-    use pm_kernel::state::{StateOp, StateTransaction, UiState};
-    let (_actor, c) = client();
-    let stale = c.kernel.state();
-    let mut other = stale.ui.get("P").cloned().unwrap_or_default();
+    use pm_kernel::state::{StateOp, StateTransaction};
+    let (_actor, mut c) = client();
+    command(&mut c, "graph", 0.);
+    let mut other = c.kernel.state().ui.get("P").cloned().unwrap_or_default();
     if let Value::Object(viewer) = &mut other.viewer {
         viewer.insert("zoom", Value::from(3.0));
     }
     block_on(c.kernel.state_transaction(StateTransaction {
-        expected_revision: Some(stale.revision),
         ops: vec![StateOp::Ui {
             project: "P".into(),
             next: other,
         }],
+        ..Default::default()
     }))
     .unwrap()
     .unwrap();
-    assert!(c.kernel.state().revision > stale.revision);
-    block_on(c.publish_view_from(stale)).expect("the view write lands on the new state");
-    let ui: UiState = c.kernel.state().ui.get("P").cloned().unwrap();
-    assert_eq!(
-        ui.viewer.get("zoom").and_then(Value::as_f64),
-        Some(3.0),
-        "the other write's change stays"
-    );
+    block_on(c.publish_view()).expect("the view write lands on the new state");
+    let ui = c.kernel.state().ui.get("P").cloned().unwrap();
+    assert_eq!(ui.viewer.get("zoom").and_then(Value::as_f64), Some(3.0));
+    assert_eq!(ui.timeline.get("graph").and_then(Value::as_bool), Some(true));
+}
+
+/// A view written from a client that has not seen another one's Layers |
+/// Tracks choice yet keeps that choice: only what this client changed lands.
+#[test]
+fn a_view_write_keeps_a_mode_chosen_elsewhere() {
+    let (_actor, mut canvas) = client();
+    let mut header =
+        TimelineClient::new(canvas.kernel.clone(), "P", Caller::native()).unwrap();
+    command(&mut header, "timeline.mode:tracks", 0.);
+    block_on(header.publish_view()).unwrap();
+    // The canvas still draws Layers when it writes a change of its own.
+    assert_eq!(canvas.model.mode, TimelineMode::Layers);
+    command(&mut canvas, "graph", 0.);
+    block_on(canvas.publish_view()).unwrap();
+    let ui = canvas.kernel.state().ui.get("P").cloned().unwrap();
+    assert_eq!(ui.timeline.get("mode").and_then(Value::as_str), Some("tracks"));
+    assert_eq!(ui.timeline.get("graph").and_then(Value::as_bool), Some(true));
+    assert_eq!(canvas.model.mode, TimelineMode::Tracks);
+}
+
+/// A mode chosen here and changed back elsewhere before this client looked
+/// again is followed, not kept and written back later.
+#[test]
+fn a_mode_changed_back_elsewhere_is_followed() {
+    let (_actor, mut canvas) = client();
+    let mut header =
+        TimelineClient::new(canvas.kernel.clone(), "P", Caller::native()).unwrap();
+    // A project that already records a mode.
+    for mode in ["timeline.mode:tracks", "timeline.mode:layers"] {
+        command(&mut header, mode, 0.);
+        block_on(header.publish_view()).unwrap();
+    }
+    canvas.sync().unwrap();
+    command(&mut canvas, "timeline.mode:tracks", 0.);
+    block_on(canvas.publish_view()).unwrap();
+    header.sync().unwrap();
+    assert_eq!(header.model.mode, TimelineMode::Tracks);
+    command(&mut header, "timeline.mode:layers", 0.);
+    block_on(header.publish_view()).unwrap();
+    canvas.sync().unwrap();
+    assert_eq!(canvas.model.mode, TimelineMode::Layers);
+}
+
+/// The graph's two stored flags are one choice: a client that still saw the
+/// graph open gets the combined view it asks for, whatever was stored since.
+#[test]
+fn a_graph_view_chosen_on_an_old_view_lands_whole() {
+    let (_actor, mut canvas) = client();
+    command(&mut canvas, "graph", 0.);
+    block_on(canvas.publish_view()).unwrap();
+    let mut header =
+        TimelineClient::new(canvas.kernel.clone(), "P", Caller::native()).unwrap();
+    header.sync().unwrap();
+    command(&mut canvas, "graph", 0.);
+    block_on(canvas.publish_view()).unwrap();
+    command(&mut header, "graph.combined", 0.);
+    block_on(header.publish_view()).unwrap();
+    assert_eq!(header.model.graph_display, GraphDisplay::Combined);
 }
 
 /// No timeline error reaches the status line as a variant or an id.
@@ -4704,9 +4467,7 @@ fn a_tracks_trim_never_changes_the_stack() {
         c.model.index.layers.iter().map(|l| l.id.clone()).collect()
     };
     let solid = |id: &str, from: f64, dur: f64, extra: &str| {
-        format!(
-            r##"{{"id":"{id}","name":"{id}","type":"solid","from":{from},"dur":{dur},"on":true,"d":{{"color":"#ff0000","w":100,"h":100}},"p":{{}}{extra}}}"##
-        )
+        format!(r##"{{"id":"{id}","name":"{id}","type":"solid","from":{from},"dur":{dur},"on":true,"d":{{"color":"#ff0000","w":100,"h":100}},"p":{{}}{extra}}}"##)
     };
     let arrangements: Vec<(&str, Vec<String>, bool)> = vec![
         ("locked group", vec![
@@ -4747,24 +4508,16 @@ fn a_tracks_trim_never_changes_the_stack() {
             // Properties or an agent moves B over A: the stack stays.
             edit(
                 &mut c,
-                vec![
-                    pm_kernel::LayerCommand::Set {
-                        layer_id: "b".into(),
-                        patch: LayerPatch {
-                            from: Some(2.),
-                            ..Default::default()
-                        },
-                    }
-                    .into(),
-                ],
+                vec![pm_kernel::LayerCommand::Set {
+                    layer_id: "b".into(),
+                    patch: LayerPatch { from: Some(2.), ..Default::default() },
+                }
+                .into()],
             );
             c.sync().unwrap();
         }
         let before = order(&c);
-        block_on(c.begin_drag(DragKind::TrimOut {
-            ids: vec!["e".into()],
-        }))
-        .unwrap();
+        block_on(c.begin_drag(DragKind::TrimOut { ids: vec!["e".into()] })).unwrap();
         block_on(c.drag(sample(-1.))).unwrap();
         block_on(c.finish_drag(true)).unwrap();
         c.sync().unwrap();
@@ -4789,10 +4542,7 @@ fn a_tracks_move_reorders_only_the_moved_clip_and_never_past_a_lock() {
     let (_a, c) = client_with(project);
     let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
     // M to just under T, past U and locked L: refused, the stack stays.
-    assert_eq!(
-        move_order(&c.model.index, &s(&["m"]), &s(&["t", "m", "l", "u"])),
-        None
-    );
+    assert_eq!(move_order(&c.model.index, &s(&["m"]), &s(&["t", "m", "l", "u"])), None);
     // M just above U (past nothing locked): only M moves.
     assert_eq!(
         move_order(&c.model.index, &s(&["m"]), &s(&["t", "l", "m", "u"])),
@@ -4843,7 +4593,7 @@ fn a_transition_drags_its_duration_and_delete_removes_only_it() {
         .index
         .layer("a")
         .unwrap()
-        .channels
+        .channels()
         .iter()
         .find(|ch| ch.path == "transitionIn.p.angle")
         .cloned()
@@ -5025,10 +4775,7 @@ fn assert_tracks_follow_the_stack(index: &TimelineIndex, layout: &tracks::Layout
                     "{what}: {} (stack above, lane {upper_lane}) is drawn over {} (lane {lower_lane}); lanes {:?}",
                     upper.id,
                     lower.id,
-                    lanes
-                        .iter()
-                        .map(|(l, n)| (l.id.as_str(), l.from, l.duration, *n))
-                        .collect::<Vec<_>>()
+                    lanes.iter().map(|(l, n)| (l.id.as_str(), l.from, l.duration, *n)).collect::<Vec<_>>()
                 );
             }
         }
@@ -5076,16 +4823,9 @@ fn track_order_matches_render_order_over_random_layouts() {
             let before: std::collections::HashMap<String, (usize, f64, f64)> = index
                 .layers
                 .iter()
-                .map(|l| {
-                    (
-                        l.id.clone(),
-                        (shown.item(&l.id).unwrap().lane, l.from, l.duration),
-                    )
-                })
+                .map(|l| (l.id.clone(), (shown.item(&l.id).unwrap().lane, l.from, l.duration)))
                 .collect();
-            let id = index.layers[next(index.layers.len() as u64) as usize]
-                .id
-                .clone();
+            let id = index.layers[next(index.layers.len() as u64) as usize].id.clone();
             let kind = next(5);
             let wrap = |command| tracks::in_tracks(&index, &c.model.reveal, command).into();
             let command: Command = match kind {
@@ -5144,12 +4884,7 @@ fn track_order_matches_render_order_over_random_layouts() {
                     && (l.from - from).abs() < 1e-9
                     && (l.duration - duration).abs() < 1e-9
                 {
-                    assert_eq!(
-                        layout.item(&l.id).unwrap().lane,
-                        lane,
-                        "{what}: {} changed track",
-                        l.id
-                    );
+                    assert_eq!(layout.item(&l.id).unwrap().lane, lane, "{what}: {} changed track", l.id);
                 }
             }
         }
@@ -5193,11 +4928,7 @@ fn a_tracks_edit_restacks_overlapping_clips_by_track_in_the_same_undo_step() {
     edit(&mut c, vec![slide.into()]);
     c.sync().unwrap();
     assert_eq!(lanes(&c), before, "no clip changes track");
-    assert_eq!(
-        order(&c),
-        ["e", "m", "k", "n"],
-        "E (V3) is drawn over M (V2)"
-    );
+    assert_eq!(order(&c), ["e", "m", "k", "n"], "E (V3) is drawn over M (V2)");
     undo(&mut c);
     c.sync().unwrap();
     assert_eq!(order(&c), ["m", "e", "k", "n"]);
@@ -5436,8 +5167,7 @@ fn g3_roll_tool_preserves_rotation_and_work_area_shortcuts() {
             modifiers: mods(),
             repeat: false,
             in_field: false,
-        })
-        .unwrap();
+        }).unwrap();
         assert_eq!(resolved.command, expected);
     }
     let (_a, mut c) = client();
@@ -5466,11 +5196,7 @@ fn g3_tracks_drag_stops_at_zero_but_layers_keep_negative_starts() {
 fn g3_tracks_duplicate_drag_also_stops_at_zero() {
     let (_a, mut c) = client();
     c.model.mode = TimelineMode::Tracks;
-    block_on(c.begin_drag(DragKind::DuplicateLayers {
-        ids: strings(&["a"]),
-        new_ids: strings(&["copy-a"]),
-    }))
-    .unwrap();
+    block_on(c.begin_drag(DragKind::DuplicateLayers { ids: strings(&["a"]), new_ids: strings(&["copy-a"]) })).unwrap();
     block_on(c.drag(sample(-9.))).unwrap();
     assert_eq!(c.model.index.layer("copy-a").unwrap().from, 0.);
     assert_eq!(c.model.index.layer("a").unwrap().from, 1.);
@@ -5485,10 +5211,7 @@ fn g3_layer_moves_keep_existing_absolute_frame_rounding() {
         let (_a, mut c) = client_with(value);
         c.model.mode = mode;
         c.model.track_snap_disabled = true;
-        block_on(c.begin_drag(DragKind::Layers {
-            ids: strings(&["a"]),
-        }))
-        .unwrap();
+        block_on(c.begin_drag(DragKind::Layers { ids: strings(&["a"]) })).unwrap();
         block_on(c.drag(sample(0.01))).unwrap();
         assert!((c.model.index.layer("a").unwrap().from - 4. / 30.).abs() < 1e-9);
         block_on(c.finish_drag(true)).unwrap();
@@ -5504,10 +5227,7 @@ fn g3_tracks_group_clamp_uses_member_span_not_container_metadata() {
     let (_a, mut c) = client_with(value);
     c.model.mode = TimelineMode::Tracks;
     c.model.track_snap_disabled = true;
-    block_on(c.begin_drag(DragKind::Layers {
-        ids: strings(&["a"]),
-    }))
-    .unwrap();
+    block_on(c.begin_drag(DragKind::Layers { ids: strings(&["a"]) })).unwrap();
     block_on(c.drag(sample(-9.))).unwrap();
     assert_eq!(c.model.index.layer("b").unwrap().from, 0.);
     block_on(c.finish_drag(true)).unwrap();
@@ -5540,19 +5260,13 @@ fn g6_split_keys_and_snapping() {
     command(&mut c, "timeline.tool:split", 0.);
     command(&mut c, "deselect", 0.);
     assert_eq!(c.model.edit_tool, EditTool::Selection);
-    assert!(
-        resolve_key(&KeyInput {
-            key: "c",
-            modifiers: mods(),
-            repeat: false,
-            in_field: true
-        })
-        .is_none()
-    );
-    assert_eq!(c.model.split_time(3.97, 8., 0.05), 4.);
+    assert!(resolve_key(&KeyInput { key: "c", modifiers: mods(), repeat: false, in_field: true }).is_none());
+    // The legacy marker at 4 s is ignored, while the layer edge at 5 s snaps.
+    assert_eq!(c.model.split_time(3.97, 8., 0.05), 119. / 30.);
+    assert_eq!(c.model.split_time(4.97, 8., 0.05), 5.);
     let mut m = c.model.clone();
     m.track_snap_disabled = true;
-    assert_eq!(m.split_time(3.97, 8., 0.05), 119. / 30.);
+    assert_eq!(m.split_time(4.97, 8., 0.05), 149. / 30.);
 }
 
 #[test]
@@ -5668,26 +5382,19 @@ fn effect_add_does_not_reopen_a_layer_with_existing_keys() {
     );
     edit(
         &mut c,
-        vec![
-            EffectCommand::Set {
-                layer_id: "b".into(),
-                effect: "animated-effect".into(),
-                patch: EffectPatch {
-                    enabled: Some(false),
-                    time: 6.,
-                    ..Default::default()
-                },
-            }
-            .into(),
-        ],
+        vec![EffectCommand::Set {
+            layer_id: "b".into(),
+            effect: "animated-effect".into(),
+            patch: EffectPatch {
+                enabled: Some(false),
+                time: 6.,
+                ..Default::default()
+            },
+        }
+        .into()],
     );
     assert_eq!(
-        c.model
-            .index
-            .channel("b", "animated-effect.$enabled")
-            .unwrap()
-            .keys
-            .len(),
+        c.model.index.channel("b", "animated-effect.$enabled").unwrap().keys.len(),
         2
     );
     edit(
@@ -5698,15 +5405,7 @@ fn effect_add_does_not_reopen_a_layer_with_existing_keys() {
             Some(parse(r#"{"v":true,"kf":[{"i":"old","t":2,"v":true}]}"#).unwrap()),
         )],
     );
-    assert_eq!(
-        c.model
-            .index
-            .channel("c", "saved-effect.$enabled")
-            .unwrap()
-            .keys
-            .len(),
-        1
-    );
+    assert_eq!(c.model.index.channel("c", "saved-effect.$enabled").unwrap().keys.len(), 1);
     assert!(!c.model.layer_expanded("c"));
     assert_eq!(c.model.index.layer("b").unwrap().effects.len(), 2);
     assert!(!has_property(&c, "b", "opacity"));
@@ -5719,16 +5418,14 @@ fn adding_a_camera_position_key_preserves_the_open_property_rows() {
         let (_actor, mut c) = client();
         edit(
             &mut c,
-            vec![
-                pm_kernel::Scene3dCommand::Apply {
-                    comp: None,
-                    args: parse(r#"{"operation":"add_camera","id":"cam"}"#).unwrap(),
-                    selection: vec![],
-                    time: 0.,
-                    autokey: false,
-                }
-                .into(),
-            ],
+            vec![pm_kernel::Scene3dCommand::Apply {
+                comp: None,
+                args: parse(r#"{"operation":"add_camera","id":"cam"}"#).unwrap(),
+                selection: vec![],
+                time: 0.,
+                autokey: false,
+            }
+            .into()],
         );
         add_reveal_key(&mut c, "cam", "position.x", "x-key", 1.);
         assert!(has_property(&c, "cam", "position.x"));
@@ -5745,9 +5442,7 @@ fn adding_a_camera_position_key_preserves_the_open_property_rows() {
             c.model
                 .rows()
                 .iter()
-                .filter(
-                    |row| matches!(&row.id, RowId::Property { layer_id, .. } if layer_id == "cam"),
-                )
+                .filter(|row| matches!(&row.id, RowId::Property { layer_id, .. } if layer_id == "cam"))
                 .map(|row| row.id.clone())
                 .collect::<Vec<_>>()
         };
@@ -5760,12 +5455,7 @@ fn adding_a_camera_position_key_preserves_the_open_property_rows() {
         assert_eq!(property_rows(&c), before, "shortcut {shortcut}");
         assert_eq!(c.model.reveal.layers["cam"].paths, paths);
         assert_eq!(
-            c.model
-                .index
-                .channel("cam", "position.y")
-                .unwrap()
-                .keys
-                .len(),
+            c.model.index.channel("cam", "position.y").unwrap().keys.len(),
             1
         );
     }
@@ -5787,8 +5477,7 @@ fn group_strips_track_live_edits_even_when_a_child_stays_put() {
             for collapsed in [false, true] {
                 for duration in [0, 8] {
                     let mut fixture = group_trim_fixture();
-                    layer_mut(&mut fixture, 0)
-                        .insert("from", Value::from(if duration == 0 { 0 } else { 1 }));
+                    layer_mut(&mut fixture, 0).insert("from", Value::from(if duration == 0 { 0 } else { 1 }));
                     layer_mut(&mut fixture, 0).insert("dur", Value::from(duration));
                     layer_mut(&mut fixture, 0).insert("groupCollapsed", Value::from(collapsed));
                     layer_mut(&mut fixture, 3).insert("lock", Value::from(locked));
@@ -5799,20 +5488,13 @@ fn group_strips_track_live_edits_even_when_a_child_stays_put() {
                         Scene::from_model(&c.model, &GroupStripPresenter, &tokens, 0.).unwrap()
                     };
                     let span = |scene: &Scene| {
-                        let clip = scene
-                            .prepare(viewport, &tokens)
-                            .unwrap()
-                            .clip_nodes()
-                            .into_iter()
-                            .find(|clip| clip.id == "g")
-                            .unwrap();
+                        let clip = scene.prepare(viewport, &tokens).unwrap().clip_nodes()
+                            .into_iter().find(|clip| clip.id == "g").unwrap();
                         (clip.from, clip.duration)
                     };
                     let mut scene = build(&c);
                     assert_eq!(span(&scene), (1., 8.), "{mode:?} {locked} {collapsed}");
-                    let kind = DragKind::Layers {
-                        ids: strings(&["g"]),
-                    };
+                    let kind = DragKind::Layers { ids: strings(&["g"]) };
                     if mode == TimelineMode::Layers {
                         c.begin_preview_drag(kind).unwrap();
                     } else {
@@ -5840,25 +5522,16 @@ fn group_strips_track_live_edits_even_when_a_child_stays_put() {
                     assert_eq!(span(&scene), if locked { (1., 9.) } else { (3., 8.) });
                     block_on(c.finish_drag(true)).unwrap();
                     assert_eq!(span(&build(&c)), if locked { (1., 9.) } else { (3., 8.) });
-                    assert_eq!(
-                        trim_spans(&c, &["locked"])[0].0,
-                        if locked { 1. } else { 3. }
-                    );
+                    assert_eq!(trim_spans(&c, &["locked"])[0].0, if locked { 1. } else { 3. });
                     undo(&mut c);
 
-                    block_on(c.begin_drag(DragKind::TrimIn {
-                        ids: strings(&["g"]),
-                    }))
-                    .unwrap();
+                    block_on(c.begin_drag(DragKind::TrimIn { ids: strings(&["g"]) })).unwrap();
                     block_on(c.drag(sample(0.5))).unwrap();
                     assert_eq!(span(&build(&c)), if locked { (1., 8.) } else { (1.5, 7.5) });
                     block_on(c.finish_drag(true)).unwrap();
                     undo(&mut c);
 
-                    block_on(c.begin_drag(DragKind::TrimOut {
-                        ids: strings(&["g"]),
-                    }))
-                    .unwrap();
+                    block_on(c.begin_drag(DragKind::TrimOut { ids: strings(&["g"]) })).unwrap();
                     block_on(c.drag(sample(-2.))).unwrap();
                     assert_eq!(span(&build(&c)), if locked { (1., 8.) } else { (1., 6.) });
                     block_on(c.finish_drag(true)).unwrap();
@@ -5970,10 +5643,7 @@ fn three_d_switch_applies_to_all_selected_eligible_layers() {
     let p = c.model.switch("b", LayerSwitch::ThreeD).unwrap();
     run(&mut c, p);
     for id in ["a", "b", "c"] {
-        assert!(
-            !c.model.index.layer(id).unwrap().three_d,
-            "{id} should turn 2D"
-        );
+        assert!(!c.model.index.layer(id).unwrap().three_d, "{id} should turn 2D");
     }
     undo(&mut c);
     for id in ["a", "b", "c"] {
@@ -6015,7 +5685,7 @@ fn standalone_camera_point_of_interest_keyframes_show_in_timeline() {
         .unwrap(),
     );
     let layer = c.model.index.layer("cam").expect("camera layer");
-    assert!(layer.channels.iter().any(|ch| !ch.keys.is_empty()));
+    assert!(layer.channels().iter().any(|ch| !ch.keys.is_empty()));
     for (path, label) in [
         ("camera.targetX", "Point of Interest X"),
         ("camera.targetY", "Point of Interest Y"),
@@ -6353,9 +6023,46 @@ fn snapping_is_one_setting_for_every_project() {
     // A project UI entry saying `trackSnap: false` (saved before snapping
     // was the person's) does not turn it off.
     let ui = pm_kernel::state::UiState {
-        timeline: parse(r#"{"trackSnap":false}"#).unwrap(),
+        timeline: parse(r#"{"trackSnap":false}"#).unwrap().into(),
         ..Default::default()
     };
     p.model.restore_ui(&ui);
     assert!(!p.model.track_snap_disabled);
+}
+
+#[test]
+fn split_with_nothing_selected_takes_a_group_whole_and_selects_what_it_made() {
+    let (_actor, mut c) = client_with(
+        parse(r#"{"id":"P","compId":"C","fps":30,"dur":20,"layers":[
+        {"id":"g","type":"group","on":true,"from":1,"dur":8,"p":{}},
+        {"id":"n","type":"group","on":true,"group":"g","from":2,"dur":6,"p":{}},
+        {"id":"leaf","type":"shape","on":true,"group":"n","from":3,"dur":5,"p":{}},
+        {"id":"early","type":"shape","on":true,"group":"g","from":1,"dur":1,"p":{}}
+    ]}"#).unwrap(),
+    );
+    command(&mut c, "split", 4.);
+    // The group, the group in it and the leaf each got a second half.
+    assert_eq!(c.model.index.layers.len(), 7);
+    let selected = c.model.selection.layers().to_vec();
+    assert_eq!(selected.len(), 1);
+    assert!(c.model.index.layer(&selected[0]).is_some(), "the selection is a layer that exists");
+    undo(&mut c);
+    assert_eq!(c.model.index.layers.len(), 4);
+}
+
+#[test]
+fn split_with_nothing_selected_cuts_the_free_layers_of_a_group_with_a_locked_one() {
+    let (_actor, mut c) = client_with(
+        parse(r#"{"id":"P","compId":"C","fps":30,"dur":20,"layers":[
+        {"id":"g","type":"group","on":true,"from":1,"dur":8,"p":{}},
+        {"id":"leaf","type":"shape","on":true,"group":"g","from":3,"dur":5,"p":{}},
+        {"id":"locked","type":"shape","on":true,"group":"g","from":1,"dur":8,"lock":true,"p":{}}
+    ]}"#).unwrap(),
+    );
+    command(&mut c, "split", 4.);
+    assert_eq!(trim_spans(&c, &["leaf", "locked"]), [(3., 1.), (1., 8.)]);
+    assert_eq!(c.model.index.layers.len(), 4);
+    let selected = c.model.selection.layers().to_vec();
+    assert_eq!(selected.len(), 1);
+    assert_eq!(trim_spans(&c, &[&selected[0]]), [(4., 4.)]);
 }

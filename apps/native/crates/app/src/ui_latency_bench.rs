@@ -95,7 +95,6 @@ fn layer_count() -> usize {
         .unwrap_or(60)
 }
 
-// ---------------------------------------------------------------- samples
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Sample {
@@ -361,6 +360,11 @@ impl Case {
             "frame_over_4ms": frames.iter().filter(|ms| **ms > MAIN_SLICE_MS).count(),
             "cadence_120hz": cadence_120(&frame).to_json(),
             "within_pacing": self.within_pacing(),
+            // `PM_UI_LATENCY_STEPS=1`: every step's instructions, in order
+            // (which step of a gesture is the slow one).
+            "steps_minstr": std::env::var_os("PM_UI_LATENCY_STEPS").map(|_| {
+                self.samples.iter().map(|s| s.main_minstr).collect::<Vec<_>>()
+            }),
             "extra": Value::Object(self.extra.clone()),
         })
     }
@@ -486,7 +490,6 @@ fn cadence_120(latencies_ms: &[f64]) -> Cadence {
     out
 }
 
-// ---------------------------------------------------------------- project
 
 /// `n` layers: `l0` a shape and `l1` an image side by side (picking, drags,
 /// resizes), the rest small shapes along the bottom, out of their way. Every
@@ -570,7 +573,6 @@ fn select_now(kernel: &pm_kernel::KernelHandle, ids: &[&str]) {
     );
 }
 
-// ------------------------------------------------------------ V8 panels
 
 /// What `Controller::update_builtins` + `drain_builtins` do after a kernel
 /// publication: every realm publishes, and the panel's view takes its new
@@ -696,7 +698,6 @@ fn try_panel_stage(cx: &mut TestAppContext, panel: &str, project: &str) -> Optio
     Some(PanelStage { rig, view, vcx })
 }
 
-// -------------------------------------------------------- viewer gizmos
 
 #[derive(Default)]
 struct ViewerHost {
@@ -1059,7 +1060,6 @@ fn viewer_cases(cx: &mut TestAppContext, out: &mut Vec<Case>) {
     out.push(case);
 }
 
-// --------------------------------------------- Properties (inspector)
 
 fn properties_cases(cx: &mut TestAppContext, out: &mut Vec<Case>) {
     let project = project_json(layer_count());
@@ -1350,7 +1350,6 @@ fn panel_cases(cx: &mut TestAppContext, out: &mut Vec<Case>) {
     out.push(case);
 }
 
-// ------------------------------------------------------------- timeline
 
 fn timeline_cases(cx: &mut TestAppContext, out: &mut Vec<Case>) {
     use crate::timeline_tests::stage_project;
@@ -1570,7 +1569,6 @@ fn timeline_cases(cx: &mut TestAppContext, out: &mut Vec<Case>) {
     }
 }
 
-// --------------------------------------- shared per-publication costs
 
 /// What `Controller::refresh` does with the workspace on every publication
 /// (generated panels follow authored controls). Mirrors session.rs at each
@@ -1684,7 +1682,6 @@ fn shared_cases(out: &mut Vec<Case>) {
     }
 }
 
-// ------------------------------------------- gesture steps, many panels
 
 /// The built-in panels the gesture case mounts (Properties first), and the
 /// ones on screen: a default editor shows Properties, Project and the viewer
@@ -1867,7 +1864,6 @@ fn appkit_cases(out: &mut Vec<Case>) {
 #[path = "ui_latency_workspace.rs"]
 mod workspace;
 
-// ----------------------------------------------------------------- runner
 
 /// `PM_UI_LATENCY_GROUPS=workspace,timeline` runs only those groups.
 fn selected(group: &str) -> bool {

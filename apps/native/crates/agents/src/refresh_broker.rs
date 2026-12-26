@@ -137,9 +137,9 @@ impl Broker {
         if let Some((_, status, answer)) = kept.answers.get(&key) {
             return (*status, answer.clone());
         }
-        let headers = [
-            ("Content-Type", content_type),
-            ("Accept", "application/json"),
+        let headers = vec![
+            ("Content-Type".to_owned(), content_type.to_owned()),
+            ("Accept".to_owned(), "application/json".to_owned()),
         ];
         let request = NetRequest {
             method: "POST",

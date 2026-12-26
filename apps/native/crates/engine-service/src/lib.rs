@@ -21,6 +21,7 @@ pub mod layers;
 pub mod media;
 pub mod memory;
 pub mod policy;
+pub use policy::Quality;
 #[cfg(target_os = "macos")]
 mod present;
 pub mod qos;
@@ -107,11 +108,29 @@ pub mod linux_viewer;
 pub use runtime::{ExportActivity, MediaCatalog, MediaMode, OverlayGeometry, OverlayLine};
 
 #[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SurfaceQueryKind {
+    Hover,
+    Click,
+    FocusGuide,
+}
+
+#[cfg(target_os = "linux")]
 #[derive(Clone, Debug)]
 pub struct SurfaceReply {
     pub stamp: crate::policy::Stamp,
     pub time: pm_protocol::common::Ticks,
     pub hit: Option<pm_render::scene3d::provider::SurfaceHit>,
+    pub grid: Option<pm_render::scene3d::provider::FocusGrid>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, Default)]
+pub struct PlaybackTick {
+    pub status: runtime::ViewerStatus,
+    pub stamp: Option<crate::policy::Stamp>,
+    pub playing: bool,
+    pub running: bool,
 }
 
 #[cfg(target_os = "macos")]

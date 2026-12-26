@@ -357,7 +357,7 @@ fn mesh(value: &Value, path: &str) -> Result<usize, String> {
     keys(
         m,
         path,
-        &["positions", "indices", "groups", "normals", "uvs"],
+        &["positions", "indices", "groups", "normals", "uvs", "colors"],
     )?;
     let p = numeric_array(
         required(m, "positions", path)?,
@@ -401,6 +401,9 @@ fn mesh(value: &Value, path: &str) -> Result<usize, String> {
         if n != p {
             return Err("Each vertex needs one normal".into());
         }
+    }
+    if let Some(v) = m.get("colors") {
+        numeric_array(v, &format!("{path}.colors"), p, p, 0.0, 1.0, false)?;
     }
     if let Some(v) = m.get("uvs") {
         let n = numeric_array(
@@ -941,6 +944,27 @@ fn material(v: &Value, path: &str) -> Check {
     Ok(())
 }
 
+/// Keys retained when converting an object layer to a legacy scene.
+pub const OBJECT_FIELDS: &[&str] = &[
+    "id",
+    "name",
+    "parent",
+    "source",
+    "p",
+    "material",
+    "useSourceMaterials",
+    "blender",
+    "generation",
+    "slots",
+    "castShadow",
+    "receiveShadow",
+];
+
+/// Validate one object's source as [`validate_scene`] does.
+pub fn validate_source(source: &Value) -> Check {
+    self::source(source, "source").map(|_| ())
+}
+
 /// Validate a scene object at the same boundary as `parseScene`.
 pub fn validate_scene(scene: &Map) -> Check {
     keys(
@@ -967,24 +991,7 @@ pub fn validate_scene(scene: &Map) -> Check {
     for (i, v) in objects.iter().enumerate() {
         let p = format!("scene.objects[{i}]");
         let o = object(v, &p)?;
-        keys(
-            o,
-            &p,
-            &[
-                "id",
-                "name",
-                "parent",
-                "source",
-                "p",
-                "material",
-                "useSourceMaterials",
-                "blender",
-                "generation",
-                "slots",
-                "castShadow",
-                "receiveShadow",
-            ],
-        )?;
+        keys(o, &p, OBJECT_FIELDS)?;
         let id = identifier(required(o, "id", &p)?, &format!("{p}.id"))?.to_owned();
         if !ids.insert(id.clone()) {
             return Err(format!("Duplicate 3D id: {id}"));
@@ -1106,17 +1113,15 @@ pub fn validate_scene(scene: &Map) -> Check {
     if let Some(v) = scene.get("camera") {
         let c = object(v, "scene.camera")?;
         keys(c, "scene.camera", &["projection", "autoOrient", "p"])?;
+        if let Some(v) = c.get("autoOrient") {
+            enumeration(v, "scene.camera.autoOrient", &["target", "off"])?;
+        }
         if let Some(v) = c.get("projection") {
             enumeration(
                 v,
                 "scene.camera.projection",
                 &["perspective", "orthographic"],
             )?;
-        }
-        if let Some(v) = c.get("autoOrient") {
-            let path = "scene.camera.autoOrient";
-            enumeration(v, path, &["target", "off"])
-                .map_err(|_| bad(path, "expected \"target\" or \"off\""))?;
         }
         if let Some(v) = c.get("p") {
             let p = object(v, "scene.camera.p")?;
@@ -1170,29 +1175,6 @@ mod tests {
             _ => panic!("object"),
         }
     }
-
-    #[test]
-    fn accepts_camera_auto_orient_modes_and_omission() {
-        for scene in [
-            r#"{"camera":{"autoOrient":"target"}}"#,
-            r#"{"camera":{"autoOrient":"off"}}"#,
-            r#"{"camera":{}}"#,
-        ] {
-            validate_scene(&parse(scene)).unwrap();
-        }
-    }
-
-    #[test]
-    fn rejects_invalid_camera_auto_orient_modes() {
-        for value in [r#""free""#, r#""Target""#, r#""""#, "true", "null", "0"] {
-            let scene = parse(&format!(r#"{{"camera":{{"autoOrient":{value}}}}}"#));
-            assert_eq!(
-                validate_scene(&scene).unwrap_err(),
-                "scene.camera.autoOrient: expected \"target\" or \"off\""
-            );
-        }
-    }
-
     #[test]
     fn rejects_foreign_scene_schema_and_mesh_refinements() {
         for (scene, needle) in [

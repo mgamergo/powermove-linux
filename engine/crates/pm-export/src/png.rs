@@ -12,7 +12,6 @@
 //! decodes the first, middle, and last frames, which must equal the encoder input
 //! exactly.
 
-use std::borrow::Cow;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -93,11 +92,9 @@ impl PngSink {
     }
 }
 
-/// Encodes one frame as PNG bytes.
-pub fn encode(input: &EncoderInput, alpha: bool, tags: ColorTags) -> Result<Vec<u8>, Error> {
-    let mut out = Vec::new();
-    write_png(&mut out, input, alpha, tags)?;
-    Ok(out)
+enum PngData<'a> {
+    U8(&'a [u8]),
+    U16(&'a [u16]),
 }
 
 fn write_png<W: Write>(
@@ -107,29 +104,9 @@ fn write_png<W: Write>(
     tags: ColorTags,
 ) -> Result<(), Error> {
     let png_err = |e: png::EncodingError| Error::Encode(format!("PNG: {e}"));
-    let (wide, bytes) = match (input.format, input.planes.first().map(|p| &p.data)) {
-        (InputFormat::Rgba8, Some(PlaneData::U8(v))) if alpha => {
-            (false, Cow::Borrowed(v.as_slice()))
-        }
-        (InputFormat::Rgba8, Some(PlaneData::U8(v))) => {
-            let rgb = v
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .flat_map(|&[r, g, b, _]| [r, g, b])
-                .collect::<Vec<_>>();
-            (false, Cow::Owned(rgb))
-        }
-        (InputFormat::Rgba16, Some(PlaneData::U16(v))) => {
-            let channels = if alpha { 4 } else { 3 };
-            let mut bytes = Vec::with_capacity(v.len() / 4 * channels * 2);
-            for px in v.chunks_exact(4) {
-                for sample in &px[..channels] {
-                    bytes.extend_from_slice(&sample.to_be_bytes());
-                }
-            }
-            (true, Cow::Owned(bytes))
-        }
+    let (wide, data) = match (&input.format, &input.planes[0].data) {
+        (InputFormat::Rgba8, PlaneData::U8(v)) => (false, PngData::U8(v)),
+        (InputFormat::Rgba16, PlaneData::U16(v)) => (true, PngData::U16(v)),
         _ => {
             return Err(Error::InvalidFrame(
                 "PNG frames are RGBA encoder input".into(),
@@ -160,6 +137,27 @@ fn write_png<W: Write>(
             &[p as u8, t as u8, m as u8, 1],
         )
         .map_err(png_err)?;
+    let channels = if alpha { 4 } else { 3 };
+    let pixels = input.width as usize * input.height as usize;
+    let bytes: Vec<u8> = match data {
+        PngData::U8(v) if alpha => v.to_vec(),
+        PngData::U8(v) => {
+            let mut b = Vec::with_capacity(pixels * 3);
+            for px in v.chunks_exact(4) {
+                b.extend_from_slice(&px[..3]);
+            }
+            b
+        }
+        PngData::U16(v) => {
+            let mut b = Vec::with_capacity(pixels * channels * 2);
+            for px in v.chunks_exact(4) {
+                for s in &px[..channels] {
+                    b.extend_from_slice(&s.to_be_bytes());
+                }
+            }
+            b
+        }
+    };
     writer.write_image_data(&bytes).map_err(png_err)?;
     writer.finish().map_err(png_err)
 }
@@ -225,17 +223,15 @@ pub fn read(path: &Path, decode: bool) -> Result<(PngInfo, Option<EncoderInput>)
             }
         }
         (InputFormat::Rgba16, PlaneData::U16(v))
-    } else if alpha {
-        buf.truncate(frame.buffer_size());
-        (InputFormat::Rgba8, PlaneData::U8(buf))
     } else {
-        let rgba = bytes
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .flat_map(|&[r, g, b]| [r, g, b, 255])
-            .collect();
-        (InputFormat::Rgba8, PlaneData::U8(rgba))
+        let mut v = Vec::with_capacity(w * h * 4);
+        for px in bytes.chunks_exact(channels) {
+            v.extend_from_slice(px);
+            if !alpha {
+                v.push(255);
+            }
+        }
+        (InputFormat::Rgba8, PlaneData::U8(v))
     };
     Ok((
         meta.clone(),

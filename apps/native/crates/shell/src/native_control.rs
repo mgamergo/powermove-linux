@@ -10,6 +10,9 @@
 //! frame and never draws outside its panel.
 pub use crate::control::{ControlSpec, ControlSpecData, Kind, Range};
 use crate::control::{readable, row_title, row_value};
+use crate::appkit::{
+    clear_flat_layer, flat_layer, font_weight, gpui_view, native_color, retrack_pointer,
+};
 use gpui::{prelude::*, *};
 use gpui_macos::native_control::NativeControlSlot;
 use objc2::{
@@ -19,7 +22,7 @@ use objc2::{
 use objc2_app_kit::*;
 use objc2_foundation::{NSDate, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::CATransaction;
-use pm_design::{ControlMaterial, ControlShape, ResolvedControlStyle, Tokens};
+use pm_design::{ControlShape, ResolvedControlStyle, Tokens};
 use serde_json::{Value, json};
 use std::{cell::{Cell, RefCell}, rc::Rc};
 
@@ -148,22 +151,6 @@ define_class!(
     }
 );
 
-fn font_weight_for(weight: f32) -> NSFontWeight {
-    unsafe {
-        if weight >= 700.0 {
-            NSFontWeightBold
-        } else if weight >= 600.0 {
-            NSFontWeightSemibold
-        } else if weight >= 500.0 {
-            NSFontWeightMedium
-        } else if weight <= 300.0 {
-            NSFontWeightLight
-        } else {
-            NSFontWeightRegular
-        }
-    }
-}
-
 fn concentric_inner_radius(outer: f64, pad: f64) -> f64 {
     if outer <= 0.0 {
         0.0
@@ -261,10 +248,69 @@ define_class!(
             if self.isBezeled() || self.isBordered() {
                 return rect;
             }
-            centered_text_rect(rect, self.font())
+            centered_text_rect(self.between_ends(rect), self.font())
+        }
+        /// The field editor takes the rect the text draws in (after the
+        /// magnifier, centred): unbezeled, AppKit gave it the whole field and
+        /// typed text sat over the magnifier.
+        #[unsafe(method(editWithFrame:inView:editor:delegate:event:))]
+        fn edit_with_frame(
+            &self,
+            rect: NSRect,
+            view: &NSView,
+            editor: &NSText,
+            delegate: Option<&AnyObject>,
+            event: Option<&NSEvent>,
+        ) {
+            let rect = self.editing_rect(rect);
+            unsafe {
+                let _: () = msg_send![super(self), editWithFrame: rect, inView: view,
+                    editor: editor, delegate: delegate, event: event];
+            }
+        }
+        #[unsafe(method(selectWithFrame:inView:editor:delegate:start:length:))]
+        fn select_with_frame(
+            &self,
+            rect: NSRect,
+            view: &NSView,
+            editor: &NSText,
+            delegate: Option<&AnyObject>,
+            start: isize,
+            length: isize,
+        ) {
+            let rect = self.editing_rect(rect);
+            unsafe {
+                let _: () = msg_send![super(self), selectWithFrame: rect, inView: view,
+                    editor: editor, delegate: delegate, start: start, length: length];
+            }
         }
     }
 );
+impl PMCenteredSearchFieldCell {
+    fn editing_rect(&self, rect: NSRect) -> NSRect {
+        if self.isBezeled() || self.isBordered() {
+            return rect;
+        }
+        centered_text_rect(self.between_ends(rect), self.font())
+    }
+    /// `rect` kept clear of the drawn magnifier and of the hint or clear
+    /// button. The same again when AppKit asks about a rect already kept.
+    fn between_ends(&self, rect: NSRect) -> NSRect {
+        let Some(field) = (unsafe { self.controlView() }) else {
+            return rect;
+        };
+        let left = rect
+            .origin
+            .x
+            .max(SEARCH_INSET + SEARCH_GLYPH + SEARCH_GAP);
+        let right =
+            (rect.origin.x + rect.size.width).min(field.bounds().size.width - SEARCH_TRAIL);
+        NSRect::new(
+            NSPoint::new(left, rect.origin.y),
+            NSSize::new((right - left).max(0.), rect.size.height),
+        )
+    }
+}
 
 define_class!(
     /// `NSSearchField` with [`PMCenteredSearchFieldCell`] as its cell.
@@ -309,21 +355,7 @@ define_class!(
             unsafe {
                 let _: () = msg_send![super(self), updateTrackingAreas];
             }
-            for area in self.trackingAreas().to_vec() {
-                self.removeTrackingArea(&area);
-            }
-            let area = unsafe {
-                NSTrackingArea::initWithRect_options_owner_userInfo(
-                    <NSTrackingArea as objc2::AllocAnyThread>::alloc(),
-                    self.bounds(),
-                    NSTrackingAreaOptions::MouseEnteredAndExited
-                        | NSTrackingAreaOptions::ActiveAlways
-                        | NSTrackingAreaOptions::InVisibleRect,
-                    Some(self),
-                    None,
-                )
-            };
-            self.addTrackingArea(&area);
+            retrack_pointer(self, NSTrackingAreaOptions::ActiveAlways);
         }
 
         #[unsafe(method(mouseEntered:))]
@@ -615,13 +647,13 @@ impl PMFlatSegmentButton {
             style.text_color.unwrap_or(tokens.colors.text)
         };
 
-        let ink = srgb(text_rgb);
+        let ink = native_color(text_rgb);
         state.label_field.setTextColor(Some(&ink));
         state.icon_view.setContentTintColor(Some(&ink));
         let font_size = f64::from(style.font_size.unwrap_or(tokens.typography.body));
         let weight = style
             .font_weight
-            .map(font_weight_for)
+            .map(font_weight)
             .unwrap_or(unsafe {
                 if selected {
                     NSFontWeightMedium
@@ -635,7 +667,7 @@ impl PMFlatSegmentButton {
         if let Some(layer) = self.layer() {
             CATransaction::begin();
             CATransaction::setDisableActions(true);
-            layer.setBackgroundColor(fill_rgb.map(|rgb| srgb(rgb).CGColor()).as_deref());
+            layer.setBackgroundColor(fill_rgb.map(|rgb| native_color(rgb).CGColor()).as_deref());
             CATransaction::commit();
         }
 
@@ -649,7 +681,7 @@ impl PMFlatSegmentButton {
             if let Some(ul_layer) = state.underline_view.layer() {
                 CATransaction::begin();
                 CATransaction::setDisableActions(true);
-                ul_layer.setBackgroundColor(Some(&srgb(accent_rgb).CGColor()));
+                ul_layer.setBackgroundColor(Some(&native_color(accent_rgb).CGColor()));
                 CATransaction::commit();
             }
         }
@@ -785,30 +817,8 @@ impl PMFlatSegmentedView {
             f64::from(style.radius).min((h * 0.5).max(0.0)).max(0.0)
         };
 
-        self.setWantsLayer(true);
-        if let Some(layer) = self.layer() {
-            CATransaction::begin();
-            CATransaction::setDisableActions(true);
-            layer.setCornerRadius(outer_r);
-            layer.setMasksToBounds(style.shadow != Some(true));
-            let bg = if style.material == ControlMaterial::Transparent {
-                None
-            } else {
-                style.fill.or(Some(tokens.colors.field))
-            };
-            layer.setBackgroundColor(bg.map(|rgb| srgb(rgb).CGColor()).as_deref());
-            if style.border_width > 0.0
-                && let Some(border_rgb) = style.border_color
-            {
-                layer.setBorderWidth(f64::from(style.border_width));
-                layer.setBorderColor(Some(&srgb(border_rgb).CGColor()));
-            } else {
-                layer.setBorderWidth(0.0);
-                layer.setBorderColor(None);
-            }
-            layer.setShadowOpacity(0.0);
-            CATransaction::commit();
-        }
+        let fill = style.flat_fill(Some(tokens.colors.field));
+        flat_layer(self, &style, outer_r as f32, fill, false);
     }
 
     fn relayout(&self, owner: &SegmentedControl) {
@@ -1615,6 +1625,60 @@ fn add_search_hint(
     v.addSubview(&hint);
 }
 
+/// A glass search's height, and where its parts stand: the magnifier and the
+/// shortcut hint one inset from the capsule's ends, the text after a gap.
+pub const HEADER_SEARCH_HEIGHT: f32 = 32.;
+const SEARCH_INSET: f64 = 12.;
+const SEARCH_GLYPH: f64 = 14.;
+const SEARCH_GAP: f64 = 8.;
+const SEARCH_TRAIL: f64 = 36.;
+/// The app's own magnifier in the placeholder's quiet ink. AppKit's is a
+/// heavy black in a light window, larger than the text beside it.
+fn add_search_glyph(v: &NSSearchField, mtm: MainThreadMarker) {
+    if let Some(cell) = v
+        .cell()
+        .and_then(|cell| cell.downcast::<NSSearchFieldCell>().ok())
+    {
+        cell.setSearchButtonCell(None);
+        // The clear button in the same quiet ink, not a black disc.
+        if let Some(clear) = cell.cancelButtonCell() {
+            let quiet = NSImageSymbolConfiguration::configurationWithHierarchicalColor(
+                &NSColor::secondaryLabelColor(),
+            );
+            let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                &NSString::from_str("xmark.circle.fill"),
+                Some(&NSString::from_str("Clear")),
+            )
+            .and_then(|image| image.imageWithSymbolConfiguration(&quiet));
+            if let Some(image) = image {
+                clear.setImage(Some(&image));
+                clear.setAlternateImage(Some(&image));
+            }
+        }
+    }
+    let Some(image) = crate::icons::glyph("magnifyingglass")
+        .and_then(|glyph| crate::native::glyph_image(glyph, SEARCH_GLYPH, ""))
+    else {
+        return;
+    };
+    let view = NSImageView::imageViewWithImage(&image, mtm);
+    view.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+    view.setAccessibilityElement(false);
+    view.setFrame(NSRect::new(
+        NSPoint::new(
+            SEARCH_INSET,
+            ((v.frame().size.height - SEARCH_GLYPH) / 2.).round(),
+        ),
+        NSSize::new(SEARCH_GLYPH, SEARCH_GLYPH),
+    ));
+    view.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewMaxXMargin
+            | NSAutoresizingMaskOptions::ViewMinYMargin
+            | NSAutoresizingMaskOptions::ViewMaxYMargin,
+    );
+    v.addSubview(&view);
+}
+
 fn search_hint(field: &NSView, empty: bool) {
     if let Some(hint) = field.viewWithTag(SEARCH_HINT) {
         hint.setHidden(!empty);
@@ -1732,11 +1796,6 @@ fn snapshot_bitmap_on_ground(
         pixels,
     )])))
 }
-pub fn snapshot_image(image: &NSImage) -> Option<std::sync::Arc<RenderImage>> {
-    let data = image.TIFFRepresentation()?;
-    let rep = NSBitmapImageRep::initWithData(NSBitmapImageRep::alloc(), &data)?;
-    snapshot_bitmap(&rep)
-}
 /// The normal panel ground is painted separately, so a WK body contributes
 /// its actual controls rather than turning an opaque background into hot dots.
 pub fn snapshot_image_on_ground(
@@ -1747,16 +1806,11 @@ pub fn snapshot_image_on_ground(
     let rep = NSBitmapImageRep::initWithData(NSBitmapImageRep::alloc(), &data)?;
     snapshot_bitmap_on_ground(&rep, Some(ground))
 }
-/// `rgb` (0xRRGGBB) as an sRGB colour.
 /// Sets a slider's look knobs: `trackFillColor`, or nil (the system's own
 /// fill) where no recipe applies. AppKit draws the fill only while the app is
 /// active, as it does the accent; an inactive window shows its stock track.
 pub fn wear_slider_knobs(slider: &NSSlider, knobs: pm_design::look::Slider) {
-    slider.setTrackFillColor(knobs.fill.map(srgb).as_deref());
-}
-fn srgb(rgb: u32) -> Retained<NSColor> {
-    let channel = |shift: u32| ((rgb >> shift) & 255) as f64 / 255.;
-    NSColor::colorWithSRGBRed_green_blue_alpha(channel(16), channel(8), channel(0), 1.)
+    slider.setTrackFillColor(knobs.fill.map(native_color).as_deref());
 }
 
 #[derive(Clone, Copy)]
@@ -1775,27 +1829,21 @@ fn capture_baseline(control: &Control) -> NativeControlBaseline {
             bezeled: false,
             draws_background: false,
             bezel_style: Some(v.bezelStyle()),
-            border_shape: v
-                .respondsToSelector(sel!(borderShape))
-                .then(|| v.borderShape()),
+            border_shape: Some(v.borderShape()),
         },
         Control::Popup(v) => NativeControlBaseline {
             bordered: v.isBordered(),
             bezeled: false,
             draws_background: false,
             bezel_style: Some(v.bezelStyle()),
-            border_shape: v
-                .respondsToSelector(sel!(borderShape))
-                .then(|| v.borderShape()),
+            border_shape: Some(v.borderShape()),
         },
         Control::Segmented(v) => NativeControlBaseline {
             bordered: true,
             bezeled: false,
             draws_background: false,
             bezel_style: None,
-            border_shape: v
-                .respondsToSelector(sel!(borderShape))
-                .then(|| v.borderShape()),
+            border_shape: Some(v.borderShape()),
         },
         Control::Search(v) => NativeControlBaseline {
             bordered: v.isBordered(),
@@ -1838,56 +1886,22 @@ fn target_border_shape(shape: ControlShape) -> Option<NSControlBorderShape> {
     }
 }
 
-fn apply_flat_layer(view: &NSView, resolved: &ResolvedControlStyle, default_fill: Option<u32>) {
-    view.setWantsLayer(true);
-    if let Some(layer) = view.layer() {
-        CATransaction::begin();
-        CATransaction::setDisableActions(true);
-        layer.setCornerRadius(f64::from(resolved.radius));
-        layer.setMasksToBounds(resolved.shadow != Some(true));
-        let fill = if resolved.material == ControlMaterial::Transparent {
-            None
-        } else {
-            resolved.fill.or(default_fill)
-        };
-        layer.setBackgroundColor(fill.map(|rgb| srgb(rgb).CGColor()).as_deref());
-        if resolved.border_width > 0.0
-            && let Some(border_rgb) = resolved.border_color
-        {
-            layer.setBorderWidth(f64::from(resolved.border_width));
-            layer.setBorderColor(Some(&srgb(border_rgb).CGColor()));
-        } else {
-            layer.setBorderWidth(0.0);
-            layer.setBorderColor(None);
-        }
-        if resolved.shadow == Some(false) {
-            layer.setShadowOpacity(0.0);
-        }
-        CATransaction::commit();
-    }
-}
-
-fn clear_flat_layer(view: &NSView) {
-    if let Some(layer) = view.layer() {
-        CATransaction::begin();
-        CATransaction::setDisableActions(true);
-        layer.setBackgroundColor(None);
-        layer.setBorderWidth(0.0);
-        layer.setBorderColor(None);
-        layer.setCornerRadius(0.0);
-        CATransaction::commit();
-    }
+fn apply_flat_layer(view: &NSView, resolved: &ResolvedControlStyle, stock: Option<u32>) {
+    flat_layer(view, resolved, resolved.radius, resolved.flat_fill(stock), false);
 }
 
 pub struct NativeControl {
     /// A push button's accent, worn only while it is enabled.
     tint: Option<u32>,
+    /// The glass a glass search stands in (`header_search`).
+    capsule: Option<Retained<NSGlassEffectView>>,
     build: Option<BuildSnapshot>,
     build_pixels: Rc<std::cell::RefCell<BuildPixels>>,
     control: Control,
     slot: Rc<NativeControlSlot>,
     _target: Retained<Target>,
     width: f32,
+    overhang: f32,
     height: f32,
     inline: bool,
     /// A borderless caption uses secondary ink even after a style reset.
@@ -1951,6 +1965,11 @@ impl NativeControl {
     /// The width the control fits its title in.
     pub fn width(&self) -> f32 {
         self.width
+    }
+    /// How far a mark's hit area reaches past what is seen, on each side: a
+    /// layout takes it back, so the mark itself stands on the column.
+    pub fn overhang(&self) -> f32 {
+        self.overhang
     }
     pub fn height(&self) -> f32 {
         self.height
@@ -2078,6 +2097,9 @@ fn make_control(
     make_control_with_sink(spec, t, content, form, ControlSink::Channel(sender))
 }
 
+/// A push button's symbol size: its box centres in the button beside the title.
+const PUSH_SYMBOL: f64 = 13.;
+
 fn make_control_with_sink(
     spec: &ControlSpec<'_>,
     t: &pm_design::Tokens,
@@ -2103,7 +2125,7 @@ fn make_control_with_sink(
         well,
     } = *spec;
     let body_size = if form { 13. } else { t.typography.body as f64 };
-    let glass = !form && glass && objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some();
+    let glass = !form && glass;
     let mtm = MainThreadMarker::new().unwrap();
 
     let target: Retained<Target> = unsafe {
@@ -2284,10 +2306,17 @@ fn make_control_with_sink(
                             crate::native::glyph_image(g, t.metrics.symbol_panel as f64, "")
                         })
                         .or_else(|| {
-                            NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                            let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
                                 &NSString::from_str(name),
                                 None,
-                            )
+                            )?;
+                            // At its default size a symbol pushes the title
+                            // below its usual line.
+                            let config = NSImageSymbolConfiguration::configurationWithPointSize_weight(
+                                PUSH_SYMBOL,
+                                unsafe { NSFontWeightRegular },
+                            );
+                            Some(image.imageWithSymbolConfiguration(&config).unwrap_or(image))
                         })
                 }) {
                     v.setImage(Some(&image));
@@ -2296,13 +2325,33 @@ fn make_control_with_sink(
                 // A disabled tinted button is the system's plain grey one
                 // until it can be pressed (a dimmed accent reads as muddy).
                 if let Some(rgb) = tint.filter(|_| !disabled) {
-                    v.setBezelColor(Some(&srgb(rgb)));
+                    v.setBezelColor(Some(&native_color(rgb)));
                 }
                 if default {
                     v.setKeyEquivalent(&NSString::from_str("\r"));
                 }
             }
+            // The mark alone, so the control is as wide as what is seen and
+            // what follows stands a gap from it.
+            if matches!(kind, Kind::Checkbox | Kind::Radio) {
+                v.setImagePosition(NSCellImagePosition::ImageOnly);
+            }
             v.setFont(Some(&NSFont::systemFontOfSize(body_size)));
+            if matches!(kind, Kind::Push) && v.image().is_some() {
+                // The system draws a title low in its button, which shows
+                // beside a symbol: raised, its capitals centre with it.
+                let title = objc2_foundation::NSMutableAttributedString::from_attributed_nsstring(
+                    &v.attributedTitle(),
+                );
+                unsafe {
+                    title.addAttribute_value_range(
+                        NSBaselineOffsetAttributeName,
+                        &objc2_foundation::NSNumber::new_f64(1.),
+                        objc2_foundation::NSRange::new(0, title.length()),
+                    );
+                }
+                v.setAttributedTitle(&title);
+            }
             Control::Button(v)
         }
         Kind::Search => {
@@ -2400,14 +2449,7 @@ impl NativeControl {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        let RawWindowHandle::AppKit(handle) =
-            HasWindowHandle::window_handle(window).unwrap().as_raw()
-        else {
-            unreachable!()
-        };
-        let gpui: Retained<NSView> =
-            unsafe { Retained::retain(handle.ns_view.as_ptr().cast()).unwrap() };
+        let gpui = gpui_view(window).expect("a macOS window");
         let (tx, rx) = async_channel::bounded(32);
         let (control, target) = make_control(&spec, t, Some(gpui.clone()), false, tx);
         let ControlSpec {
@@ -2421,7 +2463,6 @@ impl NativeControl {
             tint,
             ..
         } = spec;
-        let glass = glass && objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some();
         let sized: Option<&NSControl> = match &control {
             Control::Button(v) => Some(v.as_ref()),
             Control::Switch(v) => Some(v.as_ref()),
@@ -2456,13 +2497,33 @@ impl NativeControl {
         } else {
             (intrinsic.width as f32).max(t.metrics.hit)
         };
+        let overhang = if matches!(kind, Kind::Checkbox | Kind::Radio) {
+            (width - intrinsic.width as f32) / 2.
+        } else {
+            0.
+        };
         let height = if well {
             t.metrics.field
         } else {
             t.metrics.control.max(intrinsic.height as f32)
         };
-        let native =
+        let field =
             unsafe { Retained::retain(control.view() as *const NSView as *mut NSView).unwrap() };
+        // A glass search (a view's one prominent search, `header_search`)
+        // stands in the system's glass, as Settings' search stands in its
+        // sidebar's: the capsule is the glass and the field sits inside it.
+        let capsule = (glass && matches!(kind, Kind::Search)).then(|| {
+            let mtm = MainThreadMarker::new().expect("main thread");
+            let capsule =
+                NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), NSRect::ZERO);
+            capsule.setStyle(NSGlassEffectViewStyle::Regular);
+            capsule.setContentView(Some(&field));
+            capsule
+        });
+        let native: Retained<NSView> = match &capsule {
+            Some(capsule) => Retained::into_super(capsule.clone()),
+            None => field,
+        };
         let slot = Rc::new(NativeControlSlot::new(&gpui, native));
         cx.spawn(async move |this, cx| {
             while let Ok(value) = rx.recv().await {
@@ -2473,6 +2534,7 @@ impl NativeControl {
         })
         .detach();
         Self {
+            capsule,
             tint,
             build: None,
             build_pixels: Default::default(),
@@ -2480,6 +2542,7 @@ impl NativeControl {
             slot,
             _target: target,
             width,
+            overhang,
             height,
             inline,
             quiet,
@@ -2597,7 +2660,7 @@ impl NativeControl {
                 pull: false,
                 tint: None,
                 symbol: None,
-                glass: false,
+                glass: true,
                 well: false,
             },
             t,
@@ -2608,24 +2671,24 @@ impl NativeControl {
             let mtm = MainThreadMarker::new().expect("main thread");
             field.setControlSize(NSControlSize::Large);
             field.sizeToFit();
-            control.height = field.fittingSize().height as f32;
-            add_search_hint(
-                field,
-                shortcut,
-                t.typography.body,
-                f64::from(t.space.md),
-                mtm,
-            );
+            control.height = HEADER_SEARCH_HEIGHT;
+            let mut frame = field.frame();
+            frame.size.height = f64::from(HEADER_SEARCH_HEIGHT);
+            field.setFrame(frame);
+            add_search_glyph(field, mtm);
+            add_search_hint(field, shortcut, t.typography.body, SEARCH_INSET, mtm);
             search_hint(field, value.is_empty());
         }
-        control
-    }
-    /// Lets the kit draw the header well around the native pull-down.
-    pub fn use_header_well(&mut self) {
-        if let Control::Popup(popup) = &self.control {
-            self.height = popup.fittingSize().height as f32;
-            popup.setBordered(false);
+        // The capsule is the glass: the field draws only its text, icons and
+        // caret on it, as a search in a glass sidebar does.
+        if let (Some(capsule), Control::Search(field)) = (&control.capsule, &control.control) {
+            field.setBezeled(false);
+            field.setBordered(false);
+            field.setDrawsBackground(false);
+            field.setFocusRingType(objc2_app_kit::NSFocusRingType::None);
+            capsule.setCornerRadius(f64::from(control.height) / 2.);
         }
+        control
     }
     /// A text the view's host set (a filter applied from outside) replaces
     /// a search field's text even while it is typed in, once per revision.
@@ -2782,17 +2845,6 @@ impl NativeControl {
         v.setImagePosition(NSCellImagePosition::ImageLeading);
         v.setImageScaling(objc2_app_kit::NSImageScaling::ScaleNone);
     }
-    /// A push button beside a `prominent` one: the same extra-large size,
-    /// as wide as its title needs.
-    pub fn extra_large(&mut self) {
-        let Control::Button(v) = &self.control else {
-            return;
-        };
-        v.setControlSize(NSControlSize::ExtraLarge);
-        let fit = v.fittingSize();
-        self.height = fit.height as f32;
-        self.width = fit.width as f32;
-    }
     /// Whether the control takes the whole width of its row.
     pub fn stretches(&self) -> bool {
         self.stretch
@@ -2827,7 +2879,7 @@ impl NativeControl {
     }
     /// Stages the slot again on a frame whose cached paint did not run, as
     /// last painted.
-    pub fn keep(&self, _window: &Window) {
+    pub fn keep(&self) {
         // In a scrolling region it keeps its place in the region's content;
         // the region's container follows the scroll (P-SLOT-REGION).
         self.slot.keep();
@@ -3007,7 +3059,7 @@ impl NativeControl {
         }
         self.control.enabled(!disabled);
         if let (Control::Button(v), Some(rgb)) = (&self.control, self.tint) {
-            v.setBezelColor((!disabled).then(|| srgb(rgb)).as_deref());
+            v.setBezelColor((!disabled).then(|| native_color(rgb)).as_deref());
         }
         if self.inline {
             // The title names the current value, so the width follows it.
@@ -3049,23 +3101,19 @@ impl NativeControl {
                         if let Some(bezel) = base.bezel_style {
                             v.setBezelStyle(bezel);
                         }
-                        if let Some(shape) = base.border_shape
-                            && v.respondsToSelector(sel!(setBorderShape:))
-                        {
+                        if let Some(shape) = base.border_shape {
                             v.setBorderShape(shape);
                         }
                         v.setContentTintColor(None);
                         if matches!(self._target.ivars().kind, Kind::Push) {
                             v.setBezelColor(
-                                self.tint.filter(|_| v.isEnabled()).map(srgb).as_deref(),
+                                self.tint.filter(|_| v.isEnabled()).map(native_color).as_deref(),
                             );
                         }
                     }
                     Control::Popup(v) => {
                         v.setBordered(base.bordered);
-                        if let Some(shape) = base.border_shape
-                            && v.respondsToSelector(sel!(setBorderShape:))
-                        {
+                        if let Some(shape) = base.border_shape {
                             v.setBorderShape(shape);
                         }
                         v.setContentTintColor(
@@ -3074,16 +3122,12 @@ impl NativeControl {
                     }
                     Control::Segmented(v) => {
                         v.set_flat_style(None);
-                        if let Some(shape) = base.border_shape
-                            && v.respondsToSelector(sel!(setBorderShape:))
-                        {
+                        if let Some(shape) = base.border_shape {
                             v.setBorderShape(shape);
                         }
                     }
                     Control::Slider(v) => {
-                        if v.respondsToSelector(sel!(setTrackFillColor:)) {
-                            v.setTrackFillColor(None);
-                        }
+                        v.setTrackFillColor(None);
                     }
                     Control::Search(v) => {
                         v.setBordered(base.bordered);
@@ -3122,7 +3166,6 @@ impl NativeControl {
         }
 
         let flat = resolved.wants_flat_native_replacement();
-        let glass_avail = objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some();
 
         match &self.control {
             Control::Button(v) => {
@@ -3130,52 +3173,42 @@ impl NativeControl {
                 if is_push && flat {
                     v.setBordered(false);
                     v.setBezelColor(None);
+                    let on = v.state() == NSControlStateValueOn;
                     let mut effective = resolved.clone();
-                    if v.state() == NSControlStateValueOn {
+                    if on {
                         effective.fill = resolved
                             .selected_fill
                             .or(resolved.active_fill)
                             .or(resolved.fill);
                     }
                     apply_flat_layer(v.as_ref(), &effective, Some(t.colors.field));
-                    if let Some(rgb) = if v.state() == NSControlStateValueOn {
-                        resolved.active_text_color.or(resolved.text_color)
-                    } else {
-                        resolved.text_color
-                    } {
-                        v.setContentTintColor(Some(&srgb(rgb)));
-                    } else {
-                        v.setContentTintColor(None);
-                    }
+                    let ink = if on { resolved.selected_text() } else { resolved.text_color };
+                    v.setContentTintColor(ink.map(native_color).as_deref());
                 } else {
                     clear_flat_layer(v.as_ref());
                     if let Some(base) = baseline {
                         v.setBordered(base.bordered);
-                        if resolved.material.is_glass() && glass_avail && is_push {
+                        if resolved.material.is_glass() && is_push {
                             v.setBezelStyle(NSBezelStyle::Glass);
                         } else if let Some(bezel) = base.bezel_style {
                             v.setBezelStyle(bezel);
                         }
                     }
-                    if let Some(shape) = target_border_shape(resolved.shape)
-                        && v.respondsToSelector(sel!(setBorderShape:))
-                    {
+                    if let Some(shape) = target_border_shape(resolved.shape) {
                         v.setBorderShape(shape);
                     }
                     if is_push {
                         if let Some(rgb) = resolved.accent.or(resolved.fill) {
-                            v.setBezelColor(Some(&srgb(rgb)));
+                            v.setBezelColor(Some(&native_color(rgb)));
                         }
                     }
                     if let Some(rgb) = resolved.text_color {
-                        v.setContentTintColor(Some(&srgb(rgb)));
+                        v.setContentTintColor(Some(&native_color(rgb)));
                     }
                 }
             }
             Control::Popup(v) => {
-                if let Some(shape) = target_border_shape(resolved.shape)
-                    && v.respondsToSelector(sel!(setBorderShape:))
-                {
+                if let Some(shape) = target_border_shape(resolved.shape) {
                     v.setBorderShape(shape);
                 }
                 if flat && !self.inline {
@@ -3188,7 +3221,7 @@ impl NativeControl {
                     }
                 }
                 v.setContentTintColor(
-                    resolved.text_color.map(srgb)
+                    resolved.text_color.map(native_color)
                         .or_else(|| (self.inline && self.quiet).then(NSColor::secondaryLabelColor))
                         .as_deref(),
                 );
@@ -3200,18 +3233,14 @@ impl NativeControl {
                 } else {
                     v.set_flat_style(None);
                     if let Some(shape) = target_border_shape(resolved.shape)
-                        .or_else(|| baseline.and_then(|b| b.border_shape))
-                        && v.respondsToSelector(sel!(setBorderShape:))
-                    {
+                        .or_else(|| baseline.and_then(|b| b.border_shape)) {
                         v.setBorderShape(shape);
                     }
                 }
             }
             Control::Slider(v) => {
-                if let Some(rgb) = resolved.accent.or(resolved.selected_fill)
-                    && v.respondsToSelector(sel!(setTrackFillColor:))
-                {
-                    v.setTrackFillColor(Some(&srgb(rgb)));
+                if let Some(rgb) = resolved.accent.or(resolved.selected_fill) {
+                    v.setTrackFillColor(Some(&native_color(rgb)));
                 }
                 if flat && resolved.border_width > 0.0 {
                     apply_flat_layer(v.as_ref(), resolved, None);
@@ -3227,7 +3256,7 @@ impl NativeControl {
                     let fill_rgb = resolved.fill.unwrap_or(t.colors.field);
                     v.setBackgroundColor(None);
                     if let Some(rgb) = resolved.text_color {
-                        v.setTextColor(Some(&srgb(rgb)));
+                        v.setTextColor(Some(&native_color(rgb)));
                     }
                     apply_flat_layer(v.as_ref(), resolved, Some(fill_rgb));
                 } else {
@@ -3250,7 +3279,7 @@ impl NativeControl {
                     let fill_rgb = resolved.fill.unwrap_or(t.colors.field);
                     v.setBackgroundColor(None);
                     if let Some(rgb) = resolved.text_color {
-                        v.setTextColor(Some(&srgb(rgb)));
+                        v.setTextColor(Some(&native_color(rgb)));
                     }
                     apply_flat_layer(v.as_ref(), resolved, Some(fill_rgb));
                 } else {
@@ -3386,19 +3415,22 @@ impl Render for NativeControl {
 /// Record an opaque GPUI overlay rect so AppKit controls/text slots staged
 /// beneath it in the same paint are hidden instead of bleeding through.
 pub fn occlude_native_overlay(bounds: Bounds<Pixels>, window: &Window) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return;
-    };
-    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-        return;
-    };
-    let Some(view) = (unsafe { Retained::retain(handle.ns_view.as_ptr().cast::<NSView>()) }) else {
+    let Some(view) = gpui_view(window) else {
         return;
     };
     let rect = ns_rect(bounds);
     gpui_macos::native_control::occlude_below(&view, rect);
     gpui_macos::native_text::occlude_below(&view, rect);
+}
+
+/// The AppKit controls and text on screen stay where they are in a frame that
+/// replays the views they are in.
+pub fn keep_shown(window: &Window) {
+    let Some(view) = gpui_view(window) else {
+        return;
+    };
+    gpui_macos::native_control::keep_shown(&view);
+    gpui_macos::native_text::keep_shown(&view);
 }
 
 /// First child for GPUI popovers/menus so AppKit subviews staged earlier in
@@ -3451,10 +3483,7 @@ fn subtitle(item: &NSMenuItem, option: &Value) {
     let Some(detail) = option.get("detail").and_then(Value::as_str) else {
         return;
     };
-    let responds: bool = unsafe { msg_send![item, respondsToSelector: sel!(setSubtitle:)] };
-    if responds {
-        let _: () = unsafe { msg_send![item, setSubtitle: &*NSString::from_str(detail)] };
-    }
+    let _: () = unsafe { msg_send![item, setSubtitle: &*NSString::from_str(detail)] };
 }
 /// Rows marked `checked` show a checkmark: a pull-down that reports several
 /// settings at once (the viewer's collapsed 3D menu).
@@ -3652,13 +3681,7 @@ pub(crate) fn ns_rect(b: Bounds<Pixels>) -> NSRect {
 /// `#rrggbb` as an sRGB colour.
 fn hex_colour(hex: &str) -> Option<Retained<NSColor>> {
     let v = u32::from_str_radix(hex.trim_start_matches('#').get(..6)?, 16).ok()?;
-    let c = |shift: u32| f64::from((v >> shift) & 0xff) / 255.;
-    Some(NSColor::colorWithSRGBRed_green_blue_alpha(
-        c(16),
-        c(8),
-        c(0),
-        1.,
-    ))
+    Some(native_color(v))
 }
 /// A colour as `#rrggbb` in sRGB.
 fn colour_hex(colour: &NSColor) -> String {
@@ -3676,7 +3699,7 @@ fn colour_hex(colour: &NSColor) -> String {
 
 #[cfg(test)]
 mod snapshot_bridge_tests {
-    use super::{NSBitmapImageRep, NSImage, snapshot_bitmap, snapshot_image};
+    use super::{NSBitmapImageRep, NSImage, snapshot_bitmap};
     use objc2::AnyThread;
     #[::core::prelude::v1::test]
     fn cocoa_snapshots_upload_straight_bgra_with_alpha() {
@@ -3692,7 +3715,9 @@ mod snapshot_bridge_tests {
             let p = &texture.as_bytes(0).unwrap()[..4];
             assert_eq!(p, &[120, 80, 40, 160]);
             let image = NSImage::initWithData(NSImage::alloc(), &data).unwrap();
-            let texture = snapshot_image(&image).unwrap();
+            let tiff = image.TIFFRepresentation().unwrap();
+            let rep = NSBitmapImageRep::initWithData(NSBitmapImageRep::alloc(), &tiff).unwrap();
+            let texture = snapshot_bitmap(&rep).unwrap();
             let p = &texture.as_bytes(0).unwrap()[..4];
             for (actual, expected) in p.iter().zip([120_u8, 80, 40, 160]) {
                 assert!(actual.abs_diff(expected) <= 2);

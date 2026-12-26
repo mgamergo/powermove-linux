@@ -24,9 +24,9 @@ fn source_index(x: i32, y: i32) -> u32 {
 }
 
 fn source_visible(id: u32) -> bool {
+  if (id == 0u && (Q.dims.w & 2u) == 0u) { return false; }
   if (Q.dims.z == 0u) { return true; }
-  if (id == Q.dims.z) { return true; }
-  return id == 0u && (Q.dims.w & 2u) != 0u;
+  return id == Q.dims.z || id == 0u;
 }
 
 @fragment

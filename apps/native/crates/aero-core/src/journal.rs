@@ -21,6 +21,7 @@
 //! reopens: an append that would make the journal after the checkpoint
 //! larger than a reopen loads ([`MAX_TAIL_BYTES`]) is refused.
 
+use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -32,9 +33,9 @@ use std::time::Duration;
 
 use crate::{Error, JournalAppend, Outcome, Remote};
 
-/// The most journal after the checkpoint `fx_session_open` loads (the
-/// header's 4 MiB snapshot bound), as [`Stored::journal_json`] spells it.
+/// Default storage policy for clients compatible with the old reader.
 pub const MAX_TAIL_BYTES: usize = 4 << 20;
+const REPLAY_BYTES: usize = 128 << 20;
 
 /// Why an append was not stored.
 #[derive(Debug)]
@@ -59,10 +60,8 @@ impl std::fmt::Display for StoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             StoreError::Fenced => f.write_str("another writer holds this session's journal"),
-            StoreError::TooLarge => write!(
-                f,
-                "the session's journal after its checkpoint would exceed the {} MiB a reopen loads",
-                MAX_TAIL_BYTES >> 20
+            StoreError::TooLarge => f.write_str(
+                "Aero couldn't save this much work in one turn. Start a new thread to continue.",
             ),
             StoreError::Corrupt(why) => write!(f, "the session's journal is corrupt: {why}"),
             StoreError::Io(error) => write!(f, "{error}"),
@@ -83,6 +82,7 @@ pub struct Stored {
 /// One session's folder, held for writing.
 pub struct SessionFolder {
     dir: PathBuf,
+    tail_limit: usize,
     _lock: File,
     head: Mutex<Head>,
     stored: Mutex<Option<Stored>>,
@@ -121,6 +121,14 @@ impl SessionFolder {
     /// reads what the folder holds ([`SessionFolder::take_stored`]) and cuts
     /// a torn last line before any append.
     pub fn open(dir: &Path) -> Result<SessionFolder, StoreError> {
+        Self::open_with_limit(dir, MAX_TAIL_BYTES)
+    }
+
+    pub fn open_for_replay(dir: &Path) -> Result<SessionFolder, StoreError> {
+        Self::open_with_limit(dir, REPLAY_BYTES)
+    }
+
+    fn open_with_limit(dir: &Path, tail_limit: usize) -> Result<SessionFolder, StoreError> {
         // The folder holds the conversation: owner-only, also when an older
         // build made it with the default modes.
         private_dir(dir)?;
@@ -157,6 +165,7 @@ impl SessionFolder {
         };
         Ok(SessionFolder {
             dir: dir.to_path_buf(),
+            tail_limit,
             _lock: lock,
             head: Mutex::new(head),
             stored: Mutex::new(Some(scan.stored)),
@@ -197,7 +206,7 @@ impl SessionFolder {
             Some(inner) if head.tail_records == 0 => (inner.len() + 2, 1),
             Some(inner) => (head.tail_bytes + inner.len() + 1, head.tail_records + 1),
         };
-        if tail_bytes > MAX_TAIL_BYTES {
+        if tail_bytes > self.tail_limit {
             return Err(StoreError::TooLarge);
         }
         let line = format!("{first_seq} {last_seq} {json}\n");
@@ -310,6 +319,43 @@ impl SessionFolder {
         std::fs::read(dir.join("images").join(name))
     }
 
+    /// Forgets the conversation `dir` holds, under the writer lock: its
+    /// events, checkpoint and images, and every entry the host keeps of it
+    /// (`host`, by name). The folder's other files, such as a tool's
+    /// drafts, stay. `Fenced` while another writer holds it.
+    pub fn forget(dir: &Path, host: impl Fn(&str) -> bool) -> Result<(), StoreError> {
+        if !dir.is_dir() {
+            return Ok(());
+        }
+        let lock = private_file(
+            OpenOptions::new().truncate(false).write(true),
+            &dir.join("writer.lock"),
+        )?;
+        // SAFETY: a valid descriptor; flock has no other preconditions.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(StoreError::Fenced);
+        }
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !matches!(
+                &*name,
+                "events" | "checkpoint" | "checkpoint.new" | "images"
+            ) && !host(&name)
+            {
+                continue;
+            }
+            if entry.file_type()?.is_dir() {
+                std::fs::remove_dir_all(entry.path())?;
+            } else {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+        File::open(dir)?.sync_all()?;
+        Ok(())
+    }
+
     /// What `dir` holds, read without the writer lock (for inspection; a
     /// writer opens with [`SessionFolder::open`] and
     /// [`SessionFolder::take_stored`]): the newest checkpoint and the events
@@ -337,17 +383,28 @@ fn corrupt(why: String) -> io::Error {
 
 /// Reads `dir`'s checkpoint and events and checks every whole record.
 fn scan(dir: &Path) -> io::Result<Scan> {
+    // A checkpoint covers the previous turn. Recheck the bytes, but don't
+    // parse every old event again. A change or restart forces a full scan.
+    #[derive(Clone)]
+    struct Checked {
+        dir: PathBuf,
+        len: usize,
+        seq: u64,
+        records: usize,
+        digest: [u8; 32],
+    }
+    static RECENT: Mutex<Vec<Checked>> = Mutex::new(Vec::new());
     let mut stored = Stored::default();
     let mut at_seq = 0u64;
     match File::open(dir.join("checkpoint")) {
         Ok(mut file) => {
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)?;
-            if bytes.len() <= 8 {
+            let mut header = [0; 8];
+            if file.metadata()?.len() <= 8 {
                 return Err(corrupt("the checkpoint is shorter than its header".into()));
             }
-            at_seq = u64::from_le_bytes(bytes[..8].try_into().unwrap());
-            stored.checkpoint = bytes[8..].to_vec();
+            file.read_exact(&mut header)?;
+            at_seq = u64::from_le_bytes(header);
+            file.read_to_end(&mut stored.checkpoint)?;
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
@@ -361,6 +418,25 @@ fn scan(dir: &Path) -> io::Result<Scan> {
     let mut last: Option<u64> = None;
     let mut valid_len = 0usize;
     let mut number = 0usize;
+    let checked = RECENT
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|c| c.dir == dir && c.seq <= at_seq && c.len <= bytes.len())
+        .cloned();
+    let mut hash = Sha256::new();
+    let mut hashed = 0;
+    if let Some(c) = checked {
+        hash.update(&bytes[..c.len]);
+        if hash.clone().finalize()[..] == c.digest {
+            hashed = c.len;
+            valid_len = c.len;
+            last = Some(c.seq);
+            number = c.records;
+        } else {
+            hash.reset();
+        }
+    }
     while let Some(end) = bytes[valid_len..].iter().position(|&b| b == b'\n') {
         number += 1;
         let raw = &bytes[valid_len..valid_len + end];
@@ -383,6 +459,20 @@ fn scan(dir: &Path) -> io::Result<Scan> {
         return Err(corrupt(format!(
             "the checkpoint covers seq {at_seq}, past the journal's last seq {disk_seq}"
         )));
+    }
+    if valid_len > hashed {
+        hash.update(&bytes[hashed..valid_len]);
+        let checked = Checked {
+            dir: dir.to_owned(),
+            len: valid_len,
+            seq: disk_seq,
+            records: number,
+            digest: hash.finalize().into(),
+        };
+        let mut recent = RECENT.lock().unwrap();
+        recent.retain(|c| c.dir != dir);
+        recent.insert(0, checked);
+        recent.truncate(8);
     }
     stored.last_seq = disk_seq.max(at_seq);
     let tail_records = parts.len();

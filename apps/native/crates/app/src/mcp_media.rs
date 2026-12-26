@@ -258,24 +258,32 @@ impl EngineHook for EngineJobs {
     fn faces(&self, request: &FrameRequest) -> Result<Vec<[f64; 4]>> {
         self.faces_on_host(request)
     }
-    fn composition_sheet(&self, request: &SheetRequest) -> Result<SheetOutput> {
-        let times: Vec<_> = request.cells.iter().map(|cell| cell.source).collect();
-        let cells = self
-            .sheet_frames(request, &times)?
-            .into_iter()
-            .map(|bytes| decode_png(&bytes))
-            .collect::<AnyResult<Vec<_>>>()
-            .map_err(failed)?;
-        let aspect = request.plan.cell_width as f64 / request.plan.cell_height as f64;
-        let plan = pm_mcp::media_tools::plan_sheet(
-            cells.len(),
-            aspect,
-            Some(request.plan.columns).filter(|_| cells.len() == request.cells.len()),
-        );
-        Ok(SheetOutput {
-            image: sheet(&cells, &plan, &cell_labels(request))?,
-            completed: cells.len(),
-        })
+    fn composition_sheets(&self, sheets: &[SheetRequest]) -> Result<Vec<SheetOutput>> {
+        let mut out = Vec::with_capacity(sheets.len());
+        for request in sheets {
+            let times: Vec<_> = request.cells.iter().map(|cell| cell.source).collect();
+            let cells = self
+                .sheet_frames(request, &times)?
+                .into_iter()
+                .map(|bytes| decode_png(&bytes))
+                .collect::<AnyResult<Vec<_>>>()
+                .map_err(failed)?;
+            if cells.is_empty() {
+                break;
+            }
+            let aspect = request.plan.cell_width as f64 / request.plan.cell_height as f64;
+            let plan = pm_mcp::media_tools::plan_sheet(
+                cells.len(),
+                aspect,
+                Some(request.plan.columns).filter(|_| cells.len() == request.cells.len()),
+            );
+            out.push(SheetOutput {
+                image: sheet(&cells, &plan, &cell_labels(request))?,
+                completed: cells.len(),
+                left_out: Vec::new(),
+            });
+        }
+        Ok(out)
     }
     fn resolve_media(&self, request: &MediaRequest) -> Result<MediaSource> {
         let path = self.original(request)?;

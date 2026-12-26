@@ -18,7 +18,9 @@ fn main() {
     macos::rows();
     macos::host_rows();
     macos::viewer_slot(mtm);
+    macos::held_picture();
     macos::hidden_moves(mtm);
+    macos::hidden_in_region_no_transaction(mtm);
     macos::regions(mtm);
     macos::unprepared_frames(mtm);
     macos::present_modes();
@@ -995,6 +997,101 @@ mod macos {
         window.close();
     }
 
+    /// P-HIDDEN-MOVES + P-SLOT-REGION: a scrolling region that only holds
+    /// hidden slots (dense number fields at rest, or controls scrolled wholly
+    /// outside the viewport) must not wake its region container or trigger a
+    /// synchronous CATransaction present on scroll steps; as soon as a dense
+    /// field begins editing or a control scrolls into view, it activates and
+    /// stays locked to its row.
+    pub fn hidden_in_region_no_transaction(mtm: MainThreadMarker) {
+        use gpui::{Bounds, SlotRegionGeometry, point, px, size};
+        use gpui_macos::native_text::{NativeTextSlot, TextKind};
+        use gpui_macos::slot_region::probe as regions;
+        let rect =
+            |x: f64, y: f64, w: f64, h: f64| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+        let window = unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                rect(-20000., -20000., 400., 400.),
+                NSWindowStyleMask::Borderless,
+                NSBackingStoreType::Buffered,
+                true,
+            )
+        };
+        unsafe { window.setReleasedWhenClosed(false) };
+        let content = window.contentView().expect("a content view");
+        let gpui = NSView::initWithFrame(NSView::alloc(mtm), content.bounds());
+        content.addSubview(&gpui);
+        let open = rect(-1.0e6, -1.0e6, 2.0e6, 2.0e6);
+        let set_region = |offset: f32| {
+            regions::set(
+                &gpui,
+                &[SlotRegionGeometry {
+                    id: 1,
+                    parent: None,
+                    frame: Bounds::new(point(px(0.), px(50.)), size(px(200.), px(200.))),
+                    origin: point(px(0.), px(offset)),
+                    fade: [px(0.), px(0.)],
+                }],
+            );
+        };
+        let field = NativeTextSlot::new(&gpui, TextKind::DenseNumber, "Scale", "100");
+        let button: Retained<NSView> = unsafe {
+            let raw: *mut AnyObject = msg_send![objc2::class!(NSButton), alloc];
+            let raw: *mut NSView = msg_send![raw, initWithFrame: rect(0., 0., 80., 20.)];
+            Retained::from_raw(raw).expect("a button")
+        };
+        let offscreen = NativeControlSlot::new(&gpui, button);
+        // Dense field is in-viewport at rest (hidden), button is below viewport (y=500).
+        for offset in [0f32, -16., -40., -80., -120.] {
+            set_region(offset);
+            field.stage_in_region(1, rect(10., 20., 80., 20.), open);
+            offscreen.stage_in_region(1, rect(10., 500., 80., 20.), open);
+            probe::painted(&gpui);
+            assert!(
+                !probe::pending(&gpui),
+                "hidden region slots must not request transaction at offset {offset}"
+            );
+            assert!(
+                !probe::place(&gpui),
+                "hidden region slots must not move container at offset {offset}"
+            );
+            assert!(
+                regions::clip(&gpui, 1).is_none_or(|c| c.isHidden()),
+                "region container stays absent/hidden when no slot is visible"
+            );
+        }
+        // Editing the dense field immediately activates the container and shows it.
+        field.begin_editing();
+        set_region(-10.);
+        field.stage_in_region(1, rect(10., 20., 80., 20.), open);
+        offscreen.stage_in_region(1, rect(10., 500., 80., 20.), open);
+        probe::painted(&gpui);
+        assert!(probe::pending(&gpui), "editing field must trigger transaction");
+        assert!(probe::place(&gpui), "editing field activates region container");
+        let clip = regions::clip(&gpui, 1).expect("container made for editing field");
+        assert!(!clip.isHidden());
+        // Scrolling while editing moves the container so the field stays locked to its row.
+        set_region(-25.);
+        field.keep();
+        offscreen.keep();
+        probe::painted(&gpui);
+        assert!(probe::pending(&gpui), "scroll while editing must stay transactional");
+        assert!(probe::place(&gpui));
+        // Scroll the offscreen button into view (offset -400 -> button at y=100 in 200pt view).
+        field.blur();
+        set_region(-400.);
+        field.keep();
+        offscreen.keep();
+        probe::painted(&gpui);
+        assert!(probe::pending(&gpui), "revealed control must trigger transaction");
+        assert!(probe::place(&gpui));
+        assert!(!offscreen.wrapper().isHidden());
+        drop(field);
+        drop(offscreen);
+        window.close();
+    }
+
     /// The decision a draw makes before it touches a hosted view.
     pub fn policy() {
         use LinkDrawable::{Ready, Stale, Wait};
@@ -1377,6 +1474,38 @@ mod macos {
         window.close();
     }
 
+    /// Studio 3D's Camera and Viewport shape the picture differently, and the
+    /// layer takes the new shape before the new view is drawn: the picture it
+    /// still shows keeps its size and its place, where a resized panel's fills.
+    pub fn held_picture() {
+        use pm_shell::viewer_slot;
+        let rect =
+            |x: f64, y: f64, w: f64, h: f64| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+        let layer = metal::MetalLayer::new();
+        let gravity = || -> String {
+            let g: Retained<objc2_foundation::NSString> =
+                unsafe { msg_send![layer.as_ptr() as *mut AnyObject, contentsGravity] };
+            g.to_string()
+        };
+        let (shot, all) = (rect(100., 20., 400., 225.), rect(0., 0., 600., 265.));
+        viewer_slot::place(&layer, shot, false);
+        assert_eq!(gravity(), "resize");
+        // To the Viewport: held about the middle, which both shapes share.
+        viewer_slot::place(&layer, all, true);
+        assert_eq!(gravity(), "center");
+        let middle = |r: NSRect| (r.origin.x + r.size.width / 2., r.origin.y + r.size.height / 2.);
+        assert_eq!(middle(shot), middle(all));
+        // Placed again before the picture arrives: still held.
+        viewer_slot::place(&layer, all, false);
+        assert_eq!(gravity(), "center");
+        // A panel resized meanwhile fills as ever.
+        viewer_slot::place(&layer, rect(0., 0., 700., 265.), false);
+        assert_eq!(gravity(), "resize");
+        viewer_slot::place(&layer, shot, true);
+        viewer_slot::fit_picture(&layer, false);
+        assert_eq!(gravity(), "resize", "the new view's picture is in");
+    }
+
     /// An opaque GPUI popover (such as Inspector's color picker) hides native
     /// controls beneath it whether those controls are staged before or after
     /// `occlude_below` (including via `keep()` on another panel), and they
@@ -1437,6 +1566,22 @@ mod macos {
             !slot.wrapper().isHidden(),
             "control must reappear after overlay closes"
         );
+
+        // A frame that replays the whole workspace keeps what is on screen,
+        // and only that.
+        let away = NativeControlSlot::new(&gpui, Retained::into_super(Retained::into_super(
+            NSButton::initWithFrame(NSButton::alloc(mtm), NSRect::ZERO),
+        )));
+        away.stage(rect(100., 400., 80., 24.), clip);
+        gpui_macos::native_control::keep_shown(&gpui);
+        probe::painted(&gpui);
+        probe::place(&gpui);
+        gpui_macos::native_control::keep_shown(&gpui);
+        probe::painted(&gpui);
+        probe::place(&gpui);
+        assert!(!slot.wrapper().isHidden(), "a replayed frame keeps its controls");
+        assert!(away.wrapper().isHidden());
+        drop(away);
 
         drop(slot);
         probe::forget(&gpui);

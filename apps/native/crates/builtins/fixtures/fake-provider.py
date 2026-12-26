@@ -168,7 +168,15 @@ def claude_control(subtype_request):
 
 
 def claude():
-    json.loads(sys.stdin.readline())
+    for line in sys.stdin:
+        message = json.loads(line)
+        if message.get('type') == 'user':
+            break
+        assert message['type'] == 'control_request' and message['request']['subtype'] == 'initialize'
+        emit({'type': 'control_response', 'response': {
+            'subtype': 'success', 'request_id': message['request_id'], 'response': {}}})
+    else:
+        return
     if os.environ.get('PM_FAKE_PROVIDER') == 'approval':
         decision = claude_control({'tool_name': 'Bash', 'tool_use_id': 'tool', 'input': {'command': 'touch outside'}})
         answer = decision['behavior']
@@ -179,6 +187,28 @@ def claude():
     emit({'type': 'assistant', 'session_id': 'session', 'message': {
         'content': [{'type': 'text', 'text': 'Using ' + answer}]}})
     emit({'type': 'result', 'structured_output': {'reply': 'Using ' + answer}})
+
+
+def remember(turn, text):
+    # The turn keeps a project note through Powermove's script tool, as a real
+    # one does: the test writes the note into the project, then releases the
+    # tool's reply naming it.
+    release = os.environ.get('PM_FAKE_MEMORY_RELEASE')
+    deadline = time.monotonic() + 20
+    while release and not os.path.exists(release) and time.monotonic() < deadline:
+        time.sleep(0.005)
+    note = os.environ.get('PM_FAKE_MEMORY_ID', 'kept')
+    reply = {'ok': True, 'changed': False, 'calls': 'project_memory', 'trace': [
+        {'index': 0, 'tool': 'project_memory', 'op': 'project_memory.add', 'ok': True,
+         'label': 'Remember: ' + text, 'memory': {'operation': 'add', 'id': note, 'text': text}}]}
+    call = {'id': 'remember', 'type': 'mcpToolCall', 'server': 'powermove', 'tool': 'run_script', 'arguments': {}}
+    emit({'method': 'item/started', 'params': {**turn, 'item': {**call, 'status': 'inProgress'}}})
+    emit({'method': 'item/completed', 'params': {**turn, 'item': {
+        **call, 'status': 'completed', 'result': {'content': [{'type': 'text', 'text': json.dumps(reply)}]}}}})
+    text = 'Remembered: ' + text
+    emit({'method': 'item/agentMessage/delta', 'params': {**turn, 'itemId': 'answer', 'delta': text}})
+    emit({'method': 'item/completed', 'params': {**turn, 'item': {'id': 'answer', 'type': 'agentMessage', 'text': text}}})
+    emit({'method': 'turn/completed', 'params': {'threadId': 'thread', 'turn': {'id': 'turn', 'status': 'completed', 'error': None}}})
 
 
 def codex():
@@ -218,6 +248,12 @@ def codex():
                  'supportedReasoningEfforts': []}]}})
         elif method == 'thread/start':
             emit({'id': request['id'], 'result': {'thread': {'id': 'thread'}}})
+        elif method == 'thread/resume':
+            # A thread this server kept: the same id answers.
+            if os.environ.get('PM_FAKE_REQUESTS'):
+                with open(os.environ['PM_FAKE_REQUESTS'], 'a') as record:
+                    record.write(json.dumps({'cwd': os.getcwd(), 'request': request}) + '\n')
+            emit({'id': request['id'], 'result': {'thread': {'id': request['params']['threadId']}}})
         elif method == 'turn/start':
             emit({'id': request['id'], 'result': {'turn': {'id': 'turn', 'status': 'inProgress'}}})
             emit({'method': 'turn/started', 'params': {'threadId': 'thread', 'turn': {'id': 'turn'}}})
@@ -230,6 +266,8 @@ def codex():
             if last.startswith('Secret:'):
                 emit({'id': 900, 'method': 'item/tool/requestUserInput', 'params': {**turn, 'itemId': 'q1', 'isBlocking': True,
                     'questions': [{'id': 'pin', 'question': 'What is the PIN?', 'isSecret': True}]}})
+            elif last.startswith('Remember:'):
+                threading.Thread(target=remember, args=(turn, last[len('Remember:'):].strip()), daemon=True).start()
             elif mode == 'stream':
                 threading.Thread(target=stream, args=(turn,), daemon=True).start()
             elif last.startswith('Work:'):

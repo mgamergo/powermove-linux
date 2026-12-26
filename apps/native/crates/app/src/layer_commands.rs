@@ -565,6 +565,15 @@ impl CopiedLayers {
                 for layer in layers {
                     remap_sources(layer, &asset_ids, &comp_ids);
                     remap_fields(layer, &["id", "group", "parent", "matteSource"], &layer_ids);
+                    if let Some(controls) = layer
+                        .as_object_mut()
+                        .and_then(|l| l.get_mut("smartControls"))
+                        .and_then(Value::as_array_mut)
+                    {
+                        for item in controls {
+                            remap_fields(item, &["layer"], &layer_ids);
+                        }
+                    }
                     if let Some(effects) = layer
                         .as_object_mut()
                         .and_then(|layer| layer.get_mut("fx"))
@@ -1161,7 +1170,6 @@ fn timeline_owned(name: &str) -> bool {
             | "prevSelectedEvent"
             | "nextSelectedEvent"
             | "timeline.addKeyframe"
-            | "timeline.addMarker"
             | "timeline.toggleHold"
             | "timeline.toggleSnapping"
             | "timeline.toggleLink"
@@ -1339,6 +1347,51 @@ fn relation_at(
         .ok()
         .and_then(|v| v.as_bool())
         == Some(true)
+}
+/// A parent menu: None, then every layer `children` can follow. The one that
+/// `linked` (the layers the choice is for) all follow now is checked.
+fn parent_rows(
+    published: &Published,
+    facts: &Facts,
+    children: &[&LayerInfo],
+    linked: &[&LayerInfo],
+    editable: bool,
+) -> Vec<serde_json::Value> {
+    let row = |label: &str, parent: Option<&str>| {
+        serde_json::json!({"id":"parentLayers","label":label,"args":[parent],"disabled":!editable,
+            "checked":linked.iter().all(|l| l.parent.as_deref() == parent)})
+    };
+    let mut rows = vec![row("None", None)];
+    rows.extend(
+        parent_candidates(published, facts, children)
+            .iter()
+            .map(|c| row(&c.name, Some(&c.id))),
+    );
+    rows
+}
+/// The menu a click on a layer's link opens (`timeline.parentMenu`). `ids`
+/// are the layers the choice links. It offers what the clicked `layer` can
+/// follow, the selected layers too: with a null and its layers all selected,
+/// the null is still there to choose (`TimelineModel::linkable` leaves it
+/// out of what is linked).
+pub fn link_menu(published: &Published, layer: &str, ids: &[String]) -> Vec<serde_json::Value> {
+    let Some(facts) = Facts::read(published, Some(layer)) else {
+        return vec![];
+    };
+    let linked: Vec<&LayerInfo> = facts
+        .layers
+        .iter()
+        .filter(|l| ids.contains(&l.id))
+        .collect();
+    let Some(clicked) = linked
+        .iter()
+        .copied()
+        .find(|l| l.id == layer)
+        .or_else(|| linked.first().copied())
+    else {
+        return vec![];
+    };
+    parent_rows(published, &facts, &[clicked], &linked, true)
 }
 /// The layers a parent menu offers every one of `children` (no cycles, no
 /// audio, none of the children themselves).
@@ -1567,10 +1620,31 @@ pub fn layer_menu(
         row("Copy", "copyLayers", json!([pressed]), true),
         row("Paste", "pasteLayers", json!([]), can_paste),
         serde_json::Value::Null,
-        plain("Save Animation Preset…", "saveAnimationPreset"),
         plain("Duplicate", "duplicate"),
         plain("Group Layers", "groupLayers"),
     ]);
+    if facts.selected.len() == 1 && target.kind == "group" {
+        if layer(published, pressed).is_some_and(|l| l.get("smartControls").is_some()) {
+            rows.push(submenu(
+                "Stretch Agent Group",
+                [0.5, 0.75, 1.25, 1.5, 2.0]
+                    .into_iter()
+                    .map(|factor| {
+                        row(
+                            &format!("{}% duration", factor * 100.),
+                            "stretchSmartGroup",
+                            json!([factor]),
+                            editable,
+                        )
+                    })
+                    .collect(),
+            ));
+        } else {
+            rows.push(plain("Convert to Agent Group", "smartGroup"));
+        }
+    } else {
+        rows.push(plain("Create Agent Group", "smartGroup"));
+    }
     if facts.selected.iter().any(|l| l.kind == "group") {
         rows.push(plain("Ungroup Layers", "ungroupLayers"));
     }
@@ -1617,21 +1691,10 @@ pub fn layer_menu(
     }
     if every(&|l| l.kind != "audio") {
         let children: Vec<&LayerInfo> = facts.selected.iter().collect();
-        let mut items = vec![json!({"id":"parentLayers","label":"None","args":[null],
-            "disabled":!editable,"checked":every(&|l| l.parent.is_none())})];
-        let common_parent = target
-            .parent
-            .as_deref()
-            .filter(|parent| every(&|l| l.parent.as_deref() == Some(*parent)));
-        items.extend(
-            parent_candidates(published, &facts, &children)
-                .iter()
-                .map(|c| {
-                    json!({"id":"parentLayers","label":c.name,"args":[c.id],"disabled":!editable,
-                "checked":common_parent == Some(c.id.as_str())})
-                }),
-        );
-        rows.push(submenu("Link Layers", items));
+        rows.push(submenu(
+            "Link Layers",
+            parent_rows(published, &facts, &children, &children, editable),
+        ));
     }
     // Placing the picture in the frame (Layer ▸ Transform in the pro tools).
     if every(&|l| !matches!(l.kind.as_str(), "audio" | "camera" | "light" | "adjustment")) {
@@ -1743,7 +1806,9 @@ pub fn layer_menu_choice(
     ))
 }
 /// Commands [`command_plan`] answers.
-pub const PLANNED: [&str; 60] = [
+pub const PLANNED: [&str; 62] = [
+    "smartGroup",
+    "stretchSmartGroup",
     "addEdgeFade",
     "editTransition",
     "addTransition",
@@ -2382,6 +2447,45 @@ pub fn command_plan(
                         LayerCommand::Duplicate {
                             layer_ids: selected,
                             new_ids,
+                        }
+                        .into(),
+                    ],
+                )
+            })
+        }
+        "stretchSmartGroup" if selected.len() == 1 => Some(plain(
+            "Stretch Agent Group",
+            vec![
+                GroupCommand::Stretch {
+                    group_id: selected[0].clone(),
+                    factor: args.first()?.as_f64()?,
+                }
+                .into(),
+            ],
+        )),
+        "smartGroup" if any => {
+            let convert = selected.len() == 1
+                && layers
+                    .iter()
+                    .any(|l| l.id == selected[0] && l.kind == "group");
+            let group_id = if convert {
+                selected[0].clone()
+            } else {
+                new_id("L")
+            };
+            if convert && layer(published, &group_id)?.get("smartControls").is_some() {
+                return None;
+            }
+            Some(Plan {
+                select: Some(vec![group_id.clone()]),
+                ..plain(
+                    "Create Agent Group",
+                    vec![
+                        GroupCommand::Smart {
+                            group_id,
+                            members: (!convert).then_some(selected),
+                            name: None,
+                            controls: Value::Array(vec![]),
                         }
                         .into(),
                     ],
@@ -3174,9 +3278,8 @@ pub(crate) fn disabled_indexed(
     let track_move = shows_tracks(published) && selected.iter().any(|l| !l.effectively_locked);
     set("timeline.moveTrackUp", track_move);
     set("timeline.moveTrackDown", track_move);
-    if shows_tracks(published) && !chosen {
-        set("split", layers.iter().any(|l| !l.effectively_locked));
-    }
+    // Without a selection the timeline finds unlocked clips at the playhead.
+    set("split", chosen || layers.iter().any(|l| !l.effectively_locked));
     set("timeline.toggleHold", keys);
     for name in ["prevSelectedEvent", "nextSelectedEvent"] {
         set(name, chosen);
@@ -3225,7 +3328,6 @@ const SELECTION: &[&str] = &[
     "alignLayers",
     "frameLayers",
     "distributeLayers",
-    "split",
     "trimIn",
     "trimOut",
     "moveLayerIn",
@@ -3244,6 +3346,7 @@ const SELECTION: &[&str] = &[
 ];
 /// Rows that need a document, on top of the selection-based ones.
 const DOCUMENT: &[&str] = &[
+    "split",
     "timeline.tool:selection",
     "timeline.tool:split",
     "timeline.tool:ripple",
@@ -3257,7 +3360,6 @@ const DOCUMENT: &[&str] = &[
     "fitView",
     "prevEdge",
     "nextEdge",
-    "timeline.addMarker",
     "timeline.toggleHold",
     "timeline.toggleSnapping",
     "timeline.toggleLink",

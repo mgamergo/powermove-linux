@@ -1,10 +1,9 @@
 //! Linux Welcome uses the shared onboarding state machine. A normal launch
 //! already has an editor behind this window. Closing it before completion
 //! leaves setup pending without closing that editor.
-use crate::first_run_mash as mash;
 use gpui::{App, AppContext, WindowHandle};
 use pm_services::surface_backing::onboarding::{
-    Agent, Begin, Choice, Completion, Onboarding, OnboardingHost, Step, Timeline, execute,
+    Agent, Begin, Choice, Onboarding, Step, Timeline,
 };
 use pm_services::{ServiceError, ServiceErrorCode};
 use pm_shell::welcome::{Button, Choice as WelcomeChoice, Frame, Outline};
@@ -18,13 +17,19 @@ const TRANSCRIPTION_SETUP: &str = "Open Settings › Transcription to check the 
 pub(crate) const IMPORT_UNAVAILABLE: &str =
     "After Effects workspace import is not available in this Linux build yet.";
 
+/// Completion record for Linux first-run setup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Completion {
+    pub marker_written: bool,
+    pub warnings: Vec<ServiceErrorCode>,
+}
+
 /// The Linux first-run flow. It owns no worker or window; `open`
 /// presents it and actions drive the shared onboarding machine.
 pub struct Flow {
     pub onboarding: Onboarding,
     profile: PathBuf,
     timeline: Timeline,
-    mash: mash::Mash,
     speech: Option<String>,
     sign_in: bool,
     cloud_available: bool,
@@ -50,7 +55,6 @@ impl Flow {
             onboarding,
             profile,
             timeline: Timeline::Layers,
-            mash: Default::default(),
             speech: None,
             sign_in: false,
             cloud_available: false,
@@ -74,27 +78,11 @@ impl Flow {
         self.notice = None;
         match self.onboarding.step {
             Step::Account => self.sign_in = self.cloud_available && id == "sign-in",
-            Step::Mashup if mash::MODELS.iter().any(|m| m.id == id) => {
-                if id == "aero:" && !self.aero_available() {
-                    return;
-                }
-                self.mash.model = Some(id.to_owned())
-            }
-            Step::Purpose => self.mash.toggle_purpose(id),
-            Step::Expertise if self.mash.asking_control => self.mash.set_control(id),
-            Step::Expertise => self.mash.set_level(id),
-            Step::SwitchFrom => self.mash.pick(id),
             Step::Transcription => {
                 self.speech = pm_transcribe::store::catalog()
                     .into_iter()
                     .find(|m| m.id == id && crate::transcription::runtime_available())
                     .map(|m| m.id);
-            }
-            Step::Mashup => {
-                self.timeline = match id {
-                    "tracks" => Timeline::Tracks,
-                    _ => Timeline::Layers,
-                };
             }
             Step::Agent => {
                 let model = match id {
@@ -103,7 +91,10 @@ impl Flow {
                     "chatgpt" => Some("gpt-5"),
                     _ => None,
                 };
-                self.agent = model.map(|model| Agent { provider: id.into(), model: model.into() });
+                self.agent = model.map(|model| Agent {
+                    provider: id.into(),
+                    model: model.into(),
+                });
             }
             Step::Workspace if id == "after-effects" => {
                 self.notice = Some(IMPORT_UNAVAILABLE);
@@ -123,67 +114,8 @@ impl Flow {
             self.choose(choice);
             return Ok(true);
         }
-        if self.onboarding.step == Step::Mashup && self.agent.is_some() {
-            if let Some(text) = id.strip_prefix("field:request:") {
-                self.mash.edited = Some(text.to_owned());
-                return Ok(false);
-            }
-            if let Some(id) = id.strip_prefix("chip:") {
-                self.mash.toggle_chip(id);
-                return Ok(true);
-            }
-            if let Some(level) = id.strip_prefix("effort:") {
-                self.mash.effort = Some(level.to_owned());
-                return Ok(true);
-            }
-            self.mash.sent = id == "send" && self.mash.has_answers();
-            if self.mash.sent {
-                self.advance()?;
-                return Ok(true);
-            }
-        }
         let handled = match id {
-            "skip"
-                if matches!(
-                    self.onboarding.step,
-                    Step::InterfaceIntro
-                        | Step::Purpose
-                        | Step::Expertise
-                        | Step::SwitchFrom
-                        | Step::Mashup
-                ) =>
-            {
-                self.mash.sent = false;
-                self.mash.skipped = Some(self.onboarding.step);
-                self.mash.asking_control = false;
-                while self.onboarding.step != Step::Transcription {
-                    self.onboarding.advance()?;
-                }
-                Ok(true)
-            }
-            "back"
-                if self.onboarding.step == Step::Transcription && self.mash.skipped.is_some() =>
-            {
-                if let Some(step) = self.mash.skipped.take() {
-                    while self.onboarding.step != step {
-                        self.onboarding.back()?;
-                    }
-                }
-                Ok(true)
-            }
-            "back" if self.onboarding.step == Step::Expertise && self.mash.asking_control => {
-                self.mash.asking_control = false;
-                Ok(true)
-            }
             "back" => self.onboarding.back().map(|_| true),
-            "continue"
-                if self.onboarding.step == Step::Expertise
-                    && self.mash.edits_for_real()
-                    && !self.mash.asking_control =>
-            {
-                self.mash.asking_control = true;
-                Ok(true)
-            }
             "continue" => self.advance().map(|_| true),
             _ => Ok(false),
         };
@@ -203,14 +135,6 @@ impl Flow {
                 let begin = self.begin()?;
                 let result = save(&begin, self.profile.clone(), None);
                 self.settle(&begin, result)
-            }
-            Step::Expertise => {
-                self.mash.asking_control = false;
-                self.onboarding.advance()?;
-                if self.mash.new_to_editing() {
-                    self.onboarding.advance()?;
-                }
-                Ok(())
             }
             Step::Complete => Ok(()),
             _ => self.onboarding.advance(),
@@ -233,7 +157,6 @@ impl Flow {
             "workspaceImport": null,
             "speechModels": self.speech.as_slice(),
             "speechSource": self.speech.as_ref().map(|_| "local"),
-            "interface": {"purposes":self.mash.purposes,"editors":self.mash.editors,"level":self.mash.level,"control":self.mash.control},
             "linuxSkipped": if self.sign_in {json!([])} else {json!(["account"])},
         }))
     }
@@ -245,7 +168,7 @@ impl Flow {
 
     fn settle(
         &mut self,
-        begin: &Begin,
+        _begin: &Begin,
         result: pm_services::Result<Completion>,
     ) -> pm_services::Result<()> {
         // A completion without its durable marker is not completion: the
@@ -265,9 +188,23 @@ impl Flow {
             }
             result => result,
         };
-        let completion = self.onboarding.settle(begin, result)?;
-        self.completion = Some(completion);
-        Ok(())
+        match result {
+            Ok(completion) => {
+                self.onboarding.step = Step::Complete;
+                self.onboarding.first_run_pending = false;
+                self.completion = Some(completion);
+                Ok(())
+            }
+            Err(error) => {
+                let mut reset = Onboarding::new(self.onboarding.first_run_pending);
+                reset.welcome();
+                while reset.step != Step::Workspace {
+                    let _ = reset.advance();
+                }
+                self.onboarding = reset;
+                Err(error)
+            }
+        }
     }
 
     /// The current step as a shared Welcome frame.
@@ -278,7 +215,7 @@ impl Flow {
             ..Default::default()
         };
         frame.back = match self.onboarding.step {
-            Step::Mashup | Step::Account | Step::Agent | Step::Transcription | Step::Workspace => {
+            Step::Account | Step::Agent | Step::Transcription | Step::Workspace => {
                 Some("Back".into())
             }
             _ => None,
@@ -292,14 +229,14 @@ impl Flow {
                 frame.line = "Choose how you want to edit and work with an assistant.".into();
                 frame.outline = Some(Outline {
                     steps: vec![
+                        "Account".into(),
                         "Agent".into(),
-                        "Interface".into(),
                         "Speech".into(),
                         "Workspace".into(),
                     ],
                     notes: vec![
+                        "Optional sign-in".into(),
                         "Optional assistant".into(),
-                        "How you edit".into(),
                         "Local transcription".into(),
                         "Start clean".into(),
                     ],
@@ -308,65 +245,10 @@ impl Flow {
                 frame.buttons = vec![Button::new("continue", "Continue")];
                 frame.default = Some("continue".into());
             }
-            Step::InterfaceIntro => return mash::intro_frame(Outline::default()),
-            Step::Purpose => return mash::purpose_frame(&self.mash, Outline::default()),
-            Step::Expertise => return mash::expertise_frame(&self.mash, Outline::default()),
-            Step::SwitchFrom => return mash::switch_frame(&self.mash, Outline::default()),
-            Step::Mashup if self.agent.is_some() => {
-                let agent = self.agent.as_ref().unwrap();
-                let mut draft = self.mash.clone();
-                draft.sent = false;
-                let mut editor = mash::mashup_frame(
-                    &draft,
-                    &agent.provider,
-                    &Default::default(),
-                    false,
-                    Outline::default(),
-                );
-                editor.line = "Send this request when your first project opens. If the provider needs sign-in, the request will wait in the Agent panel.".into();
-                editor.buttons = vec![Button::new("skip", "Skip")];
-                if draft.has_answers() {
-                    editor.buttons.insert(0, Button::new("send", "Send when project opens"));
-                }
-                editor.default = None;
-                if let Some(request) = &mut editor.request {
-                    if !self.aero_available() {
-                        request.models.retain(|row| row.action != "choose:aero:");
-                    }
-                    request.can_send = draft.has_answers();
-                }
-                return editor;
-            }
-            Step::Mashup => {
-                frame.eyebrow = Some("Timeline".into());
-                frame.title = "Choose your timeline".into();
-                frame.line = "Choose a starting layout for new projects. You can switch layouts in the timeline.".into();
-                frame.cards = true;
-                frame.choices = vec![
-                    WelcomeChoice {
-                        id: "layers".into(),
-                        label: "Layers".into(),
-                        detail: Some("Stacked layers, keyframes and effects.".into()),
-                        badge: Some("Recommended".into()),
-                        ..Default::default()
-                    },
-                    WelcomeChoice {
-                        id: "tracks".into(),
-                        label: "Tracks".into(),
-                        detail: Some("Video-editing tracks and clips.".into()),
-                        ..Default::default()
-                    },
-                ];
-                frame.chosen = Some(match self.timeline {
-                    Timeline::Layers => "layers".into(),
-                    Timeline::Tracks => "tracks".into(),
-                });
-                frame.buttons = vec![Button::new("continue", "Continue")];
-                frame.default = Some("continue".into());
-            }
             Step::Account if !self.cloud_available => {
                 frame.title = "Continue without an account".into();
-                frame.line = "This build is offline. You can edit and export on this computer.".into();
+                frame.line =
+                    "This build is offline. You can edit and export on this computer.".into();
                 frame.buttons = vec![Button::new("continue", "Continue")];
                 frame.default = Some("continue".into());
             }
@@ -517,74 +399,54 @@ fn save(
     profile: PathBuf,
     kernel: Option<pm_kernel::KernelHandle>,
 ) -> pm_services::Result<Completion> {
-    let mut host = LinuxHost { profile, kernel };
-    let mut completion = execute(&mut host, begin)?;
-    if completion.marker_written
-        && let Some(model) = begin.choice.raw["speechModels"][0].as_str()
-        && let Err(error) = host.download_transcription(model)
+    let mut warnings = Vec::new();
+    let record = &begin.choice.raw;
+    if let Some(kernel) = &kernel
+        && let Some(provider) = record["agent"]["provider"].as_str()
     {
-        completion.warnings.push(error.code);
-    }
-    Ok(completion)
-}
-
-struct LinuxHost {
-    profile: PathBuf,
-    kernel: Option<pm_kernel::KernelHandle>,
-}
-
-impl OnboardingHost for LinuxHost {
-    fn create_editor(&mut self) -> pm_services::Result<()> {
-        Ok(())
-    }
-    fn timeline(&mut self, _timeline: Timeline) -> pm_services::Result<()> {
-        Ok(())
-    }
-    fn agent(&mut self, _agent: &Agent) -> pm_services::Result<()> {
-        // Persist along with the marker so a failed preference write can be retried.
-        Ok(())
-    }
-    fn import_workspace(&mut self) -> pm_services::Result<()> {
-        Err(ServiceError::message(
-            ServiceErrorCode::Unavailable,
-            IMPORT_UNAVAILABLE,
-        ))
-    }
-    fn completed(&mut self, record: &Value) -> pm_services::Result<()> {
-        if let Some(kernel) = &self.kernel
-            && let Some(provider) = record["agent"]["provider"].as_str()
-        {
-            crate::linux::project::attachment(kernel, &self.profile)
-                .wait()
-                .map_err(|e| ServiceError::new(ServiceErrorCode::Unavailable, e))?;
-            let saved = kernel
-                .state_transaction(pm_kernel::state::StateTransaction {
-                    ops: vec![pm_kernel::state::StateOp::Setting {
-                        key: "agentProvider".into(),
-                        value: Some(provider.into()),
-                    }],
-                    ..Default::default()
-                })
-                .wait();
-            if !matches!(saved, Some(Ok(_))) {
-                return Err(ServiceError::message(
-                    ServiceErrorCode::Unavailable,
-                    "Could not save the assistant preference",
-                ));
-            }
+        crate::linux::project::attachment(kernel, &profile)
+            .wait()
+            .map_err(|e| ServiceError::new(ServiceErrorCode::Unavailable, e))?;
+        let saved = kernel
+            .state_transaction(pm_kernel::state::StateTransaction {
+                ops: vec![pm_kernel::state::StateOp::Setting {
+                    key: "agentProvider".into(),
+                    value: Some(provider.into()),
+                }],
+                ..Default::default()
+            })
+            .wait();
+        if !matches!(saved, Some(Ok(_))) {
+            return Err(ServiceError::message(
+                ServiceErrorCode::Unavailable,
+                "Could not save the assistant preference",
+            ));
         }
-        std::fs::create_dir_all(&self.profile)?;
-        crate::first_run_plan::write_marker(&self.profile, record).map_err(Into::into)
     }
-    fn download_transcription(&mut self, model_id: &str) -> pm_services::Result<()> {
-        let store = crate::transcription::store().ok_or_else(|| {
-            ServiceError::message(ServiceErrorCode::Unavailable, TRANSCRIPTION_SETUP)
-        })?;
-        store
-            .set_source(pm_transcribe::store::Source::Local)
-            .and_then(|_| store.download(model_id))
-            .map_err(|e| ServiceError::message(ServiceErrorCode::Unavailable, e))
+    let marker_written = std::fs::create_dir_all(&profile)
+        .and_then(|_| crate::first_run_plan::write_marker(&profile, record))
+        .is_ok();
+    if !marker_written {
+        warnings.push(ServiceErrorCode::Unknown);
+    } else if let Some(model) = record["speechModels"][0].as_str()
+        && let Err(error) = download_transcription(model)
+    {
+        warnings.push(error.code);
     }
+    Ok(Completion {
+        marker_written,
+        warnings,
+    })
+}
+
+fn download_transcription(model_id: &str) -> pm_services::Result<()> {
+    let store = crate::transcription::store().ok_or_else(|| {
+        ServiceError::message(ServiceErrorCode::Unavailable, TRANSCRIPTION_SETUP)
+    })?;
+    store
+        .set_source(pm_transcribe::store::Source::Local)
+        .and_then(|_| store.download(model_id))
+        .map_err(|e| ServiceError::message(ServiceErrorCode::Unavailable, e))
 }
 
 /// Seed a newly created project's layout once. Existing projects and authored
@@ -611,7 +473,7 @@ pub(crate) fn apply_timeline_default(
         }
         let mut timeline = next.timeline.as_object().cloned().unwrap_or_default();
         timeline.insert("mode", "tracks".into());
-        next.timeline = pm_model::Value::Object(timeline);
+        next.timeline = std::sync::Arc::new(pm_model::Value::Object(timeline));
         let result = kernel
             .state_transaction(StateTransaction {
                 expected_revision: Some(state.revision),
@@ -669,26 +531,24 @@ pub fn open(
             let kernel = kernel.clone();
             let flow = flow.clone();
             cx.spawn(async move |cx| {
-                let (begin, result) = cx.background_spawn(async move {
-                    let result = save(&begin, profile, Some(kernel));
-                    (begin, result)
-                }).await;
+                let (begin, result) = cx
+                    .background_spawn(async move {
+                        let result = save(&begin, profile, Some(kernel));
+                        (begin, result)
+                    })
+                    .await;
                 cx.update(|cx| {
                     let mut state = flow.borrow_mut();
                     if state.settle(&begin, result).is_err() {
                         state.error = Some("Could not save your preferences. Check that the profile is writable and try again.".into());
                     }
                     present(window, &state, cx);
-                    if state.completion().is_some() {
-                        if let Some(agent) = &state.agent {
-                            mash::note_request(mash::record(&state.mash, &agent.provider));
-                        }
-                        if state.sign_in {
-                            cx.defer(crate::cloud::sign_in);
-                        }
+                    if state.completion().is_some() && state.sign_in {
+                        cx.defer(crate::cloud::sign_in);
                     }
                 });
-            }).detach();
+            })
+            .detach();
         } else if matches!(state.action(id), Ok(true)) {
             present(window, &state, cx);
         }
@@ -720,8 +580,6 @@ mod tests {
         assert!(flow.frame().sign_in.is_none());
         assert!(matches!(flow.action("choose:none"), Ok(true)));
         assert!(matches!(flow.action("continue"), Ok(true)));
-        assert_eq!(flow.onboarding.step, Step::InterfaceIntro);
-        assert!(flow.action("skip").unwrap());
         assert_eq!(flow.onboarding.step, Step::Transcription);
         assert!(flow.frame().line.contains("Settings › Transcription"));
         assert!(matches!(flow.action("continue"), Ok(true)));
@@ -746,14 +604,7 @@ mod tests {
         let profile = temp.path().join("blocked-profile");
         std::fs::write(&profile, b"not a directory").unwrap();
         let mut flow = Flow::new(profile.clone(), true);
-        for action in [
-            "continue",
-            "continue",
-            "choose:none",
-            "continue",
-            "skip",
-            "continue",
-        ] {
+        for action in ["continue", "continue", "choose:none", "continue", "continue"] {
             assert!(matches!(flow.action(action), Ok(true)), "{action}");
         }
         assert_eq!(flow.onboarding.step, Step::Workspace);
@@ -784,14 +635,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let profile = temp.path().join("profile");
         let mut flow = Flow::new(profile.clone(), true);
-        for action in [
-            "continue",
-            "continue",
-            "choose:none",
-            "continue",
-            "skip",
-            "continue",
-        ] {
+        for action in ["continue", "continue", "choose:none", "continue", "continue"] {
             assert!(matches!(flow.action(action), Ok(true)), "{action}");
         }
         assert_eq!(flow.onboarding.step, Step::Workspace);

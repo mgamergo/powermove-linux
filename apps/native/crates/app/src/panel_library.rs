@@ -525,7 +525,7 @@ impl PanelLibrary {
             editor.update(cx, |e, cx| e.delete_workspace_now(id, name, cx));
             return;
         }
-        let sheet_window = crate::platform::ns_window(window)
+        let sheet_window = pm_shell::appkit::ns_window(window)
             .unwrap_or_else(|| editor.read(cx).host.borrow().window.clone());
         let this = cx.entity().downgrade();
         let on_confirm = Box::new(move |cx: &mut App| {
@@ -543,7 +543,7 @@ impl PanelLibrary {
         };
         let now = std::time::Instant::now();
         let skip_confirm = self.should_skip_delete_confirm(now);
-        let sheet_window = crate::platform::ns_window(window)
+        let sheet_window = pm_shell::appkit::ns_window(window)
             .unwrap_or_else(|| editor.read(cx).host.borrow().window.clone());
         if let Some(ext_id) = command.strip_prefix("extensionArchive.") {
             if skip_confirm {
@@ -653,7 +653,7 @@ impl PanelLibrary {
         cx: &mut Context<Self>,
     ) -> Option<Entity<pm_shell::native_control::NativeControl>> {
         use pm_shell::native_control::{ControlSpec, Kind, NativeControl};
-        crate::platform::ns_window(window)?;
+        pm_shell::appkit::ns_window(window)?;
         let key = format!("{command}|{title}");
         if !self.buttons.contains_key(&key) {
             let prefix = format!("{command}|");
@@ -859,9 +859,8 @@ impl PanelLibrary {
                 .get(&card.id)
                 .map(|(id, _)| id.clone())
                 .or_else(|| {
-                    e.extensions
-                        .surfaces
-                        .contains_key(&card.id)
+                    (e.extensions.surfaces.contains_key(&card.id)
+                        || e.extensions.deferred_surfaces.contains_key(&card.id))
                         .then(|| card.id.clone())
                 })
                 .or_else(|| {
@@ -1159,7 +1158,9 @@ impl Render for PanelLibrary {
             .pt(px(m.toolbar))
             .px(px(st.sidebar_inset))
             .pb(px(st.sidebar_inset))
-            .bg(pm_shell::view::tint(ground, ground_alpha))
+            // Translucent: Settings' sidebar material shows through (set up
+            // under the window by `settings_family_chrome`); solid otherwise.
+            .when(!t.translucent(), |d| d.bg(pm_shell::view::tint(ground, ground_alpha)))
             .children(self.search.clone().map(|field| div().mb(px(t.space.md)).child(field)));
         for page in Page::ALL {
             let heading = match page {
@@ -2205,7 +2206,7 @@ impl Controller {
             })
             .collect();
         if let Some(host) = &self.extensions.host {
-            for surface in host.surfaces() {
+            for surface in host.surfaces().into_iter().filter(|s| s["hasPanel"] == true) {
                 let Some(id) = surface["id"].as_str() else {
                     continue;
                 };
@@ -2252,7 +2253,7 @@ impl Controller {
             .and_then(|host| {
                 host.surfaces()
                     .into_iter()
-                    .find(|s| s["id"].as_str() == Some(replacement_id))
+                    .find(|s| s["hasPanel"] == true && s["id"].as_str() == Some(replacement_id))
             });
         let registered = v4_surface.is_some()
             || cards(self, None)
@@ -2353,9 +2354,6 @@ impl Controller {
             .panel_replacements
             .insert(builtin_id.to_owned(), replacement_id.to_owned());
         self.remember_replacement(builtin_id, Some(replacement_id), cx);
-        if let Some(editor) = self.shell.as_ref().and_then(WeakEntity::upgrade) {
-            editor.update(cx, |_, cx| cx.notify());
-        }
         if let Some(editor) = self.shell.as_ref().and_then(WeakEntity::upgrade) {
             editor.update(cx, |_, cx| cx.notify());
         }
@@ -2479,6 +2477,7 @@ impl Controller {
             .map(|host| {
                 host.surfaces()
                     .into_iter()
+                    .filter(|s| s["hasPanel"] == true)
                     .filter_map(|s| s["id"].as_str().map(str::to_owned))
                     .collect()
             })
@@ -2674,9 +2673,9 @@ fn open_library(editor: Entity<Controller>, cx: &mut App) {
                 size(px(st.window_width), px(st.window_default_height)),
             )))),
         |window, cx| {
-            if tokens.translucent() {
-                pm_shell::window_backdrop(window, &tokens);
-            }
+            // Settings' frame: the traffic lights on the title's line and the
+            // system sidebar material under the source list.
+            pm_shell::settings_family_chrome(window, &tokens, st.sidebar);
             cx.new(|cx| {
                 // Follows the editor: panels, workspaces, what's open
                 // (the layout lives in the shell's editor view).

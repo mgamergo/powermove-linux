@@ -211,7 +211,7 @@ fn originals<'a>(
 }
 
 #[cfg(target_os = "linux")]
-fn originals<'a>(
+pub(crate) fn originals<'a>(
     published: &Published,
     profile: &Path,
     ids: impl IntoIterator<Item = &'a str>,
@@ -753,7 +753,7 @@ impl Controller {
         let settings = self.builtins.windows.get("settings").copied();
         let window = settings
             .and_then(|h| {
-                h.update(cx, |_, w, _| crate::platform::ns_window(w))
+                h.update(cx, |_, w, _| pm_shell::appkit::ns_window(w))
                     .ok()
                     .flatten()
             })
@@ -782,6 +782,7 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pm_captions::generate::segment_words;
     use serde_json::json;
     #[test]
     fn selection_and_edit_keep_their_own_word_boundary_rules() {
@@ -810,7 +811,6 @@ mod tests {
         assert_eq!(texts(false), ["half", "spoken", "edge"]);
         assert_eq!(texts(true), ["spoken"]);
     }
-
     #[test]
     fn only_selected_clips_with_media_are_captionable() {
         let comp = json!({"layers":[

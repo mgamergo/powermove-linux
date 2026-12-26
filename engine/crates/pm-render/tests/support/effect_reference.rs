@@ -1,12 +1,29 @@
-//! The effects and transitions gate applies the independent f64 operations
-//! from pm-reference to the same isolated layers, geometry and SVG samples
-//! as the base reference. Grain and Displace remain unsupported.
+//! Reference frames of documents for the quality gates
+//! (docs/engine/gate-policy.md).
+//!
+//! Authored values (keyframes, world matrices, anchors, opacity, blend
+//! names, colors, fills) are evaluated by `pm-eval`, whose own gates keep
+//! them exact. Coverage, compositing and color math come from
+//! `pm-reference`, never from the engine's renderer. The reading of the
+//! document is shared with the engine (`plan::derived_scale`,
+//! `normalize_fill`, `project_color`, `blend_mode`, `has_masks`,
+//! `vector::level2`): a bug there would be in both, which the interior
+//! check against today's capture still catches.
+//!
+//! Modelled so far: the composition background (solid, linear and radial
+//! gradients, none), 2D solid layers (world matrix, size anchor, opacity,
+//! blend mode, radius) and 2D shape layers (shapes and editable paths:
+//! fills and strokes) in projects that composite in E, with their built-in
+//! effects (`pm_reference::effects`, from the kernel's GLSL; Grain and
+//! Displace excepted).
+//! SVG paths, gradients, normal groups and clips use independent f64 paint
+//! on a 16× grid. Unsupported SVG constructs use separate resvg 32× samples;
+//! their RGBA8 paint quantization remains a reference limitation. Other image
+//! layers and unmodelled content leave their affected footprint unreferenced
+//! (NaN), or the whole frame when that footprint cannot be bounded. The comparator judges unreferenced
+//! pixels against today's capture until the lane that owns that content
+//! models it here (gate-policy.md, "Who converts what").
 
-use super::super::mask_reference;
-use super::{
-    content_pixels, footprint, gradient, hex, isolated_own_layer, reference_blend, svg_pixels,
-    svg_source, unreference,
-};
 use pm_eval::node;
 use pm_eval::{Comp, Evaluator, Scope};
 use pm_model::{Document, Node};
@@ -15,6 +32,11 @@ use pm_reference::compare::{Class, classify};
 use pm_reference::composite::{Blend, Rgba, blend, scale};
 use pm_reference::effects::Open;
 use pm_render::AssetResolver;
+
+use super::reference::{
+    content_pixels, footprint, gradient, hex, isolated_own_layer, reference_blend, svg_pixels,
+    svg_source, unreference,
+};
 
 /// A proof variant for one layer's effects (L6): only the layer at `index`
 /// draws, at full opacity, normal blend, without motion blur, transitions
@@ -461,7 +483,7 @@ fn draw(
         }
         // Masks (at the center time), from the mask reference.
         if let Some((mask, band)) =
-            mask_reference::layer_mask(&mut scope, layer, seconds, scaled, w, h)?
+            super::mask_reference::layer_mask(&mut scope, layer, seconds, scaled, w, h)?
         {
             for (i, p) in layer_px.iter_mut().enumerate() {
                 p.0 = scale(p.0, mask[i]);

@@ -16,8 +16,9 @@ use pm_gpu::{Target, TargetPool};
 use pm_protocol::color::{Precision, WorkingEncoding};
 use pm_protocol::definitions::DefinitionKind;
 
+use super::bounds::SourceLevels;
 use super::plan::{Binding, EffectStep, Param, TransitionStep};
-use super::program::{Call, GpuProgram, active};
+use super::program::{Call, GpuProgram};
 use super::watchdog::{FrameTimer, Span, Subject};
 use super::{Effects, SimpleOp};
 use crate::capability::{Feature, Unsupported};
@@ -149,13 +150,12 @@ fn f(values: &[f64]) -> Call {
 }
 
 /// Shared named-uniform transport for effects and extension fragment layers.
-pub(crate) fn stop_calls(key: &str, stops: &super::plan::StopBindings) -> Vec<(String, Call)> {
-    let mut calls = vec![(format!("u_{key}Count"), f(&[stops.count as f64]))];
+pub(crate) fn stop_calls(key:&str, stops:&super::plan::StopBindings)->Vec<(String,Call)> {
+    let mut calls=vec![(format!("u_{key}Count"),f(&[stops.count as f64]))];
     for i in 0..16 {
-        calls.push((format!("u_{key}P{i}"), f(&[stops.positions[i]])));
-        calls.push((format!("u_{key}C{i}"), f(&stops.colors[i])));
-    }
-    calls
+        calls.push((format!("u_{key}P{i}"),f(&[stops.positions[i]])));
+        calls.push((format!("u_{key}C{i}"),f(&stops.colors[i])));
+    } calls
 }
 
 /// `setParam`: the named uniform when the program has it active (GL's
@@ -163,18 +163,14 @@ pub(crate) fn stop_calls(key: &str, stops: &super::plan::StopBindings) -> Vec<(S
 /// alias.
 fn param_calls(program: &GpuProgram, params: &[Param], calls: &mut Vec<(String, Call)>) {
     for (index, p) in params.iter().enumerate() {
-        if let Binding::Stops(ref stops) = p.value {
-            calls.extend(stop_calls(&p.key, stops));
-            continue;
-        }
-        let named = format!("u_{}", p.key);
-        let name = if active(program.fragment_block.as_ref(), &named)
-            || active(program.vertex_block.as_ref(), &named)
-        {
-            named
-        } else {
-            format!("{}{index}", if p.color { "u_c" } else { "u_p" })
-        };
+        if let Binding::Stops(ref stops)=p.value {calls.extend(stop_calls(&p.key,stops));continue;}
+        let name = super::param_uniform(
+            &p.key,
+            index,
+            p.color,
+            program.fragment_block.as_ref(),
+            program.vertex_block.as_ref(),
+        );
         let call = match p.value {
             Binding::Stops(_) => unreachable!("stop collections bind named uniforms above"),
             Binding::Float(v) => f(&[v]),
@@ -190,10 +186,7 @@ fn param_calls(program: &GpuProgram, params: &[Param], calls: &mut Vec<(String, 
 /// `shader_layers::fallback::call`).
 fn runner_param_calls(params: &[Param], calls: &mut Vec<(String, Call)>) {
     for (index, p) in params.iter().enumerate() {
-        if let Binding::Stops(ref stops) = p.value {
-            calls.extend(stop_calls(&p.key, stops));
-            continue;
-        }
+        if let Binding::Stops(ref stops)=p.value {calls.extend(stop_calls(&p.key,stops));continue;}
         let name = format!("u_{}|{}{index}", p.key, if p.color { "u_c" } else { "u_p" });
         let call = match p.value {
             Binding::Stops(_) => unreachable!("stop collections bind named uniforms above"),
@@ -456,6 +449,53 @@ impl<'c> Gpu<'c> {
         }
     }
 
+    /// `source` with the reduced levels a pass samples. One texture serves
+    /// every such pass of the frame: the passes run in the order they are
+    /// recorded, and each has its levels written just before it.
+    fn reduced(&mut self, source: Target, levels: SourceLevels, lod: u32) -> Target {
+        if levels == SourceLevels::Full {
+            return source;
+        }
+        let fits = |t: &&Target| {
+            t.texture.size() == source.texture.size() && t.format() == source.format()
+        };
+        let texture = match self.effects.reduced.as_ref().filter(fits) {
+            Some(kept) => kept.texture.clone(),
+            None => {
+                let new = Target::with_mips(
+                    self.device,
+                    "pm spatial effect mips",
+                    source.width(),
+                    source.height(),
+                    source.format(),
+                    pm_gpu::target::working_usage(),
+                );
+                self.effects.reduced.insert(new).texture.clone()
+            }
+        };
+        let count = match levels {
+            SourceLevels::Reduced => (lod + 1).min(texture.mip_level_count()),
+            _ => {
+                self.encoder.copy_texture_to_texture(
+                    source.texture.as_image_copy(),
+                    texture.as_image_copy(),
+                    source.texture.size(),
+                );
+                texture.mip_level_count()
+            }
+        };
+        self.effects
+            .mips
+            .get_or_insert_with(|| crate::sampling::gpu::Resampler::new(self.device))
+            .fill_mips_from(self.device, self.encoder, &source.texture, &texture, count);
+        // A pass samples no level above `count`, so none is left stale in it.
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            mip_level_count: Some(count),
+            ..Default::default()
+        });
+        Target { texture, view }
+    }
+
     /// An exact copy of `source` in a new working target.
     pub(crate) fn copy_of(&mut self, source: &Target) -> Target {
         let out = self.take(source.width(), source.height());
@@ -472,23 +512,33 @@ impl<'c> Gpu<'c> {
     }
 
     /// `input` in E (a new target), or `input` itself in Standard.
-    fn encode_e(&mut self, input: &Target, working: WorkingEncoding) -> Target {
+    fn encode_e(
+        &mut self,
+        input: &Target,
+        working: WorkingEncoding,
+        clip: Option<super::bounds::Rect>,
+    ) -> Target {
         if working == WorkingEncoding::Standard {
             return input.clone();
         }
         let out = self.take(input.width(), input.height());
-        self.simple_pass(SimpleOp::EncodeE, input, &out);
+        self.simple_pass(SimpleOp::EncodeE, input, &out, clip);
         self.taken.push(out.clone());
         out
     }
 
     /// `result` (in E) back in the working encoding.
-    fn decode_e(&mut self, result: Target, working: WorkingEncoding) -> Target {
+    fn decode_e(
+        &mut self,
+        result: Target,
+        working: WorkingEncoding,
+        clip: Option<super::bounds::Rect>,
+    ) -> Target {
         if working == WorkingEncoding::Standard {
             return result;
         }
         let out = self.take(result.width(), result.height());
-        self.simple_pass(SimpleOp::DecodeE, &result, &out);
+        self.simple_pass(SimpleOp::DecodeE, &result, &out, clip);
         // Read only by the decode.
         self.retire(result);
         out
@@ -507,13 +557,14 @@ impl<'c> Gpu<'c> {
         coordinates: ([f64; 4], [f64; 2], [f64; 2]),
         working: WorkingEncoding,
     ) -> Option<Target> {
-        let input = self.encode_e(input, working);
+        let input_clip = self.content.filter(|_| self.effects.scissor_passes);
+        let input = self.encode_e(input, working, input_clip);
         let mut ready = self.inputs.clone();
         for r in &mut ready {
-            r.target = self.encode_e(&r.target, working);
+            r.target = self.encode_e(&r.target, working, None);
         }
         self.inputs = ready;
-        let backdrop = backdrop.map(|b| self.encode_e(b, working));
+        let backdrop = backdrop.map(|b| self.encode_e(b, working, None));
         let mut current: Option<Target> = None;
         // Where the running output can be non-zero: the input's content,
         // grown by each zero-preserving step's reach; lost at the first
@@ -525,7 +576,7 @@ impl<'c> Gpu<'c> {
         for step in steps {
             let scissor = bounds.and_then(|input| {
                 let definition = self.effects.get(DefinitionKind::Effect, &step.definition)?;
-                super::bounds::scissors(step, definition, input, size)
+                super::bounds::scissors(step, definition, input, size, coordinates.1)
             });
             bounds = scissor.as_ref().map(|s| s.output);
             let from = current.as_ref().unwrap_or(&input).clone();
@@ -558,14 +609,15 @@ impl<'c> Gpu<'c> {
         }
         // DecodeE is a same-coordinate textureLoad and maps +0 to +0.
         self.output_bounds = output_bounds;
-        current.map(|r| self.decode_e(r, working))
+        let decode_clip = output_bounds.map(|b| b.0);
+        current.map(|r| self.decode_e(r, working, decode_clip))
     }
 
-    fn fallback(&mut self, layer: &str, definition: &str) {
+    fn fallback(&mut self, layer: &str, definition: &str, failure: &pm_glsl::Failure) {
         self.unsupported.push(Unsupported {
             composition: None,
             layer: Some(layer.to_owned()),
-            feature: Feature::ShaderFallback(definition.to_owned()),
+            feature: Feature::of_failure(definition, failure),
         });
     }
 
@@ -595,7 +647,7 @@ impl<'c> Gpu<'c> {
             // WebGL draws it and the engine cannot: the fallback runner
             // draws it when one is attached, else the frame routes.
             if !self.effects.fallback.runner {
-                self.fallback(layer, &step.definition);
+                self.fallback(layer, &step.definition, &failure);
                 return None;
             }
             // Another implementation draws it: the chain's bounds end here.
@@ -611,7 +663,7 @@ impl<'c> Gpu<'c> {
             )?;
             if step.clamp {
                 let clamped = self.take(w, h);
-                self.simple_pass(SimpleOp::Clamp, &result, &clamped);
+                self.simple_pass(SimpleOp::Clamp, &result, &clamped, None);
                 // Read only by the clamp.
                 let unclamped = std::mem::replace(&mut result, clamped);
                 self.retire(unclamped);
@@ -713,29 +765,13 @@ impl<'c> Gpu<'c> {
             if step.spatial.is_some_and(|s| s.lod > 0)
                 && !(pass > 0 && step.spatial.is_some_and(|s| s.grid.is_some()))
             {
-                let mut pyramid = Target::with_mips(
-                    device,
-                    "pm spatial effect mips",
-                    previous.width(),
-                    previous.height(),
-                    format,
-                    pm_gpu::target::working_usage(),
-                );
-                self.encoder.copy_texture_to_texture(
-                    previous.texture.as_image_copy(),
-                    pyramid.texture.as_image_copy(),
-                    previous.texture.size(),
-                );
-                let mips = self
+                let levels = self
                     .effects
-                    .mips
-                    .get_or_insert_with(|| crate::sampling::gpu::Resampler::new(device));
-                mips.fill_mips(device, self.encoder, &pyramid.texture);
-                pyramid.view = pyramid.texture.create_view(&Default::default());
-                // The encoder retains sampled resources through submission.
-                // This private pyramid was never charged to TargetPool and its
-                // all-mip sampling view must never become a working attachment.
-                previous = pyramid;
+                    .get(DefinitionKind::Effect, &step.definition)
+                    .map_or(SourceLevels::Any, |d| {
+                        super::bounds::source_levels(step, d, pass)
+                    });
+                previous = self.reduced(previous, levels, step.spatial.map_or(0, |s| s.lod));
             }
             let mut units = vec![
                 Some(&previous),
@@ -877,9 +913,7 @@ impl<'c> Gpu<'c> {
             let clips = match bounds {
                 Some(bounds) => {
                     pm_perf::bump(pm_perf::Counter::EffectScissorHits);
-                    let rects = bounds
-                        .packed
-                        .as_ref()
+                    let rects = bounds.packed.as_ref()
                         .and_then(|packed| packed.get(pass as usize).copied())
                         .unwrap_or([bounds.output, EMPTY]);
                     Some(rects.map(|r| clip.map_or(r, |clip| super::bounds::intersect(clip, r))))
@@ -896,11 +930,11 @@ impl<'c> Gpu<'c> {
                 &units,
                 &out,
                 clips,
-                pass == 6
+                (1..=6).contains(&pass)
                     && scissor
                         .as_ref()
                         .is_some_and(|bounds| bounds.packed.is_some())
-                    && ["highQuality", "dispersion"].iter().all(|key| {
+                    && ["highQuality", "dispersion", "angle"].iter().all(|key| {
                         step.params.iter().any(|p| {
                             p.key == *key
                                 && matches!(p.value, Binding::Float(v) if v.to_bits() == 0)
@@ -930,7 +964,7 @@ impl<'c> Gpu<'c> {
         }
         if step.clamp {
             let clamped = self.take(w, h);
-            self.simple_pass(SimpleOp::Clamp, &result, &clamped);
+            self.simple_pass(SimpleOp::Clamp, &result, &clamped, scissor.as_ref().map(|s| s.output));
             // Read only by the clamp.
             let unclamped = std::mem::replace(&mut result, clamped);
             self.retire(unclamped);
@@ -956,7 +990,7 @@ impl<'c> Gpu<'c> {
                 .program(device, DefinitionKind::Transition, &step.definition, format)
         {
             if !self.effects.fallback.runner {
-                self.fallback(layer, &step.definition);
+                self.fallback(layer, &step.definition, &failure);
                 return None;
             }
             return self.runner_transition(layer, step, before, with_layer, time, failure);
@@ -1218,6 +1252,7 @@ impl<'c> Gpu<'c> {
                 label: Some("pm frame (after a fallback readback)"),
             }),
         );
+        self.effects.recorded.reset();
         self.effects.uniforms.flush(queue);
         queue.submit([done.finish()]);
         let mut pixels = Vec::with_capacity(textures.len());
@@ -1370,7 +1405,7 @@ impl<'c> Gpu<'c> {
         units: &[Option<&Target>],
         out: &Target,
         clips: Option<[super::bounds::Rect; 2]>,
-        glow_blur: bool,
+        packed_glow: bool,
     ) {
         let device = self.device;
         let queue = self.queue;
@@ -1449,20 +1484,24 @@ impl<'c> Gpu<'c> {
             layout: &program.fragment_layout,
             entries: &entries,
         });
-        let mut vertex_entries = Vec::new();
-        if let (Some(block), Some(b)) = (&program.vertex_block, &vertex_buffer) {
-            vertex_entries.push(wgpu::BindGroupEntry {
-                binding: block.binding,
-                resource: range(b),
-            });
-        }
-        let vertex = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("pm legacy vertex"),
-            layout: &program.vertex_layout,
-            entries: &vertex_entries,
-        });
-        let optimized = glow_blur
-            .then(|| program.glow_blur_pipeline(device, format))
+        let vertex = if let Some(cached) = &program.empty_vertex_bind {
+            cached.clone()
+        } else {
+            let mut vertex_entries = Vec::new();
+            if let (Some(block), Some(b)) = (&program.vertex_block, &vertex_buffer) {
+                vertex_entries.push(wgpu::BindGroupEntry {
+                    binding: block.binding,
+                    resource: range(b),
+                });
+            }
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("pm legacy vertex"),
+                layout: &program.vertex_layout,
+                entries: &vertex_entries,
+            })
+        };
+        let optimized = packed_glow
+            .then(|| program.packed_glow_pipeline(device, format))
             .flatten()
             .cloned();
         let pipeline = optimized.unwrap_or_else(|| {
@@ -1495,7 +1534,13 @@ impl<'c> Gpu<'c> {
 
     /// A per-pixel pass of `source` into `out`: `clamp: true` (0..1), or
     /// the E encode and decode around legacy programs.
-    fn simple_pass(&mut self, op: SimpleOp, source: &Target, out: &Target) {
+    fn simple_pass(
+        &mut self,
+        op: SimpleOp,
+        source: &Target,
+        out: &Target,
+        clip: Option<super::bounds::Rect>,
+    ) {
         crate::slices::point(
             self.effects,
             self.device,
@@ -1503,8 +1548,7 @@ impl<'c> Gpu<'c> {
             self.encoder,
             crate::slices::Class::Effect,
         );
-        let pipeline = self.effects.simple_pipeline(self.device, op, out.format());
-        let layout = pipeline.get_bind_group_layout(0);
+        let (pipeline, layout) = self.effects.simple_pipeline(self.device, op, out.format());
         let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pm effect pixel pass"),
             layout: &layout,
@@ -1521,7 +1565,16 @@ impl<'c> Gpu<'c> {
         );
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &group, &[]);
-        pass.draw(0..4, 0..1);
+        if let Some((x, y, cw, ch)) = clip {
+            let cw = cw.min(out.width().saturating_sub(x));
+            let ch = ch.min(out.height().saturating_sub(y));
+            if cw > 0 && ch > 0 {
+                pass.set_scissor_rect(x, y, cw, ch);
+                pass.draw(0..4, 0..1);
+            }
+        } else {
+            pass.draw(0..4, 0..1);
+        }
     }
 }
 
@@ -1532,7 +1585,8 @@ pub(crate) struct Chain {
     pub inputs: Vec<super::resources::Producer>,
     pub layer: String,
     pub steps: Vec<EffectStep>,
-    /// `u_time`: the level's time in seconds.
+    /// `u_time`: the level's time in seconds, or zero when no step reads the
+    /// clock (`Effects::chain_time`).
     pub time: f64,
     /// The steps' program sources (a hot reload changes the key).
     pub sources: Vec<Option<pm_glsl::Key>>,
@@ -1544,14 +1598,6 @@ pub(crate) struct Chain {
 }
 
 impl EffectPasses for Chain {
-    fn uses_intermediate_grid(&self) -> bool {
-        // These passes can pack reduced-resolution tiles next to each other
-        // and combine the result with the original on the last pass.
-        self.steps
-            .iter()
-            .any(|step| step.passes > 1 && step.keep_orig)
-    }
-
     fn preserves_zero(&self) -> bool {
         self.zero_preserving && self.inputs.is_empty()
     }
@@ -1715,12 +1761,12 @@ impl TransitionPasses for Transition {
     ) -> Result<Option<Target>, String> {
         let working = cx.working;
         let mut gpu = Gpu::of(cx).ok_or("the transition needs the renderer that prepared it")?;
-        let b = gpu.encode_e(before.target, working);
-        let w = gpu.encode_e(with_layer.target, working);
+        let b = gpu.encode_e(before.target, working, None);
+        let w = gpu.encode_e(with_layer.target, working, None);
         let Some(out) = gpu.run_transition(&self.layer, &self.step, &b, &w, self.time) else {
             return Ok(None);
         };
-        let out = gpu.decode_e(out, working);
+        let out = gpu.decode_e(out, working, None);
         gpu.taken.push(out.clone());
         Ok(Some(out))
     }

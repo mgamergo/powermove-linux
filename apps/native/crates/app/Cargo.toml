@@ -32,6 +32,8 @@ pm-native-migrate = { path = "../migrate" }
 pm-paths = { path = "../../../../engine/crates/pm-paths" }
 pm-surface = { path = "../surface" }
 pm-builtins = { path = "../builtins" }
+pm-ext-history = { path = "../ext-history" }
+pulldown-cmark = { version = "0.13", default-features = false }
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 async-channel = "2"
@@ -97,7 +99,6 @@ wayland-protocols = { version = "0.32.9", features = ["client", "staging"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 pm-runtime-v8 = { path = "../runtime-v8", features = ["macos-sandbox"] }
 gpui_apple = { package = "gpui_ce_apple", path = "../../vendor/gpui-ce/crates/gpui_apple", features = ["headless-support"] }
-pm-ext-history = { path = "../ext-history" }
 metal = "0.33"
 foreign-types = "0.5"
 objc2 = "0.6"
@@ -127,10 +128,6 @@ harness = false
 name = "composer_return"
 harness = false
 
-[[example]]
-name = "pm-corpus"
-path = "../../../../tools/corpus/main.rs"
-
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 pollster = "0.4"
 base64 = "0.22"
@@ -143,7 +140,7 @@ features = ["fault-injection"]
 path = "../../../../engine/crates/pm-proxy"
 features = ["test-hooks"]
 
-[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dev-dependencies.gpui]
+[dev-dependencies.gpui]
 package = "gpui-ce"
 path = "../../vendor/gpui-ce/crates/gpui"
 default-features = false
@@ -171,14 +168,16 @@ path = "../store-host"
 
 [target.'cfg(target_os = "macos")'.dev-dependencies.fs2]
 version = "0.4"
-[target.'cfg(target_os = "macos")'.dev-dependencies.pm-media]
+[dev-dependencies.pm-media]
 path = "../../../../engine/crates/pm-media"
 [target.'cfg(target_os = "macos")'.dev-dependencies.pm-render]
 path = "../../../../engine/crates/pm-render"
-# Parallel test fixtures wait for a compiler slot (pm-glsl `test-admission`).
 [target.'cfg(target_os = "macos")'.dev-dependencies.pm-glsl]
 path = "../../../../engine/crates/pm-glsl"
-features = ["test-admission"]
+# Tests read the shell's panel rects; a release test build has them only so.
+[dev-dependencies.pm-shell]
+path = "../shell"
+features = ["test-support"]
 # Tests stop a project with an injected kernel panic (never in the app).
 [target.'cfg(target_os = "macos")'.dev-dependencies.pm-kernel]
 path = "../kernel"

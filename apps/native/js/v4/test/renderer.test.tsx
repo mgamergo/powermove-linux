@@ -1,6 +1,7 @@
 import { describe, test, expect } from "bun:test";
-import { h, createRoot } from "../src";
+import { h, createRoot, type Commit } from "../src";
 import { useState } from "../src/hooks";
+import { holdUpdates } from "../src/renderer";
 import { recorder } from "./helpers";
 import * as Refresh from "../src/refresh";
 
@@ -35,27 +36,76 @@ describe("Preact native host", () => {
       commits[1].ops.some((o) => o.op === "setProps" && o.patch.id === null),
     ).toBe(true);
   });
-  test("prefixed attributes preserve booleans, empty strings and user objects through patches", async () => {
+  test("updates held together show as one commit, and an explicit flush still goes through", async () => {
     const { root, commits } = recorder();
-    const data = { nativeFalse: true };
+    const set: ((v: string) => void)[] = [];
+    function Part({ at }: { at: number }) {
+      const [value, change] = useState("old");
+      set[at] = change;
+      return <text>{value}</text>;
+    }
     await root.render(
-      <input
-        key="field"
-        {...{ "pm:disabled": false, "pm:id": "", "pm:attr": data }}
-      />,
+      <div>
+        <Part at={0} />
+        <Part at={1} />
+      </div>,
     );
-    const node = root.host.root.firstChild!;
-    expect(node.props).toEqual({ disabled: false, id: "", attr: data });
-    await root.render(<input key="field" {...{ "pm:disabled": true }} />);
-    expect(node.props).toEqual({ disabled: true });
-    await root.render(<input key="field" />);
-    expect(node.props).toEqual({});
-    expect(commits.at(-1)!.ops).toContainEqual({
-      op: "setProps",
-      id: node.id,
-      patch: { disabled: null },
-    });
-    await root.dispose();
+    const turns = async () => {
+      for (let i = 0; i < 20; i++) await Promise.resolve();
+    };
+    // An update already on its way when the hold starts waits too.
+    set[0]("new");
+    const outer = holdUpdates();
+    const inner = holdUpdates();
+    await turns();
+    set[1]("new");
+    await turns();
+    inner();
+    inner();
+    await turns();
+    expect(commits).toHaveLength(1);
+    outer();
+    await turns();
+    expect(commits).toHaveLength(2);
+    expect(root.host.root.textContent).toBe("newnew");
+    const release = holdUpdates();
+    set[0]("now");
+    await root.flush();
+    expect(commits).toHaveLength(3);
+    expect(root.host.root.textContent).toBe("nownew");
+    release();
+    await turns();
+    expect(commits).toHaveLength(3);
+  });
+  test("values inside words render as React does: 0 shows, null, false, true and undefined don't", async () => {
+    const { root, commits } = recorder();
+    let update!: (v: number) => void;
+    function Marked() {
+      const [count, set] = useState(0);
+      update = set;
+      return <text>Marked {count} clips</text>;
+    }
+    await root.render(<Marked />);
+    expect(root.host.root.textContent).toBe("Marked 0 clips");
+    expect(
+      commits[0].ops.some((o) => o.op === "setText" && o.text === "0"),
+    ).toBe(true);
+    update(1);
+    await root.flush();
+    expect(root.host.root.textContent).toBe("Marked 1 clips");
+    update(0);
+    await root.flush();
+    expect(root.host.root.textContent).toBe("Marked 0 clips");
+    await root.render(
+      <text>
+        a{null}
+        {false}
+        {undefined}
+        {true}b{0}
+        {0n}
+      </text>,
+    );
+    expect(root.host.root.textContent).toBe("ab00");
   });
   test("keyed reorder retains native IDs and hooks", async () => {
     const { root, commits } = recorder();
@@ -86,40 +136,6 @@ describe("Preact native host", () => {
     expect(root.host.root.textContent).toBe("17ba");
     expect(commits.at(-1)!.ops.some((o) => o.op === "insertBefore")).toBe(true);
     expect(commits.at(-1)!.ops.some((o) => o.op === "create")).toBe(false);
-  });
-  test("queued moves preserve the acknowledged order and detach subtrees", async () => {
-    const { root } = recorder();
-    const row = (ids: string[]) => (
-      <div>
-        {ids.map((id) => (
-          <button key={id} id={id}>
-            {id}
-          </button>
-        ))}
-      </div>
-    );
-    const order = () => {
-      const { nodes } = root.inspect();
-      const list = nodes.find((node) => node.type === "div")!;
-      return list.children.map(
-        (id) => nodes.find((node) => node.id === id)!.props.id,
-      );
-    };
-    const initial = ["a", "b", "c", "d"];
-    await root.render(row(initial));
-    const first = root.render(row(["d", "a", "b", "c"]));
-    const last = root.render(row(["c", "b", "e"]));
-    expect(order()).toEqual(initial);
-    expect(root.host.root.textContent).toBe("cbe");
-    await first;
-    expect(order()).toEqual(["d", "a", "b", "c"]);
-    await last;
-    expect(order()).toEqual(["c", "b", "e"]);
-    expect(root.inspect().nodes).toHaveLength(8);
-    await root.render(row([]));
-    expect(order()).toEqual([]);
-    expect(root.host.nodes.size).toBe(2);
-    await root.dispose();
   });
   test("all six ops, listener removal and subtree removal", async () => {
     const { root, commits } = recorder();

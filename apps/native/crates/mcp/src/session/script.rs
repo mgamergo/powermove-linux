@@ -28,11 +28,27 @@ pub const SKILLS: &str = "script.skills";
 /// The pseudo-call a join card makes: a PNG drawn from the levels and words
 /// the script read (see `crate::join_card`), kept as a frame.
 pub const CARD: &str = "script.card";
+/// Pure modeling kernel. All document writes still go through edit_3d.
+pub const MODEL: &str = "script.model";
+/// Reads and measures code for a 3D model before it reaches the project.
+pub const CODE3D: &str = "script.code3d";
 /// The pseudo-call `pm.progress` makes: a line on the call's progress
 /// channel while the script runs (dropped when nothing listens).
 pub const PROGRESS: &str = "script.progress";
+/// The pseudo-call `pm.watch` makes: frames and sound of a span, handed
+/// back with the script's result (see `crate::watch`).
+pub const WATCH: &str = "script.watch";
+/// How long a watch waits for a transcript a model that doesn't hear needs
+/// (the job keeps going after it).
+const TRANSCRIPT_WAIT: Duration = Duration::from_secs(20);
+/// The longest one ask for a transcript waits before the watch looks again
+/// whether its run is still going.
+const WORDS_TURN: Duration = Duration::from_secs(1);
 /// The most images one script hands back with its result.
 const SHOWN_MAX: usize = 16;
+/// How wide run_script's `frames` are: enough to judge an edit, and about 300
+/// tokens each to a model.
+const FRAME_WIDTH: u64 = 640;
 /// Byte and entry caps for `pm.state`.
 const STATE_MAX_BYTES: usize = 64 * 1024;
 const STATE_MAX_KEYS: usize = 128;
@@ -227,6 +243,93 @@ fn kept() -> &'static std::sync::Mutex<ReadCache> {
     static KEPT: std::sync::OnceLock<std::sync::Mutex<ReadCache>> = std::sync::OnceLock::new();
     KEPT.get_or_init(|| std::sync::Mutex::new(ReadCache::new(KEPT_MAX_BYTES, KEPT_MAX_ENTRIES)))
 }
+/// A conversation's sound: what its watches handed its model (the host's
+/// own count, kept in the profile, never in the agent's workspace) and what
+/// watches have taken for results not handed over yet (never kept: sound
+/// that is never handed over is never counted).
+#[derive(Default)]
+struct Heard {
+    handed: f64,
+    taken: f64,
+    /// Why the count couldn't be kept (then it hears none).
+    unkept: Option<String>,
+}
+/// Each conversation's sound, by the conversation (its run's thread),
+/// shared by every connection.
+fn heard_counts() -> &'static Mutex<std::collections::HashMap<String, Heard>> {
+    static COUNTS: std::sync::OnceLock<Mutex<std::collections::HashMap<String, Heard>>> = std::sync::OnceLock::new();
+    COUNTS.get_or_init(Default::default)
+}
+/// `conversation`'s sound, read from its kept count the first time.
+fn heard_of<'a>(
+    counts: &'a mut std::collections::HashMap<String, Heard>,
+    (key, path): &(String, PathBuf),
+) -> &'a mut Heard {
+    counts.entry(key.clone()).or_insert_with(|| Heard { handed: read_heard(path), ..Default::default() })
+}
+/// What `conversation` may still hear (`Err`: its count couldn't be kept).
+fn heard_left(conversation: &(String, PathBuf)) -> std::result::Result<f64, String> {
+    let mut counts = heard_counts().lock().unwrap_or_else(|e| e.into_inner());
+    let heard = heard_of(&mut counts, conversation);
+    match &heard.unkept {
+        Some(why) => Err(why.clone()),
+        None => Ok((crate::watch::CONVERSATION_SOUND_SECONDS_MAX - heard.handed - heard.taken).max(0.)),
+    }
+}
+/// Takes up to `want` seconds of `conversation`'s sound, atomically across
+/// its connections: what a watch may hand back.
+fn take_heard(conversation: &(String, PathBuf), want: f64) -> f64 {
+    let mut counts = heard_counts().lock().unwrap_or_else(|e| e.into_inner());
+    let heard = heard_of(&mut counts, conversation);
+    if heard.unkept.is_some() {
+        return 0.;
+    }
+    let granted = want.min(crate::watch::CONVERSATION_SOUND_SECONDS_MAX - heard.handed - heard.taken).max(0.);
+    heard.taken += granted;
+    granted
+}
+/// Gives back sound taken and not handed over.
+fn untake_heard(conversation: &(String, PathBuf), seconds: f64) {
+    let mut counts = heard_counts().lock().unwrap_or_else(|e| e.into_inner());
+    let heard = heard_of(&mut counts, conversation);
+    heard.taken = (heard.taken - seconds).max(0.);
+}
+/// Counts sound taken as heard: the script's result handed it over.
+fn hand_heard(conversation: &(String, PathBuf), seconds: f64) {
+    let mut counts = heard_counts().lock().unwrap_or_else(|e| e.into_inner());
+    let heard = heard_of(&mut counts, conversation);
+    heard.taken = (heard.taken - seconds).max(0.);
+    heard.handed += seconds;
+    if let Err(e) = write_heard(&conversation.1, heard.handed) {
+        heard.unkept = Some(format!("the count of sound this conversation heard couldn't be kept ({e}), so it hears none now"));
+    }
+}
+/// A conversation's kept count: a small regular file, or none.
+fn read_heard(path: &std::path::Path) -> f64 {
+    use std::io::Read as _;
+    let regular = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && m.len() <= 1024);
+    let mut text = String::new();
+    if !regular || std::fs::File::open(path).and_then(|f| f.take(1024).read_to_string(&mut text)).is_err() {
+        return 0.;
+    }
+    serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|kept| kept["seconds"].as_f64())
+        .filter(|s| s.is_finite() && *s >= 0.)
+        .unwrap_or(0.)
+}
+/// Keeps a conversation's count: written whole beside it, then moved over
+/// it (a link there is replaced, never followed).
+fn write_heard(path: &std::path::Path, seconds: f64) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let dir = path.parent().ok_or_else(|| std::io::Error::other("no folder"))?;
+    std::fs::create_dir_all(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(json!({ "seconds": seconds }).to_string().as_bytes())?;
+    file.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
 fn keep(key: &str, value: &Value) {
     // Speech still running is not an answer to keep.
     if ["transcribing", "running"].contains(&value["status"].as_str().unwrap_or("")) {
@@ -269,15 +372,21 @@ fn cached_script_input_schema() -> &'static Value {
     SCHEMA.get_or_init(|| script::spec()["inputSchema"].clone())
 }
 
-fn validate_script_args(args: &Value) -> Result<()> {
+pub(crate) fn validate_script_args(args: &Value) -> Result<()> {
     let Some(obj) = args.as_object() else {
         return catalog::validate_schema(cached_script_input_schema(), args);
     };
     for (k, v) in obj {
         let ok = match k.as_str() {
-            "script" => v
-                .as_str()
-                .is_some_and(|s| !s.is_empty() && s.len() <= 65536),
+            "script" => v.as_str().is_some_and(|s| s.len() <= 65536),
+            "fix" => v.as_array().is_some_and(|a| {
+                (1..=40).contains(&a.len())
+                    && a.iter().all(|f| {
+                        f.as_object().is_some_and(|f| f.len() == 2)
+                            && f["find"].as_str().is_some_and(|s| !s.is_empty())
+                            && f["replace"].is_string()
+                    })
+            }),
             "types" => v.as_array().is_some_and(|a| {
                 !a.is_empty()
                     && a.len() <= 8
@@ -289,6 +398,10 @@ fn validate_script_args(args: &Value) -> Result<()> {
                 .is_some_and(|n| n.fract() == 0.0 && (1.0..=1800.0).contains(&n)),
             "label" => v.as_str().is_some_and(|s| s.len() <= 80),
             "keepPartial" => v.is_boolean(),
+            "frames" => v.as_array().is_some_and(|a| {
+                (1..=8).contains(&a.len())
+                    && a.iter().all(|t| t.as_f64().is_some_and(|t| t >= 0.0))
+            }),
             _ => false,
         };
         if !ok {
@@ -298,10 +411,315 @@ fn validate_script_args(args: &Value) -> Result<()> {
     Ok(())
 }
 
+struct CachedScriptBundle {
+    key: (usize, usize, Option<String>),
+    registries:
+        Arc<std::collections::BTreeMap<String, Vec<pm_kernel::state::Registration>>>,
+    extensions: Arc<std::collections::BTreeMap<String, pm_kernel::state::ExtensionEntry>>,
+    registry: script::Registry,
+    declarations: String,
+    library: String,
+}
+
+fn script_bundle(
+    state: &pm_kernel::state::StateSnapshot,
+    project: Option<&str>,
+) -> Arc<CachedScriptBundle> {
+    static CACHE: std::sync::OnceLock<Mutex<Vec<Arc<CachedScriptBundle>>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let reg_ptr = Arc::as_ptr(&state.registries) as usize;
+    let ext_ptr = Arc::as_ptr(&state.extensions) as usize;
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.iter().find(|entry| {
+            entry.key.0 == reg_ptr
+                && entry.key.1 == ext_ptr
+                && entry.key.2.as_deref() == project
+                && Arc::ptr_eq(&entry.registries, &state.registries)
+                && Arc::ptr_eq(&entry.extensions, &state.extensions)
+        })
+    {
+        return Arc::clone(hit);
+    }
+    let registry = script::registry(state, project);
+    let declarations = script::declarations(&registry);
+    let library = script::library(&registry);
+    let bundle = Arc::new(CachedScriptBundle {
+        key: (reg_ptr, ext_ptr, project.map(str::to_owned)),
+        registries: Arc::clone(&state.registries),
+        extensions: Arc::clone(&state.extensions),
+        registry,
+        declarations,
+        library,
+    });
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 16 {
+            guard.remove(0);
+        }
+        guard.push(Arc::clone(&bundle));
+    }
+    bundle
+}
+
+fn cached_script_tools(allowed: &dyn Fn(&str) -> bool) -> Vec<String> {
+    static API_TOOLS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let base = API_TOOLS.get_or_init(script::api_tools);
+    let mut tools: Vec<String> = base.iter().filter(|t| allowed(t)).cloned().collect();
+    tools.push(SHOW.to_owned());
+    tools.push(STATE.to_owned());
+    tools.push(RESULT.to_owned());
+    tools.push(UI.to_owned());
+    tools.push(crate::control_plane::CONTROL.to_owned());
+    tools.push(SKILLS.to_owned());
+    tools.push(PROGRESS.to_owned());
+    tools.push(CARD.to_owned());
+    tools.push(WATCH.to_owned());
+    tools.push(super::SCRIPT_CUTOUT.to_owned());
+    tools.push(MODEL.to_owned());
+    tools.push(CODE3D.to_owned());
+    tools
+}
+
+/// How long new code may take before it is sent back to be made lighter: its
+/// frames, and an export's, take it again.
+const CODE3D_PATIENCE: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Build a written 3D model at a few moments: its size, triangles, controls
+/// and notes, or the line that is wrong.
+fn measure_code3d(args: &Value) -> Result<Value> {
+    pm_scene3d::letters::install();
+    let code = args["code"].as_str().unwrap_or_default();
+    let started = std::time::Instant::now();
+    let mut inputs = pm_code3d::Inputs {
+        duration: args["duration"].as_f64().unwrap_or(5.),
+        until: Some(started + CODE3D_PATIENCE),
+        ..Default::default()
+    };
+    // The renderer supplies the named layers' real shapes; a unit box stands
+    // in for them here.
+    let known = args["layers"].as_array().cloned().unwrap_or_default();
+    for name in pm_code3d::layers(code) {
+        if !known.iter().any(|k| *k == name) {
+            return Err(Error::invalid(format!("No 3D model layer is named {name}")));
+        }
+        let shape = pm_code3d::build("box(1, {n: 8})", &pm_code3d::Inputs::default()).map_err(|e| Error::invalid(e.0))?;
+        inputs.layers.insert(name, shape.parts[0].geo.clone());
+    }
+    let mut out = json!({"triangles":0,"notes":[]});
+    let mut bounds: Option<([f32; 3], [f32; 3])> = None;
+    for time in args["times"].as_array().into_iter().flatten().filter_map(Value::as_f64) {
+        inputs.time = time;
+        let scene = pm_code3d::build(code, &inputs).map_err(|e| Error::invalid(format!("3D code, {}", e.0)))?;
+        out["triangles"] = json!(out["triangles"].as_u64().unwrap_or(0).max(scene.triangles() as u64));
+        out["moves"] = json!(scene.moves);
+        out["volumes"] = json!(scene.volumes.len());
+        out["sliders"] = json!(scene.knobs.iter().map(|(name, _)| name).collect::<Vec<_>>());
+        for line in scene.log.iter().map(|l| if scene.moves { format!("at {time}s: {l}") } else { l.clone() }) {
+            if out["notes"].as_array().is_some_and(|n| n.len() < 12) {
+                out["notes"].as_array_mut().unwrap().push(json!(line));
+            }
+        }
+        if scene.sky.is_some() {
+            out["sky"] = json!(true);
+        }
+        if let Some(field) = scene.field() {
+            out["field"] = json!(field);
+        }
+        if let Some((lo, hi)) = scene.subject() {
+            bounds = Some(bounds.map_or((lo, hi), |(a, b)| {
+                (std::array::from_fn(|i| a[i].min(lo[i])), std::array::from_fn(|i| b[i].max(hi[i])))
+            }));
+        }
+        if !scene.moves {
+            break;
+        }
+    }
+    if let Some((lo, hi)) = bounds {
+        out["min"] = json!(lo);
+        out["max"] = json!(hi);
+    }
+    out["ms"] = json!(started.elapsed().as_millis() as u64);
+    Ok(out)
+}
+
+/// Transcripts for a watch: a kept read when there is one (of its window,
+/// or of the whole file as pm.media.words reads it), else (when the watch
+/// waits) the app's speech service, waiting until `until`. Nothing
+/// starts and no page is read once the watch stops (`stop`); what it
+/// started is for its run (`run`), dropped before it starts if the run
+/// stops, not when the script's time runs out.
+struct WatchEars<'a> {
+    session: &'a McpSession,
+    speech: Option<Arc<dyn crate::services::Speech>>,
+    frozen: crate::services::FrozenProject,
+    until: Instant,
+    stop: crate::media_tools::Stop,
+    run: crate::media_tools::Stop,
+    /// The conversation whose sound the watch takes, else what a session
+    /// outside one may still hear, and what the watch took.
+    conversation: Option<(String, PathBuf)>,
+    left: f64,
+    taken: &'a std::cell::Cell<f64>,
+}
+impl WatchEars<'_> {
+    /// Whether `asset` is still the media the watch froze (its fingerprint,
+    /// else its file): what was said is read only of that media.
+    fn same_media(&self, asset: &str) -> std::result::Result<(), String> {
+        let frozen = crate::watch::media_identity(&self.frozen.project["assets"][asset]);
+        let now = self.session.asset_now(asset).map(|now| crate::watch::media_identity(&now));
+        if now.is_some_and(|now| now == frozen) {
+            return Ok(());
+        }
+        Err("its media was relinked or removed after the watch began, so its transcript would be of other footage".into())
+    }
+    fn args(asset: &str, window: [f64; 2], cursor: Option<u64>) -> Value {
+        let mut args = json!({"assetId": asset, "format": "words", "start": window[0], "end": window[1]});
+        if let Some(cursor) = cursor {
+            args["cursor"] = json!(cursor);
+        }
+        args
+    }
+    fn kept(&self, args: &Value) -> (Option<String>, Option<Value>) {
+        let key = self.session.read_key("transcribe_media", args);
+        let found = key.as_ref().and_then(|key| kept().lock().unwrap().get(key));
+        (key, found)
+    }
+    /// What a kept read of the whole file says in `window`, when each of its
+    /// pages is kept.
+    fn covering(&self, asset: &str, window: [f64; 2]) -> Option<Vec<crate::watch::Word>> {
+        let mut words = vec![];
+        let mut cursor = None;
+        for _ in 0..256 {
+            let mut args = json!({"assetId": asset, "format": "words"});
+            if let Some(cursor) = cursor {
+                args["cursor"] = json!(cursor);
+            }
+            let page = self.kept(&args).1?;
+            words.extend(crate::watch::page_words(&page).into_iter().filter(|w| w.end > window[0] && w.start < window[1]));
+            match page["nextCursor"].as_u64() {
+                Some(next) => cursor = Some(next),
+                None => return Some(words),
+            }
+        }
+        None
+    }
+}
+/// Why a transcript couldn't be read, in a line for the watch's summary.
+fn unheard(error: &Error) -> String {
+    if error.code == "transcription-model-missing" || error.message.starts_with(r#"{"status":"model-required""#) {
+        return "no speech model can transcribe it here yet (Settings › Transcription downloads one)".into();
+    }
+    format!("transcription failed: {}", error.message.trim().trim_end_matches('.'))
+}
+impl crate::watch::Ears for WatchEars<'_> {
+    fn take_sound(&mut self, seconds: f64) -> f64 {
+        let granted = match &self.conversation {
+            Some(conversation) => take_heard(conversation, seconds),
+            None => seconds.min(self.left - self.taken.get()).max(0.),
+        };
+        self.taken.set(self.taken.get() + granted);
+        granted
+    }
+    fn start(&mut self, reads: &[(String, [f64; 2])]) {
+        let Some(speech) = &self.speech else {
+            return;
+        };
+        for (asset, window) in reads {
+            if self.stop.now() {
+                return;
+            }
+            if self.same_media(asset).is_err() {
+                continue;
+            }
+            let args = Self::args(asset, *window, None);
+            if let (key, None) = self.kept(&args) {
+                if self.covering(asset, *window).is_some() {
+                    continue;
+                }
+                let mut asked = args;
+                asked["_waitMs"] = json!(0);
+                // One already read comes back at once: kept for words().
+                if let (Some(key), Ok(page)) = (key, speech.transcribe_for_run(&self.frozen, &asked, &self.run)) {
+                    keep(&key, &page);
+                }
+            }
+        }
+    }
+    fn words(&mut self, asset: &str, window: [f64; 2], wait: bool) -> std::result::Result<Vec<crate::watch::Word>, String> {
+        self.same_media(asset)?;
+        if self.kept(&Self::args(asset, window, None)).1.is_none() {
+            if let Some(words) = self.covering(asset, window) {
+                return Ok(words);
+            }
+        }
+        let mut words = vec![];
+        let mut cursor = None;
+        for _ in 0..256 {
+            if self.stop.now() {
+                return Err("the watch was stopped".into());
+            }
+            let args = Self::args(asset, window, cursor);
+            let page = match self.kept(&args) {
+                (_, Some(page)) => page,
+                (key, None) => {
+                    let Some(speech) = &self.speech else {
+                        return Err("transcription isn't available here".into());
+                    };
+                    if !wait {
+                        return Err("not transcribed yet (pm.media.transcribe reads it)".into());
+                    }
+                    // Waited for in short turns, so a run that ends meanwhile
+                    // ends the watch then rather than at the wait's end.
+                    let page = loop {
+                        let mut asked = args.clone();
+                        let left = self.until.saturating_duration_since(Instant::now());
+                        asked["_waitMs"] = json!(left.min(WORDS_TURN).as_millis() as u64);
+                        let page = speech
+                            .transcribe_for_run(&self.frozen, &asked, &self.run)
+                            .map_err(|e| unheard(&e))?;
+                        let making =
+                            matches!(page["status"].as_str(), Some("transcribing" | "running"));
+                        if !making || self.stop.now() || Instant::now() >= self.until {
+                            break page;
+                        }
+                    };
+                    if self.stop.now() {
+                        return Err("the watch was stopped".into());
+                    }
+                    if let Some(key) = &key {
+                        keep(key, &page);
+                    }
+                    page
+                }
+            };
+            if matches!(page["status"].as_str(), Some("transcribing" | "running")) {
+                return Err(format!(
+                    "its transcript is still being made ({:.0}% done; it keeps going, so a later watch or pm.media.transcribe has it)",
+                    page["progress"].as_f64().unwrap_or(0.) * 100.
+                ));
+            }
+            words.extend(crate::watch::page_words(&page));
+            match page["nextCursor"].as_u64() {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        Ok(words)
+    }
+}
+
 impl McpSession {
     /// The tool as a direct MCP call.
     pub(super) fn call_script(&mut self, args: &Value) -> Value {
         self.call_script_with(args, |session, name, args| session.script_call(name, args))
+    }
+
+    /// Media `asset` of the open project as it stands now.
+    fn asset_now(&self, asset: &str) -> Option<Value> {
+        let project = self.active.as_ref()?.project.clone()?;
+        let view = self.host.lock().ok()?.original_view(&project).ok()?;
+        let node = view.snapshot.root()?.get("assets")?.get(asset)?;
+        Some(crate::json_value(&node.to_value()))
     }
 
     /// The key of a read of an asset's own file that may be kept: the tool,
@@ -337,10 +755,9 @@ impl McpSession {
         // is part of a transcription's answer (w262: a kept read went on
         // naming the old speakers after every correction).
         let assigned = if name == "transcribe_media" {
-            asset_node.get("speakers").map_or_else(
-                || Value::Null.to_string(),
-                |n| crate::json_value(n).to_string(),
-            )
+            asset_node
+                .get("speakers")
+                .map_or_else(|| Value::Null.to_string(), |n| crate::json_value(&n.to_value()).to_string())
         } else {
             String::new()
         };
@@ -357,9 +774,12 @@ impl McpSession {
         let labels = args["labels"].as_array();
         // Past the cap the rest are left out with a warning: showing never
         // fails the script (w242: a 17th frame rolled back a whole edit).
+        // Where frames come four to a sheet (Claude), the script's watched
+        // sheets count toward the same images.
+        let watched = if self.viewer().layout == crate::watch::Layout::Sheets { self.script_watch_spent.images } else { 0 };
         let mut dropped = 0;
         for (k, id) in ids.iter().enumerate() {
-            if self.script_shown.len() >= SHOWN_MAX {
+            if self.script_shown.len() + watched >= SHOWN_MAX {
                 dropped += 1;
                 continue;
             }
@@ -376,9 +796,184 @@ impl McpSession {
         self.script_not_shown += dropped;
         if dropped > 0 {
             return Ok(json!({"shown": self.script_shown.len(), "dropped": dropped,
-                "warning": format!("pm.show: {dropped} frame(s) not shown; a script hands back at most {SHOWN_MAX} images, each from pm.look or pm.media.")}));
+                "warning": format!("pm.show: {dropped} frame(s) not shown; a script hands back at most {SHOWN_MAX} images{}, each from pm.look or pm.media.", if watched > 0 { format!(" (its watches handed back {watched})") } else { String::new() })}));
         }
         Ok(json!({"shown": self.script_shown.len()}))
+    }
+
+    /// `pm.watch(of, options)`: watches and listens to a span (see
+    /// `crate::watch`). Its frames and sound join the script's result; the
+    /// script gets the summary. Checked as every other call (Pause, the
+    /// run's grant, Stop and the script's time), and engine work runs
+    /// without the host lock, stopping between its steps when the script is.
+    pub(crate) fn script_watch(&mut self, args: &Value) -> Result<Value> {
+        if self.script_late() {
+            return Err(Error::conflict("The script's time ran out before pm.watch."));
+        }
+        self.check_agent_grant()?;
+        self.wait_for_pause()?;
+        // A file by path is outside the project: not for a Composition-only
+        // run or an inspecting connection ("No shell, files or web").
+        if args["path"].as_str().is_some_and(|p| !p.trim().is_empty())
+            && let Some(active) = self.active.as_ref().filter(|a| a.access == "editor")
+        {
+            return Err(Error::invalid(if active.internal {
+                "pm.watch: this run has Composition-only access, which reads no files: watch the project's media, a clip of it or the composition. Switch Approvals to Supervised, Auto, or Full access to watch a file by path."
+            } else {
+                "pm.watch: this connection watches the project's media, not files by path."
+            }));
+        }
+        let mut viewer = self.viewer();
+        let mut room = crate::watch::Room::script(viewer.layout).less(self.script_watch_spent);
+        // What Claude reads a script's images by: its sheets and pm.show's
+        // images together (pm.show counts the sheets too).
+        if viewer.layout == crate::watch::Layout::Sheets {
+            room.images = room
+                .images
+                .min(SHOWN_MAX.saturating_sub(self.script_shown.len() + self.script_watch_spent.images));
+        }
+        let (engine, speech, frozen) = {
+            let project = self
+                .active_project()
+                .map(str::to_owned)
+                .ok_or_else(|| Error::invalid("pm.watch reads the open project: open one first."))?;
+            let active = self.active.as_ref();
+            let mut host = Automation::fenced(&self.host, active.and_then(|a| a.document))?;
+            if self.agent_token.is_some() {
+                host.composition = active.and_then(|a| a.default_comp.clone());
+            }
+            if let Some(comp) = args["compositionId"].as_str().filter(|c| !c.is_empty()) {
+                host.composition = Some(comp.to_owned());
+            }
+            let engine = host
+                .engine
+                .clone()
+                .ok_or_else(|| Error::unavailable("pm-engine-service renderer, media decoder and mixer (pm.watch)"))?;
+            (engine, host.speech.clone(), host.freeze(&project)?)
+        };
+        let stop = self.watch_stop();
+        // What was said is waited for a while (a model that doesn't hear, or
+        // won't hear the whole span), never past the script's time.
+        let wait = Instant::now() + TRANSCRIPT_WAIT;
+        let until = self.script_deadline.map_or(wait, |deadline| deadline.min(wait));
+        // The sound it hands back is taken from the conversation's count as
+        // it is packed, and counted as heard once the script's result hands
+        // it over; what it took and doesn't hand over is given back, also
+        // when it fails or unwinds.
+        let conversation = self.conversation();
+        let local = (crate::watch::CONVERSATION_SOUND_SECONDS_MAX - self.heard - self.heard_held).max(0.);
+        viewer.sound_left = match conversation.as_ref().map_or(Ok(local), heard_left) {
+            Ok(left) => left,
+            Err(why) => {
+                viewer.hears = Err(why);
+                0.
+            }
+        };
+        let taken = std::cell::Cell::new(0.);
+        let watched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut ears = WatchEars {
+                session: &*self,
+                speech,
+                frozen: frozen.clone(),
+                until,
+                stop: stop.clone(),
+                run: self.run_stop(),
+                conversation: conversation.clone(),
+                left: local,
+                taken: &taken,
+            };
+            crate::watch::watch(engine.as_ref(), &frozen, args, &viewer, room, &mut ears, &stop)
+        }));
+        let give_back = |seconds: f64| {
+            if let Some(conversation) = &conversation {
+                untake_heard(conversation, seconds);
+            }
+        };
+        let watched = match watched {
+            // Cut off by its run ending (Stop, the grant taken back, the
+            // connection gone): nothing is handed to a run that ended. Cut
+            // off by the script's time, it hands back what it took.
+            Ok(Ok(watched)) if watched.summary["partial"] == true && self.run_stop().now() => {
+                give_back(taken.get());
+                return Err(Error::invalid("pm.watch stopped: the script was stopped or ran out of time."));
+            }
+            Ok(Ok(watched)) => watched,
+            Ok(Err(error)) => {
+                give_back(taken.get());
+                return Err(error);
+            }
+            Err(panic) => {
+                give_back(taken.get());
+                std::panic::resume_unwind(panic);
+            }
+        };
+        give_back(taken.get() - watched.spent.sound);
+        if watched.spent.sound > 0. {
+            self.heard_in = conversation;
+        }
+        self.heard_held += watched.spent.sound;
+        self.script_watch_spent = self.script_watch_spent.plus(watched.spent);
+        self.script_watched.extend(watched.content);
+        Ok(watched.summary)
+    }
+
+    /// Whether a watch's engine work should stop: the script stopped (Stop,
+    /// its time), the run ended, or the connection went.
+    pub(super) fn watch_stop(&self) -> crate::media_tools::Stop {
+        let deadline = self.script_deadline;
+        let run = self.run_stop();
+        crate::media_tools::Stop::new(move || deadline.is_some_and(|deadline| Instant::now() >= deadline) || run.now())
+    }
+
+    /// Whether the script's run stopped: Stop, the run ended, or the
+    /// connection went (the script's time running out isn't that).
+    fn run_stop(&self) -> crate::media_tools::Stop {
+        let halt = self.script_halt.clone();
+        let lost = self.connection_lost.clone();
+        let grant = self
+            .agent_token
+            .clone()
+            .zip(self.host.lock().ok().and_then(|host| host.agent_grants.clone()));
+        crate::media_tools::Stop::new(move || {
+            halt.as_ref().is_some_and(|halt| halt.load(Ordering::Acquire))
+                || lost.load(Ordering::Acquire)
+                || grant.as_ref().is_some_and(|(token, grants)| grants(token).is_none())
+        })
+    }
+
+    /// Forgets what the script watched (a new script, or one rolled back):
+    /// the sound it held goes back to the conversation's count.
+    pub(crate) fn forget_watched(&mut self) {
+        self.script_watched.clear();
+        self.script_watch_spent = crate::watch::Room::NONE;
+        let held = std::mem::take(&mut self.heard_held);
+        if let Some(conversation) = &self.heard_in {
+            untake_heard(conversation, held);
+        }
+    }
+
+    /// Counts the sound the script's watches took as heard: its result
+    /// hands it to the model.
+    fn hand_watched(&mut self) {
+        let held = std::mem::take(&mut self.heard_held);
+        match &self.heard_in {
+            Some(conversation) => hand_heard(conversation, held),
+            None => self.heard += held,
+        }
+    }
+
+    /// The conversation a watch's sound counts toward: its live run's
+    /// thread (shared by the thread's runs and connections), keyed by the
+    /// thread's workspace, and the file in the profile that keeps its count.
+    /// What a watch takes goes back to the conversation it was taken from
+    /// (`heard_in`), even once the run's grant is gone.
+    fn conversation(&self) -> Option<(String, PathBuf)> {
+        let token = self.agent_token.as_deref()?;
+        let host = self.host.lock().ok()?;
+        let workspace = host.agent_workspace.as_ref().and_then(|f| f(token))?;
+        let key = workspace.to_string_lossy().into_owned();
+        let name = format!("{}.json", &pm_model::hash::sha256_hex(key.as_bytes())[..32]);
+        Some((key, host.profile.join("watch-heard").join(name)))
     }
 
     /// `pm.state`: small scratchpad persisted between scripts and sessions of
@@ -568,6 +1163,23 @@ impl McpSession {
         }))
     }
 
+    /// `pm.extensions.write/read/files`: this session's extension stage, by
+    /// path inside it. A client whose own file tools stop at its working
+    /// folder (every outside one) can still author an extension.
+    fn script_extensions_files(&mut self, op: &str, args: &Value) -> Result<Value> {
+        let session = self
+            .active
+            .as_ref()
+            .ok_or_else(|| Error::invalid("No MCP session is active."))?;
+        if session.access == "editor" && op == "write" {
+            return Err(Error::invalid("This session can only plan: it can't write extensions."));
+        }
+        let stage = session.stage.as_ref().ok_or_else(|| {
+            Error::unavailable("this session has no extension staging folder")
+        })?;
+        super::aero_tools::staged_file(stage, op, args)
+    }
+
     /// `pm.ui`'s reads no tool answers, and `present`.
     pub(crate) fn script_ui_call(&mut self, args: &Value) -> Result<Value> {
         match args["op"].as_str() {
@@ -585,7 +1197,7 @@ impl McpSession {
                     .filter(Value::is_object)
                     .unwrap_or_else(|| json!({"preset":"after-effects","bindings":[]}));
                 Ok(json!({"keymap": stored,
-                    "presets": ["after-effects", "premiere-pro", "final-cut-pro", "davinci-resolve"]}))
+                    "presets": pm_design::presets::EDITORS}))
             }
             // The app's settings as data, without anything that reads as a
             // credential. Settings is the person's: the agent writes the
@@ -716,6 +1328,11 @@ impl McpSession {
         let text = pm_model::json::to_canonical_string(&crate::model(&result));
         let mut parts = vec![json!({"type":"text","text":text})];
         parts.extend(shown);
+        // What it watched (pm.watch): each watch's digest, frames and sound.
+        parts.append(&mut self.script_watched);
+        // Handed to the model: its sound is counted as heard.
+        self.hand_watched();
+        self.script_watch_spent = crate::watch::Room::NONE;
         parts
     }
 
@@ -725,18 +1342,126 @@ impl McpSession {
     pub fn call_script_with(
         &mut self,
         args: &Value,
-        call: impl FnMut(&mut Self, &str, Value) -> Result<Value>,
+        mut call: impl FnMut(&mut Self, &str, Value) -> Result<Value>,
     ) -> Value {
+        self.before_script();
+        let ran = self.run_script(args, None, &mut call);
+        self.script_answer(args, ran, &mut call)
+    }
+
+    /// [`Self::call_script_with`] for a script the model is still writing:
+    /// it runs as it is written and ends as the call that adopts it. None
+    /// when no call did, and what it changed was taken back.
+    pub fn call_live_script(
+        &mut self,
+        live: &crate::live::Script,
+        mut call: impl FnMut(&mut Self, &str, Value) -> Result<Value>,
+    ) -> Option<Value> {
+        self.before_script();
+        let ran = self.run_script(&json!({}), Some(live), &mut call);
+        let args = match live.adopted() {
+            Some((args, _)) => args,
+            // Not all of it could be taken back: said as its failed result.
+            None if ran.as_ref().is_ok_and(|r| r["changed"] == true) => json!({}),
+            None => return None,
+        };
+        let answer = self.script_answer(&args, ran, &mut call);
+        self.progress_sink = None;
+        Some(answer)
+    }
+
+    pub(crate) fn before_script(&mut self) {
+        self.follow_the_person();
         self.script_shown.clear();
         self.script_not_shown = 0;
+        self.forget_watched();
         self.script_frames.lock().unwrap().clear();
-        match self.run_script(args, call) {
-            Ok(result) => {
+    }
+
+    /// A script's result as its call returns it, with the frames asked for.
+    fn script_answer(
+        &mut self,
+        args: &Value,
+        ran: Result<Value>,
+        call: &mut dyn FnMut(&mut Self, &str, Value) -> Result<Value>,
+    ) -> Value {
+        match ran {
+            Ok(mut result) => {
                 let failed = result["ok"] == false;
-                json!({"content": self.with_shown(&result), "isError": failed})
+                let images = if failed {
+                    vec![]
+                } else {
+                    self.frames_after(args, &mut result, call)
+                };
+                let mut content = self.with_shown(&result);
+                content.extend(images);
+                json!({"content": content, "isError": failed})
             }
-            Err(error) => failure(error),
+            Err(error) => {
+                // Nothing it watched is handed over.
+                self.forget_watched();
+                failure(error)
+            }
         }
+    }
+
+    /// `frames`: the composition as the finished script leaves it, rendered at
+    /// these times and handed back with its result, so an edit and the look at
+    /// it are one call. A frame that can't be rendered is said, and the edit
+    /// stands.
+    pub(crate) fn frames_after(
+        &mut self,
+        args: &Value,
+        result: &mut Value,
+        call: &mut dyn FnMut(&mut Self, &str, Value) -> Result<Value>,
+    ) -> Vec<Value> {
+        let Some(times) = args["frames"].as_array() else {
+            return vec![];
+        };
+        // render_frames takes five times a call.
+        let (mut images, mut shown, mut past) = (vec![], vec![], Value::Null);
+        let mut left_out: Vec<Value> = vec![];
+        for times in times.chunks(5) {
+            let parts = match call(self, "render_frames", json!({"times": times, "width": FRAME_WIDTH})) {
+                Ok(Value::Array(parts)) => parts,
+                Ok(other) => {
+                    result["framesError"] = other;
+                    break;
+                }
+                Err(error) => {
+                    result["framesError"] = json!(error.message);
+                    break;
+                }
+            };
+            let said = parts
+                .iter()
+                .filter_map(|p| p["text"].as_str())
+                .find_map(|t| serde_json::from_str::<Value>(t).ok())
+                .unwrap_or(Value::Null);
+            shown.extend(said["times"].as_array().cloned().unwrap_or_else(|| times.to_vec()));
+            for what in said["leftOut"].as_array().into_iter().flatten() {
+                if !left_out.contains(what) {
+                    left_out.push(what.clone());
+                }
+            }
+            if let Some(more) = said.get("pastEnd") {
+                let mut asked = past["asked"].as_array().cloned().unwrap_or_default();
+                asked.extend(more["asked"].as_array().cloned().unwrap_or_default());
+                past = more.clone();
+                past["asked"] = json!(asked);
+            }
+            images.extend(parts.into_iter().filter(|p| p["type"] == "image"));
+        }
+        if !shown.is_empty() {
+            result["frames"] = json!(shown);
+        }
+        if !left_out.is_empty() {
+            result["framesLeftOut"] = json!(left_out);
+        }
+        if !past.is_null() {
+            result["framesPastEnd"] = past;
+        }
+        images
     }
 
     /// Shared pre-dispatch step for MCP and Aero scripts: handles `pm.show`,
@@ -771,6 +1496,9 @@ impl McpSession {
             if args["op"].as_str() == Some("extensions.staging") {
                 return self.script_extensions_staging().map(Ok);
             }
+            if let Some(op) = args["op"].as_str().and_then(|op| op.strip_prefix("extensions.files.")) {
+                return self.script_extensions_files(op, &args["args"]).map(Ok);
+            }
             return self.script_control_call(args).map(Ok);
         }
         if name == SKILLS {
@@ -786,6 +1514,28 @@ impl McpSession {
                 sink(json!({"message":args["message"].as_str().unwrap_or_default(),"done":args["done"],"total":args["total"]}));
             }
             return Ok(Ok(json!({})));
+        }
+        if name == WATCH {
+            return self.script_watch(args).map(Ok);
+        }
+        if name == super::SCRIPT_CUTOUT {
+            return self.script_cutout(args).map(Ok);
+        }
+        if name == MODEL {
+            let output = pm_modeling::evaluate(args)
+                .map_err(|e| Error::invalid(format!("3D modeling: {e}")))?;
+            let mut value = output.value;
+            if let Some(png) = output.preview {
+                use base64::Engine as _;
+                let data = base64::engine::general_purpose::STANDARD.encode(png);
+                let id = self.script_frames.lock().unwrap()
+                    .insert(json!({"type":"image","data":data,"mimeType":"image/png"}));
+                value["__images"] = json!([{"id":id,"mimeType":"image/png"}]);
+            }
+            return Ok(Ok(value));
+        }
+        if name == CODE3D {
+            return measure_code3d(args).map(Ok);
         }
         if name == CARD {
             let png = crate::join_card::render(args).map_err(|e| Error::invalid(format!("join card: {e}")))?;
@@ -913,10 +1663,14 @@ impl McpSession {
         if held { self.hold_note.take() } else { None }
     }
 
-    /// The script's time is up.
+    /// The script's time is up, or it was given up while it was written.
     pub(crate) fn script_late(&self) -> bool {
-        self.script_deadline
-            .is_some_and(|deadline| Instant::now() >= deadline)
+        let late = |deadline| Instant::now() >= deadline;
+        self.script_deadline.is_some_and(late)
+            || self
+                .script_live
+                .as_ref()
+                .is_some_and(|live| live.dropped() || live.deadline().is_some_and(late))
     }
 
     /// A speech call's arguments inside a script: it waits at most a few
@@ -932,39 +1686,117 @@ impl McpSession {
         args
     }
 
-    /// Runs a script whose tool calls `call` answers.
+    /// Before a call of a script that is still being written: one that must
+    /// wait for the finished script does so here.
+    pub(crate) fn live_call(
+        &mut self,
+        live: Option<&crate::live::Script>,
+        name: &str,
+        args: &Value,
+    ) -> std::result::Result<(), String> {
+        let Some(live) = live else { return Ok(()) };
+        if !crate::live::runs_early(name, args) {
+            live.run
+                .wait_adopted(&|| self.run_revoked() || self.script_halted());
+        }
+        if live.run.dropped() {
+            return Err("The script was stopped.".into());
+        }
+        if let Some(deadline) = live.run.deadline() {
+            self.script_deadline = Some(deadline);
+        }
+        if let Some(progress) = live.progress() {
+            self.progress_sink = Some(progress);
+        }
+        Ok(())
+    }
+
+    /// Runs a script whose tool calls `call` answers: the one in `args`, or
+    /// one that is still being written.
     pub(crate) fn run_script(
         &mut self,
         args: &Value,
+        live: Option<&crate::live::Script>,
         mut call: impl FnMut(&mut Self, &str, Value) -> Result<Value>,
     ) -> Result<Value> {
         // A client gone mid-script halts it: it rolls back as a failed one.
         let lost = Some(self.connection_lost.clone());
-        let mut script = match self.plan_script(args, lost, &|_| true)? {
+        let plan = match live {
+            Some(live) => self.plan_live_script(live, lost, &|_| true)?,
+            None => self.plan_script(args, lost, &|_| true)?,
+        };
+        let mut script = match plan {
             Plan::Answer(value) => return Ok(value),
             Plan::Run(script) => *script,
         };
         let session = std::cell::RefCell::new(&mut *self);
         let run = script.run(
-            &mut |name, args| call(&mut session.borrow_mut(), name, args).map_err(|e| e.message),
             &mut |name, args| {
-                session
-                    .borrow_mut()
-                    .script_start(name, args)
-                    .map_err(|e| e.message)
+                let mut session = session.borrow_mut();
+                session.live_call(live, name, &args)?;
+                call(&mut session, name, args).map_err(|e| e.message)
+            },
+            &mut |name, args| {
+                let mut session = session.borrow_mut();
+                session.live_call(live, name, &args)?;
+                session.script_start(name, args).map_err(|e| e.message)
             },
         );
+        match live {
+            Some(live) => self.settle_live_script(live, script, run),
+            None => self.settle_script(script, run),
+        }
+    }
+
+    /// [`Self::settle_script`] as the call that adopted the script would, or
+    /// as if nothing had run.
+    pub(crate) fn settle_live_script(
+        &mut self,
+        live: &crate::live::Script,
+        mut script: Script,
+        run: ScriptRun,
+    ) -> Result<Value> {
+        let Some((args, checked_ms)) = live.adopted() else {
+            let (seen, failed) = (script.seen_comp.clone(), self.failed_script.take());
+            let result = self.settle_script(script, run);
+            (self.seen_comp, self.failed_script) = (seen, failed);
+            return result;
+        };
+        script.source = Source::Whole(args["script"].as_str().unwrap_or_default().to_owned());
+        script.label = label(&args);
+        script.checked_ms = checked_ms;
         self.settle_script(script, run)
     }
 
     /// The registry this session's scripts are typed against: its project's
     /// (installed extension effects included).
-    pub(crate) fn script_registry(&self) -> Arc<script::Registry> {
-        let project = self.active.as_ref().and_then(|s| s.project.as_deref());
+    pub(crate) fn script_registry(&self) -> script::Registry {
+        let project = self.active.as_ref().and_then(|s| s.project.clone());
         match self.host.lock() {
-            Ok(host) => host.script_registry(project),
+            Ok(host) => host.script_registry(project.as_deref()),
             Err(_) => script::registry(&pm_kernel::state::StateSnapshot::seeded(), None),
         }
+    }
+
+    /// The script to run: `script`, or `fix` applied to the last one that
+    /// failed. None for `types` alone.
+    fn script_source(&mut self, args: &Value) -> Result<Option<String>> {
+        let script = args["script"].as_str().filter(|text| !text.trim().is_empty());
+        let Some(fixes) = args["fix"].as_array() else {
+            return Ok(script.map(str::to_owned));
+        };
+        let mut source = script
+            .map(str::to_owned)
+            .or_else(|| self.failed_script.clone())
+            .ok_or_else(|| Error::invalid("fix edits the last script when it failed, and that one didn't: send a new script."))?;
+        for fix in fixes {
+            let (find, replace) = (fix["find"].as_str().unwrap_or(""), fix["replace"].as_str().unwrap_or(""));
+            if !source.contains(find) {
+                return Err(Error::invalid(format!("fix: the script has no \"{find}\". Nothing ran.")));
+            }
+            source = source.replace(find, replace);
+        }
+        Ok(Some(source))
     }
 
     /// Checks the arguments and the session, type-checks the script, and
@@ -981,30 +1813,67 @@ impl McpSession {
             return Err(Error::invalid("This MCP connection is closed."));
         }
         validate_script_args(args)?;
-        if let Some(types) = args["types"].as_array() {
-            if args.get("script").is_some() {
-                return Err(Error::invalid("Pass script or types, not both."));
-            }
-            let registry = self.script_registry();
-            // Every topic found is answered; one not found says so beside
-            // the others (w261: one unknown name failed the whole read).
-            let (mut out, mut missing) = (vec![], vec![]);
-            for name in types.iter().filter_map(Value::as_str) {
-                match script::topic(&registry, name) {
-                    Ok(text) => out.push(text),
-                    Err(why) => missing.push(why),
+        let source = self.script_source(args)?;
+        let declarations = args["types"]
+            .as_array()
+            .map(|types| {
+                let project = self.active.as_ref().and_then(|s| s.project.as_deref());
+                let bundle = match self.host.lock() {
+                    Ok(host) => script_bundle(&host.state(), project),
+                    Err(_) => script_bundle(&pm_kernel::state::StateSnapshot::seeded(), None),
+                };
+                // Every topic found is answered; one not found says so beside
+                // the others (w261: one unknown name failed the whole read).
+                let (mut out, mut missing) = (vec![], vec![]);
+                for name in types.iter().filter_map(Value::as_str) {
+                    match script::topic(&bundle.registry, name) {
+                        Ok(text) => out.push(text),
+                        Err(why) => missing.push(why),
+                    }
                 }
+                if out.is_empty() && source.is_none() {
+                    return Err(Error::invalid(missing.join("\n")));
+                }
+                Ok(json!({"declarations": out.join("\n\n"), "missing": missing}))
+            })
+            .transpose()?;
+        let source = match (source, declarations.clone()) {
+            (Some(source), _) => source,
+            (None, Some(answer)) => return Ok(Plan::Answer(answer)),
+            (None, None) => {
+                return Err(Error::invalid("Pass script, or types to read declarations."));
             }
-            if out.is_empty() {
-                return Err(Error::invalid(missing.join("\n")));
-            }
-            return Ok(Plan::Answer(json!({"declarations": out.join("\n\n"), "missing": missing})));
+        };
+        self.plan_run(Source::Whole(source), declarations, args, halt, allowed)
+    }
+
+    /// [`Self::plan_script`] for a script that is still being written: its
+    /// statements are type-checked as they come.
+    pub(crate) fn plan_live_script(
+        &mut self,
+        live: &crate::live::Script,
+        halt: Option<Arc<std::sync::atomic::AtomicBool>>,
+        allowed: &dyn Fn(&str) -> bool,
+    ) -> Result<Plan> {
+        self.check_agent_grant()?;
+        if self.closed {
+            return Err(Error::invalid("This MCP connection is closed."));
         }
-        let source = args["script"]
-            .as_str()
-            .ok_or_else(|| Error::invalid("Pass script, or types to read declarations."))?
-            .to_owned();
-        if self.active.is_none() && self.agent_token.is_some() {
+        self.plan_run(Source::Live(live.run.clone()), None, &json!({}), halt, allowed)
+    }
+
+    fn plan_run(
+        &mut self,
+        source: Source,
+        declarations: Option<Value>,
+        args: &Value,
+        halt: Option<Arc<std::sync::atomic::AtomicBool>>,
+        allowed: &dyn Fn(&str) -> bool,
+    ) -> Result<Plan> {
+        if self.implicit {
+            self.retire_replaced_document()?;
+        }
+        if self.active.is_none() && self.starts_itself() {
             self.auto_start_agent_session()?;
         }
         // Check the session is active BEFORE starting the type-check worker.
@@ -1015,17 +1884,17 @@ impl McpSession {
         let (project, document) = (session.project.clone(), session.document);
         let had_transaction = session.transaction.is_some();
         let before_tx_changed = session.transaction.as_ref().is_some_and(|t| t.changed);
-        let wall = Duration::from_secs(args["timeoutSeconds"].as_u64().unwrap_or(DEFAULT_SECONDS));
+        let wall = wall(args);
         let deadline = Instant::now() + wall;
         // Build the Stop predicate BEFORE type-checking so Stop and
         // `timeoutSeconds` cancel the checker in flight (Sol #1).
-        let (registry, grants) = match self.host.lock() {
+        let (bundle, grants) = match self.host.lock() {
             Ok(host) => (
-                host.script_registry(project.as_deref()),
+                script_bundle(&host.state(), project.as_deref()),
                 host.agent_grants.clone(),
             ),
             Err(_) => (
-                script::registry(&pm_kernel::state::StateSnapshot::seeded(), None),
+                script_bundle(&pm_kernel::state::StateSnapshot::seeded(), None),
                 None,
             ),
         };
@@ -1040,25 +1909,30 @@ impl McpSession {
                     .zip(grants.as_ref())
                     .is_some_and(|(token, grants)| grants(token).is_none())
         });
-        let wrapped = format!("async function __main() {{{source}\n}}");
+        let check = move |bundle: &CachedScriptBundle, source: &str, stop| {
+            let wrapped = format!("async function __main() {{{source}\n}}");
+            pm_runtime_v8::type_check_with(&bundle.declarations, &wrapped, wall, Some(stop))
+        };
         let started = Instant::now();
-        let found = pm_runtime_v8::type_check_with(
-            registry.full_declarations(),
-            &wrapped,
-            wall,
-            Some(stop_check.clone()),
-        )
-        .map_err(Error::invalid)?;
-        let checked_ms = started.elapsed().as_millis() as u64;
-        if !found.is_empty() {
-            return Ok(Plan::Answer(type_errors(&found, checked_ms)));
+        let checked = Arc::new(Mutex::new(None));
+        if let Source::Whole(source) = &source {
+            let mut found = check(&bundle, source, stop_check.clone()).map_err(Error::invalid)?;
+            if !found.is_empty() {
+                let checked_ms = started.elapsed().as_millis() as u64;
+                // What stops it is all there is to fix.
+                let stops = !found.iter().all(only_loose);
+                found.retain(|d| !stops || !only_loose(d));
+                let mut errors = type_errors(&bundle.registry, source, &found, checked_ms);
+                if stops {
+                    add_types(&mut errors, declarations.as_ref());
+                    self.failed_script = Some(source.clone());
+                    return Ok(Plan::Answer(errors));
+                }
+                *checked.lock().unwrap() = Some(errors);
+            }
         }
-        let label = args["label"]
-            .as_str()
-            .map(str::trim)
-            .filter(|label| !label.is_empty())
-            .unwrap_or("Run script")
-            .to_owned();
+        let checked_ms = started.elapsed().as_millis() as u64;
+        let label = label(args);
         let keep_partial = args["keepPartial"] == true;
         let before_state = self.script_state.clone();
         self.script_ui = None;
@@ -1091,11 +1965,15 @@ impl McpSession {
         self.script_focus = self.active.as_ref().map(|active| FocusMark {
             focus: active.focus.clone(),
             focus_comp: active.focus_comp.clone(),
+            default_comp: active.default_comp.clone(),
             comp_focus: active.comp_focus.clone(),
             known_layers: active.known_layers.clone(),
             interface,
         });
-        let stop: Box<dyn Fn() -> bool + Send> = Box::new(move || stop_check());
+        let stop: Box<dyn Fn() -> bool + Send> = {
+            let stop_check = stop_check.clone();
+            Box::new(move || stop_check())
+        };
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(Error::invalid(
@@ -1103,12 +1981,30 @@ impl McpSession {
             ));
         }
         self.script_deadline = Some(deadline);
+        if let Source::Live(live) = &source {
+            let (bundle, stop, run) = (bundle.clone(), stop_check, Arc::downgrade(live));
+            let stop: pm_runtime_v8::StopCheck =
+                Arc::new(move || stop() || run.upgrade().is_none_or(|run| run.dropped()));
+            let loose = checked.clone();
+            live.set_check(Box::new(move |source| {
+                let mut found = check(&bundle, source, stop.clone())?;
+                *loose.lock().unwrap() =
+                    (!found.is_empty()).then(|| type_errors(&bundle.registry, source, &found, 0));
+                found.retain(|d| !only_loose(d));
+                Ok(found)
+            }));
+            // Its time starts when its call arrives.
+            self.script_deadline = Some(Instant::now() + LIVE);
+            self.script_live = Some(live.clone());
+        }
         self.script_halt = halt;
         Ok(Plan::Run(Box::new(Script {
             source,
+            checked,
+            declarations,
             api: ScriptApi {
-                library: script::library(&registry),
-                tools: script::script_tools(allowed),
+                library: bundle.library.clone(),
+                tools: cached_script_tools(allowed),
             },
             checked_ms,
             label,
@@ -1129,18 +2025,31 @@ impl McpSession {
         })))
     }
 
-    /// Attempts atomic rollback of a squashed script Undo step when no other
-    /// writer edited concurrently. Returns true if the project was restored.
+    /// Rolls back a script's changes: its one Undo step, or, `around` the
+    /// edits others made meanwhile, everything it wrote since it started
+    /// (once a drag of the person's ends). Returns true if they are gone.
     pub(crate) fn undo_script_step(
         &mut self,
         project: &str,
         document: Option<u64>,
-        history: &ActorHistoryMark,
+        around: Option<(&ActorHistoryMark, &str)>,
         before_tx_changed: bool,
         before_state: &std::collections::BTreeMap<String, Value>,
     ) -> Result<bool> {
-        let mut host = Automation::fenced(&self.host, document)?;
-        let revision = host.undo_since(project, history)?;
+        let until = Instant::now() + DRAG_WAIT;
+        let (mut host, revision, whole) = loop {
+            let mut host = Automation::fenced(&self.host, document)?;
+            let undone = match around {
+                None => host.undo(project, Origin::Mcp, self.writer),
+                Some((mark, label)) => host.undo_since(project, mark, label),
+            };
+            match undone {
+                Ok(ack) => break (host, ack.revision, !matches!(ack.reply, pm_kernel::Reply::Workspace(_))),
+                Err(e) if !e.message.contains(DRAGGING) || Instant::now() >= until => return Err(e),
+                Err(_) => drop(host),
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
         let mark = self.script_focus.take();
         // The selection rolls back with the script: none of its own layers
         // stays selected, or reads later as one the person deleted.
@@ -1165,7 +2074,6 @@ impl McpSession {
         drop(host);
         if let Some(session) = self.active.as_mut() {
             session.baseline = revision;
-            session.observed_revision = revision;
             if let Some(tx) = session.transaction.as_mut() {
                 tx.revision = revision;
                 tx.changed = before_tx_changed;
@@ -1173,6 +2081,7 @@ impl McpSession {
             if let Some(mark) = mark {
                 session.focus = mark.focus;
                 session.focus_comp = mark.focus_comp;
+                session.default_comp = mark.default_comp;
                 session.comp_focus = mark.comp_focus;
             }
             if let Some(known) = known {
@@ -1180,7 +2089,7 @@ impl McpSession {
             }
         }
         self.script_state = before_state.clone();
-        Ok(true)
+        Ok(whole)
     }
 
     /// Takes back the Undo step of a script whose edits cancelled out (the
@@ -1190,15 +2099,13 @@ impl McpSession {
         &mut self,
         project: &str,
         document: Option<u64>,
-        history: &ActorHistoryMark,
         before_tx_changed: bool,
     ) -> Result<bool> {
         let mut host = Automation::fenced(&self.host, document)?;
-        let revision = host.undo_since(project, history)?;
+        let revision = host.undo(project, Origin::Mcp, self.writer)?.revision;
         drop(host);
         if let Some(session) = self.active.as_mut() {
             session.baseline = revision;
-            session.observed_revision = revision;
             if let Some(tx) = session.transaction.as_mut() {
                 tx.revision = revision;
                 tx.changed = before_tx_changed;
@@ -1209,7 +2116,11 @@ impl McpSession {
 
     /// Makes everything the script changed one Undo step (or rolls it back
     /// atomically on failure unless `keepPartial: true`), and reports.
-    pub(crate) fn settle_script(&mut self, script: Script, mut run: ScriptRun) -> Result<Value> {
+    pub(crate) fn settle_script(&mut self, mut script: Script, mut run: ScriptRun) -> Result<Value> {
+        let source = match std::mem::replace(&mut script.source, Source::Whole(String::new())) {
+            Source::Whole(source) => source,
+            Source::Live(_) => String::new(),
+        };
         let overflow = run.overflow.take();
         // Every returned value is kept by id for later scripts (pm.result.get).
         let kept_value = overflow
@@ -1227,6 +2138,7 @@ impl McpSession {
         self.settle_hold();
         self.script_deadline = None;
         self.script_halt = None;
+        self.script_live = None;
         self.script_frames.lock().unwrap().clear();
         let before_ui = self.script_ui.take();
         self.control_plane.sub_transactions.clear();
@@ -1248,16 +2160,19 @@ impl McpSession {
         let mut single_flush = false;
         let label = format!("Agent · {}", script.label);
         if failed && !script.keep_partial && !flushed_before_settle {
-            if let Some(staging) = self.script_frames.lock().unwrap().staging.take() {
+            let staging = self.script_frames.lock().unwrap().staging.take();
+            if let Some(staging) = staging {
                 if !staging.commands.is_empty() {
                     rolled_back = true;
                     self.script_shown.clear();
+                    self.forget_watched();
                 }
                 if let Some(mark) = self.script_focus.take()
                     && let Some(session) = self.active.as_mut()
                 {
                     session.focus = mark.focus;
                     session.focus_comp = mark.focus_comp;
+                    session.default_comp = mark.default_comp;
                     session.comp_focus = mark.comp_focus;
                     session.known_layers = mark.known_layers;
                 }
@@ -1320,27 +2235,28 @@ impl McpSession {
                 }
                 if failed && !script.keep_partial {
                     drop(host);
-                    if grouping == Grouping::One
-                        && self
-                            .undo_script_step(
-                                id,
-                                script.document,
-                                &mark,
-                                script.before_tx_changed,
-                                &script.before_state,
-                            )
-                            .unwrap_or(false)
+                    let around = (grouping != Grouping::One).then_some((&mark, ROLL_BACK));
+                    if self
+                        .undo_script_step(
+                            id,
+                            script.document,
+                            around,
+                            script.before_tx_changed,
+                            &script.before_state,
+                        )
+                        .unwrap_or(false)
                     {
                         changed = false;
                         rolled_back = true;
                         self.script_shown.clear();
+                        self.forget_watched();
                     } else {
                         rollback_blocked = true;
                     }
                 } else if unchanged_step && grouping == Grouping::One {
                     drop(host);
                     if self
-                        .undo_unchanged_step(id, script.document, &mark, script.before_tx_changed)
+                        .undo_unchanged_step(id, script.document, script.before_tx_changed)
                         .unwrap_or(false)
                     {
                         changed = false;
@@ -1375,6 +2291,7 @@ impl McpSession {
                 }
             }
         }
+        let only_ui = ui_changed && !changed;
         if (!failed || script.keep_partial) && ui_changed {
             if let Some(before) = before_ui {
                 self.record_interface_change(before)?;
@@ -1390,6 +2307,15 @@ impl McpSession {
             grouping,
             &script.label,
         );
+        self.failed_script = (failed && !changed).then_some(source);
+        if failed && let Some(errors) = script.checked.lock().unwrap().take() {
+            result["typeErrors"] = errors["error"].clone();
+            result["declarations"] = errors["declarations"].clone();
+        }
+        add_types(&mut result, script.declarations.as_ref());
+        if only_ui && result.get("undo").is_some() {
+            result["undo"] = json!("Only the interface changed, not the project: no Undo step in it.");
+        }
         if let Some(whole) = overflow {
             result["value"] = overflow_page(&whole);
             // Kept for the run at once, not only when the session finishes:
@@ -1448,7 +2374,7 @@ impl McpSession {
                     crate::views::open_composition(&*host, id)?
                 }
             };
-            if let Some(changed) = crate::views::composition_change(script.seen_comp.as_ref(), &now)
+            if let Some(changed) = self.composition_change(script.seen_comp.as_ref(), &now)
             {
                 result["compositionChanged"] = changed;
             }
@@ -1458,8 +2384,60 @@ impl McpSession {
     }
 }
 
-/// A script that did not type-check: each error at its line, and nothing ran.
-fn type_errors(found: &[pm_runtime_v8::Diagnostic], checked_ms: u64) -> Value {
+/// A type error that says only that a value is typed loosely (a `string` for a
+/// colour or a property path, a layer that may be missing): the call it goes
+/// to checks the value itself, and a script that fails rolls back whole, so
+/// the script runs. A wrong name, shape or literal stops it.
+fn only_loose(d: &pm_runtime_v8::Diagnostic) -> bool {
+    match d.code {
+        // Possibly null, undefined or unknown; an untyped parameter.
+        2531..=2533 | 18046..=18049 | 7005 | 7006 | 7015 | 7019 | 7031 | 7034 | 7053 => true,
+        2322 | 2345 => {
+            let named: Vec<&str> = d.message.lines().next().unwrap_or("").split('\'').collect();
+            let (Some(from), Some(to)) = (named.get(1), named.get(3)) else {
+                return false;
+            };
+            let parts = |of: &str| -> Vec<String> {
+                of.replace("readonly ", "")
+                    .replace(['(', ')', '[', ']'], "")
+                    .split([',', '|'])
+                    .map(|part| part.trim().to_owned())
+                    .filter(|part| !["undefined", "null", ""].contains(&part.as_str()))
+                    .collect()
+            };
+            let wide = |of: &[String]| {
+                of.iter().all(|part| ["string", "number", "boolean"].contains(&part.as_str()))
+            };
+            let (from, to) = (parts(from), parts(to));
+            wide(&from) && (!wide(&to) || from.iter().any(|part| to.contains(part)))
+        }
+        _ => false,
+    }
+}
+
+/// The declarations a script asked for beside itself, in its result.
+fn add_types(result: &mut Value, declarations: Option<&Value>) {
+    let Some(asked) = declarations else { return };
+    let text = |of: &Value| of["declarations"].as_str().unwrap_or("").to_owned();
+    let both = format!("{}\n\n{}", text(result), text(asked));
+    result["declarations"] = json!(both.trim());
+    if asked["missing"].as_array().is_some_and(|missing| !missing.is_empty()) {
+        result["missing"] = asked["missing"].clone();
+    }
+}
+
+/// A script that did not type-check: each error at its line, with the
+/// declarations of what it called there, and nothing ran.
+fn type_errors(
+    registry: &script::Registry,
+    source: &str,
+    found: &[pm_runtime_v8::Diagnostic],
+    checked_ms: u64,
+) -> Value {
+    let mut calls: Vec<String> = vec![];
+    // The effects and transitions the wrong lines name: their parameters are
+    // what a wrong value or name there needs.
+    let mut entries: Vec<String> = vec![];
     let errors: Vec<String> = found
         .iter()
         .map(|d| {
@@ -1470,12 +2448,44 @@ fn type_errors(found: &[pm_runtime_v8::Diagnostic], checked_ms: u64) -> Value {
             } else {
                 d.column
             };
+            for call in script::calls_at(source, d.line as usize, column as usize) {
+                if !calls.contains(&call) {
+                    calls.push(call);
+                }
+            }
+            // The error can be a few lines into the call that names it.
+            let at = d.line.max(1) as usize;
+            let from = at.saturating_sub(8);
+            let named = |line: &&str| line.contains("pm.effects.") || line.contains("pm.transitions.");
+            let line = source.lines().skip(from).take(at - from).collect::<Vec<_>>();
+            let line = line.iter().rev().copied().find(|l| named(l)).unwrap_or("");
+            for name in line.split(['"', '\'', '`']).skip(1).step_by(2) {
+                for kind in ["effect", "transition"] {
+                    let entry = format!("{kind}:{name}");
+                    if !entries.contains(&entry)
+                        && let Ok(text) = script::topic(registry, &entry)
+                        && text.len() <= 1_500
+                    {
+                        entries.push(entry);
+                    }
+                }
+            }
             format!("Line {}:{column}: {}", d.line, d.message)
         })
         .collect();
-    json!({"ok": false, "error": format!("The script did not type-check:\n{}", errors.join("\n")),
-        "note": "Nothing ran. Fix these and run again; types: [\"overview\"] lists every pm function, effect and preset.",
-        "calls": "none", "trace": [], "changed": false, "typeCheckMs": checked_ms})
+    let mut out = json!({"ok": false, "error": format!("The script did not type-check:\n{}", errors.join("\n")),
+        "note": "Nothing ran. Send only the change: fix: [{find, replace}] edits this script and runs it.",
+        "calls": "none", "trace": [], "changed": false, "typeCheckMs": checked_ms});
+    let mut help = script::declarations_of(registry, &calls);
+    for entry in entries.iter().take(2) {
+        if let Ok(text) = script::topic(registry, entry) {
+            help = format!("{help}\n{text}").trim().to_owned();
+        }
+    }
+    if !help.is_empty() {
+        out["declarations"] = json!(help);
+    }
+    out
 }
 
 /// How the script's changes ended up in the Undo history.
@@ -1503,13 +2513,45 @@ pub(crate) enum Plan {
 pub(crate) struct FocusMark {
     focus: Vec<String>,
     focus_comp: Option<String>,
+    default_comp: Option<String>,
     comp_focus: std::collections::HashMap<Option<String>, Vec<String>>,
     known_layers: std::collections::HashSet<String>,
     interface: Option<Vec<String>>,
 }
 
+/// A script's text: whole, or still being written.
+enum Source {
+    Whole(String),
+    Live(Arc<pm_runtime_v8::Live>),
+}
+/// Past any limit of a script's own: it has none while it is written.
+const LIVE: Duration = Duration::from_secs(60 * 60);
+/// How long a rollback waits for the person to finish a drag, and what the
+/// kernel says until then.
+const DRAG_WAIT: Duration = Duration::from_secs(20);
+const DRAGGING: &str = "Finish the active edit";
+/// The Undo step a rollback around the person's own edits is.
+const ROLL_BACK: &str = "Roll back agent changes";
+
+/// The name a script's Undo step has.
+fn label(args: &Value) -> String {
+    args["label"]
+        .as_str()
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+        .unwrap_or("Run script")
+        .to_owned()
+}
+/// How long a script may run.
+pub(crate) fn wall(args: &Value) -> Duration {
+    Duration::from_secs(args["timeoutSeconds"].as_u64().unwrap_or(DEFAULT_SECONDS))
+}
+
 pub(crate) struct Script {
-    source: String,
+    source: Source,
+    /// Its loose type errors (`only_loose`), said only if it fails.
+    checked: Arc<Mutex<Option<Value>>>,
+    declarations: Option<Value>,
     api: ScriptApi,
     checked_ms: u64,
     pub(crate) label: String,
@@ -1520,7 +2562,7 @@ pub(crate) struct Script {
     pub(crate) before_tx_changed: bool,
     pub(crate) before_state: std::collections::BTreeMap<String, Value>,
     /// The history mark, revision and document as the script started.
-    pub(super) start: Option<(ActorHistoryMark, u64, pm_kernel::Snapshot)>,
+    start: Option<(ActorHistoryMark, u64, pm_kernel::Snapshot)>,
     /// The open composition at the session's last read before the script.
     seen_comp: Option<(String, String)>,
     frames: Arc<Mutex<FrameStore>>,
@@ -1537,14 +2579,16 @@ impl Script {
         let mut data = |name: &str, args: Value| {
             call(name, args).map(|v| script_value_with_frames(v, &frames))
         };
-        pm_runtime_v8::run_script(
-            &self.source,
-            &self.api,
-            &self.limits,
-            &mut data,
-            Some(start),
-            self.stop.take(),
-        )
+        let (api, limits, stop) = (&self.api, &self.limits, self.stop.take());
+        match &self.source {
+            Source::Whole(source) => {
+                pm_runtime_v8::run_script(source, api, limits, &mut data, Some(start), stop)
+            }
+            Source::Live(live) => {
+                let live = live.clone();
+                pm_runtime_v8::run_live(live, api, limits, &mut data, Some(start), stop)
+            }
+        }
     }
 }
 
@@ -1649,25 +2693,40 @@ fn outline(value: &Value, depth: usize) -> Value {
     }
 }
 
+/// The script's calls for the panel's steps and the agent: a line each, and
+/// repeats of one call as one line with `times` (every later request
+/// of a run carries this again, so it says no more than its readers use).
+/// `op` only where the label doesn't name the work; a failure keeps its error
+/// (its arguments are in `failedCall`).
 fn trace_json(trace: &[pm_runtime_v8::ScriptCallRecord]) -> Vec<Value> {
-    trace
-        .iter()
-        .map(|c| {
-            let mut row = json!({
-                "index": c.index,
-                "tool": c.tool,
-                "op": c.op,
-                "label": c.label,
-                "ok": c.ok,
-                "durationMs": c.duration_ms,
-                "argsShape": c.args_shape,
-            });
+    let mut rows: Vec<Value> = vec![];
+    for c in trace {
+        if c.ok
+            && let Some(last) = rows
+                .iter_mut()
+                .find(|row| row["label"] == json!(c.label) && row.get("ok").is_none())
+        {
+            last["times"] = json!(last["times"].as_u64().unwrap_or(1) + 1);
+            let spent = last["durationMs"].as_u64().unwrap_or(0) + c.duration_ms;
+            if spent > 0 {
+                last["durationMs"] = json!(spent);
+            }
+            continue;
+        }
+        let mut row = json!({"label": c.label});
+        if c.duration_ms > 0 {
+            row["durationMs"] = json!(c.duration_ms);
+        }
+        if !c.ok {
+            row["ok"] = json!(false);
+            row["op"] = json!(c.op);
             if let Some(error) = &c.error {
                 row["error"] = json!(error);
             }
-            row
-        })
-        .collect()
+        }
+        rows.push(row);
+    }
+    rows
 }
 
 fn outcome(
@@ -1720,11 +2779,11 @@ fn outcome(
             result["note"] = json!("Nothing ran.");
         } else if rolled_back {
             result["note"] = json!(
-                "The script failed, so its changes were rolled back atomically. Pass keepPartial: true to keep earlier changes on an error."
+                "The script failed, so its changes were rolled back whole. fix: [{find, replace}] edits this script and runs it again; keepPartial: true keeps what ran before an error."
             );
         } else if rollback_blocked {
             result["note"] = json!(
-                "Another edit landed while the script ran, so its earlier changes could not be rolled back automatically (see undo). Read the project before retrying."
+                "Another edit landed while the script ran, so its earlier changes could not all be rolled back automatically (see undo). Read the project before retrying."
             );
         } else if changed && keep_partial {
             result["note"] = json!(
@@ -1843,45 +2902,13 @@ mod tests {
         assert_eq!(tree["regions"]["timelineChrome"]["clipColorMode"], "type");
         assert_eq!(tree["regions"]["timelineChrome"]["change"]["fork"], "timeline");
         assert!(!tree["regions"]["docks"].as_array().unwrap().is_empty());
-        assert!(!session.restore_interface_history(false).unwrap());
         let r = result(&session.call("run_script", json!({"script":"return await pm.ui.tree({limit: 1});"})));
         assert_eq!(r["value"]["truncated"], true, "{r}");
         assert_eq!(r["value"]["regions"]["toolbar"]["items"].as_array().unwrap().len(), 1);
     }
 
     #[test]
-    fn interface_script_changes_grouped_undo_and_redo() {
-        let f = Fixture::new();
-        let mut session = f.session("project");
-        let before = session.capture_ui_snapshot();
-        let r = result(&session.call("run_script", json!({"script":r#"
-            await pm.layout.setSizes({left: 333});
-            await pm.chrome.statusBar.set({visible: false});
-            await pm.chrome.timeline.set({clipColorMode: "label", timecodeSize: 24});
-            return true;
-        "#})));
-        assert_eq!(r["ok"],true,"{r}");
-        let one = session.capture_ui_snapshot();
-        assert_ne!(one.editor.control_plane.layout, before.editor.control_plane.layout);
-        assert_eq!(one.editor.control_plane.chrome.status_bar.visible, Some(false));
-        assert_eq!(one.editor.control_plane.chrome.timeline.clip_color_mode.as_deref(), Some("label"));
-        let r = result(&session.call("run_script", json!({"script":"await pm.chrome.statusBar.set({visible:true}); return true;"})));
-        assert_eq!(r["ok"],true,"{r}");
-        let two = session.capture_ui_snapshot();
-        assert!(session.restore_interface_history(false).unwrap());
-        assert_eq!(session.capture_ui_snapshot(),one);
-        assert!(session.restore_interface_history(false).unwrap());
-        assert_eq!(session.capture_ui_snapshot(),before);
-        assert!(!session.restore_interface_history(false).unwrap());
-        assert!(session.restore_interface_history(true).unwrap());
-        assert_eq!(session.capture_ui_snapshot(),one);
-        assert!(session.restore_interface_history(true).unwrap());
-        assert_eq!(session.capture_ui_snapshot(),two);
-        assert!(!session.restore_interface_history(true).unwrap());
-    }
-
-    #[test]
-    fn interface_workspace_and_control_script_rolls_back_and_keeps_separate_history() {
+    fn interface_workspace_and_control_script_rolls_back() {
         let f = Fixture::new();
         let mut session = f.session("project");
         let before = session.capture_ui_snapshot();
@@ -1894,19 +2921,12 @@ mod tests {
         assert_eq!(r["ok"],true,"{r}");
         let after = session.capture_ui_snapshot();
         assert_ne!(before.editor.control_plane.active_workspace_id,after.editor.control_plane.active_workspace_id);
-        assert!(session.restore_interface_history(false).unwrap());
-        assert_eq!(session.capture_ui_snapshot(),before);
-        assert!(session.restore_interface_history(true).unwrap());
-        assert_eq!(session.capture_ui_snapshot(),after);
         let r = result(&session.call("run_script",json!({"script":r#"
             await pm.chrome.statusBar.set({visible: true});
             throw new Error("Synthetic rollback");
         "#})));
         assert_eq!(r["ok"],false,"{r}");
         assert_eq!(session.capture_ui_snapshot(),after);
-        assert!(session.restore_interface_history(false).unwrap());
-        assert_eq!(session.capture_ui_snapshot(),before);
-        assert!(!session.restore_interface_history(false).unwrap());
     }
 
     const THREE_SOLIDS: &str = "for (const name of ['a', 'b', 'c']) {\n  await pm.layers.add('solid', { name });\n}\nreturn (await pm.project.state()).layerCount;";
@@ -2142,6 +3162,160 @@ mod tests {
         }
     }
 
+    /// The error of a wrong guess carries what the next try needs: the called
+    /// function's declaration, and the parameters of the effect it names.
+    #[test]
+    fn a_type_error_brings_the_declarations_it_needs() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        for (script, needs) in [
+            (
+                "await pm.text.set('x', { colour: '#ff0000' });",
+                &["pm.text.set(", "color"][..],
+            ),
+            (
+                "await pm.effects.add('x', 'blur', { strength: 5 });",
+                &["pm.effects.add(", "amount"][..],
+            ),
+            ("await pm.timeline.rippleCut('x');", &["pm.timeline has:", "cut"][..]),
+        ] {
+            let out = result(&session.call(script::TOOL, json!({ "script": script })));
+            assert_eq!(out["ok"], false, "{out}");
+            let help = out["declarations"].as_str().unwrap_or_default();
+            for word in needs {
+                assert!(help.contains(word), "{script}: {word}\n{out}");
+            }
+            assert!(help.len() < 6_000, "{} characters: {help}", help.len());
+        }
+    }
+
+    /// The calls every agent is given are real ones: they type-check as they
+    /// stand, with the ids an agent has read.
+    #[test]
+    fn the_usual_calls_type_check() {
+        let registry = script::registry(&pm_kernel::state::StateSnapshot::seeded(), None);
+        let source = format!(
+            "async function __main(id: string, clip: string, next: string) {{\n{}\n}}",
+            pm_agents::AGENT_CALLS
+        );
+        let found = pm_runtime_v8::type_check_with(
+            &script::declarations(&registry),
+            &source,
+            Duration::from_secs(60),
+            None,
+        )
+        .unwrap();
+        assert!(found.is_empty(), "{found:#?}");
+        // The 3D page is half of it: reading it apart costs a whole request.
+        assert!(pm_agents::AGENT_CALLS.len() < 9_200);
+        for line in pm_code3d::GUIDE.lines() {
+            assert!(pm_agents::AGENT_CALLS.contains(line), "calls.ts and guide.txt differ: {line}");
+            assert!(crate::script::API_DTS.contains(line), "api.d.ts and guide.txt differ: {line}");
+        }
+    }
+
+    /// An id is the string the outline showed; an id of another kind still
+    /// doesn't pass.
+    #[test]
+    fn an_id_can_be_written_as_the_string_a_read_showed() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let added = result(&session.call(
+            script::TOOL,
+            json!({"script":"return await pm.layers.add('solid', { name: 'Plate' });"}),
+        ));
+        let id = added["value"].as_str().unwrap().to_owned();
+        let renamed = result(&session.call(
+            script::TOOL,
+            json!({"script":format!("await pm.layers.set('{id}', {{ name: 'Back' }}); return (await pm.layers.get('{id}')).name;")}),
+        ));
+        assert_eq!(renamed["value"], "Back", "{renamed}");
+        let mixed = result(&session.call(
+            script::TOOL,
+            json!({"script":"const c = (await pm.project.state()).composition.id; await pm.layers.set(c, { name: 'No' });"}),
+        ));
+        assert_eq!(mixed["ok"], false, "a composition is no layer: {mixed}");
+    }
+
+    /// The first read: a line per layer, small enough to come every time.
+    #[test]
+    fn the_outline_is_a_short_read_of_the_whole_composition() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        session.call(
+            script::TOOL,
+            json!({"script":"for (let i = 0; i < 20; i++) await pm.layers.add('solid', { name: `Plate ${i}`, start: i / 10, duration: 2 });\nconst t = await pm.text.add('Hello', { name: 'Title' });\nawait pm.effects.add(t, 'blur', { amount: 12 });"}),
+        );
+        let out = result(&session.call(
+            script::TOOL,
+            json!({"script":"return await pm.project.outline();"}),
+        ));
+        let text = out["value"].to_string();
+        for word in ["Plate 0", "Plate 19", "Title", "Hello", "blur"] {
+            assert!(text.contains(word), "{word}: {text}");
+        }
+        assert!(text.len() < 21 * 160 + 600, "{} characters: {text}", text.len());
+    }
+
+    /// A client Powermove didn't launch edits without opening a session: each
+    /// script is kept as its own Undo step, and leaving takes nothing back.
+    #[test]
+    fn an_outside_client_edits_without_a_session_and_keeps_its_work() {
+        let f = Fixture::new();
+        let mut session = McpSession::new(f.host.clone());
+        session.set_client("synthetic-client", "1.0");
+        for name in ["One", "Two"] {
+            let ran = session.call(
+                script::TOOL,
+                json!({"script":format!("await pm.layers.add('solid', {{ name: '{name}' }});"),"label":name}),
+            );
+            assert_eq!(ran["isError"], false, "{ran}");
+        }
+        session.close().unwrap();
+        assert_eq!(f.layers(), 2, "the edits stay");
+        let mut host = f.host.lock().unwrap();
+        for left in [1, 0] {
+            host.undo(&f.project, pm_kernel::Origin::Mcp, 0).unwrap();
+            let layers = host.view(&f.project).unwrap().snapshot.layers(None).len();
+            assert_eq!(layers, left, "one Undo step per script");
+        }
+    }
+
+    /// A client that opens a session itself keeps the old contract: what it
+    /// didn't finish is taken back when it leaves.
+    #[test]
+    fn a_session_a_client_opened_still_rolls_back_when_it_leaves() {
+        let f = Fixture::new();
+        let mut session = McpSession::new(f.host.clone());
+        session.set_client("synthetic-client", "1.0");
+        let started = session.call("start_session", json!({"prompt":"Synthetic"}));
+        assert_eq!(started["isError"], false, "{started}");
+        session.call(script::TOOL, json!({"script":"await pm.layers.add('solid');"}));
+        assert_eq!(f.layers(), 1);
+        session.close().unwrap();
+        assert_eq!(f.layers(), 0);
+    }
+
+    /// `frames`: the edit's own result, with the frames asked for after it.
+    #[test]
+    fn a_script_hands_back_the_frames_it_was_asked_to_finish_with() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let ran = session.call(
+            script::TOOL,
+            json!({"script":"await pm.layers.add('solid', { name: 'Plate', duration: 2 });","frames":[0, 1]}),
+        );
+        assert_eq!(ran["isError"], false, "{ran}");
+        let out = result(&ran);
+        assert_eq!(out["changed"], true);
+        let images = ran["content"].as_array().unwrap().iter().filter(|c| c["type"] == "image").count();
+        // A machine without a GPU says so, and the edit stands.
+        assert!(images == 2 || out["framesError"].is_string(), "{images}: {out}");
+        assert_eq!(f.layers(), 1);
+        let bad = session.call(script::TOOL, json!({"script":"return 1;","frames":[-1]}));
+        assert_eq!(bad["isError"], true, "{bad}");
+    }
+
     /// Another writer's edit in the middle splits the script's changes: the
     /// result says so instead of claiming one step.
     #[test]
@@ -2153,6 +3327,7 @@ mod tests {
         let out = session
             .run_script(
                 &json!({"script":"await pm.layers.add('solid');\nawait pm.project.state();\nawait pm.layers.add('solid');","label":"Two"}),
+                None,
                 |session, name, args| {
                     let result = session.script_call(name, args);
                     calls += 1;
@@ -2405,6 +3580,228 @@ mod tests {
         );
     }
 
+    fn ran(session: &mut McpSession, args: Value) -> Value {
+        result(&session.call(script::TOOL, args))
+    }
+
+    /// `fix` sends only the change: the script that failed is mended and runs
+    /// whole, after a type error and after one while it ran.
+    #[test]
+    fn fix_mends_the_last_script_that_failed() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let typed = ran(&mut session, json!({"script":
+            "const a = await pm.layers.add('solid', { name: 'One' });\nawait pm.effects.add(a, 'blur', { strength: 5 });"}));
+        assert_eq!(typed["ok"], false, "{typed}");
+        let missed = session.call(script::TOOL, json!({"fix":[{"find":"nowhere","replace":""}]}));
+        assert!(missed.to_string().contains("Nothing ran"), "{missed}");
+        let mended = ran(&mut session, json!({"fix":[{"find":"strength","replace":"amount"}]}));
+        assert_eq!(mended["ok"], true, "{mended}");
+        assert_eq!(f.layers(), 1);
+        // It worked: there is nothing left to mend.
+        let again = session.call(script::TOOL, json!({"fix":[{"find":"amount","replace":"amount"}]}));
+        assert_eq!(again["isError"], true, "{again}");
+        let threw = ran(&mut session, json!({"script":"await pm.layers.add('solid');\nthrow new Error('stop');"}));
+        assert_eq!(threw["ok"], false, "{threw}");
+        assert_eq!(f.layers(), 1, "rolled back whole");
+        let mended = ran(&mut session, json!({"fix":[{"find":"throw new Error('stop');","replace":""}]}));
+        assert_eq!(mended["ok"], true, "{mended}");
+        assert_eq!(f.layers(), 2);
+    }
+
+    /// A value typed as a plain `string` runs: the call checks it. A wrong
+    /// name or literal still stops the script before anything runs.
+    #[test]
+    fn a_loosely_typed_value_runs_and_a_wrong_one_does_not() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let loose = ran(&mut session, json!({"script":
+            "const kinds = ['solid', 'solid'];\nfor (const kind of kinds) await pm.layers.add(kind, { name: kind });"}));
+        assert_eq!(loose["ok"], true, "{loose}");
+        assert_eq!(f.layers(), 2);
+        let wrong = ran(&mut session, json!({"script":"await pm.layers.add('solidd');"}));
+        assert!(wrong["error"].as_str().unwrap().contains("did not type-check"), "{wrong}");
+        // One the call refuses says both what it refused and the type.
+        let refused = ran(&mut session, json!({"script":
+            "const kinds = ['nothing'];\nfor (const kind of kinds) await pm.layers.add(kind);"}));
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert!(refused["typeErrors"].as_str().unwrap().contains("did not type-check"), "{refused}");
+        assert_eq!(f.layers(), 2);
+    }
+
+    #[test]
+    fn a_script_can_ask_for_declarations_beside_its_work() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let both = ran(&mut session, json!({"script":"await pm.layers.add('solid');","types":["pm.audio"]}));
+        assert_eq!(both["ok"], true, "{both}");
+        assert!(both["declarations"].as_str().unwrap().contains("duck"), "{both}");
+        let only = ran(&mut session, json!({"script":"","types":["pm.audio"]}));
+        assert!(only["declarations"].as_str().unwrap().contains("duck"), "{only}");
+        assert_eq!(f.layers(), 1);
+    }
+
+    /// What a script writes the way anyone would is what it gets: a null
+    /// carries from its own point, a shape's colour is its fill.
+    #[test]
+    fn a_null_carries_from_its_point_and_a_shapes_color_is_its_fill() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let out = ran(&mut session, json!({"script":
+            "const rig = await pm.layers.add('null', { name: 'Rig', x: 400, y: 300 });\n\
+             const box = await pm.layers.add('shape', { name: 'Box', color: '#ff0000' });\n\
+             const read = await pm.layers.get(rig);\n\
+             const anchor = read.properties.filter((p) => p.path.startsWith('anchor.')).map((p) => p.value);\n\
+             return { anchor, box: JSON.stringify((await pm.layers.get(box)).content) };"}));
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(out["value"]["anchor"], json!([0, 0, 0]), "{out}");
+        assert!(out["value"]["box"].as_str().unwrap().to_lowercase().contains("#ff0000"), "{out}");
+    }
+
+    const ART: &str = r##"const art = await pm.shapes.svg('<svg viewBox="0 0 200 100"><defs><linearGradient id="g"><stop stop-color="#f00"/><stop offset="1" stop-color="#00f"/></linearGradient></defs>'
+        + '<g id="mark" transform="translate(10 0) rotate(30)"><path id="flame" d="M20 20h40v20h-40z" fill="url(#g)" stroke="#fff" stroke-width="2"/><circle cx="50" cy="50" r="8" fill="none" stroke="#0f0" stroke-width="3"/></g>'
+        + '<rect width="10" height="10" x="150" y="40"/><text>no</text></svg>', { name: "Logo 2.0", at: 1, duration: 3, scale: 400 });
+"##;
+
+    /// Markup becomes one group of live shapes named by their SVG ids, each
+    /// about its own middle, in the composition the handle works in.
+    #[test]
+    fn svg_markup_becomes_named_editable_shapes_in_one_undo_step() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let out = ran(&mut session, json!({"script": format!("{ART}
+            const flame = await pm.layers.get(art.layers.flame), group = await pm.layers.get(art.group);
+            const at = (l: LayerDetail, p: string) => l.properties.find((x) => x.path === p)?.value;
+            return {{ keys: Object.keys(art.layers).sort(), notes: art.notes, name: group.name, start: flame.start, end: flame.end, parent: flame.group === art.layers.mark,
+              place: ['position.x', 'position.y', 'anchor.x', 'anchor.y', 'scale.x'].map((p) => at(group, p) ?? null),
+              anchor: [at(flame, 'anchor.x') ?? null, at(flame, 'anchor.y') ?? null], stroke: at(flame, 'g.path.strokeWidth') ?? null }};")}));
+        assert_eq!(out["ok"], true, "{out}");
+        let v = &out["value"];
+        assert_eq!(v["keys"], json!(["circle1", "flame", "mark", "rect1"]), "{out}");
+        assert!(v["notes"][0].as_str().unwrap().contains("Text"), "{out}");
+        assert_eq!((&v["name"], &v["start"], &v["end"], &v["parent"]), (&json!("Logo 2.0"), &json!(1), &json!(4), &json!(true)), "{out}");
+        assert_eq!(v["place"], json!([960, 540, 100, 50, 400]), "{out}");
+        assert_eq!((&v["anchor"], &v["stroke"]), (&json!([40, 30]), &json!(2)), "{out}");
+        assert_eq!(f.layers(), 5);
+        f.host.lock().unwrap().undo(&f.project, Origin::Interface, 7).unwrap();
+        assert_eq!(f.layers(), 0);
+        // A failed script takes it back; a bare path needs no markup.
+        let mut session = f.session("project");
+        let failed = ran(&mut session, json!({"script": format!("{ART}\nthrow new Error('no');")}));
+        assert_eq!((&failed["rolledBack"], f.layers()), (&json!(true), 0), "{failed}");
+        let there = ran(&mut session, json!({"script":
+            "const c = await pm.compositions.add({ name: 'Mark', width: 400, height: 400 });\n\
+             return await pm.compositions.with(c, async (pm) => { const a = await pm.shapes.svg('M10 10h20v20z'); return [Object.keys(a.layers), (await pm.layers.list()).length, (await pm.layers.get(a.group)).properties.filter((p) => /^(position|anchor)\\.[xy]$/.test(p.path)).map((p) => p.value)]; });"}));
+        assert_eq!(there["value"], json!([["path1"], 2, [20, 20, 200, 200]]), "{there}");
+        assert_eq!(f.layers(), 0);
+    }
+
+    #[test]
+    fn strokes_draw_on_shapes_morph_and_take_animators() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let out = ran(&mut session, json!({"script": format!("{ART}
+            const drawn = await pm.shapes.draw(art.group, {{ stagger: 0.5, ease: 'cubicOut' }});
+            const box = await pm.layers.add('shape', {{ start: 2, content: {{ shape: 'star', stroke: 4 }} }});
+            await pm.shapes.draw(box, {{ at: 3, reverse: true }});
+            await pm.shapes.morph(art.layers.flame, 'M20 20L60 30L20 40Z', {{ at: 2, duration: 0.5, ease: 'backOut' }});
+            await pm.shapes.morph(box, art.layers.flame, {{ at: 4 }});
+            const wiggle = await pm.shapes.animate(box, 'wiggle', {{ size: [{{ time: 2, value: 0 }}, {{ time: 3, value: 8 }}], seed: 3 }});
+            await pm.keyframes.set(box, `${{wiggle}}.speed`, [{{ time: 2, value: 1 }}, {{ time: 3, value: 5 }}]);
+            await pm.keyframes.set(art.layers.flame, 'g.path.stroke', [{{ time: 1, value: '#ffffff' }}, {{ time: 2, value: '#ff0000' }}]);
+            await pm.shapes.animate(art.layers.flame, 'repeater', {{ copies: 6, rotation: 60 }});
+            const flame = await pm.layers.get(art.layers.flame), star = await pm.layers.get(box);
+            const keys = (l: LayerDetail, end: string) => l.properties.filter((p) => p.path.endsWith(end)).map((p) => p.keyframes.map((k) => [k.time, end === '.path' ? 0 : k.value]));
+            return {{ drawn: drawn.map((id) => Object.entries(art.layers).find(([, l]) => l === id)?.[0] ?? null), ends: [keys(flame, '.end'), keys(star, '.end')],
+              fill: keys(flame, '.fillOpacity'), paths: [keys(flame, '.path'), keys(star, '.path')], size: keys(star, '.size'), speed: keys(star, '.speed'),
+              about: flame.properties.filter((p) => /\\.(center[XY]|x)$/.test(p.path) && p.path.startsWith('sa.')).map((p) => p.value) }};")}));
+        assert_eq!(out["ok"], true, "{out}");
+        let v = &out["value"];
+        assert_eq!(v["drawn"], json!(["flame", "circle1"]), "{out}");
+        assert_eq!(v["ends"], json!([[[[1, 0], [2, 100]]], [[[3, 100], [4, 0]]]]), "{out}");
+        assert_eq!(v["fill"], json!([[[2, 0], [2.3, 100]]]), "{out}");
+        assert_eq!(v["paths"], json!([[[[2, 0], [2.5, 0]]], [[[4, 0], [5, 0]]]]), "{out}");
+        assert_eq!((&v["size"], &v["speed"]), (&json!([[[2, 0], [3, 8]]]), &json!([[[2, 1], [3, 5]]])), "{out}");
+        assert_eq!(v["about"], json!([40, 30, 0]), "{out}");
+        f.host.lock().unwrap().undo(&f.project, Origin::Interface, 7).unwrap();
+        assert_eq!(f.layers(), 0);
+    }
+
+    /// The guesses agents make at drawing a path each say what to write.
+    #[test]
+    fn a_guessed_path_is_answered_with_the_call_to_write() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let mut said = |script: &str| ran(&mut session, json!({"script": script}))["error"].as_str().unwrap_or("ran").to_owned();
+        for content in ["{ shape: 'path', path: 'M0 0L9 9' }", "{ d: 'M0 0L9 9' }", "{ points: [[0, 0], [9, 9]] }", "{ path: 'M0 0L9 9' }", "{ shape: 'heart' }"] {
+            let error = said(&format!("await pm.layers.add('shape', {{ content: {content} as any }});"));
+            assert!(error.contains("pm.shapes.svg("), "{content}: {error}");
+        }
+        for (patch, names) in [
+            ("action: 'convertShape'", "pathId: a new id"),
+            ("action: 'editPoints', pathId: 'path', patch: {}", "pm.shapes.svg("),
+            ("action: 'addAnimator', patch: { type: 'trim' }", "pm.shapes.draw(layer)"),
+        ] {
+            let error = said(&format!("const id = await pm.layers.add('shape');\nawait pm.edit([{{ type: 'edit_vector', target: id, {patch} }}]);"));
+            assert!(error.contains(names), "{patch}: {error}");
+        }
+        assert!(said("await pm.shapes.svg('hello');").contains("<svg viewBox"), "");
+        assert!(said("await pm.shapes.svg('<svg viewBox=\"0 0 9 9\"><text>hi</text></svg>');").contains("draws no shapes"), "");
+        let plain = said("await pm.shapes.draw(await pm.layers.add('shape'));");
+        assert!(plain.contains("strokeColor"), "{plain}");
+    }
+
+    /// `extrude` gives a title depth, its finish, and lights to show it with
+    /// once: a second title uses the ones there.
+    #[test]
+    fn extruding_a_title_lights_it_once() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let out = ran(&mut session, json!({"script":
+            "const a = await pm.text.add('GOLD', { name: 'Gold' });\n\
+             const b = await pm.text.add('SILVER', { name: 'Silver' });\n\
+             const one = await pm.scene3d.extrude(a, { finish: 'gold' });\n\
+             const two = await pm.scene3d.extrude(b, { finish: 'silver' });\n\
+             return [one.lights.length, two.lights.length];"}));
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(out["value"], json!([3, 0]), "{out}");
+        let bad = ran(&mut session, json!({"script":
+            "const c = await pm.text.add('X');\nawait pm.scene3d.extrude(c, { finish: 'wood' as never });"}));
+        assert!(bad["error"].as_str().unwrap().contains("roseGold"), "{bad}");
+    }
+
+    /// Timing of a real script (`PM_REPLAY_SCRIPT`), as an outside client and
+    /// as an agent run of the app.
+    #[test]
+    #[ignore = "timing"]
+    fn replay_script_timing() {
+        let script = std::fs::read_to_string(std::env::var("PM_REPLAY_SCRIPT").unwrap()).unwrap();
+        for in_app in [false, true] {
+            let f = Fixture::new();
+            let mut session = if in_app {
+                f.host.lock().unwrap().agent_grants =
+                    Some(Arc::new(|_| Some(("synthetic-run".into(), "project".into()))));
+                let mut session = McpSession::new(f.host.clone());
+                session.set_agent_run("synthetic-grant");
+                session
+            } else {
+                f.session("project")
+            };
+            for _ in 0..2 {
+                let at = std::time::Instant::now();
+                let out = ran(&mut session, json!({ "script": script }));
+                let took = at.elapsed().as_millis();
+                let mut trace = out["trace"].as_array().cloned().unwrap_or_default();
+                trace.sort_by_key(|t| -(t["durationMs"].as_i64().unwrap_or(0)));
+                println!("in app {in_app}: {took} ms ok={} check={} {}", out["ok"], out["typeCheckMs"], out["error"]);
+                for t in trace.iter().take(6) {
+                    println!("   {t}");
+                }
+                ran(&mut session, json!({"script":"for (const l of await pm.layers.list()) await pm.layers.remove([l.id]);"}));
+            }
+        }
+    }
+
     #[test]
     fn the_call_summary_counts_and_flags_failures() {
         let calls =
@@ -2498,7 +3895,7 @@ mod tests {
         let trace = out["trace"].as_array().unwrap();
         assert_eq!(trace.len(), 2, "{out}");
         assert_eq!(trace[0]["label"], "Add solid layer");
-        assert_eq!(trace[0]["ok"], true);
+        assert!(trace[0].get("ok").is_none(), "only a failure says so: {out}");
         assert_eq!(trace[1]["label"], "Remove clip");
         assert_eq!(trace[1]["ok"], false);
         // Media bytes are redacted from argument shapes.
@@ -2527,6 +3924,16 @@ mod tests {
         );
         assert_eq!(s2["isError"], false, "{s2}");
         assert_eq!(result(&s2)["value"], 3);
+        // The way it is naturally written: a member of pm.state.
+        let member = session.call(
+            script::TOOL,
+            json!({"script":"pm.state.ids = ['a', 'b'];\nconst had = 'ids' in pm.state;\nconst ids = pm.state.ids;\ndelete pm.state.ids;\nreturn { had, ids, count: pm.state.note.count, gone: pm.state.ids ?? null, keys: pm.state.keys() };"}),
+        );
+        assert_eq!(member["isError"], false, "{member}");
+        assert_eq!(
+            result(&member)["value"],
+            json!({ "had": true, "ids": ["a", "b"], "count": 3, "gone": null, "keys": ["note"] })
+        );
         // w242: a big value is kept by reference, and nothing a set cannot
         // keep fails the script or takes back its edits.
         let big = session.call(
@@ -2774,7 +4181,7 @@ mod tests {
 
     /// Item 2: api.js throws on status:"dropped" instead of returning undefined.
     #[test]
-    fn api_throws_on_dropped_user_owned_result() {
+    fn api_throws_on_dropped_result() {
         let f = Fixture::new();
         let mut session = f.session("project");
         let ran = session.call_script_with(
@@ -2783,8 +4190,8 @@ mod tests {
                 if name == "apply_commands" {
                     return Ok(json!({
                         "status": "dropped",
-                        "error": "user_owned",
-                        "reason": "The user owns this value for this turn."
+                        "error": "target_removed",
+                        "reason": "The layer was removed."
                     }));
                 }
                 Ok(json!({}))
@@ -2796,7 +4203,7 @@ mod tests {
             out["error"]
                 .as_str()
                 .unwrap()
-                .contains("The user owns this value for this turn."),
+                .contains("The layer was removed."),
             "{out}"
         );
     }
@@ -2813,13 +4220,10 @@ mod tests {
         assert_eq!(ran["isError"], false, "{ran}");
         let out = result(&ran);
         assert_eq!(out["value"], json!(["C", "A", "B"]), "{out}");
-        let state_calls = out["trace"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|c| c["tool"] == "get_project_state")
-            .count();
-        assert_eq!(state_calls, 1, "expected 1 batched get_project_state call: {out}");
+        assert!(
+            out["calls"].as_str().unwrap().ends_with("get_timeline, get_project_state"),
+            "expected 1 batched get_project_state call: {out}"
+        );
     }
 
     /// Item 3: review() does not swallow loudness or transcription failures into null.
@@ -3613,6 +5017,36 @@ mod tests {
                 .contains("No layer \"Lnowhere\" in any composition"),
             "{missing}"
         );
+    }
+
+    /// `pm.layers.set` places a layer in the stack, as `add` does.
+    #[test]
+    fn set_places_a_layer_in_the_stack() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let made = session.call(
+            script::TOOL,
+            json!({"script":"for (const name of ['C', 'B', 'A']) await pm.layers.add('solid', { name, index: 0 });\nconst a = (await pm.layers.find('A'))!;\nawait pm.layers.set(a.id, { index: 1, name: 'A2' });\nreturn (await pm.layers.list()).map((l) => l.name).slice(0, 3);"}),
+        );
+        assert_eq!(result(&made)["value"], json!(["B", "A2", "C"]), "{made}");
+    }
+
+    /// A composition opened from its own handle is the one the person sees
+    /// (an agent's reel stayed behind Main, though it had opened it).
+    #[test]
+    fn a_composition_opens_from_its_own_handle() {
+        let f = Fixture::new();
+        let mut session = f.session("project");
+        let made = session.call(
+            script::TOOL,
+            json!({"script":"const reel = await pm.compositions.add({ name: 'Reel', width: 1080, height: 1920 });\nawait pm.compositions.with(reel, async (p) => {\n  await p.layers.add('solid', { name: 'Card' });\n  await p.compositions.open(reel);\n  await p.layers.add('solid', { name: 'Late' });\n});\nreturn { reel, open: (await pm.compositions.list()).find((c) => c.open)?.id, layers: (await pm.layers.list()).map((l) => l.name).sort() };"}),
+        );
+        assert_eq!(made["isError"], false, "{made}");
+        let value = result(&made)["value"].clone();
+        assert_eq!(value["open"], value["reel"], "{value}");
+        assert_eq!(value["layers"], json!(["Card", "Late"]), "{value}");
+        let open = f.host.lock().unwrap().view(&f.project).unwrap().snapshot.open_comp();
+        assert_eq!(open.as_deref(), value["reel"].as_str());
     }
 
     /// A value up to the 64 KB a script returns comes back whole (w255: at

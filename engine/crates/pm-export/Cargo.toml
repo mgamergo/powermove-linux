@@ -54,8 +54,7 @@ wgpu = { version = "30", default-features = false, features = ["vulkan"], option
 
 [dev-dependencies]
 pm-memory = { path = "../pm-memory" }
-# Parallel test fixtures wait for a compiler slot (pm-glsl `test-admission`).
-pm-glsl = { path = "../pm-glsl", features = ["test-admission"] }
+pm-glsl = { path = "../pm-glsl" }
 sha2.workspace = true
 serde_json.workspace = true
 pm-export = { path = ".", default-features = false, features = ["test-sinks"] }

@@ -268,7 +268,7 @@ pub fn surface(
         &choices,
         chosen.tone_mapping.and_then(|i| names.get(i as usize)),
         tone_read.map(|t| {
-            let method = pm_media::interpret::default_tone_mapping(t.transfer)
+            let method = pm_media::interpret::default_tone_mapping(t.transfer, !video)
                 .unwrap_or(pm_media::interpret::DEFAULT_TONE_MAPPING);
             (&names[method as usize], &automatic)
         }),

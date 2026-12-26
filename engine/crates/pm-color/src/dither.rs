@@ -6,29 +6,166 @@
 //! the output grid round back to themselves. Each frame and channel shifts the tile by
 //! a PCG hash of `frame × 4 + channel`. Alpha is never dithered.
 //!
-//! The build computes the tile with portable `libm::exp`. CPU conversion and
-//! GPU uploads read the same pinned ranks without a first-use allocation.
+//! The tile is generated in plain IEEE f64 arithmetic with `libm`'s software `exp`,
+//! so it is identical on every platform. The pinned tile drives encoder
+//! input and 8-bit image outputs, including the GPU conversion pass.
 
-#[cfg(test)]
-mod generate;
+use std::sync::OnceLock;
 
 /// Tile side.
 pub const SIZE: usize = 64;
 const N: usize = SIZE * SIZE;
-static TILE: [u16; N] = include!(concat!(env!("OUT_DIR"), "/dither_tile.rs"));
-static OFFSETS: [f64; N] = {
-    let mut offsets = [0.; N];
-    let mut i = 0;
-    while i < N {
-        offsets[i] = (TILE[i] as f64 + 0.5) / N as f64 - 0.5;
-        i += 1;
+const SIGMA: f64 = 1.5;
+
+fn kernel(exp: fn(f64) -> f64) -> Vec<f64> {
+    let mut k = vec![0.0; N];
+    for dy in 0..SIZE {
+        for dx in 0..SIZE {
+            let wx = dx.min(SIZE - dx) as f64;
+            let wy = dy.min(SIZE - dy) as f64;
+            k[dy * SIZE + dx] = exp(-(wx * wx + wy * wy) / (2.0 * SIGMA * SIGMA));
+        }
     }
-    offsets
-};
+    k
+}
+
+struct Field<'k> {
+    k: &'k [f64],
+    energy: Vec<f64>,
+}
+
+impl<'k> Field<'k> {
+    fn build(k: &'k [f64], bits: &[bool]) -> Self {
+        let mut f = Field {
+            k,
+            energy: vec![0.0; N],
+        };
+        for (i, &b) in bits.iter().enumerate() {
+            if b {
+                f.splat(i, 1.0);
+            }
+        }
+        f
+    }
+
+    fn splat(&mut self, i: usize, sign: f64) {
+        let (x0, y0) = (i % SIZE, i / SIZE);
+        for y in 0..SIZE {
+            let dy = (y + SIZE - y0) % SIZE;
+            for x in 0..SIZE {
+                let dx = (x + SIZE - x0) % SIZE;
+                self.energy[y * SIZE + x] += sign * self.k[dy * SIZE + dx];
+            }
+        }
+    }
+
+    /// The set pixel with the highest energy (first on ties).
+    fn tightest(&self, bits: &[bool]) -> usize {
+        let mut best = usize::MAX;
+        let mut e = f64::NEG_INFINITY;
+        for (i, (&set, &energy)) in bits.iter().zip(&self.energy).enumerate() {
+            if set && energy > e {
+                e = energy;
+                best = i;
+            }
+        }
+        best
+    }
+
+    /// The unset pixel with the lowest energy (first on ties).
+    fn largest_void(&self, bits: &[bool]) -> usize {
+        let mut best = usize::MAX;
+        let mut e = f64::INFINITY;
+        for (i, (&set, &energy)) in bits.iter().zip(&self.energy).enumerate() {
+            if !set && energy < e {
+                e = energy;
+                best = i;
+            }
+        }
+        best
+    }
+}
+
+fn generate(exp: fn(f64) -> f64) -> Vec<u16> {
+    let k = kernel(exp);
+    // Initial pattern: 10% of pixels from a fixed xorshift sequence.
+    let mut bits = vec![false; N];
+    let mut s: u64 = 0x2545_F491_4F6C_DD1D;
+    let ones = N / 10;
+    let mut placed = 0;
+    while placed < ones {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        let i = (s % N as u64) as usize;
+        if !bits[i] {
+            bits[i] = true;
+            placed += 1;
+        }
+    }
+    // Relax: move the tightest cluster into the largest void until stable.
+    let mut f = Field::build(&k, &bits);
+    loop {
+        let c = f.tightest(&bits);
+        bits[c] = false;
+        f.splat(c, -1.0);
+        let v = f.largest_void(&bits);
+        bits[v] = true;
+        f.splat(v, 1.0);
+        if v == c {
+            break;
+        }
+    }
+    let prototype = bits.clone();
+    let mut rank = vec![0u16; N];
+    // Phase 1: remove from the tightest clusters, ranks ones − 1 down to 0.
+    let mut b = prototype.clone();
+    let mut f1 = Field::build(&k, &b);
+    for r in (0..ones).rev() {
+        let c = f1.tightest(&b);
+        b[c] = false;
+        f1.splat(c, -1.0);
+        rank[c] = r as u16;
+    }
+    // Phase 2: fill the largest voids up to half.
+    let mut b = prototype;
+    let mut f2 = Field::build(&k, &b);
+    let mut r = ones;
+    while r < N / 2 {
+        let v = f2.largest_void(&b);
+        b[v] = true;
+        f2.splat(v, 1.0);
+        rank[v] = r as u16;
+        r += 1;
+    }
+    // Phase 3: the remaining zeros are the minority; fill their tightest clusters.
+    let mut inv: Vec<bool> = b.iter().map(|x| !x).collect();
+    let mut f3 = Field::build(&k, &inv);
+    while r < N {
+        let c = f3.tightest(&inv);
+        inv[c] = false;
+        f3.splat(c, -1.0);
+        rank[c] = r as u16;
+        r += 1;
+    }
+    rank
+}
 
 /// Ranks 0..4095, each exactly once, row-major.
 pub fn tile() -> &'static [u16] {
-    &TILE
+    static TILE: OnceLock<Vec<u16>> = OnceLock::new();
+    TILE.get_or_init(|| generate(libm::exp))
+}
+
+/// The tile as offsets `(rank + 0.5) / 4096 − 0.5`.
+fn offsets() -> &'static [f64] {
+    static OFFSETS: OnceLock<Vec<f64>> = OnceLock::new();
+    OFFSETS.get_or_init(|| {
+        tile()
+            .iter()
+            .map(|&r| (r as f64 + 0.5) / N as f64 - 0.5)
+            .collect()
+    })
 }
 
 /// PCG output permutation (O'Neill): deterministic on every device.
@@ -38,43 +175,41 @@ pub fn hash_u32(x: u32) -> u32 {
     (word >> 22) ^ word
 }
 
-fn shift(frame: u32, channel: u32) -> (usize, usize) {
-    let h = hash_u32(frame.wrapping_mul(4).wrapping_add(channel));
-    ((h & 63) as usize, ((h >> 6) & 63) as usize)
-}
-
-#[inline]
-fn offset(x: usize, y: usize, (ox, oy): (usize, usize)) -> f64 {
-    OFFSETS[(y.wrapping_add(oy) & 63) * SIZE + (x.wrapping_add(ox) & 63)]
-}
-
 /// The dither offset in (−0.5, 0.5) LSB for pixel (`x`, `y`) of `channel` (0 = Y′,
 /// 1 = Cb, 2 = Cr, or R, G, B) in frame `frame`. Chroma planes pass chroma-site
 /// coordinates.
 pub fn dither_offset(frame: u32, x: u32, y: u32, channel: u32) -> f64 {
-    offset(x as usize, y as usize, shift(frame, channel))
+    let h = hash_u32(frame.wrapping_mul(4).wrapping_add(channel));
+    let ox = h & 63;
+    let oy = (h >> 6) & 63;
+    let qx = (x.wrapping_add(ox) & 63) as usize;
+    let qy = (y.wrapping_add(oy) & 63) as usize;
+    offsets()[qy * SIZE + qx]
 }
 
-/// Shifts for the three colour channels, computed once per frame.
-pub struct FrameDither([(usize, usize); 3]);
+/// Hoists frame-wide shifts and the shared tile lookup out of the conversion
+/// loops. Pixel and chroma-site coordinates are the same as in dither_offset.
+pub struct FrameDither {
+    tile: &'static [f64],
+    shift: [(usize, usize); 3],
+}
 
 impl FrameDither {
     pub fn new(frame: u32) -> Self {
-        Self(std::array::from_fn(|ch| shift(frame, ch as u32)))
+        Self {
+            tile: offsets(),
+            shift: std::array::from_fn(|ch| {
+                let h = hash_u32(frame.wrapping_mul(4).wrapping_add(ch as u32));
+                ((h & 63) as usize, ((h >> 6) & 63) as usize)
+            }),
+        }
     }
 
-    /// Pass chroma-site coordinates for subsampled chroma. Channels are 0..3.
     #[inline]
     pub fn at(&self, x: usize, y: usize, channel: usize) -> f64 {
-        offset(x, y, self.0[channel])
+        let (ox, oy) = self.shift[channel];
+        self.tile[((y.wrapping_add(oy) & 63) * SIZE) + (x.wrapping_add(ox) & 63)]
     }
-}
-
-/// Quantizes `value` (in output code units, unrounded) with the dither of
-/// pixel (`x`, `y`) in `channel` of `frame`: the offset is added before
-/// rounding half to even, so values already on the output grid stay on it.
-pub fn apply(value: f64, frame: u32, x: u32, y: u32, channel: u32) -> f64 {
-    (value + dither_offset(frame, x, y, channel)).round_ties_even()
 }
 
 #[cfg(test)]
@@ -159,8 +294,7 @@ mod tests {
     /// both are valid blue noise.
     #[test]
     fn tile_is_generated_with_the_portable_exp() {
-        assert_eq!(tile(), generate::generate(libm::exp));
-        let platform = generate::generate(f64::exp);
+        let platform = generate(f64::exp);
         let differing = platform.iter().zip(tile()).filter(|(a, b)| a != b).count();
         if differing > 0 {
             let mut seen = vec![false; N];
@@ -203,21 +337,5 @@ mod tests {
         // pcg_hash from Jarzynski and Olano, "Hash Functions for GPU Rendering" (2020).
         assert_eq!(hash_u32(0), 129_708_002);
         assert_eq!(hash_u32(1), 2_831_084_092);
-    }
-
-    #[test]
-    fn values_on_the_grid_stay_on_the_grid() {
-        for frame in 0..4 {
-            for x in 0..64 {
-                for code in [0.0, 1.0, 128.0, 1019.0] {
-                    assert_eq!(apply(code, frame, x, 7, 0), code);
-                }
-            }
-        }
-        // Between codes, the dither picks one of the two neighbors.
-        for x in 0..64 {
-            let v = apply(10.3, 0, x, 3, 2);
-            assert!(v == 10.0 || v == 11.0);
-        }
     }
 }

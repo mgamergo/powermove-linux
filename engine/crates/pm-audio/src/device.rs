@@ -219,7 +219,6 @@ pub struct OutputStream {
     stream: cpal::Stream,
     pub info: DeviceInfo,
     failed: Arc<AtomicBool>,
-    cpal_delay_us: Arc<AtomicU64>,
     callbacks: Arc<AtomicU64>,
     overloads: Arc<AtomicU64>,
 }
@@ -244,8 +243,6 @@ impl OutputStream {
         let channels = info.channels;
         let failed = Arc::new(AtomicBool::new(false));
         let flag = failed.clone();
-        let cpal_delay_us = Arc::new(AtomicU64::new(0));
-        let delay = cpal_delay_us.clone();
         let callbacks = Arc::new(AtomicU64::new(0));
         let count = callbacks.clone();
         let overloads = Arc::new(AtomicU64::new(0));
@@ -266,13 +263,6 @@ impl OutputStream {
                     );
                     #[cfg(not(target_os = "linux"))]
                     let host_us = (ts.callback.as_nanos() / 1_000) as u64;
-                    delay.store(
-                        (ts.playback
-                            .as_nanos()
-                            .saturating_sub(ts.callback.as_nanos())
-                            / 1_000) as u64,
-                        Ordering::Relaxed,
-                    );
                     count.fetch_add(1, Ordering::Relaxed);
                     callback(data, channels, host_us);
                 },
@@ -317,17 +307,9 @@ impl OutputStream {
             stream,
             info,
             failed,
-            cpal_delay_us,
             callbacks,
             overloads,
         })
-    }
-
-    /// cpal's own presentation estimate for the last buffer, minus the
-    /// callback time. On macOS this estimate includes the I/O buffer,
-    /// which this crate excludes from the presentation clock.
-    pub fn cpal_playback_delay_us(&self) -> u64 {
-        self.cpal_delay_us.load(Ordering::Relaxed)
     }
 
     /// Callbacks so far.
@@ -356,6 +338,12 @@ impl OutputStream {
             .pause()
             .map_err(|e| AudioError::Device(e.to_string()))
     }
+
+    pub fn play(&self) -> Result<()> {
+        self.stream
+            .play()
+            .map_err(|e| AudioError::Device(e.to_string()))
+    }
 }
 
 /// Bound 44.1/48 kHz callback phase to about 1.5 ms.
@@ -377,41 +365,6 @@ fn interactive_buffer(supported: &cpal::SupportedBufferSize, sample_rate: u32) -
             cpal::BufferSize::Fixed(frames.clamp(min, max))
         }
         cpal::SupportedBufferSize::Unknown => cpal::BufferSize::Default,
-    }
-}
-
-/// CoreAudio adapter for the platform-independent device lifecycle policy.
-pub struct SystemDeviceProbe;
-
-impl crate::device_policy::DeviceProbe for SystemDeviceProbe {
-    type Error = AudioError;
-    fn snapshot(&mut self) -> Result<Option<crate::device_policy::DeviceSnapshot>> {
-        #[cfg(target_os = "macos")]
-        {
-            let Some(id) = coreaudio::default_output() else {
-                return Ok(None);
-            };
-            let info = default_output_info()?;
-            // Detect a device switch during the configuration query; retry
-            // on the next poll rather than committing a mixed snapshot.
-            if coreaudio::default_output() != Some(id) {
-                return Ok(None);
-            }
-            Ok(Some(crate::device_policy::DeviceSnapshot {
-                id: u64::from(id),
-                sample_rate: info.sample_rate,
-                channels: u16::try_from(info.channels)
-                    .map_err(|_| AudioError::Device("channel count overflows".into()))?,
-                latency_frames: info.latency_frames,
-                buffer_frames: info.buffer_frames,
-            }))
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            Err(AudioError::Device(
-                "system output probing requires CoreAudio".into(),
-            ))
-        }
     }
 }
 

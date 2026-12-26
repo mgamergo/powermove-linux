@@ -71,4 +71,12 @@ impl<A: Clone + 'static> Alert<A> {
         let answer = host.borrow_mut().show(&owner, self.clone(), cx).answer;
         forward_actions(answer, cx)
     }
+
+    pub fn background_sheet(
+        &self,
+        window: &Option<gpui::AnyWindowHandle>,
+        cx: &mut gpui::App,
+    ) -> async_channel::Receiver<Option<A>> {
+        self.sheet(window, cx)
+    }
 }

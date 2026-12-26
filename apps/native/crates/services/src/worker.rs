@@ -58,6 +58,28 @@ impl<T: Send + 'static> ServiceWorker<T> {
 }
 
 impl<T> Pending<T> {
+    /// Waits on the caller's thread for the worker reply without polling.
+    pub fn wait(self) -> Result<T> {
+        match self.receiver.recv() {
+            Ok(value) => value,
+            Err(mpsc::RecvError) => Err(ServiceError::message(
+                ServiceErrorCode::Unavailable,
+                "service worker stopped before replying",
+            )),
+        }
+    }
+    /// Waits up to `timeout` on the caller's thread for the worker reply.
+    pub fn wait_timeout(self, timeout: std::time::Duration) -> Result<Option<T>> {
+        match self.receiver.recv_timeout(timeout) {
+            Ok(value) => value.map(Some),
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(ServiceError::message(
+                ServiceErrorCode::Unavailable,
+                "service worker stopped before replying",
+            )),
+        }
+    }
+    /// Returns the worker reply if ready without blocking.
     pub fn try_take(&self) -> Result<Option<T>> {
         match self.receiver.try_recv() {
             Ok(value) => value.map(Some),

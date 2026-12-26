@@ -4,55 +4,23 @@ use serde_json::json;
 type Check = Result<(), String>;
 pub fn union() -> Check {
     let f = Fixture::new()?;
-    let callable = pm_mcp::catalog::served_tools();
-    let names: std::collections::BTreeSet<_> = callable
+    let served = pm_mcp::catalog::served_tools();
+    let names = served
         .iter()
         .map(|t| t["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(names.len(), callable.len());
-    assert_eq!(callable.len(), 76);
-    for tool in &callable {
-        assert_eq!(
-            pm_mcp::catalog::spec(tool["name"].as_str().unwrap()),
-            Some(tool)
-        );
-    }
-
-    // External clients keep the complete callable catalog. New agents discover
-    // run_script plus the tools that have no equivalent script operation.
-    let menu = f.session.tools();
-    let listed = menu.as_array().unwrap();
-    assert_eq!(listed[0], pm_mcp::script::spec());
-    let expected = [
-        "list_projects",
-        "create_project",
-        "open_project",
-        "start_session",
-        "finish_session",
-        "orchestrator_capabilities",
-        "delegate_task",
-        "task_status",
-        "task_cancel",
-        "task_send",
-        "thread_launch",
-        "thread_list",
-        "thread_read",
-        "thread_send",
-        "thread_watch",
-        "thread_unwatch",
-        "thread_cancel",
-        "publish_visual_reply",
-        "manage_project",
-        "save_project",
-        "capture_panel",
-        "render_frames",
-        "rollback_changes",
-        "export_status",
-        "render_effect_lab",
-    ];
-    assert_eq!(listed.len(), expected.len() + 1);
-    for (tool, name) in listed[1..].iter().zip(expected) {
-        assert_eq!(tool, pm_mcp::catalog::spec(name).unwrap(), "{name}");
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(names.len(), served.len());
+    // Agents are shown run_script, then the served tools a script can't replace.
+    let mut listed = vec![pm_mcp::script::spec()];
+    listed.extend(
+        served
+            .iter()
+            .filter(|t| pm_mcp::script::AGENT_TOOLS.contains(&t["name"].as_str().unwrap()))
+            .cloned(),
+    );
+    assert_eq!(f.session.tools(), json!(listed));
+    for name in pm_mcp::script::AGENT_TOOLS {
+        assert!(names.contains(name), "{name}");
     }
     for subset in ["external", "inspection", "app"] {
         // The frozen external union is represented by tools itself; allowlist
@@ -216,67 +184,18 @@ pub fn manage() -> Check {
     Ok(())
 }
 
-/// The `pm-glsl-compiler` helper `validate_effect` spawns, when the machine
-/// has one: `POWERMOVE_GLSL_COMPILER`, else the copy beside the test binary.
-fn glsl_compiler() -> Option<std::path::PathBuf> {
-    if let Some(path) = std::env::var_os("POWERMOVE_GLSL_COMPILER") {
-        return Some(path.into());
-    }
-    let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?;
-    let dir = if dir.file_name().is_some_and(|name| name == "deps") {
-        dir.parent()?
-    } else {
-        dir
-    };
-    let path = dir.join("pm-glsl-compiler");
-    path.is_file().then_some(path)
-}
-
-/// Whether scenario A532's shader helper is built on this machine.
-pub fn glsl_compiler_ready() -> bool {
-    glsl_compiler().is_some()
-}
-
-/// Prints why A532's compiling half cannot run here and returns true when a
-/// test wrapper should skip it. Scenario A532 itself still reports the missing
-/// prerequisite as an error, so no inventory run counts the gap as a pass; this
-/// only keeps the wrappers that own a skip message out of that error, and names
-/// the build that puts a helper where `glsl_compiler()` looks.
-pub fn skip_without_compiler() -> bool {
-    if glsl_compiler_ready() {
-        return false;
-    }
-    let _ = std::io::Write::write_fmt(
-        &mut std::io::stderr(),
-        format_args!(
-            "skipped validate_effect: pm-glsl-compiler is not built; from engine/ run \
-             `CARGO_TARGET_DIR=\"$PWD/../apps/native/target\" cargo build --locked \
-             -p pm-glsl --bin pm-glsl-compiler`, or set POWERMOVE_GLSL_COMPILER. The \
-             target dir must be the one the acceptance tests were built into, whose \
-             debug/ directory the scenario reads.\n"
-        ),
-    );
-    true
-}
-
-fn synthetic_effect() -> serde_json::Value {
-    json!({"id":"Synthetic.effect","label":"Synthetic","group":"Synthetic","params":[{"k":"amount","def":1}],"frag":"o=vec4(1.);"})
-}
-
-/// The half of A532 that rejects malformed definitions before any shader is
-/// handed to the compiler, so it holds on a machine with no helper at all.
-pub fn validate_effect_refusals() -> Check {
+/// Effect admission compiles the shader without registering it or editing the project.
+pub fn validate_effect() -> Check {
+    let _process = crate::fixture::processes();
     let mut f = Fixture::new()?;
     let before = f.document()?;
     let revision = f.revision();
-    definition_refusals(&mut f, &synthetic_effect())?;
-    assert_eq!(f.document()?, before);
-    assert_eq!(f.revision(), revision);
-    Ok(())
-}
-
-fn definition_refusals(f: &mut Fixture, definition: &serde_json::Value) -> Check {
+    let definition = json!({"id":"Synthetic.effect","label":"Synthetic","group":"Synthetic","params":[{"k":"amount","def":1}],"frag":"o=vec4(1.);"});
+    let expected = json!({"valid":true,"id":"Synthetic.effect","parameterCount":1,"compiledPasses":1});
+    assert_eq!(
+        f.call("validate_effect", json!({"definition":definition}))?,
+        expected
+    );
     for (key, value, diagnostic) in [
         ("id", json!(""), "effect: invalid id \"\""),
         (
@@ -331,33 +250,6 @@ fn definition_refusals(f: &mut Fixture, definition: &serde_json::Value) -> Check
         )?["message"],
         "effect \"Synthetic.effect\": \"label\" is required"
     );
-    Ok(())
-}
-
-/// Effect admission compiles the shader without registering it or editing the project.
-pub fn validate_effect() -> Check {
-    let mut f = Fixture::new()?;
-    let before = f.document()?;
-    let revision = f.revision();
-    let definition = synthetic_effect();
-    definition_refusals(&mut f, &definition)?;
-    if !glsl_compiler_ready() {
-        // A required inventory case with a missing prerequisite is a failed
-        // case, never a pass; the test wrappers are what may skip, and they
-        // print this reason.
-        return Err("blocked: pm-glsl-compiler is not built; from engine/ run \
-             `CARGO_TARGET_DIR=\"$PWD/../apps/native/target\" cargo build --locked \
-             -p pm-glsl --bin pm-glsl-compiler`, or set POWERMOVE_GLSL_COMPILER"
-            .into());
-    }
-    static COMPILER_POOL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _compiler_pool = COMPILER_POOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let expected =
-        json!({"valid":true,"id":"Synthetic.effect","parameterCount":1,"compiledPasses":1});
-    assert_eq!(
-        f.call("validate_effect", json!({"definition":definition}))?,
-        expected
-    );
     let mut invalid_shader = definition.clone();
     invalid_shader["frag"] = json!("outColor=vec4(1.);");
     let error = tool_error(
@@ -367,10 +259,7 @@ pub fn validate_effect() -> Check {
     )?;
     assert_eq!(error["code"], "invalid_arguments");
     let diagnostic = error["message"].as_str().unwrap();
-    assert!(
-        diagnostic.contains("GLSL compilation failed"),
-        "{diagnostic}"
-    );
+    assert!(diagnostic.contains("GLSL compilation failed"), "{diagnostic}");
     assert!(diagnostic.contains("line 1: 'outColor'"), "{diagnostic}");
 
     // A legal comment exercises the exact legacy UTF-16 limit and still compiles.

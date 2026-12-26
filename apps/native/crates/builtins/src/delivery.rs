@@ -55,7 +55,7 @@ pub fn agent_options(asked: &serde_json::Map<String, Value>) -> Result<Options, 
     }
     options(&sheet)
 }
-/// "3D Production, about 6 min" for an export of `frames` at `width`×`height`.
+/// "3D Final, about 6 min" for an export of `frames` at `width`×`height`.
 pub fn studio_estimate(
     comp: &pm_model::Node,
     options: &Options,
@@ -117,20 +117,10 @@ pub fn studio_estimate(
     ))
 }
 /// The measured Studio estimate (the viewer's `studioExportEstimate`) for
-/// this export, in the sheet's words: "3D Production, about 2–3 min" when it's
-/// ready for this size and length, "3D Production, measuring…" while it runs.
+/// this export, in the sheet's words: "3D Final, about 2–3 min" when it's
+/// ready for this size and length, "3D Final, measuring…" while it runs.
 /// `None` when there's nothing measured for this export (the sheet keeps the
 /// rough figure).
-pub fn measured_estimate(
-    state: &Value,
-    preset: &str,
-    label: &str,
-    width: u32,
-    height: u32,
-    frames: u64,
-) -> Option<String> {
-    measured_estimate_scaled(state, preset, label, width, height, frames, 1.)
-}
 pub fn measured_estimate_scaled(
     state: &Value,
     preset: &str,
@@ -1334,7 +1324,7 @@ mod capability_tests {
 }
 #[cfg(test)]
 mod estimate_tests {
-    use super::measured_estimate;
+    use super::measured_estimate_scaled;
     use serde_json::json;
     /// The rough 3D estimate reads only the 3D layers' roles and the saved
     /// quality: what it said from the whole composition, without it.
@@ -1380,37 +1370,37 @@ mod estimate_tests {
     }
     fn ready(min: f64, max: f64) -> serde_json::Value {
         json!({"status":"ready","estimate":{"width":1920,"height":1080,"frames":120,
-            "presets":[{"preset":"production","totalMs":{"min":min,"max":max}}]}})
+            "presets":[{"preset":"final","totalMs":{"min":min,"max":max}}]}})
     }
     #[test]
     fn the_sheet_says_measuring_then_the_measured_range() {
         let say = |s: &serde_json::Value, w| {
-            measured_estimate(s, "production", "Production", w, 1080, 120)
+            measured_estimate_scaled(s, "final", "Final", w, 1080, 120, 1.)
         };
         assert_eq!(
             say(&json!({"status":"queued"}), 1920).unwrap(),
-            "3D Production, measuring…"
+            "3D Final, measuring…"
         );
         assert_eq!(
             say(&json!({"status":"measuring","completed":3,"total":8}), 1920).unwrap(),
-            "3D Production, measuring…"
+            "3D Final, measuring…"
         );
         assert_eq!(
             say(&ready(660_000., 3_780_000.), 1920).unwrap(),
-            "3D Production, 11–63\u{a0}min"
+            "3D Final, 11–63\u{a0}min"
         );
         assert_eq!(
             say(&ready(2_280_000., 11_520_000.), 1920).unwrap(),
-            "3D Production, 38\u{a0}min–3.2\u{a0}h"
+            "3D Final, 38\u{a0}min–3.2\u{a0}h"
         );
         assert_eq!(
             say(&ready(400_000., 440_000.), 1920).unwrap(),
-            "3D Production, about 7\u{a0}min"
+            "3D Final, about 7\u{a0}min"
         );
         // Another size's measurement: the new one is on its way.
         assert_eq!(
             say(&ready(660_000., 3_780_000.), 960).unwrap(),
-            "3D Production, measuring…"
+            "3D Final, measuring…"
         );
         // Nothing measured, or a failure: the static guess stays.
         assert_eq!(say(&json!({"status":"idle"}), 1920), None);
@@ -1423,10 +1413,9 @@ mod scale_estimate_tests {
     #[test]
     fn changing_scale_invalidates_the_previous_estimate() {
         let mut state = serde_json::json!({"status":"ready","estimate":{"width":1920,"height":1080,"frames":30,
-            "renderScale":0.75,"presets":[{"preset":"production","totalMs":{"min":30000,"max":32000}}]}});
+            "renderScale":0.75,"presets":[{"preset":"final","totalMs":{"min":30000,"max":32000}}]}});
         let say = |s: &serde_json::Value, scale| {
-            super::measured_estimate_scaled(s, "production", "Production", 1920, 1080, 30, scale)
-                .unwrap()
+            super::measured_estimate_scaled(s, "final", "Final", 1920, 1080, 30, scale).unwrap()
         };
         assert!(say(&state, 0.75).contains("about"));
         assert!(say(&state, 1.).contains("measuring"));
