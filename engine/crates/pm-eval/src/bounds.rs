@@ -746,7 +746,7 @@ impl<'d> Scope<'_, 'd> {
             None => {}
         }
         if is_type(layer, "group") {
-            return self.group_bounds_with_measure(layer, time, measure, host);
+            return self.group_bounds_with_measure(layer, time, measure, host, true);
         }
         if is_type(layer, "extension") && self.backgroundless_scene(layer, time, host)? {
             return self.scene_bounds3d(layer, time, host);
@@ -865,7 +865,24 @@ impl<'d> Scope<'_, 'd> {
         measure: &mut dyn TextMeasure,
         host: &mut dyn LayerHost,
     ) -> JsResult<Option<Bounds>> {
-        self.group_bounds_with_measure(group, time, &mut Some(measure), host)
+        self.group_bounds_with_measure(group, time, &mut Some(measure), host, true)
+    }
+
+    /// Bounds for 2D editor tools and group placement: uses the affine union
+    /// for 2D groups (even inside a 3D parent) so tilted 3D members do not
+    /// project their depth into the group's 2D pivot.
+    pub fn editor_bounds(
+        &mut self,
+        layer: &'d Node,
+        time: f64,
+        measure: &mut dyn TextMeasure,
+        host: &mut dyn LayerHost,
+    ) -> JsResult<Option<Bounds>> {
+        if is_type(layer, "group") {
+            self.group_bounds_with_measure(layer, time, &mut Some(measure), host, false)
+        } else {
+            self.bounds(layer, time, measure, host)
+        }
     }
 
     fn group_bounds_with_measure(
@@ -874,6 +891,7 @@ impl<'d> Scope<'_, 'd> {
         time: f64,
         measure: &mut Option<&mut dyn TextMeasure>,
         host: &mut dyn LayerHost,
+        projective: bool,
     ) -> JsResult<Option<Bounds>> {
         if self.is_model_group(group)?
             && ParentSpace::placing(self.layers(), group) == ParentSpace::Scene
@@ -882,7 +900,7 @@ impl<'d> Scope<'_, 'd> {
         }
         let gid = node::get(group, b"id").to_js();
         let mut children: Vec<(&'d Node, Option<Units3d>)> = Vec::new();
-        let mut any_3d = self.is_3d_layer(group)?;
+        let mut any_3d = projective && self.is_3d_layer(group)?;
         for child in self.layers() {
             if is_type(child, "group") {
                 continue;
@@ -901,7 +919,7 @@ impl<'d> Scope<'_, 'd> {
             if !inside || !self.active(child, time)? {
                 continue;
             }
-            any_3d |= flag(child, "threeD") || units.is_some();
+            any_3d |= (projective && flag(child, "threeD")) || units.is_some();
             children.push((child, units));
         }
         if children.is_empty() {
