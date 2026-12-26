@@ -6547,14 +6547,18 @@ fn path_core(px: vec2f)->Sample {
         let fiber_energy = fabric_fit(m).z;
         if (fiber_energy > 0.) { base_weight *= 1. - fiber_energy; }
         gi_coeff = tp * m.base.xyz * (1.0 - m.base.w) * (1.0 - m.spec.w) * base_weight * coat_atten / max(w.diff * PI, 1e-6);
-        if (gi_try_reuse_diffuse(p, n, ng, gi_coeff, m.spec.x, s.object, (u32(m.policy.y) & 2u) != 0u, &s.radiance)) {
+        // Pass a local pointer rather than `&s.radiance` (struct-field
+        // pointer args hit naga's SPIR-V `Expression [...] is not cached!` panic).
+        var gi_rad = s.radiance;
+        let gi_reused = gi_try_reuse_diffuse(p, n, ng, gi_coeff, m.spec.x, s.object, (u32(m.policy.y) & 2u) != 0u, &gi_rad);
+        s.radiance = gi_rad;
+        if (gi_reused) {
           break;
         }
       }
       let diff_u = select(rnd2(), camera_direction(3u), use_qmc);
       view_blur = 1.;
-      let cn = cloth_normal(m, n);
-      l = sample_guided_diffuse(sf.p, cn, diff_u);
+      l = sample_guided_diffuse(sf.p, cloth_normal(m, n), diff_u);
       if (dot(l, ng) <= 0.0) { break; }
       if (guide_training && guide_train_slot == 0xffffffffu && b < 2u) {
         let uv_g = equal_area_sphere_to_square(l);
@@ -6618,7 +6622,11 @@ fn path_core(px: vec2f)->Sample {
     rd = l;
   }
   glint.width = 0.;
-  if (leg == 0u) { gi_finalize(&s.radiance); }
+  if (leg == 0u) {
+    var gi_rad = s.radiance;
+    gi_finalize(&gi_rad);
+    s.radiance = gi_rad;
+  }
   }
   // Out here, where the loop above need not make room for it.
   if (mirror_aiming()) {
