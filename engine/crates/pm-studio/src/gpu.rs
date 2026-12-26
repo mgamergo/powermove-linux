@@ -358,9 +358,14 @@ struct PostPipelines {
 }
 
 /// Lazily compiled software-BVH pipelines (skipped on hardware-RT Macs until requested).
+/// Variants are specialized on `(cap_mask, cap_mask2, trace_mode)` on demand so
+/// software Vulkan compilers (e.g. lavapipe) dead-code-eliminate unused megakernel
+/// branches instead of inlining all 64 features into one huge IR function.
 struct SwPipelines {
-    trace: wgpu::ComputePipeline,
-    photons: wgpu::ComputePipeline,
+    module: wgpu::ShaderModule,
+    pl: wgpu::PipelineLayout,
+    trace: std::collections::HashMap<(u32, u32, u32), wgpu::ComputePipeline>,
+    photons: std::collections::HashMap<Option<u32>, wgpu::ComputePipeline>,
     aovs: Option<wgpu::ComputePipeline>,
 }
 
@@ -4949,7 +4954,7 @@ impl Renderer {
     }
 
     fn compile_sw(device: &wgpu::Device, trace_layout: &wgpu::BindGroupLayout) -> SwPipelines {
-        let trace_src = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("trace.wgsl"),
             source: wgpu::ShaderSource::Wgsl(trace_source().into()),
         });
@@ -4958,23 +4963,57 @@ impl Renderer {
             bind_group_layouts: &[Some(trace_layout)],
             immediate_size: 0,
         });
-        let make = |entry: &str| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: Some(&pl),
-                module: &trace_src,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: pm_gpu::pipeline_cache::for_device(device).as_ref(),
-            })
-        };
-        SwPipelines { trace: make("main"), photons: make("photons"), aovs: None }
+        SwPipelines {
+            module,
+            pl,
+            trace: Default::default(),
+            photons: Default::default(),
+            aovs: None,
+        }
     }
 
     fn ensure_sw(&mut self) {
         if self.sw.is_none() {
             self.sw = Some(Self::compile_sw(&self.device, &self.trace_layout));
         }
+    }
+
+    fn ensure_sw_trace_specialized(&mut self, mask: u32, caps2: u32, mode_opt: u32) {
+        self.ensure_sw();
+        let sw = self.sw.as_mut().unwrap();
+        let key = (mask, caps2, mode_opt);
+        if sw.trace.contains_key(&key) {
+            return;
+        }
+        if sw.trace.len() >= 24 {
+            sw.trace.clear();
+        }
+        let pipe = Self::compile_specialized(&self.device, &sw.pl, &sw.module, mask, caps2, mode_opt);
+        sw.trace.insert(key, pipe);
+    }
+
+    fn ensure_sw_photons(&mut self, mask: Option<u32>) {
+        self.ensure_sw();
+        let sw = self.sw.as_mut().unwrap();
+        if sw.photons.contains_key(&mask) {
+            return;
+        }
+        let constants = mask.map(|m| [("cap_mask", f64::from(m))]);
+        let pipe = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("photons"),
+            layout: Some(&sw.pl),
+            module: &sw.module,
+            entry_point: Some("photons"),
+            compilation_options: match &constants {
+                Some(c) => wgpu::PipelineCompilationOptions {
+                    constants: c,
+                    ..Default::default()
+                },
+                None => Default::default(),
+            },
+            cache: pm_gpu::pipeline_cache::for_device(&self.device).as_ref(),
+        });
+        sw.photons.insert(mask, pipe);
     }
 
     /// A resident texture can start or stop casting a cutout shadow without
@@ -6002,6 +6041,8 @@ impl Renderer {
             } else {
                 self.ensure_rt_trace();
             }
+        } else {
+            self.ensure_sw_trace_specialized(mask.unwrap_or(u32::MAX), kernel.caps2, mode_opt);
         }
         kernel.glow_add = self.ensure_glow_add(mask.filter(|_| use_rt));
         #[cfg(all(feature = "metalfx", target_os = "macos"))]
@@ -6061,7 +6102,7 @@ impl Renderer {
             }
             pass.set_bind_group(1, rt.group.as_ref(), &[]);
         } else {
-            pass.set_pipeline(&self.sw.as_ref().unwrap().trace);
+            pass.set_pipeline(&self.sw.as_ref().unwrap().trace[&(kernel.mask.unwrap_or(u32::MAX), kernel.caps2, kernel.mode_opt)]);
         }
         pass.set_bind_group(0, group, &[]);
         dispatch_main_tiles(&mut pass, w, h, tiles);
@@ -6105,6 +6146,9 @@ impl Renderer {
             }
         }
         let use_rt = self.uses_hardware_rt();
+        if !use_rt {
+            self.ensure_sw_photons(mask);
+        }
         let mut emitted = 0;
         let mut index = 0u32;
         while emitted < count {
@@ -6132,7 +6176,7 @@ impl Renderer {
                     pass.set_pipeline(&rt.photons[&mask]);
                     pass.set_bind_group(1, rt.group.as_ref(), &[]);
                 } else {
-                    pass.set_pipeline(&self.sw.as_ref().unwrap().photons);
+                    pass.set_pipeline(&self.sw.as_ref().unwrap().photons[&mask]);
                 }
                 pass.set_bind_group(0, &group, &[]);
                 pass.dispatch_workgroups(batch.div_ceil(64).min(4096), batch.div_ceil(64 * 4096), 1);
