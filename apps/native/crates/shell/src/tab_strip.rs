@@ -4,6 +4,13 @@ use gpui::prelude::*;
 use gpui::{AbsoluteLength, Div, Edges, FontWeight, Rgba, SharedString, Window, div, px};
 use pm_design::{Tokens, tab};
 
+/// Horizontal padding inside a tab pill. On Linux, 8 px pairs with the 4 px
+/// strip inset so the first tab's label starts at the panel's 12 px inset.
+#[cfg(target_os = "linux")]
+pub(super) const TAB_PAD: f32 = tab::CLOSE_PAD;
+#[cfg(not(target_os = "linux"))]
+pub(super) const TAB_PAD: f32 = tab::PAD;
+
 /// From a tab's end to where its title stops while the close button shows.
 const CLOSE_ROOM: f32 = tab::CLOSE_PAD + tab::CLOSE + tab::GAP;
 
@@ -22,11 +29,11 @@ pub(super) struct TabFace {
 impl TabFace {
     /// The tab's own width: its content with the same room at both ends.
     pub fn width(&self) -> f32 {
-        self.content + 2. * tab::PAD
+        self.content + 2. * TAB_PAD
     }
     /// Whether a tab `drawn` wide can't show the whole title.
     pub fn cut(&self, drawn: f32) -> bool {
-        self.content > drawn - tab::PAD - tab::CLOSE_PAD
+        self.content > drawn - TAB_PAD - tab::CLOSE_PAD
     }
     /// The icon, title and badge in a row, at their own width.
     pub fn content(&self, t: &Tokens, w: &mut Window) -> Div {
@@ -39,6 +46,7 @@ impl TabFace {
             .font_family(pm_design::TEXT_FONT)
             .font_weight(self.weight)
             .text_size(px(self.size))
+            .line_height(px(self.size))
             .text_color(self.ink)
             .children(
                 self.icon
@@ -57,18 +65,18 @@ impl TabFace {
     /// the end fades out.
     pub fn inside(&self, drawn: f32, close: f32, t: &Tokens, w: &mut Window) -> Div {
         // A cut title's fade is room enough: it runs on nearly to the end.
-        let rest = if self.content > drawn - 2. * tab::PAD {
+        let rest = if self.content > drawn - 2. * TAB_PAD {
             tab::CLOSE_PAD
         } else {
-            tab::PAD
+            TAB_PAD
         };
         let right = rest + (CLOSE_ROOM - rest) * close;
-        let hidden = self.content - (drawn - tab::PAD - right);
+        let hidden = self.content - (drawn - TAB_PAD - right);
         div()
             .absolute()
             .top_0()
             .bottom_0()
-            .left(px(tab::PAD))
+            .left(px(TAB_PAD))
             .right(px(right))
             .flex()
             .items_center()

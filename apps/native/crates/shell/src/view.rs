@@ -835,6 +835,7 @@ impl Editor {
         let Some(chord) = chord else { return };
         let key = match chord.as_str() {
             "`" => "Backtick (`)".to_owned(),
+            _ if cfg!(target_os = "linux") => crate::menu::linux_shortcut(&chord),
             _ => crate::menu::glyphs(&chord),
         };
         let message = format!("Press {key} again to return to full view");
@@ -4283,7 +4284,6 @@ impl Editor {
 /// Space between neighbouring tab pills.
 const TAB_SPACING: f32 = pm_design::tab::GAP;
 const TAB_EDGE_FADE: f32 = 16.;
-const TAB_PADDING: f32 = pm_design::tab::PAD;
 
 /// The tabs any part of which shows at `offset`: the first index and how many.
 fn visible_tabs(widths: &[f32], offset: f32, viewport: f32) -> (usize, usize) {
@@ -6133,7 +6133,11 @@ impl Editor {
             let panel_mount = controls.components.get(&panel_id_target);
             // The strip stands as far in from the panel's edge as its tabs
             // stand from the header's top: the first pill is concentric with
-            // the panel's corner.
+            // the panel's corner. On Linux, 4 px + 8 px tab padding aligns the
+            // first tab's label with every single-panel title's 12 px inset.
+            #[cfg(target_os = "linux")]
+            let tab_inset = t.space.xs;
+            #[cfg(not(target_os = "linux"))]
             let tab_inset = ((m.header - m.control) / 2.).max(0.);
             let tab_radius = t.radius.nested(m.panel_radius, tab_inset);
             let tab_style = tab_style.with_stock_radius(tab_radius);
@@ -6141,7 +6145,7 @@ impl Editor {
             // regular title. A lone panel's title is its header's.
             let label_size = tab_style.font_size.unwrap_or(t.typography.title);
             let label_weight = tab_style.font_weight.map_or(
-                if multi {
+                if multi && !cfg!(target_os = "linux") {
                     FontWeight::NORMAL
                 } else {
                     FontWeight(t.typography.medium_weight)
@@ -6553,7 +6557,11 @@ impl Editor {
                         .h(px(if multi { m.control } else { m.hit }))
                         .when(multi, |s| {
                             s.rounded(px(tab_style.radius)).when(fill > 0.004, |s| {
-                                s.bg(tint(pm_design::tab::ink(t.scheme), fill))
+                                if cfg!(target_os = "linux") && selected {
+                                    s.bg(rgb(c.raised))
+                                } else {
+                                    s.bg(tint(pm_design::tab::ink(t.scheme), fill))
+                                }
                             })
                         })
                         .when(slide != 0., |s| s.left(px(slide)))
@@ -6784,7 +6792,7 @@ impl Editor {
             // header starts it with its title too.
             if (shell_title || custom.is_some()) && tabs == native_tabs && !header_replaced
                 && tabs.iter().all(|id| layout::stacks(id)) {
-                let lone = (!multi).then(|| m.inset - TAB_PADDING - tab_inset);
+                let lone = (!multi).then(|| m.inset - tab_strip::TAB_PAD - tab_inset);
                 let mut tabs = faces.clone();
                 if let (Some(_), [face]) = (lone, tabs.as_mut_slice()) {
                     face.weight = FontWeight::NORMAL;
@@ -8225,19 +8233,36 @@ impl Editor {
                         }))
                         .role(Role::Button)
                         .aria_label(format!("Workspace: {workspace}"))
+                        .cursor_pointer()
                         .flex()
                         .items_center()
-                        .gap(px(m.border * 2.))
+                        .gap(px(if cfg!(target_os = "linux") {
+                            t.space.xs
+                        } else {
+                            m.border * 2.
+                        }))
                         .px(px(m.gap))
-                        .h(px(m.hit))
-                        .rounded(px(m.control_radius))
+                        .h(px(if cfg!(target_os = "linux") {
+                            m.status - t.space.xs
+                        } else {
+                            m.hit
+                        }))
+                        .rounded(px(if cfg!(target_os = "linux") {
+                            t.radius.sm
+                        } else {
+                            m.control_radius
+                        }))
                         // A control among the bar's quiet facts: the primary
                         // ink, so it never reads as a disabled one.
                         .text_color(rgb(ws_text))
                         .hover_style(move |s| s.bg(rgb(ws_hover)))
                         .child(workspace.to_string())
                         .child(crate::symbol::symbol(
-                            "chevron.up.chevron.down",
+                            if cfg!(target_os = "linux") {
+                                "chevron.down"
+                            } else {
+                                "chevron.up.chevron.down"
+                            },
                             m.status_workspace_symbol,
                             crate::symbol::Weight::Medium,
                             ws_chevron,
@@ -8282,7 +8307,11 @@ impl Editor {
         .flex()
         .items_center()
         .gap(px(m.inset))
-        .px(px(m.inset + m.gap))
+        .when(cfg!(target_os = "linux"), |d| {
+            d.pl(px(m.dock_gap + m.inset))
+                .pr(px((m.dock_gap + m.inset - m.gap).max(m.dock_gap)))
+        })
+        .when(!cfg!(target_os = "linux"), |d| d.px(px(m.inset + m.gap)))
         .text_size(px(t.typography.minimum))
         .text_color(rgb(c.muted));
         if let Some(fill) = status_bar_style.fill {
