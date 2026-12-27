@@ -259,16 +259,13 @@ fn action_button(
                 .cursor_pointer()
                 .track_focus(focus)
                 .focus_visible_style(move |s| s.border(px(ring_w)).border_color(rgb(ring)))
-                .on_key_down(cx.listener(move |prompt, event: &KeyDownEvent, window, cx| {
-                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                .on_key_down(|event: &KeyDownEvent, _, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space")
+                        && !event.keystroke.modifiers.modified()
+                    {
                         cx.stop_propagation();
-                        if primary {
-                            prompt.save(&ClickEvent::default(), window, cx);
-                        } else {
-                            prompt.cancel(&ClickEvent::default(), window, cx);
-                        }
                     }
-                }))
+                })
                 .on_click(cx.listener(move |prompt, event, window, cx| {
                     if primary {
                         prompt.save(event, window, cx);

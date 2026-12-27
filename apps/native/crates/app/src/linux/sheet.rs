@@ -1250,33 +1250,19 @@ impl SheetPresenter {
             return btn
                 .when(!enabled, |d| d.opacity(0.45))
                 .when(enabled, |button| {
-                    let key_spec_id = spec.id.clone();
-                    let key_selected = spec.selected;
-                    let key_action = action.clone();
                     button
                         .cursor_pointer()
                         .when_some(focus, |b, f| b.track_focus(f))
                         .focus_visible_style(move |s| {
                             s.border(px(ring_w)).border_color(rgb(ring))
                         })
-                        .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
-                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        .on_key_down(|event: &KeyDownEvent, _, cx| {
+                            if matches!(event.keystroke.key.as_str(), "enter" | "space")
+                                && !event.keystroke.modifiers.modified()
+                            {
                                 cx.stop_propagation();
-                                if let Some(state) =
-                                    view.registry.borrow().sheets.get(&sheet).cloned()
-                                {
-                                    let mut state = state.borrow_mut();
-                                    let selected = !state
-                                        .toggles
-                                        .get(&key_spec_id)
-                                        .copied()
-                                        .unwrap_or(key_selected);
-                                    state.toggles.insert(key_spec_id.clone(), selected);
-                                }
-                                Self::send_action(&view.registry, sheet, &key_action);
-                                cx.notify();
                             }
-                        }))
+                        })
                         .on_click(cx.listener(move |view, _, _, cx| {
                             cx.stop_propagation();
                             if let Some(state) = view.registry.borrow().sheets.get(&sheet).cloned() {
@@ -1312,32 +1298,17 @@ impl SheetPresenter {
         .min_w(px(76.))
         .when(!enabled, |d| d.opacity(0.45))
         .when(enabled, |button| {
-            let key_toggle = spec.toggle;
-            let key_spec_id = spec.id.clone();
-            let key_selected = spec.selected;
-            let key_action = action.clone();
             button
                 .cursor_pointer()
                 .when_some(focus, |b, f| b.track_focus(f))
                 .focus_visible_style(move |s| s.border(px(ring_w)).border_color(rgb(ring)))
-                .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
-                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                .on_key_down(|event: &KeyDownEvent, _, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space")
+                        && !event.keystroke.modifiers.modified()
+                    {
                         cx.stop_propagation();
-                        if key_toggle
-                            && let Some(state) = view.registry.borrow().sheets.get(&sheet).cloned()
-                        {
-                            let mut state = state.borrow_mut();
-                            let selected = !state
-                                .toggles
-                                .get(&key_spec_id)
-                                .copied()
-                                .unwrap_or(key_selected);
-                            state.toggles.insert(key_spec_id.clone(), selected);
-                        }
-                        Self::send_action(&view.registry, sheet, &key_action);
-                        cx.notify();
                     }
-                }))
+                })
                 .on_click(cx.listener(move |view, _, _, cx| {
                     cx.stop_propagation();
                     if spec.toggle
