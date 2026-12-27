@@ -87,7 +87,7 @@ pub(crate) fn control_kind(panel: &str, node: &pm_surface::Node) -> Option<Kind>
             Some(Kind::Well)
         }
         Some(Component::ToolbarItem)
-            if panel == "export"
+            if crate::v4_compile::PanelSpec::of(panel).export_surface
                 && node
                     .props
                     .get("metadata")

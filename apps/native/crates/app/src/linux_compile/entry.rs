@@ -713,6 +713,14 @@ pub fn run() -> Result<()> {
         let error_out = window_error.clone();
         let window_records = window_records.clone();
         move |cx: &mut App| {
+            static UI_FONT_INTER: &[u8] =
+                include_bytes!("../../assets/fonts/InterVariable.ttf");
+            if let Err(error) = cx
+                .text_system()
+                .add_fonts(vec![std::borrow::Cow::Borrowed(UI_FONT_INTER)])
+            {
+                eprintln!("powermove: could not register bundled Inter font: {error:#}");
+            }
             cx.observe_keystrokes(|_, _, _| pm_engine_service::jobs::note_input())
                 .detach();
             cx.set_gpu_requirements(Box::new(

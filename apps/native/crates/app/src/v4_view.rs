@@ -1865,7 +1865,9 @@ impl SurfaceView {
                 self.mount_glass_pill(id, spec, window, cx);
                 continue;
             }
-            let kind = (!view.hidden && !in_hidden_header(id) && self.appkit)
+            let kind = (!view.hidden
+                && !in_hidden_header(id)
+                && (self.appkit || cfg!(target_os = "linux")))
                 .then(|| control_kind(&self.publication.panel, node))
                 .flatten()
                 .filter(|_| !crate::v4_compile::segmented_well(&surface, node));
@@ -1892,6 +1894,7 @@ impl SurfaceView {
                     }
                 }
                 // Segmented controls own their Tab stop in the kit.
+                #[cfg(target_os = "macos")]
                 if !view.disabled
                     && view.tab_index.is_none_or(|t| t >= 0)
                     && !matches!(
@@ -2283,9 +2286,10 @@ impl SurfaceView {
             control
         });
         let generation = self.publication.generation;
-        self.subscriptions.entry(id).or_default().push(cx.subscribe(
+        self.subscriptions.entry(id).or_default().push(cx.subscribe_in(
             &control,
-            move |v, _, value, cx| {
+            window,
+            move |v, _, value, window, cx| {
                 if v.publication.generation != generation || v.leases.get(&id) != Some(&lease) {
                     return;
                 }
@@ -2329,6 +2333,10 @@ impl SurfaceView {
                     } else {
                         v.change(id, value.clone(), cx);
                     }
+                } else if cfg!(target_os = "linux")
+                    && matches!(kind, crate::v4_control::Kind::Well)
+                {
+                    v.open_colour(id, window, cx);
                 } else {
                     v.change(id, value.clone(), cx);
                 }
@@ -2448,6 +2456,8 @@ impl SurfaceView {
                 // flag too when the enclosing custom fill disappears.
                 f.set_bare(field_bare);
                 f.set_segment(view.segment);
+                #[cfg(target_os = "linux")]
+                f.set_padding(field_padding(&view.style.padding));
                 f.set_prefix(view.prefix.clone());
                 f.set_placeholder(&placeholder);
                 f.set_unit(unit);
@@ -2514,6 +2524,8 @@ impl SurfaceView {
             // colour's hex stands in its row's well.
             field.set_bare(field_bare);
             field.set_segment(view.segment);
+            #[cfg(target_os = "linux")]
+            field.set_padding(field_padding(&view.style.padding));
             field.set_prefix(view.prefix.clone());
             field.set_inline_name(node.props.get("metadata").and_then(|m| m.get("inlineRename")) == Some(&Value::Bool(true)));
             if view.code {
@@ -3785,6 +3797,11 @@ impl SurfaceView {
                     cx.defer(move |cx| {
                         let _ = handle.update(cx, |_, w, cx| focus.focus(w, cx));
                     });
+                } else {
+                    #[cfg(target_os = "linux")]
+                    if let Some(control) = v.controls.get(&id).cloned() {
+                        control.read(cx).focus();
+                    }
                 }
                 cx.notify();
             }
@@ -5435,6 +5452,7 @@ impl SurfaceView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if self.appkit
+            || cfg!(target_os = "linux")
             || !matches!(node.component, Some(Component::Switch | Component::TextField))
         {
             return None;
@@ -5531,15 +5549,17 @@ impl SurfaceView {
             let slot = if node.well && control.read(cx).is_popup() {
                 // A pop-up in a row: the real control, with no bezel, on the
                 // well every other value of the row stands in.
-                div()
+                let slot = div()
                     .flex_1()
                     .min_w(px(0.))
                     .h(px(t.metrics.field))
                     .rounded(px(t.metrics.inner_radius))
                     .when(!node.segment, |d| {
                         d.bg(crate::v4_compile::well(t)).shadow(pm_shell::kit::well_edge(t))
-                    })
-                    .overflow_hidden()
+                    });
+                #[cfg(target_os = "macos")]
+                let slot = slot.overflow_hidden();
+                slot
             } else if node.segment && node.component == Some(Component::Checkbox) {
                 // A check on a cell's line, before its name.
                 div()
@@ -5548,12 +5568,12 @@ impl SurfaceView {
                     .h(px(t.metrics.field))
                     .flex()
                     .items_center()
-            } else if control.read(cx).stretches() {
-                // A segmented control its panel lets grow fills its row.
-                div().w_full()
             } else if control.read(cx).is_search() {
                 // A search field takes the room its row has.
                 div().flex_1().min_w(px(0.))
+            } else if control.read(cx).stretches() {
+                // A segmented control its panel lets grow fills its row.
+                div().w_full()
             } else if shrinks {
                 div()
                     .flex_basis(px(width))
@@ -5581,6 +5601,7 @@ impl SurfaceView {
                 slot.style().size.width = node.style.size.width.clone();
                 slot.style().min_size.width = node.style.min_size.width.clone();
             }
+            #[cfg(target_os = "macos")]
             if let Some(focus) = self.focus.get(&id) {
                 // No focus ring on a control's slot (owner decision,
                 // 2026-11-14): a field keeps its own caret and selection.
@@ -5602,14 +5623,36 @@ impl SurfaceView {
                         }
                     });
             }
+            #[cfg(target_os = "linux")]
+            if node.component == Some(Component::ColourWell) {
+                let anchors = self.anchors.clone();
+                slot = slot.relative().child(
+                    canvas(
+                        move |bounds, _, _| {
+                            anchors.borrow_mut().insert(id, bounds);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                );
+            }
             // AppKit sets a bezel-less pop-up's title a little further in
             // than a field's value: bring it onto the wells' inset.
             let child = if node.well && control.read(cx).is_popup() {
-                div()
+                #[cfg(target_os = "macos")]
+                let well_child = div()
                     .w_full()
                     .ml(px(-t.space.hair))
                     .child(control.clone())
-                    .into_any_element()
+                    .into_any_element();
+                #[cfg(not(target_os = "macos"))]
+                let well_child = div()
+                    .w_full()
+                    .h_full()
+                    .child(control.clone())
+                    .into_any_element();
+                well_child
             } else if overhang > 0. {
                 div()
                     .relative()
@@ -8830,6 +8873,29 @@ fn interface_field_bare(
     bare: bool, composer: bool, style: Option<&pm_design::ResolvedControlStyle>,
 ) -> bool {
     bare || composer || style.is_some_and(|cs| cs.has_override && cs.fill.is_some())
+}
+
+#[cfg(target_os = "linux")]
+fn field_padding(padding: &EdgesRefinement<DefiniteLength>) -> Option<Edges<Pixels>> {
+    let px_of = |l: Option<DefiniteLength>| match l {
+        Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(p))) => Some(p),
+        _ => None,
+    };
+    let (top, right, bottom, left) = (
+        px_of(padding.top),
+        px_of(padding.right),
+        px_of(padding.bottom),
+        px_of(padding.left),
+    );
+    if top.is_none() && right.is_none() && bottom.is_none() && left.is_none() {
+        return None;
+    }
+    Some(Edges {
+        top: top.unwrap_or(px(0.)),
+        right: right.unwrap_or(px(0.)),
+        bottom: bottom.unwrap_or(px(0.)),
+        left: left.unwrap_or(px(0.)),
+    })
 }
 
 #[cfg(test)]
