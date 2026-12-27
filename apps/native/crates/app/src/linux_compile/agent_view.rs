@@ -176,6 +176,8 @@ pub(crate) struct AgentMenuView {
     data: MenuRequestData,
     query: String,
     highlighted: Option<usize>,
+    scroll_to_highlighted: bool,
+    dismissed: bool,
     scroll: ScrollHandle,
 }
 
@@ -191,6 +193,8 @@ impl AgentMenuView {
             data,
             query: String::new(),
             highlighted,
+            scroll_to_highlighted: true,
+            dismissed: false,
             scroll: ScrollHandle::new(),
         }
     }
@@ -204,6 +208,7 @@ impl AgentMenuView {
             self.data = data;
         }
         self.highlighted = first_selectable(&self.data.options, &self.query);
+        self.scroll_to_highlighted = true;
         cx.notify();
     }
 
@@ -257,10 +262,14 @@ impl AgentMenuView {
             None => selectable[0],
         };
         self.highlighted = Some(next);
+        self.scroll_to_highlighted = true;
         cx.notify();
     }
 
     fn choose_index(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.dismissed {
+            return;
+        }
         let Some(opt) = self.data.options.iter().find(|o| o.index == index) else {
             return;
         };
@@ -274,6 +283,7 @@ impl AgentMenuView {
         let controller = self.controller.clone();
         runtime.platform_reply(request_id, Ok(value));
         if !stays {
+            self.dismissed = true;
             cx.defer(move |cx| {
                 let _ = controller.update(cx, |c, cx| {
                     c.builtins.agent_menu = None;
@@ -284,6 +294,9 @@ impl AgentMenuView {
     }
 
     fn choose_delete(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.dismissed {
+            return;
+        }
         let Some(value) = self
             .data
             .options
@@ -296,6 +309,7 @@ impl AgentMenuView {
         let runtime = self.data.runtime.clone();
         let request_id = self.data.request_id;
         let controller = self.controller.clone();
+        self.dismissed = true;
         runtime.platform_reply(request_id, Ok(value));
         cx.defer(move |cx| {
             let _ = controller.update(cx, |c, cx| {
@@ -306,6 +320,10 @@ impl AgentMenuView {
     }
 
     fn dismiss(&mut self, cx: &mut Context<Self>) {
+        if self.dismissed {
+            return;
+        }
+        self.dismissed = true;
         let runtime = self.data.runtime.clone();
         let request_id = self.data.request_id;
         let controller = self.controller.clone();
@@ -352,6 +370,7 @@ impl AgentMenuView {
             "backspace" if self.data.searchable => {
                 self.query.pop();
                 self.highlighted = first_selectable(&self.data.options, &self.query);
+                self.scroll_to_highlighted = true;
                 cx.notify();
                 true
             }
@@ -362,6 +381,7 @@ impl AgentMenuView {
                 {
                     self.query.push_str(ch);
                     self.highlighted = first_selectable(&self.data.options, &self.query);
+                    self.scroll_to_highlighted = true;
                     cx.notify();
                     return true;
                 }
@@ -493,6 +513,7 @@ impl Render for AgentMenuView {
         let is_access = self.data.kind == PickerKind::Access;
 
         let mut list_items: Vec<AnyElement> = Vec::new();
+        let mut highlighted_child: Option<usize> = None;
         if is_access {
             list_items.push(
                 div()
@@ -779,6 +800,9 @@ impl Render for AgentMenuView {
                         }));
                 }
 
+                if highlighted {
+                    highlighted_child = Some(list_items.len());
+                }
                 list_items.push(row.into_any_element());
 
                 if opt.separator_after || is_new_thread {
@@ -918,6 +942,13 @@ impl Render for AgentMenuView {
             );
         }
 
+        if self.scroll_to_highlighted {
+            self.scroll_to_highlighted = false;
+            if let Some(child_idx) = highlighted_child {
+                self.scroll.scroll_to_item(child_idx);
+            }
+        }
+
         let max_list_h = (t.metrics.chooser_height - 64.).max(160.);
         card = card.child(
             div()
@@ -1026,18 +1057,24 @@ impl Controller {
         };
 
         if request.input["refresh"] == true {
-            if let Some(menu) = &self.builtins.agent_menu {
+            if let Some(menu) = &self.builtins.agent_menu
+                && !menu.read(cx).dismissed
+            {
                 menu.update(cx, |m, cx| m.update_data(data, true, cx));
             }
             runtime.platform_reply(request.id, Ok(Value::Null));
             return;
         }
 
-        if request.input["update"] == true
-            && let Some(menu) = &self.builtins.agent_menu
-        {
-            menu.update(cx, |m, cx| m.update_data(data, false, cx));
-            cx.notify();
+        if request.input["update"] == true {
+            if let Some(menu) = &self.builtins.agent_menu
+                && !menu.read(cx).dismissed
+            {
+                menu.update(cx, |m, cx| m.update_data(data, false, cx));
+                cx.notify();
+            } else {
+                runtime.platform_reply(request.id, Ok(Value::Null));
+            }
             return;
         }
 
@@ -1087,18 +1124,12 @@ impl Controller {
     }
 
     fn agent_project_name_options(&self) -> Vec<Value> {
-        let mut out = Vec::new();
-        if let Some(published) = &self.published {
-            for layer in published.snapshot.layers(None) {
-                if !layer.name.is_empty() {
-                    out.push(json!({
-                        "label": layer.name,
-                        "value": layer.name,
-                        "category": "Layers",
-                    }));
-                }
-            }
-        }
-        out
+        self.published
+            .as_ref()
+            .map(|p| crate::project_actions::project_names(p, &self.asset_names()))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(category, name)| json!({"label": name, "value": name, "category": category}))
+            .collect()
     }
 }

@@ -965,6 +965,15 @@ impl pm_shell::integration::Integration for Bridge {
         (height > 0.).then(|| height + controller.host.borrow().tokens.metrics.header)
     }
     #[cfg(target_os = "linux")]
+    fn natural_panel_height(&self, id: &str, cx: &App) -> Option<f32> {
+        if id != "agent" {
+            return None;
+        }
+        let controller = self.0.read(cx);
+        let view = controller.builtins.views.get(id)?;
+        Some(view.read(cx).agent_panel_minimum_height())
+    }
+    #[cfg(target_os = "linux")]
     fn shown_panels(&self, shown: &[&str], cx: &mut App) {
         self.0.update(cx, |v, _| {
             v.builtins.agent_shown = shown.contains(&"agent");

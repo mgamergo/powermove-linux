@@ -55,37 +55,6 @@ fn panel_menu_rows(
     rows
 }
 
-fn agent_menu_rows(values: &[Value], token: &str) -> Vec<pm_shell::MenuEntry> {
-    let mut rows = Vec::new();
-    let mut last_category: Option<&str> = None;
-    for (index, row) in values.iter().enumerate() {
-        let Some(label) = row["label"].as_str() else {
-            continue;
-        };
-        let category = row["category"].as_str();
-        if category.is_some() && category != last_category {
-            rows.push(pm_shell::MenuEntry::header(category.unwrap_or_default()));
-        }
-        last_category = category;
-        let informational = row["informational"] == true || row["kind"] == "heading";
-        let mut item = if informational {
-            pm_shell::MenuEntry::header(label)
-        } else {
-            pm_shell::MenuEntry::item(label, format!("linux.panel.menu.{token}.{index}"))
-                .checked(row["checked"] == true)
-        };
-        item.enabled = !informational
-            && row["disabled"] != true
-            && row["kind"] != "status"
-            && row["value"].as_str().is_some_and(|value| !value.is_empty());
-        rows.push(item);
-        if row["separatorAfter"] == true {
-            rows.push(pm_shell::MenuEntry::separator());
-        }
-    }
-    rows
-}
-
 fn settings_navigation(
     sidebar: &Value,
     runtime: Arc<Builtins>,
@@ -928,59 +897,6 @@ impl Controller {
         self.present_compile_menu(runtime, request, options, entries, answer, cx);
     }
 
-    pub(crate) fn compile_agent_menu(
-        &mut self,
-        runtime: &Arc<Builtins>,
-        request: &PlatformRequest,
-        cx: &mut Context<Self>,
-    ) {
-        if request.input["refresh"] == true {
-            if let Some(menu) = self
-                .builtins
-                .panel_menus
-                .values_mut()
-                .find(|menu| menu.panel == "agent")
-            {
-                menu.options = request.input["options"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default();
-            }
-            runtime.platform_reply(request.id, Ok(Value::Null));
-            return;
-        }
-        let options = request.input["options"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        if options.is_empty() {
-            runtime.platform_reply(request.id, Ok(Value::Null));
-            return;
-        }
-        let token = format!("{}:{}:{}", request.panel, request.generation, request.id);
-        let stale: Vec<String> = self
-            .builtins
-            .panel_menus
-            .iter()
-            .filter(|(_, menu)| menu.panel == "agent")
-            .map(|(token, _)| token.clone())
-            .collect();
-        for stale in stale {
-            if let Some(menu) = self.builtins.panel_menus.remove(&stale) {
-                menu.runtime.platform_reply(menu.request, Ok(Value::Null));
-            }
-        }
-        let entries = agent_menu_rows(&options, &token);
-        self.present_compile_menu(
-            runtime,
-            request,
-            options,
-            entries,
-            PanelMenuAnswer::AgentValue,
-            cx,
-        );
-    }
-
     /// A row or cancellation of the shell popup answering a panel chooser.
     pub(crate) fn compile_panel_menu_command(
         &mut self,
@@ -1007,7 +923,6 @@ impl Controller {
             .map(|item| match menu.answer {
                 PanelMenuAnswer::Index => json!(index),
                 PanelMenuAnswer::Id => item["id"].clone(),
-                PanelMenuAnswer::AgentValue => item["value"].clone(),
             })
             .unwrap_or(Value::Null);
         menu.runtime.platform_reply(menu.request, Ok(value));

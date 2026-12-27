@@ -7989,33 +7989,7 @@ impl Controller {
     }
 }
 
-/// What a request can name in the project, by section: the open composition's
-/// layers from the top, the compositions, then the media. A name shared
-/// within a section is listed once.
-fn project_names(
-    published: &pm_kernel::Published,
-    assets: &std::collections::HashMap<String, String>,
-) -> Vec<(&'static str, String)> {
-    let mut names: Vec<_> = published
-        .snapshot
-        .layers(None)
-        .into_iter()
-        .map(|layer| ("Layers", layer.name))
-        .collect();
-    if let Some(pm_model::doc::NodeKind::Object(comps)) =
-        published.snapshot.root().and_then(|r| r.get("comps")).map(|c| c.kind())
-    {
-        names.extend(comps.iter().filter_map(|(_, comp)| {
-            Some(("Compositions", comp.get("name")?.to_value().as_str()?.to_owned()))
-        }));
-    }
-    let mut media: Vec<_> = assets.values().map(|name| ("Media", name.clone())).collect();
-    media.sort_by_cached_key(|(_, name)| name.to_lowercase());
-    names.extend(media);
-    let mut listed = std::collections::HashSet::new();
-    names.retain(|entry| !entry.1.trim().is_empty() && listed.insert(entry.clone()));
-    names
-}
+use crate::project_actions::project_names;
 
 /// The files Quick Look shows for Space on `pressed`: the whole selection
 /// when it holds that item (the arrow keys then move through it), else that

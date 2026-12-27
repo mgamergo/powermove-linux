@@ -3051,6 +3051,50 @@ fn side_group_heights(
                 }
             }
         }
+        // If the column still overflows (e.g. a short 720p window with default
+        // fixed heights), trim scrolling Effects down toward SIDE_FLUID_FLOOR
+        // and then Agent down toward its composer minimum so the Agent panel's
+        // composer never clips below the viewport.
+        let over = heights.iter().sum::<f32>() - available;
+        if over > 0. {
+            let agent_min = side_group_minimum(
+                &groups[agent],
+                t,
+                natural.get(groups[agent].active()).copied(),
+            );
+            let agent_slack = (heights[agent] - agent_min).max(0.);
+            let fx_slacks: Vec<(usize, f32)> = groups
+                .iter()
+                .zip(&heights)
+                .enumerate()
+                .filter_map(|(i, (g, &h))| {
+                    if i == agent
+                        || g.collapsed
+                        || !matches!(g.active(), "fxbrowser" | "effects")
+                    {
+                        return None;
+                    }
+                    let floor = side_group_minimum(g, t, natural.get(g.active()).copied())
+                        .max(SIDE_FLUID_FLOOR);
+                    let slack = (h - floor).max(0.);
+                    (slack > 0.).then_some((i, slack))
+                })
+                .collect();
+            let fx_total: f32 = fx_slacks.iter().map(|(_, s)| *s).sum();
+            if over <= fx_total + agent_slack {
+                let mut need = over;
+                if fx_total > 0. {
+                    let take = need.min(fx_total);
+                    for (i, slack) in fx_slacks {
+                        heights[i] -= slack * take / fx_total;
+                    }
+                    need -= take;
+                }
+                if need > 0. {
+                    heights[agent] -= need.min(agent_slack);
+                }
+            }
+        }
     }
 
     let mut extra = (available - heights.iter().sum::<f32>()).max(0.);

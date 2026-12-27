@@ -1547,11 +1547,13 @@ function Welcome({
   n,
   send,
   compact,
+  hideSuggestions = false,
 }: {
   s: Snapshot;
   n: NativeFacts;
   send: Send;
   compact: boolean;
+  hideSuggestions?: boolean;
 }) {
   const explanation = n.extensionContext
     ? "Build and improve your extensions."
@@ -1604,6 +1606,7 @@ function Welcome({
           </div>
         )}
       </div>
+      {!hideSuggestions && (
       <div
         id="agent-suggestions"
         style={{ ...column, gap: t(compact ? "space.hair" : "metrics.gap") }}
@@ -1666,6 +1669,7 @@ function Welcome({
           ),
         )}
       </div>
+      )}
     </div>
   );
 }
@@ -5929,7 +5933,13 @@ export function AgentView({
               ) : null)}
             {!setup &&
               (empty ? (
-                <Welcome s={s} n={n} send={send} compact={compactWelcome} />
+                <Welcome
+                  s={s}
+                  n={n}
+                  send={send}
+                  compact={compactWelcome}
+                  hideSuggestions={panelHeight !== null && panelHeight < 140}
+                />
               ) : (
                 <Conversation
                   s={s}

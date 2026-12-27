@@ -20,7 +20,6 @@ include!("builtin_playback.rs");
 pub(crate) enum PanelMenuAnswer {
     Index,
     Id,
-    AgentValue,
 }
 
 pub(crate) struct CompilePanelMenu {
