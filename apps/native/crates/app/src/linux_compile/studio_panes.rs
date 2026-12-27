@@ -485,24 +485,34 @@ impl Controller {
                             .size_full(),
                         ),
                 )
-                .child(
+                .child({
+                    let hover = t.colors.hover;
                     div()
                         .absolute()
-                        .top(px(t.space.xs))
-                        .left(px(t.space.xs))
+                        .top(px(t.space.md))
+                        .left(px(t.space.md))
                         .id(("studio-pane", index))
+                        .role(gpui::Role::Button)
+                        .aria_label(format!("{look}, {tier}"))
                         .cursor_pointer()
+                        .min_h(px(t.metrics.hit))
+                        .flex()
+                        .items_center()
                         .bg(rgb(t.colors.floating))
+                        .border_1()
+                        .border_color(rgb(t.colors.separator))
+                        .hover_style(move |s| s.bg(rgb(hover)))
                         .rounded(px(t.radius.sm))
-                        .px(px(t.space.sm))
+                        .px(px(t.space.md))
                         .text_color(rgb(t.colors.text))
-                        .text_size(px(11.))
+                        .text_size(px(t.typography.minimum))
+                        .font_weight(gpui::FontWeight(t.typography.medium_weight))
                         .child(format!("{look} · {tier} ▾"))
                         .on_click(cx.listener(move |v, _, window, cx| {
                             v.studio_pane_menu(index, window.mouse_position());
                             cx.notify();
-                        })),
-                );
+                        }))
+                });
             result.push(child.into_any_element());
         }
         result

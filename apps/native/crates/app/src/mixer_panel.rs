@@ -925,14 +925,48 @@ fn render(
     }
     let height = (bounds.h - t.metrics.header).max(0.);
     let Some((strips, master)) = v.mixer_strips().filter(|(s, _)| !s.is_empty()) else {
+        let hover = t.colors.hover;
         return div()
             .w_full()
             .h(px(height))
-            .child(pm_shell::view::empty_state(
-                &t,
-                "No Audio",
-                "No audio in this composition.",
-            ))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(t.metrics.inset))
+            .child(
+                pm_shell::kit::empty_state(
+                    &t,
+                    "speaker.wave.2",
+                    "No Audio",
+                    "No audio in this composition.",
+                )
+                .w_full()
+                .justify_center()
+                .child(
+                    div()
+                        .id("mixer-import-audio")
+                        .role(Role::Button)
+                        .aria_label("Import Media…")
+                        .mt(px(t.space.sm))
+                        .h(px(t.metrics.control))
+                        .px(px(t.space.lg))
+                        .flex()
+                        .items_center()
+                        .rounded(px(t.metrics.control_radius))
+                        .bg(rgb(t.colors.raised))
+                        .border_1()
+                        .border_color(rgb(t.colors.separator))
+                        .cursor_pointer()
+                        .hover_style(move |s| s.bg(rgb(hover)))
+                        .text_size(px(t.typography.label))
+                        .font_weight(FontWeight(t.typography.medium_weight))
+                        .text_color(rgb(t.colors.text))
+                        .child("Import Media…")
+                        .on_click(cx.listener(|v, _, _, _| {
+                            v.host.borrow().send_command("importMedia", vec![]);
+                        })),
+                ),
+            )
             .into_any_element();
     };
     let ids: BTreeSet<String> = strips.iter().map(|s| s.id.clone()).collect();
@@ -958,8 +992,8 @@ fn render(
         .flex()
         .flex_row()
         .gap(px(m.border * 2.))
-        .py(px(m.gap))
-        .pl(px(m.gap))
+        .py(px(m.inset))
+        .pl(px(m.inset))
         .overflow_x_scroll();
     // A live drag follows the pointer anywhere in the window and always
     // sees its release, as the gizmos do.
@@ -1075,9 +1109,9 @@ fn render(
     let master = div()
         .flex_none()
         .h_full()
-        .py(px(m.gap))
+        .py(px(m.inset))
         .pl(px(m.inset))
-        .pr(px(m.gap))
+        .pr(px(m.inset))
         .child(strip_view(
             v,
             None,

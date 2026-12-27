@@ -562,9 +562,13 @@ impl Picker {
                 let value = p.channel_text(i);
                 let t = p.tokens.clone();
                 let label = p.channel_label(i);
+                let kind = if i == 9 {
+                    pm_shell::text_input::TextInputKind::DenseText
+                } else {
+                    pm_shell::text_input::TextInputKind::DenseNumber
+                };
                 let field = cx.new(|cx| {
-                    let mut field = PickerField::new(value, t, cx);
-                    field.set_label(&label);
+                    let mut field = PickerField::with_kind(kind, &label, value, t, cx);
                     field.set_key_events(true);
                     field
                 });
@@ -1384,6 +1388,10 @@ impl Picker {
             .p(px(inset))
             .rounded(px(radius))
             .bg(rgb(t.colors.floating))
+            .border_1()
+            .border_color(rgb(t.colors.separator))
+            .text_role(t, pm_design::Text::Body)
+            .text_color(rgb(t.colors.text))
             .shadow(pm_shell::kit::shadows(t, pm_design::Elevation::Menu))
             .min_w(px(180.))
             .flex()
@@ -1616,7 +1624,23 @@ impl Picker {
             .track_focus(&self.stops[Self::field_stop(i)])
             .focus_visible_style(move |s| s.border(px(focus_width)).border_color(rgb(focus_color)))
             .child(if let Some(field) = self.fields.get(i) {
-                field.clone().into_any_element()
+                #[cfg(target_os = "linux")]
+                {
+                    div()
+                        .relative()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .pl(px(if i < 9 { t.metrics.field } else { t.metrics.gap }))
+                        .pr(px(t.space.xs))
+                        .children((i < 9).then(|| self.channel_mark(i).element(t, window)))
+                        .child(div().flex_1().min_w(px(0.)).h_full().child(field.clone()))
+                        .into_any_element()
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    field.clone().into_any_element()
+                }
             } else {
                 div()
                     .relative()
@@ -1859,6 +1883,7 @@ impl Render for Picker {
             .focus_visible_style(ring)
             .on_click(cx.listener(|p, _, _, cx| p.copy_value(cx)));
         // A pop-up's own mark, at the end of the value it writes differently.
+        let hover = t.colors.hover;
         let notation = div()
             .id("color-notation")
             .flex_none()
@@ -1867,6 +1892,8 @@ impl Render for Picker {
             .items_center()
             .justify_center()
             .rounded(px(t.metrics.inner_radius))
+            .cursor_pointer()
+            .hover_style(move |s| s.bg(rgb(hover)))
             .role(Role::Button)
             .aria_label(format!("Notation, {}", self.notation))
             .tooltip(kit.tooltip(self.notation))
@@ -1925,12 +1952,14 @@ impl Render for Picker {
                 .flex()
                 .items_center()
                 .rounded(px(t.metrics.inner_radius - inset))
+                .cursor_pointer()
                 .role(Role::Button)
                 .aria_label(name)
                 .aria_selected(on)
                 .text_role(&t, pm_design::Text::Label)
                 .text_color(rgb(if on { t.colors.text } else { t.colors.secondary }))
                 .when(on, |d| d.bg(pm_shell::kit::ink(t.colors.text, t.translucency.selected)))
+                .when(!on, |d| d.hover_style(move |s| s.bg(rgb(hover))))
                 .track_focus(&self.stops[stop])
                 .focus_visible_style(ring)
                 .child(name)
@@ -2010,6 +2039,9 @@ impl Render for Picker {
             .font_family(pm_design::TEXT_FONT)
             .text_color(rgb(t.colors.text))
             .text_size(px(t.typography.body))
+            .when(cfg!(target_os = "linux"), |d| {
+                d.border_1().border_color(rgb(t.colors.separator))
+            })
             .corner(&t, t.metrics.popover_radius)
             .elevated(&t, pm_design::Elevation::Menu)
             .on_key_down(cx.listener(|p, e: &KeyDownEvent, window, cx| {

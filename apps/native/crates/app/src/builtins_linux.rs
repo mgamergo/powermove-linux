@@ -1374,7 +1374,11 @@ impl Controller {
         self.builtins.open = open.iter().map(|id| (*id).to_owned()).collect();
         for panel in pm_builtins::BUILTIN_PANELS.iter() {
             let id = panel.id.as_str();
-            let shown = open.contains(&id);
+            let shown = match id {
+                "export" => self.builtins.export_modal.is_some(),
+                "settings" => self.builtins.settings_modal.is_some(),
+                _ => open.contains(&id),
+            };
             if shown && (runtime.is_parked(id) || !self.builtins.mounts.contains(id)) {
                 self.start_builtin(id, false, cx);
             } else if !shown
@@ -1394,8 +1398,13 @@ impl Controller {
                     };
                     let _ = this.update(cx, |v, cx| {
                         v.builtins.parking.remove(&panel);
-                        if parked && v.builtins.open.contains(&panel) {
-                            v.start_builtin(&panel, false, cx);
+                        let reopened = match panel.as_str() {
+                            "export" => v.builtins.export_modal.is_some(),
+                            "settings" => v.builtins.settings_modal.is_some(),
+                            _ => v.builtins.open.contains(&panel),
+                        };
+                        if parked && reopened {
+                            v.start_builtin(&panel, panel == "export" || panel == "settings", cx);
                         }
                     });
                 })

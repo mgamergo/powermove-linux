@@ -522,32 +522,33 @@ impl LinuxTasksWindow {
         &mut self.motion
     }
 
+    fn queue_action(&self, id: u64, action: &'static str, cx: &mut Context<Self>) {
+        let store = self.store.clone();
+        let publish = self.publish.clone();
+        cx.spawn(async move |_, cx| {
+            let _ = cx
+                .background_executor()
+                .spawn(async move {
+                    pollster::block_on(store.run(move |queue| {
+                        let result = queue.action(id, action);
+                        if result.is_ok() {
+                            publish(queue);
+                        }
+                        result
+                    }))
+                })
+                .await;
+        })
+        .detach();
+    }
+
     fn cancel(&self, id: u64, source: LinuxTaskSource, queue_row: bool, cx: &mut Context<Self>) {
         if queue_row {
             // The durable queue owns this id. Its cancellation reaches a
             // running export through the queue's own cancellation watch.
             // Never touch task-owner lanes: their overlapping ids are
             // different work.
-            let store = self.store.clone();
-            let publish = self.publish.clone();
-            cx.spawn(async move |_, cx| {
-                // The queue worker answers from its own thread; waiting on
-                // the background executor keeps a foreign thread from waking
-                // this foreground task.
-                let _ = cx
-                    .background_executor()
-                    .spawn(async move {
-                        pollster::block_on(store.run(move |queue| {
-                            let result = queue.action(id, "cancel");
-                            if result.is_ok() {
-                                publish(queue);
-                            }
-                            result
-                        }))
-                    })
-                    .await;
-            })
-            .detach();
+            self.queue_action(id, "cancel", cx);
             return;
         }
         if source == LinuxTaskSource::Media {
@@ -608,19 +609,22 @@ impl Render for LinuxTasksWindow {
         let t = tokens();
         let kit = Kit::new(&t, &self.motion, Self::motion, window, cx);
         let (c, m) = (&t.colors, &t.metrics);
+        let hover = c.hover;
         let mut rows = Vec::new();
-        for task in &self.rows {
+        for (idx, task) in self.rows.iter().enumerate() {
             let id = task.id;
             let queue_row = task.queue;
             let source = task.source;
             let active = matches!(task.status.as_str(), "Pending" | "Rendering");
             let failed = task.status == "Failed";
-            let mut trailing = div().flex().flex_none().gap(px(m.gap));
+            let interrupted = task.status == "Interrupted";
+            let done = task.status == "Done";
+            let mut trailing = div().flex().flex_none().items_center().gap(px(t.space.xs));
             if active {
                 trailing = trailing.child(
                     kit.icon_button(
                         format!("cancel-task-{id}"),
-                        "xmark.circle.fill",
+                        "xmark",
                         "Cancel",
                         false,
                     )
@@ -628,7 +632,59 @@ impl Render for LinuxTasksWindow {
                         view.cancel(id, source, queue_row, cx);
                     })),
                 );
+            } else if queue_row && (failed || interrupted) {
+                trailing = trailing.child(
+                    kit.icon_button(
+                        format!("retry-task-{id}"),
+                        "arrow.clockwise",
+                        "Retry",
+                        false,
+                    )
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.queue_action(id, "retry", cx);
+                    })),
+                );
+            } else if done && !task.path.is_empty() {
+                let path = task.path.clone();
+                trailing = trailing.child(
+                    kit.icon_button(
+                        format!("reveal-task-{id}"),
+                        "folder",
+                        "Reveal in File Manager",
+                        false,
+                    )
+                    .on_click(move |_, _, _| {
+                        crate::platform::reveal(std::path::Path::new(&path));
+                    }),
+                );
             }
+            if idx > 0 {
+                rows.push(
+                    div()
+                        .h(px(m.border))
+                        .mx(px(t.space.lg))
+                        .bg(rgb(c.hairline))
+                        .into_any_element(),
+                );
+            }
+            let icon_color = if failed {
+                c.danger
+            } else if done {
+                c.success
+            } else {
+                c.secondary
+            };
+            let icon = if failed {
+                "exclamationmark.triangle.fill"
+            } else if done {
+                "checkmark.shield"
+            } else if source == LinuxTaskSource::Captions {
+                "waveform"
+            } else if source == LinuxTaskSource::Render {
+                "square.stack.3d.up"
+            } else {
+                "film"
+            };
             rows.push(
                 div()
                     .id(SharedString::from(format!(
@@ -643,19 +699,16 @@ impl Render for LinuxTasksWindow {
                     )))
                     .flex()
                     .items_center()
-                    .gap(px(m.inset))
-                    .py(px(m.gap))
+                    .min_h(px(m.export_job_row))
+                    .gap(px(t.space.lg))
+                    .px(px(t.space.lg))
+                    .py(px(t.space.md))
+                    .hover_style(move |s| s.bg(rgb(hover)))
                     .child(kit.symbol(
-                        if source == LinuxTaskSource::Captions {
-                            "waveform"
-                        } else if source == LinuxTaskSource::Render {
-                            "square.stack.3d.down.right"
-                        } else {
-                            "film"
-                        },
+                        icon,
                         m.symbol_panel,
                         pm_shell::symbol::Weight::Regular,
-                        c.secondary,
+                        icon_color,
                     ))
                     .child(
                         div()
@@ -663,16 +716,23 @@ impl Render for LinuxTasksWindow {
                             .flex_col()
                             .flex_1()
                             .min_w_0()
-                            .gap(px(m.gap / 2.))
-                            .child(div().truncate().child(task.name.clone()))
+                            .gap(px(t.space.xs))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_role(&t, pm_design::Text::Reading)
+                                    .text_color(rgb(c.text))
+                                    .child(task.name.clone()),
+                            )
                             .when(active, |d| {
                                 d.child(kit.progress(Some(task.progress as f32)))
                             })
                             .child(
                                 div()
+                                    .truncate()
                                     .text_role(&t, pm_design::Text::Caption)
-                                    .text_color(rgb(if failed { c.danger } else { c.secondary }))
-                                    .child(if task.status == "Done" && !task.path.is_empty() {
+                                    .text_color(rgb(if failed { c.danger } else { c.muted }))
+                                    .child(if done && !task.path.is_empty() {
                                         format!("{} · {}", linux_detail(task), task.path)
                                     } else {
                                         linux_detail(task)
@@ -686,19 +746,76 @@ impl Render for LinuxTasksWindow {
         let body = div()
             .id("background-tasks")
             .debug_selector(|| "background-tasks".into())
-            .size_full()
+            .flex_1()
+            .min_h_0()
             .flex()
             .flex_col()
             .overflow_y_scroll()
+            .px(px(t.space.xl))
             .when(rows.is_empty(), |d| {
                 d.items_center().justify_center().child(kit.empty_state(
-                    "checkmark.circle",
+                    "checkmark.shield",
                     EMPTY_TITLE,
                     EMPTY_LINE,
                 ))
             })
-            .children(rows);
-        kit.utility_window(TITLE, body.into_any_element(), vec![])
+            .when(!rows.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .rounded(px(t.radius.lg))
+                        .bg(rgb(c.fill))
+                        .border_1()
+                        .border_color(rgb(c.hairline))
+                        .overflow_hidden()
+                        .children(rows),
+                )
+            });
+        let header = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .gap(px(t.space.md))
+            .px(px(t.space.xl))
+            .pt(px(t.space.xl))
+            .pb(px(t.space.lg))
+            .child(
+                div()
+                    .text_role(&t, pm_design::Text::Heading)
+                    .text_color(rgb(c.text))
+                    .child(TITLE),
+            )
+            .child(
+                kit.icon_button("tasks-close-top", "xmark", "Close", false)
+                    .on_click(|_, window, _| window.remove_window()),
+            );
+        let footer = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_end()
+            .gap(px(t.space.md))
+            .px(px(t.space.xl))
+            .py(px(t.space.lg))
+            .border_t_1()
+            .border_color(rgb(c.hairline))
+            .child(
+                kit.button("tasks-close", "Close", pm_shell::kit::Button::Neutral, None, None)
+                    .on_click(|_, window, _| window.remove_window()),
+            );
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(c.panel))
+            .text_color(rgb(c.text))
+            .text_role(&t, pm_design::Text::Body)
+            .font_family(pm_design::TEXT_FONT)
+            .child(header)
+            .child(body)
+            .child(footer)
     }
 }
 
@@ -721,15 +838,18 @@ pub(crate) fn open_linux(
     let t = tokens();
     let store = crate::render_queue::store(profile);
     let _ = cx.open_window(
-        WindowOptions::new()
-            .titlebar(Some(TitlebarOptions {
+        WindowOptions {
+            titlebar: Some(TitlebarOptions {
                 title: Some(TITLE.into()),
                 ..Default::default()
-            }))
-            .window_bounds(Some(WindowBounds::Windowed(Bounds::new(
+            }),
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                 point(px(t.metrics.toolbar), px(t.metrics.toolbar)),
                 size(px(t.metrics.palette_width), px(t.metrics.palette_height)),
-            )))),
+            ))),
+            app_id: Some(pm_shell::linux::APP_ID.into()),
+            ..Default::default()
+        },
         move |_, cx| {
             cx.new(|cx| {
                 let watch = LinuxTasksWindow::watch(store.clone(), pro_media.clone(), cx);
