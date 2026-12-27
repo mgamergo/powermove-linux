@@ -2153,6 +2153,13 @@ impl SurfaceView {
             && (self.in_header(id) || crate::v4_compile::variant(node) == Some("glass"));
         let value = match &segmented {
             Some((_, selected, _)) => json!(selected),
+            #[cfg(target_os = "linux")]
+            None if matches!(kind, crate::v4_control::Kind::Search) => node
+                .input
+                .as_ref()
+                .map(|input| json!(input.displayed))
+                .or_else(|| node.props.get("value").cloned())
+                .unwrap_or(Value::Null),
             None => node.props.get("value").cloned().unwrap_or(Value::Null),
         };
         // A pop-up may title itself apart from its rows (`Fit (54 %)`).
@@ -7793,10 +7800,19 @@ impl SurfaceView {
             // inside its edge, so white reads on a light well and black on a
             // dark one.
             Kit::Swatch { color, keyline } => {
-                let side = px(t.metrics.field - 2. * t.space.xs);
+                #[cfg(target_os = "linux")]
+                let (side, swatch_radius) = (
+                    px(t.metrics.field - 2. * t.space.hair),
+                    px(t.radius.nested(t.metrics.inner_radius, t.space.hair)),
+                );
+                #[cfg(not(target_os = "linux"))]
+                let (side, swatch_radius) = (
+                    px(t.metrics.field - 2. * t.space.xs),
+                    px((t.metrics.inner_radius - t.space.xs).max(t.space.hair)),
+                );
                 let mut chip = div()
                     .size(side)
-                    .rounded(px((t.metrics.inner_radius - t.space.xs).max(t.space.hair)))
+                    .rounded(swatch_radius)
                     .shadow(vec![BoxShadow {
                         color: pm_shell::kit::ink(*keyline, 1.).into(),
                         offset: point(px(0.), px(0.)),

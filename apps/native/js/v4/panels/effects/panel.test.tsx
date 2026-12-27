@@ -167,6 +167,7 @@ test.each<[string, (f: Fixture) => void | Promise<void>, string[]]>([
       'TextInput "Search effects" = "absent"',
       'ComboBox "Category, All" = "All" (Show Category): All | — | Blur & Sharpen | Stylize',
       '"No effects match “absent”"',
+      'Button "Clear Search"',
     ],
   ],
   [
