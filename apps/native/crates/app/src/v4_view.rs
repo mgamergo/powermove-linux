@@ -1894,6 +1894,7 @@ impl SurfaceView {
                     }
                 }
                 // Segmented controls own their Tab stop in the kit.
+                #[cfg(target_os = "macos")]
                 if !view.disabled
                     && view.tab_index.is_none_or(|t| t >= 0)
                     && !matches!(
@@ -2285,9 +2286,10 @@ impl SurfaceView {
             control
         });
         let generation = self.publication.generation;
-        self.subscriptions.entry(id).or_default().push(cx.subscribe(
+        self.subscriptions.entry(id).or_default().push(cx.subscribe_in(
             &control,
-            move |v, _, value, cx| {
+            window,
+            move |v, _, value, window, cx| {
                 if v.publication.generation != generation || v.leases.get(&id) != Some(&lease) {
                     return;
                 }
@@ -2331,6 +2333,10 @@ impl SurfaceView {
                     } else {
                         v.change(id, value.clone(), cx);
                     }
+                } else if cfg!(target_os = "linux")
+                    && matches!(kind, crate::v4_control::Kind::Well)
+                {
+                    v.open_colour(id, window, cx);
                 } else {
                     v.change(id, value.clone(), cx);
                 }
@@ -3791,6 +3797,11 @@ impl SurfaceView {
                     cx.defer(move |cx| {
                         let _ = handle.update(cx, |_, w, cx| focus.focus(w, cx));
                     });
+                } else {
+                    #[cfg(target_os = "linux")]
+                    if let Some(control) = v.controls.get(&id).cloned() {
+                        control.read(cx).focus();
+                    }
                 }
                 cx.notify();
             }
@@ -5590,6 +5601,7 @@ impl SurfaceView {
                 slot.style().size.width = node.style.size.width.clone();
                 slot.style().min_size.width = node.style.min_size.width.clone();
             }
+            #[cfg(target_os = "macos")]
             if let Some(focus) = self.focus.get(&id) {
                 // No focus ring on a control's slot (owner decision,
                 // 2026-11-14): a field keeps its own caret and selection.
@@ -5610,6 +5622,20 @@ impl SurfaceView {
                             cx.stop_propagation();
                         }
                     });
+            }
+            #[cfg(target_os = "linux")]
+            if node.component == Some(Component::ColourWell) {
+                let anchors = self.anchors.clone();
+                slot = slot.relative().child(
+                    canvas(
+                        move |bounds, _, _| {
+                            anchors.borrow_mut().insert(id, bounds);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                );
             }
             // AppKit sets a bezel-less pop-up's title a little further in
             // than a field's value: bring it onto the wells' inset.

@@ -251,6 +251,21 @@ impl TextInputView {
         self.key_events = key_events;
     }
 
+    pub fn set_disabled(&mut self, disabled: bool) {
+        self.disabled = disabled;
+        if disabled {
+            self.focus = self.focus.clone().tab_stop(false);
+        }
+    }
+
+    pub fn set_tab_index(&mut self, index: isize) {
+        self.focus = self
+            .focus
+            .clone()
+            .tab_stop(!self.disabled && index >= 0)
+            .tab_index(index.max(0));
+    }
+
     pub fn set_value(&mut self, text: &str, cx: &mut Context<Self>) {
         self.set(text.to_owned());
         self.saved = self.text.clone();
@@ -718,6 +733,81 @@ impl TextInputView {
                 "y" => {
                     if !self.redo_edit(cx) {
                         return;
+                    }
+                }
+                "backspace" => {
+                    let selection = self.selection();
+                    let range = if !selection.is_empty() {
+                        selection
+                    } else {
+                        word_before(&self.text, self.cursor)..self.cursor
+                    };
+                    if !range.is_empty() {
+                        self.replace(range, "");
+                        self.edited(cx);
+                    }
+                }
+                "delete" => {
+                    let selection = self.selection();
+                    let range = if !selection.is_empty() {
+                        selection
+                    } else {
+                        self.cursor..word_after(&self.text, self.cursor)
+                    };
+                    if !range.is_empty() {
+                        self.replace(range, "");
+                        self.edited(cx);
+                    }
+                }
+                "left" | "right" => {
+                    self.cursor = if stroke.key == "left" {
+                        word_before(&self.text, self.cursor)
+                    } else {
+                        word_after(&self.text, self.cursor)
+                    };
+                    self.anchor = self.cursor;
+                    self.emit_canvas_selection(cx);
+                }
+                _ => return,
+            }
+        } else if (modifiers.secondary() || modifiers.alt)
+            && !modifiers.platform
+            && self.marked.is_none()
+        {
+            match stroke.key.as_str() {
+                "left" | "right" => {
+                    self.cursor = if stroke.key == "left" {
+                        word_before(&self.text, self.cursor)
+                    } else {
+                        word_after(&self.text, self.cursor)
+                    };
+                    if !modifiers.shift {
+                        self.anchor = self.cursor;
+                    }
+                    self.emit_canvas_selection(cx);
+                }
+                "backspace" => {
+                    let selection = self.selection();
+                    let range = if !selection.is_empty() {
+                        selection
+                    } else {
+                        word_before(&self.text, self.cursor)..self.cursor
+                    };
+                    if !range.is_empty() {
+                        self.replace(range, "");
+                        self.edited(cx);
+                    }
+                }
+                "delete" => {
+                    let selection = self.selection();
+                    let range = if !selection.is_empty() {
+                        selection
+                    } else {
+                        self.cursor..word_after(&self.text, self.cursor)
+                    };
+                    if !range.is_empty() {
+                        self.replace(range, "");
+                        self.edited(cx);
                     }
                 }
                 _ => return,
@@ -1804,6 +1894,42 @@ pub(crate) fn native_kind(kind: TextInputKind) -> Option<gpui_macos::native_text
         // echoing field would be a security regression.
         TextInputKind::Secure => return None,
     })
+}
+
+fn word_before(text: &str, cursor: usize) -> usize {
+    let mut chars = text[..cursor].char_indices().rev().peekable();
+    while chars.peek().is_some_and(|(_, ch)| ch.is_whitespace()) {
+        chars.next();
+    }
+    let Some((_, first)) = chars.peek().copied() else {
+        return 0;
+    };
+    let is_word = first.is_alphanumeric() || first == '_';
+    let mut start = cursor;
+    for (idx, ch) in chars {
+        if ch.is_whitespace() || (ch.is_alphanumeric() || ch == '_') != is_word {
+            break;
+        }
+        start = idx;
+    }
+    start
+}
+
+fn word_after(text: &str, cursor: usize) -> usize {
+    let mut chars = text[cursor..].char_indices().peekable();
+    while chars.peek().is_some_and(|(_, ch)| ch.is_whitespace()) {
+        chars.next();
+    }
+    let Some((_, first)) = chars.peek().copied() else {
+        return text.len();
+    };
+    let is_word = first.is_alphanumeric() || first == '_';
+    for (rel, ch) in chars {
+        if ch.is_whitespace() || (ch.is_alphanumeric() || ch == '_') != is_word {
+            return cursor + rel;
+        }
+    }
+    text.len()
 }
 
 /// The room between a value and its unit: a hairline (`34 px`), none for a

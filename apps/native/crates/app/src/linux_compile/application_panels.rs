@@ -169,6 +169,8 @@ fn settings_content(
     runtime: Arc<Builtins>,
     tokens: pm_design::Tokens,
     controller: WeakEntity<Controller>,
+    sheet_focus: gpui::FocusHandle,
+    page_focus: gpui::FocusHandle,
 ) -> gpui::AnyElement {
     let title = sidebar["sections"]
         .as_array()
@@ -222,6 +224,7 @@ fn settings_content(
         .overflow_hidden()
         .rounded(px(tokens.radius.xl))
         .bg(rgb(tokens.colors.panel))
+        .track_focus(&sheet_focus)
         .child(settings_navigation(&sidebar, runtime, &tokens))
         .child(
             div()
@@ -233,7 +236,13 @@ fn settings_content(
                 .overflow_hidden()
                 .px(px(tokens.settings.page_inset))
                 .child(header)
-                .child(div().flex_1().min_h_0().child(view)),
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .track_focus(&page_focus)
+                        .child(view),
+                ),
         )
         .into_any_element()
 }
@@ -562,8 +571,18 @@ impl Controller {
             .modal()
             .reserve(ModalPlacement::Sheet(owner));
         self.builtins.settings_modal = Some(modal);
-        // A field behind the sheet stops taking what is typed.
-        window.blur(cx);
+        // A field behind the sheet stops taking what is typed, and the first
+        // Tab lands on the first control in the active Settings page.
+        let _ = self
+            .builtins
+            .settings_sheet_focus
+            .get_or_insert_with(|| cx.focus_handle().tab_stop(false));
+        let page_focus = self
+            .builtins
+            .settings_page_focus
+            .get_or_insert_with(|| cx.focus_handle().tab_stop(false))
+            .clone();
+        window.focus(&page_focus, cx);
         self.builtins.settings_sheet_application = application;
         self.pro_media.refresh_usage();
         self.refresh_storage(cx);
@@ -585,6 +604,16 @@ impl Controller {
         let width = tokens.settings.window_width;
         let height = tokens.settings.window_default_height;
         let controller = cx.weak_entity();
+        let sheet_focus = self
+            .builtins
+            .settings_sheet_focus
+            .get_or_insert_with(|| cx.focus_handle().tab_stop(false))
+            .clone();
+        let page_focus = self
+            .builtins
+            .settings_page_focus
+            .get_or_insert_with(|| cx.focus_handle().tab_stop(false))
+            .clone();
         let content = std::rc::Rc::new(move || {
             let content = settings_content(
                 view.clone(),
@@ -592,6 +621,8 @@ impl Controller {
                 runtime.clone(),
                 tokens.clone(),
                 controller.clone(),
+                sheet_focus.clone(),
+                page_focus.clone(),
             );
             gpui::div()
                 .size_full()
@@ -647,6 +678,22 @@ impl Controller {
         };
         if self.builtins.settings_modal == Some(active) {
             if self.capture_compile_shortcut_key(event, cx) {
+                return true;
+            }
+            let m = event.keystroke.modifiers;
+            if event.keystroke.key == "tab" && !m.platform && !m.control && !m.alt && !m.function {
+                if m.shift {
+                    window.focus_prev(cx);
+                } else {
+                    window.focus_next(cx);
+                }
+                if let Some(sheet) = self.builtins.settings_sheet_focus.as_ref()
+                    && !sheet.contains_focused(window, cx)
+                {
+                    window.focus(sheet, cx);
+                    window.focus_next(cx);
+                }
+                cx.notify();
                 return true;
             }
             let close = event.keystroke.key == "escape"

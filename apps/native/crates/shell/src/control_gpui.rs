@@ -543,6 +543,9 @@ pub struct GpuiControl {
     sender: async_channel::Sender<Value>,
     receiver: async_channel::Receiver<Value>,
     focus: FocusHandle,
+    tab_index: isize,
+    editor: Option<Entity<crate::text_input::TextInputView>>,
+    _editor_sub: Option<Subscription>,
     display: Option<String>,
     row_source: Option<Rc<dyn Fn() -> Vec<Value>>>,
     fill_width: bool,
@@ -562,6 +565,75 @@ impl GpuiControl {
     /// handle drove, so events already subscribed keep flowing once the
     /// control is drawn.
     pub fn new(handle: ControlHandle, cx: &mut Context<Self>) -> Self {
+        let kind = handle.core.spec().kind;
+        let enabled = !handle.core.spec().disabled;
+        let (editor, editor_sub) = if matches!(kind, Kind::Search | Kind::Text) {
+            let label = handle.core.spec().label.clone();
+            let initial = handle.core.spec().value.as_str().unwrap_or("").to_owned();
+            let tokens = handle.tokens.clone();
+            let editor = cx.new(|cx| {
+                let mut ed = crate::text_input::TextInputView::with_kind(
+                    crate::text_input::TextInputKind::DenseText,
+                    &label,
+                    initial,
+                    tokens,
+                    cx,
+                );
+                ed.set_placeholder(&label);
+                ed.set_key_events(true);
+                ed.set_disabled(!enabled);
+                ed
+            });
+            let sub = cx.subscribe(&editor, |this, ed, event: &crate::text_input::TextEvent, cx| {
+                if !this.core.enabled {
+                    return;
+                }
+                match event {
+                    crate::text_input::TextEvent::Changed(text) => {
+                        let digits = this.core.spec.symbol.as_deref() == Some("code");
+                        let filtered: String = if digits {
+                            text.chars().filter(char::is_ascii_digit).take(6).collect()
+                        } else {
+                            text.clone()
+                        };
+                        if filtered != *text {
+                            ed.update(cx, |e, cx| e.replace_edit_text(&filtered, cx));
+                        }
+                        if this.core.spec.value != json!(filtered) {
+                            this.core.spec.value = json!(filtered.clone());
+                            this.emit(json!(filtered), cx);
+                        }
+                        cx.notify();
+                    }
+                    crate::text_input::TextEvent::Submitted(_) => {
+                        this.emit(json!({"key": "Enter"}), cx);
+                    }
+                    crate::text_input::TextEvent::Cancelled => {
+                        let current = ed.read(cx).editing_text();
+                        if this.core.spec.value != json!(current) {
+                            this.core.spec.value = json!(current.clone());
+                            this.emit(json!(current), cx);
+                        }
+                        this.emit(json!({"key": "Escape"}), cx);
+                        cx.notify();
+                    }
+                    crate::text_input::TextEvent::Key("down")
+                        if this.core.spec.kind == Kind::Search =>
+                    {
+                        this.emit(json!({"key": "ArrowDown"}), cx);
+                    }
+                    crate::text_input::TextEvent::Key("tab")
+                        if this.core.spec.kind == Kind::Text =>
+                    {
+                        this.emit(json!({"key": "Tab"}), cx);
+                    }
+                    _ => {}
+                }
+            });
+            (Some(editor), Some(sub))
+        } else {
+            (None, None)
+        };
         Self {
             core: handle.core,
             style: None,
@@ -569,7 +641,10 @@ impl GpuiControl {
             motion: Motion::default(),
             sender: handle.sender,
             receiver: handle.receiver,
-            focus: cx.focus_handle().tab_stop(true),
+            focus: cx.focus_handle().tab_stop(enabled),
+            tab_index: 0,
+            editor,
+            _editor_sub: editor_sub,
             display: None,
             row_source: None,
             fill_width: false,
@@ -591,14 +666,47 @@ impl GpuiControl {
     }
 
     pub fn set_value(&mut self, value: Value, options: Vec<Value>, cx: &mut Context<Self>) {
+        if let Some(editor) = &self.editor {
+            let text = value.as_str().unwrap_or("");
+            if editor.read(cx).editing_text() != text {
+                editor.update(cx, |ed, cx| ed.set_value(text, cx));
+            }
+        }
         self.core.set_value(value, options);
         cx.notify();
     }
 
     pub fn set_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.core.spec.disabled = !enabled;
-        self.core.set_enabled(enabled && !self.style.as_ref().is_some_and(|s| s.disabled || s.hidden));
+        let effective = enabled && !self.style.as_ref().is_some_and(|s| s.disabled || s.hidden);
+        self.core.set_enabled(effective);
+        self.sync_focus_stop(cx);
         cx.notify();
+    }
+
+    pub(crate) fn set_tab_index(&mut self, index: isize, cx: &mut Context<Self>) {
+        if self.tab_index == index {
+            return;
+        }
+        self.tab_index = index;
+        self.sync_focus_stop(cx);
+    }
+
+    fn sync_focus_stop(&mut self, cx: &mut Context<Self>) {
+        let stop = self.core.enabled && self.tab_index >= 0;
+        self.focus = self
+            .focus
+            .clone()
+            .tab_stop(stop)
+            .tab_index(self.tab_index.max(0));
+        if let Some(editor) = &self.editor {
+            let disabled = !self.core.enabled;
+            let index = self.tab_index;
+            editor.update(cx, |ed, _| {
+                ed.set_disabled(disabled);
+                ed.set_tab_index(index);
+            });
+        }
     }
 
     pub(crate) fn apply_theme(
@@ -608,8 +716,11 @@ impl GpuiControl {
         cx: &mut Context<Self>,
     ) {
         if let Some((tokens, resolved)) = style {
-            self.tokens = tokens;
+            self.tokens = tokens.clone();
             self.style = resolved.has_override.then_some(resolved);
+            if let Some(editor) = &self.editor {
+                editor.update(cx, |ed, _| ed.tokens = tokens);
+            }
             self.set_enabled(!self.core.spec.disabled, cx);
         }
         if let Some(styles) = look {
@@ -620,6 +731,12 @@ impl GpuiControl {
 
     pub fn set_label(&mut self, label: &str, cx: &mut Context<Self>) {
         self.core.set_label(label);
+        if let Some(editor) = &self.editor {
+            editor.update(cx, |ed, _| {
+                ed.set_label(label);
+                ed.set_placeholder(label);
+            });
+        }
         cx.notify();
     }
 
@@ -641,6 +758,9 @@ impl GpuiControl {
     }
 
     pub(crate) fn set_text_value(&mut self, text: String, cx: &mut Context<Self>) {
+        if let Some(editor) = &self.editor {
+            editor.update(cx, |ed, cx| ed.set_value(&text, cx));
+        }
         self.core.spec.value = Value::String(text);
         cx.notify();
     }
@@ -650,10 +770,18 @@ impl GpuiControl {
     }
 
     pub fn focus_input(&self, window: &mut Window, cx: &mut App) {
+        if let Some(editor) = &self.editor {
+            editor.update(cx, |ed, cx| ed.focus_input(window, cx));
+            return;
+        }
         if self.focus.is_focused(window) {
             return;
         }
         window.focus(&self.focus, cx);
+    }
+
+    pub(crate) fn is_editing_text(&self, cx: &App) -> bool {
+        self.editor.as_ref().is_some_and(|ed| ed.read(cx).is_editing())
     }
 
     pub fn is_focused(&self, window: &Window) -> bool {
@@ -747,10 +875,33 @@ impl GpuiControl {
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let m = &event.keystroke.modifiers;
+        if m.control || m.platform || m.alt {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        if matches!(self.core.spec.kind, Kind::Popup)
+            && !self.core.is_open()
+            && matches!(key, "enter" | "space" | "down")
+            && let Some(source) = &self.row_source
+        {
+            let rows = source();
+            if !rows.is_empty() {
+                self.core.spec.options = rows;
+            }
+        }
+        let was_open = self.core.is_open();
+        let prev_highlight = self.core.highlight();
         let events = self
             .core
-            .key_down(&event.keystroke.key, event.keystroke.key_char.as_deref());
+            .key_down(key, event.keystroke.key_char.as_deref());
+        let handled = !events.is_empty()
+            || self.core.is_open() != was_open
+            || self.core.highlight() != prev_highlight;
         self.dispatch(events, cx);
+        if handled {
+            cx.stop_propagation();
+        }
     }
 
     fn slider_position(&self, window_x: Pixels) -> f64 {
@@ -786,10 +937,35 @@ impl Render for GpuiControl {
             Kind::Search | Kind::Text => self.field(&kit, window, cx).into_any_element(),
             Kind::Well => self.well(cx).into_any_element(),
         };
-        let mut root = div()
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::on_key))
-            .h(px(height));
+        let keyboard_focused = self.editor.is_none()
+            && self.core.enabled
+            && self.focus.is_focused(window);
+        let focus_radius = match kind {
+            Kind::Switch | Kind::Radio => None,
+            Kind::Checkbox | Kind::Well => Some(self.tokens.radius.xs),
+            _ if self.spec().well => Some(self.tokens.metrics.inner_radius),
+            _ => Some(self.tokens.metrics.control_radius),
+        };
+        let mut root = div().h(px(height));
+        if self.editor.is_none() {
+            root = root
+                .track_focus(&self.focus)
+                .on_key_down(cx.listener(Self::on_key));
+        }
+        if keyboard_focused {
+            let (ring_color, ring_width, _) = self.tokens.focus_ring();
+            root = match focus_radius {
+                Some(r) => root.rounded(px(r)),
+                None => root.rounded_full(),
+            }
+            .shadow(vec![BoxShadow {
+                color: kit::ink(ring_color, 1.).into(),
+                offset: point(px(0.), px(0.)),
+                blur_radius: px(0.),
+                spread_radius: px(ring_width),
+                inset: false,
+            }]);
+        }
         if let Some(fixed) = self.popup_width {
             root = root.flex_none().w(px(fixed));
         } else if stretch {
@@ -1331,19 +1507,23 @@ impl GpuiControl {
 
     fn field(&mut self, kit: &Kit, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let t = self.tokens.clone();
-        let text = self.spec().value.as_str().unwrap_or("").to_owned();
+        let text = self
+            .editor
+            .as_ref()
+            .map(|ed| ed.read(cx).editing_text())
+            .unwrap_or_else(|| self.spec().value.as_str().unwrap_or("").to_owned());
         let empty = text.is_empty();
-        let shown = if empty {
-            self.spec().label.clone()
-        } else {
-            text
-        };
-        let focused = self.focus.is_focused(window) && self.core.enabled;
-        let shortcut = (self.spec().kind == Kind::Search && empty)
+        let focused = self
+            .editor
+            .as_ref()
+            .is_some_and(|ed| ed.read(cx).is_editing_in(window))
+            && self.core.enabled;
+        let is_search = self.spec().kind == Kind::Search;
+        let shortcut = (is_search && empty)
             .then(|| self.spec().symbol.clone())
             .flatten();
-        let _ = kit;
-        div()
+        let show_clear = is_search && !empty && self.core.enabled;
+        let mut d = div()
             .id(format!("control.{}", self.spec().identifier))
             .role(Role::TextInput)
             .aria_label(self.spec().label.clone())
@@ -1355,7 +1535,7 @@ impl GpuiControl {
             .rounded(px(t.metrics.control_radius))
             .bg(rgb(t.colors.field))
             .text_role(&t, Text::Body)
-            .text_color(rgb(if empty { t.colors.faint } else { t.colors.text }))
+            .text_color(rgb(t.colors.text))
             .when(!focused, |d| {
                 d.shadow(vec![kit::shadow(
                     kit::ink(t.colors.hairline, 1.),
@@ -1367,47 +1547,59 @@ impl GpuiControl {
             })
             .when(focused, |d| d.shadow(kit::editing_edge(&t)))
             .when(self.core.enabled, |d| d.cursor_text())
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .whitespace_nowrap()
-                            .truncate()
-                            .child(shown),
-                    )
-                    .when(focused && !empty, |d| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .ml(px(1.))
-                                .w(px(1.))
-                                .h(px((t.typography.body * 1.2).round()))
-                                .bg(rgb(t.colors.text)),
-                        )
-                    }),
-            )
-            .children(shortcut.map(|hint| {
-                div()
-                    .flex_none()
-                    .text_role(&t, Text::Caption)
-                    .text_color(rgb(t.colors.faint))
-                    .child(hint)
-            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     cx.stop_propagation();
                     if this.core.enabled {
-                        window.focus(&this.focus, cx);
+                        this.focus_input(window, cx);
                     }
                 }),
-            )
+            );
+        if let Some(editor) = &self.editor {
+            d = d.child(div().flex_1().min_w_0().h_full().child(editor.clone()));
+        }
+        if show_clear {
+            d = d.child(
+                div()
+                    .id(format!("control.{}.clear", self.spec().identifier))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(t.metrics.symbol_panel))
+                    .rounded(px(t.radius.xs))
+                    .cursor_pointer()
+                    .role(Role::Button)
+                    .aria_label("Clear")
+                    .child(kit.symbol(
+                        "xmark",
+                        t.metrics.symbol_inline - 2.,
+                        crate::symbol::Weight::Medium,
+                        t.colors.muted,
+                    ))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(ed) = &this.editor {
+                            ed.update(cx, |e, cx| e.set_value("", cx));
+                        }
+                        if this.core.spec.value != json!("") {
+                            this.core.spec.value = json!("");
+                            this.emit(json!(""), cx);
+                        }
+                        cx.notify();
+                    })),
+            );
+        } else if let Some(hint) = shortcut {
+            d = d.child(
+                div()
+                    .flex_none()
+                    .text_role(&t, Text::Caption)
+                    .text_color(rgb(t.colors.faint))
+                    .child(hint),
+            );
+        }
+        d
     }
 
     /// Rows of the pop-up's menu in the shared menu model. The model owns

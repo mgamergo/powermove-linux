@@ -54,6 +54,7 @@ pub struct NativeControl {
     focus_pending: Cell<bool>,
     host_revision: Option<u64>,
     pending_host_value: Option<String>,
+    search_value: Option<Value>,
     kind: Kind,
     menu_open: bool,
     popup_width: Option<f32>,
@@ -72,6 +73,7 @@ impl NativeControl {
         cx: &mut Context<Self>,
     ) -> Self {
         let kind = spec.kind;
+        let search_value = matches!(kind, Kind::Search | Kind::Text).then(|| spec.value.clone());
         let handle = ControlHandle::new(spec, tokens);
         let (width, height) = handle.core.measure(tokens);
         let inner = cx.new(|cx| GpuiControl::new(handle, cx));
@@ -91,6 +93,7 @@ impl NativeControl {
             focus_pending: Cell::new(false),
             host_revision: None,
             pending_host_value: None,
+            search_value,
             kind,
             menu_open: false,
             popup_width: None,
@@ -220,20 +223,33 @@ impl NativeControl {
             .map(|source| source())
             .filter(|rows| !rows.is_empty())
             .unwrap_or_else(|| options.to_vec());
-        let value = self
-            .pending_host_value
-            .take()
-            .map(Value::String)
-            .unwrap_or_else(|| value.clone());
+        let host_override = self.pending_host_value.take();
+        let update_value = if let Some(text) = host_override {
+            let v = Value::String(text);
+            if matches!(self.kind, Kind::Search | Kind::Text) {
+                self.search_value = Some(v.clone());
+            }
+            Some(v)
+        } else if matches!(self.kind, Kind::Search | Kind::Text) {
+            let unchanged = self.search_value.replace(value.clone()).as_ref() == Some(value);
+            let editing = self.inner.read(cx).is_editing_text(cx);
+            (!unchanged && !editing).then(|| value.clone())
+        } else {
+            Some(value.clone())
+        };
         let display = self.display.clone();
         let row_source = self.rows.clone();
         let popup_width = self.popup_width;
         let popup_minimum = self.popup_minimum;
+        let tab_index = self.tab_index;
         self.inner.update(cx, |control, cx| {
             control.set_display(display);
             control.set_row_source(row_source);
             control.set_popup_width(popup_width, popup_minimum);
-            control.set_value(value, rows, cx);
+            control.set_tab_index(tab_index, cx);
+            if let Some(value) = update_value {
+                control.set_value(value, rows, cx);
+            }
             control.set_enabled(!disabled, cx);
         });
         let (width, height) = self.inner.read(cx).measure();
@@ -254,12 +270,19 @@ impl Render for NativeControl {
         let pending_style = self.pending_style.take().map(|s| *s);
         let pending_look = self.pending_look.take();
         let host_value = self.pending_host_value.take();
+        if let Some(text) = &host_value
+            && matches!(self.kind, Kind::Search | Kind::Text)
+        {
+            self.search_value = Some(Value::String(text.clone()));
+        }
         let focus_now = self.focus_pending.replace(false);
+        let tab_index = self.tab_index;
         self.inner.update(cx, |control, cx| {
             control.set_fill_width(fill_width);
             control.set_display(display);
             control.set_row_source(row_source);
             control.set_popup_width(popup_width, popup_minimum);
+            control.set_tab_index(tab_index, cx);
             if pending_style.is_some() || pending_look.is_some() {
                 control.apply_theme(pending_style, pending_look, cx);
             }
