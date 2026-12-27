@@ -2,15 +2,17 @@
 pub(crate) use crate::host_contract::NativePanelGeometry;
 pub use crate::host_contract::{Command, MenuState};
 pub use crate::menu::MenuEntry;
+use crate::linux::palette::{Palette, PaletteKey};
 use crate::{
     integration::Integration,
     keyboard::{self, Class, Effect, Key, Resolver},
+    kit::{Recipes, ink},
     layout::Rect,
+    symbol::{Weight, symbol},
     view::Editor,
 };
-use crate::linux::palette::{Palette, PaletteKey};
 use gpui::{prelude::*, *};
-use pm_design::{Accessibility, Scheme, Tokens};
+use pm_design::{Accessibility, Elevation, Scheme, Tokens};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, VecDeque},
@@ -63,6 +65,7 @@ struct ToolbarAction {
 
 pub struct Host {
     menu: Entity<crate::linux::MenuBar>,
+    menu_collapsed: Rc<Cell<bool>>,
     home: Cell<bool>,
     toolbar: crate::control_plane::ToolbarOverride,
     toolbar_actions: Rc<RefCell<BTreeMap<String, ToolbarAction>>>,
@@ -142,8 +145,10 @@ impl Host {
     fn new(tokens: Tokens, commands: async_channel::Sender<Command>, cx: &mut App) -> Self {
         crate::show_tokens(&tokens);
         let menu_state = Rc::new(RefCell::new(MenuState::default()));
+        let menu_collapsed = Rc::new(Cell::new(false));
         let menu = cx.new({
             let state = menu_state.clone();
+            let collapsed = menu_collapsed.clone();
             let sender = commands.clone();
             move |_| {
                 let mut bar = crate::linux::MenuBar::with_recent(
@@ -172,6 +177,7 @@ impl Host {
                     },
                 );
                 bar.set_state(state.clone());
+                bar.set_collapsed_flag(collapsed);
                 bar.set_checked({
                     let state = state.clone();
                     move |item, _| {
@@ -202,6 +208,7 @@ impl Host {
         let bindings = linux_keymap_bindings();
         Self {
             menu,
+            menu_collapsed,
             home: Cell::new(false),
             toolbar: Default::default(),
             toolbar_actions: Rc::default(),
@@ -435,7 +442,7 @@ impl Host {
         self.title.borrow().clone()
     }
     pub fn toolbar_inset(&self) -> f32 {
-        self.tokens.metrics.menu_row
+        self.tokens.metrics.control + self.tokens.space.xl
     }
     pub fn tokens(&self) -> &Tokens {
         &self.tokens
@@ -544,6 +551,12 @@ impl Host {
 
     pub(crate) fn palette_open(&self) -> bool {
         self.palette.is_some()
+    }
+
+    pub(crate) fn set_palette_selected(&self, index: usize) {
+        if let Some(palette) = self.palette.as_ref() {
+            palette.set_selected(index);
+        }
     }
 
     /// Closes the palette and gives the keyboard back.
@@ -722,201 +735,153 @@ impl Host {
         self.context_menu(&entries, x, self.toolbar_inset());
     }
 
-    fn toolbar_buttons(&self, window: &Window, cx: &mut Context<Editor>) -> Div {
-        use crate::{
-            host_contract::TOOLS,
-            symbol::{Weight, symbol},
-        };
-        let toolbar = &self.toolbar;
-        let t = &self.tokens;
-        let state = self.menu_state.borrow();
-        let mut row = div()
-            .flex()
+    fn toolbar_hidden(&self, id: &str) -> bool {
+        self.toolbar.hidden.iter().any(|s| s == id)
+            || self
+                .toolbar
+                .item_overrides
+                .get(id)
+                .is_some_and(|p| p.hidden == Some(true))
+    }
+
+    fn measure_action(&self, id: &str, name: String, disabled: bool) -> AnyElement {
+        let actions = self.toolbar_actions.clone();
+        let key = id.to_owned();
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let bounds = window.content_mask().bounds.intersect(&bounds);
+                if bounds.size.width > px(0.) && bounds.size.height > px(0.) {
+                    actions.borrow_mut().insert(
+                        key,
+                        ToolbarAction {
+                            name,
+                            disabled,
+                            bounds,
+                        },
+                    );
+                }
+            },
+        )
+        .absolute()
+        .inset_0()
+        .into_any_element()
+    }
+
+    fn drag_filler(&self) -> Div {
+        // The window moves with the pointer, not on the press: a move takes
+        // the pointer, and with it the second click.
+        let [press, drag, release] = [(); 3].map(|_| self.title_pressed.clone());
+        div()
             .h_full()
+            .flex_1()
             .min_w(px(0.))
-            .overflow_hidden()
-            .opacity(self.toolbar_ink.get());
-        let hidden = |id: &str| {
-            toolbar.hidden.iter().any(|s| s == id)
-                || toolbar
-                    .item_overrides
-                    .get(id)
-                    .is_some_and(|p| p.hidden == Some(true))
-        };
-        let tools = toolbar.effective_tool_segments();
-        let mut buttons = Vec::new();
+            .on_mouse_down(MouseButton::Left, move |event, window, _| {
+                press.set(event.click_count == 1 && !event.modifiers.modified());
+                if event.click_count == 2 {
+                    window.zoom_window();
+                }
+            })
+            .on_mouse_move(move |event, window, _| {
+                if drag.take() && event.pressed_button == Some(MouseButton::Left) {
+                    window.start_window_move();
+                }
+            })
+            .on_mouse_up(MouseButton::Left, move |_, _, _| release.set(false))
+    }
+
+    fn left_project_chrome(&self, window: &Window, cx: &mut Context<Editor>) -> Option<Div> {
         let title = self.shown_project_name().unwrap_or_default();
-        let mut project_label = title.clone();
-        if !title.is_empty() {
-            let home = toolbar.home.as_deref();
-            if home.and_then(|h| h.visible) != Some(false) {
-                let command = home
-                    .and_then(|h| h.command.as_deref())
-                    .unwrap_or("projects");
-                let label = home
-                    .and_then(|h| h.tooltip.as_deref())
-                    .unwrap_or("Projects");
-                let icon = home.and_then(|h| h.icon.as_deref()).unwrap_or("house");
-                buttons.push(("home", command, label, Some(icon), false, false));
-            }
-            let project = toolbar.project_title.as_deref();
-            if project.and_then(|p| p.visible) != Some(false) {
-                let sub = self.subtitle.borrow();
-                if project.and_then(|p| p.show_subtitle) != Some(false) && !sub.is_empty() {
-                    project_label.push_str(" · ");
-                    project_label.push_str(&sub);
-                }
-                if project.and_then(|p| p.show_chevron) != Some(false) {
-                    project_label.push_str(" ⌄");
-                }
-                buttons.push((
-                    "projectTitle",
-                    "",
-                    project_label.as_str(),
-                    None,
-                    false,
-                    false,
-                ));
-            }
+        if title.is_empty() {
+            return None;
         }
-        if !hidden("tools") {
-            let add_tool = |&(command, icon, label): &'static (&str, &str, &str)| {
-                buttons.push((command, command, label, Some(icon), false, false));
-            };
-            if let Some(tools) = &tools {
-                tools
-                    .iter()
-                    .filter_map(|name| TOOLS.iter().find(|tool| tool.0 == name))
-                    .for_each(add_tool);
-            } else {
-                TOOLS[..5].iter().for_each(add_tool);
-            }
-        }
-        for item in &toolbar.custom_items {
-            let Some(id) = item["id"].as_str() else {
-                continue;
-            };
-            let command = item["command"].as_str().unwrap_or(id);
-            if pm_design::is_protected_command(command).is_some() {
-                continue;
-            }
-            let active = item["stateKey"]
-                .as_str()
-                .and_then(|s| s.strip_prefix("panels."))
-                .map_or_else(
-                    || item["active"].as_bool().unwrap_or(false),
-                    |id| state.open.iter().any(|p| p == id),
-                );
-            buttons.push((
-                id,
-                command,
-                item["label"].as_str().unwrap_or(id),
-                item["icon"].as_str(),
-                active,
-                item["disabled"].as_bool().unwrap_or(false),
-            ));
-        }
-        if let Some(order) = &toolbar.order {
-            buttons.sort_by_key(|(id, ..)| {
-                order
-                    .iter()
-                    .position(|s| s == id || (s == "tools" && id.starts_with("tool")))
-                    .unwrap_or(usize::MAX)
-            });
-        }
-        for (i, (id, command, label, icon, active, disabled)) in buttons.into_iter().enumerate() {
-            let style = self
-                .controls
-                .resolve(t, "button", "toolbar", &format!("toolbar.{id}"));
-            if hidden(id) || style.hidden {
-                continue;
-            }
-            let patch = toolbar.item_overrides.get(id);
-            let label = patch.and_then(|p| p.label.as_deref()).unwrap_or(label);
-            let icon = patch.and_then(|p| p.icon.as_deref()).or(icon);
-            let active = active || state.tool == command;
-            let color = if active {
-                style.active_text_color.unwrap_or(t.colors.accent)
-            } else {
-                style.text_color.unwrap_or(t.colors.text)
-            };
-            let disabled = disabled || style.disabled || state.disabled.contains(command);
-            let actions = self.toolbar_actions.clone();
-            let key = id.to_owned();
-            let name = label.to_owned();
-            let measure = canvas(
-                |_, _, _| (),
-                move |bounds, _, window, _| {
-                    let bounds = window.content_mask().bounds.intersect(&bounds);
-                    if bounds.size.width > px(0.) && bounds.size.height > px(0.) {
-                        actions.borrow_mut().insert(
-                            key,
-                            ToolbarAction {
-                                name,
-                                disabled,
-                                bounds,
-                            },
-                        );
-                    }
-                },
-            )
-            .absolute()
-            .inset_0();
-            let mut button = div()
-                .id(("toolbar-action", i))
-                .relative()
-                .child(measure)
-                .role(Role::Button)
-                .aria_label(label.to_owned())
-                .flex()
-                .flex_none()
-                .h_full()
-                .items_center()
-                .justify_center()
-                .min_w(px(t.metrics.menu_row))
-                .px(px(t.space.hair))
-                .text_color(rgb(color))
-                .rounded(px(style.radius))
-                .when_some(style.fill, |b, color| b.bg(rgb(color)))
-                .when(active, |b| {
-                    b.bg(rgb(style.selected_fill.unwrap_or(t.colors.hover)))
-                })
-                .hover_style(|d| d.bg(rgb(style.hover_fill.unwrap_or(t.colors.hover))));
-            let variant = self.shape_variant.borrow();
-            let shape = SHAPES.iter().find(|(key, ..)| {
-                command == "toolShape" && *key == variant.as_str() && *key != "rect"
-            });
-            let icon = shape.map(|s| s.2).or(icon);
-            button = match icon.filter(|name| crate::icons::glyph(name).is_some()) {
-                Some(icon) => button.child(symbol(
-                    icon,
-                    t.metrics.menu_row * 0.55,
-                    Weight::Medium,
-                    color,
-                    window,
-                )),
-                None => button.child(label.to_owned()),
-            };
-            if id == "projectTitle" {
-                row = row.child(button.max_w(px(180.)).truncate().on_click(cx.listener(
-                    |editor, event: &ClickEvent, _, cx| {
-                        if let Some(host) = &editor.host {
-                            host.borrow().project_menu(event.position().x.into());
-                            cx.notify();
-                        }
-                    },
-                )));
-                continue;
-            }
+        let t = &self.tokens;
+        let (c, m) = (&t.colors, &t.metrics);
+        let toolbar = &self.toolbar;
+        let state = self.menu_state.borrow();
+        let mut group = div()
+            .flex()
+            .items_center()
+            .min_w(px(0.))
+            .gap(px(t.space.xs))
+            .opacity(self.toolbar_ink.get());
+
+        let home_cfg = toolbar.home.as_deref();
+        let home_style = self
+            .controls
+            .resolve(t, "button", "toolbar", "toolbar.home");
+        if home_cfg.and_then(|h| h.visible) != Some(false)
+            && !self.toolbar_hidden("home")
+            && !home_style.hidden
+        {
+            let patch = toolbar.item_overrides.get("home");
+            let command = home_cfg
+                .and_then(|h| h.command.as_deref())
+                .unwrap_or("projects");
+            let label = patch
+                .and_then(|p| p.label.as_deref())
+                .or_else(|| home_cfg.and_then(|h| h.tooltip.as_deref()))
+                .unwrap_or("Projects");
+            let icon = patch
+                .and_then(|p| p.icon.as_deref())
+                .or_else(|| home_cfg.and_then(|h| h.icon.as_deref()))
+                .unwrap_or("house");
+            let disabled = home_style.disabled || state.disabled.contains(command);
             let sender = self.commands.clone();
-            let name = command.to_owned();
-            row = row.child(
-                button
+            let cmd = command.to_owned();
+            let home_group: SharedString = "toolbar-home".into();
+            let hover_fill = home_style.hover_fill.unwrap_or(c.hover);
+            let rest_ink = home_style.text_color.unwrap_or(c.secondary);
+            group = group.child(
+                div()
+                    .id("toolbar-home")
+                    .group(home_group.clone())
+                    .relative()
+                    .child(self.measure_action("home", label.to_owned(), disabled))
+                    .role(Role::Button)
+                    .aria_label(label.to_owned())
+                    .tooltip(crate::kit::tooltip(t, label.to_owned()))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(px(m.control))
+                    .rounded(px(t.radius.sm))
+                    .cursor_pointer()
+                    .focusable()
+                    .tab_stop(true)
+                    .hover_style(move |s| s.bg(rgb(hover_fill)))
+                    .active_style(|s| s.bg(ink(c.text, t.translucency.pressed)))
+                    .focus_visible_style(|s| s.border_1().border_color(rgb(c.focus)))
+                    .child(symbol(
+                        icon,
+                        m.symbol_toolbar,
+                        Weight::Medium,
+                        rest_ink,
+                        window,
+                    ))
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .opacity(0.)
+                            .group_hover_style(home_group, |s| s.opacity(1.))
+                            .child(symbol(
+                                icon,
+                                m.symbol_toolbar,
+                                Weight::Medium,
+                                c.text,
+                                window,
+                            )),
+                    )
                     .when(disabled, |b| b.opacity(0.4))
                     .when(!disabled, |b| {
                         b.on_click(move |_, _, _| {
                             let _ = sender.try_send(Command {
-                                name: name.clone(),
+                                name: cmd.clone(),
                                 args: vec![],
                                 token: None,
                             });
@@ -924,85 +889,627 @@ impl Host {
                     }),
             );
         }
-        row
+
+        let project_cfg = toolbar.project_title.as_deref();
+        let title_style = self
+            .controls
+            .resolve(t, "button", "toolbar", "toolbar.projectTitle");
+        if project_cfg.and_then(|p| p.visible) != Some(false)
+            && !self.toolbar_hidden("projectTitle")
+            && !title_style.hidden
+        {
+            let sub = self.subtitle.borrow();
+            let show_sub =
+                project_cfg.and_then(|p| p.show_subtitle) != Some(false) && !sub.is_empty();
+            let show_chevron = project_cfg.and_then(|p| p.show_chevron) != Some(false);
+            let mut accessible = title.clone();
+            if show_sub {
+                accessible.push_str(" · ");
+                accessible.push_str(&sub);
+            }
+            let hover_fill = title_style.hover_fill.unwrap_or(c.hover);
+            let text_ink = title_style.text_color.unwrap_or(c.text);
+            group = group.child(
+                div()
+                    .id("toolbar-project-title")
+                    .relative()
+                    .child(self.measure_action("projectTitle", accessible.clone(), false))
+                    .role(Role::Button)
+                    .aria_label(accessible)
+                    .flex()
+                    .items_center()
+                    .gap(px(t.space.xs))
+                    .h(px(m.control))
+                    .max_w(px(m.column_least))
+                    .min_w(px(0.))
+                    .px(px(t.space.md))
+                    .rounded(px(t.radius.sm))
+                    .cursor_pointer()
+                    .focusable()
+                    .tab_stop(true)
+                    .hover_style(move |s| s.bg(rgb(hover_fill)))
+                    .active_style(|s| s.bg(ink(c.text, t.translucency.pressed)))
+                    .focus_visible_style(|s| s.border_1().border_color(rgb(c.focus)))
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .truncate()
+                            .font_family(pm_design::TEXT_FONT)
+                            .text_size(px(t.typography.title))
+                            .font_weight(FontWeight(t.typography.medium_weight))
+                            .text_color(rgb(text_ink))
+                            .child(title),
+                    )
+                    .when(show_sub, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .font_family(pm_design::TEXT_FONT)
+                                .text_size(px(t.typography.body))
+                                .text_color(rgb(c.muted))
+                                .child(format!("· {}", sub.as_str())),
+                        )
+                    })
+                    .when(show_chevron, |d| {
+                        d.child(symbol(
+                            "chevron.down",
+                            m.status_workspace_symbol,
+                            Weight::Medium,
+                            c.muted,
+                            window,
+                        ))
+                    })
+                    .on_click(cx.listener(|editor, event: &ClickEvent, _, cx| {
+                        if let Some(host) = &editor.host {
+                            host.borrow().project_menu(event.position().x.into());
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+
+        Some(group)
+    }
+
+    fn center_tools_capsule(&self, window: &Window) -> Option<Stateful<Div>> {
+        use crate::host_contract::TOOLS;
+        if self.toolbar_hidden("tools") {
+            return None;
+        }
+        let t = &self.tokens;
+        let (c, m) = (&t.colors, &t.metrics);
+        let toolbar = &self.toolbar;
+        let state = self.menu_state.borrow();
+        let segments: Vec<&'static (&str, &str, &str)> =
+            if let Some(custom_tools) = toolbar.effective_tool_segments() {
+                custom_tools
+                    .iter()
+                    .filter_map(|name| TOOLS.iter().find(|tool| tool.0 == name))
+                    .collect()
+            } else {
+                TOOLS[..5].iter().collect()
+            };
+        if segments.is_empty() {
+            return None;
+        }
+        let variant = self.shape_variant.borrow();
+        let mut capsule = div()
+            .id("toolbar-tools-capsule")
+            .role(Role::Group)
+            .aria_label("Tools")
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(t.space.hair))
+            .p(px(t.space.hair))
+            .rounded_full()
+            .bg(rgb(c.fill))
+            .border_1()
+            .border_color(rgb(c.hairline))
+            .opacity(self.toolbar_ink.get());
+
+        for (i, &(command, default_icon, default_label)) in segments.into_iter().enumerate() {
+            let style = self
+                .controls
+                .resolve(t, "button", "toolbar", &format!("toolbar.{command}"));
+            if self.toolbar_hidden(command) || style.hidden {
+                continue;
+            }
+            let patch = toolbar.item_overrides.get(command);
+            let label = patch
+                .and_then(|p| p.label.as_deref())
+                .unwrap_or(default_label)
+                .replace('⌘', "Ctrl+");
+            let shape = SHAPES.iter().find(|(key, ..)| {
+                command == "toolShape" && *key == variant.as_str() && *key != "rect"
+            });
+            let icon = patch
+                .and_then(|p| p.icon.as_deref())
+                .or_else(|| shape.map(|s| s.2))
+                .unwrap_or(default_icon);
+            let active = state.tool == command;
+            let disabled = style.disabled || state.disabled.contains(command);
+            let rest_color = if active {
+                style.active_text_color.unwrap_or(c.accent)
+            } else {
+                style.text_color.unwrap_or(c.secondary)
+            };
+            let cell_group: SharedString = format!("toolbar-tool-{i}").into();
+            let sender = self.commands.clone();
+            let cmd = command.to_owned();
+            let hover_fill = style.hover_fill.unwrap_or(c.hover);
+            let selected_fill = style.selected_fill.unwrap_or(c.raised);
+            let cell = div()
+                .id(("toolbar-tool", i))
+                .group(cell_group.clone())
+                .relative()
+                .child(self.measure_action(command, label.clone(), disabled))
+                .role(Role::Button)
+                .aria_label(label.clone())
+                .aria_selected(active)
+                .tooltip(crate::kit::tooltip(t, label.clone()))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(m.control))
+                .rounded_full()
+                .cursor_pointer()
+                .focusable()
+                .tab_stop(true)
+                .focus_visible_style(|s| s.border_1().border_color(rgb(c.focus)))
+                .when(active, |b| {
+                    b.bg(rgb(selected_fill)).elevated(t, Elevation::Raised)
+                })
+                .when(!active, |b| {
+                    b.hover_style(move |s| s.bg(rgb(hover_fill)))
+                        .active_style(|s| s.bg(ink(c.text, t.translucency.pressed)))
+                })
+                .child(symbol(
+                    icon,
+                    m.symbol_toolbar,
+                    Weight::Medium,
+                    rest_color,
+                    window,
+                ))
+                .when(!active, |b| {
+                    b.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .opacity(0.)
+                            .group_hover_style(cell_group, |s| s.opacity(1.))
+                            .child(symbol(
+                                icon,
+                                m.symbol_toolbar,
+                                Weight::Medium,
+                                c.text,
+                                window,
+                            )),
+                    )
+                })
+                .when(disabled, |b| b.opacity(0.4))
+                .when(!disabled, |b| {
+                    b.on_click(move |_, _, _| {
+                        let _ = sender.try_send(Command {
+                            name: cmd.clone(),
+                            args: vec![],
+                            token: None,
+                        });
+                    })
+                });
+            capsule = capsule.child(cell);
+        }
+        Some(capsule)
+    }
+
+    fn right_toolbar_actions(&self, window: &Window) -> Div {
+        let t = &self.tokens;
+        let (c, m) = (&t.colors, &t.metrics);
+        let toolbar = &self.toolbar;
+        let state = self.menu_state.borrow();
+        let on_project = !self.home.get() && toolbar.visible != Some(false);
+        let mut right = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(t.space.md))
+            .opacity(self.toolbar_ink.get());
+
+        if on_project {
+            for (i, item) in toolbar.custom_items.iter().enumerate() {
+                let Some(id) = item["id"].as_str() else {
+                    continue;
+                };
+                let command = item["command"].as_str().unwrap_or(id);
+                if pm_design::is_protected_command(command).is_some() || self.toolbar_hidden(id) {
+                    continue;
+                }
+                let style = self
+                    .controls
+                    .resolve(t, "button", "toolbar", &format!("toolbar.{id}"));
+                if style.hidden {
+                    continue;
+                }
+                let active = item["stateKey"]
+                    .as_str()
+                    .and_then(|s| s.strip_prefix("panels."))
+                    .map_or_else(
+                        || item["active"].as_bool().unwrap_or(false),
+                        |panel| state.open.iter().any(|p| p == panel),
+                    );
+                let label = item["label"].as_str().unwrap_or(id);
+                let icon = item["icon"].as_str();
+                let disabled = item["disabled"].as_bool().unwrap_or(false)
+                    || style.disabled
+                    || state.disabled.contains(command);
+                let color = if active {
+                    style.active_text_color.unwrap_or(c.accent)
+                } else {
+                    style.text_color.unwrap_or(c.secondary)
+                };
+                let sender = self.commands.clone();
+                let cmd = command.to_owned();
+                let mut button = div()
+                    .id(("toolbar-custom", i))
+                    .relative()
+                    .child(self.measure_action(id, label.to_owned(), disabled))
+                    .role(Role::Button)
+                    .aria_label(label.to_owned())
+                    .tooltip(crate::kit::tooltip(t, label.to_owned()))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .h(px(m.control))
+                    .min_w(px(m.control))
+                    .px(px(t.space.md))
+                    .rounded(px(t.radius.sm))
+                    .font_family(pm_design::TEXT_FONT)
+                    .text_size(px(t.typography.label))
+                    .text_color(rgb(color))
+                    .cursor_pointer()
+                    .when(active, |b| b.bg(rgb(c.raised)))
+                    .hover_style(|s| s.bg(rgb(c.hover)).text_color(rgb(c.text)));
+                button = match icon.filter(|name| crate::icons::glyph(name).is_some()) {
+                    Some(icon) => {
+                        button.child(symbol(icon, m.symbol_toolbar, Weight::Medium, color, window))
+                    }
+                    None => button.child(label.to_owned()),
+                };
+                right = right.child(
+                    button
+                        .when(disabled, |b| b.opacity(0.4))
+                        .when(!disabled, |b| {
+                            b.on_click(move |_, _, _| {
+                                let _ = sender.try_send(Command {
+                                    name: cmd.clone(),
+                                    args: vec![],
+                                    token: None,
+                                });
+                            })
+                        }),
+                );
+            }
+
+            let export_style = self
+                .controls
+                .resolve(t, "button", "toolbar", "toolbar.export");
+            if !self.toolbar_hidden("export") && !export_style.hidden {
+                let disabled = export_style.disabled || state.disabled.contains("export");
+                let label = match self.export_activity.and_then(|a| a.percent) {
+                    Some(percent) => format!("Export {percent}%"),
+                    None => "Export".to_owned(),
+                };
+                let sender = self.commands.clone();
+                let fill = export_style.fill.unwrap_or(c.accent);
+                let text = export_style.text_color.unwrap_or(c.selected_text);
+                right = right.child(
+                    div()
+                        .id("toolbar-export")
+                        .relative()
+                        .child(self.measure_action("export", label.clone(), disabled))
+                        .role(Role::Button)
+                        .aria_label(label.clone())
+                        .tooltip(crate::kit::tooltip(t, "Export (Ctrl+E)"))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .h(px(m.control))
+                        .px(px(t.space.lg))
+                        .rounded_full()
+                        .bg(rgb(fill))
+                        .elevated(t, Elevation::Raised)
+                        .font_family(pm_design::TEXT_FONT)
+                        .text_size(px(t.typography.label))
+                        .font_weight(FontWeight(t.typography.medium_weight))
+                        .text_color(rgb(text))
+                        .cursor_pointer()
+                        .focusable()
+                        .tab_stop(true)
+                        .hover_style(|s| s.opacity(0.9))
+                        .active_style(|s| s.opacity(0.82))
+                        .focus_visible_style(|s| s.border_1().border_color(rgb(c.focus)))
+                        .child(label)
+                        .when(disabled, |b| b.opacity(0.4))
+                        .when(!disabled, |b| {
+                            b.on_click(move |_, _, _| {
+                                let _ = sender.try_send(Command {
+                                    name: "export".into(),
+                                    args: vec![],
+                                    token: None,
+                                });
+                            })
+                        }),
+                );
+            }
+        }
+
+        let mut utility = div()
+            .id("toolbar-utility-capsule")
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(t.space.hair))
+            .p(px(t.space.hair))
+            .rounded_full()
+            .bg(rgb(c.fill))
+            .border_1()
+            .border_color(rgb(c.hairline));
+
+        if on_project && !self.toolbar_hidden("panelLibrary") {
+            let panels_style =
+                self.controls
+                    .resolve(t, "button", "toolbar", "toolbar.panelLibrary");
+            if !panels_style.hidden {
+                let active = state.open.iter().any(|p| p == "panel-library");
+                let disabled = panels_style.disabled || state.disabled.contains("panelLibrary");
+                let sender = self.commands.clone();
+                let hover_fill = panels_style.hover_fill.unwrap_or(c.hover);
+                let rest_ink = if active { c.text } else { c.secondary };
+                let group_name: SharedString = "toolbar-panels".into();
+                utility = utility.child(
+                    div()
+                        .id("toolbar-panels")
+                        .group(group_name.clone())
+                        .relative()
+                        .child(self.measure_action("panelLibrary", "Panels".into(), disabled))
+                        .role(Role::Button)
+                        .aria_label("Panels")
+                        .aria_selected(active)
+                        .tooltip(crate::kit::tooltip(t, "Panels"))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .size(px(m.control))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .focusable()
+                        .tab_stop(true)
+                        .focus_visible_style(|s| s.border_1().border_color(rgb(c.focus)))
+                        .when(active, |b| b.bg(rgb(c.raised)).elevated(t, Elevation::Raised))
+                        .when(!active, |b| {
+                            b.hover_style(move |s| s.bg(rgb(hover_fill)))
+                                .active_style(|s| s.bg(ink(c.text, t.translucency.pressed)))
+                        })
+                        .child(symbol(
+                            "square.grid.2x2",
+                            m.symbol_toolbar,
+                            Weight::Medium,
+                            rest_ink,
+                            window,
+                        ))
+                        .when(!active, |b| {
+                            b.child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .opacity(0.)
+                                    .group_hover_style(group_name, |s| s.opacity(1.))
+                                    .child(symbol(
+                                        "square.grid.2x2",
+                                        m.symbol_toolbar,
+                                        Weight::Medium,
+                                        c.text,
+                                        window,
+                                    )),
+                            )
+                        })
+                        .when(disabled, |b| b.opacity(0.4))
+                        .when(!disabled, |b| {
+                            b.on_click(move |_, _, _| {
+                                let _ = sender.try_send(Command {
+                                    name: "panelLibrary".into(),
+                                    args: vec![],
+                                    token: None,
+                                });
+                            })
+                        }),
+                );
+            }
+        }
+
+        // Settings is protected and always reachable from the top bar.
+        let settings_sender = self.commands.clone();
+        let settings_group: SharedString = "toolbar-settings".into();
+        utility = utility.child(
+            div()
+                .id("toolbar-settings")
+                .group(settings_group.clone())
+                .relative()
+                .child(self.measure_action("settings", "Settings".into(), false))
+                .role(Role::Button)
+                .aria_label("Settings")
+                .tooltip(crate::kit::tooltip(t, "Settings (Ctrl+,)"))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(m.control))
+                .rounded_full()
+                .cursor_pointer()
+                .focusable()
+                .tab_stop(true)
+                .hover_style(|s| s.bg(rgb(c.hover)))
+                .active_style(|s| s.bg(ink(c.text, t.translucency.pressed)))
+                .focus_visible_style(|s| s.border_1().border_color(rgb(c.focus)))
+                .child(symbol(
+                    "gearshape",
+                    m.symbol_toolbar,
+                    Weight::Medium,
+                    c.secondary,
+                    window,
+                ))
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .opacity(0.)
+                        .group_hover_style(settings_group, |s| s.opacity(1.))
+                        .child(symbol(
+                            "gearshape",
+                            m.symbol_toolbar,
+                            Weight::Medium,
+                            c.text,
+                            window,
+                        )),
+                )
+                .on_click(move |_, _, _| {
+                    let _ = settings_sender.try_send(Command {
+                        name: "settings".into(),
+                        args: vec![],
+                        token: None,
+                    });
+                }),
+        );
+
+        right.child(utility)
     }
 
     pub(crate) fn chrome(&self, window: &Window, cx: &mut Context<Editor>) -> Div {
         let t = &self.tokens;
+        let (c, m) = (&t.colors, &t.metrics);
         let viewport = window.viewport_size();
+        let vw = f32::from(viewport.width);
         self.toolbar_actions.borrow_mut().clear();
+
+        // Collapse the menu bar into a compact Menu button on narrow windows so
+        // the centre tool capsule never overlaps left or right controls.
+        let compact_menus = vw < m.window_width - t.space.section * 2.;
+        self.menu_collapsed.set(compact_menus);
+
         let controls = window.window_controls();
         let client = matches!(window.window_decorations(), Decorations::Client { .. });
-        let chrome =
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
-                .h(px(self.toolbar_inset()))
-                .flex()
-                .items_center()
-                .text_color(rgb(t.colors.text))
-                .bg(rgb(t.colors.window))
-                .child(self.menu.clone())
-                .when(
-                    !self.home.get() && self.toolbar.visible != Some(false),
-                    |bar| bar.child(self.toolbar_buttons(window, cx)),
-                )
-                .child({
-                    // The window moves with the pointer, not on the press: a
-                    // move takes the pointer, and with it the second click.
-                    let [press, drag, release] = [(); 3].map(|_| self.title_pressed.clone());
+        let on_project = !self.home.get() && self.toolbar.visible != Some(false);
+        let center_tools = on_project.then(|| self.center_tools_capsule(window)).flatten();
+
+        let left_project = on_project.then(|| self.left_project_chrome(window, cx)).flatten();
+        let left_inner = div()
+            .flex()
+            .items_center()
+            .min_w(px(0.))
+            .h_full()
+            .child(self.menu.clone())
+            .when_some(left_project, |d, project| {
+                d.child(div().w(px(t.space.lg)).flex_none()).child(project)
+            })
+            .child(self.drag_filler());
+
+        let right_inner = div()
+            .flex()
+            .items_center()
+            .min_w(px(0.))
+            .h_full()
+            .child(self.drag_filler())
+            .child(self.right_toolbar_actions(window))
+            .when(client && !window.is_fullscreen(), |bar| {
+                bar.child(
                     div()
-                        .h_full()
-                        .flex_1()
-                        .on_mouse_down(MouseButton::Left, move |event, window, _| {
-                            press.set(event.click_count == 1 && !event.modifiers.modified());
-                            if event.click_count == 2 {
-                                window.zoom_window();
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(t.space.hair))
+                        .ml(px(t.space.md))
+                        .children(
+                            [
+                                (
+                                    controls.minimize,
+                                    "Minimize",
+                                    "−",
+                                    Window::minimize_window as fn(&Window),
+                                ),
+                                (controls.maximize, "Maximize", "□", Window::zoom_window),
+                            ]
+                            .into_iter()
+                            .filter(|(shown, ..)| *shown)
+                            .map(|(_, name, glyph, action)| {
+                                control(t, name, glyph).on_click(move |_, window, _| action(window))
+                            }),
+                        )
+                        .child(control(t, "Close", "×").on_click({
+                            let commands = self.commands.clone();
+                            move |_, _, _| {
+                                let _ = commands.try_send(Command {
+                                    name: "closeWindow".into(),
+                                    args: Vec::new(),
+                                    token: None,
+                                });
                             }
-                        })
-                        .on_mouse_move(move |event, window, _| {
-                            if drag.take() && event.pressed_button == Some(MouseButton::Left) {
-                                window.start_window_move();
-                            }
-                        })
-                        .on_mouse_up(MouseButton::Left, move |_, _, _| release.set(false))
-                })
-                .when(client && !window.is_fullscreen(), |bar| {
-                    bar.children(
-                        [
-                            (
-                                controls.minimize,
-                                "Minimize",
-                                "−",
-                                Window::minimize_window as fn(&Window),
-                            ),
-                            (controls.maximize, "Maximize", "□", Window::zoom_window),
-                        ]
-                        .into_iter()
-                        .filter(|(shown, ..)| *shown)
-                        .map(|(_, name, glyph, action)| {
-                            control(t, name, glyph).on_click(move |_, window, _| action(window))
-                        }),
-                    )
-                    .child(control(t, "Close", "×").on_click({
-                        let commands = self.commands.clone();
-                        move |_, _, _| {
-                            let _ = commands.try_send(Command {
-                                name: "closeWindow".into(),
-                                args: Vec::new(),
-                                token: None,
-                            });
-                        }
-                    }))
-                });
+                        })),
+                )
+            });
+
+        let bar = div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .h(px(self.toolbar_inset()))
+            .px(px(m.dock_gap))
+            .flex()
+            .items_center()
+            .gap(px(t.space.lg))
+            .font_family(pm_design::TEXT_FONT)
+            .text_color(rgb(c.text))
+            .bg(rgb(c.window));
+
+        let chrome = if let Some(tools) = center_tools {
+            if compact_menus {
+                bar.child(left_inner.flex_1())
+                    .child(tools)
+                    .child(right_inner.flex_1())
+            } else {
+                let inner = (vw - 2. * m.dock_gap).max(0.);
+                let centre_est = 5. * m.control + 4. * t.space.hair + 2. * t.space.sm;
+                let half = ((inner - centre_est - 2. * t.space.lg) / 2.).max(0.);
+                let left_w = half
+                    .max(m.column_most)
+                    .min((inner - centre_est - 2. * t.space.lg - m.sidebar).max(0.));
+                bar.child(left_inner.w(px(left_w)).flex_none())
+                    .child(tools)
+                    .child(right_inner.flex_1())
+            }
+        } else {
+            bar.child(left_inner.flex_1()).child(right_inner)
+        };
+
         let chrome = chrome.children(self.palette.as_ref().map(|palette| {
             div()
                 .absolute()
                 .top(px(self.toolbar_inset()))
                 .left_0()
-                .child(deferred(palette.element(t, viewport, cx)).priority(2))
+                .child(deferred(palette.element(t, viewport, window, cx)).priority(2))
         }));
         let overlay = self.popup.borrow();
         let Some(popup) = overlay.as_ref() else {
@@ -1010,15 +1517,26 @@ impl Host {
         };
         let radius = t.radius.lg;
         let inset = t.space.xs;
+        let row_inset = t.space.md + t.space.hair;
+        let row_radius = t.radius.nested(radius, inset);
+        let has_checks = popup
+            .entries
+            .iter()
+            .any(|entry| !entry.label.is_empty() && entry.checked);
         let menu = div()
             .id("shell-context-menu")
             .role(Role::Menu)
             .overflow_y_scroll()
-            .max_h((viewport.height - px(self.toolbar_inset())).max(px(t.metrics.menu_row)))
+            .max_h((viewport.height - px(self.toolbar_inset())).max(px(m.row * 4.)))
+            .min_w(px(m.column_least))
             .p(px(inset))
-            .rounded(px(radius))
-            .bg(rgb(t.colors.floating))
-            .shadow(crate::kit::shadows(t, pm_design::Elevation::Menu))
+            .corner(t, radius)
+            .border_1()
+            .border_color(rgb(c.hairline))
+            .bg(rgb(c.floating))
+            .elevated(t, Elevation::Menu)
+            .font_family(pm_design::TEXT_FONT)
+            .text_size(px(t.typography.body))
             .on_mouse_down_out(cx.listener(|editor, _, _, cx| {
                 if let Some(host) = &editor.host {
                     host.borrow().dismiss_transients();
@@ -1028,36 +1546,106 @@ impl Host {
             .children(popup.entries.iter().enumerate().map(|(index, entry)| {
                 if entry.label.is_empty() {
                     return div()
-                        .h(px(1.))
+                        .h(px(m.border))
                         .my(px(inset))
-                        .bg(rgb(t.colors.separator))
+                        .mx(px(row_inset))
+                        .bg(rgb(c.separator))
+                        .into_any_element();
+                }
+                if entry.header {
+                    return div()
+                        .id(("ctx-header", index))
+                        .h(px(m.row - t.space.xs))
+                        .px(px(row_inset))
+                        .flex()
+                        .items_center()
+                        .text_size(px(t.typography.minimum))
+                        .font_weight(FontWeight(t.typography.medium_weight))
+                        .text_color(rgb(c.muted))
+                        .child(entry.label.clone())
                         .into_any_element();
                 }
                 let command = entry.command.clone();
                 let submenu = entry.children.clone();
                 let active = entry.enabled && (!command.is_empty() || !submenu.is_empty());
+                let destructive = matches!(command.as_str(), "delete" | "rippleDelete")
+                    || entry.label == "Delete"
+                    || entry.label.starts_with("Delete ");
+                let shortcut = if !submenu.is_empty() {
+                    String::new()
+                } else if !command.is_empty() {
+                    crate::menu::chord_for(&command)
+                        .map(|chord| crate::menu::linux_shortcut(&chord))
+                        .or_else(|| {
+                            entry
+                                .shortcut
+                                .as_deref()
+                                .map(crate::menu::linux_display_shortcut)
+                        })
+                        .unwrap_or_default()
+                } else {
+                    entry
+                        .shortcut
+                        .as_deref()
+                        .map(crate::menu::linux_display_shortcut)
+                        .unwrap_or_default()
+                };
+                let label_color = if !active {
+                    c.faint
+                } else if destructive {
+                    c.danger
+                } else {
+                    c.text
+                };
                 div()
                     .id(index)
                     .role(Role::MenuItem)
                     .flex()
                     .items_center()
-                    .h(px(t.metrics.menu_row))
-                    .px(px(t.space.sm))
-                    .rounded(px(t.radius.nested(radius, inset)))
-                    .text_color(rgb(if active {
-                        t.colors.text
-                    } else {
-                        t.colors.muted
-                    }))
-                    .child(format!(
-                        "{}{}",
-                        if entry.checked { "✓  " } else { "" },
-                        entry.label
-                    ))
-                    .when(!submenu.is_empty(), |row| row.child("  ›"))
+                    .justify_between()
+                    .gap(px(t.space.lg))
+                    .h(px(m.row))
+                    .px(px(row_inset))
+                    .rounded(px(row_radius))
+                    .text_color(rgb(label_color))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(t.space.sm))
+                            .min_w(px(0.))
+                            .when(has_checks, |d| {
+                                d.child(
+                                    div()
+                                        .w(px(m.symbol_inline))
+                                        .flex_none()
+                                        .text_color(rgb(label_color))
+                                        .when(entry.checked, |mark| mark.child("\u{2713}")),
+                                )
+                            })
+                            .child(div().truncate().child(entry.label.clone())),
+                    )
+                    .when(!submenu.is_empty(), |row| {
+                        row.child(symbol(
+                            "chevron.right",
+                            m.symbol_inline,
+                            Weight::Medium,
+                            if active { c.muted } else { c.faint },
+                            window,
+                        ))
+                    })
+                    .when(submenu.is_empty() && !shortcut.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .text_size(px(t.typography.minimum))
+                                .text_color(rgb(c.faint))
+                                .child(shortcut),
+                        )
+                    })
                     .when(active, |row| {
                         row.cursor_pointer()
-                            .hover_style(|s| s.bg(rgb(t.colors.hover)))
+                            .hover_style(|s| s.bg(rgb(c.selected_fill)))
                             .on_click(cx.listener(move |editor, event: &ClickEvent, window, cx| {
                                 if let Some(host) = &editor.host {
                                     if submenu.is_empty() {
@@ -1112,11 +1700,14 @@ fn control(t: &Tokens, label: &'static str, glyph: &'static str) -> Stateful<Div
         .role(Role::Button)
         .aria_label(label)
         .flex()
+        .flex_none()
         .items_center()
         .justify_center()
-        .w(px(t.metrics.menu_row))
-        .h_full()
-        .hover_style(|d| d.bg(rgb(t.colors.hover)))
+        .size(px(t.metrics.control))
+        .rounded(px(t.radius.sm))
+        .text_color(rgb(t.colors.secondary))
+        .cursor_pointer()
+        .hover_style(|d| d.bg(rgb(t.colors.hover)).text_color(rgb(t.colors.text)))
         .child(glyph)
 }
 

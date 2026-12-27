@@ -1,23 +1,23 @@
 //! The command palette (Ctrl+K): every command the menus hold, found by
 //! typing. While it is open its search field has the keyboard, so a letter
 //! never reaches the editor as a shortcut.
-use super::menu_bar::{linux_chord, shortcut_label};
 use crate::{
     host_contract::{Command, MenuState},
+    kit::{Recipes, well_edge},
     menu,
+    symbol::{Weight, symbol},
     text_input::{TextInputKind, TextInputView},
     view::Editor,
 };
 use gpui::{prelude::*, *};
-use pm_design::Tokens;
+use pm_design::{Elevation, Tokens};
 use std::cell::{Cell, RefCell};
 
-const WIDTH: f32 = 560.;
-const SHOWN_ROWS: f32 = 12.;
+const SHOWN_ROWS: usize = 12;
 
 pub(crate) struct Row {
     label: String,
-    /// The menu it is in, shown beside it and searched with it.
+    /// The menu it is in, shown as a section heading and searched with it.
     menu: String,
     shortcut: String,
     name: String,
@@ -28,8 +28,8 @@ pub(crate) struct Row {
 pub(crate) fn rows(state: &MenuState) -> Vec<Row> {
     let shortcut = |name: &str| {
         menu::chord_for(name)
-            .and_then(|chord| linux_chord(&chord))
-            .map_or_else(String::new, shortcut_label)
+            .map(|chord| menu::linux_shortcut(&chord))
+            .unwrap_or_default()
     };
     let items = |menu: &'static str, items: Vec<menu::Item>| {
         items
@@ -125,6 +125,44 @@ fn matches(rows: &[Row], query: &str) -> Vec<usize> {
     found.into_iter().map(|(_, index)| index).collect()
 }
 
+/// Groups matched row indices by section (`row.menu`), keeping each section
+/// whole at the position of its best match.
+fn grouped_sections<'a>(rows: &'a [Row], found: &[usize]) -> Vec<(&'a str, Vec<usize>)> {
+    let mut sections: Vec<(&'a str, Vec<usize>)> = Vec::new();
+    for &index in found {
+        let heading = rows[index].menu.as_str();
+        if let Some((_, list)) = sections.iter_mut().find(|(name, _)| *name == heading) {
+            list.push(index);
+        } else {
+            sections.push((heading, vec![index]));
+        }
+    }
+    sections
+}
+
+enum DisplayItem<'a> {
+    Heading(&'a str, bool),
+    Row { selectable: usize, row_index: usize },
+}
+
+fn display_items<'a>(rows: &'a [Row], found: &[usize]) -> (Vec<DisplayItem<'a>>, Vec<usize>) {
+    let sections = grouped_sections(rows, found);
+    let mut items = Vec::with_capacity(found.len() + sections.len());
+    let mut order = Vec::with_capacity(found.len());
+    for (si, (heading, indices)) in sections.into_iter().enumerate() {
+        items.push(DisplayItem::Heading(heading, si == 0));
+        for row_index in indices {
+            let selectable = order.len();
+            order.push(row_index);
+            items.push(DisplayItem::Row {
+                selectable,
+                row_index,
+            });
+        }
+    }
+    (items, order)
+}
+
 pub(crate) enum PaletteKey {
     /// The search field's own key.
     Field,
@@ -155,7 +193,7 @@ impl Palette {
                 crate::scale().clone(),
                 cx,
             );
-            field.set_placeholder("Search Commands");
+            field.set_placeholder("Search commands…");
             field
         });
         field.update(cx, |field, cx| field.focus_input(window, cx));
@@ -178,17 +216,22 @@ impl Palette {
         }
     }
 
+    pub(crate) fn set_selected(&self, index: usize) {
+        self.selected.set(index);
+    }
+
     pub(crate) fn key(&self, event: &KeyDownEvent, cx: &App) -> PaletteKey {
         let stroke = &event.keystroke;
         let found = matches(&self.rows, &self.typed(cx));
-        let last = found.len().saturating_sub(1);
+        let (items, order) = display_items(&self.rows, &found);
+        let last = order.len().saturating_sub(1);
         self.follow(cx);
-        let current = self.selected.get();
+        let current = self.selected.get().min(last);
         let selected = match stroke.key.as_str() {
             "escape" => return PaletteKey::Close,
             "k" if stroke.modifiers.secondary() => return PaletteKey::Close,
             "enter" => {
-                return found.get(current).map_or(PaletteKey::Used, |row| {
+                return order.get(current).map_or(PaletteKey::Used, |row| {
                     let row = &self.rows[*row];
                     PaletteKey::Run(Command {
                         name: row.name.clone(),
@@ -201,14 +244,23 @@ impl Palette {
             "down" => current + 1,
             "up" if current == 0 => last,
             "up" => current - 1,
-            "pagedown" => (current + SHOWN_ROWS as usize).min(last),
-            "pageup" => current.saturating_sub(SHOWN_ROWS as usize),
+            "home" => 0,
+            "end" => last,
+            "pagedown" => (current + SHOWN_ROWS).min(last),
+            "pageup" => current.saturating_sub(SHOWN_ROWS),
             // The keyboard stays in the field.
             "tab" => current,
             _ => return PaletteKey::Field,
         };
         self.selected.set(selected);
-        self.scroll.scroll_to_item(selected);
+        if let Some(visual_index) = items.iter().position(|item| {
+            matches!(
+                item,
+                DisplayItem::Row { selectable, .. } if *selectable == selected
+            )
+        }) {
+            self.scroll.scroll_to_item(visual_index);
+        }
         PaletteKey::Used
     }
 
@@ -230,17 +282,21 @@ impl Palette {
         &self,
         t: &Tokens,
         viewport: Size<Pixels>,
+        window: &Window,
         cx: &mut Context<Editor>,
     ) -> impl IntoElement + use<> {
         self.follow(cx);
         let typed = self.typed(cx);
-        let selected = self.selected.get();
         let found = matches(&self.rows, &typed);
-        let (radius, inset) = (t.radius.lg, t.space.xs);
+        let (items, order) = display_items(&self.rows, &found);
+        let selected = self.selected.get().min(order.len().saturating_sub(1));
+        let radius = t.radius.xl;
+        let inset = t.space.sm;
         let inner = px(t.radius.nested(radius, inset));
-        let width = px(WIDTH).min(viewport.width - px(t.space.xl * 2.));
-        let height = px(t.metrics.menu_row * SHOWN_ROWS).min(viewport.height * 0.6);
-        let empty = found.is_empty();
+        let row_inset = t.space.md + t.space.hair;
+        let width = px(t.metrics.palette_width).min(viewport.width - px(t.space.xl * 2.));
+        let height = px(t.metrics.palette_height).min(viewport.height * 0.6);
+        let empty = order.is_empty();
         div()
             .id("command-palette")
             .debug_selector(|| "command-palette".into())
@@ -253,12 +309,13 @@ impl Palette {
             .p(px(inset))
             .flex()
             .flex_col()
-            .gap(px(inset))
-            .rounded(px(radius))
+            .gap(px(t.space.xs))
+            .corner(t, radius)
             .border_1()
             .border_color(rgb(t.colors.hairline))
             .bg(rgb(t.colors.floating))
-            .shadow(crate::kit::shadows(t, pm_design::Elevation::Menu))
+            .elevated(t, Elevation::Menu)
+            .font_family(pm_design::TEXT_FONT)
             .text_size(px(t.typography.body))
             .text_color(rgb(t.colors.text))
             .on_mouse_down_out(cx.listener(|editor, _, window, cx| {
@@ -268,11 +325,28 @@ impl Palette {
             }))
             .child(
                 div()
-                    .px(px(t.space.sm))
-                    .py(px(t.space.xs))
+                    .h(px(t.metrics.control + t.space.sm))
+                    .px(px(row_inset))
+                    .flex()
+                    .items_center()
+                    .gap(px(t.space.md))
                     .rounded(inner)
                     .bg(rgb(t.colors.field))
-                    .child(self.field.clone()),
+                    .shadow(well_edge(t))
+                    .child(symbol(
+                        "magnifyingglass",
+                        t.metrics.symbol_panel,
+                        Weight::Regular,
+                        t.colors.muted,
+                        window,
+                    ))
+                    .child(div().flex_1().min_w(px(0.)).child(self.field.clone())),
+            )
+            .child(
+                div()
+                    .h(px(t.metrics.border))
+                    .mx(px(t.space.xs))
+                    .bg(rgb(t.colors.separator)),
             )
             .child(
                 div()
@@ -281,53 +355,89 @@ impl Palette {
                     .max_h(height)
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .children(found.into_iter().enumerate().map(|(at, index)| {
-                        let row = &self.rows[index];
-                        let (name, args) = (row.name.clone(), row.args.clone());
-                        div()
-                            .id(at)
-                            .role(Role::ListBoxOption)
-                            .h(px(t.metrics.menu_row))
+                    .children(items.into_iter().enumerate().map(|(at, item)| match item {
+                        DisplayItem::Heading(heading, first) => div()
+                            .id(("palette-heading", at))
+                            .h(px(t.metrics.row - t.space.xs))
                             .flex_shrink_0()
-                            .px(px(t.space.sm))
-                            .rounded(inner)
+                            .px(px(row_inset))
+                            .when(!first, |d| d.mt(px(t.space.xs)))
                             .flex()
                             .items_center()
-                            .gap(px(t.space.sm))
-                            .cursor_pointer()
-                            .when(at == selected, |d| d.bg(rgb(t.colors.selected_fill)))
-                            .hover_style(|d| d.bg(rgb(t.colors.hover)))
-                            .child(div().truncate().child(row.label.clone()))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_color(rgb(t.colors.muted))
-                                    .child(row.menu.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_color(rgb(t.colors.secondary))
-                                    .child(row.shortcut.clone()),
-                            )
-                            .on_click(cx.listener(move |editor, _, window, cx| {
-                                if let Some(host) = editor.host.clone() {
-                                    host.borrow_mut().close_palette(window, cx);
-                                }
-                                editor.command(
-                                    Command {
-                                        name: name.clone(),
-                                        args: args.clone(),
-                                        token: None,
-                                    },
-                                    window,
-                                    cx,
-                                );
-                            }))
+                            .text_size(px(t.typography.minimum))
+                            .font_weight(FontWeight(t.typography.medium_weight))
+                            .text_color(rgb(t.colors.muted))
+                            .child(heading.to_owned())
+                            .into_any_element(),
+                        DisplayItem::Row {
+                            selectable,
+                            row_index,
+                        } => {
+                            let row = &self.rows[row_index];
+                            let (name, args) = (row.name.clone(), row.args.clone());
+                            let lit = selectable == selected;
+                            div()
+                                .id(("palette-row", selectable))
+                                .role(Role::ListBoxOption)
+                                .aria_selected(lit)
+                                .h(px(t.metrics.menu_row))
+                                .flex_shrink_0()
+                                .px(px(row_inset))
+                                .rounded(inner)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(t.space.lg))
+                                .cursor_pointer()
+                                .when(lit, |d| d.bg(rgb(t.colors.selected_fill)))
+                                .on_hover(cx.listener(move |editor, hovered: &bool, _, cx| {
+                                    if *hovered
+                                        && let Some(host) = &editor.host
+                                    {
+                                        host.borrow().set_palette_selected(selectable);
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(
+                                    div()
+                                        .min_w(px(0.))
+                                        .flex_1()
+                                        .truncate()
+                                        .child(row.label.clone()),
+                                )
+                                .when(!row.shortcut.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(px(t.typography.minimum))
+                                            .text_color(rgb(t.colors.faint))
+                                            .child(row.shortcut.clone()),
+                                    )
+                                })
+                                .on_click(cx.listener(move |editor, _, window, cx| {
+                                    if let Some(host) = editor.host.clone() {
+                                        host.borrow_mut().close_palette(window, cx);
+                                    }
+                                    editor.command(
+                                        Command {
+                                            name: name.clone(),
+                                            args: args.clone(),
+                                            token: None,
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .into_any_element()
+                        }
                     }))
                     .when(empty, |list| {
                         list.child(
                             div()
-                                .p(px(t.space.sm))
+                                .h(px(t.metrics.menu_row))
+                                .px(px(row_inset))
+                                .flex()
+                                .items_center()
                                 .text_color(rgb(t.colors.muted))
                                 .child("No commands match"),
                         )

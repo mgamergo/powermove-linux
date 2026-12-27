@@ -1,23 +1,50 @@
 //! GPUI presentation of the shared desktop menu model.
-use crate::{host_contract::MenuState, keymap, menu};
+use crate::{
+    host_contract::MenuState,
+    keymap,
+    kit::Recipes,
+    menu,
+    symbol::{Weight, symbol},
+};
 use gpui::{prelude::*, *};
-use pm_design::Tokens;
-use std::{rc::Rc, time::Duration};
+use pm_design::{Elevation, Tokens};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::Duration,
+};
 
 type Available = dyn Fn(&menu::Item, &App) -> bool;
 type Checked = dyn Fn(&menu::Item, &App) -> bool;
 type Dispatch = dyn Fn(&menu::Item, &mut Window, &mut App);
 type Recent = dyn Fn(&App) -> Vec<(String, String)>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuOpen {
+    None,
+    /// One top-level menu bar dropdown, with an optional open submenu row.
+    Top {
+        menu: usize,
+        submenu: Option<usize>,
+    },
+    /// Collapsed compact menu root listing all top-level menus, with an
+    /// optional selected top-level menu and nested submenu row.
+    Collapsed {
+        menu: Option<usize>,
+        submenu: Option<usize>,
+    },
+}
+
 pub struct MenuBar {
     menus: Vec<(&'static str, Vec<menu::Item>)>,
     keymap_revision: u64,
-    open: Option<usize>,
+    open: MenuOpen,
+    collapsed: Rc<Cell<bool>>,
     available: Rc<Available>,
     checked: Option<Rc<Checked>>,
     dispatch: Rc<Dispatch>,
     recent: Rc<Recent>,
-    state: Option<Rc<std::cell::RefCell<MenuState>>>,
+    state: Option<Rc<RefCell<MenuState>>>,
     clipboard_state: Option<(bool, u64)>,
     clipboard_watch: u64,
 }
@@ -32,81 +59,99 @@ fn menu_has_paste(items: &[menu::Item]) -> bool {
         .any(|item| matches!(item.command.as_str(), "pasteLayers" | "contextPaste"))
 }
 
-fn flat_rows(
-    items: &[menu::Item],
-    recent: Vec<(String, String)>,
-    state: &MenuState,
-) -> Vec<menu::Item> {
-    let named = |label: &str, command: String| menu::Item {
+fn named_item(label: &str, command: String) -> menu::Item {
+    menu::Item {
         label: label.into(),
         command,
         chord: String::new(),
         role: None,
         args: Vec::new(),
-    };
-    let mut rows = Vec::new();
-    for item in items {
-        let mut row = item.clone();
-        let history = match item.command.as_str() {
-            "contextUndo" => Some(0),
-            "contextRedo" => Some(1),
-            _ => None,
-        };
-        if let Some(i) = history {
-            let detail = if state.interface_history[i] {
-                Some("Interface changes")
-            } else if state.workspace_history[i] {
-                Some("Move Panel")
-            } else {
-                state.project_history[i].as_deref()
-            };
-            if let Some(detail) = detail {
-                row.label = format!("{} {detail}", row.label);
-            }
-        }
-        rows.push(row);
-        if !item.args.is_empty() {
-            continue;
-        }
-        let children = match item.command.as_str() {
-            "openRecent" => recent
+    }
+}
+
+fn dynamic_children(
+    item: &menu::Item,
+    recent: &[(String, String)],
+    state: &MenuState,
+) -> Option<Vec<menu::Item>> {
+    if !item.args.is_empty() {
+        return None;
+    }
+    Some(match item.command.as_str() {
+        "openRecent" => recent
+            .iter()
+            .map(|(id, name)| named_item(name, format!("openRecentProject:{id}")))
+            .collect(),
+        "newFile" => menu::new_file(),
+        "tools" => menu::tools(),
+        "timelineTools" => menu::timeline_tools(),
+        "newLayers" => menu::new_layers(),
+        "view3d" => menu::view3d(),
+        "new3d" => menu::new3d(),
+        "panels" => state
+            .panels
+            .iter()
+            .map(|(id, title)| named_item(title, format!("panel:toggle:{id}")))
+            .collect(),
+        "workspaces" => {
+            let mut choices: Vec<_> = state
+                .workspaces
                 .iter()
-                .map(|(id, name)| named(name, format!("openRecentProject:{id}")))
-                .collect(),
-            "newFile" => menu::new_file(),
-            "tools" => menu::tools(),
-            "timelineTools" => menu::timeline_tools(),
-            "newLayers" => menu::new_layers(),
-            "view3d" => menu::view3d(),
-            "new3d" => menu::new3d(),
-            "panels" => state
-                .panels
-                .iter()
-                .map(|(id, title)| named(title, format!("panel:toggle:{id}")))
-                .collect(),
-            "workspaces" => {
-                let mut choices: Vec<_> = state
+                .map(|(id, title, _)| named_item(title, format!("workspace:{id}")))
+                .collect();
+            choices.push(named_item("Save Workspace Copy", "layout:save".into()));
+            choices.extend(
+                state
                     .workspaces
                     .iter()
-                    .map(|(id, title, _)| named(title, format!("workspace:{id}")))
-                    .collect();
-                choices.push(named("Save Workspace Copy", "layout:save".into()));
-                choices.extend(
-                    state
-                        .workspaces
-                        .iter()
-                        .filter(|(_, _, builtin)| !*builtin)
-                        .map(|(id, title, _)| {
-                            named(
-                                &format!("Delete Workspace “{title}”"),
-                                format!("layout:delete:{id}"),
-                            )
-                        }),
-                );
-                choices.push(named("Reset Workspace", "layout:reset".into()));
-                choices
-            }
-            _ => continue,
+                    .filter(|(_, _, builtin)| !*builtin)
+                    .map(|(id, title, _)| {
+                        named_item(
+                            &format!("Delete Workspace “{title}”"),
+                            format!("layout:delete:{id}"),
+                        )
+                    }),
+            );
+            choices.push(named_item("Reset Workspace", "layout:reset".into()));
+            choices
+        }
+        _ => return None,
+    })
+}
+
+fn resolved_item(item: &menu::Item, state: &MenuState) -> menu::Item {
+    let mut row = item.clone();
+    let history = match item.command.as_str() {
+        "contextUndo" => Some(0),
+        "contextRedo" => Some(1),
+        _ => None,
+    };
+    if let Some(i) = history {
+        let detail = if state.interface_history[i] {
+            Some("Interface changes")
+        } else if state.workspace_history[i] {
+            Some("Move Panel")
+        } else {
+            state.project_history[i].as_deref()
+        };
+        if let Some(detail) = detail {
+            row.label = format!("{} {detail}", row.label);
+        }
+    }
+    row
+}
+
+#[cfg(test)]
+fn flat_rows(
+    items: &[menu::Item],
+    recent: Vec<(String, String)>,
+    state: &MenuState,
+) -> Vec<menu::Item> {
+    let mut rows = Vec::new();
+    for item in items {
+        rows.push(resolved_item(item, state));
+        let Some(children) = dynamic_children(item, &recent, state) else {
+            continue;
         };
         rows.extend(children.into_iter().map(|mut child| {
             if !child.label.is_empty() {
@@ -134,7 +179,8 @@ impl MenuBar {
         Self {
             menus: menu::menus(),
             keymap_revision: keymap::revision(),
-            open: None,
+            open: MenuOpen::None,
+            collapsed: Rc::new(Cell::new(false)),
             available: Rc::new(available),
             checked: None,
             dispatch: Rc::new(dispatch),
@@ -145,8 +191,12 @@ impl MenuBar {
         }
     }
 
-    pub(crate) fn set_state(&mut self, state: Rc<std::cell::RefCell<MenuState>>) {
+    pub(crate) fn set_state(&mut self, state: Rc<RefCell<MenuState>>) {
         self.state = Some(state);
+    }
+
+    pub(crate) fn set_collapsed_flag(&mut self, collapsed: Rc<Cell<bool>>) {
+        self.collapsed = collapsed;
     }
 
     /// Re-read menu shortcuts after Settings changes the person's keymap.
@@ -165,7 +215,8 @@ impl MenuBar {
 
     pub fn dismiss(&mut self, cx: &mut Context<Self>) -> bool {
         self.clipboard_watch = self.clipboard_watch.wrapping_add(1);
-        if self.open.take().is_some() {
+        if self.open != MenuOpen::None {
+            self.open = MenuOpen::None;
             cx.notify();
             true
         } else {
@@ -174,10 +225,29 @@ impl MenuBar {
     }
 
     pub fn open_menu(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.open = Some(index);
+        self.open = MenuOpen::Top {
+            menu: index,
+            submenu: None,
+        };
         if self
             .menus
             .get(index)
+            .is_some_and(|(_, items)| menu_has_paste(items))
+        {
+            self.watch_clipboard(cx);
+        } else {
+            self.clipboard_watch = self.clipboard_watch.wrapping_add(1);
+        }
+        cx.notify();
+    }
+
+    fn open_collapsed(&mut self, menu_index: Option<usize>, cx: &mut Context<Self>) {
+        self.open = MenuOpen::Collapsed {
+            menu: menu_index,
+            submenu: None,
+        };
+        if menu_index
+            .and_then(|i| self.menus.get(i))
             .is_some_and(|(_, items)| menu_has_paste(items))
         {
             self.watch_clipboard(cx);
@@ -198,7 +268,7 @@ impl MenuBar {
                     .await;
                 let keep = this
                     .update(cx, |bar, cx| {
-                        if bar.open.is_none() || bar.clipboard_watch != serial {
+                        if bar.open == MenuOpen::None || bar.clipboard_watch != serial {
                             return false;
                         }
                         let state = clipboard_state(cx);
@@ -257,44 +327,166 @@ impl MenuBar {
             .cloned()
     }
 
-    fn popup(
+    /// `submenu`: `Some(active)` enables nested submenus with `active` open;
+    /// `None` renders a leaf submenu without further nesting.
+    fn render_items(
         &self,
+        id: &'static str,
         items: &[menu::Item],
+        submenu: Option<Option<usize>>,
         t: &Tokens,
-        max_height: Pixels,
+        window: &Window,
         cx: &Context<Self>,
-    ) -> impl IntoElement {
+    ) -> Stateful<Div> {
+        let max_height = (window.viewport_size().height
+            - px(t.metrics.control + t.space.xl + t.space.md))
+        .max(px(t.metrics.row * 4.));
         let inset = t.space.xs;
         let radius = t.radius.lg;
+        let row_inset = t.space.md + t.space.hair;
+        let row_radius = t.radius.nested(radius, inset);
         let dispatch = &self.dispatch;
-        let state = self.state.as_ref().map(|state| state.borrow());
-        let rows = flat_rows(
-            items,
-            (self.recent)(cx),
-            state.as_deref().unwrap_or(&MenuState::default()),
-        );
+        let recent = (self.recent)(cx);
+        let state_ref = self.state.as_ref().map(|s| s.borrow());
+        let default_state = MenuState::default();
+        let state = state_ref.as_deref().unwrap_or(&default_state);
+        let resolved: Vec<menu::Item> = items.iter().map(|i| resolved_item(i, state)).collect();
+        let has_checks = resolved.iter().any(|item| {
+            !item.label.is_empty()
+                && self
+                    .checked
+                    .as_ref()
+                    .is_some_and(|checked| checked(item, cx))
+        });
+
         div()
-            .id("desktop-menu")
+            .id(id)
             .role(Role::Menu)
             .overflow_y_scroll()
             .max_h(max_height)
-            .min_w(px(255.))
+            .min_w(px(t.metrics.column_least + t.space.xl))
             .p(px(inset))
-            .rounded(px(radius))
+            .corner(t, radius)
             .border_1()
             .border_color(rgb(t.colors.hairline))
             .bg(rgb(t.colors.floating))
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.dismiss(cx);
-            }))
-            .children(rows.iter().enumerate().map(|(index, item)| {
+            .elevated(t, Elevation::Menu)
+            .font_family(pm_design::TEXT_FONT)
+            .text_size(px(t.typography.body))
+            .children(resolved.iter().enumerate().map(|(index, item)| {
                 if item.label.is_empty() {
                     return div()
-                        .h(px(1.))
+                        .h(px(t.metrics.border))
                         .my(px(inset))
+                        .mx(px(row_inset))
                         .bg(rgb(t.colors.separator))
                         .into_any_element();
                 }
+                let children = submenu
+                    .is_some()
+                    .then(|| dynamic_children(item, &recent, state))
+                    .flatten();
+                if let Some(sub_items) = children {
+                    let has_children = !sub_items.is_empty();
+                    let sub_open = has_children && submenu.flatten() == Some(index);
+                    let row = div()
+                        .id(("menu-sub", index))
+                        .role(Role::MenuItem)
+                        .relative()
+                        .h(px(t.metrics.row))
+                        .rounded(px(row_radius))
+                        .px(px(row_inset))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(t.space.lg))
+                        .text_color(rgb(if has_children {
+                            t.colors.text
+                        } else {
+                            t.colors.faint
+                        }))
+                        .when(sub_open, |r| r.bg(rgb(t.colors.selected_fill)))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(t.space.sm))
+                                .min_w(px(0.))
+                                .when(has_checks, |d| d.child(div().w(px(t.metrics.symbol_inline))))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .child(crate::strings::apply(&item.label).into_owned()),
+                                ),
+                        )
+                        .child(symbol(
+                            "chevron.right",
+                            t.metrics.symbol_inline,
+                            Weight::Medium,
+                            if has_children {
+                                t.colors.muted
+                            } else {
+                                t.colors.faint
+                            },
+                            window,
+                        ))
+                        .when(has_children, |row| {
+                            row.cursor_pointer()
+                                .hover_style(|s| s.bg(rgb(t.colors.selected_fill)))
+                                .on_hover(cx.listener(move |bar, hovered: &bool, _, cx| {
+                                    if *hovered {
+                                        match &mut bar.open {
+                                            MenuOpen::Top { submenu, .. }
+                                            | MenuOpen::Collapsed { submenu, .. } => {
+                                                if *submenu != Some(index) {
+                                                    *submenu = Some(index);
+                                                    cx.notify();
+                                                }
+                                            }
+                                            MenuOpen::None => {}
+                                        }
+                                    }
+                                }))
+                                .on_click(cx.listener(move |bar, _, _, cx| {
+                                    match &mut bar.open {
+                                        MenuOpen::Top { submenu, .. }
+                                        | MenuOpen::Collapsed { submenu, .. } => {
+                                            *submenu = if *submenu == Some(index) {
+                                                None
+                                            } else {
+                                                Some(index)
+                                            };
+                                            cx.notify();
+                                        }
+                                        MenuOpen::None => {}
+                                    }
+                                }))
+                        })
+                        .when(sub_open, |row| {
+                            row.child(
+                                div()
+                                    .absolute()
+                                    .left(relative(1.))
+                                    .top(px(-inset))
+                                    .pl(px(t.space.xs))
+                                    .child(
+                                        deferred(anchored().snap_to_window().child(
+                                            self.render_items(
+                                                "desktop-submenu",
+                                                &sub_items,
+                                                None,
+                                                t,
+                                                window,
+                                                cx,
+                                            ),
+                                        ))
+                                        .priority(2),
+                                    ),
+                            )
+                        });
+                    return row.into_any_element();
+                }
+
                 let enabled = self.item_enabled(item, cx);
                 let checked = self
                     .checked
@@ -310,9 +502,8 @@ impl MenuBar {
                                 | "moveTabToNewWindow"
                                 | "mergeAllWindows"
                                 | "toggleTabOverview:"
-                        )) {
-                    // Disabled because Linux has no tab model yet: the row
-                    // says why, never a silent dead end.
+                        ))
+                {
                     "Unavailable on Linux".into()
                 } else {
                     key
@@ -320,32 +511,75 @@ impl MenuBar {
                 let item = item.clone();
                 let dispatch = dispatch.clone();
                 div()
-                    .id(index)
+                    .id(("menu-row", index))
                     .role(Role::MenuItem)
-                    .h(px(t.metrics.menu_row))
-                    .rounded(px(t.radius.nested(radius, inset)))
-                    .px(px(t.space.sm))
+                    .h(px(t.metrics.row))
+                    .rounded(px(row_radius))
+                    .px(px(row_inset))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(t.space.lg))
+                    .gap(px(t.space.xl))
                     .text_color(rgb(if enabled {
                         t.colors.text
                     } else {
-                        t.colors.muted
+                        t.colors.faint
                     }))
-                    .child(if checked {
-                        format!("\u{2713} {}", crate::strings::apply(&item.label))
-                    } else {
-                        crate::strings::apply(&item.label).into_owned()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(t.space.sm))
+                            .min_w(px(0.))
+                            .when(has_checks, |d| {
+                                d.child(
+                                    div()
+                                        .w(px(t.metrics.symbol_inline))
+                                        .flex_none()
+                                        .text_size(px(t.typography.body))
+                                        .text_color(rgb(if enabled {
+                                            t.colors.text
+                                        } else {
+                                            t.colors.faint
+                                        }))
+                                        .when(checked, |c| c.child("\u{2713}")),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .truncate()
+                                    .child(crate::strings::apply(&item.label).into_owned()),
+                            ),
+                    )
+                    .when(!hint.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .text_size(px(t.typography.minimum))
+                                .text_color(rgb(t.colors.faint))
+                                .child(hint),
+                        )
                     })
-                    .child(div().text_color(rgb(t.colors.secondary)).child(hint))
                     .when(enabled, |row| {
                         row.cursor_pointer()
                             .focusable()
                             .tab_stop(true)
-                            .hover_style(|s| s.bg(rgb(t.colors.fill)))
+                            .hover_style(|s| s.bg(rgb(t.colors.selected_fill)))
                             .focus_visible_style(|s| s.bg(rgb(t.colors.selected_fill)))
+                            .on_hover(cx.listener(move |bar, hovered: &bool, _, cx| {
+                                if *hovered {
+                                    match &mut bar.open {
+                                        MenuOpen::Top { submenu, .. }
+                                        | MenuOpen::Collapsed { submenu, .. }
+                                            if submenu.is_some() =>
+                                        {
+                                            *submenu = None;
+                                            cx.notify();
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }))
                             .on_click(cx.listener(move |bar, _, window, cx| {
                                 bar.dismiss(cx);
                                 dispatch(&item, window, cx);
@@ -354,37 +588,231 @@ impl MenuBar {
                     .into_any_element()
             }))
     }
+
+    fn popup(
+        &self,
+        items: &[menu::Item],
+        open_submenu: Option<usize>,
+        t: &Tokens,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        self.render_items("desktop-menu", items, Some(open_submenu), t, window, cx)
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.dismiss(cx);
+            }))
+    }
+
+    fn collapsed_popup(
+        &self,
+        open_menu: Option<usize>,
+        open_submenu: Option<usize>,
+        t: &Tokens,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let inset = t.space.xs;
+        let radius = t.radius.lg;
+        let row_inset = t.space.md + t.space.hair;
+        let row_radius = t.radius.nested(radius, inset);
+        div()
+            .id("desktop-collapsed-menu")
+            .role(Role::Menu)
+            .min_w(px(t.metrics.toolbar_title_width + t.space.xxl))
+            .p(px(inset))
+            .corner(t, radius)
+            .border_1()
+            .border_color(rgb(t.colors.hairline))
+            .bg(rgb(t.colors.floating))
+            .elevated(t, Elevation::Menu)
+            .font_family(pm_design::TEXT_FONT)
+            .text_size(px(t.typography.body))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.dismiss(cx);
+            }))
+            .children(self.menus.iter().enumerate().map(|(index, (name, items))| {
+                let active = open_menu == Some(index);
+                div()
+                    .id(("collapsed-menu-row", index))
+                    .role(Role::MenuItem)
+                    .relative()
+                    .h(px(t.metrics.row))
+                    .rounded(px(row_radius))
+                    .px(px(row_inset))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(t.space.lg))
+                    .cursor_pointer()
+                    .text_color(rgb(t.colors.text))
+                    .when(active, |r| r.bg(rgb(t.colors.selected_fill)))
+                    .hover_style(|s| s.bg(rgb(t.colors.selected_fill)))
+                    .on_hover(cx.listener(move |bar, hovered: &bool, _, cx| {
+                        if *hovered && open_menu != Some(index) {
+                            bar.open_collapsed(Some(index), cx);
+                        }
+                    }))
+                    .on_click(cx.listener(move |bar, _, _, cx| {
+                        bar.open_collapsed(Some(index), cx);
+                    }))
+                    .child(crate::strings::apply(name).into_owned())
+                    .child(symbol(
+                        "chevron.right",
+                        t.metrics.symbol_inline,
+                        Weight::Medium,
+                        t.colors.muted,
+                        window,
+                    ))
+                    .when(active, |row| {
+                        row.child(
+                            div()
+                                .absolute()
+                                .left(relative(1.))
+                                .top(px(-inset))
+                                .pl(px(t.space.xs))
+                                .child(
+                                    deferred(anchored().snap_to_window().child(
+                                        self.render_items(
+                                            "desktop-menu",
+                                            items,
+                                            Some(open_submenu),
+                                            t,
+                                            window,
+                                            cx,
+                                        ),
+                                    ))
+                                    .priority(2),
+                                ),
+                        )
+                    })
+            }))
+    }
 }
 
 impl Render for MenuBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = crate::scale();
-        let max_height = (window.viewport_size().height - px(t.metrics.menu_row + t.space.sm))
-            .max(px(t.metrics.menu_row));
+        if self.collapsed.get() {
+            let (open, open_menu, open_submenu) = match self.open {
+                MenuOpen::Collapsed { menu, submenu } => (true, menu, submenu),
+                MenuOpen::Top { menu, submenu } => (true, Some(menu), submenu),
+                MenuOpen::None => (false, None, None),
+            };
+            return div()
+                .id("desktop-menu-bar")
+                .role(Role::MenuBar)
+                .flex()
+                .flex_none()
+                .items_center()
+                .h(px(t.metrics.control))
+                .font_family(pm_design::TEXT_FONT)
+                .text_size(px(t.typography.body))
+                .child(
+                    div()
+                        .id("desktop-menu-compact")
+                        .role(Role::MenuItem)
+                        .aria_label("Menu")
+                        .relative()
+                        .flex()
+                        .items_center()
+                        .gap(px(t.space.sm))
+                        .h(px(t.metrics.control))
+                        .px(px(t.space.md))
+                        .rounded(px(t.radius.sm))
+                        .cursor_pointer()
+                        .focusable()
+                        .tab_stop(true)
+                        .text_color(rgb(if open {
+                            t.colors.text
+                        } else {
+                            t.colors.secondary
+                        }))
+                        .when(open, |d| d.bg(rgb(t.colors.selected_fill)))
+                        .hover_style(|s| s.bg(rgb(t.colors.hover)).text_color(rgb(t.colors.text)))
+                        .focus_visible_style(|s| s.bg(rgb(t.colors.selected_fill)))
+                        .on_click(cx.listener(move |bar, _, _, cx| {
+                            if crate::menu_input::opens_after_activation(open) {
+                                bar.open_collapsed(None, cx);
+                            } else {
+                                bar.dismiss(cx);
+                            }
+                        }))
+                        .child(symbol(
+                            "list.bullet",
+                            t.metrics.symbol_inline,
+                            Weight::Medium,
+                            if open {
+                                t.colors.text
+                            } else {
+                                t.colors.secondary
+                            },
+                            window,
+                        ))
+                        .child("Menu")
+                        .when(open, |trigger| {
+                            trigger.child(
+                                div()
+                                    .absolute()
+                                    .top(relative(1.))
+                                    .left_0()
+                                    .pt(px(t.space.xs))
+                                    .child(
+                                        deferred(anchored().snap_to_window().child(
+                                            self.collapsed_popup(
+                                                open_menu,
+                                                open_submenu,
+                                                t,
+                                                window,
+                                                cx,
+                                            ),
+                                        ))
+                                        .priority(1),
+                                    ),
+                            )
+                        }),
+                );
+        }
+
+        let any_open = matches!(self.open, MenuOpen::Top { .. });
         div()
             .id("desktop-menu-bar")
             .role(Role::MenuBar)
             .flex()
-            .px(px(t.space.sm))
-            .h(px(t.metrics.menu_row))
-            .flex_shrink_0()
-            .border_b_1()
-            .border_color(rgb(t.colors.hairline))
+            .flex_none()
+            .items_center()
+            .h(px(t.metrics.control))
+            .font_family(pm_design::TEXT_FONT)
             .text_size(px(t.typography.body))
             .children(self.menus.iter().enumerate().map(|(index, (name, items))| {
-                let open = self.open == Some(index);
+                let (open, open_submenu) = match self.open {
+                    MenuOpen::Top { menu, submenu } if menu == index => (true, submenu),
+                    _ => (false, None),
+                };
                 div()
                     .id(*name)
                     .role(Role::MenuItem)
                     .relative()
                     .flex()
                     .items_center()
-                    .px(px(t.space.sm))
+                    .h(px(t.metrics.control))
+                    .px(px(t.space.md))
+                    .rounded(px(t.radius.sm))
                     .cursor_pointer()
                     .focusable()
                     .tab_stop(true)
-                    .hover_style(|s| s.bg(rgb(t.colors.fill)))
+                    .text_color(rgb(if open {
+                        t.colors.text
+                    } else {
+                        t.colors.secondary
+                    }))
+                    .when(open, |d| d.bg(rgb(t.colors.selected_fill)))
+                    .hover_style(|s| s.bg(rgb(t.colors.hover)).text_color(rgb(t.colors.text)))
                     .focus_visible_style(|s| s.bg(rgb(t.colors.selected_fill)))
+                    .on_hover(cx.listener(move |bar, hovered: &bool, _, cx| {
+                        if *hovered && any_open && !open {
+                            bar.open_menu(index, cx);
+                        }
+                    }))
                     .on_click(cx.listener(move |bar, _, _, cx| {
                         if crate::menu_input::opens_after_activation(open) {
                             bar.open_menu(index, cx);
@@ -394,15 +822,22 @@ impl Render for MenuBar {
                     }))
                     .child(crate::strings::apply(name).into_owned())
                     .when(open, |trigger| {
-                        trigger.bg(rgb(t.colors.fill)).child(
-                            div().absolute().top(relative(1.)).left_0().child(
-                                deferred(
-                                    anchored()
-                                        .snap_to_window()
-                                        .child(self.popup(items, t, max_height, cx)),
-                                )
-                                .priority(1),
-                            ),
+                        trigger.child(
+                            div()
+                                .absolute()
+                                .top(relative(1.))
+                                .left_0()
+                                .pt(px(t.space.xs))
+                                .child(
+                                    deferred(anchored().snap_to_window().child(self.popup(
+                                        items,
+                                        open_submenu,
+                                        t,
+                                        window,
+                                        cx,
+                                    )))
+                                    .priority(1),
+                                ),
                         )
                     })
             }))
@@ -533,17 +968,5 @@ pub(super) fn linux_chord(accelerator: &str) -> Option<String> {
 }
 
 pub(super) fn shortcut_label(chord: String) -> String {
-    let mut label = String::new();
-    let mut rest = chord.as_str();
-    for (modifier, title) in [("ctrl+", "Ctrl+"), ("alt+", "Alt+"), ("shift+", "Shift+")] {
-        if let Some(key) = rest.strip_prefix(modifier) {
-            label.push_str(title);
-            rest = key;
-        }
-    }
-    if let Some(first) = rest.chars().next() {
-        label.extend(first.to_uppercase());
-        label.push_str(&rest[first.len_utf8()..]);
-    }
-    label
+    menu::linux_shortcut(&chord)
 }
