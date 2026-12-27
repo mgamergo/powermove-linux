@@ -939,7 +939,8 @@ impl Render for GpuiControl {
         };
         let keyboard_focused = self.editor.is_none()
             && self.core.enabled
-            && self.focus.is_focused(window);
+            && self.focus.is_focused(window)
+            && window.last_input_was_keyboard();
         let focus_radius = match kind {
             Kind::Switch | Kind::Radio => None,
             Kind::Checkbox | Kind::Well => Some(self.tokens.radius.xs),
