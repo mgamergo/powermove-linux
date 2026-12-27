@@ -499,7 +499,7 @@ fn build_rows(
     rows.push(
         json!({"id":"storage.original.reveal","section":"storage","group":GROUP,
         "label":"Folder","control":"action","action":"storage.reveal.original",
-        "actionLabel":"Show in Finder"}),
+        "actionLabel":if cfg!(target_os = "macos") { "Show in Finder" } else { "Open Folder" }}),
     );
     rows
 }

@@ -979,7 +979,10 @@ impl Render for GpuiControl {
         } else {
             root = root.flex_none().w(px(width));
         }
-        root.when(!self.core.enabled && kind != Kind::Push, |d| d.opacity(0.45))
+        root.when(
+            !self.core.enabled && !matches!(kind, Kind::Push | Kind::Popup | Kind::PopupTrigger),
+            |d| d.opacity(0.45),
+        )
             .when(self.style.as_ref().is_some_and(|s| s.hidden), |d| d.hidden())
             .child(content)
     }
@@ -1127,18 +1130,20 @@ impl GpuiControl {
                 .rounded(px(t.metrics.control_radius))
                 .whitespace_nowrap()
                 .text_role(t, Text::Label)
-                .text_color(rgb(t.colors.faint))
+                .text_color(rgb(t.colors.muted))
                 .role(Role::Button)
                 .aria_label(self.spec().label.clone())
                 .aria_disabled(true)
                 .when(!(self.spec().inline || self.spec().quiet), |d| {
-                    d.bg(rgb(t.colors.fill)).elevated(t, Elevation::Well)
+                    d.bg(kit::ink(t.colors.text, t.translucency.hover))
+                        .border_1()
+                        .border_color(rgb(t.colors.separator))
                 })
                 .children(
                     self.spec()
                         .symbol
                         .as_deref()
-                        .map(|s| kit.symbol(s, t.metrics.symbol_inline, crate::symbol::Weight::Medium, t.colors.faint)),
+                        .map(|s| kit.symbol(s, t.metrics.symbol_inline, crate::symbol::Weight::Medium, t.colors.muted)),
                 )
                 .child(self.spec().label.clone());
             if self.fill_width {
@@ -1180,14 +1185,14 @@ impl GpuiControl {
             m.control_radius
         };
         let fg = if !self.core.enabled {
-            c.faint
+            c.muted
         } else if quiet {
             c.secondary
         } else {
             c.text
         };
         let chevron_color = if !self.core.enabled {
-            c.faint
+            c.muted
         } else {
             c.secondary
         };
@@ -1235,7 +1240,9 @@ impl GpuiControl {
                 d.active_style(move |s| s.bg(kit::ink(text, pressed)))
             })
         } else if !self.core.enabled {
-            d.bg(rgb(c.fill)).elevated(t, Elevation::Well)
+            d.bg(kit::ink(c.text, t.translucency.hover))
+                .border_1()
+                .border_color(rgb(c.separator))
         } else {
             let (raised, text, pressed) = (c.raised, c.text, t.translucency.pressed);
             d.bg(rgb(raised))
@@ -1421,7 +1428,10 @@ impl GpuiControl {
                     .aria_selected(on)
                     .text_role(&t, Text::Label)
                     .text_color(rgb(fg))
-                    .when(on, |d| d.bg(rgb(t.colors.fill_strong)))
+                    .when(on, |d| {
+                        d.bg(rgb(t.colors.raised))
+                            .elevated(&t, Elevation::Raised)
+                    })
                     .when(!on && !seg_disabled, |d| {
                         d.hover_style(move |s| s.bg(rgb(hover_bg)))
                     })
@@ -1443,6 +1453,11 @@ impl GpuiControl {
                 item.into_any_element()
             })
             .collect::<Vec<_>>();
+        let track_bg = if t.scheme == pm_design::Scheme::Dark {
+            t.colors.window
+        } else {
+            t.colors.panel_secondary
+        };
         div()
             .id(format!("control.{}", self.spec().identifier))
             .role(Role::RadioGroup)
@@ -1455,7 +1470,9 @@ impl GpuiControl {
             .when(!fill_width, |d| d.flex_none())
             .p(px(t.space.hair))
             .rounded(px(outer_radius))
-            .bg(rgb(t.colors.fill))
+            .bg(rgb(track_bg))
+            .border_1()
+            .border_color(rgb(t.colors.separator))
             .children(segments)
     }
 
@@ -1557,8 +1574,24 @@ impl GpuiControl {
                     }
                 }),
             );
+        if is_search {
+            d = d.child(kit.symbol(
+                "magnifyingglass",
+                t.metrics.symbol_inline,
+                crate::symbol::Weight::Regular,
+                t.colors.muted,
+            ));
+        }
         if let Some(editor) = &self.editor {
-            d = d.child(div().flex_1().min_w_0().h_full().child(editor.clone()));
+            d = d.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .child(editor.clone()),
+            );
         }
         if show_clear {
             d = d.child(

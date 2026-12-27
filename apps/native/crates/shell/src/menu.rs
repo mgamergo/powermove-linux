@@ -1166,11 +1166,11 @@ pub fn linux_shortcut(chord: &str) -> String {
     let (mut ctrl, mut alt, mut shift) = (false, false, false);
     let mut key = String::new();
     for part in body.split('+') {
-        match part {
-            "CommandOrControl" | "Command" | "cmd" | "Control" | "ctrl" => ctrl = true,
-            "Alt" | "alt" => alt = true,
-            "Shift" | "shift" => shift = true,
-            k => key = k.to_lowercase(),
+        match part.to_ascii_lowercase().as_str() {
+            "commandorcontrol" | "command" | "cmd" | "control" | "ctrl" => ctrl = true,
+            "alt" => alt = true,
+            "shift" => shift = true,
+            k => key = k.to_owned(),
         }
     }
     if plus {

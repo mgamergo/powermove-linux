@@ -1917,13 +1917,34 @@ impl SurfaceView {
                 {
                     self.focus.entry(id).or_insert_with(|| cx.focus_handle());
                 }
+                #[cfg(target_os = "linux")]
+                if self.publication.panel == "settings"
+                    && !view.disabled
+                    && view.tab_index.is_none_or(|t| t >= 0)
+                    && matches!(
+                        node.props
+                            .get("metadata")
+                            .and_then(|m| m.get("settingsLayout"))
+                            .and_then(Value::as_str),
+                        Some("shortcutButton" | "shortcutRecorder")
+                    )
+                {
+                    self.focus
+                        .entry(id)
+                        .or_insert_with(|| cx.focus_handle().tab_stop(true));
+                }
                 continue;
             }
             if !view.disabled
                 && (view.component.is_some_and(|c| c.interactive())
                     || view.tab_index.is_some_and(|v| v >= 0))
             {
-                self.focus.entry(id).or_insert_with(|| cx.focus_handle());
+                let tab_stop = cfg!(target_os = "linux")
+                    && self.publication.panel == "settings"
+                    && view.component == Some(Component::Segment);
+                self.focus
+                    .entry(id)
+                    .or_insert_with(|| cx.focus_handle().tab_stop(tab_stop));
             }
             if (!self.appkit && !cfg!(target_os = "linux"))
                 || !matches!(
@@ -1943,6 +1964,27 @@ impl SurfaceView {
         // Text fields and AppKit form controls keep their existing lifecycle.
         for (&id, handle) in &self.focus {
             if self.focus_events.contains(&id) {
+                continue;
+            }
+            #[cfg(target_os = "linux")]
+            if self.publication.panel == "settings" {
+                let focused = cx.on_focus(handle, window, move |_, window, cx| {
+                    cx.defer_in(window, |_, window, cx| {
+                        window.refresh();
+                        cx.notify();
+                    });
+                });
+                let blurred = cx.on_blur(handle, window, move |_, window, cx| {
+                    cx.defer_in(window, |_, window, cx| {
+                        window.refresh();
+                        cx.notify();
+                    });
+                });
+                self.subscriptions
+                    .entry(id)
+                    .or_default()
+                    .extend([focused, blurred]);
+                self.focus_events.insert(id);
                 continue;
             }
             let user_message = self.prepared.panel.agent_surface
@@ -2265,6 +2307,18 @@ impl SurfaceView {
             &tokens,
         );
         let disabled = view.disabled;
+        let destructive = button_role == Some("destructive") || {
+            #[cfg(target_os = "linux")]
+            {
+                self.publication.panel == "settings"
+                    && matches!(kind, crate::v4_control::Kind::Push)
+                    && crate::settings_form::is_destructive_button(label)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                false
+            }
+        };
         let control = cx.new(|cx| {
             let mut control = crate::v4_control::NativeControl::new(
                 crate::v4_control::ControlSpec {
@@ -2275,7 +2329,7 @@ impl SurfaceView {
                     options,
                     disabled,
                     default: primary,
-                    destructive: button_role == Some("destructive"),
+                    destructive,
                     // Bar pop-ups are borderless titles; the rest keep the
                     // bezel. `quiet` is the borderless title in the
                     // secondary ink, for an option bar under a composer.
@@ -2538,11 +2592,15 @@ impl SurfaceView {
             }
             ink = cs.text_color.or(ink);
         }
+        #[cfg(target_os = "linux")]
+        let settings_recessed = self.publication.panel == "settings";
         let field = cx.new(|cx| {
             let mut field = TextField::new(kind, label, &value, tokens, window, cx);
             // A composer's panel draws the surface it is written on; a
             // colour's hex stands in its row's well.
             field.set_bare(field_bare);
+            #[cfg(target_os = "linux")]
+            field.set_recessed(settings_recessed);
             field.set_segment(view.segment);
             #[cfg(target_os = "linux")]
             field.set_padding(field_padding(&view.style.padding));
@@ -5171,6 +5229,49 @@ impl SurfaceView {
             cx,
         );
     }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn settings_tokens(&self) -> &pm_design::Tokens {
+        &self.table.tokens
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn settings_scroll(&self, id: Id) -> Option<&ScrollHandle> {
+        self.scrolls.get(&id)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn settings_reset_scroll(&mut self) {
+        for handle in self.scrolls.values() {
+            handle.set_offset(point(px(0.), px(0.)));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn settings_field_entity(&self, id: Id) -> Option<&Entity<TextField>> {
+        self.fields.get(&id)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn settings_focus(&self, id: Id) -> Option<FocusHandle> {
+        self.focus.get(&id).cloned()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn settings_click(&mut self, id: Id, cx: &mut Context<Self>) {
+        self.send(id, "click", EventDetail::default(), cx);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn settings_child(
+        &self,
+        id: Id,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        skip: Option<Id>,
+    ) -> AnyElement {
+        self.element(id, window, cx, skip)
+    }
+
     fn element(
         &self,
         id: Id,
@@ -5178,6 +5279,12 @@ impl SurfaceView {
         cx: &mut Context<Self>,
         skip: Option<Id>,
     ) -> AnyElement {
+        #[cfg(target_os = "linux")]
+        if self.publication.panel == "settings"
+            && let Some(rendered) = crate::settings_form::render_node(self, id, window, cx, skip)
+        {
+            return rendered;
+        }
         // The render recurses here once per level of the tree: this frame
         // holds only the children loop. What a node is before and after its
         // children is built in frames of their own (`element_open`,

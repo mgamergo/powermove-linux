@@ -130,7 +130,7 @@ pub struct Host {
     pub viewer_place: Option<pm_shell::layout::Rect>,
     pub(crate) project_preview: Option<crate::linux::project_preview::ProjectPreview>,
     pub export_modal: Option<ModalId>,
-    pub(crate) settings_chrome: Option<()>,
+    pub(crate) settings_chrome: Option<Entity<crate::settings_form::SettingsSheet>>,
 }
 
 impl Default for Host {

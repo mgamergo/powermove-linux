@@ -99,6 +99,7 @@ pub struct TextField {
     pending_placeholder: Option<String>,
     pending_tokens: Option<pm_design::Tokens>,
     bare: bool,
+    recessed: bool,
     segment: bool,
     inline_name: bool,
     filled: bool,
@@ -220,6 +221,7 @@ impl TextField {
             pending_placeholder: None,
             pending_tokens: None,
             bare: false,
+            recessed: false,
             segment: false,
             inline_name: false,
             filled: false,
@@ -253,6 +255,10 @@ impl TextField {
 
     pub fn set_bare(&mut self, bare: bool) {
         self.bare = bare;
+    }
+
+    pub fn set_recessed(&mut self, recessed: bool) {
+        self.recessed = recessed;
     }
 
     pub fn set_inline_name(&mut self, inline: bool) {
@@ -640,13 +646,31 @@ impl Render for TextField {
             .font_family(pm_design::TEXT_FONT)
             .when(numeric, |d| d.font_features(crate::kit::tabular()))
             .when(!self.bare && !self.segment, |d| {
-                let over = crate::kit::ink(tokens.colors.text, tokens.translucency.selected);
-                d.rounded(px(tokens.metrics.inner_radius))
-                    .bg(rgb(tokens.colors.field))
-                    .shadow(if editing {
-                        crate::kit::editing_edge(&tokens)
+                let bg = if self.recessed {
+                    if tokens.scheme == pm_design::Scheme::Dark {
+                        tokens.colors.window
                     } else {
-                        crate::kit::well_edge(&tokens)
+                        tokens.colors.panel_secondary
+                    }
+                } else {
+                    tokens.colors.field
+                };
+                let over = if self.recessed {
+                    crate::kit::ink(tokens.colors.text, tokens.translucency.hover)
+                } else {
+                    crate::kit::ink(tokens.colors.text, tokens.translucency.selected)
+                };
+                d.rounded(px(tokens.metrics.inner_radius))
+                    .bg(rgb(bg))
+                    .when(self.recessed && !editing, |d| {
+                        d.border_1().border_color(rgb(tokens.colors.separator))
+                    })
+                    .when(!self.recessed || editing, |d| {
+                        d.shadow(if editing {
+                            crate::kit::editing_edge(&tokens)
+                        } else {
+                            crate::kit::well_edge(&tokens)
+                        })
                     })
                     .when(!editing, |d| d.hover_style(move |s| s.bg(over)))
             })

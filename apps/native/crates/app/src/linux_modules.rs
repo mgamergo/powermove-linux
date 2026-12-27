@@ -16,6 +16,8 @@ mod compile_clipboard;
 mod compile_key_prompt;
 #[path = "linux_compile/settings.rs"]
 mod compile_settings;
+#[path = "linux_compile/settings_form.rs"]
+mod settings_form;
 #[cfg(test)]
 mod compile_shell;
 #[path = "linux_compile/composition_sheet.rs"]
