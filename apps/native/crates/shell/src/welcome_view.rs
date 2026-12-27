@@ -400,15 +400,66 @@ impl WelcomeView {
                 .text_size(px(t.typography.body))
         };
         element = if primary {
-            element.bg(rgb(c.accent)).text_color(rgb(c.selected_text))
+            let accent = c.accent;
+            let edge = pm_design::mix(accent, c.black, 0.28);
+            element
+                .bg(rgb(accent))
+                .text_color(rgb(c.selected_text))
+                .when(cfg!(target_os = "linux"), |d| {
+                    d.shadow(vec![
+                        BoxShadow {
+                            color: tint(c.white, 0.22).into(),
+                            offset: point(px(0.), px(0.5)),
+                            blur_radius: px(0.),
+                            spread_radius: px(0.),
+                            inset: true,
+                        },
+                        BoxShadow {
+                            color: tint(edge, 0.45).into(),
+                            offset: point(px(0.), px(1.)),
+                            blur_radius: px(3.),
+                            spread_radius: px(0.),
+                            inset: false,
+                        },
+                    ])
+                })
         } else {
-            element.bg(rgb(c.panel_secondary)).text_color(rgb(c.text))
+            element
+                .bg(rgb(c.raised))
+                .text_color(rgb(c.text))
+                .when(cfg!(target_os = "linux"), |d| {
+                    d.elevated(t, Elevation::Raised)
+                })
         };
         if !enabled {
             element = element.opacity(0.4);
         } else {
             let id = button.id.clone();
-            element = element.on_click(cx.listener(move |v, _, _, cx| v.act(&id, cx)));
+            let accent = c.accent;
+            let white = c.white;
+            let black = c.black;
+            let raised = c.raised;
+            let text = c.text;
+            let pressed = t.translucency.pressed;
+            element = element
+                .when(cfg!(target_os = "linux"), move |d| {
+                    d.cursor_pointer()
+                        .hover_style(move |s| {
+                            s.bg(rgb(if primary {
+                                pm_design::mix(accent, white, 0.08)
+                            } else {
+                                pm_design::mix(raised, text, 0.06)
+                            }))
+                        })
+                        .active_style(move |s| {
+                            s.bg(rgb(if primary {
+                                pm_design::mix(accent, black, 0.12)
+                            } else {
+                                pm_design::mix(raised, text, pressed)
+                            }))
+                        })
+                })
+                .on_click(cx.listener(move |v, _, _, cx| v.act(&id, cx)));
         }
         element.into_any_element()
     }
@@ -1077,17 +1128,55 @@ impl WelcomeView {
                         )
                 }))
                 .children(pill)
-                .when(selected && !actions, |d| {
-                    d.child(crate::symbol::symbol(
-                        "checkmark",
-                        12.,
-                        crate::symbol::Weight::Semibold,
-                        c.accent,
-                        window,
-                    ))
-                })
+                .when(
+                    selected
+                        && if cfg!(target_os = "linux") {
+                            choice.pill.is_none() && choice.status.is_none()
+                        } else {
+                            !actions
+                        },
+                    |d| {
+                        #[cfg(target_os = "linux")]
+                        {
+                            let accent = c.accent;
+                            d.child(
+                                div().flex_none().size(px(14.)).child(
+                                    canvas(
+                                        |_, _, _| (),
+                                        move |bounds, _, window, _| {
+                                            let w = f32::from(bounds.size.width);
+                                            let h = f32::from(bounds.size.height);
+                                            let at = |x: f32, y: f32| {
+                                                bounds.origin + point(px(x * w), px(y * h))
+                                            };
+                                            let mut path = PathBuilder::stroke(px(1.8));
+                                            path.move_to(at(0.18, 0.54));
+                                            path.line_to(at(0.42, 0.78));
+                                            path.line_to(at(0.84, 0.24));
+                                            if let Ok(built) = path.build() {
+                                                window.paint_path(built, rgb(accent));
+                                            }
+                                        },
+                                    )
+                                    .size_full(),
+                                ),
+                            )
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            d.child(crate::symbol::symbol(
+                                "checkmark",
+                                12.,
+                                crate::symbol::Weight::Semibold,
+                                c.accent,
+                                window,
+                            ))
+                        }
+                    },
+                )
                 .when(!quiet, |d| {
-                    d.on_click(cx.listener(move |v, _, _, cx| v.act(&format!("choose:{id}"), cx)))
+                    d.when(cfg!(target_os = "linux"), |d| d.cursor_pointer())
+                        .on_click(cx.listener(move |v, _, _, cx| v.act(&format!("choose:{id}"), cx)))
                 });
             group = group.child(row);
         }
@@ -1391,6 +1480,54 @@ impl WelcomeView {
             let control = self.segments(segments, window, cx);
             controls = controls.child(div().w_full().flex().justify_center().child(control));
         }
+        #[cfg(target_os = "linux")]
+        if let Some(outline) = &frame.outline {
+            let mut card = div()
+                .id("welcome-outline")
+                .w_full()
+                .flex()
+                .flex_col()
+                .rounded(px(wt().list_radius))
+                .rounded_smoothing(t.radius.smoothing)
+                .overflow_hidden()
+                .bg(rgba(alpha(c.text, ink().well)));
+            for (index, step) in outline.steps.iter().enumerate() {
+                if index > 0 {
+                    card = card.child(
+                        div()
+                            .flex_none()
+                            .ml(px(wt().list_inset))
+                            .h(px(0.5))
+                            .bg(rgba(alpha(c.text, ink().edge))),
+                    );
+                }
+                let note = outline.notes.get(index).cloned().unwrap_or_default();
+                card = card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(t.space.md))
+                        .min_h(px(36.))
+                        .px(px(wt().list_inset))
+                        .py(px(t.space.md))
+                        .child(
+                            div()
+                                .text_size(px(ts().base))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(c.text))
+                                .child(step.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(ts().xs))
+                                .text_color(rgb(c.secondary))
+                                .child(note),
+                        ),
+                );
+            }
+            controls = controls.child(card);
+        }
         if !frame.choices.is_empty() {
             controls = controls.child(if frame.tiles {
                 self.tiles(window, cx)
@@ -1504,7 +1641,8 @@ impl WelcomeView {
             || frame.names.is_some()
             || frame.error.is_some()
             || frame.note.is_some()
-            || frame.details.is_some();
+            || frame.details.is_some()
+            || (cfg!(target_os = "linux") && frame.outline.is_some());
         if has_controls {
             // Between the title and the actions: a list taller than the
             // room scrolls here; it never moves the actions.
@@ -1582,6 +1720,7 @@ impl WelcomeView {
                             .role(Role::Link)
                             .aria_label(label.clone())
                             .tab_index(0)
+                            .when(cfg!(target_os = "linux"), |d| d.cursor_pointer())
                             .text_size(px(ts().base))
                             .text_color(rgb(c.secondary))
                             .hover_style(|s| s.text_color(rgb(c.text)))
@@ -1590,18 +1729,34 @@ impl WelcomeView {
                     })),
             );
         }
-        let left = div()
-            .absolute()
-            .left_0()
-            .top_0()
-            .bottom_0()
-            .w(px(wt().half))
-            .flex()
-            .flex_col()
-            .items_center()
-            // The mark at one height on every step; the step under it.
-            .pt(px(wt().logo_top))
-            .child(column);
+        let left = {
+            let base = div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .bottom_0()
+                .w(px(wt().half))
+                .flex()
+                .flex_col()
+                .items_center();
+            #[cfg(target_os = "linux")]
+            {
+                base.pt(px(40.))
+                    .child(
+                        div()
+                            .h(px(wt().logo_top - 40.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(crate::brand::app_icon(44., true, window.scale_factor())),
+                    )
+                    .child(column)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                base.pt(px(wt().logo_top)).child(column)
+            }
+        };
         let [top_slots, bottom_slots] = ["welcome.top", "welcome.bottom"].map(|id| {
             self.extension_slot
                 .as_ref()

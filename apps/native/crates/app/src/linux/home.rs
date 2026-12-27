@@ -12,17 +12,28 @@ use crate::surfaces::library::kernel::KernelLibraryPort;
 use crate::surfaces::library::model::{Layout, MenuAction, Query, Row, Section, Sort, ago};
 use crate::surfaces::new_project;
 use gpui::{prelude::*, *};
+use pm_design::{Elevation, Text};
 use pm_kernel::KernelHandle;
 use pm_kernel::session::ShellReply;
+use pm_shell::kit::{self, Button, Kit, Recipes, editing_edge, ink, well_edge};
+use pm_shell::motion::Motion;
+use pm_shell::symbol::Weight;
 use pm_shell::text_input::{TextEvent, TextInput, TextInputKind, TextInputView};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-const CARD_WIDTH: f32 = 236.;
-const CARD_HEIGHT: f32 = 178.;
-const POSTER_HEIGHT: f32 = 112.;
+const CARD_WIDTH: f32 = 240.;
+const CARD_MIN_WIDTH: f32 = 210.;
+const SEARCH_MAX_WIDTH: f32 = 360.;
+const MORE_BUTTON_SIZE: f32 = 26.;
 const PRESET_COUNT: usize = pm_builtins::RESOLUTIONS.len();
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HomeMenu {
+    Sort,
+    Card(String),
+}
 
 /// What Home needs from the Linux editor window that owns it.
 pub(crate) trait HomeOwner {
@@ -75,16 +86,51 @@ pub(crate) struct PreparedOpen {
     pub import: Option<crate::media_import::HomeImport>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct HomePreferences {
     section: Section,
     sort: Sort,
     layout: Layout,
 }
 
-impl Section {
-    fn from_home_key(key: &str) -> Self {
-        Self::from_key(key)
+impl Default for HomePreferences {
+    fn default() -> Self {
+        Self {
+            section: Section::Recents,
+            sort: Sort::default(),
+            layout: Layout::default(),
+        }
+    }
+}
+
+fn section_key(section: Section) -> &'static str {
+    match section {
+        Section::Recents => "recents",
+        Section::All => "all",
+        Section::Deleted => "trash",
+    }
+}
+
+fn section_from_key(key: &str) -> Section {
+    match key {
+        "trash" => Section::Deleted,
+        "all" => Section::All,
+        _ => Section::Recents,
+    }
+}
+
+fn section_title(section: Section) -> &'static str {
+    match section {
+        Section::Recents => "Recents",
+        Section::All => "All Projects",
+        Section::Deleted => "Trash",
+    }
+}
+
+fn menu_action_label(action: MenuAction) -> &'static str {
+    match action {
+        MenuAction::Reveal => "Show in Files",
+        other => other.label(),
     }
 }
 
@@ -102,8 +148,8 @@ fn load_preferences(profile: &Path) -> HomePreferences {
     HomePreferences {
         section: value["section"]
             .as_str()
-            .map(Section::from_home_key)
-            .unwrap_or_default(),
+            .map(section_from_key)
+            .unwrap_or(Section::Recents),
         sort: value["sort"]
             .as_str()
             .map(Sort::from_key)
@@ -120,7 +166,7 @@ fn save_preferences(profile: &Path, preferences: HomePreferences) {
         let _ = std::fs::create_dir_all(parent);
     }
     let value = serde_json::json!({
-        "section": preferences.section.key(),
+        "section": section_key(preferences.section),
         "sort": preferences.sort.key(),
         "layout": preferences.layout.key(),
     });
@@ -133,6 +179,8 @@ pub(crate) struct LinuxHome {
     profile: PathBuf,
     search: Entity<TextInputView>,
     focus: FocusHandle,
+    motion: Motion<u64>,
+    open_menu: Option<HomeMenu>,
     notice: Option<String>,
     new_project_sheet: Option<SheetId>,
     /// Media the New Project sheet's project is for.
@@ -204,10 +252,15 @@ impl LinuxHome {
         let events = search.read(cx).events();
         cx.spawn(async move |this, cx| {
             while let Ok(event) = events.recv().await {
-                let TextEvent::Changed(text) = event else {
-                    continue;
-                };
-                let _ = this.update(cx, |home, cx| home.set_search(text, cx));
+                match event {
+                    TextEvent::Changed(text) => {
+                        let _ = this.update(cx, |home, cx| home.set_search(text, cx));
+                    }
+                    TextEvent::Cancelled => {
+                        let _ = this.update(cx, |home, cx| home.clear_search_input(cx));
+                    }
+                    _ => {}
+                }
             }
         })
         .detach();
@@ -217,6 +270,8 @@ impl LinuxHome {
             profile,
             search,
             focus: cx.focus_handle().tab_stop(true),
+            motion: Motion::default(),
+            open_menu: None,
             notice: None,
             new_project_sheet: None,
             import: None,
@@ -231,6 +286,15 @@ impl LinuxHome {
             posters: Default::default(),
             poster_pending: None,
         }
+    }
+
+    fn motion(&mut self) -> &mut Motion<u64> {
+        &mut self.motion
+    }
+
+    pub(crate) fn clear_search_input(&mut self, cx: &mut Context<Self>) {
+        self.search.update(cx, |input, cx| input.set_value("", cx));
+        self.set_search(String::new(), cx);
     }
 
     /// Home's worker starts when Home is first drawn, not when its window is
@@ -609,7 +673,7 @@ impl LinuxHome {
                 SheetRowSpec::Button(SheetButtonSpec::action("apply", "Rename", true, false)),
                 SheetRowSpec::Button(SheetButtonSpec::action("cancel", "Cancel", false, true)),
             ],
-            footer: vec!["apply".into(), "cancel".into()],
+            footer: vec!["cancel".into(), "apply".into()],
             footer_leading: None,
             sheet_keys: true,
         };
@@ -832,37 +896,66 @@ impl LinuxHome {
         })
     }
 
-    fn action_button(
+    fn card_menu_popup(
         &self,
         row: &Row,
-        action: MenuAction,
-        label: &'static str,
-        tokens: &pm_design::Tokens,
+        kit: &Kit,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let id = row.id.clone();
-        let c = &tokens.colors;
-        div()
-            .id(SharedString::from(format!(
-                "home-action-{label}-{}",
-                row.id
-            )))
-            .role(Role::Button)
-            .aria_label(format!("{label} {}", row.title()))
-            .px(px(tokens.space.sm))
-            .h(px(22.))
-            .flex()
-            .items_center()
-            .rounded(px(tokens.radius.sm))
-            .bg(rgb(c.fill))
-            .text_size(px(11.))
-            .text_color(rgb(c.text))
-            .cursor_pointer()
-            .hover_style(|style| style.bg(rgb(c.fill_strong)))
-            .on_click(cx.listener(move |home, _, _, cx| {
-                home.menu_action(id.clone(), action, cx);
-            }))
-            .child(label)
+        let t = &kit.t;
+        let items = crate::surfaces::library::model::context_menu(row);
+        let row_id = row.id.clone();
+        let mut menu = kit
+            .menu()
+            .id(SharedString::from(format!("home-card-menu-{}", row.id)))
+            .debug_selector({
+                let id = row.id.clone();
+                move || format!("home-card-menu-{id}")
+            })
+            .min_w(px(184.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(|home, _, _, cx| {
+                home.open_menu = None;
+                cx.notify();
+            }));
+        for (idx, item) in items.into_iter().enumerate() {
+            match item {
+                None => {
+                    menu = menu.child(kit.separator().my(px(t.space.xs)).mx(px(t.space.sm)));
+                }
+                Some(action) => {
+                    let label = menu_action_label(action);
+                    let destructive = matches!(
+                        action,
+                        MenuAction::Trash | MenuAction::DeleteImmediately
+                    );
+                    let id = row_id.clone();
+                    let row_key = kit::key(&format!("home-menu-{}-{idx}", row.id));
+                    let item_el = kit
+                        .wash(
+                            kit.menu_row(
+                                format!("home-menu-item-{}-{idx}", row.id),
+                                label,
+                                None,
+                                None,
+                            )
+                            .rounded(px(t.radius.nested(t.radius.lg, t.space.xs)))
+                            .when(destructive, |d| d.text_color(rgb(t.colors.danger)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |home, _, _, cx| {
+                                cx.stop_propagation();
+                                home.open_menu = None;
+                                home.menu_action(id.clone(), action, cx);
+                            })),
+                            row_key,
+                            t.radius.nested(t.radius.lg, t.space.xs),
+                        );
+                    menu = menu.child(item_el);
+                }
+            }
+        }
+        deferred(anchored().snap_to_window().child(menu))
+            .priority(3)
             .into_any_element()
     }
 
@@ -934,91 +1027,387 @@ impl LinuxHome {
         .detach();
     }
 
+    fn poster_surface(
+        &self,
+        row: &Row,
+        kit: &Kit,
+        inner_radius: f32,
+        small: bool,
+    ) -> AnyElement {
+        let t = &kit.t;
+        let c = &t.colors;
+        match self.posters.get(&row.id) {
+            Some((_, Some(image))) => {
+                let (w, h) = row.dimensions().unwrap_or((16, 9));
+                let aspect = w.max(1) as f32 / h.max(1) as f32;
+                let fills = (aspect / (16. / 9.) - 1.).abs() < 0.04;
+                div()
+                    .debug_selector({
+                        let id = row.id.clone();
+                        move || format!("home-poster-{id}")
+                    })
+                    .size_full()
+                    .bg(rgb(c.viewer))
+                    .child(
+                        img(image.clone())
+                            .size_full()
+                            .object_fit(if fills {
+                                ObjectFit::Cover
+                            } else {
+                                ObjectFit::Contain
+                            })
+                            .when(fills, |p| p.rounded(px(inner_radius))),
+                    )
+                    .into_any_element()
+            }
+            _ => {
+                let dim_text = row
+                    .dimensions()
+                    .map(|(w, h)| format!("{w}×{h}"));
+                div()
+                    .debug_selector({
+                        let id = row.id.clone();
+                        move || format!("home-poster-{id}")
+                    })
+                    .size_full()
+                    .bg(rgb(c.viewer))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(t.space.xs))
+                    .child(kit.symbol(
+                        "film",
+                        if small {
+                            t.metrics.symbol_inline
+                        } else {
+                            t.metrics.symbol_action
+                        },
+                        Weight::Regular,
+                        c.faint,
+                    ))
+                    .when(!small, |d| {
+                        d.children(dim_text.map(|dims| {
+                            div()
+                                .text_role(t, Text::Caption)
+                                .font_features(kit::tabular())
+                                .text_color(rgb(c.faint))
+                                .child(dims)
+                        }))
+                    })
+                    .into_any_element()
+            }
+        }
+    }
+
     fn card(
         &self,
         row: Row,
-        tokens: &pm_design::Tokens,
+        card_width: f32,
+        kit: &Kit,
         now: i64,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let c = &tokens.colors;
+        let t = &kit.t;
+        let c = &t.colors;
         let selected = self.controller.selected.as_deref() == Some(row.id.as_str());
-        let card_radius = tokens.radius.lg;
-        let poster_radius = tokens.radius.nested(card_radius, tokens.space.sm);
+        let menu_open = self.open_menu.as_ref() == Some(&HomeMenu::Card(row.id.clone()));
+        let hover_key = kit::key(&format!("home-card-{}", row.id));
+        let over = kit.hovered(hover_key);
+        let reveal = if menu_open { 1. } else { over.clamp(0., 1.) };
+
+        // 4px frame with concentric corners: outer 16px, inner 12px.
+        let frame_pad = t.space.xs;
+        let outer_radius = t.radius.xl;
+        let inner_radius = t.radius.nested(outer_radius, frame_pad);
+        let inner_w = (card_width - 2. * frame_pad).max(1.);
+        let inner_h = (inner_w * 9. / 16.).round();
+
         let title = row.title();
-        let preview = match self.posters.get(&row.id) {
-            Some((_, Some(image))) => div()
-                .debug_selector({
-                    let id = row.id.clone();
-                    move || format!("home-poster-{id}").into()
-                })
-                .size_full()
-                .child(
-                    img(image.clone())
-                        .size_full()
-                        .object_fit(ObjectFit::Contain),
-                )
-                .into_any_element(),
-            state => div()
-                .text_size(px(10.))
-                .text_color(rgb(c.faint))
-                .child(if state.is_some() {
-                    "No preview"
-                } else {
-                    "Loading preview…"
-                })
-                .into_any_element(),
-        };
         let facts = self.facts(&row, now);
         let open_id = row.id.clone();
-        let menu_items = crate::surfaces::library::model::context_menu(&row)
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>();
-        let mut actions = div()
-            .id(SharedString::from(format!("home-actions-{}", row.id)))
-            .flex()
-            .flex_wrap()
-            .gap(px(tokens.space.xs));
-        for action in menu_items {
-            let label = match action {
-                MenuAction::OpenNewWindow => "New Window",
-                MenuAction::Reveal => "Reveal",
-                MenuAction::DeleteImmediately => "Delete",
-                MenuAction::PutBack => "Put Back",
-                MenuAction::Trash => "Trash",
-                other => other.label(),
-            };
-            actions = actions.child(self.action_button(&row, action, label, tokens, cx));
-        }
-        let width = if self.layout == Layout::List {
-            640.
+        let right_click_id = row.id.clone();
+        let more_id = row.id.clone();
+
+        let more_button = (reveal > 0.01).then(|| {
+            div()
+                .id(SharedString::from(format!("home-more-{}", row.id)))
+                .debug_selector({
+                    let id = row.id.clone();
+                    move || format!("home-more-{id}")
+                })
+                .absolute()
+                .top(px(t.space.md))
+                .right(px(t.space.md))
+                .size(px(MORE_BUTTON_SIZE))
+                .rounded_full()
+                .bg(ink(c.media_badge, if menu_open { 0.72 } else { 0.55 }))
+                .hover_style(move |s| s.bg(ink(c.media_badge, 0.72)))
+                .opacity(reveal)
+                .flex()
+                .items_center()
+                .justify_center()
+                .role(Role::Button)
+                .aria_label(format!("More actions for {title}"))
+                .tooltip(kit.tooltip("More"))
+                .cursor_pointer()
+                .child(kit.symbol(
+                    "ellipsis",
+                    t.metrics.symbol_panel,
+                    Weight::Semibold,
+                    c.white,
+                ))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |home, _, _, cx| {
+                    cx.stop_propagation();
+                    let target = HomeMenu::Card(more_id.clone());
+                    home.open_menu = if home.open_menu.as_ref() == Some(&target) {
+                        None
+                    } else {
+                        let _ = home.controller.select(&more_id);
+                        Some(target)
+                    };
+                    cx.notify();
+                }))
+                .when(menu_open, |btn| {
+                    btn.child(
+                        div()
+                            .absolute()
+                            .top(px(MORE_BUTTON_SIZE + t.space.xs))
+                            .right_0()
+                            .child(self.card_menu_popup(&row, kit, cx)),
+                    )
+                })
+        });
+
+        let dark = t.scheme == pm_design::Scheme::Dark;
+        let frame_bg = if selected {
+            ink(c.text, t.translucency.selected)
+        } else if over > 0.01 {
+            ink(c.text, t.translucency.hover + 0.03 * over)
         } else {
-            CARD_WIDTH
+            ink(c.text, t.translucency.hover)
         };
-        let height = if self.layout == Layout::List {
-            112.
+        let (ring_width, ring_alpha) = if selected {
+            (2., 0.72)
+        } else if over > 0.01 {
+            (1., 0.14 + 0.16 * over)
         } else {
-            CARD_HEIGHT
+            (0.5, 0.10)
         };
-        div()
-            .id(SharedString::from(format!("home-card-{}", row.id)))
-            .debug_selector(|| format!("home-card-{}", row.id))
-            .role(Role::Button)
-            .aria_label(title.clone())
+
+        let poster_frame = div()
+            .relative()
+            .w_full()
+            .p(px(frame_pad))
+            .corner(t, outer_radius)
+            .bg(frame_bg)
+            .shadow(vec![BoxShadow {
+                color: ink(if selected || !dark { c.text } else { c.white }, ring_alpha).into(),
+                offset: point(px(0.), px(0.)),
+                blur_radius: px(0.),
+                spread_radius: px(ring_width),
+                inset: true,
+            }])
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(inner_h))
+                    .corner(t, inner_radius)
+                    .overflow_hidden()
+                    .bg(rgb(c.viewer))
+                    .child(self.poster_surface(&row, kit, inner_radius, false))
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded(px(inner_radius))
+                            .shadow(vec![BoxShadow {
+                                color: ink(if dark { c.white } else { c.black }, 0.08).into(),
+                                offset: point(px(0.), px(0.)),
+                                blur_radius: px(0.),
+                                spread_radius: px(0.5),
+                                inset: true,
+                            }]),
+                    )
+                    .children(more_button),
+            );
+
+        let caption = div()
             .flex()
             .flex_col()
-            .gap(px(tokens.space.sm))
-            .w(px(width))
-            .h(px(height))
-            .p(px(tokens.space.sm))
-            .rounded(px(card_radius))
-            .bg(rgb(if selected { c.selected_fill } else { c.raised }))
-            .border_1()
-            .border_color(rgb(if selected { c.accent } else { c.hairline }))
+            .gap(px(t.space.hair))
+            .px(px(frame_pad))
+            .min_w_0()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(t.space.sm))
+                    .min_w_0()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_role(t, Text::Label)
+                            .text_color(rgb(c.text))
+                            .child(title.clone()),
+                    )
+                    .children(row.open.then(|| {
+                        div()
+                            .flex_none()
+                            .size(px(t.metrics.status_dot))
+                            .rounded_full()
+                            .bg(rgb(c.accent))
+                    })),
+            )
+            .child(
+                div()
+                    .truncate()
+                    .text_role(t, Text::Caption)
+                    .font_features(kit::tabular())
+                    .text_color(rgb(c.muted))
+                    .child(facts),
+            );
+
+        let card = div()
+            .id(SharedString::from(format!("home-card-{}", row.id)))
+            .debug_selector(|| format!("home-card-{}", row.id))
+            .role(Role::ListItem)
+            .aria_label(title)
+            .aria_selected(selected)
+            .flex()
+            .flex_col()
+            .gap(px(t.space.md))
+            .w(px(card_width))
             .cursor_pointer()
-            .hover_style(|style| style.bg(rgb(c.hover)))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |home, _, _, cx| {
+                    cx.stop_propagation();
+                    let _ = home.controller.select(&right_click_id);
+                    home.open_menu = Some(HomeMenu::Card(right_click_id.clone()));
+                    cx.notify();
+                }),
+            )
             .on_click(cx.listener(move |home, event: &ClickEvent, _, cx| {
+                home.open_menu = None;
+                let _ = home.controller.select(&open_id);
+                if event.click_count() >= 2 {
+                    let _ = home
+                        .controller
+                        .double_click(&open_id, event.modifiers().alt);
+                }
+                home.pump(cx);
+            }))
+            .child(poster_frame)
+            .child(caption);
+        kit.track_hover(card, hover_key).into_any_element()
+    }
+
+    fn list_row(
+        &self,
+        row: Row,
+        kit: &Kit,
+        now: i64,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = &kit.t;
+        let c = &t.colors;
+        let selected = self.controller.selected.as_deref() == Some(row.id.as_str());
+        let menu_open = self.open_menu.as_ref() == Some(&HomeMenu::Card(row.id.clone()));
+        let hover_key = kit::key(&format!("home-row-{}", row.id));
+        let over = kit.hovered(hover_key);
+        let title = row.title();
+        let modified = if row.trashed {
+            ago(row.deleted_ms.or(row.modified_ms), now)
+        } else {
+            ago(row.modified_ms, now)
+        };
+        let duration = row.length().unwrap_or_else(|| "—".into());
+        let dims = row
+            .dimensions()
+            .map(|(w, h)| format!("{w}×{h}"))
+            .unwrap_or_else(|| "—".into());
+        let open_id = row.id.clone();
+        let right_click_id = row.id.clone();
+        let more_id = row.id.clone();
+        let row_h = t.metrics.form_row; // 40px (within 36-44px)
+        let thumb_h = row_h - t.space.lg; // 28px
+        let thumb_w = (thumb_h * 16. / 9.).round();
+
+        let more = div()
+            .id(SharedString::from(format!("home-row-more-{}", row.id)))
+            .relative()
+            .flex_none()
+            .w(px(t.metrics.control))
+            .h(px(t.metrics.control))
+            .rounded(px(t.radius.sm))
+            .flex()
+            .items_center()
+            .justify_center()
+            .role(Role::Button)
+            .aria_label(format!("More actions for {title}"))
+            .when(over > 0.01 || selected || menu_open, |d| {
+                d.cursor_pointer()
+                    .hover_style(|s| s.bg(ink(c.text, t.translucency.hover)))
+                    .child(kit.symbol(
+                        "ellipsis",
+                        t.metrics.symbol_panel,
+                        Weight::Medium,
+                        if menu_open { c.text } else { c.secondary },
+                    ))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |home, _, _, cx| {
+                        cx.stop_propagation();
+                        let target = HomeMenu::Card(more_id.clone());
+                        home.open_menu = if home.open_menu.as_ref() == Some(&target) {
+                            None
+                        } else {
+                            let _ = home.controller.select(&more_id);
+                            Some(target)
+                        };
+                        cx.notify();
+                    }))
+            })
+            .when(menu_open, |btn| {
+                btn.child(
+                    div()
+                        .absolute()
+                        .top(px(t.metrics.control + t.space.xs))
+                        .right_0()
+                        .child(self.card_menu_popup(&row, kit, cx)),
+                )
+            });
+
+        let row_el = div()
+            .id(SharedString::from(format!("home-card-{}", row.id)))
+            .debug_selector(|| format!("home-card-{}", row.id))
+            .role(Role::ListItem)
+            .aria_label(title.clone())
+            .aria_selected(selected)
+            .flex()
+            .items_center()
+            .gap(px(t.space.lg))
+            .w_full()
+            .h(px(row_h))
+            .px(px(t.space.md))
+            .my(px(t.metrics.list_gap / 2.))
+            .rounded(px(t.radius.md))
+            .when(selected, |d| d.bg(rgb(c.selected_fill)))
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |home, _, _, cx| {
+                    cx.stop_propagation();
+                    let _ = home.controller.select(&right_click_id);
+                    home.open_menu = Some(HomeMenu::Card(right_click_id.clone()));
+                    cx.notify();
+                }),
+            )
+            .on_click(cx.listener(move |home, event: &ClickEvent, _, cx| {
+                home.open_menu = None;
                 let _ = home.controller.select(&open_id);
                 if event.click_count() >= 2 {
                     let _ = home
@@ -1029,411 +1418,771 @@ impl LinuxHome {
             }))
             .child(
                 div()
-                    .h(px(if self.layout == Layout::List {
-                        42.
-                    } else {
-                        POSTER_HEIGHT
-                    }))
-                    .w_full()
-                    .rounded(px(poster_radius))
-                    .bg(rgb(c.field))
-                    .border_1()
-                    .border_color(rgb(c.hairline))
-                    .flex()
-                    .items_center()
-                    .justify_center()
+                    .flex_none()
+                    .w(px(thumb_w))
+                    .h(px(thumb_h))
+                    .rounded(px(t.radius.xs))
                     .overflow_hidden()
-                    .child(preview),
+                    .bg(rgb(c.viewer))
+                    .child(self.poster_surface(&row, kit, t.radius.xs, true)),
             )
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .items_center()
-                    .gap(px(tokens.space.xs))
+                    .gap(px(t.space.sm))
                     .child(
                         div()
-                            .flex_1()
                             .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_size(px(tokens.typography.body))
-                            .font_weight(FontWeight::MEDIUM)
+                            .truncate()
+                            .text_role(t, Text::Label)
                             .text_color(rgb(c.text))
                             .child(title),
                     )
                     .children(row.open.then(|| {
                         div()
-                            .px(px(tokens.space.xs))
-                            .rounded(px(tokens.radius.xs))
-                            .bg(rgb(c.fill_strong))
-                            .text_size(px(10.))
-                            .text_color(rgb(c.secondary))
-                            .child("Open")
+                            .flex_none()
+                            .size(px(t.metrics.status_dot))
+                            .rounded_full()
+                            .bg(rgb(c.accent))
+                    }))
+                    .children(row.edited.then(|| {
+                        div()
+                            .flex_none()
+                            .text_role(t, Text::Caption)
+                            .text_color(rgb(c.muted))
+                            .child("Edited")
                     })),
             )
             .child(
                 div()
-                    .text_size(px(11.))
+                    .flex_none()
+                    .w(px(140.))
+                    .truncate()
+                    .text_role(t, Text::Caption)
+                    .font_features(kit::tabular())
                     .text_color(rgb(c.muted))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .child(facts),
+                    .child(modified),
             )
-            .child(actions)
-            .into_any_element()
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(72.))
+                    .truncate()
+                    .text_role(t, Text::Caption)
+                    .font_features(kit::tabular())
+                    .text_color(rgb(c.muted))
+                    .child(duration),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(100.))
+                    .truncate()
+                    .text_role(t, Text::Caption)
+                    .font_features(kit::tabular())
+                    .text_color(rgb(c.muted))
+                    .child(dims),
+            )
+            .child(more);
+
+        if selected {
+            kit.track_hover(row_el, hover_key).into_any_element()
+        } else {
+            kit.wash(row_el, hover_key, t.radius.md).into_any_element()
+        }
     }
 
     fn nav_button(
         &self,
         id: &'static str,
+        symbol: &'static str,
         label: &'static str,
         section: Section,
-        tokens: &pm_design::Tokens,
+        kit: &Kit,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let t = &kit.t;
+        let c = &t.colors;
         let active = self.controller.query.section == section;
-        let c = &tokens.colors;
-        div()
+        let row_key = kit::key(id);
+        let row = div()
             .id(id)
             .role(Role::Button)
             .aria_label(label)
-            .h(px(30.))
-            .px(px(tokens.space.md))
+            .aria_selected(active)
+            .h(px(t.metrics.row))
+            .px(px(t.space.md))
             .flex()
+            .flex_none()
             .items_center()
-            .rounded(px(tokens.radius.md))
-            .bg(rgb(if active {
-                c.fill_strong
-            } else {
-                c.panel_secondary
-            }))
+            .gap(px(t.space.md))
+            .rounded(px(t.radius.md))
+            .when(active, |d| d.bg(rgb(c.selected_fill)))
+            .text_role(t, if active { Text::Label } else { Text::Body })
             .text_color(rgb(if active { c.text } else { c.secondary }))
-            .text_size(px(tokens.typography.body))
             .cursor_pointer()
-            .hover_style(|style| style.bg(rgb(c.hover)))
-            .on_click(cx.listener(move |home, _, _, cx| home.set_section(section, cx)))
-            .child(label)
-            .into_any_element()
+            .on_click(cx.listener(move |home, _, _, cx| {
+                home.open_menu = None;
+                home.set_section(section, cx);
+            }))
+            .child(kit.symbol(
+                symbol,
+                t.metrics.symbol_panel,
+                Weight::Regular,
+                if active { c.text } else { c.muted },
+            ))
+            .child(div().flex_1().min_w_0().truncate().child(label));
+        if active {
+            row.into_any_element()
+        } else {
+            kit.wash(row, row_key, t.radius.md).into_any_element()
+        }
     }
 
-    fn button(
-        &self,
-        id: &'static str,
-        label: &'static str,
-        tokens: &pm_design::Tokens,
-        primary: bool,
-        cx: &mut Context<Self>,
-        action: impl Fn(&mut Self, &mut Context<Self>) + 'static,
-    ) -> AnyElement {
-        let c = &tokens.colors;
-        div()
-            .id(id)
-            .role(Role::Button)
-            .aria_label(label)
-            .h(px(28.))
-            .px(px(tokens.space.md))
-            .flex()
-            .items_center()
-            .rounded(px(tokens.radius.md))
-            .bg(rgb(if primary { c.accent } else { c.fill }))
-            .text_color(rgb(if primary { c.selected_text } else { c.text }))
-            .text_size(px(12.))
-            .cursor_pointer()
-            .hover_style(|style| style.bg(rgb(if primary { c.accent } else { c.fill_strong })))
-            .on_click(cx.listener(move |home, _, _, cx| action(home, cx)))
-            .child(label)
-            .into_any_element()
-    }
-
-    fn sidebar(&self, tokens: &pm_design::Tokens, cx: &mut Context<Self>) -> AnyElement {
-        let c = &tokens.colors;
+    fn sidebar(&self, kit: &Kit, cx: &mut Context<Self>) -> AnyElement {
+        let t = &kit.t;
         div()
             .id("home-sidebar")
             .debug_selector(|| "home-sidebar".into())
-            .w(px(188.))
+            .w(px(t.metrics.sidebar))
             .flex_shrink_0()
             .h_full()
             .flex()
             .flex_col()
-            .gap(px(tokens.space.xs))
-            .p(px(tokens.space.md))
-            .bg(rgb(c.panel_secondary))
-            .border_r_1()
-            .border_color(rgb(c.separator))
-            .child(
-                div()
-                    .text_size(px(tokens.typography.heading))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .pb(px(tokens.space.sm))
-                    .child("Powermove"),
-            )
-            .child(self.nav_button("home-nav-recents", "Recents", Section::Recents, tokens, cx))
-            .child(self.nav_button("home-nav-all", "All Projects", Section::All, tokens, cx))
+            .gap(px(t.metrics.list_gap))
+            .px(px(t.space.md))
+            .py(px(t.space.md))
+            .bg(rgb(t.colors.window))
+            .child(self.nav_button(
+                "home-nav-recents",
+                "clock.fill",
+                "Recents",
+                Section::Recents,
+                kit,
+                cx,
+            ))
+            .child(self.nav_button(
+                "home-nav-all",
+                "square.grid.2x2",
+                "All Projects",
+                Section::All,
+                kit,
+                cx,
+            ))
             .child(self.nav_button(
                 "home-nav-trash",
+                "trash",
                 "Trash",
                 Section::Deleted,
-                tokens,
+                kit,
                 cx,
             ))
             .child(div().flex_1())
             .into_any_element()
     }
 
+    fn sort_menu_popup(&self, kit: &Kit, cx: &mut Context<Self>) -> AnyElement {
+        let t = &kit.t;
+        let current = self.controller.query.sort;
+        let row_radius = t.radius.nested(t.radius.lg, t.space.xs);
+        let item = |sort: Sort, id: &'static str| {
+            let key = kit::key(id);
+            let active = current == sort;
+            let check_color = t.colors.text;
+            let row = div()
+                .id(id)
+                .relative()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(t.space.sm))
+                .h(px(t.metrics.row))
+                .pl(px(t.space.sm))
+                .pr(px(t.space.md))
+                .rounded(px(row_radius))
+                .role(Role::MenuItem)
+                .aria_label(sort.label())
+                .cursor_pointer()
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .w(px(t.metrics.symbol_inline))
+                        .h(px(t.metrics.symbol_inline))
+                        .when(active, |d| {
+                            d.child(
+                                canvas(
+                                    |_, _, _| (),
+                                    move |bounds, _, window, _| {
+                                        let w = f32::from(bounds.size.width);
+                                        let h = f32::from(bounds.size.height);
+                                        let at = |x: f32, y: f32| {
+                                            bounds.origin + point(px(x * w), px(y * h))
+                                        };
+                                        let mut path = PathBuilder::stroke(px(1.5));
+                                        path.move_to(at(0.18, 0.52));
+                                        path.line_to(at(0.42, 0.76));
+                                        path.line_to(at(0.84, 0.24));
+                                        if let Ok(built) = path.build() {
+                                            window.paint_path(built, rgb(check_color));
+                                        }
+                                    },
+                                )
+                                .size_full(),
+                            )
+                        }),
+                )
+                .child(div().flex_1().min_w_0().truncate().child(sort.label()))
+                .on_click(cx.listener(move |home, _, _, cx| {
+                    cx.stop_propagation();
+                    home.open_menu = None;
+                    home.set_sort(sort, cx);
+                }));
+            kit.wash(row, key, row_radius)
+        };
+        let menu = kit
+            .menu()
+            .id("home-sort-menu")
+            .debug_selector(|| "home-sort-menu".into())
+            .min_w(px(176.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(|home, _, _, cx| {
+                home.open_menu = None;
+                cx.notify();
+            }))
+            .child(item(Sort::Recent, "home-sort-recent"))
+            .child(item(Sort::Name, "home-sort-name"));
+        deferred(anchored().snap_to_window().child(menu))
+            .priority(3)
+            .into_any_element()
+    }
+
+    fn view_switch(&self, kit: &Kit, cx: &mut Context<Self>) -> AnyElement {
+        let t = &kit.t;
+        let (c, m) = (&t.colors, &t.metrics);
+        let seg_h = m.control - 2. * m.pill_inset;
+        let seg = |id: &'static str, symbol: &'static str, tip: &'static str, layout: Layout| {
+            let active = self.layout == layout;
+            let k = kit::key(id);
+            let el = div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .role(Role::RadioButton)
+                .aria_label(tip)
+                .aria_selected(active)
+                .tooltip(kit.tooltip(tip))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .w(px(30.))
+                .h(px(seg_h))
+                .rounded(px(m.segment_radius))
+                .cursor_pointer()
+                .when(active, |d| d.bg(rgb(c.raised)).elevated(t, Elevation::Raised))
+                .child(kit.symbol(
+                    symbol,
+                    m.symbol_panel,
+                    Weight::Regular,
+                    if active { c.text } else { c.secondary },
+                ))
+                .on_click(cx.listener(move |home, _, _, cx| {
+                    home.open_menu = None;
+                    home.set_layout(layout, cx);
+                }));
+            if active {
+                el.into_any_element()
+            } else {
+                kit.wash(el, k, m.segment_radius).into_any_element()
+            }
+        };
+        div()
+            .id("home-layout")
+            .debug_selector(|| "home-layout".into())
+            .role(Role::RadioGroup)
+            .aria_label("Project layout")
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(m.pill_inset))
+            .p(px(m.pill_inset))
+            .h(px(m.control))
+            .rounded(px(m.pill_radius))
+            .bg(ink(c.text, t.translucency.hover))
+            .child(seg("home-layout-grid", "square.grid.2x2", "Grid View", Layout::Grid))
+            .child(seg("home-layout-list", "list.bullet", "List View", Layout::List))
+            .into_any_element()
+    }
+
     fn header(
         &self,
         count: usize,
-        tokens: &pm_design::Tokens,
+        sheet_width: f32,
+        kit: &Kit,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let c = &tokens.colors;
+        let t = &kit.t;
+        let (c, m) = (&t.colors, &t.metrics);
         let section = self.controller.query.section;
         let sort = self.controller.query.sort;
+        let search_focused = self.search.read(cx).is_editing_in(window);
+        let search_empty = self.controller.query.text.is_empty();
+        // TextInputView draws single-line text in the top `body * dense_leading`
+        // pixels of its box; clipping to that line height inside a flex-centred
+        // container centres the text cleanly in the 32px search pill.
+        let line_h = (t.typography.body * t.typography.dense_leading).ceil();
+        let search_w = if sheet_width > 0. {
+            (sheet_width - 520.).clamp(320., SEARCH_MAX_WIDTH)
+        } else {
+            320.
+        };
+        let search_entity = self.search.clone();
         let search = div()
             .id("home-search")
             .debug_selector(|| "home-search".into())
-            .w(px(320.))
-            .h(px(30.))
-            .px(px(tokens.space.sm))
+            .w(px(search_w))
+            .h(px(m.nav_row))
+            .px(px(t.space.md))
             .flex()
+            .flex_none()
             .items_center()
-            .rounded(px(tokens.radius.md))
+            .gap(px(t.space.sm))
+            .rounded(px(m.control_radius))
             .bg(rgb(c.field))
-            .border_1()
-            .border_color(rgb(c.hairline))
-            .child(self.search.clone())
-            .into_any_element();
-        let sort_label = sort.label();
-        let next_sort = match sort {
-            Sort::Recent => Sort::Name,
-            Sort::Name => Sort::Recent,
-        };
-        let layout_label = if self.layout == Layout::Grid {
-            "Grid"
-        } else {
-            "List"
-        };
+            .shadow(if search_focused {
+                editing_edge(t)
+            } else {
+                well_edge(t)
+            })
+            .cursor_text()
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                search_entity.update(cx, |input, cx| input.focus_input(window, cx));
+            })
+            .child(kit.symbol(
+                "magnifyingglass",
+                m.symbol_inline,
+                Weight::Medium,
+                c.muted,
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(line_h))
+                    .overflow_hidden()
+                    .child(self.search.clone()),
+            )
+            .when(search_empty && !search_focused, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_role(t, Text::Caption)
+                        .text_color(rgb(c.faint))
+                        .child("Ctrl+F"),
+                )
+            })
+            .when(!search_empty, |d| {
+                d.child(
+                    div()
+                        .id("home-search-clear")
+                        .flex_none()
+                        .size(px(18.))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover_style(|s| s.bg(ink(c.text, t.translucency.hover)))
+                        .child(kit.symbol("xmark", 10., Weight::Medium, c.muted))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|home, _, _, cx| {
+                            home.clear_search_input(cx);
+                        })),
+                )
+            });
+
+        let sort_open = self.open_menu == Some(HomeMenu::Sort);
+        let sort_btn = div()
+            .relative()
+            .child(
+                kit.button(
+                    "home-sort",
+                    sort.label(),
+                    Button::Quiet,
+                    Some("arrow.up.arrow.down"),
+                    Some("chevron.down"),
+                )
+                .debug_selector(|| "home-sort".into())
+                .cursor_pointer()
+                .when(sort_open, |d| d.bg(ink(c.text, t.translucency.selected)))
+                .on_click(cx.listener(|home, _, _, cx| {
+                    cx.stop_propagation();
+                    home.open_menu = if home.open_menu == Some(HomeMenu::Sort) {
+                        None
+                    } else {
+                        Some(HomeMenu::Sort)
+                    };
+                    cx.notify();
+                })),
+            )
+            .when(sort_open, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top(px(m.control + t.space.xs))
+                        .right_0()
+                        .child(self.sort_menu_popup(kit, cx)),
+                )
+            });
+
+        let status = self
+            .controller
+            .opening()
+            .map(|name| format!("Opening “{name}”…"))
+            .or_else(|| self.notice.clone());
+
         div()
             .id("home-header")
             .debug_selector(|| "home-header".into())
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap(px(tokens.space.sm))
-            .px(px(tokens.space.xl))
-            .py(px(tokens.space.md))
-            .border_b_1()
-            .border_color(rgb(c.separator))
+            .gap(px(t.space.md))
+            .px(px(t.space.xxl))
+            .pt(px(t.space.xl))
+            .pb(px(t.space.md))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(tokens.space.md))
+                    .gap(px(t.space.md))
                     .child(
                         div()
+                            .id("home-title")
+                            .debug_selector(|| "home-title".into())
                             .flex_1()
-                            .text_size(px(tokens.typography.heading))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(section.title()),
+                            .min_w_0()
+                            .truncate()
+                            .text_role(t, Text::Headline)
+                            .text_color(rgb(c.text))
+                            .child(section_title(section)),
                     )
                     .child(search)
-                    .child(self.button(
-                        "home-open-file",
-                        "Open…",
-                        tokens,
-                        false,
-                        cx,
-                        |home, cx| home.pick_project_file(cx),
-                    ))
-                    .child(self.button(
-                        "home-import",
-                        "Import Media…",
-                        tokens,
-                        false,
-                        cx,
-                        |home, cx| home.owner.import_media(cx),
-                    ))
-                    .child(self.button(
-                        "home-new-project",
-                        "New Project",
-                        tokens,
-                        true,
-                        cx,
-                        |home, cx| home.begin_new_project(cx),
-                    )),
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(t.space.md))
+                            .child(
+                                kit.button("home-open-file", "Open…", Button::Neutral, None, None)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|home, _, _, cx| {
+                                        home.open_menu = None;
+                                        home.pick_project_file(cx);
+                                    })),
+                            )
+                            .child(
+                                kit.button(
+                                    "home-import",
+                                    "Import Media…",
+                                    Button::Neutral,
+                                    None,
+                                    None,
+                                )
+                                .cursor_pointer()
+                                .on_click(cx.listener(|home, _, _, cx| {
+                                    home.open_menu = None;
+                                    home.owner.import_media(cx);
+                                })),
+                            )
+                            .child(
+                                kit.button(
+                                    "home-new-project",
+                                    "New Project",
+                                    Button::Primary,
+                                    Some("plus"),
+                                    None,
+                                )
+                                .cursor_pointer()
+                                .on_click(cx.listener(|home, _, _, cx| {
+                                    home.open_menu = None;
+                                    home.begin_new_project(cx);
+                                })),
+                            ),
+                    ),
             )
             .child(
                 div()
+                    .h(px(m.control))
                     .flex()
                     .items_center()
-                    .gap(px(tokens.space.md))
+                    .gap(px(t.space.md))
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .flex_none()
+                            .text_role(t, Text::Body)
+                            .font_features(kit::tabular())
                             .text_color(rgb(c.muted))
                             .child(format!(
                                 "{count} {}",
                                 if count == 1 { "project" } else { "projects" }
                             )),
                     )
-                    .when(section == Section::Deleted && self.controller.trash_count() > 0, |bar| {
-                        bar.child(self.button(
-                            "home-empty-trash",
-                            "Empty Trash…",
-                            tokens,
-                            false,
-                            cx,
-                            |home, cx| {
-                                let _ = home.controller.empty_trash();
-                                home.pump(cx);
-                            },
-                        ))
-                    })
-                    .child(self.button(
-                        "home-sort",
-                        sort_label,
-                        tokens,
-                        false,
-                        cx,
-                        move |home, cx| home.set_sort(next_sort, cx),
-                    ))
-                    .child(self.button(
-                        "home-layout",
-                        layout_label,
-                        tokens,
-                        false,
-                        cx,
-                        move |home, cx| {
-                            let layout = if home.layout == Layout::Grid {
-                                Layout::List
-                            } else {
-                                Layout::Grid
-                            };
-                            home.set_layout(layout, cx);
+                    .children(status.map(|text| {
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_role(t, Text::Body)
+                            .text_color(rgb(c.secondary))
+                            .child(text)
+                    }))
+                    .child(div().flex_1())
+                    .when(
+                        section == Section::Deleted && self.controller.trash_count() > 0,
+                        |bar| {
+                            bar.child(
+                                kit.button(
+                                    "home-empty-trash",
+                                    "Empty Trash…",
+                                    Button::Quiet,
+                                    Some("trash"),
+                                    None,
+                                )
+                                .cursor_pointer()
+                                .on_click(cx.listener(|home, _, _, cx| {
+                                    home.open_menu = None;
+                                    let _ = home.controller.empty_trash();
+                                    home.pump(cx);
+                                })),
+                            )
                         },
-                    )),
+                    )
+                    .child(sort_btn)
+                    .child(self.view_switch(kit, cx)),
             )
             .into_any_element()
     }
 
-    fn empty_state(&self, content: Content, tokens: &pm_design::Tokens) -> AnyElement {
-        let c = &tokens.colors;
-        let (title, line): (String, String) = match content {
-            Content::Loading => (
-                "Loading Projects".into(),
-                "Reading your project library…".into(),
-            ),
-            Content::Unavailable { message, .. } => ("Projects Unavailable".into(), message.into()),
-            Content::Empty(state) => (state.title.into(), state.detail),
-            Content::Projects => ("Projects".into(), String::new()),
+    fn empty_state(
+        &self,
+        content: Content,
+        kit: &Kit,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = &kit.t;
+        let inner = match content {
+            Content::Loading => kit
+                .empty_state("folder", "Loading Projects", "Reading your project library…")
+                .into_any_element(),
+            Content::Unavailable { message, action } => div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(t.space.xl))
+                .child(kit.empty_state("exclamationmark.triangle.fill", message, ""))
+                .child(
+                    kit.button("home-retry", action, Button::Neutral, None, None)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|home, _, _, cx| {
+                            let _ = home.controller.refresh();
+                            home.pump(cx);
+                        })),
+                )
+                .into_any_element(),
+            Content::Empty(state) => {
+                let button = if !self.controller.query.text.trim().is_empty() {
+                    Some(
+                        kit.button("home-clear-search", "Clear Search", Button::Neutral, None, None)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|home, _, _, cx| {
+                                home.clear_search_input(cx);
+                            }))
+                            .into_any_element(),
+                    )
+                } else {
+                    state.action.map(|action| {
+                        kit.button(
+                            "home-empty-create",
+                            action,
+                            Button::Neutral,
+                            Some("plus"),
+                            None,
+                        )
+                        .cursor_pointer()
+                        .on_click(cx.listener(|home, _, _, cx| {
+                            home.begin_new_project(cx);
+                        }))
+                        .into_any_element()
+                    })
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(t.space.xl))
+                    .child(kit.empty_state(state.symbol, state.title, &state.detail))
+                    .children(button)
+                    .into_any_element()
+            }
+            Content::Projects => div().into_any_element(),
         };
         div()
-            .w_full()
-            .pt(px(tokens.space.section))
+            .id("home-empty-state")
+            .debug_selector(|| "home-empty-state".into())
+            .size_full()
+            .flex_1()
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(tokens.space.sm))
-            .child(
-                div()
-                    .text_size(px(tokens.typography.heading))
-                    .text_color(rgb(c.secondary))
-                    .child(title),
-            )
-            .child(
-                div()
-                    .text_size(px(tokens.typography.body))
-                    .text_color(rgb(c.muted))
-                    .child(line),
-            )
+            .justify_center()
+            .px(px(t.space.xxl))
+            .pb(px(t.metrics.toolbar))
+            .child(inner)
             .into_any_element()
     }
 
     fn grid(
         &self,
         rows: Vec<Row>,
-        tokens: &pm_design::Tokens,
+        sheet_width: f32,
+        kit: &Kit,
         now: i64,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let t = &kit.t;
+        let c = &t.colors;
         let content_state = if self.library_waiting {
             Content::Loading
         } else {
             self.controller.content()
         };
-        let children: Vec<AnyElement> = if rows.is_empty() {
-            vec![self.empty_state(content_state, tokens)]
-        } else {
-            rows.into_iter()
-                .map(|row| self.card(row, tokens, now, cx))
-                .collect()
-        };
-        div()
-            .id("home-project-grid")
-            .debug_selector(|| "home-project-grid".into())
-            .flex()
-            .flex_wrap()
-            .items_start()
-            .gap(px(tokens.space.lg))
-            .p(px(tokens.space.xl))
-            .children(children)
-            .into_any_element()
+        if rows.is_empty() {
+            return self.empty_state(content_state, kit, cx);
+        }
+        match self.layout {
+            Layout::Grid => {
+                let gap = t.space.xl;
+                let inner_w = (sheet_width - 2. * t.space.xxl).max(0.);
+                let card_width = if inner_w > 0. {
+                    let fit = |least: f32| ((inner_w + gap) / (least + gap)).floor() as usize;
+                    let cols = if fit(CARD_WIDTH) >= 4 {
+                        fit(CARD_WIDTH)
+                    } else {
+                        fit(CARD_MIN_WIDTH).clamp(1, 3)
+                    };
+                    ((inner_w - gap * (cols - 1) as f32) / cols as f32)
+                        .floor()
+                        .max(CARD_MIN_WIDTH)
+                } else {
+                    CARD_WIDTH
+                };
+                let children: Vec<AnyElement> = rows
+                    .into_iter()
+                    .map(|row| self.card(row, card_width, kit, now, cx))
+                    .collect();
+                div()
+                    .id("home-project-grid")
+                    .debug_selector(|| "home-project-grid".into())
+                    .flex()
+                    .flex_wrap()
+                    .items_start()
+                    .gap(px(gap))
+                    .px(px(t.space.xxl))
+                    .pt(px(t.space.md))
+                    .pb(px(t.space.xxl))
+                    .children(children)
+                    .into_any_element()
+            }
+            Layout::List => {
+                let col_header = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(t.space.lg))
+                    .h(px(t.metrics.row))
+                    .px(px(t.space.md))
+                    .text_role(t, Text::Caption)
+                    .text_color(rgb(c.muted))
+                    .child(div().flex_none().w(px(((t.metrics.form_row - t.space.lg) * 16. / 9.).round())))
+                    .child(div().flex_1().min_w_0().child("Name"))
+                    .child(div().flex_none().w(px(140.)).child(if self.controller.query.section == Section::Deleted {
+                        "Deleted"
+                    } else {
+                        "Edited"
+                    }))
+                    .child(div().flex_none().w(px(72.)).child("Duration"))
+                    .child(div().flex_none().w(px(100.)).child("Size"))
+                    .child(div().flex_none().w(px(t.metrics.control)));
+                let children: Vec<AnyElement> = rows
+                    .into_iter()
+                    .map(|row| self.list_row(row, kit, now, cx))
+                    .collect();
+                div()
+                    .id("home-project-grid")
+                    .debug_selector(|| "home-project-grid".into())
+                    .flex()
+                    .flex_col()
+                    .px(px(t.space.xxl))
+                    .pt(px(t.space.xs))
+                    .pb(px(t.space.xxl))
+                    .child(col_header)
+                    .child(kit.separator().mb(px(t.space.xs)))
+                    .children(children)
+                    .into_any_element()
+            }
+        }
     }
 
     fn content(
         &self,
         rows: Vec<Row>,
-        tokens: &pm_design::Tokens,
+        sheet_width: f32,
+        kit: &Kit,
         now: i64,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let c = &tokens.colors;
+        let t = &kit.t;
+        let (c, m) = (&t.colors, &t.metrics);
         let count = rows.len();
+        let empty = rows.is_empty();
         div()
             .id("home-content")
+            .relative()
             .flex_1()
             .min_w_0()
-            .h_full()
+            .my(px(m.dock_gap))
+            .mr(px(m.dock_gap))
             .flex()
             .flex_col()
-            .bg(rgb(c.window))
-            .child(self.header(count, tokens, cx))
-            .child(
+            .corner(t, m.panel_radius)
+            .bg(rgb(c.panel))
+            .elevated(t, Elevation::Panel)
+            .overflow_hidden()
+            .child(self.header(count, sheet_width, kit, window, cx))
+            .child(if empty {
+                div()
+                    .id("home-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(self.grid(rows, sheet_width, kit, now, cx))
+            } else {
                 div()
                     .id("home-scroll")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .child(self.grid(rows, tokens, now, cx)),
-            )
-            .children(self.controller.opening().map(|name| {
-                div()
-                    .px(px(tokens.space.xl))
-                    .py(px(tokens.space.sm))
-                    .text_size(px(12.))
-                    .text_color(rgb(c.secondary))
-                    .child(format!("Opening “{name}”…"))
-                    .into_any_element()
-            }))
-            .children(self.notice.clone().map(|notice| {
-                div()
-                    .px(px(tokens.space.xl))
-                    .py(px(tokens.space.sm))
-                    .text_size(px(12.))
-                    .text_color(rgb(c.secondary))
-                    .child(notice)
-                    .into_any_element()
-            }))
-            .children(self.delete_toast.clone().map(|toast| {
-                div()
-                    .absolute()
-                    .bottom(px(tokens.space.xl))
-                    .left_1_2()
-                    .child(toast)
-                    .into_any_element()
-            }))
+                    .child(self.grid(rows, sheet_width, kit, now, cx))
+            })
+            .children(self.delete_toast.clone())
             .into_any_element()
     }
 }
@@ -1446,18 +2195,23 @@ impl Drop for LinuxHome {
 }
 
 impl Render for LinuxHome {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.activate_library(cx);
         self.poll_and_pump(cx);
+        self.motion.frame(window);
         let tokens = pm_shell::scale().clone();
         let c = &tokens.colors;
+        let kit = Kit::new(&tokens, &self.motion, Self::motion, window, cx);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |duration| duration.as_millis() as i64);
         let rows = self.controller.rows.clone();
         self.load_next_poster(&rows, cx);
-        let sidebar = self.sidebar(&tokens, cx);
-        let content = self.content(rows, &tokens, now, cx);
+        let sheet_width =
+            (f32::from(window.viewport_size().width) - tokens.metrics.sidebar - tokens.metrics.dock_gap)
+                .max(0.);
+        let sidebar = self.sidebar(&kit, cx);
+        let content = self.content(rows, sheet_width, &kit, now, window, cx);
         div()
             .id("linux-home")
             .track_focus(&self.focus)
@@ -1466,8 +2220,46 @@ impl Render for LinuxHome {
             .flex()
             .bg(rgb(c.window))
             .text_color(rgb(c.text))
+            .text_role(&tokens, Text::Body)
+            .font_family(pm_design::TEXT_FONT)
+            .on_key_down(cx.listener(|home, event: &KeyDownEvent, window, cx| {
+                let key = event.keystroke.key.as_str();
+                if key == "f" && event.keystroke.modifiers.secondary() {
+                    cx.stop_propagation();
+                    home.search.update(cx, |input, cx| input.focus_input(window, cx));
+                } else if key == "escape" {
+                    if home.open_menu.take().is_some() {
+                        cx.stop_propagation();
+                        cx.notify();
+                    } else if !home.controller.query.text.is_empty() {
+                        cx.stop_propagation();
+                        home.clear_search_input(cx);
+                    }
+                } else if key == "enter" && !home.search.read(cx).is_editing_in(window) {
+                    if let Some(id) = home.controller.selected.clone() {
+                        cx.stop_propagation();
+                        let _ = home.controller.double_click(&id, event.keystroke.modifiers.alt);
+                        home.pump(cx);
+                    }
+                } else if !home.search.read(cx).is_editing_in(window) {
+                    match key {
+                        "left" | "up" => {
+                            cx.stop_propagation();
+                            home.controller.move_selection(-1);
+                            cx.notify();
+                        }
+                        "right" | "down" => {
+                            cx.stop_propagation();
+                            home.controller.move_selection(1);
+                            cx.notify();
+                        }
+                        _ => {}
+                    }
+                }
+            }))
             .child(sidebar)
             .child(content)
+            .child(kit.settle())
     }
 }
 
@@ -2036,7 +2828,7 @@ mod tests {
         let poster = vcx.debug_bounds("home-poster-p1").expect("poster painted");
         assert!(f32::from(poster.size.width) > 0.);
         assert!(f32::from(poster.size.width) < f32::from(card.size.width));
-        assert!((f32::from(sidebar.size.width) - 188.).abs() < 1.);
+        assert!((f32::from(sidebar.size.width) - pm_shell::scale().metrics.sidebar).abs() < 1.);
         assert!(f32::from(search.size.width) >= 319.);
         assert!(
             f32::from(header.origin.x) >= f32::from(sidebar.origin.x + sidebar.size.width) - 1.
