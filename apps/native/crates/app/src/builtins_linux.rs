@@ -131,12 +131,14 @@ pub struct Host {
     pub(crate) project_preview: Option<crate::linux::project_preview::ProjectPreview>,
     pub export_modal: Option<ModalId>,
     pub(crate) settings_chrome: Option<Entity<crate::settings_form::SettingsSheet>>,
+    pub scrolls: BTreeMap<String, gpui::ScrollHandle>,
 }
 
 impl Default for Host {
     fn default() -> Self {
         Self {
             settings_chrome: None,
+            scrolls: Default::default(),
             controls: Default::default(),
             timeline_chrome: Default::default(),
             clip_styles: Default::default(),
@@ -1523,6 +1525,9 @@ impl Controller {
                     cx,
                 )
             });
+            if !matches!(id, "viewer" | "timeline" | "agent") {
+                view.update(cx, |v, _| v.grows = true);
+            }
             if id == "timeline" {
                 self.builtins.natives.outline.bind(view.downgrade());
             }
@@ -1856,8 +1861,28 @@ impl Controller {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        self.builtin_view(id, bounds, window, cx)
-            .map(|view| view.into_any_element())
+        let view = self.builtin_view(id, bounds, window, cx)?;
+        if !view.read(cx).grows {
+            return Some(view.into_any_element());
+        }
+        let tokens = self.host.borrow().tokens().panel(id);
+        let body = (bounds.h - tokens.metrics.header).max(0.);
+        let handle = self.builtins.scrolls.entry(id.into()).or_default().clone();
+        view.update(cx, |v, _| {
+            v.scrolls_in(&handle);
+            v.placed_at(bounds.y);
+        });
+        let height = view.read(cx).body_height(body);
+        Some(
+            div()
+                .id(SharedString::from(format!("panel-body-{id}")))
+                .w_full()
+                .h(px(body))
+                .overflow_y_scroll()
+                .track_scroll(&handle)
+                .child(div().w_full().h(px(height)).child(view))
+                .into_any_element(),
+        )
     }
 
     /// Writes the viewer placement now or after `after`, replacing any write

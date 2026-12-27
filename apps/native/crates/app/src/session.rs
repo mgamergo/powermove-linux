@@ -953,7 +953,6 @@ impl pm_shell::integration::Integration for Bridge {
     fn transition_refusal(&self, cx: &App) -> Option<String> {
         self.0.read(cx).transition_refusal().map(str::to_owned)
     }
-    #[cfg(target_os = "macos")]
     fn natural_panel_height(&self, id: &str, cx: &App) -> Option<f32> {
         let controller = self.0.read(cx);
         let view = controller.builtins.views.get(id)?;
@@ -963,15 +962,6 @@ impl pm_shell::integration::Integration for Bridge {
         }
         let height = view.natural_body_height();
         (height > 0.).then(|| height + controller.host.borrow().tokens.metrics.header)
-    }
-    #[cfg(target_os = "linux")]
-    fn natural_panel_height(&self, id: &str, cx: &App) -> Option<f32> {
-        if id != "agent" {
-            return None;
-        }
-        let controller = self.0.read(cx);
-        let view = controller.builtins.views.get(id)?;
-        Some(view.read(cx).agent_panel_minimum_height())
     }
     #[cfg(target_os = "linux")]
     fn shown_panels(&self, shown: &[&str], cx: &mut App) {
